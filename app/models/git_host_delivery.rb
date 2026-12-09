@@ -12,6 +12,7 @@ class GitHostDelivery < ApplicationRecord
   MAX_ATTEMPTS = 12
 
   belongs_to :git_host_connection
+  has_one :change_request_event, class_name: 'GitHostChangeRequestEvent', dependent: :delete
 
   validates :delivery_id, presence: true, length: {maximum: 128}, format: {with: /\A[!-~]+\z/}
   validates :body_sha256, format: {with: /\A[0-9a-f]{64}\z/}

@@ -7,6 +7,7 @@ require 'json'
 require 'uri'
 require 'redmine/git_host/azure_push'
 require 'redmine/git_host/bitbucket_push'
+require 'redmine/git_host/change_request'
 
 module Redmine
   module GitHost
@@ -50,7 +51,11 @@ module Redmine
         return response(400) if sync_attributes == :invalid
         return response(403) if sync_attributes == :wrong_repository
 
-        record_delivery(connection, delivery_id, digest, replay_key, sync_attributes || {})
+        change_request = Redmine::GitHost::ChangeRequest.normalize(connection, headers, body) unless sync_attributes
+        return response(400) if change_request == :invalid
+        return response(403) if change_request == :wrong_repository
+
+        record_delivery(connection, delivery_id, digest, replay_key, sync_attributes || {}, change_request)
       end
 
       private
@@ -191,14 +196,19 @@ module Redmine
           ref.split('/').none? { |part| part.end_with?('.lock') || part.start_with?('.') }
       end
 
-      def record_delivery(connection, delivery_id, digest, replay_key, sync_attributes)
-        connection.deliveries.create!(
-          delivery_id: delivery_id,
-          body_sha256: digest,
-          replay_key: replay_key,
-          received_at: Time.current,
-          **sync_attributes
-        )
+      def record_delivery(connection, delivery_id, digest, replay_key, sync_attributes, change_request)
+        GitHostDelivery.transaction do
+          delivery = connection.deliveries.create!(
+            delivery_id: delivery_id,
+            body_sha256: digest,
+            replay_key: replay_key,
+            received_at: Time.current,
+            **sync_attributes
+          )
+          if change_request.is_a?(Hash)
+            connection.change_request_events.create!(git_host_delivery: delivery, **change_request)
+          end
+        end
         response(202)
       rescue ActiveRecord::RecordNotUnique
         prior_by_id = connection.deliveries.find_by(delivery_id: delivery_id)
