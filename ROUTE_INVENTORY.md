@@ -15,4 +15,6 @@ When the unchanged Wiki Extensions plugin is installed, its named image route an
 
 The opt-in Python scalar comparison for `GET /projects/<numeric-id>.json` keeps Rails as the authorization and response oracle and copies Rails-owned optional and plugin fields. It does not change the Ruby-owned route count. Mark a route Python-owned only after its complete request, authorization, data, response, and plugin behavior no longer depends on Rails and the differential gate passes.
 
+The independent opt-in `GET /issues/<numeric-id>.json` scalar candidate applies the same Rails-first, byte-identical response gate to eight issue fields and six association IDs on a guarded live SQLite database. It leaves query/include variants and every other issue path on Rails. The eligible route also remains Ruby-owned; its promotion counter is diagnostic only.
+
 For every later Python route migration, record an explicit reviewed ownership mapping against an export generated with the pinned plugin set. Keep a route on Ruby until authorization, responses, side effects, and plugin behavior pass differential tests. Regenerate the export when Rails, Redmine, routes, or installed plugins change; declaration ordinals and identifiers can change when route order changes. Never commit a generated export from a production instance.

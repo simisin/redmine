@@ -26,6 +26,7 @@ from python_front_controller import (
     PythonFrontController,
     valid_public_host,
 )
+from python_issue_route import issue_json_with_oracle, issue_scalars
 from python_project_route import project_json, project_json_with_oracle
 
 
@@ -835,6 +836,198 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(200, output[0]["status"])
         self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
         self.assertEqual(0, front.project_promotions)
+
+    def prepare_issue_route(self):
+        database_path = Path(self.directory.name) / "issues.sqlite3"
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute(
+                "CREATE TABLE issues (id INTEGER PRIMARY KEY, subject TEXT, "
+                "description TEXT, start_date TEXT, due_date TEXT, "
+                "done_ratio INTEGER, is_private INTEGER, estimated_hours REAL, "
+                "project_id INTEGER, tracker_id INTEGER, status_id INTEGER, "
+                "priority_id INTEGER, author_id INTEGER, assigned_to_id INTEGER)"
+            )
+            database.execute(
+                "INSERT INTO issues VALUES "
+                "(7, 'A test issue', 'Description', '2026-12-01', NULL, "
+                "35, 1, 2.5, 1, 2, 3, 4, 5, NULL)"
+            )
+        scalars = issue_scalars(database_path, 7)
+        issue = {
+            key: value
+            for key, value in scalars.items()
+            if not key.endswith("_id")
+        }
+        for key, value in scalars.items():
+            if key.endswith("_id") and value is not None:
+                issue[key.removesuffix("_id")] = {"id": value, "name": key}
+        issue["plugin_field"] = {"enabled": True}
+        body = json.dumps({"issue": issue}, separators=(",", ":")).encode()
+        self.backend.response_status = 200
+        self.backend.response_headers = [
+            (b"content-type", b"application/json; charset=utf-8"),
+            (b"content-length", str(len(body)).encode()),
+            (b"etag", b'"rails-issue"'),
+            (b"set-cookie", b"session=rails; Secure; HttpOnly"),
+        ]
+        self.backend.response_chunks = [body[:23], body[23:]]
+        front = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test",
+            issue_database=database_path,
+        )
+        return database_path, body, front
+
+    async def test_issue_candidate_runs_after_rails_and_keeps_plugin_fields(self):
+        database_path, body, front = self.prepare_issue_route()
+        with patch(
+            "python_front_controller.issue_json_with_oracle",
+            wraps=issue_json_with_oracle,
+        ) as reader:
+            output = await self.request(
+                front=front,
+                method="GET",
+                path=b"/issues/7.json",
+                query=b"",
+                chunks=[b""],
+            )
+        reader.assert_called_once_with(database_path, 7, body)
+        self.assertEqual(1, front.issue_promotions)
+        self.assertEqual(0, front.project_promotions)
+        self.assertEqual(200, output[0]["status"])
+        for header in self.backend.response_headers:
+            self.assertIn(header, output[0]["headers"])
+        self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(b"/issues/7.json", self.backend.requests[-1]["raw_path"])
+
+    async def test_issue_candidate_falls_back_on_changed_data_or_missing_database(self):
+        database_path, body, front = self.prepare_issue_route()
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("UPDATE issues SET subject = 'Changed' WHERE id = 7")
+        output = await self.request(
+            front=front,
+            method="GET",
+            path=b"/issues/7.json",
+            query=b"",
+            chunks=[b""],
+        )
+        self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(0, front.issue_promotions)
+        database_path.unlink()
+        output = await self.request(
+            front=front,
+            method="GET",
+            path=b"/issues/7.json",
+            query=b"",
+            chunks=[b""],
+        )
+        self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(0, front.issue_promotions)
+
+    async def test_issue_candidate_preserves_noncanonical_rails_json_bytes(self):
+        _, body, front = self.prepare_issue_route()
+        formatted = json.dumps(json.loads(body), indent=2).encode()
+        self.backend.response_chunks = [formatted]
+        self.backend.response_headers[1] = (
+            b"content-length",
+            str(len(formatted)).encode(),
+        )
+        output = await self.request(
+            front=front,
+            method="GET",
+            path=b"/issues/7.json",
+            query=b"",
+            chunks=[b""],
+        )
+        self.assertEqual(
+            formatted, b"".join(item.get("body", b"") for item in output[1:])
+        )
+        self.assertEqual(0, front.issue_promotions)
+
+    async def test_issue_candidate_excludes_ineligible_and_denied_requests(self):
+        _, body, front = self.prepare_issue_route()
+        with patch(
+            "python_front_controller.issue_json_with_oracle",
+            wraps=issue_json_with_oracle,
+        ) as reader:
+            for method, path, query, chunks in (
+                ("GET", b"/issues/7.json", b"include=journals", [b""]),
+                ("GET", b"/issues/007.json", b"", [b""]),
+                ("GET", b"/issues/not-an-id.json", b"", [b""]),
+                ("POST", b"/issues/7.json", b"", [b""]),
+                ("GET", b"/issues/7.json", b"", [b"request body"]),
+            ):
+                with self.subTest(method=method, path=path, query=query):
+                    output = await self.request(
+                        front=front,
+                        method=method,
+                        path=path,
+                        query=query,
+                        chunks=chunks,
+                    )
+                    self.assertEqual(
+                        body,
+                        b"".join(item.get("body", b"") for item in output[1:]),
+                    )
+            self.backend.response_status = 403
+            output = await self.request(
+                front=front,
+                method="GET",
+                path=b"/issues/7.json",
+                query=b"",
+                chunks=[b""],
+            )
+            self.assertEqual(403, output[0]["status"])
+            self.backend.response_status = 404
+            output = await self.request(
+                front=front,
+                method="GET",
+                path=b"/issues/7.json",
+                query=b"",
+                chunks=[b""],
+            )
+            self.assertEqual(404, output[0]["status"])
+            self.backend.response_status = 200
+            self.backend.response_headers.append((b"content-encoding", b"gzip"))
+            output = await self.request(
+                front=front,
+                method="GET",
+                path=b"/issues/7.json",
+                query=b"",
+                chunks=[b""],
+            )
+            self.assertEqual(
+                body, b"".join(item.get("body", b"") for item in output[1:])
+            )
+        reader.assert_not_called()
+        self.assertEqual(0, front.issue_promotions)
+
+    async def test_large_issue_response_stays_on_rails(self):
+        _, _, front = self.prepare_issue_route()
+        oversized = b"x" * (64 * 1024 + 1)
+        self.backend.response_chunks = [oversized]
+        with patch(
+            "python_front_controller.issue_json_with_oracle",
+            wraps=issue_json_with_oracle,
+        ) as reader:
+            for declared in (True, False):
+                self.backend.response_headers = [(b"content-type", b"application/json")]
+                if declared:
+                    self.backend.response_headers.append(
+                        (b"content-length", str(len(oversized)).encode())
+                    )
+                output = await self.request(
+                    front=front,
+                    method="GET",
+                    path=b"/issues/7.json",
+                    query=b"",
+                    chunks=[b""],
+                )
+                self.assertEqual(
+                    oversized, b"".join(item.get("body", b"") for item in output[1:])
+                )
+        reader.assert_not_called()
+        self.assertEqual(0, front.issue_promotions)
 
 
 if __name__ == "__main__":
