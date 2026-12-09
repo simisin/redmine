@@ -823,6 +823,16 @@ class IssuesControllerTest < Redmine::ControllerTest
     assert_equal Setting.issue_list_default_columns.size + 2, lines[0].split(',').size
   end
 
+  def test_index_csv_quotes_formula_subject_as_text
+    issue = Issue.generate!(:subject => '=1+1')
+
+    get :index, :params => {:format => 'csv', :set_filter => '1', :c => %w(subject)}
+
+    assert_response :success
+    assert_includes response.body, "\"\t#{issue.subject}\""
+    assert ::CSV.parse(response.body).any? {|row| row[1] == "\t#{issue.subject}"}
+  end
+
   def test_index_csv_filename_without_query_name_param
     get :index, :params => {:format => 'csv'}
     assert_response :success

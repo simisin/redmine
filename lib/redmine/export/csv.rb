@@ -29,6 +29,8 @@ module Redmine
       class Base < ::CSV
         include Redmine::I18n
 
+        FORMULA_PREFIX = /\A(?:[\p{Space}\p{Cc}\p{Cf}]*[=+\-@＝＋－＠]|[\t\r\n])/
+
         class << self
           def generate(options = {}, &)
             col_sep = (options[:field_separator].presence || l(:general_csv_separator))
@@ -45,19 +47,72 @@ module Redmine
           end
         end
 
+        def initialize(data, **options)
+          @caller_force_quotes = options.fetch(:force_quotes, false)
+          super(data, **(options[:force_quotes] ? options : options.merge(force_quotes: [])))
+        end
+
+        def force_quotes?
+          @caller_force_quotes
+        end
+
         def <<(row)
-          row = row.map do |field|
-            case field
-            when String
-              Redmine::CodesetUtil.from_utf8(field, self.encoding.name)
-            when Float
+          quote_indexes = []
+          row = row.each_with_index.map do |field, index|
+            if field.instance_of?(Float)
               @decimal_separator ||= l(:general_csv_decimal_separator)
               ("%.2f" % field).gsub('.', @decimal_separator)
-            else
+            elsif field.nil? || (field.is_a?(Numeric) && built_in_numeric?(field))
               field
+            else
+              direct_string = field.is_a?(String)
+              text = direct_string ? String.new(field) : String.new(field.to_s)
+              if direct_string
+                utf8_field = Redmine::CodesetUtil.replace_invalid_utf8(text)
+                encoded_field =
+                  self.encoding == Encoding::UTF_8 ? utf8_field : Redmine::CodesetUtil.from_utf8(utf8_field, self.encoding.name)
+              else
+                text = text.dup.force_encoding(self.encoding) if text.encoding == Encoding::ASCII_8BIT
+                utf8_field = text.encode(Encoding::UTF_8, invalid: :replace, undef: :replace, replace: '?')
+                encoded_field =
+                  if text.encoding == self.encoding && text.valid_encoding?
+                    text
+                  elsif self.encoding == Encoding::UTF_8
+                    utf8_field
+                  else
+                    Redmine::CodesetUtil.from_utf8(utf8_field, self.encoding.name)
+                  end
+              end
+              if FORMULA_PREFIX.match?(utf8_field)
+                quote_indexes << index
+                "\t#{encoded_field}"
+              else
+                encoded_field
+              end
             end
           end
+
+          csv_writer = writer
+          unless csv_writer.instance_variable_get(:@force_quotes)
+            # Ruby CSV builds this map once; refresh it for each row to preserve ordinary fields and nil values.
+            quoted_fields = csv_writer.instance_variable_get(:@force_quotes_fields)
+            raise ArgumentError, 'CSV selective quoting is unavailable' unless quoted_fields.is_a?(Hash)
+
+            @base_force_quotes_fields ||= quoted_fields.dup
+            quoted_fields.replace(@base_force_quotes_fields)
+            quote_indexes.each {|index| quoted_fields[index] = true}
+          end
           super
+        end
+        alias add_row <<
+        alias puts <<
+
+        private
+
+        def built_in_numeric?(field)
+          field.instance_of?(Integer) ||
+            field.instance_of?(Rational) ||
+            (defined?(::BigDecimal) && field.instance_of?(::BigDecimal))
         end
       end
     end
