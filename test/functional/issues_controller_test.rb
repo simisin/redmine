@@ -833,6 +833,16 @@ class IssuesControllerTest < Redmine::ControllerTest
     assert ::CSV.parse(response.body).any? {|row| row[1] == "\t#{issue.subject}"}
   end
 
+  def test_index_csv_rejects_formula_field_separator
+    get :index, :params => {:format => 'csv', :set_filter => '1', :c => %w(subject),
+                            :field_separator => "\n=1+1\n"}
+
+    assert_response :success
+    assert response.body.start_with?("#,")
+    assert_no_match(/^=1\+1/, response.body)
+    assert ::CSV.parse(response.body).all? {|row| row.length == 2}
+  end
+
   def test_index_csv_filename_without_query_name_param
     get :index, :params => {:format => 'csv'}
     assert_response :success
