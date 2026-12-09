@@ -3,7 +3,7 @@ description: Composite action for setting up Redmine test environment
 
 inputs:
   db-type:
-    description: 'Database type: postgresql, mysql2, or sqlite3. Note: postgresql and mysql2 require service containers to be defined in the workflow.'
+    description: 'Database type: postgresql, mysql2, trilogy, or sqlite3. Note: postgresql, mysql2, and trilogy require service containers in the workflow.'
     required: true
   ruby-version:
     description: 'Ruby version to use'
@@ -29,8 +29,8 @@ runs:
           database: db/test.sqlite3
         EOF
 
-    - if: ${{ inputs.db-type == 'mysql2' || inputs.db-type == 'postgresql' }}
-      name: Prepare test database for mysql2 and postgresql
+    - if: ${{ inputs.db-type == 'mysql2' || inputs.db-type == 'trilogy' || inputs.db-type == 'postgresql' }}
+      name: Prepare test database for mysql2, trilogy, and postgresql
       shell: bash
       run: |
         cat > config/database.yml <<EOF

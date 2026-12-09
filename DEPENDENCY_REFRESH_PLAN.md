@@ -1,5 +1,9 @@
 # Dependency refresh, 2026-12-10
 
+## Database adapter follow-up, 2026-12-10
+
+The initial `pg` and `trilogy` deferral below preceded live database validation. On an earlier local tree carrying the same adapter patch, the `pg` 1.7.1 line passed migrations and the complete Rails suite against PostgreSQL 17: 6,419 runs, 34,758 assertions, zero failures or errors, and 100 environment skips. The `trilogy` 2.13.3 line passed the same scope against MySQL 8.4: 6,419 runs, 34,753 assertions, zero failures or errors, and 100 environment skips. The current public branch passed fresh migrations and 409 focused tests on each adapter; its hosted full matrix remains the merge gate. The public source patch and its remaining acceptance gates are recorded in [DB_ADAPTER_REFRESH_PLAN.md](DB_ADAPTER_REFRESH_PLAN.md). The CommonMarker decision below is unchanged.
+
 ## Step 1: plan
 
 Goal: bring the repository's directly selected dependencies to current compatible releases while keeping the Redmine runtime and public repository policy intact.
