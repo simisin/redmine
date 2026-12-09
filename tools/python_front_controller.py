@@ -11,6 +11,7 @@ import os
 import re
 import stat
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
@@ -29,6 +30,11 @@ from python_issue_route import (
     IssueRouteUnavailable,
     issue_json_with_oracle,
 )
+from python_issue_status_route import (
+    MAX_ISSUE_STATUS_JSON_BYTES,
+    IssueStatusRouteUnavailable,
+    issue_status_json_with_oracle,
+)
 from python_project_route import (
     MAX_PROJECT_JSON_BYTES,
     ProjectRouteUnavailable,
@@ -41,6 +47,7 @@ HEADER_NAME = re.compile(rb"\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 PUBLIC_HOST = re.compile(r"\A[a-z0-9.-]+(?::[0-9]{1,5})?\Z", re.IGNORECASE)
 PROJECT_JSON_PATH = re.compile(rb"\A/projects/([1-9][0-9]{0,18})\.json\Z")
 ISSUE_JSON_PATH = re.compile(rb"\A/issues/([1-9][0-9]{0,18})\.json\Z")
+ISSUE_STATUSES_JSON_PATH = b"/issue_statuses.json"
 HOP_HEADERS = {
     b"connection",
     b"proxy-connection",
@@ -99,10 +106,8 @@ class ProxyUpstreamError(Exception):
 @dataclass(frozen=True)
 class JSONCandidate:
     kind: str
-    record_id: int
-    database: Path
     max_bytes: int
-    render: Callable[[Path, int, bytes], bytes]
+    render: Callable[[bytes], bytes]
 
 
 @dataclass(frozen=True)
@@ -168,6 +173,7 @@ class PythonFrontController:
         git_gateway: GitHostIngressGateway | None = None,
         project_database: Path | None = None,
         issue_database: Path | None = None,
+        issue_status_database: Path | None = None,
     ) -> None:
         if not puma_socket.is_absolute():
             raise ValueError("Puma socket path must be absolute")
@@ -177,14 +183,18 @@ class PythonFrontController:
             raise ValueError("Project SQLite database path must be absolute")
         if issue_database is not None and not issue_database.is_absolute():
             raise ValueError("Issue SQLite database path must be absolute")
+        if issue_status_database is not None and not issue_status_database.is_absolute():
+            raise ValueError("Issue status SQLite database path must be absolute")
         self.puma_socket = puma_socket
         self.public_host = public_host.lower().encode("ascii")
         self.limits = limits or ProxyLimits()
         self.git_gateway = git_gateway
         self.project_database = project_database
         self.issue_database = issue_database
+        self.issue_status_database = issue_status_database
         self.project_promotions = 0
         self.issue_promotions = 0
+        self.issue_status_promotions = 0
         self._http_slots = asyncio.Semaphore(self.limits.http_connections)
         self._websocket_slots = asyncio.Semaphore(self.limits.websocket_connections)
 
@@ -537,8 +547,6 @@ class PythonFrontController:
                                         rendered = await asyncio.wait_for(
                                             asyncio.to_thread(
                                                 candidate.render,
-                                                candidate.database,
-                                                candidate.record_id,
                                                 original,
                                             ),
                                             timeout=read_budget,
@@ -546,6 +554,7 @@ class PythonFrontController:
                                     except (
                                         ProjectRouteUnavailable,
                                         IssueRouteUnavailable,
+                                        IssueStatusRouteUnavailable,
                                         TimeoutError,
                                     ):
                                         pass
@@ -595,6 +604,8 @@ class PythonFrontController:
                             self.project_promotions += 1
                         elif promoted_kind == "issue":
                             self.issue_promotions += 1
+                        elif promoted_kind == "issue_status":
+                            self.issue_status_promotions += 1
                     finally:
                         await response.aclose()
         except ProxyClientError as exc:
@@ -643,9 +654,19 @@ class PythonFrontController:
             match = pattern.fullmatch(target)
             if database is not None and match is not None:
                 candidate = JSONCandidate(
-                    kind, int(match.group(1)), database, max_bytes, render
+                    kind, max_bytes, partial(render, database, int(match.group(1)))
                 )
                 break
+        if (
+            candidate is None
+            and self.issue_status_database is not None
+            and target == ISSUE_STATUSES_JSON_PATH
+        ):
+            candidate = JSONCandidate(
+                "issue_status",
+                MAX_ISSUE_STATUS_JSON_BYTES,
+                partial(issue_status_json_with_oracle, self.issue_status_database),
+            )
         if candidate is None:
             return None
         values = [value for name, value in headers if name == b"content-type"]
@@ -930,6 +951,11 @@ def main() -> None:
         issue_database=(
             Path(os.environ["REDMINE_PYTHON_FRONT_ISSUE_SQLITE_DB"])
             if os.environ.get("REDMINE_PYTHON_FRONT_ISSUE_SQLITE_DB")
+            else None
+        ),
+        issue_status_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_ISSUE_STATUS_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_ISSUE_STATUS_SQLITE_DB")
             else None
         ),
     )

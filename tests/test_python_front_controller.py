@@ -27,6 +27,7 @@ from python_front_controller import (
     valid_public_host,
 )
 from python_issue_route import issue_json_with_oracle, issue_scalars
+from python_issue_status_route import issue_status_json_with_oracle
 from python_project_route import project_json, project_json_with_oracle
 
 
@@ -1053,6 +1054,141 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 )
         reader.assert_not_called()
         self.assertEqual(0, front.issue_promotions)
+
+    def prepare_issue_status_route(self):
+        database_path = Path(self.directory.name) / "statuses.sqlite3"
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute(
+                "CREATE TABLE issue_statuses (id INTEGER PRIMARY KEY, name TEXT, "
+                "is_closed INTEGER, description TEXT, position INTEGER)"
+            )
+            database.executemany(
+                "INSERT INTO issue_statuses VALUES (?, ?, ?, ?, ?)",
+                [(1, "New", 0, None, 2), (2, "Resolved", 1, "Done", 1)],
+            )
+        payload = {
+            "issue_statuses": [
+                {
+                    "id": 2,
+                    "name": "Resolved",
+                    "is_closed": True,
+                    "description": "Done",
+                    "plugin_field": "kept",
+                },
+                {"id": 1, "name": "New", "is_closed": False, "description": None},
+            ]
+        }
+        body = json.dumps(payload, separators=(",", ":")).encode()
+        self.backend.response_status = 200
+        self.backend.response_headers = [
+            (b"content-type", b"application/json; charset=utf-8"),
+            (b"content-length", str(len(body)).encode()),
+            (b"etag", b'"rails-statuses"'),
+            (b"set-cookie", b"session=rails; Secure; HttpOnly"),
+        ]
+        self.backend.response_chunks = [body[:20], body[20:]]
+        front = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test",
+            issue_status_database=database_path,
+        )
+        return database_path, body, front
+
+    async def test_issue_status_candidate_runs_after_rails_and_keeps_plugin_fields(self):
+        database_path, body, front = self.prepare_issue_status_route()
+        with patch(
+            "python_front_controller.issue_status_json_with_oracle",
+            wraps=issue_status_json_with_oracle,
+        ) as reader:
+            output = await self.request(
+                front=front,
+                method="GET",
+                path=b"/issue_statuses.json",
+                query=b"",
+                chunks=[b""],
+            )
+        reader.assert_called_once_with(database_path, body)
+        self.assertEqual(1, front.issue_status_promotions)
+        self.assertEqual(200, output[0]["status"])
+        for header in self.backend.response_headers:
+            self.assertIn(header, output[0]["headers"])
+        self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+
+    async def test_issue_status_candidate_falls_back_on_changed_data_or_bytes(self):
+        database_path, body, front = self.prepare_issue_status_route()
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("UPDATE issue_statuses SET name = 'Changed' WHERE id = 1")
+        output = await self.request(
+            front=front,
+            method="GET",
+            path=b"/issue_statuses.json",
+            query=b"",
+            chunks=[b""],
+        )
+        self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(0, front.issue_status_promotions)
+
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("UPDATE issue_statuses SET name = 'New' WHERE id = 1")
+        formatted = json.dumps(json.loads(body), indent=2).encode()
+        self.backend.response_chunks = [formatted]
+        self.backend.response_headers[1] = (
+            b"content-length",
+            str(len(formatted)).encode(),
+        )
+        output = await self.request(
+            front=front,
+            method="GET",
+            path=b"/issue_statuses.json",
+            query=b"",
+            chunks=[b""],
+        )
+        self.assertEqual(formatted, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(0, front.issue_status_promotions)
+
+    async def test_issue_status_candidate_skips_denied_and_ineligible_requests(self):
+        _, body, front = self.prepare_issue_status_route()
+        with patch(
+            "python_front_controller.issue_status_json_with_oracle",
+            wraps=issue_status_json_with_oracle,
+        ) as reader:
+            for method, path, query, chunks in (
+                ("GET", b"/issue_statuses.json", b"key=invalid", [b""]),
+                ("GET", b"/issue_statuses.json/", b"", [b""]),
+                ("GET", b"/issue_statuses.xml", b"", [b""]),
+                ("POST", b"/issue_statuses.json", b"", [b""]),
+                ("GET", b"/issue_statuses.json", b"", [b"body"]),
+            ):
+                with self.subTest(method=method, path=path, query=query):
+                    output = await self.request(
+                        front=front,
+                        method=method,
+                        path=path,
+                        query=query,
+                        chunks=chunks,
+                    )
+                    self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+            self.backend.response_status = 401
+            output = await self.request(
+                front=front,
+                method="GET",
+                path=b"/issue_statuses.json",
+                query=b"",
+                chunks=[b""],
+            )
+            self.assertEqual(401, output[0]["status"])
+            self.backend.response_status = 200
+            self.backend.response_headers.append((b"content-encoding", b"gzip"))
+            output = await self.request(
+                front=front,
+                method="GET",
+                path=b"/issue_statuses.json",
+                query=b"",
+                chunks=[b""],
+            )
+            self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+        reader.assert_not_called()
+        self.assertEqual(0, front.issue_status_promotions)
 
 
 if __name__ == "__main__":
