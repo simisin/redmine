@@ -56,16 +56,18 @@ Iteration 2-1: the public baseline Tests workflow completed with ten successful 
 
 ### Step 3 — Implementation
 
-Pending the public-source guard merge.
+The public-source guard merged as public `main` commit `55ee3e17ff7ee8e9c656c1d109a85863ffdc6d48`. Fetched that commit and rebased the two clean-history adapter commits onto it without conflicts. The rebased branch changes only the original five adapter files, retains all four guard files, and has no private predecessor object. No unrelated source change was needed.
 
 ### Step 4 — Verification
 
-Pending.
+The rebased source edit lines match the reviewed adapter patch exactly (12 added or removed lines), and the branch's parent chain reaches only the new public `main` and its clean root. The public-source guard's four files remain tracked, its checker passes, and neither forbidden path is tracked. Ruby syntax, workflow and composite-action YAML, Actionlint with only the known runner-label diagnostic excluded, event/permission/matrix assertions, and `git diff --check` passed. The complete Python suite passed 97 tests, and Gitleaks found zero matches in the five changed files.
+
+The rebase changed no adapter source hunk, so the fresh MySQL 8.4 and PostgreSQL 17 migration and 409-test results above still describe this patch. The hosted public pull-request matrix remains the acceptance gate for Ruby 3.3/3.4/4.0, PostgreSQL 14, and the three new Trilogy combinations.
 
 ### Step 5 — Code review
 
-Pending.
+Iteration 5-1: reviewed the rebase result against the exact source edit lines, the five changed paths, the clean public ancestry, preserved guard implementation, CI event and token permissions, and documentation provenance. The delivery owner independently reviewed the adapter code and found no code issue. No findings remain before hosted execution.
 
 ### Step 6 — Rule update
 
-Pending. Record any rebase or hosted matrix lesson here.
+Maintainer rule: after a public source guard merges, rebase pending feature work onto the new public `main`, compare source edits with the reviewed patch, and rerun the guard and relevant local checks before pushing. Add new hosted matrix contexts to required checks only after their exact names and successful execution are observed. This root plan preserves the rule without adding `docs/` or `CLAUDE.md`.
