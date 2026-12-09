@@ -61,6 +61,35 @@ class CsvTest < ActiveSupport::TestCase
     end
   end
 
+  def test_generate_should_accept_export_form_and_localized_separators
+    with_locale 'ro' do
+      assert_equal '.', l(:general_csv_separator)
+
+      [',', ';', '.'].each do |separator|
+        string = Redmine::Export::CSV.generate(field_separator: separator) {|csv| csv << %w(Foo Bar)}
+        assert_equal "\uFEFFFoo#{separator}Bar\n", string
+      end
+
+      string = Redmine::Export::CSV.generate {|csv| csv << %w(Foo Bar)}
+      assert_equal "\uFEFFFoo.Bar\n", string
+    end
+  end
+
+  def test_generate_should_reject_unsafe_field_separators
+    with_locale 'fr' do
+      ["\n=1+1\n", "\r=1+1\r", "\t", '=1+1', '::', '', [';'], {value: ';'}, 1].each do |separator|
+        string = Redmine::Export::CSV.generate(encoding: 'UTF-8', field_separator: separator) {|csv| csv << %w(Foo Bar)}
+        assert_equal "\uFEFFFoo;Bar\n", string
+      end
+    end
+  end
+
+  def test_generate_should_reject_unsafe_localized_separator
+    Redmine::Export::CSV::Base.stubs(:l).returns("\n=1+1\n")
+    string = Redmine::Export::CSV.generate(encoding: 'UTF-8') {|csv| csv << %w(Foo Bar)}
+    assert_equal "\uFEFFFoo,Bar\n", string
+  end
+
   def test_formula_cells_are_quoted_and_written_as_text
     dangerous = ['=1+1', '+1+1', '-1+1', '@SUM(1,2)', '＝1+1', '＋1+1', '－1+1', '＠SUM(1,2)',
                  ' =1+1', "\t=1+1", "\r=1+1", "\n=1+1", "\u200B=1+1", "\uFEFF=1+1", "\tplain"]

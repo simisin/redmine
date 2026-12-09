@@ -325,6 +325,19 @@ class WebhookTest < ActiveSupport::TestCase
     end
   end
 
+  test "executor discards a large response body" do
+    with_webhook_server(body: 'x' * 1_000_000) do |port, received|
+      executor = Webhook::Executor.new("http://127.0.0.1:#{port}/hook", 'payload', nil)
+      executor.stubs(:valid_ips).returns(['127.0.0.1'])
+
+      response = executor.call
+
+      assert_equal '200', response.code
+      assert_not_kind_of String, response.body
+      assert_equal 'POST', received[:method]
+    end
+  end
+
   test "executor connects to the validated IP even when an HTTP proxy is configured" do
     original_proxy = ENV['http_proxy']
     original_no_proxy = ENV['no_proxy']
@@ -381,6 +394,54 @@ class WebhookTest < ActiveSupport::TestCase
       assert_equal '200', response.code
       assert_equal 'POST', received[:method]
     end
+  end
+
+  test "executor limits connection attempts for a large validated address set" do
+    executor = Webhook::Executor.new('https://example.com/hook', 'payload', nil)
+    executor.stubs(:valid_ips).returns(Array.new(20) {|index| "8.8.8.#{index + 1}"})
+    Net::HTTP.any_instance.expects(:start).times(Webhook::MAX_DELIVERY_IP_ATTEMPTS).raises(Errno::ECONNREFUSED)
+
+    assert_raises(SocketError) { executor.call }
+  end
+
+  test "executor stops a connected request at the delivery deadline" do
+    with_webhook_server(response_delay: 2) do |port, received|
+      executor = Webhook::Executor.new("http://127.0.0.1:#{port}/hook", 'payload', nil)
+      executor.stubs(:valid_ips).returns(['127.0.0.1', '127.0.0.2'])
+      executor.stubs(:delivery_timeout_seconds).returns(1)
+
+      assert_raises(Webhook::DeliveryDeadlineExceeded) { executor.call }
+      assert_equal 'POST', received[:method]
+    end
+  end
+
+  test "executor deadline includes address resolution" do
+    executor = Webhook::Executor.new('https://example.com/hook', 'payload', nil)
+    executor.stubs(:delivery_timeout_seconds).returns(0.1)
+    executor.define_singleton_method(:valid_ips) do
+      sleep 0.5
+      ['8.8.8.8']
+    end
+    Net::HTTP.any_instance.expects(:start).never
+
+    assert_raises(Webhook::DeliveryDeadlineExceeded) { executor.call }
+  end
+
+  test "executor preserves the deadline exception from the endpoint validator" do
+    executor = Webhook::Executor.new('https://example.com/hook', 'payload', nil)
+    WebhookEndpointValidator.stubs(:valid_ips).with('example.com').raises(Webhook::DeliveryDeadlineExceeded)
+    Net::HTTP.any_instance.expects(:start).never
+
+    assert_raises(Webhook::DeliveryDeadlineExceeded) { executor.call }
+  end
+
+  test "executor closes the HTTP object when connection startup is interrupted" do
+    executor = Webhook::Executor.new('https://example.com/hook', 'payload', nil)
+    executor.stubs(:valid_ips).returns(['8.8.8.8'])
+    Net::HTTP.any_instance.expects(:start).raises(Webhook::DeliveryDeadlineExceeded)
+    Net::HTTP.any_instance.expects(:finish).once
+
+    assert_raises(Webhook::DeliveryDeadlineExceeded) { executor.call }
   end
 
   test "executor raises a SocketError when no IP can be connected to" do
@@ -461,7 +522,7 @@ class WebhookTest < ActiveSupport::TestCase
   # Starts a real HTTP server on 127.0.0.1 on an ephemeral port, recording the
   # request it receives into the yielded +received+ hash and answering with the
   # given +status+. The server is shut down when the block returns.
-  def with_webhook_server(status: 200, body: 'OK')
+  def with_webhook_server(status: 200, body: 'OK', response_delay: 0)
     received = {}
     server = WEBrick::HTTPServer.new(
       BindAddress: '127.0.0.1',
@@ -474,6 +535,7 @@ class WebhookTest < ActiveSupport::TestCase
       received[:path] = req.path
       received[:body] = req.body
       received[:headers] = req.header
+      sleep response_delay if response_delay.positive?
       res.status = status
       res.body = body
     end

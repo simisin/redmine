@@ -30,10 +30,11 @@ module Redmine
         include Redmine::I18n
 
         FORMULA_PREFIX = /\A(?:[\p{Space}\p{Cc}\p{Cf}]*[=+\-@＝＋－＠]|[\t\r\n])/
+        SAFE_FIELD_SEPARATORS = [',', ';', '.'].freeze
 
         class << self
           def generate(options = {}, &)
-            col_sep = (options[:field_separator].presence || l(:general_csv_separator))
+            col_sep = safe_field_separator(options[:field_separator]) || safe_field_separator(l(:general_csv_separator)) || ','
             encoding = Encoding.find(options[:encoding]) rescue Encoding.find(l(:general_csv_encoding))
 
             str =
@@ -44,6 +45,14 @@ module Redmine
               end
 
             super(str, :col_sep => col_sep, :encoding => encoding, &)
+          end
+
+          private
+
+          def safe_field_separator(value)
+            return unless value.instance_of?(String)
+
+            SAFE_FIELD_SEPARATORS.find {|separator| separator == value}
           end
         end
 

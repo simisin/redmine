@@ -17,8 +17,16 @@
 # along with this program; if not, write to the Free Software
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
+require 'timeout'
+
 class Webhook < ApplicationRecord
   include Redmine::SafeAttributes
+  MAX_DELIVERY_IP_ATTEMPTS = 4
+  DELIVERY_TIMEOUT_SECONDS = 30
+  OPEN_TIMEOUT_SECONDS = 5
+  IO_TIMEOUT_SECONDS = 10
+  DeliveryDeadlineExceeded = WebhookEndpointValidator::DeliveryDeadlineExceeded
+
   Executor = Struct.new(:url, :payload, :secret) do
     # @return [Net::HTTP::Response] if the POST request was successful
     # @raise [Exception] one of a lot of possible exceptions if the webhook was
@@ -26,6 +34,12 @@ class Webhook < ApplicationRecord
     #   connect to any of them or if an unexpected (i.e. non-successful)
     #   response status was set; it may contain the server response.
     def call
+      ::Timeout.timeout(delivery_timeout_seconds, Webhook::DeliveryDeadlineExceeded) do
+        deliver
+      end
+    end
+
+    def deliver
       headers = { accept: '*/*', 'content-type': 'application/json', 'user-agent': 'Redmine' }
       if secret.present?
         headers['X-Redmine-Signature-256'] = compute_signature
@@ -33,19 +47,20 @@ class Webhook < ApplicationRecord
       Rails.logger.debug { 'Webhook: POST' }
 
       url = URI.parse(self.url)
-      valid_ips.each do |ip|
+      valid_ips.uniq.first(Webhook::MAX_DELIVERY_IP_ATTEMPTS).each do |ip|
+        http = nil
         begin
           Rails.logger.debug { "Trying #{ip}" }
-          http = ::Net::HTTP.start(
-            url.host,
-            url.port,
-            nil, # Ignore proxy environment variables so the validated IP is used.
-            open_timeout: 60,
-            read_timeout: 60,
-            write_timeout: 60,
-            use_ssl: (url.scheme == 'https'),
-            ipaddr: ip
-          )
+          # Ignore proxy environment variables so the validated IP is used.
+          http = ::Net::HTTP.new(url.host, url.port, nil)
+          http.open_timeout = Webhook::OPEN_TIMEOUT_SECONDS
+          http.read_timeout = Webhook::IO_TIMEOUT_SECONDS
+          http.write_timeout = Webhook::IO_TIMEOUT_SECONDS
+          http.use_ssl = (url.scheme == 'https')
+          http.ipaddr = ip
+          http.start
+        rescue Webhook::DeliveryDeadlineExceeded
+          raise
         rescue
           # We could not create a HTTP(S) connection to the IP.
           begin
@@ -63,9 +78,12 @@ class Webhook < ApplicationRecord
         request.basic_auth url.user, url.password if url.user
         request.body = payload
 
-        # Return the response or raise if there was any transport error,
-        # timeout, or non-successful HTTP response code
-        return http.request(request).tap(&:value)
+        # Discard the unused response body without retaining untrusted data.
+        response = http.request(request) do |result|
+          result.read_body { |_chunk| nil }
+        end
+        response.value
+        return response
       ensure
         begin
           http&.finish
@@ -75,6 +93,10 @@ class Webhook < ApplicationRecord
       end
 
       raise SocketError, "Could not connect to any IP"
+    end
+
+    def delivery_timeout_seconds
+      Webhook::DELIVERY_TIMEOUT_SECONDS
     end
 
     # Returns a list of IP addresses for the hostname of the URI, or an empty
@@ -88,6 +110,8 @@ class Webhook < ApplicationRecord
     def compute_signature
       'sha256=' + OpenSSL::HMAC.hexdigest(OpenSSL::Digest.new('sha256'), secret, payload)
     end
+
+    private :deliver, :delivery_timeout_seconds
   end
 
   belongs_to :user
