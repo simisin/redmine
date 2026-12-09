@@ -68,3 +68,13 @@ Iteration 5-1: independently reviewed the Rails test's fixture visibility, permi
 ## Follow-up Step 6 — Rule update
 
 Maintainer rule: every opt-in Python API candidate needs a real Rails API differential test against committed disposable data, including authorized and denied access cases. Synthetic backend tests alone do not certify response compatibility. Keep adapter-specific candidates skipped where their data source is unsupported, and require hosted CI before merging. This rule is recorded here and in `PYTHON_FRONT_CONTROLLER.md` without publishing private `docs/` files.
+
+## Public delivery Step 1 — Rebase plan
+
+Rebase this clean-history issue branch onto the new public `main` after the database adapter PR. The expected base is `2d921e1a7964c7a7b43a3bafb35059e1fa568c90`. Keep the change scoped to the issue candidate, its tests, and the English root plan and documentation. Review any conflict against the updated PostgreSQL and Trilogy matrix; do not import commits from the archived private repository. Run the public-path guard, complete Python suite, Ruby syntax, and real SQLite Rails differential tests on the rebased tree. Scan only changed files for secrets and inspect ancestry and final diff before push. Open an English pull request; all 19 required checks and a fresh independent review must pass before merge.
+
+Risk: strict required checks demand an up-to-date branch, and a rebase can change code context or accidentally include unrelated history. Explicit ancestry, diff, path, local test, and hosted CI checks control those risks. The candidate remains SQLite-only and Ruby-owned.
+
+## Public delivery Step 2 — Rebase plan review
+
+Iteration 2-1: reviewed the expected base SHA, clean branch ancestry, touched-file boundary, three-database CI matrix, forbidden paths, independent review, and merge gate. No plan findings remain.
