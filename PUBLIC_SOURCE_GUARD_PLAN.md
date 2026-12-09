@@ -11,13 +11,13 @@ Scope and files:
 - Add `tests/test_public_source_paths.py` with a temporary Git repository to verify clean, untracked, mixed-case, nested, and content-redaction behavior.
 - Record plan review, implementation, verification, code review, and the maintainer rule in this root document. No files under `docs/` or named `CLAUDE.md` may be added.
 
-Risk and controls: the check runs untrusted pull request code with a read-only token, so it must use `pull_request`, not `pull_request_target`. The script must inspect tracked Git paths instead of filesystem presence because local ignored private files should not fail the check. It must print only a generic failure count, never file contents or path names. Repository rules must require this check after publication and require owner review of changes to the workflow and checker, because a pull request can otherwise modify the check itself. Ruleset changes are handled separately.
+Risk and controls: the check runs untrusted pull request code with a read-only token, so it must use `pull_request`, not `pull_request_target`. The script must inspect tracked Git paths instead of filesystem presence because local ignored private files should not fail the check. It must print only a generic failure count, never file contents or path names. Repository rules must require this check after publication. The maintainer must manually inspect changes to the workflow and checker, because a pull request can modify the check itself. With one repository owner, GitHub cannot require that owner to approve their own pull request. Ruleset changes are handled separately.
 
 Validation: parse the workflow and inspect event and permission maps; run the focused test suite, the checker on this clean worktree, Actionlint, `git diff --check`, and a scoped secret scan. Review the final diff for correctness, least privilege, and accidental publication of forbidden files. Hosted CI must be verified after a PR is opened by the maintainer.
 
 ## Step 2 — Plan review
 
-Iteration 2-1: found that a pull request could modify the workflow or checker and make its own check pass. Added the requirement for owner review of guard-file changes to the ruleset handoff. Re-reviewed the event scope, tracked-path behavior, log output, test coverage, and maintainer boundary in iteration 2-2; no findings remain.
+Iteration 2-1: found that a pull request could modify the workflow or checker and make its own check pass. Added manual maintainer review of guard-file changes to the handoff. Re-reviewed the event scope, tracked-path behavior, log output, test coverage, and maintainer boundary in iteration 2-2; no findings remain.
 
 ## Step 3 — Implementation
 
@@ -35,6 +35,8 @@ Iteration 5-1: found that tests did not cover a contributor force-adding root `d
 
 Iteration 5-2: re-reviewed all four changed files for event scope, token privilege, Git-index semantics, case handling, log output, test coverage, and unrelated changes. No findings remain.
 
+Iteration 5-3: the review rule could be mistaken for an enforceable owner-approval gate despite the repository having one owner. Clarified that guard-file review is a manual maintainer duty until another trusted reviewer can approve owner-authored pull requests. The workflow and checker are unchanged; no findings remain.
+
 ## Step 6 — Rule update
 
-Maintainer rule: keep any tracked `docs` component or `CLAUDE.md` component, regardless of case or nesting, out of the public repository. `.gitignore` alone is insufficient because `git add -f` can still track these paths. Require the `Public source guard / prohibited-paths` check for `main` pull requests, and require owner review of changes to the guard workflow or checker before merging. Keep the check on the unprivileged `pull_request` event with read-only token permissions and never print prohibited file contents in logs. This root document holds the rule because the private `docs/` and `CLAUDE.md` paths must not be published.
+Maintainer rule: keep any tracked `docs` component or `CLAUDE.md` component, regardless of case or nesting, out of the public repository. `.gitignore` alone is insufficient because `git add -f` can still track these paths. Require the `prohibited-paths` check for `main` pull requests and manually review changes to its workflow or checker before merging. With one owner, do not represent that manual review as an enforced GitHub approval rule. Keep the check on the unprivileged `pull_request` event with read-only token permissions and never print prohibited file contents in logs. This root document holds the rule because the private `docs/` and `CLAUDE.md` paths must not be published.
