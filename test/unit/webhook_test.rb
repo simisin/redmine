@@ -325,6 +325,19 @@ class WebhookTest < ActiveSupport::TestCase
     end
   end
 
+  test "executor discards a large response body" do
+    with_webhook_server(body: 'x' * 1_000_000) do |port, received|
+      executor = Webhook::Executor.new("http://127.0.0.1:#{port}/hook", 'payload', nil)
+      executor.stubs(:valid_ips).returns(['127.0.0.1'])
+
+      response = executor.call
+
+      assert_equal '200', response.code
+      assert_not_kind_of String, response.body
+      assert_equal 'POST', received[:method]
+    end
+  end
+
   test "executor connects to the validated IP even when an HTTP proxy is configured" do
     original_proxy = ENV['http_proxy']
     original_no_proxy = ENV['no_proxy']
@@ -392,10 +405,10 @@ class WebhookTest < ActiveSupport::TestCase
   end
 
   test "executor stops a connected request at the delivery deadline" do
-    with_webhook_server(response_delay: 0.5) do |port, received|
+    with_webhook_server(response_delay: 2) do |port, received|
       executor = Webhook::Executor.new("http://127.0.0.1:#{port}/hook", 'payload', nil)
       executor.stubs(:valid_ips).returns(['127.0.0.1', '127.0.0.2'])
-      executor.stubs(:delivery_timeout_seconds).returns(0.1)
+      executor.stubs(:delivery_timeout_seconds).returns(1)
 
       assert_raises(Webhook::DeliveryDeadlineExceeded) { executor.call }
       assert_equal 'POST', received[:method]
@@ -409,6 +422,14 @@ class WebhookTest < ActiveSupport::TestCase
       sleep 0.5
       ['8.8.8.8']
     end
+    Net::HTTP.any_instance.expects(:start).never
+
+    assert_raises(Webhook::DeliveryDeadlineExceeded) { executor.call }
+  end
+
+  test "executor preserves the deadline exception from the endpoint validator" do
+    executor = Webhook::Executor.new('https://example.com/hook', 'payload', nil)
+    WebhookEndpointValidator.stubs(:valid_ips).with('example.com').raises(Webhook::DeliveryDeadlineExceeded)
     Net::HTTP.any_instance.expects(:start).never
 
     assert_raises(Webhook::DeliveryDeadlineExceeded) { executor.call }

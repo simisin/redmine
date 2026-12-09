@@ -18,8 +18,11 @@
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
 require 'uri'
+require 'timeout'
 
 class WebhookEndpointValidator < ActiveModel::EachValidator
+  class DeliveryDeadlineExceeded < Timeout::Error; end
+
   # These addresses cannot be webhook targets, even when an administrator
   # allows an internal network.  They are not ordinary unicast destinations.
   ALWAYS_BLOCKED_NETWORKS = %w[
@@ -50,6 +53,8 @@ class WebhookEndpointValidator < ActiveModel::EachValidator
     return [] if uri.nil?
 
     valid_ips(uri.hostname) || []
+  rescue DeliveryDeadlineExceeded
+    raise
   rescue
     Rails.logger.warn { 'Could not find IPs for webhook URI' }
     []

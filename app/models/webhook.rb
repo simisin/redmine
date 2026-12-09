@@ -25,7 +25,7 @@ class Webhook < ApplicationRecord
   DELIVERY_TIMEOUT_SECONDS = 30
   OPEN_TIMEOUT_SECONDS = 5
   IO_TIMEOUT_SECONDS = 10
-  class DeliveryDeadlineExceeded < Timeout::Error; end
+  DeliveryDeadlineExceeded = WebhookEndpointValidator::DeliveryDeadlineExceeded
 
   Executor = Struct.new(:url, :payload, :secret) do
     # @return [Net::HTTP::Response] if the POST request was successful
@@ -78,9 +78,12 @@ class Webhook < ApplicationRecord
         request.basic_auth url.user, url.password if url.user
         request.body = payload
 
-        # Return the response or raise if there was any transport error,
-        # timeout, or non-successful HTTP response code
-        return http.request(request).tap(&:value)
+        # Discard the unused response body without retaining untrusted data.
+        response = http.request(request) do |result|
+          result.read_body { |_chunk| nil }
+        end
+        response.value
+        return response
       ensure
         begin
           http&.finish
