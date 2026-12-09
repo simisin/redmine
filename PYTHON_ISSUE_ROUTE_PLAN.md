@@ -94,3 +94,19 @@ Iteration 5-1: compared the rebased diff with the approved scope and checked the
 ## Public delivery Step 6 — Rule update
 
 Maintainer rule: after a protected-main rebase, verify that the merge base equals the current public `main`, inspect every changed path, and rerun the source guard, Python suite, real Rails differential tests, diff check, and changed-file secret scan before opening the PR. Re-run hosted checks if `main` advances. This rule is recorded in this public root plan without adding private `docs/` or `CLAUDE.md` files.
+
+## Public PR lint correction — Step 3 return
+
+The first hosted Lint run found one `Rails/ResponseParsedBody` offense in the new Rails integration test. Replaced its manual `JSON.parse(response.body)` call with `response.parsed_body` and removed the unused `json` require. No application route or Python behavior changed.
+
+## Public PR lint correction — Step 4 verification
+
+Under Ruby 3.3.14, the focused RuboCop check passed with zero offenses, and the hosted-equivalent full `rubocop --parallel` passed across 1,133 files with zero offenses. The real Rails issue candidate, issue shadow, and project route tests passed again (9 runs, 39 assertions, no failures or skips). Ruby syntax, the public source guard, and the diff checks passed. The corrected commit must start a fresh hosted 19-check run before merge.
+
+## Public PR lint correction — Step 5 review
+
+Iteration 5-1: reviewed the changed test for Rails response parsing, unused imports, authorization assertions, byte comparison, and unrelated edits. The single hosted lint finding is closed; no further local review findings remain.
+
+## Public PR lint correction — Step 6 rule update
+
+Maintainer rule: in Rails integration tests, use `response.parsed_body` instead of manually parsing `response.body`, and run the repository's complete RuboCop gate before pushing a Ruby test change. This rule is recorded here so future public candidate tests follow the same convention.

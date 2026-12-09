@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 require_relative '../../test_helper'
-require 'json'
 require 'open3'
 require 'pathname'
 
@@ -36,7 +35,7 @@ class Redmine::ApiTest::PythonIssueRouteTest < Redmine::ApiTest::Base
   end
 
   def assert_python_issue_candidate_matches(issue_id)
-    record = JSON.parse(response.body).fetch('issue')
+    record = response.parsed_body.fetch('issue')
     assert_equal issue_id, record.fetch('id'), 'Rails API returned a different issue'
 
     database = Pathname.new(ActiveRecord::Base.connection_db_config.database)
