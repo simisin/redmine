@@ -36,7 +36,7 @@ gem "requestjs-rails", "~> 0.0.13"
 
 #  Ruby Standard Gems
 gem 'csv', '~> 3.3.5'
-gem 'net-imap', '~> 0.6.1'
+gem 'net-imap', '~> 0.6.9'
 gem 'net-pop', '~> 0.1.2'
 gem 'net-smtp', '~> 0.5.1'
 gem 'ostruct'
