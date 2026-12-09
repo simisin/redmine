@@ -51,3 +51,33 @@ The first full-suite attempt was interrupted after a design flaw was found. A la
 ## Step 6: Rule update
 
 The root README now records the WIP lock order, the savepoint and post-save check, and the minimum regression cases for future edits. This is the durable public maintenance rule because `CLAUDE.md` and the `docs/` tree are prohibited from the public repository. The rule prevents future changes from reintroducing stale snapshots, nested callback overfill, or mail watcher side effects.
+
+## Follow-up: invalid project IDs and uncapped lock cost
+
+### Step 1: Plan
+
+Compare the original public parent commit with the committed WIP change using separate worktrees and the same disposable SQLite fixture database. Probe new issue creation and project reassignment to an invalid project ID through `Issue#save(validate: false)` inside transactions that are rolled back. Also probe a before-save callback that changes a valid destination to an invalid project ID. Record returned values or exception classes without persisting invalid rows. If the WIP guard introduces a distinct failure on a path that previously reached normal Rails persistence, preserve the parent behavior with the smallest model change and a focused regression.
+
+Review the no-limit path for every issue creation or destination change. Keep the project row lock if skipping it would allow a newly created limit to be missed after a stale MySQL repeatable-read snapshot or would break lock order with the limit editor. Record the serialization cost and the unchanged-issue fast path. Verify any code change with focused model/controller tests, adapter-specific concurrency tests where needed, lint, public-path and secret checks, and a zero-finding review. Do not push or add `docs/` or `CLAUDE.md`.
+
+### Step 2: Plan review
+
+- 2-1: Reviewed fixture isolation, rollback of probe writes, the two direct model paths, the callback-mutated path, the supported permission/validation boundary, and the cap-creation race. No plan findings remain; approved for the bounded probe.
+
+### Step 3: Implementation and comparison
+
+No production model change was needed. On separate disposable copies of the same SQLite fixture database, both the parent commit `feadca9` and the WIP commit `d9d1dab` returned `false` for validated new and updated issues with an invalid project ID. With `save(validate: false)`, both raised `ActiveRecord::NotNullViolation` on `issues.project_id` for new issues, project reassignment, and a before-save callback that mutated a valid project to an invalid ID. The WIP object had a nil `project_id` when those attempts reached the database, so the new `Project.find` path was not reached. Every probe ran in a rolled-back transaction; both copies retained issue 1 in its original status and no orphan issues.
+
+An uncapped-save probe counted project lock calls. The parent used zero project row locks for an unchanged-status subject edit, a status move, and issue creation. The WIP commit used zero, one, and one respectively; all three saves returned successfully inside rolled-back transactions. This confirms the added serialization is limited to issue creation or a destination change.
+
+### Step 4: Verification
+
+The five invalid-project cases produced identical outcomes on the parent and WIP commits, and the three uncapped-save cases succeeded on both. SQL checks on both disposable databases found no orphan project ID, no remaining WIP limit, and issue 1 in its original status after rollback. The earlier complete SQLite Rails suite and PostgreSQL/MySQL targeted adapter suites remain valid because no production code changed in this follow-up. The project lock must precede even an absent-limit read: an unlocked precheck could miss a limit created after a MySQL repeatable-read snapshot or allow the limit editor to commit before an entering issue. A narrower lock protocol would need separate cross-adapter concurrency design and verification.
+
+### Step 5: Code review
+
+- 5-1: Reviewed the exact parent-versus-WIP outcomes, the invalid-project callback path, transaction cleanup, lock-call scope, and the cap-creation ordering requirement. No supported `Issue#save` regression or new actionable source finding was found. Direct calls to the internal WIP guard with an invalid project object are outside the supported save path and were not used as evidence of a production regression.
+
+### Step 6: Rule update
+
+The root README maintenance rule now explicitly keeps the project lock when no WIP limit is configured. The comparison showed that this lock is the additional cost of serializing issue entry with limit creation; it must not be removed on the basis of an unlocked limit-existence precheck. The invalid-project probe required no change to the model rule because parent and WIP save outcomes were identical.

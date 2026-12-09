@@ -8,7 +8,7 @@ The opt-in [Python front controller](PYTHON_FRONT_CONTROLLER.md) forwards HTTP a
 
 Kanban WIP enforcement checks all issues in the destination project and status for ordinary issue saves, including private issues. Guarded writes in PostgreSQL transactions using an isolation level other than `READ COMMITTED` fail closed because an older snapshot could miss a newly created limit. Direct SQL and plugins that change destinations inside save callbacks still require separate enforcement and verification.
 
-When changing WIP enforcement, acquire the project lock before current limit and issue reads, keep the savepoint around issue callbacks and the final capacity check, and verify nested duplicate saves, mail watchers, PostgreSQL isolation, and MySQL repeatable-read concurrency.
+When changing WIP enforcement, acquire the project lock before current limit and issue reads even when no limit is configured, so a concurrent limit creation cannot be missed. Keep the savepoint around issue callbacks and the final capacity check, and verify nested duplicate saves, mail watchers, PostgreSQL isolation, and MySQL repeatable-read concurrency.
 
 Project and issue shadow parity tests are configured for SQLite, PostgreSQL, and MySQL. SQLite uses a private serialized snapshot; the other adapters export only the authorized record's selected columns to a private, single-row snapshot before Python compares it with the Rails API response. The Python comparison process receives no Rails database environment variables. This is a narrow data and serialization comparison, not a native Python PostgreSQL/MySQL driver, a Python-owned route, or proof of Ruby plugin compatibility.
 
