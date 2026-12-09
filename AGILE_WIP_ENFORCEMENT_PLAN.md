@@ -81,3 +81,36 @@ The five invalid-project cases produced identical outcomes on the parent and WIP
 ### Step 6: Rule update
 
 The root README maintenance rule now explicitly keeps the project lock when no WIP limit is configured. The comparison showed that this lock is the additional cost of serializing issue entry with limit creation; it must not be removed on the basis of an unlocked limit-existence precheck. The invalid-project probe required no change to the model rule because parent and WIP save outcomes were identical.
+
+## Public delivery integration after the Git-host journal merge
+
+### Step 1: Plan
+
+Replay only the two reviewed WIP commits `d9d1dab` and `32ecde0` from `feadca9` onto public main `c507107`, preserving the intervening CSV, webhook budget, and Git-host journal changes. Keep this worktree isolated from the issue-status candidate. Resolve the README status paragraph so the WIP scope and the Git-host event journal are both described accurately. The issue controller tests touch separate sections and should retain both regressions. Do not publish `docs/` or `CLAUDE.md`; keep the branch local until the issue-status PR merges and a new main SHA is supplied.
+
+The main risks are dropping an intervening test or Git-host feature, claiming an absolute database invariant, or altering migration order. After replay, inspect the exact base-to-head paths and compare the WIP source to the reviewed commits. Run the focused WIP, concurrency, mail, board, issue-controller, and migration checks on a disposable SQLite database under the supported Ruby version. Run Ruby syntax and focused lint, public-path and diff guards, and scoped secret scanning. Review the final integration diff to zero findings before committing an English integration record.
+
+### Step 2: Plan review
+
+- 2-1: Compared the base-to-main file list with the WIP commit scope. The only overlapping files are README and the issue controller tests; the latter add regressions at separate locations. The journal migration is timestamped before the WIP index migration. The plan retains all intervening Git-host and CSV changes and keeps SQLite concurrency limits separate from previously completed PostgreSQL/MySQL evidence. No plan findings remain; approved for replay.
+
+### Step 3: Implementation
+
+Rebased the two reviewed WIP commits onto `c507107` as `d73eb30` and `1cfb6fd`. Git merged both overlapping files without a conflict. The README retains the Git-host event-journal guidance from main while describing the bounded ordinary-save WIP enforcement. The issue controller keeps both the earlier CSV separator regression and the new WIP transition regression. No WIP production source was edited during this replay.
+
+### Step 4: Verification
+
+- A fresh, worktree-local disposable SQLite database migrated through `20261210050000`, and the `index_issues_on_project_status_id_for_wip` index was present.
+- WIP enforcement, concurrency, and board tests passed: 30 runs, 114 assertions, zero failures or errors, and two SQLite row-lock skips. Mail handling and WIP-limit model/controller tests passed: 133 runs, 644 assertions, zero failures, errors, or skips. The new issue-controller WIP rejection test passed: one run, six assertions.
+- The nine changed Ruby files passed Ruby 3.3.14 syntax and focused RuboCop with zero offenses. The first `bundle exec rubocop` invocation used a system-Ruby shebang and stopped at the patch-level security guard; rerunning RuboCop through the installed Ruby 3.3.14 executable passed.
+- The rebased production code, migration, and focused WIP tests are byte-identical to the previously reviewed WIP head. The intervening CSV issue-controller test and Git-host event-journal README guidance remain present. The base-to-head diff has the expected 13 WIP paths; tracked public files contain no `docs/` or `CLAUDE.md`. Diff whitespace and individual changed-file redacted Gitleaks scans passed with zero findings. The disposable database config and schema were restored from verified copies after testing.
+
+The prior PostgreSQL 17 and MySQL 8.4 targeted concurrency evidence applies to the unchanged WIP production code, but hosted adapter CI against this final public base remains a merge gate.
+
+### Step 5: Code review
+
+- 5-1: Reviewed the exact base-to-head diff, unchanged WIP production and focused test files, the README merge, both issue-controller regression locations, migration order, test result scope, and the local database restoration. The original WIP source already had an independent zero-finding review. This replay introduced no new source behavior, and the integration review found zero actionable findings.
+
+### Step 6: Rule update
+
+Maintainer rule: after a prerequisite public PR merges, rebase only the reviewed feature commits, compare their production files with the reviewed source, and inspect overlapping files from both sides for retained tests and operator guidance. Repeat focused tests on a disposable database and restore ignored local configuration before delivery. Treat adapter-specific concurrency checks on the final main as a merge gate even when the replayed source is unchanged. This rule is kept in the English root plan because public `docs/` and `CLAUDE.md` paths are prohibited.
