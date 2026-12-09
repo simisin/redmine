@@ -6741,6 +6741,19 @@ class IssuesControllerTest < Redmine::ControllerTest
     assert mail.subject.include?("(#{IssueStatus.find(2).name})")
   end
 
+  def test_put_update_cannot_move_an_issue_into_a_full_kanban_status
+    IssueBoardLimit.create!(:project_id => 1, :issue_status_id => 2, :maximum_issues => 1)
+    @request.session[:user_id] = 2
+
+    assert_no_difference('Journal.count') do
+      put :update, :params => {:id => 1, :issue => {:status_id => 2}}
+    end
+
+    assert_response :success
+    assert_equal 1, Issue.find(1).status_id
+    assert_includes response.body, I18n.t(:error_kanban_wip_limit_reached)
+  end
+
   def test_update_should_accept_time_entry_when_closing_issue
     with_settings :timelog_accept_closed_issues => '0' do
       issue = Issue.find(1)

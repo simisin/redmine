@@ -252,8 +252,16 @@ class Issue < ApplicationRecord
     end
   end
 
+  def save!(...)
+    previous_wip_strict_save = @wip_strict_save
+    @wip_strict_save = true
+    super
+  ensure
+    @wip_strict_save = previous_wip_strict_save
+  end
+
   def create_or_update(*args)
-    super()
+    IssueBoardLimit.with_capacity_for(self, :raise_on_failure => @wip_strict_save) { super() }
   ensure
     @status_was = nil
   end
@@ -2082,7 +2090,7 @@ class Issue < ApplicationRecord
 
     if old_parent_id.present?
       Issue.transaction do
-        if old_parent_issue = Issue.visible.lock.find_by_id(old_parent_id)
+        if old_parent_issue = find_visible_parent_issue_for_journal(old_parent_id)
           old_parent_issue.init_journal(User.current)
           old_parent_issue.current_journal.__send__(:add_attribute_detail, 'child_id', child_id, nil)
           old_parent_issue.save
@@ -2092,13 +2100,18 @@ class Issue < ApplicationRecord
 
     if new_parent_id.present?
       Issue.transaction do
-        if new_parent_issue = Issue.visible.lock.find_by_id(new_parent_id)
+        if new_parent_issue = find_visible_parent_issue_for_journal(new_parent_id)
           new_parent_issue.init_journal(User.current)
           new_parent_issue.current_journal.__send__(:add_attribute_detail, 'child_id', nil, child_id)
           new_parent_issue.save
         end
       end
     end
+  end
+
+  def find_visible_parent_issue_for_journal(parent_id)
+    visible_id = Issue.visible.where(:id => parent_id).select(:id)
+    Issue.where(:id => visible_id).lock.find_by_id(parent_id)
   end
 
   def add_auto_watcher

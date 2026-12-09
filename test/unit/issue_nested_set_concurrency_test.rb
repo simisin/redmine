@@ -117,7 +117,55 @@ class IssueNestedSetConcurrencyTest < ActiveSupport::TestCase
     end
   end
 
+  def test_parent_journal_lookup_locks_the_issue_without_locking_its_project
+    User.current = User.find(1)
+    issue = Issue.find(1)
+    assert_equal :available, row_lock_probe('projects', issue.project_id)
+    assert_equal :available, row_lock_probe('issues', issue.id)
+
+    Issue.transaction do
+      assert_equal issue.id, issue.send(:find_visible_parent_issue_for_journal, issue.id).id
+      assert_equal :available, row_lock_probe('projects', issue.project_id)
+      blocked = row_lock_probe('issues', issue.id)
+      if postgresql?
+        assert_kind_of PG::LockNotAvailable, blocked.cause
+      else
+        cause = blocked.cause
+        code = cause.respond_to?(:error_number) ? cause.error_number : cause.error_code
+        assert_includes [1205, 3572], code
+      end
+    end
+  ensure
+    User.current = nil
+  end
+
+  def test_parent_journal_lookup_respects_private_issue_visibility
+    private_parent = Issue.generate!(:project_id => 1, :author => User.find(2), :is_private => true)
+    User.current = User.find(3)
+
+    assert User.current.allowed_to?(:view_issues, private_parent.project)
+    assert_not Issue.visible.exists?(private_parent.id)
+    assert_nil private_parent.send(:find_visible_parent_issue_for_journal, private_parent.id)
+  ensure
+    User.current = nil
+  end
+
   private
+
+  def row_lock_probe(table, id)
+    Thread.new do
+      with_thread_connection do
+        begin
+          ActiveRecord::Base.transaction do
+            ActiveRecord::Base.connection.select_value("SELECT id FROM #{table} WHERE id = #{id} FOR UPDATE NOWAIT")
+            :available
+          end
+        rescue ActiveRecord::StatementInvalid => e
+          e
+        end
+      end
+    end.value
+  end
 
   def threaded(count, &block)
     with_settings :notified_events => [] do

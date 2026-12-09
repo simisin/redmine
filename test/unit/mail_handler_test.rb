@@ -161,6 +161,15 @@ class MailHandlerTest < ActiveSupport::TestCase
     assert_equal IssueStatus.find_by_name("Resolved"), issue.status
   end
 
+  def test_add_issue_rejected_when_the_kanban_status_is_full
+    occupied = Issue.where(:project_id => 2, :status_id => 1).count
+    IssueBoardLimit.create!(:project_id => 2, :issue_status_id => 1, :maximum_issues => occupied)
+
+    assert_no_difference 'Issue.count' do
+      assert_equal false, submit_email('ticket_on_given_project.eml')
+    end
+  end
+
   def test_add_issue_should_accept_is_private_attribute
     issue = submit_email('ticket_on_given_project.eml', :issue => {:is_private => '1'})
     assert issue.is_a?(Issue)
@@ -1005,6 +1014,22 @@ class MailHandlerTest < ActiveSupport::TestCase
     # keywords should be removed from the email body
     assert !journal.notes.match(/^Status:/i)
     assert !journal.notes.match(/^Start Date:/i)
+  end
+
+  def test_update_issue_rejected_when_the_kanban_status_is_full
+    resolved = IssueStatus.find_by_name('Resolved')
+    Issue.find(1).update_columns(:status_id => resolved.id)
+    IssueBoardLimit.create!(:project_id => 1, :issue_status_id => resolved.id, :maximum_issues => 1)
+    Watcher.where(:watchable_type => 'Issue', :watchable_id => 2, :user_id => 3).delete_all
+
+    assert_no_difference 'Watcher.count' do
+      assert_no_difference 'Journal.count' do
+        assert_equal false, submit_email('ticket_reply_with_status.eml', :allow_override => ['status']) do |raw|
+          raw.sub!(/^Subject:/, "Cc: <dlopper@somenet.foo>\nSubject:")
+        end
+      end
+    end
+    assert_equal 2, Issue.find(2).status_id
   end
 
   def test_update_issue_with_private_keyword_no
