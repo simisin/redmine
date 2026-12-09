@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 import httpx
 from git_host_ingress_gateway import (
+    CHANGE_REQUESTS,
     COLLECTION,
     CONNECTION,
     DELIVERY,
@@ -397,6 +398,7 @@ class PythonFrontController:
         if isinstance(path, bytes) and (
             COLLECTION.fullmatch(path)
             or CONNECTION.fullmatch(path)
+            or CHANGE_REQUESTS.fullmatch(path)
             or DELIVERY.fullmatch(path)
         ):
             if self.git_gateway is None:

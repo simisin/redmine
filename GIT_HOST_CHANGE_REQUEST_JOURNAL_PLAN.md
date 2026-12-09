@@ -42,3 +42,29 @@ The SQLite migration passed on a fresh test database. Initial focused Rails test
 ## Step 6: Rule update
 
 Added a durable rule to `MIGRATION.md`: future PR/MR work needs a bound provider fixture and wrong-repository test, must not store bodies or credentials, must keep event history append-only until ordered reconciliation is proven, and must preserve the gateway, API key, permission, and output bounds. This prevents a future event addition from silently weakening the authentication or state-ordering boundary.
+
+## Follow-up cycle after independent review
+
+### Step 1: Plan
+
+The direct-TLS gateway recognizes the new change-request list path, but `PythonFrontController` does not dispatch that path to the gateway. A deployed front controller would proxy the request as ordinary Rails traffic without its trusted TLS envelope, and the management action would return 503. Add the route to the front controller's gateway dispatch set and test both the configured-gateway path and the missing-gateway 503 response against the private Unix test backend. The change affects only `tools/python_front_controller.py`, `tests/test_python_front_controller.py`, and this plan. Repeat Python tests, syntax, route and public-path checks, diff review, and hosted CI.
+
+### Step 2: Plan review
+
+Iteration 2-1: Reusing the gateway's strict `CHANGE_REQUESTS` regex keeps the path policy identical and sends the route through the same private-socket and direct-TLS checks as existing management paths. A fake gateway in the front-controller test can prove dispatch without relying on a live key or network. No remaining plan findings; approved for implementation.
+
+### Step 3: Implementation
+
+Imported the gateway's `CHANGE_REQUESTS` matcher in `PythonFrontController` and added it to the direct gateway dispatch condition. Added a front-controller test that proves the path returns 503 when the gateway is absent and reaches the configured gateway without contacting the generic Rails backend.
+
+### Step 4: Verification
+
+The focused front-controller suite passed 26 tests. The full Python suite passed 112 tests. Both changed Python files compiled, the diff whitespace check passed, and the source path remains within the public repository allowlist. The original Rails and migration checks remain valid because this follow-up changes only Python gateway dispatch and its test. Hosted CI remains the merge gate.
+
+### Step 5: Code review
+
+Iteration 5-3: Reviewed the exact shared route matcher, the missing-gateway 503 behavior, the private-socket check, and the absence of ordinary Rails proxy fallback. No remaining local findings; the independent reviewer will recheck the final commit.
+
+### Step 6: Rule update
+
+When a new route is added to the signed Git-host gateway, also route it through `PythonFrontController` and test both configured and absent gateway cases. A gateway-only test does not establish the deployed front-controller path.
