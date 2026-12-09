@@ -57,6 +57,22 @@ Engineering rule for later PR/MR work: add a provider event only with a reposito
 
 The observation endpoint is a read-only, timestamp-ordered view of this append-only journal. It never updates a materialized state row. Equal-time disagreements and comparison overflows return no selected state, and every response is marked non-authoritative. Provider API reads with separately managed credentials and freshness checks are required before claiming the actual current PR/MR state; no webhook-only ordering heuristic can establish that no event was missed.
 
+An operator-only readback command can now compare one known pull or merge request with the provider's current API response. It requires a sync-enabled, active, unique, reference-only repository binding, a private operator binding file, a separate private read-only API token file, and an explicit `--fetch` flag. It makes exactly one GET to the configured provider API, verifies the returned stable repository identity and request number, and returns the point-in-time provider state and its difference from the signed event journal. It does not write Redmine state, discover requests absent from the journal, schedule polling, or repair missed deliveries. A `same` comparison only means the selected fields agree at that read; the journal observation remains non-authoritative. Azure DevOps omits PR URL comparison when the API does not supply `_links.web.href`.
+
+Provision both files as regular 0600 files under an owner-only directory with no symlinked path components, and run the command as that non-root owner. Use a provider token limited to repository or pull-request read access; webhook signing secrets are not API credentials. Example for a GitHub connection (replace the example IDs and paths with the exact existing connection binding):
+
+```json
+{"version":1,"connection_id":41,"project_id":5,"provider":"github","provider_instance":"github.com","external_repository_id":"12345","repository_path":"example/sync","token_file":"/private/redmine-git-readback/token"}
+```
+
+For Azure DevOps, additionally set `external_project_id` to the lower-case project GUID; `repository_path` is `organization/project/repository`. GitLab `provider_instance` is a lower-case DNS hostname, with HTTPS on port 443 only. If a repository path changes, update the operator binding before readback. The command rejects private or mixed DNS answers, non-canonical host paths, redirects, proxy routing, non-JSON or oversized responses, and mismatched response identities. It does not follow provider-supplied links.
+
+Maintainer rule for later provider API work: keep API tokens separate from webhook signing secrets, match operator configuration against the immutable Redmine binding before DNS, construct fixed provider endpoints rather than requesting webhook or response URLs, and verify stable repository and project identities again in every response. Pin a public DNS answer while preserving the original hostname for TLS verification. Load only compiled system CA locations so inherited `SSL_CERT_FILE`, `SSL_CERT_DIR`, and `SSLKEYLOGFILE` cannot change trust or create key logs. Treat each result as a point-in-time read; a persistent or scheduled synchronization design needs its own freshness, authorization, idempotence, and missed-request discovery review before it can claim ongoing current state.
+
+```sh
+python3 tools/git_host_change_request_readback.py --config /private/redmine-git-readback/binding.json --connection-id 41 --number 7 --fetch
+```
+
 Engineering rule for subsequent reconciliation work: preserve `authoritative: false` until each provider has an authenticated readback and a defined stale-result policy. Test delayed signed deliveries, equal-time disagreements, and semantically identical snapshots with distinct signed bodies and delivery IDs; some providers deduplicate byte-identical bodies despite different event headers. Keep the observation endpoint read-only and within the existing direct-TLS gateway and project permission boundary.
 
 Engineering rule for concurrent schema work: reserve unique migration versions across queued branches before integration. Validate a renamed pre-merge migration with a clean test database and without an ignored generated `db/schema.rb`, which may preload an index and old version. Never renumber a published migration; use a new corrective migration for an installed release.
