@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 DELIVERY = re.compile(rb"\A/projects/[a-z0-9][a-z0-9_-]{0,99}/git_host_connections/[0-9a-f]{48}/deliveries\Z")
 COLLECTION = re.compile(rb"\A/projects/[a-z0-9][a-z0-9_-]{0,99}/git_host_connections\Z")
 CONNECTION = re.compile(rb"\A/projects/[a-z0-9][a-z0-9_-]{0,99}/git_host_connections/[0-9]{1,20}\Z")
+CHANGE_REQUESTS = re.compile(rb"\A/projects/[a-z0-9][a-z0-9_-]{0,99}/git_host_connections/[0-9]{1,20}/change_requests\Z")
 HEADER_NAME = re.compile(rb"\A[a-z0-9-]+\Z", re.IGNORECASE)
 PUBLIC_HOST = re.compile(r"\A[a-z0-9.-]+(?::[0-9]{1,5})?\Z", re.IGNORECASE)
 MAX_HEADERS = 64
@@ -184,6 +185,8 @@ class GitHostIngressGateway:
         if method == "POST" and COLLECTION.fullmatch(raw_path):
             return MAX_MANAGEMENT_BODY
         if method == "GET" and COLLECTION.fullmatch(raw_path):
+            return 0
+        if method == "GET" and CHANGE_REQUESTS.fullmatch(raw_path):
             return 0
         if method == "DELETE" and CONNECTION.fullmatch(raw_path):
             return 0

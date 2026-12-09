@@ -17,6 +17,7 @@ class GitHostConnection < ApplicationRecord
   belongs_to :project
   belongs_to :repository, optional: true
   has_many :deliveries, class_name: 'GitHostDelivery', dependent: :delete_all
+  has_many :change_request_events, class_name: 'GitHostChangeRequestEvent', dependent: :delete_all
 
   before_validation :assign_public_id, on: :create
   before_create :lock_repository_for_sync, if: :sync_enabled?

@@ -21,6 +21,7 @@ from git_host_ingress_gateway import GitHostIngressGateway, read_private_key
 HOST = b"redmine.example.test"
 COLLECTION = b"/projects/ecookbook/git_host_connections"
 DELIVERY = COLLECTION + b"/" + b"a" * 48 + b"/deliveries"
+CHANGE_REQUESTS = COLLECTION + b"/42/change_requests"
 
 
 class GitHostIngressGatewayTest(unittest.IsolatedAsyncioTestCase):
@@ -129,6 +130,19 @@ class GitHostIngressGatewayTest(unittest.IsolatedAsyncioTestCase):
     async def test_rejects_management_body_over_eight_kib_and_queries(self):
         self.assertEqual(413, await self.request(path=COLLECTION, chunks=[b"x" * 8193], headers=[(b"host", HOST), (b"x-redmine-api-key", b"key")]))
         self.assertEqual(400, await self.request(path=COLLECTION, query=b"key=leak"))
+        self.assertEqual([], self.forwarded)
+
+    async def test_change_request_listing_requires_api_key_and_no_query_or_body(self):
+        headers = [(b"host", HOST), (b"x-redmine-api-key", b"example-key")]
+        self.assertEqual(202, await self.request(method="GET", path=CHANGE_REQUESTS, headers=headers))
+        self.assertEqual(("GET", CHANGE_REQUESTS.decode(), b""), self.forwarded[0][:3])
+        self.assertEqual("application/json", self.forwarded[0][3]["Accept"])
+
+        self.forwarded.clear()
+        self.assertEqual(401, await self.request(method="GET", path=CHANGE_REQUESTS))
+        self.assertEqual(400, await self.request(method="GET", path=CHANGE_REQUESTS, headers=headers, query=b"key=leak"))
+        self.assertEqual(413, await self.request(method="GET", path=CHANGE_REQUESTS, headers=headers, chunks=[b"x"]))
+        self.assertEqual(404, await self.request(method="GET", path=COLLECTION + b"/../42/change_requests", headers=headers))
         self.assertEqual([], self.forwarded)
 
     def test_private_key_file_rejects_world_access(self):

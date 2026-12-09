@@ -67,6 +67,74 @@ class GitHostConnectionsControllerTest < Redmine::ControllerTest
     assert_not_includes response.body, 'synthetic-secret-value'
   end
 
+  def test_project_manager_lists_bounded_change_request_events_without_secret
+    connection = sync_connection_for_change_requests
+    101.times do |number|
+      delivery = connection.deliveries.create!(
+        delivery_id: "change-request-#{number}", body_sha256: Digest::SHA256.hexdigest(number.to_s),
+        replay_key: "id:#{Digest::SHA256.hexdigest(number.to_s)}", received_at: Time.current
+      )
+      connection.change_request_events.create!(
+        git_host_delivery: delivery, number: number + 1, title: "Change #{number}", state: 'open',
+        action: 'updated', url: "https://github.com/example/sync/pull/#{number + 1}", event_at: Time.current
+      )
+    end
+
+    get :change_requests, params: {project_id: @project.identifier, id: connection.id}, format: :json
+    assert_response :success
+    rows = JSON.parse(response.body)
+    assert_equal 100, rows.size
+    assert_equal 101, rows.first['number']
+    assert_equal 2, rows.last['number']
+    assert_equal 'Change 100', rows.first['title']
+    assert_not_includes response.body, 'synthetic-secret-value'
+    assert_not rows.first.key?('body_sha256')
+
+    @request.headers['X-Redmine-API-Key'] = User.find_by_login('dlopper').api_key
+    get :change_requests, params: {project_id: @project.identifier, id: connection.id}, format: :json
+    assert_response :forbidden
+
+    @request.headers['X-Redmine-API-Key'] = nil
+    get :change_requests, params: {project_id: @project.identifier, id: connection.id}, format: :json
+    assert_response :unauthorized
+  end
+
+  def test_change_request_listing_rejects_unbound_and_cross_project_connections
+    receipt_only = GitHostConnection.new(project: @project, provider: 'github')
+    receipt_only.secret = 'synthetic-secret-value'
+    receipt_only.save!
+
+    get :change_requests, params: {project_id: @project.identifier, id: receipt_only.id}, format: :json
+    assert_response :not_found
+
+    other = sync_connection_for_change_requests(project: Project.find('subproject1'))
+    get :change_requests, params: {project_id: @project.identifier, id: other.id}, format: :json
+    assert_response :not_found
+
+    @request.env[Redmine::GitHost::Ingress::TLS_VERIFIED_KEY] = false
+    get :change_requests, params: {project_id: @project.identifier, id: other.id}, format: :json
+    assert_response :service_unavailable
+  end
+
+  def test_revoking_sync_connection_cascades_change_request_events
+    connection = sync_connection_for_change_requests
+    delivery = connection.deliveries.create!(
+      delivery_id: 'change-request-one', body_sha256: 'a' * 64,
+      replay_key: 'body:' + 'a' * 64, received_at: Time.current
+    )
+    event = connection.change_request_events.create!(
+      git_host_delivery: delivery, number: 1, title: 'A change', state: 'open',
+      action: 'opened', url: 'https://github.com/example/sync/pull/1', event_at: Time.current
+    )
+    @request.headers['X-Redmine-API-Key'] = User.find_by_login('admin').api_key
+
+    delete :destroy, params: {project_id: @project.identifier, id: connection.id}, format: :json
+    assert_response :no_content
+    assert_not GitHostConnection.exists?(connection.id)
+    assert_not GitHostDelivery.exists?(delivery.id)
+    assert_not GitHostChangeRequestEvent.exists?(event.id)
+  end
+
   def test_administrator_can_bind_gitlab_project_without_exposing_signing_token
     repository = Repository::Git.create!(project: @project, identifier: 'gitlab-managed-sync', url: '/tmp/gitlab-managed-sync.git')
     @request.headers['X-Redmine-API-Key'] = User.find_by_login('admin').api_key
@@ -207,5 +275,18 @@ class GitHostConnectionsControllerTest < Redmine::ControllerTest
     delete :destroy, params: {project_id: @project.identifier, id: connection.id}, format: :json
     assert_response :not_found
     assert GitHostConnection.exists?(connection.id)
+  end
+
+  private
+
+  def sync_connection_for_change_requests(project: @project)
+    repository = Repository::Git.create!(project: project, identifier: 'change-request-sync', url: '/tmp/change-request-sync.git')
+    connection = GitHostConnection.new(
+      project: project, provider: 'github', repository: repository,
+      external_repository_id: '12345', provider_instance: 'github.com', sync_enabled: true
+    )
+    connection.secret = 'synthetic-secret-value'
+    Redmine::GitHost::RepositoryLock.with_lock(repository.id) { connection.save! }
+    connection
   end
 end

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 class GitHostConnectionsController < ApplicationController
-  accept_api_auth :index, :create, :destroy
+  accept_api_auth :index, :create, :change_requests, :destroy
 
   before_action :require_trusted_tls
   before_action :require_header_api_key
@@ -16,6 +16,19 @@ class GitHostConnectionsController < ApplicationController
   def index
     connections = GitHostConnection.where(project_id: @project.id).order(:id)
     render json: connections.map { |connection| connection_payload(connection) }
+  end
+
+  def change_requests
+    connection = GitHostConnection.where(project_id: @project.id, sync_enabled: true).find_by(id: params[:id])
+    return render_404 unless connection
+
+    events = connection.change_request_events.order(id: :desc).limit(100)
+    render json: events.map { |event|
+      {
+        id: event.id, number: event.number, title: event.title, state: event.state,
+        action: event.action, url: event.url, event_at: event.event_at.iso8601
+      }
+    }
   end
 
   def create
