@@ -152,7 +152,7 @@ class Redmine::GitHost::ChangeRequestIngressTest < ActiveSupport::TestCase
       recent_body, recent_headers = observation_fixture(provider, 'latest', '2026-12-10T04:00:00Z', :updated)
       old_body, old_headers = observation_fixture(provider, 'old', '2026-12-10T01:00:00Z', :created)
       same_body, same_headers = observation_fixture(provider, 'latest', '2026-12-10T04:00:00Z', :created)
-      conflict_body, conflict_headers = observation_fixture(provider, 'LATEST', '2026-12-10T04:00:00Z', :updated)
+      conflict_body, conflict_headers = observation_fixture(provider, 'conflict', '2026-12-10T04:00:00Z', :updated)
 
       assert_equal 202, deliver(connection, recent_body, recent_headers).first, provider
       assert_equal 202, deliver(connection, old_body, old_headers).first, provider
