@@ -14,12 +14,14 @@ module Redmine
       CONNECTIONS_PATH = %r{\A/projects/[^/]+/git_host_connections\z}
       CONNECTION_PATH = %r{\A/projects/[^/]+/git_host_connections/[0-9]+\z}
       CHANGE_REQUESTS_PATH = %r{\A/projects/[^/]+/git_host_connections/[0-9]+/change_requests\z}
+      CHANGE_REQUEST_OBSERVATION_PATH = %r{\A/projects/[^/]+/git_host_connections/[0-9]+/change_requests/[1-9][0-9]{0,18}/observation\z}
 
       def self.limit_for(method, path)
         return MAX_BODY_BYTES if method == 'POST' && path.match?(RECEIPT_PATH)
         return MAX_MANAGEMENT_BODY_BYTES if method == 'POST' && path.match?(CONNECTIONS_PATH)
         return 0 if method == 'GET' && path.match?(CONNECTIONS_PATH)
         return 0 if method == 'GET' && path.match?(CHANGE_REQUESTS_PATH)
+        return 0 if method == 'GET' && path.match?(CHANGE_REQUEST_OBSERVATION_PATH)
         return 0 if method == 'DELETE' && path.match?(CONNECTION_PATH)
 
         nil
