@@ -12,7 +12,7 @@ import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 from git_host_ingress_gateway import (
@@ -22,6 +22,11 @@ from git_host_ingress_gateway import (
     GitHostIngressGateway,
     read_private_key,
     require_private_file,
+)
+from python_issue_route import (
+    MAX_ISSUE_JSON_BYTES,
+    IssueRouteUnavailable,
+    issue_json_with_oracle,
 )
 from python_project_route import (
     MAX_PROJECT_JSON_BYTES,
@@ -34,6 +39,7 @@ from websockets.exceptions import ConnectionClosed, WebSocketException
 HEADER_NAME = re.compile(rb"\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 PUBLIC_HOST = re.compile(r"\A[a-z0-9.-]+(?::[0-9]{1,5})?\Z", re.IGNORECASE)
 PROJECT_JSON_PATH = re.compile(rb"\A/projects/([1-9][0-9]{0,18})\.json\Z")
+ISSUE_JSON_PATH = re.compile(rb"\A/issues/([1-9][0-9]{0,18})\.json\Z")
 HOP_HEADERS = {
     b"connection",
     b"proxy-connection",
@@ -60,9 +66,9 @@ MAX_HEADER_VALUE = 16 * 1024
 MAX_HEADER_TOTAL = 64 * 1024
 MAX_TARGET_BYTES = 16 * 1024
 SOCKET_WAIT_SECONDS = 5
-PROJECT_READ_SECONDS = 0.2
-PROJECT_MIN_READ_SECONDS = 0.01
-PROJECT_SEND_RESERVE_SECONDS = 0.1
+SCALAR_READ_SECONDS = 0.2
+SCALAR_MIN_READ_SECONDS = 0.01
+SCALAR_SEND_RESERVE_SECONDS = 0.1
 
 
 def valid_public_host(value: str) -> bool:
@@ -87,6 +93,15 @@ class ProxyClientError(Exception):
 
 class ProxyUpstreamError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class JSONCandidate:
+    kind: str
+    record_id: int
+    database: Path
+    max_bytes: int
+    render: Callable[[Path, int, bytes], bytes]
 
 
 @dataclass(frozen=True)
@@ -151,6 +166,7 @@ class PythonFrontController:
         limits: ProxyLimits | None = None,
         git_gateway: GitHostIngressGateway | None = None,
         project_database: Path | None = None,
+        issue_database: Path | None = None,
     ) -> None:
         if not puma_socket.is_absolute():
             raise ValueError("Puma socket path must be absolute")
@@ -158,12 +174,16 @@ class PythonFrontController:
             raise ValueError("Public host is invalid")
         if project_database is not None and not project_database.is_absolute():
             raise ValueError("Project SQLite database path must be absolute")
+        if issue_database is not None and not issue_database.is_absolute():
+            raise ValueError("Issue SQLite database path must be absolute")
         self.puma_socket = puma_socket
         self.public_host = public_host.lower().encode("ascii")
         self.limits = limits or ProxyLimits()
         self.git_gateway = git_gateway
         self.project_database = project_database
+        self.issue_database = issue_database
         self.project_promotions = 0
+        self.issue_promotions = 0
         self._http_slots = asyncio.Semaphore(self.limits.http_connections)
         self._websocket_slots = asyncio.Semaphore(self.limits.websocket_connections)
 
@@ -482,7 +502,7 @@ class PythonFrontController:
                             or int(content_length) > self.limits.response_bytes
                         ):
                             raise ProxyUpstreamError
-                        candidate_id = self._project_candidate_id(
+                        candidate = self._json_candidate(
                             method,
                             target,
                             first_chunk,
@@ -491,42 +511,46 @@ class PythonFrontController:
                             response_headers,
                         )
                         candidate_chunks: list[bytes] = []
-                        promoted_project = False
+                        promoted_kind = None
                         response_chunks = response.aiter_raw(
-                            chunk_size=16 * 1024 if candidate_id is not None else None
+                            chunk_size=16 * 1024 if candidate is not None else None
                         )
-                        if candidate_id is not None:
+                        if candidate is not None:
                             candidate_size = 0
                             async for chunk in response_chunks:
                                 candidate_chunks.append(chunk)
                                 candidate_size += len(chunk)
-                                if candidate_size > MAX_PROJECT_JSON_BYTES:
+                                if candidate_size > candidate.max_bytes:
                                     break
                             else:
                                 original = b"".join(candidate_chunks)
                                 read_budget = min(
-                                    PROJECT_READ_SECONDS,
+                                    SCALAR_READ_SECONDS,
                                     response_deadline
                                     - asyncio.get_running_loop().time()
-                                    - PROJECT_SEND_RESERVE_SECONDS,
+                                    - SCALAR_SEND_RESERVE_SECONDS,
                                 )
-                                if read_budget >= PROJECT_MIN_READ_SECONDS:
+                                if read_budget >= SCALAR_MIN_READ_SECONDS:
                                     try:
-                                        candidate = await asyncio.wait_for(
+                                        rendered = await asyncio.wait_for(
                                             asyncio.to_thread(
-                                                project_json_with_oracle,
-                                                self.project_database,
-                                                candidate_id,
+                                                candidate.render,
+                                                candidate.database,
+                                                candidate.record_id,
                                                 original,
                                             ),
                                             timeout=read_budget,
                                         )
-                                    except (ProjectRouteUnavailable, TimeoutError):
+                                    except (
+                                        ProjectRouteUnavailable,
+                                        IssueRouteUnavailable,
+                                        TimeoutError,
+                                    ):
                                         pass
                                     else:
-                                        if candidate == original:
-                                            candidate_chunks = [candidate]
-                                            promoted_project = True
+                                        if rendered == original:
+                                            candidate_chunks = [rendered]
+                                            promoted_kind = candidate.kind
                         await send(
                             {
                                 "type": "http.response.start",
@@ -565,8 +589,10 @@ class PythonFrontController:
                                 "more_body": False,
                             }
                         )
-                        if promoted_project:
+                        if promoted_kind == "project":
                             self.project_promotions += 1
+                        elif promoted_kind == "issue":
+                            self.issue_promotions += 1
                     finally:
                         await response.aclose()
         except ProxyClientError as exc:
@@ -579,7 +605,7 @@ class PythonFrontController:
             if acquired:
                 self._http_slots.release()
 
-    def _project_candidate_id(
+    def _json_candidate(
         self,
         method: str,
         target: bytes,
@@ -587,17 +613,38 @@ class PythonFrontController:
         more: bool,
         status: int,
         headers: list[tuple[bytes, bytes]],
-    ) -> int | None:
+    ) -> JSONCandidate | None:
         if (
-            self.project_database is None
-            or method != "GET"
+            method != "GET"
             or first_chunk
             or more
             or status != 200
         ):
             return None
-        match = PROJECT_JSON_PATH.fullmatch(target)
-        if match is None:
+        candidate = None
+        for kind, pattern, database, max_bytes, render in (
+            (
+                "project",
+                PROJECT_JSON_PATH,
+                self.project_database,
+                MAX_PROJECT_JSON_BYTES,
+                project_json_with_oracle,
+            ),
+            (
+                "issue",
+                ISSUE_JSON_PATH,
+                self.issue_database,
+                MAX_ISSUE_JSON_BYTES,
+                issue_json_with_oracle,
+            ),
+        ):
+            match = pattern.fullmatch(target)
+            if database is not None and match is not None:
+                candidate = JSONCandidate(
+                    kind, int(match.group(1)), database, max_bytes, render
+                )
+                break
+        if candidate is None:
             return None
         values = [value for name, value in headers if name == b"content-type"]
         if (
@@ -607,12 +654,12 @@ class PythonFrontController:
                 name in {b"content-encoding", b"content-range"} for name, _ in headers
             )
             or any(
-                name == b"content-length" and int(value) > MAX_PROJECT_JSON_BYTES
+                name == b"content-length" and int(value) > candidate.max_bytes
                 for name, value in headers
             )
         ):
             return None
-        return int(match.group(1))
+        return candidate
 
     def _upstream_timeout(self) -> httpx.Timeout:
         return httpx.Timeout(
@@ -876,6 +923,11 @@ def main() -> None:
         project_database=(
             Path(os.environ["REDMINE_PYTHON_FRONT_PROJECT_SQLITE_DB"])
             if os.environ.get("REDMINE_PYTHON_FRONT_PROJECT_SQLITE_DB")
+            else None
+        ),
+        issue_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_ISSUE_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_ISSUE_SQLITE_DB")
             else None
         ),
     )
