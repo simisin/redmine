@@ -114,3 +114,33 @@ The prior PostgreSQL 17 and MySQL 8.4 targeted concurrency evidence applies to t
 ### Step 6: Rule update
 
 Maintainer rule: after a prerequisite public PR merges, rebase only the reviewed feature commits, compare their production files with the reviewed source, and inspect overlapping files from both sides for retained tests and operator guidance. Repeat focused tests on a disposable database and restore ignored local configuration before delivery. Treat adapter-specific concurrency checks on the final main as a merge gate even when the replayed source is unchanged. This rule is kept in the English root plan because public `docs/` and `CLAUDE.md` paths are prohibited.
+
+## Public delivery integration after the issue-status merge
+
+### Step 1: Plan
+
+Move only the three reviewed WIP commits from `c507107` onto the issue-status squash commit `ecc8d81`. Preserve the new issue-status candidate, Git-host journal, CSV regression, and WIP enforcement. Resolve a README overlap by including both the issue-status status and bounded ordinary-save WIP behavior. Check that migration `20261210050000` remains unique. Re-run focused WIP and issue-status tests, lint, path and secret guards, then review and deliver through a required-check PR.
+
+### Step 2: Plan review
+
+- 2-1: Compared the three WIP commits with the issue-status paths. README is the only expected textual overlap; the Python candidate does not change WIP production code or migration order. The README must retain the issue-status route and replace only the obsolete advisory-WIP claim. No remaining plan findings; approved for replay.
+
+### Step 3: Implementation
+
+Rebased the three WIP commits onto `ecc8d81` as `9be2b33`, `a27b465`, and `1bac749`. The first commit conflicted in the README status paragraph; the resolution retained the Python issue-status candidate and described ordinary-save WIP enforcement with direct-SQL and unverified-plugin limits. The remaining two commits applied without conflict.
+
+### Step 4: Verification
+
+- The first focused test invocation stopped because the disposable SQLite database had not yet applied the already-merged `20261210040000` Git-host journal migration. Applied that migration, then reran the focused suite successfully: 35 runs, 131 assertions, zero failures/errors, and two documented SQLite row-lock skips. Mail handler tests passed 117 runs and 580 assertions with zero failures/errors/skips.
+- `schema_migrations` contains both `20261210040000` and the WIP `20261210050000` migration. The three-column `index_issues_on_project_status_id_for_wip` exists. A first index probe accidentally specified two columns and returned false; the corrected three-column probe returned true.
+- The rebased WIP production code, migration, and focused test files are byte-identical to the previously reviewed `121f048` head. The README retains the issue-status candidate and correctly bounds ordinary-save WIP enforcement. The public tracked-path guard, base-to-head whitespace check, and redacted Gitleaks scan of 13 changed files passed with zero findings.
+
+Hosted Ruby/database CI on the final PR remains the merge gate.
+
+### Step 5: Code review
+
+- 5-1: An independent read-only reviewer checked the final README resolution, WIP source/test byte identity against `121f048`, Git-host and WIP migration order, unchanged issue-status files, plan accuracy, and diff whitespace. No actionable findings remained. The reviewer did not rerun tests; Step 4 contains the executed evidence.
+
+### Step 6: Rule update
+
+Maintainer rule: when a new Python candidate changes the README status paragraph before a WIP feature lands, resolve the paragraph by retaining both factual changes and the limits of each. Apply any newly merged migrations to the disposable test database before integration tests, and verify the exact index column list rather than only its name. Compare rebased production files with the reviewed source, then repeat focused tests and the public source guards before delivery. This English root plan holds the rule because public `docs/` and `CLAUDE.md` are prohibited.
