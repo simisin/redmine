@@ -25,3 +25,29 @@ Iteration 5-1: Reviewed the auto-merged front controller, gateway dispatch order
 ## Step 6: Rule update
 
 When adding a Python shadow candidate over a Git-host gateway change, keep signed management paths in the gateway dispatch block and verify them alongside the candidate's full Rails-oracle fallback. An auto-merged front controller still needs the complete Python suite and real Rails differential checks.
+
+## Public delivery after journal merge
+
+### Step 1: Plan
+
+After PR #7 merged as `c507107`, replay only the issue-status candidate and its integration plan onto that public main. Preserve the merged signed four-host journal and trusted change-request gateway dispatch. Check the exact diff, isolated Rails and Python behavior, public paths, changed-file leaks, and hosted required checks before English PR and squash merge.
+
+### Step 2: Plan review
+
+Iteration 2-1: The prior candidate branch was based on the journal's unsquashed `c8443bc` head, so rebasing all branch history would duplicate PR #7. Use `git rebase --onto c507107 c8443bc` to replay only the two status commits. Review the resulting merge base and ten-file path list before testing. No remaining plan findings.
+
+### Step 3: Implementation
+
+Rebased the two candidate commits onto `c507107` without conflict. The resulting branch contains only the status candidate's nine implementation/documentation files and this integration plan. The merged journal source remains in the base, and no Git-host gateway code was altered by this rebase.
+
+### Step 4: Verification
+
+The real Rails project, issue, issue-status candidate, and core status API tests passed 11 runs and 40 assertions with no failures, errors, or skips. The full Python suite passed 128 tests. RuboCop inspected the changed Ruby test with zero offenses, changed Python files compiled, the public-path guard and diff whitespace check passed, and Gitleaks found zero leaks in the ten changed public files. The branch merge base equals `c507107`. The hosted matrix remains the merge gate.
+
+### Step 5: Code review
+
+Iteration 5-1: An independent reviewer examined the final ten-file diff, Rails-first authorization and byte-identical fallback, SQLite ownership and size guards, and the preserved signed Git-host dispatch ordering. No findings remain. The candidate still does not own a business route or certify plugins and non-SQLite databases.
+
+### Step 6: Rule update
+
+When a prerequisite feature merges by squash, rebase only the dependent commits from the old feature head, then verify the exact path list and test both the new gateway dispatch and the Rails-oracle candidate. Preserve the route as Ruby-owned until its authorization, side effects, databases, and unchanged plugins are independently equivalent. Record this rule here because `docs/` and `CLAUDE.md` are prohibited in the public repository.
