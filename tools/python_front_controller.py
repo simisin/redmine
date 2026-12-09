@@ -41,6 +41,11 @@ from python_project_route import (
     ProjectRouteUnavailable,
     project_json_with_oracle,
 )
+from python_trackers_route import (
+    MAX_TRACKERS_JSON_BYTES,
+    TrackersRouteUnavailable,
+    trackers_json_with_oracle,
+)
 from websockets.asyncio.client import unix_connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
@@ -49,6 +54,7 @@ PUBLIC_HOST = re.compile(r"\A[a-z0-9.-]+(?::[0-9]{1,5})?\Z", re.IGNORECASE)
 PROJECT_JSON_PATH = re.compile(rb"\A/projects/([1-9][0-9]{0,18})\.json\Z")
 ISSUE_JSON_PATH = re.compile(rb"\A/issues/([1-9][0-9]{0,18})\.json\Z")
 ISSUE_STATUSES_JSON_PATH = b"/issue_statuses.json"
+TRACKERS_JSON_PATH = b"/trackers.json"
 HOP_HEADERS = {
     b"connection",
     b"proxy-connection",
@@ -175,6 +181,7 @@ class PythonFrontController:
         project_database: Path | None = None,
         issue_database: Path | None = None,
         issue_status_database: Path | None = None,
+        trackers_database: Path | None = None,
     ) -> None:
         if not puma_socket.is_absolute():
             raise ValueError("Puma socket path must be absolute")
@@ -186,6 +193,8 @@ class PythonFrontController:
             raise ValueError("Issue SQLite database path must be absolute")
         if issue_status_database is not None and not issue_status_database.is_absolute():
             raise ValueError("Issue status SQLite database path must be absolute")
+        if trackers_database is not None and not trackers_database.is_absolute():
+            raise ValueError("Trackers SQLite database path must be absolute")
         self.puma_socket = puma_socket
         self.public_host = public_host.lower().encode("ascii")
         self.limits = limits or ProxyLimits()
@@ -193,9 +202,11 @@ class PythonFrontController:
         self.project_database = project_database
         self.issue_database = issue_database
         self.issue_status_database = issue_status_database
+        self.trackers_database = trackers_database
         self.project_promotions = 0
         self.issue_promotions = 0
         self.issue_status_promotions = 0
+        self.trackers_promotions = 0
         self._http_slots = asyncio.Semaphore(self.limits.http_connections)
         self._websocket_slots = asyncio.Semaphore(self.limits.websocket_connections)
 
@@ -557,6 +568,7 @@ class PythonFrontController:
                                         ProjectRouteUnavailable,
                                         IssueRouteUnavailable,
                                         IssueStatusRouteUnavailable,
+                                        TrackersRouteUnavailable,
                                         TimeoutError,
                                     ):
                                         pass
@@ -608,6 +620,8 @@ class PythonFrontController:
                             self.issue_promotions += 1
                         elif promoted_kind == "issue_status":
                             self.issue_status_promotions += 1
+                        elif promoted_kind == "trackers":
+                            self.trackers_promotions += 1
                     finally:
                         await response.aclose()
         except ProxyClientError as exc:
@@ -668,6 +682,16 @@ class PythonFrontController:
                 "issue_status",
                 MAX_ISSUE_STATUS_JSON_BYTES,
                 partial(issue_status_json_with_oracle, self.issue_status_database),
+            )
+        if (
+            candidate is None
+            and self.trackers_database is not None
+            and target == TRACKERS_JSON_PATH
+        ):
+            candidate = JSONCandidate(
+                "trackers",
+                MAX_TRACKERS_JSON_BYTES,
+                partial(trackers_json_with_oracle, self.trackers_database),
             )
         if candidate is None:
             return None
@@ -958,6 +982,11 @@ def main() -> None:
         issue_status_database=(
             Path(os.environ["REDMINE_PYTHON_FRONT_ISSUE_STATUS_SQLITE_DB"])
             if os.environ.get("REDMINE_PYTHON_FRONT_ISSUE_STATUS_SQLITE_DB")
+            else None
+        ),
+        trackers_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_TRACKERS_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_TRACKERS_SQLITE_DB")
             else None
         ),
     )
