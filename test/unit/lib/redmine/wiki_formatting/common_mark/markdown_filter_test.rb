@@ -56,6 +56,18 @@ if Object.const_defined?(:Commonmarker)
       assert_equal expected, filter(input)
     end
 
+    def test_should_not_double_escape_disallowed_tags_in_image_alt_text
+      input = 'A ![<script>ok</script>](http://example.com) B'
+      expected = '<p>A <img src="http://example.com" alt="&lt;script&gt;ok&lt;/script&gt;" /> B</p>'
+      assert_equal expected, filter(input)
+    end
+
+    def test_should_not_double_escape_disallowed_tags_nested_in_image_alt_text
+      input = '[![*<script>ok</script>*](http://example.com)](http://example.net)'
+      expected = '<p><a href="http://example.net"><img src="http://example.com" alt="&lt;script&gt;ok&lt;/script&gt;" /></a></p>'
+      assert_equal expected, filter(input)
+    end
+
     def test_should_preserve_nested_tags_in_inline_comments_and_attributes
       assert_equal '<p>A <!-- <script> --> B</p>', filter('A <!-- <script> --> B')
       assert_equal '<p>A <a title="<script>">B</a></p>', filter('A <a title="<script>">B</a>')

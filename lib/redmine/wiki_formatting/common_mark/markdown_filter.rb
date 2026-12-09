@@ -47,6 +47,7 @@ module Redmine
               document = Commonmarker.parse(@text, options: options)
               document.walk do |node|
                 next unless [:html_inline, :html_block].include?(node.type)
+                next if inside_image?(node)
 
                 if node.type == :html_inline
                   match = DISALLOWED_RAW_HTML_TAGS.match(node.literal)
@@ -71,6 +72,16 @@ module Redmine
         end
 
         private
+
+        def inside_image?(node)
+          ancestor = node.parent
+          while ancestor
+            return true if ancestor.type == :image
+
+            ancestor = ancestor.parent
+          end
+          false
+        end
 
         def extensions
           context.fetch :commonmarker_extensions, {}
