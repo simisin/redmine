@@ -42,3 +42,29 @@ Iteration 5-2: reviewed the complete code and documentation diff for Rails-first
 ## Step 6 — Rule update
 
 Maintainer rule: a future Python scalar candidate must run only after the authorized Rails response, use guarded read-only data, preserve Rails-owned and plugin fields, compare the complete candidate bytes with Rails before sending, and retain the Rails fallback on every mismatch or error. Keep issue candidate field lists aligned with the existing shadow projection and do not mark a route Python-owned while Rails still performs authorization or response generation. This rule is recorded here and in `PYTHON_FRONT_CONTROLLER.md` and `ROUTE_INVENTORY.md` because the private `docs/` and `CLAUDE.md` paths cannot be published.
+
+## Follow-up Step 1 — Real Rails differential test plan
+
+An independent review found that synthetic SQLite and Unix-socket tests alone do not prove the candidate can reproduce actual Rails issue API bytes. Add `test/integration/api_test/python_issue_route_test.rb` using the committed disposable SQLite test database and real `GET /issues/:id.json` responses, following the existing project route integration test. Verify a public issue, an admin-authorized private issue, and an anonymous private-issue denial. Run Python in a separate process only after a successful Rails response, with a bounded source reader and a minimal environment. Do not print response bodies or private issue values on failure. Keep the existing shadow test and Rails authorization unchanged.
+
+The Rails test must disable transactional tests so the separate Python SQLite connection sees committed fixtures. It must skip the SQLite-specific candidate on PostgreSQL and MySQL while leaving those adapters' existing shadow tests intact. Run the new Rails test where compatible Ruby and native dependencies are available; if local dependencies are unavailable, require hosted CI before merge. Re-run focused and complete Python tests, source guard, diff validation, and changed-file secret scan. The release still requires plugin-specific and deployment-specific differential evidence.
+
+## Follow-up Step 2 — Plan review
+
+Iteration 2-1: independent review identified missing real Rails API evidence. The plan now adds a separate committed SQLite integration test modeled on the existing project route test, with explicit public, authorized-private, and denied-private cases. Re-reviewed transaction visibility, adapter skips, log privacy, and scope; no plan findings remain.
+
+## Follow-up Step 3 — Implementation
+
+Added a Rails API integration test that compares the new Python issue candidate with the complete real Rails JSON bytes for fixture issue 1 and an admin-authorized private fixture issue 14. A third case confirms Rails denies issue 14 to an anonymous client. The Python subprocess receives only the authorized response on success and uses a minimal environment. The two byte-comparison cases skip on non-SQLite databases; the Rails denial case runs on every adapter.
+
+## Follow-up Step 4 — Verification
+
+Created an ignored SQLite-only test configuration and disposable database in the isolated worktree. Ruby 3.3.14 with the existing cached bundle completed migrations. The new real Rails test passed (3 runs, 9 assertions, no failures or skips); the new test together with the existing project route and issue shadow tests passed (9 runs, 39 assertions, no failures or skips). Ruby syntax passed. The complete Python suite passed again (110 tests). The public path guard, tracked and working-tree diff checks, and an isolated Gitleaks scan of all nine changed files passed with zero leaks. Hosted SQLite jobs remain required before merging a public PR, and the existing PostgreSQL/MySQL shadow tests remain separate evidence rather than a live Python issue-reader certification.
+
+## Follow-up Step 5 — Code review
+
+Iteration 5-1: independently reviewed the Rails test's fixture visibility, permission cases, separate Python process, environment, response-byte assertion, adapter-specific skips, and failure logging. No findings remain. The earlier synthetic-only evidence gap is closed for the core SQLite fixtures; installed-plugin behavior still requires a separate gate.
+
+## Follow-up Step 6 — Rule update
+
+Maintainer rule: every opt-in Python API candidate needs a real Rails API differential test against committed disposable data, including authorized and denied access cases. Synthetic backend tests alone do not certify response compatibility. Keep adapter-specific candidates skipped where their data source is unsupported, and require hosted CI before merging. This rule is recorded here and in `PYTHON_FRONT_CONTROLLER.md` without publishing private `docs/` files.
