@@ -37,3 +37,35 @@ Iteration 5-1: found that the first dependency follow-up did not identify the ea
 ## Step 6 — Rule update
 
 Maintainer rule: port changes from a private predecessor into this clean public repository as a selected source diff and verify both the changed-file boundary and the new commit graph before pushing. State when compatibility evidence was gathered on an older tree; require the current public CI matrix before merging an adapter change. For local multi-adapter tests, remove the ignored schema and lockfile from the previous adapter before initializing the next fresh database. Invoke Rake through the patched Ruby interpreter when a system wrapper selects an older Ruby. Keep database configuration, schema dumps, credentials, private plugin evidence, `docs/`, and `CLAUDE.md` out of Git. This root plan records the rule for future work.
+
+## Public delivery continuation
+
+### Step 1 — Plan
+
+Goal: place the validated adapter patch on the public `main` after the public-source guard merges, then open an English pull request and require the full hosted matrix before any merge. The initial public baseline completed with all ten Tests jobs successful. The guard pull request adds four files outside this patch.
+
+Scope: fetch the new public `main`, rebase this one clean-history commit, verify the adapter diff and guard coexist, push only the rebased public branch, open an English pull request, and inspect every check result. The delivery owner coordinates the final merge. Do not copy the old private branch, change unrelated dependencies, or publish ignored files.
+
+Risks and controls: rebase can silently lose a source hunk or a guard workflow if a conflict is resolved carelessly; compare the rebased change with the reviewed patch and verify the new commit's parent and tracked paths. A green baseline does not prove the new Trilogy jobs; require their hosted results and the existing nine database jobs. Preserve the branch ruleset's pull-request path and the read-only workflow token.
+
+Validation: check clean ancestry from the public root, prohibited paths, source edit identity, Ruby/YAML syntax, Actionlint, Python tests, `git diff --check`, and changed-file Gitleaks. Require the hosted Ruby/database matrix, Lint, Python inventory, Windows SCM argv, system test, and public-source guard check on the resulting pull request. Stop and fix any true failure before requesting a merge.
+
+### Step 2 — Plan review
+
+Iteration 2-1: the public baseline Tests workflow completed with ten successful jobs. The pending guard change touches its own workflow, script, test, and root plan, with no file overlap with this adapter patch. Confirmed that the rebase must wait for the guard merge and that the three new Trilogy jobs are additional acceptance gates. No findings remain.
+
+### Step 3 — Implementation
+
+Pending the public-source guard merge.
+
+### Step 4 — Verification
+
+Pending.
+
+### Step 5 — Code review
+
+Pending.
+
+### Step 6 — Rule update
+
+Pending. Record any rebase or hosted matrix lesson here.
