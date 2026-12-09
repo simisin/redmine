@@ -16,7 +16,12 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools.git_host_mirror_update import advance_head_locked, current_head_locked  # noqa: E402
+from tools.git_host_mirror_update import (  # noqa: E402
+    advance_head_locked,
+    bootstrap_head_locked,
+    current_head_locked,
+    require_empty_head_locked,
+)
 from tools.git_host_sync_worker import (  # noqa: E402
     GIT,
     REF,
@@ -346,12 +351,22 @@ def fetch_and_advance(config_path: Path, expected_sha: str) -> bool:
     with mirror_import_lock(mirror):
         _validate_mirror(mirror)
         _validate_local_git_config(mirror, git)
-        current = current_head_locked(mirror, ref, git)
+        try:
+            current = current_head_locked(mirror, ref, git)
+        except SyncError as exc:
+            if exc.code != "ref_missing":
+                raise
+            require_empty_head_locked(mirror, ref, git)
+            current = None
         if current == expected_sha:
             return False
         address = _public_ipv4(host)
         fetched_tip = _fetch_objects(mirror, remote, ref, host, address)
         _require_expected_on_fetched_branch(mirror, expected_sha, fetched_tip, git)
+        if current is None:
+            if fetched_tip != expected_sha:
+                raise SyncError("head_mismatch")
+            return bootstrap_head_locked(mirror, ref, expected_sha, git)
         return advance_head_locked(mirror, ref, expected_sha, git)
 
 

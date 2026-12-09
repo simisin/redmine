@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from tools import git_host_mirror_fetch as fetch
+from tools import git_host_mirror_update as updater
 from tools import git_host_sync_worker as worker
 
 
@@ -61,7 +62,13 @@ class GitHostMirrorFetchTest(unittest.TestCase):
         self.config_path.write_text(json.dumps(payload), encoding="utf-8")
         self.config_path.chmod(0o600)
 
-    def _offline_runner(self, *, dns="8.8.8.8 STREAM github.com\n", version=b"git version 2.53.0\n"):
+    def _use_empty_mirror(self, name="empty", branch="main"):
+        self.mirror = self.root / f"{name}.git"
+        self._git("init", "--bare", "-q", f"--initial-branch={branch}", str(self.mirror))
+        self._write_config()
+
+    def _offline_runner(self, *, host="github.com", dns=None, version=b"git version 2.53.0\n"):
+        dns = dns or f"8.8.8.8 STREAM {host}\n"
         original = fetch.run_bounded
         calls = []
 
@@ -72,7 +79,7 @@ class GitHostMirrorFetchTest(unittest.TestCase):
             if argv[:2] == ["/usr/bin/getent", "ahostsv4"]:
                 return 0, dns.encode("ascii")
             if "fetch" in argv:
-                self.assertIn("http.curloptResolve=github.com:443:8.8.8.8", argv)
+                self.assertIn(f"http.curloptResolve={host}:443:8.8.8.8", argv)
                 self.assertIn("protocol.allow=never", argv)
                 self.assertIn("protocol.https.allow=always", argv)
                 self.assertIn("core.hooksPath=/dev/null", argv)
@@ -169,6 +176,107 @@ class GitHostMirrorFetchTest(unittest.TestCase):
         with mock.patch.object(fetch, "run_bounded", side_effect=run):
             self.assertFalse(fetch.fetch_and_advance(self.config_path, self.second))
         self.assertEqual(1, sum("fetch" in argv for argv, _ in calls))
+
+    def test_bootstraps_exact_first_head_on_each_public_host(self):
+        for provider, url, host in (
+            ("github", "https://github.com/example/repo.git", "github.com"),
+            ("gitlab", "https://gitlab.com/group/repo.git", "gitlab.com"),
+            ("bitbucket", "https://bitbucket.org/workspace/repo.git", "bitbucket.org"),
+            ("azure_devops", "https://dev.azure.com/example/project/_git/repo", "dev.azure.com"),
+        ):
+            with self.subTest(provider=provider):
+                self._use_empty_mirror(provider)
+                self._write_config(provider=provider, remote_url=url)
+                hook = self.mirror / "hooks" / "reference-transaction"
+                hook.write_text("#!/bin/sh\nexit 99\n", encoding="ascii")
+                hook.chmod(0o700)
+                run, calls = self._offline_runner(host=host)
+                with mock.patch.object(fetch, "run_bounded", side_effect=run):
+                    self.assertTrue(fetch.fetch_and_advance(self.config_path, self.second))
+                    self.assertFalse(fetch.fetch_and_advance(self.config_path, self.second))
+                self.assertEqual(self.second, self._git(f"--git-dir={self.mirror}", "rev-parse", "refs/heads/main"))
+                self.assertEqual("refs/heads/main", self._git(f"--git-dir={self.mirror}", "symbolic-ref", "HEAD"))
+                self.assertEqual("refs/heads/main", self._git(f"--git-dir={self.mirror}", "for-each-ref", "--format=%(refname)"))
+                worker.LocalGit().verify_push(self.mirror, "refs/heads/main", self.second, before=self.first)
+                self.assertFalse((self.mirror / "FETCH_HEAD").exists())
+                self.assertEqual(1, sum("fetch" in argv for argv, _ in calls))
+
+    def test_bootstrap_rejects_stale_expected_sha_without_creating_a_ref(self):
+        self._use_empty_mirror()
+        run, _ = self._offline_runner()
+        with mock.patch.object(fetch, "run_bounded", side_effect=run):
+            with self.assertRaisesRegex(worker.SyncError, "head_mismatch"):
+                fetch.fetch_and_advance(self.config_path, self.first)
+            with self.assertRaisesRegex(worker.SyncError, "commit_missing"):
+                fetch.fetch_and_advance(self.config_path, "f" * 40)
+        self.assertEqual("", self._git(f"--git-dir={self.mirror}", "for-each-ref", "--format=%(refname)"))
+        self.assertFalse((self.mirror / "FETCH_HEAD").exists())
+
+    def test_bootstrap_rechecks_refs_after_fetch(self):
+        self._use_empty_mirror()
+        run, _ = self._offline_runner()
+
+        def intervening_ref(argv, **kwargs):
+            result = run(argv, **kwargs)
+            if "fetch" in argv:
+                self._git(f"--git-dir={self.mirror}", "update-ref", "refs/heads/main", self.first)
+            return result
+
+        with mock.patch.object(fetch, "run_bounded", side_effect=intervening_ref):
+            with self.assertRaisesRegex(worker.SyncError, "ref_missing"):
+                fetch.fetch_and_advance(self.config_path, self.second)
+        self.assertEqual(self.first, self._git(f"--git-dir={self.mirror}", "rev-parse", "refs/heads/main"))
+        self.assertFalse((self.mirror / "FETCH_HEAD").exists())
+
+    def test_bootstrap_fetch_failure_creates_no_ref(self):
+        self._use_empty_mirror()
+        original = fetch.run_bounded
+
+        def run(argv, **kwargs):
+            if argv == [str(worker.GIT), "--version"]:
+                return 0, b"git version 2.53.0\n"
+            if argv[:2] == ["/usr/bin/getent", "ahostsv4"]:
+                return 0, b"8.8.8.8 STREAM github.com\n"
+            if "fetch" in argv:
+                return 128, b""
+            return original(argv, **kwargs)
+
+        with mock.patch.object(fetch, "run_bounded", side_effect=run):
+            with self.assertRaisesRegex(worker.SyncError, "fetch_failed"):
+                fetch.fetch_and_advance(self.config_path, self.second)
+        self.assertEqual("", self._git(f"--git-dir={self.mirror}", "for-each-ref", "--format=%(refname)"))
+        self.assertFalse((self.mirror / "FETCH_HEAD").exists())
+
+    def test_bootstrap_ref_and_head_guards_run_before_network(self):
+        for kind in ("tag", "other_branch", "wrong_head"):
+            with self.subTest(kind=kind):
+                self._use_empty_mirror(kind, branch="other" if kind == "wrong_head" else "main")
+                if kind == "tag":
+                    self._git(f"--git-dir={self.mirror}", "fetch", "-q", "--no-write-fetch-head", str(self.work), "refs/heads/main")
+                    self._git(f"--git-dir={self.mirror}", "update-ref", "refs/tags/other", self.first)
+                elif kind == "other_branch":
+                    self._git(f"--git-dir={self.mirror}", "fetch", "-q", "--no-write-fetch-head", str(self.work), "refs/heads/main")
+                    self._git(f"--git-dir={self.mirror}", "update-ref", "refs/heads/other", self.first)
+                run, calls = self._offline_runner()
+                with mock.patch.object(fetch, "run_bounded", side_effect=run):
+                    with self.assertRaisesRegex(worker.SyncError, "ref_missing"):
+                        fetch.fetch_and_advance(self.config_path, self.second)
+                self.assertNotIn("refs/heads/main", self._git(f"--git-dir={self.mirror}", "for-each-ref", "--format=%(refname)"))
+                self.assertFalse(any("fetch" in argv for argv, _ in calls))
+
+    def test_bootstrap_lock_and_capacity_refuse_without_creating_a_ref(self):
+        self._use_empty_mirror()
+        run, calls = self._offline_runner()
+        with worker.mirror_import_lock(self.mirror):
+            with mock.patch.object(fetch, "run_bounded", side_effect=run):
+                with self.assertRaisesRegex(worker.SyncError, "mirror_unavailable"):
+                    fetch.fetch_and_advance(self.config_path, self.second)
+        self.assertFalse(any("fetch" in argv for argv, _ in calls))
+        with mock.patch.object(fetch, "run_bounded", side_effect=run), mock.patch.object(updater, "MAX_COMMITS", 1):
+            with self.assertRaisesRegex(worker.SyncError, "capacity_exceeded"):
+                fetch.fetch_and_advance(self.config_path, self.second)
+        self.assertEqual("", self._git(f"--git-dir={self.mirror}", "for-each-ref", "--format=%(refname)"))
+        self.assertFalse((self.mirror / "FETCH_HEAD").exists())
 
     def test_rejects_configured_include_hooks_filters_and_transport_overrides(self):
         for name, value in (

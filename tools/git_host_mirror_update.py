@@ -44,6 +44,50 @@ def current_head_locked(mirror: Path, ref: str, git: LocalGit) -> str:
     return output.strip()
 
 
+def require_empty_head_locked(mirror: Path, ref: str, git: LocalGit) -> None:
+    """Require a bare mirror prepared for exactly this first branch."""
+    if not REF.fullmatch(ref):
+        raise SyncError("ref_missing")
+    git.check_capacity(mirror)
+    code, _ = git._run(mirror, "check-ref-format", ref)
+    if code != 0:
+        raise SyncError("ref_missing")
+    code, output = git._run(mirror, "symbolic-ref", "HEAD")
+    if code != 0 or output.strip() != ref:
+        raise SyncError("ref_missing")
+    code, output = git._run(mirror, "for-each-ref", "--count=1", "--format=%(refname)")
+    if code != 0 or output.strip():
+        raise SyncError("ref_missing")
+
+
+def bootstrap_head_locked(mirror: Path, ref: str, new_sha: str, git: LocalGit) -> bool:
+    """Create the first branch with a zero-SHA compare-and-swap under the shared lock."""
+    if not SHA.fullmatch(new_sha):
+        raise SyncError("commit_missing")
+    require_empty_head_locked(mirror, ref, git)
+    code, output = git._run(
+        mirror, "rev-parse", "--verify", "--end-of-options", f"{new_sha}^{{commit}}",
+    )
+    if code != 0 or output.strip() != new_sha:
+        raise SyncError("commit_missing")
+    code, output = git._run(
+        mirror, "rev-list", "--count", f"--max-count={MAX_COMMITS + 1}", new_sha,
+    )
+    if code != 0 or not output.strip().isdigit():
+        raise SyncError("git_failed")
+    if int(output.strip()) > MAX_COMMITS:
+        raise SyncError("capacity_exceeded")
+    code, _ = git._run(
+        mirror, "-c", "core.hooksPath=/dev/null", "update-ref",
+        "--no-deref", ref, new_sha, "0" * 40,
+    )
+    if code != 0:
+        raise SyncError("ref_missing")
+    if current_head_locked(mirror, ref, git) != new_sha:
+        raise SyncError("ref_missing")
+    return True
+
+
 def advance_head_locked(mirror: Path, ref: str, new_sha: str, git: LocalGit) -> bool:
     """Fast-forward the sole branch while the caller holds the mirror lock."""
     if not REF.fullmatch(ref) or not SHA.fullmatch(new_sha):
