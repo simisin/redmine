@@ -1,0 +1,102 @@
+# frozen_string_literal: true
+
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+class GitHostConnectionsController < ApplicationController
+  accept_api_auth :index, :create, :destroy
+
+  before_action :require_trusted_tls
+  before_action :require_header_api_key
+  before_action :require_login
+  before_action :find_project
+  before_action :authorize_manager
+  before_action :require_json
+  before_action :no_store
+
+  def index
+    connections = GitHostConnection.where(project_id: @project.id).order(:id)
+    render json: connections.map { |connection| connection_payload(connection) }
+  end
+
+  def create
+    attributes = connection_params
+    wants_sync = attributes[:sync_enabled].to_s == 'true' || attributes[:sync_enabled].to_s == '1' ||
+                 attributes[:repository_id].present? || attributes[:external_repository_id].present? || attributes[:provider_instance].present?
+    return render_403 if wants_sync && !User.current.admin?
+
+    connection = GitHostConnection.new(project: @project, provider: attributes[:provider])
+    connection.secret = attributes[:secret]
+    if wants_sync
+      connection.repository = @project.repositories.find_by(id: attributes[:repository_id])
+      connection.external_repository_id = attributes[:external_repository_id]
+      connection.provider_instance = attributes[:provider_instance]
+      connection.sync_enabled = attributes[:sync_enabled]
+    end
+    saved = if connection.sync_enabled? && connection.repository_id
+              Redmine::GitHost::RepositoryLock.with_lock(connection.repository_id) { connection.save }
+            else
+              connection.save
+            end
+    if saved
+      render json: connection_payload(connection), status: :created
+    else
+      render json: {errors: connection.errors.full_messages}, status: :unprocessable_content
+    end
+  rescue Redmine::GitHost::RepositoryLock::UnsafeLock
+    head :service_unavailable
+  end
+
+  def destroy
+    connection = GitHostConnection.where(project_id: @project.id).find_by(id: params[:id])
+    return render_404 unless connection
+    return render_403 if connection.sync_enabled? && !User.current.admin?
+
+    connection.destroy!
+    head :no_content
+  end
+
+  private
+
+  def require_trusted_tls
+    head :service_unavailable unless request.env[Redmine::GitHost::Ingress::TLS_VERIFIED_KEY] == true
+  end
+
+  def require_header_api_key
+    key = request.headers['X-Redmine-API-Key']
+    return head :unauthorized if key.blank? || params[:key].present? || !Setting.rest_api_enabled?
+
+    api_user = User.find_by_api_key(key.to_s)
+    head :unauthorized unless api_user && api_user.id == User.current.id
+  end
+
+  def find_project
+    @project = Project.find_by(identifier: params[:project_id])
+    render_404 unless @project
+  end
+
+  def authorize_manager
+    render_403 unless @project.active? && User.current.allowed_to?(:manage_repository, @project)
+  end
+
+  def require_json
+    head :not_acceptable unless request.format.json?
+  end
+
+  def connection_params
+    params.require(:connection).permit(:provider, :secret, :repository_id, :external_repository_id, :provider_instance, :sync_enabled)
+  end
+
+  def connection_payload(connection)
+    {
+      id: connection.id,
+      provider: connection.provider,
+      active: connection.active,
+      sync_enabled: connection.sync_enabled,
+      repository_id: connection.repository_id,
+      external_repository_id: connection.external_repository_id,
+      provider_instance: connection.provider_instance,
+      public_id: connection.public_id,
+      delivery_path: project_git_host_delivery_path(project_id: @project.identifier, public_id: connection.public_id)
+    }
+  end
+end

@@ -1,0 +1,211 @@
+# frozen_string_literal: true
+
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+require 'digest'
+require 'json'
+require 'uri'
+require 'redmine/git_host/azure_push'
+require 'redmine/git_host/bitbucket_push'
+
+module Redmine
+  module GitHost
+    class Ingress
+      MAX_BODY_BYTES = BodyGate::MAX_BODY_BYTES
+      RAW_HEADERS_KEY = 'redmine.git_host.raw_headers'
+      TLS_VERIFIED_KEY = 'redmine.git_host.tls_verified'
+      DELIVERY_HEADER = {
+        'github' => 'x-github-delivery',
+        'gitlab' => 'webhook-id',
+        'bitbucket' => 'x-request-uuid'
+      }.freeze
+
+      def call(env)
+        body = env[BodyGate::BOUNDED_BODY_KEY]
+        return response(503) unless body.is_a?(String) && body.bytesize <= MAX_BODY_BYTES
+        return response(503) unless env[TLS_VERIFIED_KEY] == true && env[RAW_HEADERS_KEY].is_a?(Array)
+
+        connection = find_connection(env['action_dispatch.request.path_parameters'])
+        return response(404) unless connection
+
+        headers = env[RAW_HEADERS_KEY]
+        return response(401) unless WebhookVerification.verify(
+          provider: connection.provider.to_sym,
+          secret: connection.secret,
+          body: body,
+          headers: headers,
+          tls_verified: true
+        )
+
+        delivery_id = delivery_id_for(connection.provider, headers, body)
+        return response(400) unless delivery_id
+
+        digest = Digest::SHA256.hexdigest(body)
+        replay_key = if connection.provider == 'gitlab'
+                       "id:#{Digest::SHA256.hexdigest(delivery_id)}"
+                     else
+                       "body:#{digest}"
+                     end
+        sync_attributes = sync_attributes_for(connection, headers, body)
+        return response(400) if sync_attributes == :invalid
+        return response(403) if sync_attributes == :wrong_repository
+
+        record_delivery(connection, delivery_id, digest, replay_key, sync_attributes || {})
+      end
+
+      private
+
+      def response(status)
+        [status, {'content-type' => 'text/plain', 'content-length' => '0', 'cache-control' => 'no-store'}, []]
+      end
+
+      def find_connection(path_parameters)
+        return unless path_parameters.is_a?(Hash)
+
+        project_id = path_parameters[:project_id] || path_parameters['project_id']
+        public_id = path_parameters[:public_id] || path_parameters['public_id']
+        return unless project_id.is_a?(String) && public_id.is_a?(String)
+        return unless public_id.b.match?(/\A[0-9a-f]{48}\z/)
+
+        project = Project.find_by(identifier: project_id)
+        return unless project&.active? && project.module_enabled?('repository')
+
+        GitHostConnection.active.find_by(project_id: project.id, public_id: public_id)
+      end
+
+      def delivery_id_for(provider, headers, body)
+        id = if provider == 'azure_devops'
+               payload = JSON.parse(body, max_nesting: 32)
+               payload['id'] if payload.is_a?(Hash)
+             else
+               name = DELIVERY_HEADER.fetch(provider)
+               headers.find { |header, _| header.casecmp?(name) }&.last
+             end
+        id if id.is_a?(String) && id.b.match?(/\A[!-~]{1,128}\z/)
+      rescue JSON::ParserError, KeyError
+        nil
+      end
+
+      def sync_attributes_for(connection, headers, body)
+        return unless connection.sync_enabled?
+
+        case connection.provider
+        when 'github'
+          github_sync_attributes(connection, headers, body)
+        when 'gitlab'
+          gitlab_sync_attributes(connection, headers, body)
+        when 'bitbucket'
+          Redmine::GitHost::BitbucketPush.normalize(
+            connection, headers, JSON.parse(body, max_nesting: 32),
+            safe_ref: method(:safe_branch_ref?)
+          )
+        when 'azure_devops'
+          Redmine::GitHost::AzurePush.normalize(
+            connection, JSON.parse(body, max_nesting: 32),
+            safe_ref: method(:safe_branch_ref?)
+          )
+        else
+          :invalid
+        end
+      rescue JSON::ParserError
+        :invalid
+      end
+
+      def github_sync_attributes(connection, headers, body)
+        return :invalid unless connection.provider_instance == 'github.com'
+
+        event = headers.find { |name, _| name.casecmp?('x-github-event') }&.last
+        return unless event == 'push'
+
+        payload = JSON.parse(body, max_nesting: 32)
+        return :invalid unless payload.is_a?(Hash) && payload['repository'].is_a?(Hash)
+
+        remote = payload['repository']
+        origin = URI.parse(remote['html_url'].to_s)
+        return :wrong_repository unless remote['id'].is_a?(Integer) && remote['id'].positive? &&
+                                        remote['id'].to_s == connection.external_repository_id &&
+                                        origin.is_a?(URI::HTTPS) && origin.host == 'github.com' &&
+                                        origin.port == 443 && origin.userinfo.nil? && origin.query.nil? && origin.fragment.nil? &&
+                                        origin.path == "/#{remote['full_name']}" &&
+                                        remote['full_name'].is_a?(String) && remote['full_name'].match?(/\A[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\z/)
+        return :invalid unless [true, false].include?(payload['deleted']) && [true, false].include?(payload['forced'])
+        return if payload['deleted'] || payload['forced']
+
+        ref = payload['ref']
+        after = payload['after']
+        return :invalid unless safe_branch_ref?(ref) && after.is_a?(String) && after.match?(/\A[0-9a-f]{40}\z/)
+
+        {sync_status: 'pending', ref: ref, after_sha: after}
+      rescue JSON::ParserError, URI::InvalidURIError
+        :invalid
+      end
+
+      def gitlab_sync_attributes(connection, headers, body)
+        event = headers.find { |name, _| name.casecmp?('x-gitlab-event') }&.last
+        return unless event == 'Push Hook'
+
+        payload = JSON.parse(body, max_nesting: 32)
+        return :invalid unless payload.is_a?(Hash) && payload['object_kind'] == 'push' &&
+                               payload['event_name'] == 'push' && payload['project'].is_a?(Hash)
+
+        project = payload['project']
+        namespace = project['path_with_namespace']
+        return :invalid unless safe_gitlab_namespace?(namespace) && project['web_url'].is_a?(String)
+        return :invalid unless project['id'].is_a?(Integer) && project['id'].positive? &&
+                               payload['project_id'] == project['id']
+
+        origin = URI.parse(project['web_url'])
+        return :wrong_repository unless project['id'].to_s == connection.external_repository_id &&
+                                        origin.is_a?(URI::HTTPS) && origin.host&.downcase == connection.provider_instance &&
+                                        origin.port == 443 && origin.userinfo.nil? &&
+                                        origin.query.nil? && origin.fragment.nil? &&
+                                        origin.path == "/#{namespace}"
+
+        ref = payload['ref']
+        before = payload['before']
+        after = payload['after']
+        return :invalid unless safe_branch_ref?(ref) &&
+                               before.is_a?(String) && before.match?(/\A[0-9a-f]{40}\z/) &&
+                               after.is_a?(String) && after.match?(/\A[0-9a-f]{40}\z/)
+        return if after == '0' * 40 && payload['checkout_sha'].nil?
+        return :invalid unless payload['checkout_sha'] == after && after != '0' * 40
+
+        {sync_status: 'pending', ref: ref, before_sha: before, after_sha: after}
+      rescue JSON::ParserError, URI::InvalidURIError
+        :invalid
+      end
+
+      def safe_gitlab_namespace?(namespace)
+        return false unless namespace.is_a?(String) && namespace.bytesize <= 255
+
+        parts = namespace.split('/', -1)
+        parts.size >= 2 && parts.all? do |part|
+          part.match?(/\A[A-Za-z0-9_.-]+\z/) && part != '.' && part != '..'
+        end
+      end
+
+      def safe_branch_ref?(ref)
+        return false unless ref.is_a?(String) && ref.match?(/\Arefs\/heads\/[A-Za-z0-9][A-Za-z0-9._\/-]{0,200}\z/)
+
+        !ref.include?('..') && !ref.include?('//') && !ref.end_with?('.', '/') &&
+          ref.split('/').none? { |part| part.end_with?('.lock') || part.start_with?('.') }
+      end
+
+      def record_delivery(connection, delivery_id, digest, replay_key, sync_attributes)
+        connection.deliveries.create!(
+          delivery_id: delivery_id,
+          body_sha256: digest,
+          replay_key: replay_key,
+          received_at: Time.current,
+          **sync_attributes
+        )
+        response(202)
+      rescue ActiveRecord::RecordNotUnique
+        prior_by_id = connection.deliveries.find_by(delivery_id: delivery_id)
+        return response(409) if prior_by_id && prior_by_id.body_sha256 != digest
+
+        response(connection.deliveries.exists?(replay_key: replay_key) ? 200 : 409)
+      end
+    end
+  end
+end

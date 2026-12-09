@@ -1,0 +1,841 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Exercise the opt-in front controller against a real private Unix backend."""
+
+import asyncio
+import json
+import os
+import sqlite3
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+import uvicorn
+from websockets.asyncio.server import unix_serve
+from websockets.exceptions import ConnectionClosed
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from python_front_controller import (
+    ProxyLimits,
+    ProxyUpstreamError,
+    PythonFrontController,
+    valid_public_host,
+)
+from python_project_route import project_json, project_json_with_oracle
+
+
+class Backend:
+    def __init__(self):
+        self.requests = []
+        self.websockets = []
+        self.websocket_messages = []
+        self.websocket_disconnects = []
+        self.response_status = 201
+        self.response_headers = [
+            (b"set-cookie", b"one=1; Secure; HttpOnly"),
+            (b"set-cookie", b"two=2; Secure; HttpOnly"),
+            (b"content-type", b"text/plain"),
+            (b"cache-control", b"private"),
+        ]
+        self.response_chunks = [b"hello", b" world"]
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            body = bytearray()
+            while True:
+                event = await receive()
+                body.extend(event.get("body", b""))
+                if not event.get("more_body", False):
+                    break
+            self.requests.append(
+                {
+                    "method": scope["method"],
+                    "raw_path": scope["raw_path"],
+                    "query": scope["query_string"],
+                    "headers": scope["headers"],
+                    "body": bytes(body),
+                }
+            )
+            if scope["raw_path"] == b"/delayed":
+                await asyncio.sleep(0.1)
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": self.response_status,
+                    "headers": self.response_headers,
+                }
+            )
+            for position, chunk in enumerate(self.response_chunks):
+                await send(
+                    {
+                        "type": "http.response.body",
+                        "body": chunk,
+                        "more_body": position + 1 < len(self.response_chunks),
+                    }
+                )
+        elif scope["type"] == "websocket":
+            await receive()
+            self.websockets.append(scope)
+            requested = scope.get("subprotocols", [])
+            protocol = (
+                "actioncable-v1-json" if "actioncable-v1-json" in requested else None
+            )
+            await send({"type": "websocket.accept", "subprotocol": protocol})
+            while True:
+                event = await receive()
+                if event["type"] == "websocket.disconnect":
+                    self.websocket_disconnects.append(event)
+                    return
+                if event.get("text") == "close":
+                    await send(
+                        {
+                            "type": "websocket.close",
+                            "code": 1001,
+                            "reason": "server-refresh",
+                        }
+                    )
+                    return
+                if event.get("text") is not None:
+                    self.websocket_messages.append(event["text"])
+                    await send({"type": "websocket.send", "text": event["text"]})
+                elif event.get("bytes") is not None:
+                    self.websocket_messages.append(event["bytes"])
+                    await send({"type": "websocket.send", "bytes": event["bytes"]})
+
+
+class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.socket_path = Path(self.directory.name) / "puma.sock"
+        self.backend = Backend()
+        config = uvicorn.Config(
+            self.backend,
+            uds=str(self.socket_path),
+            lifespan="off",
+            log_config=None,
+            access_log=False,
+        )
+        self.server = uvicorn.Server(config)
+        self.server_task = asyncio.create_task(self.server.serve())
+        for _ in range(100):
+            if self.server.started and self.socket_path.exists():
+                break
+            await asyncio.sleep(0.02)
+        self.assertTrue(self.server.started)
+        os.chmod(self.socket_path, stat.S_IRUSR | stat.S_IWUSR)
+        self.front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test"
+        )
+
+    async def asyncTearDown(self):
+        self.server.should_exit = True
+        await asyncio.wait_for(self.server_task, 5)
+        self.directory.cleanup()
+
+    async def request(
+        self,
+        *,
+        method="POST",
+        path=b"/issues/%2Fencoded",
+        query=b"format=json&value=%25",
+        headers=None,
+        chunks=None,
+        scheme="https",
+        front=None,
+    ):
+        headers = (
+            headers if headers is not None else [(b"host", b"redmine.example.test")]
+        )
+        chunks = chunks if chunks is not None else [b"first ", b"second"]
+        scope = {
+            "type": "http",
+            "scheme": scheme,
+            "root_path": "",
+            "method": method,
+            "raw_path": path,
+            "query_string": query,
+            "headers": headers,
+            "client": ("203.0.113.9", 1234),
+        }
+        output = []
+        remaining = list(chunks)
+
+        async def receive():
+            body = remaining.pop(0)
+            return {
+                "type": "http.request",
+                "body": body,
+                "more_body": bool(remaining),
+            }
+
+        async def send(message):
+            output.append(message)
+
+        await (front or self.front)(scope, receive, send)
+        return output
+
+    async def test_forwards_encoded_path_streams_and_end_to_end_headers(self):
+        headers = [
+            (b"host", b"redmine.example.test"),
+            (b"cookie", b"session=one"),
+            (b"cookie", b"plugin=two"),
+            (b"authorization", b"Basic YWJjOmRlZg=="),
+            (b"x-csrf-token", b"synthetic-token"),
+            (b"x-forwarded-for", b"1.2.3.4"),
+            (b"x-forwarded-proto", b"http"),
+            (b"x-redmine-git-host-envelope", b"forged"),
+            (b"connection", b"x-drop-me"),
+            (b"x-drop-me", b"drop"),
+            (b"content-type", b"multipart/form-data; boundary=synthetic"),
+        ]
+        output = await self.request(headers=headers)
+
+        self.assertEqual(201, output[0]["status"])
+        self.assertEqual(
+            b"hello world", b"".join(item.get("body", b"") for item in output[1:])
+        )
+        self.assertEqual(
+            2, sum(name == b"set-cookie" for name, _ in output[0]["headers"])
+        )
+        observed = self.backend.requests[0]
+        self.assertEqual("POST", observed["method"])
+        self.assertEqual(b"/issues/%2Fencoded", observed["raw_path"])
+        self.assertEqual(b"format=json&value=%25", observed["query"])
+        self.assertEqual(b"first second", observed["body"])
+        self.assertIn((b"x-forwarded-proto", b"https"), observed["headers"])
+        self.assertIn((b"x-forwarded-for", b"203.0.113.9"), observed["headers"])
+        self.assertIn((b"x-csrf-token", b"synthetic-token"), observed["headers"])
+        self.assertIn((b"authorization", b"Basic YWJjOmRlZg=="), observed["headers"])
+        self.assertEqual(2, sum(name == b"cookie" for name, _ in observed["headers"]))
+        self.assertNotIn((b"x-forwarded-for", b"1.2.3.4"), observed["headers"])
+        self.assertFalse(
+            any(
+                name in {b"x-drop-me", b"x-redmine-git-host-envelope"}
+                for name, _ in observed["headers"]
+            )
+        )
+
+    async def test_nonstandard_tls_port_uses_matching_host_for_http_and_websocket(self):
+        front = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test:8443",
+        )
+        http_output = await self.request(
+            front=front,
+            method="GET",
+            chunks=[b""],
+            headers=[(b"host", b"redmine.example.test:8443")],
+        )
+        self.assertEqual(201, http_output[0]["status"])
+        self.assertIn(
+            (b"host", b"redmine.example.test:8443"),
+            self.backend.requests[-1]["headers"],
+        )
+
+        incoming = asyncio.Queue()
+        await incoming.put({"type": "websocket.connect"})
+        output = []
+        scope = {
+            "type": "websocket",
+            "scheme": "wss",
+            "root_path": "",
+            "raw_path": b"/cable",
+            "query_string": b"",
+            "headers": [(b"host", b"redmine.example.test:8443")],
+            "client": ("203.0.113.9", 1234),
+            "subprotocols": ["actioncable-v1-json"],
+        }
+
+        async def receive():
+            return await incoming.get()
+
+        async def send(message):
+            output.append(message)
+
+        task = asyncio.create_task(front(scope, receive, send))
+        for _ in range(100):
+            if output:
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual("websocket.accept", output[0]["type"])
+        await incoming.put({"type": "websocket.disconnect", "code": 1000})
+        await asyncio.wait_for(task, 5)
+
+    async def test_rejects_paths_that_http_client_would_normalize(self):
+        for path in (b"/foo/../login", b"/foo/./bar"):
+            with self.subTest(path=path):
+                output = await self.request(
+                    method="GET", path=path, query=b"", chunks=[b""]
+                )
+                self.assertEqual(400, output[0]["status"])
+        self.assertEqual([], self.backend.requests)
+        encoded = await self.request(
+            method="GET", path=b"/foo/%2e%2e/bar", query=b"", chunks=[b""]
+        )
+        self.assertEqual(201, encoded[0]["status"])
+        self.assertEqual(b"/foo/%2e%2e/bar", self.backend.requests[-1]["raw_path"])
+
+    async def test_upstream_idle_timeouts_follow_configured_request_and_response(self):
+        front = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test",
+            limits=ProxyLimits(request_seconds=2, response_seconds=2),
+        )
+        timeout = front._upstream_timeout()
+        self.assertEqual(2, timeout.read)
+        self.assertEqual(2, timeout.write)
+        output = await self.request(
+            front=front, method="GET", path=b"/delayed", query=b"", chunks=[b""]
+        )
+        self.assertEqual(201, output[0]["status"])
+
+    async def test_rejects_insecure_transport_bad_framing_and_oversized_body(self):
+        insecure = await self.request(scheme="http")
+        self.assertEqual(503, insecure[0]["status"])
+        duplicate = await self.request(
+            headers=[
+                (b"host", b"redmine.example.test"),
+                (b"content-length", b"1"),
+                (b"content-length", b"1"),
+            ]
+        )
+        self.assertEqual(400, duplicate[0]["status"])
+        spoofed = await self.request(headers=[(b"host", b"attacker.example.test")])
+        self.assertEqual(400, spoofed[0]["status"])
+        limited = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test",
+            limits=ProxyLimits(request_bytes=5),
+        )
+        oversized = await self.request(front=limited, chunks=[b"abcdef"])
+        self.assertEqual(413, oversized[0]["status"])
+        late_oversized = await self.request(front=limited, chunks=[b"abc", b"def"])
+        self.assertEqual(413, late_oversized[0]["status"])
+        self.assertEqual([], self.backend.requests)
+
+    async def test_empty_get_does_not_become_chunked_and_response_limit_aborts_stream(
+        self,
+    ):
+        output = await self.request(method="GET", chunks=[b""])
+        self.assertEqual(201, output[0]["status"])
+        self.assertNotIn(
+            b"transfer-encoding",
+            {name for name, _ in self.backend.requests[0]["headers"]},
+        )
+
+        limited = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test",
+            limits=ProxyLimits(response_bytes=3),
+        )
+        partial = await self.request(front=limited)
+        self.assertEqual(201, partial[0]["status"])
+        self.assertFalse(
+            any(
+                item.get("type") == "http.response.body"
+                and not item.get("more_body", False)
+                for item in partial
+            )
+        )
+
+    async def test_requires_private_socket_and_routes_git_host_through_signed_gateway(
+        self,
+    ):
+        os.chmod(self.socket_path, 0o666)
+        denied = await self.request()
+        self.assertEqual(502, denied[0]["status"])
+        os.chmod(self.socket_path, 0o600)
+        path = b"/projects/ecookbook/git_host_connections"
+        signed_only = await self.request(path=path, query=b"", chunks=[b"{}"])
+        self.assertEqual(503, signed_only[0]["status"])
+        self.assertEqual([], self.backend.requests)
+        os.chmod(self.directory.name, 0o755)
+        denied_parent = await self.request()
+        self.assertEqual(502, denied_parent[0]["status"])
+        os.chmod(self.directory.name, 0o700)
+
+    async def test_websocket_preserves_origin_cookie_subprotocol_and_messages(self):
+        incoming = asyncio.Queue()
+        await incoming.put({"type": "websocket.connect"})
+        output = []
+        received = asyncio.Event()
+        scope = {
+            "type": "websocket",
+            "scheme": "wss",
+            "root_path": "",
+            "raw_path": b"/cable",
+            "query_string": b"client=one",
+            "headers": [
+                (b"host", b"redmine.example.test"),
+                (b"origin", b"https://redmine.example.test"),
+                (b"cookie", b"session=synthetic"),
+                (b"x-forwarded-for", b"1.2.3.4"),
+            ],
+            "client": ("203.0.113.9", 1234),
+            "subprotocols": ["actioncable-v1-json"],
+        }
+
+        async def receive():
+            return await incoming.get()
+
+        async def send(message):
+            output.append(message)
+            if message["type"] == "websocket.send":
+                received.set()
+
+        task = asyncio.create_task(self.front(scope, receive, send))
+        for _ in range(100):
+            if output:
+                break
+            await asyncio.sleep(0.02)
+        self.assertTrue(output)
+        self.assertEqual("websocket.accept", output[0]["type"])
+        self.assertEqual("actioncable-v1-json", output[0]["subprotocol"])
+        self.assertFalse(
+            any(name.startswith(b"sec-websocket-") for name, _ in output[0]["headers"])
+        )
+        await incoming.put({"type": "websocket.receive", "text": "hello"})
+        await asyncio.wait_for(received.wait(), 5)
+        self.assertIn({"type": "websocket.send", "text": "hello"}, output)
+        await incoming.put({"type": "websocket.receive", "text": "close"})
+        await asyncio.wait_for(task, 5)
+        self.assertEqual(
+            {"type": "websocket.close", "code": 1001, "reason": "server-refresh"},
+            output[-1],
+        )
+        upstream = self.backend.websockets[0]
+        self.assertEqual(b"client=one", upstream["query_string"])
+        self.assertIn((b"cookie", b"session=synthetic"), upstream["headers"])
+        self.assertIn((b"origin", b"https://redmine.example.test"), upstream["headers"])
+        self.assertIn((b"x-forwarded-for", b"203.0.113.9"), upstream["headers"])
+
+    async def test_client_websocket_close_reason_reaches_rails(self):
+        wire_path = Path(self.directory.name) / "wire.sock"
+        closed = asyncio.get_running_loop().create_future()
+
+        async def wire_backend(connection):
+            try:
+                await connection.recv()
+            except ConnectionClosed as exc:
+                closed.set_result((exc.rcvd.code, exc.rcvd.reason))
+
+        async with unix_serve(wire_backend, path=str(wire_path)):
+            os.chmod(wire_path, stat.S_IRUSR | stat.S_IWUSR)
+            front = PythonFrontController(
+                puma_socket=wire_path, public_host="redmine.example.test"
+            )
+            await self._assert_client_close_reason(front)
+            self.assertEqual(
+                (4000, "reauthenticate"), await asyncio.wait_for(closed, 5)
+            )
+
+    async def test_abnormal_client_disconnect_remains_abnormal_upstream(self):
+        for code in (1004, 1005, 1006, 1015, 1016, 2000, 2999, 5000):
+            with self.subTest(code=code):
+                wire_path = Path(self.directory.name) / f"abnormal-{code}.sock"
+                closed = asyncio.get_running_loop().create_future()
+
+                async def wire_backend(connection, closed=closed):
+                    try:
+                        await connection.recv()
+                    except ConnectionClosed as exc:
+                        closed.set_result(exc.rcvd)
+
+                async with unix_serve(wire_backend, path=str(wire_path)):
+                    os.chmod(wire_path, stat.S_IRUSR | stat.S_IWUSR)
+                    front = PythonFrontController(
+                        puma_socket=wire_path, public_host="redmine.example.test"
+                    )
+                    await self._assert_client_close_reason(front, code=code, reason="")
+                    self.assertIsNone(await asyncio.wait_for(closed, 5))
+
+    async def _assert_client_close_reason(
+        self, front, code=4000, reason="reauthenticate"
+    ):
+        incoming = asyncio.Queue()
+        await incoming.put({"type": "websocket.connect"})
+        output = []
+        scope = {
+            "type": "websocket",
+            "scheme": "wss",
+            "root_path": "",
+            "raw_path": b"/cable",
+            "query_string": b"",
+            "headers": [(b"host", b"redmine.example.test")],
+            "client": ("203.0.113.9", 1234),
+            "subprotocols": ["actioncable-v1-json"],
+        }
+
+        async def receive():
+            return await incoming.get()
+
+        async def send(message):
+            output.append(message)
+
+        task = asyncio.create_task(front(scope, receive, send))
+        for _ in range(100):
+            if output:
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual("websocket.accept", output[0]["type"])
+        await incoming.put(
+            {"type": "websocket.disconnect", "code": code, "reason": reason}
+        )
+        await asyncio.wait_for(task, 5)
+
+    def test_public_host_validation_rejects_invalid_labels_and_ports(self):
+        self.assertTrue(valid_public_host("redmine.example.test:8443"))
+        self.assertFalse(valid_public_host("redmine..example.test"))
+        self.assertFalse(valid_public_host("redmine.example.test:99999"))
+        self.assertFalse(valid_public_host("-redmine.example.test"))
+
+    def test_configurable_limits_and_upstream_framing_rejection(self):
+        with patch.dict(
+            os.environ, {"REDMINE_PYTHON_FRONT_HEADER_COUNT": "2"}, clear=True
+        ):
+            self.assertEqual(2, ProxyLimits.from_environment().header_count)
+        with (
+            patch.dict(
+                os.environ, {"REDMINE_PYTHON_FRONT_HEADER_COUNT": "0"}, clear=True
+            ),
+            self.assertRaises(ValueError),
+        ):
+            ProxyLimits.from_environment()
+        with self.assertRaises(ProxyUpstreamError):
+            self.front._response_headers(
+                [(b"content-length", b"1"), (b"content-length", b"1")]
+            )
+        with self.assertRaises(ProxyUpstreamError):
+            self.front._response_headers(
+                [(b"content-length", b"1"), (b"transfer-encoding", b"chunked")]
+            )
+
+    async def test_oversized_websocket_message_closes_before_reaching_rails(self):
+        front = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test",
+            limits=ProxyLimits(websocket_message_bytes=3),
+        )
+        incoming = asyncio.Queue()
+        await incoming.put({"type": "websocket.connect"})
+        output = []
+        scope = {
+            "type": "websocket",
+            "scheme": "wss",
+            "root_path": "",
+            "raw_path": b"/cable",
+            "query_string": b"",
+            "headers": [(b"host", b"redmine.example.test")],
+            "client": ("203.0.113.9", 1234),
+            "subprotocols": ["actioncable-v1-json"],
+        }
+
+        async def receive():
+            return await incoming.get()
+
+        async def send(message):
+            output.append(message)
+
+        task = asyncio.create_task(front(scope, receive, send))
+        for _ in range(100):
+            if output:
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual("websocket.accept", output[0]["type"])
+        await incoming.put({"type": "websocket.receive", "text": "too large"})
+        await asyncio.wait_for(task, 5)
+        self.assertEqual(1009, output[-1]["code"])
+        self.assertEqual([], self.backend.websocket_messages)
+
+    async def test_websocket_connection_does_not_consume_http_capacity(self):
+        front = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test",
+            limits=ProxyLimits(http_connections=1, websocket_connections=1),
+        )
+        incoming = asyncio.Queue()
+        await incoming.put({"type": "websocket.connect"})
+        output = []
+        scope = {
+            "type": "websocket",
+            "scheme": "wss",
+            "root_path": "",
+            "raw_path": b"/cable",
+            "query_string": b"",
+            "headers": [(b"host", b"redmine.example.test")],
+            "client": ("203.0.113.9", 1234),
+            "subprotocols": ["actioncable-v1-json"],
+        }
+
+        async def receive():
+            return await incoming.get()
+
+        async def send(message):
+            output.append(message)
+
+        task = asyncio.create_task(front(scope, receive, send))
+        for _ in range(100):
+            if output:
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual("websocket.accept", output[0]["type"])
+        http_response = await self.request(front=front, method="GET", chunks=[b""])
+        self.assertEqual(201, http_response[0]["status"])
+        await incoming.put({"type": "websocket.disconnect", "code": 1000})
+        await asyncio.wait_for(task, 5)
+
+    def prepare_project_route(self):
+        database_path = Path(self.directory.name) / "projects.sqlite3"
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute(
+                "CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT, "
+                "identifier TEXT, description TEXT, homepage TEXT, status INTEGER, "
+                "is_public INTEGER, inherit_members INTEGER, created_on TEXT, "
+                "updated_on TEXT)"
+            )
+            database.execute(
+                "INSERT INTO projects VALUES "
+                "(1, 'Example', 'example', 'Description', '', 1, 1, 0, "
+                "'2026-12-10 00:00:00', '2026-12-10 00:01:00')"
+            )
+        self.backend.response_status = 200
+        body = project_json(database_path, 1)
+        self.backend.response_headers = [
+            (b"content-type", b"application/json; charset=utf-8"),
+            (b"content-length", str(len(body)).encode("ascii")),
+            (b"etag", b'"rails-etag"'),
+            (b"set-cookie", b"session=rails; Secure; HttpOnly"),
+        ]
+        self.backend.response_chunks = [body[:25], body[25:]]
+        front = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test",
+            project_database=database_path,
+        )
+        return database_path, body, front
+
+    async def test_simple_project_candidate_runs_after_rails_and_preserves_response(
+        self,
+    ):
+        database_path, body, front = self.prepare_project_route()
+        with patch(
+            "python_front_controller.project_json_with_oracle",
+            wraps=project_json_with_oracle,
+        ) as reader:
+            output = await self.request(
+                front=front,
+                method="GET",
+                path=b"/projects/1.json",
+                query=b"",
+                chunks=[b""],
+            )
+        reader.assert_called_once_with(database_path, 1, body)
+        self.assertEqual(1, front.project_promotions)
+        self.assertEqual(200, output[0]["status"])
+        for header in self.backend.response_headers:
+            self.assertIn(header, output[0]["headers"])
+        self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(b"/projects/1.json", self.backend.requests[-1]["raw_path"])
+
+    async def test_project_candidate_preserves_extension_and_falls_back_on_mismatch(
+        self,
+    ):
+        database_path, body, front = self.prepare_project_route()
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("UPDATE projects SET name = 'Changed' WHERE id = 1")
+        output = await self.request(
+            front=front,
+            method="GET",
+            path=b"/projects/1.json",
+            query=b"",
+            chunks=[b""],
+        )
+        self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+        for header in self.backend.response_headers:
+            self.assertIn(header, output[0]["headers"])
+        self.assertEqual(0, front.project_promotions)
+
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("UPDATE projects SET name = 'Example' WHERE id = 1")
+        plugin_body = json.loads(body)
+        plugin_body["project"]["plugin_field"] = "preserved"
+        plugin_bytes = json.dumps(plugin_body, separators=(",", ":")).encode()
+        self.backend.response_chunks = [plugin_bytes]
+        self.backend.response_headers = [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(plugin_bytes)).encode()),
+        ]
+        output = await self.request(
+            front=front,
+            method="GET",
+            path=b"/projects/1.json",
+            query=b"",
+            chunks=[b""],
+        )
+        self.assertEqual(
+            plugin_bytes, b"".join(item.get("body", b"") for item in output[1:])
+        )
+        self.assertEqual(1, front.project_promotions)
+
+        plugin_body["project"]["name"] = "Masked by plugin"
+        masked_bytes = json.dumps(plugin_body, separators=(",", ":")).encode()
+        self.backend.response_chunks = [masked_bytes]
+        self.backend.response_headers[1] = (
+            b"content-length",
+            str(len(masked_bytes)).encode(),
+        )
+        output = await self.request(
+            front=front,
+            method="GET",
+            path=b"/projects/1.json",
+            query=b"",
+            chunks=[b""],
+        )
+        self.assertEqual(
+            masked_bytes, b"".join(item.get("body", b"") for item in output[1:])
+        )
+        self.assertEqual(1, front.project_promotions)
+
+        database_path.unlink()
+        output = await self.request(
+            front=front,
+            method="GET",
+            path=b"/projects/1.json",
+            query=b"",
+            chunks=[b""],
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(
+            masked_bytes, b"".join(item.get("body", b"") for item in output[1:])
+        )
+        self.assertEqual(1, front.project_promotions)
+
+    async def test_project_candidate_never_handles_other_rails_requests(self):
+        _, body, front = self.prepare_project_route()
+        requests = [
+            ("GET", b"/projects/1.json", b"include=trackers", [b""]),
+            ("GET", b"/projects/example.json", b"", [b""]),
+            ("POST", b"/projects/1.json", b"", [b""]),
+            ("GET", b"/projects/1.json", b"", [b"request body"]),
+        ]
+        with patch(
+            "python_front_controller.project_json_with_oracle",
+            wraps=project_json_with_oracle,
+        ) as reader:
+            for method, path, query, chunks in requests:
+                output = await self.request(
+                    front=front,
+                    method=method,
+                    path=path,
+                    query=query,
+                    chunks=chunks,
+                )
+                self.assertEqual(200, output[0]["status"])
+                self.assertEqual(
+                    body, b"".join(item.get("body", b"") for item in output[1:])
+                )
+        reader.assert_not_called()
+        self.assertEqual(0, front.project_promotions)
+
+    async def test_project_candidate_does_not_replace_non_success_or_encoded_body(self):
+        _, body, front = self.prepare_project_route()
+        with patch(
+            "python_front_controller.project_json_with_oracle",
+            wraps=project_json_with_oracle,
+        ) as reader:
+            self.backend.response_status = 404
+            output = await self.request(
+                front=front,
+                method="GET",
+                path=b"/projects/1.json",
+                query=b"",
+                chunks=[b""],
+            )
+            self.assertEqual(404, output[0]["status"])
+            self.backend.response_status = 200
+            self.backend.response_headers.append((b"content-encoding", b"gzip"))
+            output = await self.request(
+                front=front,
+                method="GET",
+                path=b"/projects/1.json",
+                query=b"",
+                chunks=[b""],
+            )
+            self.assertEqual(
+                body, b"".join(item.get("body", b"") for item in output[1:])
+            )
+        reader.assert_not_called()
+        self.assertEqual(0, front.project_promotions)
+
+    async def test_large_project_response_stays_on_rails_with_or_without_length(self):
+        _, _, front = self.prepare_project_route()
+        oversized = b"x" * (64 * 1024 + 1)
+        self.backend.response_chunks = [oversized]
+        with patch(
+            "python_front_controller.project_json_with_oracle",
+            wraps=project_json_with_oracle,
+        ) as reader:
+            for declared in (True, False):
+                with self.subTest(declared=declared):
+                    self.backend.response_headers = [
+                        (b"content-type", b"application/json")
+                    ]
+                    if declared:
+                        self.backend.response_headers.append(
+                            (b"content-length", str(len(oversized)).encode())
+                        )
+                    output = await self.request(
+                        front=front,
+                        method="GET",
+                        path=b"/projects/1.json",
+                        query=b"",
+                        chunks=[b""],
+                    )
+                    self.assertEqual(
+                        oversized,
+                        b"".join(item.get("body", b"") for item in output[1:]),
+                    )
+        reader.assert_not_called()
+        self.assertEqual(0, front.project_promotions)
+
+    async def test_slow_project_reader_returns_buffered_rails_response(self):
+        database_path, body, _ = self.prepare_project_route()
+        front = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test",
+            project_database=database_path,
+            limits=ProxyLimits(response_seconds=1),
+        )
+        release_reader = threading.Event()
+
+        def slow_reader(*_args):
+            release_reader.wait(2)
+            return body
+
+        try:
+            with patch(
+                "python_front_controller.project_json_with_oracle",
+                side_effect=slow_reader,
+            ) as reader:
+                output = await self.request(
+                    front=front,
+                    method="GET",
+                    path=b"/projects/1.json",
+                    query=b"",
+                    chunks=[b""],
+                )
+            reader.assert_called_once_with(database_path, 1, body)
+        finally:
+            release_reader.set()
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(0, front.project_promotions)
+
+
+if __name__ == "__main__":
+    unittest.main()

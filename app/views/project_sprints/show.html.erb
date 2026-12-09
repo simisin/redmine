@@ -1,0 +1,35 @@
+<%# SPDX-License-Identifier: GPL-2.0-or-later %>
+
+<% content_for :header_tags do %>
+  <%= stylesheet_link_tag 'scrum_backlog', :media => 'all' %>
+<% end %>
+
+<h2><%= @sprint.name %></h2>
+<% html_title(l(:label_scrum_history)) %>
+
+<p><%= l(:label_scrum_state) %>: <%= l(:"label_scrum_state_#{@sprint.state}") %></p>
+<p><%= format_date(@sprint.starts_on) %> – <%= format_date(@sprint.ends_on) %></p>
+<p><%= link_to l(:label_scrum_backlog), project_scrum_backlog_path(@project) %></p>
+
+<h3><%= l(:label_scrum_history) %></h3>
+<% if @event_count > @events.length %>
+  <p><%= l(:label_scrum_history_limit, :shown => @events.length, :total => @event_count) %></p>
+<% end %>
+<% if @events.any? %>
+  <ol class="scrum-sprint-history">
+    <% @events.each do |event| %>
+      <li>
+        <strong><%= l(:"label_scrum_event_#{event.event_type}") %></strong>
+        <span><%= event.actor_login %> · <%= format_time(event.created_at) %></span>
+        <dl>
+          <% event.recorded_changes.each do |field, values| %>
+            <dt><%= l(:"label_scrum_field_#{field}") %></dt>
+            <dd><%= values.first.presence || '—' %> → <%= values.last.presence || '—' %></dd>
+          <% end %>
+        </dl>
+      </li>
+    <% end %>
+  </ol>
+<% else %>
+  <p class="nodata"><%= l(:label_no_data) %></p>
+<% end %>

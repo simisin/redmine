@@ -1,0 +1,2 @@
+# Preserve the CRLF fixture byte-for-byte from the official release.
+test/fixtures/files/import_crlf_with_newline_in_quoted_header.csv -text

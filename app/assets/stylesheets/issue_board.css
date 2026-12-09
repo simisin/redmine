@@ -1,0 +1,150 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+
+.issue-board-description {
+  color: var(--oc-gray-7);
+  margin-block-end: 1rem;
+}
+
+.issue-board-filter {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin-block-end: 1rem;
+}
+
+.issue-board-filter select {
+  max-inline-size: 100%;
+}
+
+.issue-board-limit {
+  background: var(--oc-yellow-0);
+  border-inline-start: 3px solid var(--oc-yellow-6);
+  padding: 0.75rem 1rem;
+}
+
+.issue-board {
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+}
+
+.issue-board-column {
+  background: var(--oc-gray-0);
+  border: 1px solid var(--oc-gray-3);
+  border-radius: 0.5rem;
+  min-width: 0;
+  padding: 0.75rem;
+}
+
+.issue-board-column--over-limit {
+  border-color: var(--oc-orange-6);
+}
+
+.issue-board-column h3 {
+  align-items: center;
+  display: flex;
+  gap: 0.5rem;
+  justify-content: space-between;
+  margin: 0 0 0.75rem;
+}
+
+.issue-board-counts {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  justify-content: end;
+}
+
+.issue-board-count {
+  background: var(--oc-gray-2);
+  border-radius: 1rem;
+  font-size: 0.8rem;
+  padding: 0.2rem 0.55rem;
+}
+
+.issue-board-wip-count {
+  color: var(--oc-gray-7);
+  font-size: 0.75rem;
+}
+
+.issue-board-sample-notice {
+  color: var(--oc-gray-7);
+  font-size: 0.8rem;
+  margin-block: 0.6rem 0;
+}
+
+.issue-board-column .nodata {
+  background: transparent;
+  border: 0;
+  color: var(--oc-gray-6);
+  margin: 0;
+  padding: 0.75rem 0;
+}
+
+.issue-board-wip-warning {
+  background: var(--oc-orange-0);
+  border-inline-start: 3px solid var(--oc-orange-6);
+  color: var(--oc-gray-9);
+  margin-block: 0 0.75rem;
+  padding: 0.6rem;
+}
+
+.issue-board-limit-list {
+  display: grid;
+  gap: 0.75rem;
+  margin-block: 1rem;
+  max-width: 42rem;
+}
+
+.issue-board-limit-form {
+  align-items: center;
+  background: var(--oc-gray-0);
+  border: 1px solid var(--oc-gray-3);
+  border-radius: 0.5rem;
+  display: grid;
+  gap: 0.75rem;
+  grid-template-columns: minmax(8rem, 1fr) minmax(6rem, 10rem) auto;
+  padding: 0.75rem;
+}
+
+.issue-board-limit-form input[type="number"] {
+  box-sizing: border-box;
+  inline-size: 100%;
+}
+
+@media (max-width: 600px) {
+  .issue-board-limit-form {
+    grid-template-columns: 1fr;
+  }
+}
+
+.issue-board-cards {
+  display: grid;
+  gap: 0.6rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.issue-board-card {
+  background: white;
+  border: 1px solid var(--oc-gray-3);
+  border-radius: 0.4rem;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+  overflow-wrap: anywhere;
+}
+
+.issue-board-card a {
+  display: block;
+  padding: 0.8rem;
+  text-decoration: none;
+}
+
+.issue-board-card a:hover,
+.issue-board-card a:focus-visible {
+  background: var(--oc-blue-0);
+  outline: 2px solid var(--oc-blue-6);
+  outline-offset: 2px;
+}

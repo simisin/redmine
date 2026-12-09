@@ -1,0 +1,30 @@
+<%# SPDX-License-Identifier: GPL-2.0-or-later %>
+
+<% content_for :header_tags do %>
+  <%= stylesheet_link_tag 'issue_board', :media => 'all' %>
+<% end %>
+
+<h2><%= l(:label_kanban_wip_limits) %></h2>
+<% html_title(l(:label_kanban_wip_limits)) %>
+
+<p><%= l(:label_kanban_wip_limits_description) %></p>
+<p><%= l(:label_kanban_wip_limits_blank) %></p>
+
+<% if @limit_error %>
+  <div id="issue-board-limit-error" class="flash error" role="alert"><%= @limit_error %></div>
+<% end %>
+
+<div class="issue-board-limit-list">
+  <% @statuses.each do |status| %>
+    <% value = @submitted_status_id == status.id ? @submitted_value : @limits[status.id]&.maximum_issues %>
+    <% input_options = {:id => "maximum_issues_#{status.id}", :min => 1, :max => IssueBoardLimit::MAXIMUM_ISSUES, :step => 1} %>
+    <% input_options[:aria] = {:invalid => true, :describedby => 'issue-board-limit-error'} if @submitted_status_id == status.id %>
+    <%= form_tag project_issue_board_limit_path(@project, status), :method => :patch, :class => 'issue-board-limit-form' do %>
+      <%= label_tag "maximum_issues_#{status.id}", status.name %>
+      <%= number_field_tag :maximum_issues, value, input_options %>
+      <%= submit_tag l(:button_save), :name => nil %>
+    <% end %>
+  <% end %>
+</div>
+
+<p><%= link_to l(:label_kanban_board), project_issue_board_path(@project) %></p>

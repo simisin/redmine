@@ -1,0 +1,15 @@
+<%# SPDX-License-Identifier: GPL-2.0-or-later %>
+
+<li class="scrum-backlog-issue">
+  <%= link_to "##{issue.id} #{issue.subject}", issue_path(issue), :class => 'scrum-backlog-issue-link' %>
+  <% assignment = @assignments[issue.id] %>
+  <% if !issue.closed? && (assignment.nil? || @assignable_sprint_ids.include?(assignment.project_sprint_id)) && issue.attributes_editable?(User.current) %>
+    <%= form_tag project_issue_sprint_assignment_path(@project, issue), :method => :patch, :class => 'scrum-backlog-assignment-form' do %>
+      <%= label_tag "project_sprint_id_#{issue.id}", l(:label_scrum_sprint) %>
+      <%= select_tag :project_sprint_id,
+                     options_for_select([[l(:label_scrum_unassigned), '']] + @assignable_sprints.map {|sprint| [sprint.name, sprint.id]}, assignment&.project_sprint_id),
+                     :id => "project_sprint_id_#{issue.id}" %>
+      <%= submit_tag l(:button_save), :name => nil %>
+    <% end %>
+  <% end %>
+</li>

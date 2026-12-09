@@ -1,0 +1,713 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Import verified Git-host pushes from operator-managed local Git mirrors."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import resource
+import selectors
+import signal
+import stat
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+
+ROOT = Path(__file__).resolve().parents[1]
+RAILS = ROOT / "bin" / "rails"
+BRIDGE = ROOT / "tools" / "git_host_sync_bridge.rb"
+GIT = Path("/usr/bin/git")
+MAX_ID = 2**63 - 1
+MAX_REGISTRY_BYTES = 64 * 1024
+MAX_BRIDGE_BYTES = 128 * 1024
+MAX_GIT_BYTES = 64 * 1024
+MAX_REFS = 1_000
+MAX_COMMITS = 10_000
+PAGE_SIZE = 100
+SHA = re.compile(r"[0-9a-f]{40}\Z")
+REF = re.compile(r"refs/heads/[A-Za-z0-9][A-Za-z0-9._/-]{0,200}\Z")
+FAIL_CODES = frozenset({
+    "mirror_unavailable", "ref_missing", "commit_missing", "not_ancestor",
+    "git_failed", "bridge_failed", "import_failed", "timeout",
+    "capacity_exceeded", "sha_missing", "head_mismatch", "mirror_scope",
+})
+STATUSES = frozenset({"completed", "pending", "failed", "skipped"})
+PROVIDERS = frozenset({"github", "gitlab", "bitbucket", "azure_devops"})
+
+
+class SyncError(Exception):
+    """A bounded operation failed without exposing a path or record value."""
+
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)
+
+
+class WorkerBusy(SyncError):
+    """Another worker holds the local single-worker lock."""
+
+    def __init__(self):
+        super().__init__("worker_busy")
+
+
+def safe_git_environment() -> dict[str, str]:
+    """Disable Git environment overrides and implicit network object fetches."""
+    environment = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    environment.update({
+        "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.allow",
+        "GIT_CONFIG_VALUE_0": "never",
+    })
+    return environment
+
+
+def _positive_id(value: object) -> int:
+    if type(value) is not int or not 0 < value <= MAX_ID:
+        raise SyncError("bridge_failed")
+    return value
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _json_object(data: bytes, failure_code: str) -> dict[str, object]:
+    try:
+        value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object)
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        raise SyncError(failure_code) from exc
+    if not isinstance(value, dict):
+        raise SyncError(failure_code)
+    return value
+
+
+def _absolute_unsymlinked(path: Path) -> Path:
+    if not path.is_absolute() or ".." in path.parts:
+        raise SyncError("mirror_unavailable")
+    try:
+        resolved = path.resolve(strict=True)
+        if resolved != path:
+            raise SyncError("mirror_unavailable")
+        for component in (path, *path.parents):
+            if stat.S_ISLNK(component.lstat().st_mode):
+                raise SyncError("mirror_unavailable")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SyncError("mirror_unavailable") from exc
+    return path
+
+
+def read_registry(path: Path) -> dict[int, Path]:
+    """Load an owner-only operator mapping without following its file symlink."""
+    try:
+        _absolute_unsymlinked(path.parent)
+    except SyncError as exc:
+        raise SyncError("registry_unavailable") from exc
+    try:
+        parent = path.parent.stat()
+    except OSError as exc:
+        raise SyncError("registry_unavailable") from exc
+    if parent.st_uid != os.geteuid() or parent.st_mode & 0o077:
+        raise SyncError("registry_unavailable")
+    if not path.is_absolute() or ".." in path.parts:
+        raise SyncError("registry_unavailable")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise SyncError("registry_unavailable") from exc
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or (info.st_mode & 0o777) != 0o600
+            or info.st_nlink != 1
+            or not 0 < info.st_size <= MAX_REGISTRY_BYTES
+        ):
+            raise SyncError("registry_unavailable")
+        data = os.read(fd, MAX_REGISTRY_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(data) > MAX_REGISTRY_BYTES:
+        raise SyncError("registry_unavailable")
+    payload = _json_object(data, "registry_unavailable")
+    if (
+        set(payload) != {"version", "repositories"}
+        or type(payload.get("version")) is not int
+        or payload["version"] != 1
+        or not isinstance(payload.get("repositories"), dict)
+    ):
+        raise SyncError("registry_unavailable")
+    repositories = payload["repositories"]
+    if len(repositories) > 10_000:
+        raise SyncError("registry_unavailable")
+    mapping: dict[int, Path] = {}
+    for raw_id, raw_path in repositories.items():
+        if (
+            not isinstance(raw_id, str)
+            or len(raw_id) > 19
+            or not re.fullmatch(r"[1-9][0-9]*", raw_id)
+            or int(raw_id) > MAX_ID
+            or not isinstance(raw_path, str)
+            or not raw_path.startswith("/")
+            or "\x00" in raw_path
+            or raw_path != os.path.normpath(raw_path)
+        ):
+            raise SyncError("registry_unavailable")
+        try:
+            if len(raw_path.encode("utf-8")) > 4096:
+                raise SyncError("registry_unavailable")
+        except UnicodeEncodeError as exc:
+            raise SyncError("registry_unavailable") from exc
+        mapping[int(raw_id)] = Path(raw_path)
+    return mapping
+
+
+@contextmanager
+def single_worker_lock(registry_path: Path) -> Iterator[None]:
+    """Hold one owner-only lock for the complete list/import/reconcile pass."""
+    lock_path = registry_path.parent / ".git_host_sync_worker.lock"
+    try:
+        fd = os.open(
+            lock_path,
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+        )
+    except OSError as exc:
+        raise SyncError("lock_unavailable") from exc
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or (info.st_mode & 0o777) != 0o600
+            or info.st_nlink != 1
+        ):
+            raise SyncError("lock_unavailable")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise WorkerBusy() from exc
+        except OSError as exc:
+            raise SyncError("lock_unavailable") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+class MirrorRoot:
+    """Validate every mapped bare mirror against an operator-owned root."""
+
+    def __init__(self, path: Path, *, worker_uid: int | None = None):
+        self.path = _absolute_unsymlinked(path)
+        self.worker_uid = os.geteuid() if worker_uid is None else worker_uid
+        info = self.path.stat()
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or self.worker_uid == 0
+            or info.st_uid == self.worker_uid
+            or info.st_mode & 0o022
+        ):
+            raise SyncError("mirror_unavailable")
+        self.owner_uid = info.st_uid
+
+    def validate(self, path: Path) -> Path:
+        path = _absolute_unsymlinked(path)
+        try:
+            relative = path.relative_to(self.path)
+        except ValueError as exc:
+            raise SyncError("mirror_unavailable") from exc
+        if not relative.parts:
+            raise SyncError("mirror_unavailable")
+        current = self.path
+        for part in relative.parts:
+            current = current / part
+            try:
+                info = current.stat()
+            except OSError as exc:
+                raise SyncError("mirror_unavailable") from exc
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != self.owner_uid
+                or info.st_mode & 0o022
+            ):
+                raise SyncError("mirror_unavailable")
+        for name, directory in (("HEAD", False), ("objects", True), ("refs", True)):
+            try:
+                entry = (path / name).lstat()
+            except OSError as exc:
+                raise SyncError("mirror_unavailable") from exc
+            if (
+                (not stat.S_ISDIR(entry.st_mode) if directory else not stat.S_ISREG(entry.st_mode))
+                or entry.st_uid != self.owner_uid
+                or entry.st_mode & 0o022
+            ):
+                raise SyncError("mirror_unavailable")
+        for name in ("config", "packed-refs"):
+            optional = path / name
+            if os.path.lexists(optional):
+                entry = optional.lstat()
+                if (
+                    not stat.S_ISREG(entry.st_mode)
+                    or entry.st_uid != self.owner_uid
+                    or entry.st_mode & 0o022
+                ):
+                    raise SyncError("mirror_unavailable")
+        if os.path.lexists(path / "objects" / "info" / "alternates"):
+            raise SyncError("mirror_unavailable")
+        return path
+
+
+@contextmanager
+def mirror_import_lock(mirror: Path) -> Iterator[None]:
+    """Hold the mirror directory lock shared with the operator updater."""
+    try:
+        fd = os.open(
+            mirror, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        )
+    except OSError as exc:
+        raise SyncError("mirror_unavailable") from exc
+    try:
+        actual = os.fstat(fd)
+        expected = os.stat(mirror, follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(actual.st_mode)
+            or (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino)
+        ):
+            raise SyncError("mirror_unavailable")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, OSError) as exc:
+            raise SyncError("mirror_unavailable") from exc
+        yield
+    except OSError as exc:
+        raise SyncError("mirror_unavailable") from exc
+    finally:
+        os.close(fd)
+
+
+def _kill_group(process: subprocess.Popen[bytes]) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def run_bounded(
+    argv: list[str], *, timeout: float, output_limit: int, memory_limit: int,
+    failure_code: str, cwd: Path | None = None, env: dict[str, str] | None = None,
+    file_size_limit: int | None = None,
+) -> tuple[int, bytes]:
+    """Run fixed argv with bounded resources, output, and process-group lifetime."""
+    def limits() -> None:
+        cpu = max(2, int(timeout) + 1)
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 1))
+        resource.setrlimit(resource.RLIMIT_AS, (memory_limit, memory_limit))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        if file_size_limit is not None:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (file_size_limit, file_size_limit))
+
+    try:
+        process = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, cwd=cwd, env=env,
+            start_new_session=True, preexec_fn=limits,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SyncError(failure_code) from exc
+    assert process.stdout is not None
+    output = bytearray()
+    deadline = time.monotonic() + timeout
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SyncError("timeout")
+                for key, _ in selector.select(remaining):
+                    chunk = os.read(key.fd, min(4096, output_limit + 1 - len(output)))
+                    if not chunk:
+                        selector.unregister(process.stdout)
+                        break
+                    output.extend(chunk)
+                    if len(output) > output_limit:
+                        raise SyncError("capacity_exceeded")
+        remaining = deadline - time.monotonic()
+        return process.wait(timeout=max(0, remaining)), bytes(output)
+    except subprocess.TimeoutExpired as exc:
+        _kill_group(process)
+        raise SyncError("timeout") from exc
+    except (SyncError, KeyboardInterrupt, SystemExit):
+        _kill_group(process)
+        raise
+    except OSError as exc:
+        _kill_group(process)
+        raise SyncError(failure_code) from exc
+    finally:
+        process.stdout.close()
+
+
+class Bridge:
+    """Call the private Rails command using only fixed subcommands and IDs."""
+
+    def call(self, command: str, *args: int | str) -> dict[str, object]:
+        if command not in {"list", "import", "satisfy", "reconcile", "fail"}:
+            raise SyncError("bridge_failed")
+        if command == "list":
+            if len(args) != 2 or any(type(arg) is not int or not 0 <= arg <= MAX_ID for arg in args):
+                raise SyncError("bridge_failed")
+        elif command == "import":
+            if (
+                len(args) != 2 or type(args[0]) is not int
+                or not 0 < args[0] <= MAX_ID
+                or type(args[1]) is not str
+                or (args[1] != "-" and not SHA.fullmatch(args[1]))
+            ):
+                raise SyncError("bridge_failed")
+        elif command == "fail":
+            if (
+                len(args) != 2 or type(args[0]) is not int
+                or not 0 < args[0] <= MAX_ID or type(args[1]) is not str
+                or args[1] not in FAIL_CODES
+            ):
+                raise SyncError("bridge_failed")
+        elif len(args) != 1 or type(args[0]) is not int or not 0 < args[0] <= MAX_ID:
+            raise SyncError("bridge_failed")
+
+        code, output = run_bounded(
+            [str(RAILS), "runner", str(BRIDGE), command, *(str(arg) for arg in args)],
+            timeout=180, output_limit=MAX_BRIDGE_BYTES,
+            memory_limit=2 * 1024**3, failure_code="bridge_failed", cwd=ROOT,
+            env=safe_git_environment(),
+        )
+        if code != 0 or output.count(b"\n") != 1:
+            raise SyncError("bridge_failed")
+        payload = _json_object(output, "bridge_failed")
+        if command == "list":
+            _validate_page(payload, args[0], args[1])
+        elif payload.get("status") not in STATUSES:
+            raise SyncError("bridge_failed")
+        return payload
+
+
+def _validate_page(payload: dict[str, object], pending_cursor: int, repository_cursor: int) -> None:
+    pending = payload.get("pending")
+    repositories = payload.get("repositories")
+    if not isinstance(pending, list) or not isinstance(repositories, list):
+        raise SyncError("bridge_failed")
+    if len(pending) > PAGE_SIZE or len(repositories) > PAGE_SIZE:
+        raise SyncError("bridge_failed")
+    prior = pending_cursor
+    for item in pending:
+        if not isinstance(item, dict):
+            raise SyncError("bridge_failed")
+        record_id = _positive_id(item.get("id"))
+        _positive_id(item.get("connection_id"))
+        _positive_id(item.get("repository_id"))
+        checkpoint_ref = item.get("checkpoint_ref")
+        checkpoint_sha = item.get("checkpoint_sha")
+        if (
+            record_id <= prior or not isinstance(item.get("provider"), str)
+            or item["provider"] not in PROVIDERS
+            or not isinstance(item.get("ref"), str)
+            or not isinstance(item.get("after"), str)
+            or not {"before", "checkpoint_ref", "checkpoint_sha"}.issubset(item)
+            or (item["before"] is not None and (
+                not isinstance(item["before"], str)
+                or not SHA.fullmatch(item["before"])
+            ))
+            or not (
+                (checkpoint_ref is None and checkpoint_sha is None)
+                or (
+                    isinstance(checkpoint_ref, str) and REF.fullmatch(checkpoint_ref)
+                    and isinstance(checkpoint_sha, str) and SHA.fullmatch(checkpoint_sha)
+                )
+            )
+        ):
+            raise SyncError("bridge_failed")
+        prior = record_id
+    next_pending = payload.get("next_pending_cursor")
+    if (len(pending) == PAGE_SIZE) != (next_pending is not None):
+        raise SyncError("bridge_failed")
+    if next_pending is not None and (
+        type(next_pending) is not int or next_pending != prior
+    ):
+        raise SyncError("bridge_failed")
+    if repositories or payload.get("next_repository_cursor") is not None:
+        raise SyncError("bridge_failed")
+
+
+class LocalGit:
+    """Inspect one already-updated bare mirror without network operations."""
+
+    def _run(self, mirror: Path, *args: str, limit: int = MAX_GIT_BYTES) -> tuple[int, str]:
+        code, output = run_bounded(
+            [str(GIT), "-c", "protocol.allow=never", f"--git-dir={mirror}", *args],
+            timeout=20, output_limit=limit, memory_limit=512 * 1024**2,
+            failure_code="git_failed", env=safe_git_environment(),
+        )
+        try:
+            return code, output.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise SyncError("git_failed") from exc
+
+    def check_capacity(self, mirror: Path) -> None:
+        for relative in ("info/grafts", "shallow", "commondir", "refs/replace"):
+            if os.path.lexists(mirror / relative):
+                raise SyncError("mirror_unavailable")
+        code, output = self._run(mirror, "rev-parse", "--is-bare-repository")
+        if code != 0 or output.strip() != "true":
+            raise SyncError("mirror_unavailable")
+        code, output = self._run(
+            mirror, "for-each-ref", "--count=1", "--format=%(refname)",
+            "refs/replace",
+        )
+        if code != 0 or output.strip():
+            raise SyncError("mirror_unavailable")
+        code, output = self._run(
+            mirror, "for-each-ref", f"--count={MAX_REFS + 1}",
+            "--format=%(objectname)", "refs/heads",
+        )
+        if code != 0:
+            raise SyncError("git_failed")
+        if len(output.splitlines()) > MAX_REFS:
+            raise SyncError("capacity_exceeded")
+        code, output = self._run(
+            mirror, "rev-list", "--count", f"--max-count={MAX_COMMITS + 1}", "--all",
+        )
+        if code != 0 or not output.strip().isdigit():
+            raise SyncError("git_failed")
+        if int(output.strip()) > MAX_COMMITS:
+            raise SyncError("capacity_exceeded")
+
+    def verify_push(
+        self, mirror: Path, ref: str, expected: str,
+        checkpoint_ref: str | None = None, checkpoint_sha: str | None = None,
+        before: str | None = None,
+    ) -> None:
+        if not isinstance(ref, str) or not isinstance(expected, str):
+            raise SyncError("ref_missing")
+        try:
+            ref_length = len(ref.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            raise SyncError("ref_missing") from exc
+        if (
+            not REF.fullmatch(ref)
+            or ref_length > 255
+            or "\x00" in ref
+        ):
+            raise SyncError("ref_missing")
+        if not SHA.fullmatch(expected):
+            raise SyncError("commit_missing")
+        code, _ = self._run(mirror, "check-ref-format", ref)
+        if code != 0:
+            raise SyncError("ref_missing")
+        code, output = self._run(
+            mirror, "for-each-ref", "--count=2", "--format=%(refname)", "refs/heads"
+        )
+        if code != 0 or output.splitlines() != [ref]:
+            raise SyncError("ref_missing")
+        code, output = self._run(
+            mirror, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}",
+        )
+        if code != 0 or not SHA.fullmatch(output.strip()):
+            raise SyncError("ref_missing")
+        head = output.strip()
+        code, output = self._run(
+            mirror, "rev-parse", "--verify", "--end-of-options", f"{expected}^{{commit}}",
+        )
+        if code != 0 or output.strip() != expected:
+            raise SyncError("commit_missing")
+        if head != expected:
+            raise SyncError("head_mismatch")
+        if checkpoint_ref is not None or checkpoint_sha is not None:
+            if (
+                checkpoint_ref != ref
+                or not isinstance(checkpoint_sha, str)
+                or not SHA.fullmatch(checkpoint_sha)
+            ):
+                raise SyncError("not_ancestor")
+            code, _ = self._run(
+                mirror, "merge-base", "--is-ancestor", checkpoint_sha, head
+            )
+            if code != 0:
+                raise SyncError("not_ancestor" if code == 1 else "git_failed")
+        if before is not None:
+            if not isinstance(before, str) or not SHA.fullmatch(before):
+                raise SyncError("commit_missing")
+            if before != "0" * 40:
+                code, output = self._run(
+                    mirror, "rev-parse", "--verify", "--end-of-options",
+                    f"{before}^{{commit}}",
+                )
+                if code != 0 or output.strip() != before:
+                    raise SyncError("commit_missing")
+                code, _ = self._run(
+                    mirror, "merge-base", "--is-ancestor", before, head,
+                )
+                if code != 0:
+                    raise SyncError("not_ancestor" if code == 1 else "git_failed")
+
+
+class Worker:
+    """Handle due deliveries without unsigned full-repository reconciliation."""
+
+    def __init__(
+        self, mapping: dict[int, Path], mirrors: MirrorRoot, bridge: Bridge,
+        git: LocalGit,
+    ):
+        self.mapping = mapping
+        self.mirrors = mirrors
+        self.bridge = bridge
+        self.git = git
+        self.completed = 0
+        self.retrying = 0
+        self.failed = 0
+        self.reconciled = 0
+        self.errors = 0
+        self.checkpoints: dict[int, tuple[str | None, str | None]] = {}
+
+    def _mirror(self, repository_id: int) -> Path:
+        path = self.mapping.get(repository_id)
+        if path is None:
+            raise SyncError("mirror_unavailable")
+        return self.mirrors.validate(path)
+
+    def _pending(self, item: dict[str, object]) -> None:
+        delivery_id = _positive_id(item["id"])
+        try:
+            if item["provider"] != "github" and item["before"] is None:
+                raise SyncError("mirror_scope")
+            repository_id = _positive_id(item["repository_id"])
+            checkpoint_ref, checkpoint_sha = self.checkpoints.get(
+                repository_id, (item["checkpoint_ref"], item["checkpoint_sha"])
+            )
+            mirror = self._mirror(repository_id)
+            with mirror_import_lock(mirror):
+                self.git.check_capacity(mirror)
+                if item.get("before") is None:
+                    self.git.verify_push(
+                        mirror, item["ref"], item["after"],
+                        checkpoint_ref, checkpoint_sha,
+                    )
+                else:
+                    self.git.verify_push(
+                        mirror, item["ref"], item["after"],
+                        checkpoint_ref, checkpoint_sha, before=item["before"],
+                    )
+                try:
+                    result = self.bridge.call(
+                        "import", delivery_id, checkpoint_sha or "-"
+                    )
+                except SyncError as exc:
+                    raise SyncError("timeout" if exc.code == "timeout" else "import_failed") from exc
+            if result["status"] == "completed":
+                self.checkpoints[repository_id] = (item["ref"], item["after"])
+                self.completed += 1
+                return
+            if result["status"] == "skipped":
+                return
+            raise SyncError("sha_missing" if result["status"] == "pending" else "import_failed")
+        except SyncError as exc:
+            if exc.code in {"head_mismatch", "ref_missing", "commit_missing", "not_ancestor"}:
+                try:
+                    result = self.bridge.call("satisfy", delivery_id)
+                    if result["status"] == "completed":
+                        self.completed += 1
+                        return
+                    if result["status"] == "skipped":
+                        return
+                except SyncError:
+                    self.errors += 1
+                    return
+            code = exc.code if exc.code in FAIL_CODES else "bridge_failed"
+            try:
+                result = self.bridge.call("fail", delivery_id, code)
+                if result["status"] == "pending":
+                    self.retrying += 1
+                elif result["status"] == "failed":
+                    self.failed += 1
+                elif result["status"] == "completed":
+                    self.completed += 1
+            except SyncError:
+                self.errors += 1
+
+    def _reconcile(self, repository_id: int) -> None:
+        try:
+            mirror = self._mirror(_positive_id(repository_id))
+            self.git.check_capacity(mirror)
+            result = self.bridge.call("reconcile", repository_id)
+            if result["status"] in {"completed", "skipped"}:
+                self.reconciled += 1
+            else:
+                self.errors += 1
+        except SyncError:
+            self.errors += 1
+
+    def run(self) -> dict[str, int]:
+        pending_cursor = 0
+        repository_cursor = 0
+        while True:
+            page = self.bridge.call("list", pending_cursor, repository_cursor)
+            for item in page["pending"]:
+                self._pending(item)
+            for repository_id in page["repositories"]:
+                self._reconcile(repository_id)
+            next_pending = page["next_pending_cursor"]
+            next_repository = page["next_repository_cursor"]
+            if next_pending is None and next_repository is None:
+                break
+            pending_cursor = MAX_ID if next_pending is None else next_pending
+            repository_cursor = MAX_ID if next_repository is None else next_repository
+        return {
+            "completed": self.completed, "retrying": self.retrying,
+            "failed": self.failed,
+            "reconciled": self.reconciled, "errors": self.errors,
+        }
+
+
+def main() -> int:
+    def terminate(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
+    registry_name = os.environ.get("REDMINE_GIT_SYNC_REGISTRY", "")
+    root_name = os.environ.get("REDMINE_GIT_SYNC_MIRROR_ROOT", "")
+    if not registry_name or not root_name:
+        print("Git sync worker configuration is unavailable", file=sys.stderr)
+        return 2
+    registry_path = Path(registry_name)
+    try:
+        mapping = read_registry(registry_path)
+        mirrors = MirrorRoot(Path(root_name))
+        with single_worker_lock(registry_path):
+            summary = Worker(mapping, mirrors, Bridge(), LocalGit()).run()
+    except WorkerBusy:
+        print("Git sync worker is already running", file=sys.stderr)
+        return 75
+    except SyncError as exc:
+        print(f"Git sync worker failed: {exc.code}", file=sys.stderr)
+        return 2
+    print(json.dumps(summary, separators=(",", ":")))
+    return 1 if summary["errors"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

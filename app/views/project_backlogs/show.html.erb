@@ -1,0 +1,63 @@
+<%# SPDX-License-Identifier: GPL-2.0-or-later %>
+
+<% content_for :header_tags do %>
+  <%= stylesheet_link_tag 'scrum_backlog', :media => 'all' %>
+<% end %>
+
+<div class="contextual">
+  <%= link_to l(:label_scrum_new_sprint), new_project_sprint_path(@project) if User.current.allowed_to?(:edit_project, @project) %>
+  <%= link_to l(:label_kanban_board), project_issue_board_path(@project) %>
+</div>
+
+<h2><%= l(:label_scrum_backlog) %></h2>
+<% html_title(l(:label_scrum_backlog)) %>
+
+<p class="scrum-backlog-description"><%= l(:label_scrum_backlog_description) %></p>
+<% if @issue_count > @issues.length %>
+  <p class="scrum-backlog-limit"><%= l(:label_scrum_backlog_limit, :shown => @issues.length, :total => @issue_count) %></p>
+<% end %>
+
+<div class="scrum-backlog-groups">
+  <% backlog_issues = @issues_by_sprint.fetch(nil, []) %>
+  <section class="scrum-backlog-section" aria-labelledby="scrum-backlog-unassigned">
+    <h3 id="scrum-backlog-unassigned"><%= l(:label_scrum_unassigned) %> <span class="scrum-backlog-count"><%= @backlog_count %></span></h3>
+    <% if backlog_issues.any? %>
+      <ul class="scrum-backlog-issues"><%= render :partial => 'issue', :collection => backlog_issues %></ul>
+    <% elsif @backlog_count.positive? %>
+      <p class="scrum-backlog-empty"><%= l(:label_scrum_outside_sample) %></p>
+    <% else %>
+      <p class="scrum-backlog-empty"><%= l(:label_no_data) %></p>
+    <% end %>
+  </section>
+
+  <% @sprints.each do |sprint| %>
+    <% sprint_issues = @issues_by_sprint.fetch(sprint.id, []) %>
+    <% sprint_count = @sprint_issue_counts.fetch(sprint.id, 0) %>
+    <section class="scrum-backlog-section" aria-labelledby="scrum-sprint-<%= sprint.id %>">
+      <h3 id="scrum-sprint-<%= sprint.id %>"><%= sprint.name %> <span class="scrum-backlog-count"><%= sprint_count %></span></h3>
+      <p class="scrum-backlog-dates"><%= format_date(sprint.starts_on) %> – <%= format_date(sprint.ends_on) %></p>
+      <p class="scrum-backlog-state"><%= l(:label_scrum_state) %>: <%= l(:"label_scrum_state_#{sprint.state}") %></p>
+      <% if User.current.allowed_to?(:edit_project, @project) %>
+        <div class="scrum-sprint-actions">
+          <%= link_to l(:label_scrum_history), project_sprint_path(@project, sprint) %>
+          <%= link_to l(:button_edit), edit_project_sprint_path(@project, sprint) unless sprint.state == 'closed' %>
+          <% case sprint.state %>
+          <% when 'planned' %>
+            <%= button_to l(:label_scrum_start), start_project_sprint_path(@project, sprint), :method => :patch %>
+          <% when 'active' %>
+            <%= button_to l(:label_scrum_close), close_project_sprint_path(@project, sprint), :method => :patch %>
+          <% when 'closed' %>
+            <%= button_to l(:label_scrum_reopen), reopen_project_sprint_path(@project, sprint), :method => :patch %>
+          <% end %>
+        </div>
+      <% end %>
+      <% if sprint_issues.any? %>
+        <ul class="scrum-backlog-issues"><%= render :partial => 'issue', :collection => sprint_issues %></ul>
+      <% elsif sprint_count.positive? %>
+        <p class="scrum-backlog-empty"><%= l(:label_scrum_outside_sample) %></p>
+      <% else %>
+        <p class="scrum-backlog-empty"><%= l(:label_no_data) %></p>
+      <% end %>
+    </section>
+  <% end %>
+</div>

@@ -1,0 +1,54 @@
+name: Windows SCM argv
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-scm-argv:
+    runs-on: windows-2025
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Verify Git and configure SQLite
+        shell: pwsh
+        run: |
+          git --version
+          if ($LASTEXITCODE -ne 0) { throw 'Git is required' }
+          @('test:', '  adapter: sqlite3', '  database: db/test.sqlite3') |
+            Set-Content -Path config/database.yml -Encoding utf8
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3.14'
+          bundler-cache: true
+
+      - name: Verify native Ruby argv handling
+        run: ruby tools/windows_scm_argv_check.rb
+
+      - name: Prepare Rails database and Git fixture
+        env:
+          RAILS_ENV: test
+          SCMS: git
+        shell: pwsh
+        run: |
+          bundle exec rake ci:setup
+          if ($LASTEXITCODE -ne 0) { throw 'Rails test setup failed' }
+          if (!(Test-Path tmp/test/git_repository/HEAD)) { throw 'Git fixture is missing' }
+
+      - name: Verify Windows Git compatibility and sync rejection
+        env:
+          RAILS_ENV: test
+        shell: pwsh
+        run: |
+          bundle exec rails test test/unit/repository_git_test.rb -n '/test_windows_/'
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Git repository tests failed' }
+          bundle exec rails test test/unit/git_host_connection_test.rb -n '/test_windows_/'
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Git host connection tests failed' }

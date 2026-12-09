@@ -1,0 +1,903 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Opt-in direct-TLS ASGI front controller for the private Rails process."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import ipaddress
+import os
+import re
+import stat
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+from git_host_ingress_gateway import (
+    COLLECTION,
+    CONNECTION,
+    DELIVERY,
+    GitHostIngressGateway,
+    read_private_key,
+    require_private_file,
+)
+from python_project_route import (
+    MAX_PROJECT_JSON_BYTES,
+    ProjectRouteUnavailable,
+    project_json_with_oracle,
+)
+from websockets.asyncio.client import unix_connect
+from websockets.exceptions import ConnectionClosed, WebSocketException
+
+HEADER_NAME = re.compile(rb"\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
+PUBLIC_HOST = re.compile(r"\A[a-z0-9.-]+(?::[0-9]{1,5})?\Z", re.IGNORECASE)
+PROJECT_JSON_PATH = re.compile(rb"\A/projects/([1-9][0-9]{0,18})\.json\Z")
+HOP_HEADERS = {
+    b"connection",
+    b"proxy-connection",
+    b"keep-alive",
+    b"te",
+    b"trailer",
+    b"transfer-encoding",
+    b"upgrade",
+    b"proxy-authenticate",
+    b"proxy-authorization",
+}
+FRAMING_HEADERS = {b"host", b"content-length", b"transfer-encoding", b"expect"}
+WEBSOCKET_HANDSHAKE_HEADERS = {
+    b"host",
+    b"origin",
+    b"sec-websocket-key",
+    b"sec-websocket-version",
+    b"sec-websocket-protocol",
+    b"sec-websocket-extensions",
+    b"sec-websocket-accept",
+}
+MAX_HEADERS = 128
+MAX_HEADER_VALUE = 16 * 1024
+MAX_HEADER_TOTAL = 64 * 1024
+MAX_TARGET_BYTES = 16 * 1024
+SOCKET_WAIT_SECONDS = 5
+PROJECT_READ_SECONDS = 0.2
+PROJECT_MIN_READ_SECONDS = 0.01
+PROJECT_SEND_RESERVE_SECONDS = 0.1
+
+
+def valid_public_host(value: str) -> bool:
+    if not PUBLIC_HOST.fullmatch(value) or len(value) > 259:
+        return False
+    hostname, separator, port = value.rpartition(":")
+    if not separator:
+        hostname = value
+    elif not 1 <= int(port) <= 65535:
+        return False
+    labels = hostname.split(".")
+    return bool(labels) and all(
+        re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label, re.IGNORECASE)
+        for label in labels
+    )
+
+
+class ProxyClientError(Exception):
+    def __init__(self, status: int) -> None:
+        self.status = status
+
+
+class ProxyUpstreamError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class ProxyLimits:
+    header_count: int = MAX_HEADERS
+    header_value_bytes: int = MAX_HEADER_VALUE
+    header_total_bytes: int = MAX_HEADER_TOTAL
+    target_bytes: int = MAX_TARGET_BYTES
+    request_bytes: int = 2 * 1024 * 1024 * 1024
+    response_bytes: int = 2 * 1024 * 1024 * 1024
+    websocket_message_bytes: int = 1024 * 1024
+    http_connections: int = 32
+    websocket_connections: int = 64
+    request_seconds: int = 300
+    response_seconds: int = 600
+
+    def __post_init__(self) -> None:
+        bounds = {
+            "header_count": 1024,
+            "header_value_bytes": 128 * 1024,
+            "header_total_bytes": 1024 * 1024,
+            "target_bytes": 256 * 1024,
+            "request_bytes": 8 * 1024 * 1024 * 1024,
+            "response_bytes": 8 * 1024 * 1024 * 1024,
+            "websocket_message_bytes": 64 * 1024 * 1024,
+            "http_connections": 256,
+            "websocket_connections": 1024,
+            "request_seconds": 3600,
+            "response_seconds": 7200,
+        }
+        for name, ceiling in bounds.items():
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not 1 <= value <= ceiling
+            ):
+                raise ValueError(f"Invalid Python front controller limit: {name}")
+
+    @classmethod
+    def from_environment(cls) -> ProxyLimits:
+        defaults = cls()
+        values = {}
+        for name in cls.__dataclass_fields__:
+            setting = f"REDMINE_PYTHON_FRONT_{name.upper()}"
+            raw = os.environ.get(setting)
+            if raw is None:
+                values[name] = getattr(defaults, name)
+            elif raw.isascii() and raw.isdecimal() and len(raw) <= 12:
+                values[name] = int(raw)
+            else:
+                raise ValueError(f"Invalid Python front controller limit: {name}")
+        return cls(**values)
+
+
+class PythonFrontController:
+    def __init__(
+        self,
+        *,
+        puma_socket: Path,
+        public_host: str,
+        limits: ProxyLimits | None = None,
+        git_gateway: GitHostIngressGateway | None = None,
+        project_database: Path | None = None,
+    ) -> None:
+        if not puma_socket.is_absolute():
+            raise ValueError("Puma socket path must be absolute")
+        if not valid_public_host(public_host):
+            raise ValueError("Public host is invalid")
+        if project_database is not None and not project_database.is_absolute():
+            raise ValueError("Project SQLite database path must be absolute")
+        self.puma_socket = puma_socket
+        self.public_host = public_host.lower().encode("ascii")
+        self.limits = limits or ProxyLimits()
+        self.git_gateway = git_gateway
+        self.project_database = project_database
+        self.project_promotions = 0
+        self._http_slots = asyncio.Semaphore(self.limits.http_connections)
+        self._websocket_slots = asyncio.Semaphore(self.limits.websocket_connections)
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope.get("type") == "lifespan":
+            await self._lifespan(receive, send)
+        elif scope.get("type") == "http":
+            await self._http(scope, receive, send)
+        elif scope.get("type") == "websocket":
+            await self._websocket(scope, receive, send)
+
+    @staticmethod
+    async def _lifespan(receive: Any, send: Any) -> None:
+        while True:
+            event = await receive()
+            if event["type"] == "lifespan.startup":
+                await send({"type": "lifespan.startup.complete"})
+            elif event["type"] == "lifespan.shutdown":
+                await send({"type": "lifespan.shutdown.complete"})
+                return
+
+    def _target(self, scope: dict) -> bytes:
+        path = scope.get("raw_path")
+        query = scope.get("query_string", b"")
+        if (
+            not isinstance(path, bytes)
+            or not path.startswith(b"/")
+            or not isinstance(query, bytes)
+            or len(path) + len(query) > self.limits.target_bytes
+            or any(byte in path + query for byte in b"\x00\r\n#")
+            or b"?" in path
+            or not (path + query).isascii()
+        ):
+            raise ProxyClientError(400)
+        target = path + (b"?" + query if query else b"")
+        try:
+            normalized = (
+                httpx.URL("http://" + self.public_host.decode("ascii"))
+                .copy_with(raw_path=target)
+                .raw_path
+            )
+        except ValueError as exc:
+            raise ProxyClientError(400) from exc
+        if normalized != target:
+            raise ProxyClientError(400)
+        return target
+
+    def _headers(self, scope: dict) -> list[tuple[bytes, bytes]]:
+        pairs = scope.get("headers")
+        if (
+            not isinstance(pairs, (list, tuple))
+            or len(pairs) > self.limits.header_count
+        ):
+            raise ProxyClientError(400)
+        result = []
+        seen_framing = set()
+        total = 0
+        for pair in pairs:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise ProxyClientError(400)
+            name, value = pair
+            if (
+                not isinstance(name, bytes)
+                or not isinstance(value, bytes)
+                or not HEADER_NAME.fullmatch(name)
+                or len(value) > self.limits.header_value_bytes
+                or any(byte in value for byte in b"\x00\r\n")
+            ):
+                raise ProxyClientError(400)
+            lower = name.lower()
+            if lower in FRAMING_HEADERS:
+                if lower in seen_framing:
+                    raise ProxyClientError(400)
+                seen_framing.add(lower)
+            total += len(name) + len(value)
+            if total > self.limits.header_total_bytes:
+                raise ProxyClientError(431)
+            result.append((lower, value))
+        host = [value for name, value in result if name == b"host"]
+        if len(host) != 1 or host[0].lower() != self.public_host:
+            raise ProxyClientError(400)
+        return result
+
+    @staticmethod
+    def _peer(scope: dict) -> bytes:
+        client = scope.get("client")
+        if (
+            not isinstance(client, (list, tuple))
+            or not client
+            or not isinstance(client[0], str)
+        ):
+            raise ProxyClientError(503)
+        try:
+            return str(ipaddress.ip_address(client[0])).encode("ascii")
+        except ValueError as exc:
+            raise ProxyClientError(503) from exc
+
+    def _forward_headers(
+        self,
+        headers: list[tuple[bytes, bytes]],
+        peer: bytes,
+        *,
+        websocket: bool = False,
+    ) -> list[tuple[bytes, bytes]]:
+        connection_names = set()
+        for name, value in headers:
+            if name == b"connection":
+                connection_names.update(
+                    token.strip().lower() for token in value.split(b",")
+                )
+        if connection_names & {b"host", b"content-length"}:
+            raise ProxyClientError(400)
+        if any(name == b"transfer-encoding" for name, _ in headers) and any(
+            name == b"content-length" for name, _ in headers
+        ):
+            raise ProxyClientError(400)
+        if any(
+            name == b"transfer-encoding" and value.lower() != b"chunked"
+            for name, value in headers
+        ):
+            raise ProxyClientError(400)
+        skipped = HOP_HEADERS | connection_names | {b"expect", b"host"}
+        if websocket:
+            skipped |= WEBSOCKET_HANDSHAKE_HEADERS | {
+                b"content-length",
+                b"content-type",
+            }
+        result = [
+            (name, value)
+            for name, value in headers
+            if name not in skipped
+            and name != b"forwarded"
+            and not name.startswith(b"x-forwarded-")
+            and name not in {b"x-real-ip", b"x-original-url", b"x-rewrite-url"}
+            and not name.startswith(b"x-redmine-git-host-")
+        ]
+        port = (
+            self.public_host.rsplit(b":", 1)[1] if b":" in self.public_host else b"443"
+        )
+        result.extend(
+            [
+                (b"host", self.public_host),
+                (b"x-forwarded-proto", b"https"),
+                (b"x-forwarded-host", self.public_host),
+                (b"x-forwarded-port", port),
+                (b"x-forwarded-for", peer),
+            ]
+        )
+        return result
+
+    def _require_private_socket(self) -> None:
+        parent = self.puma_socket.parent.lstat()
+        details = self.puma_socket.lstat()
+        if (
+            not stat.S_ISDIR(parent.st_mode)
+            or parent.st_uid != os.geteuid()
+            or parent.st_mode & 0o077
+            or not stat.S_ISSOCK(details.st_mode)
+            or details.st_uid != os.geteuid()
+            or details.st_mode & 0o077
+        ):
+            raise OSError("Puma socket and parent must be private and process-owned")
+
+    @staticmethod
+    async def _slot(semaphore: asyncio.Semaphore) -> None:
+        try:
+            await asyncio.wait_for(semaphore.acquire(), SOCKET_WAIT_SECONDS)
+        except TimeoutError as exc:
+            raise ProxyClientError(503) from exc
+
+    @staticmethod
+    async def _respond(send: Any, status: int) -> None:
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": [(b"content-length", b"0"), (b"cache-control", b"no-store")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b""})
+
+    async def _first_body(
+        self, receive: Any, deadline: float
+    ) -> tuple[bytes, bool] | None:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise ProxyClientError(408)
+        try:
+            event = await asyncio.wait_for(receive(), remaining)
+        except TimeoutError as exc:
+            raise ProxyClientError(408) from exc
+        if not isinstance(event, dict):
+            raise ProxyClientError(400)
+        if event.get("type") == "http.disconnect":
+            return None
+        if event.get("type") != "http.request":
+            raise ProxyClientError(400)
+        body = event.get("body", b"")
+        more = event.get("more_body", False)
+        if not isinstance(body, bytes) or not isinstance(more, bool):
+            raise ProxyClientError(400)
+        if len(body) > self.limits.request_bytes:
+            raise ProxyClientError(413)
+        return body, more
+
+    async def _http(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope.get("scheme") != "https" or scope.get("root_path") not in (None, ""):
+            await self._respond(send, 503)
+            return
+        path = scope.get("raw_path")
+        if isinstance(path, bytes) and (
+            COLLECTION.fullmatch(path)
+            or CONNECTION.fullmatch(path)
+            or DELIVERY.fullmatch(path)
+        ):
+            if self.git_gateway is None:
+                await self._respond(send, 503)
+            else:
+                try:
+                    self._require_private_socket()
+                except OSError:
+                    await self._respond(send, 503)
+                else:
+                    await self.git_gateway(scope, receive, send)
+            return
+
+        started = False
+        acquired = False
+        try:
+            method = scope.get("method")
+            if (
+                not isinstance(method, str)
+                or not method.isascii()
+                or method != method.upper()
+                or not HEADER_NAME.fullmatch(method.encode())
+            ):
+                raise ProxyClientError(400)
+            if method.upper() == "CONNECT":
+                raise ProxyClientError(405)
+            target = self._target(scope)
+            headers = self._headers(scope)
+            peer = self._peer(scope)
+            forwarded = self._forward_headers(headers, peer)
+            declared = [value for name, value in headers if name == b"content-length"]
+            length = None
+            if declared:
+                if not declared[0].isdigit() or len(declared[0]) > 20:
+                    raise ProxyClientError(400)
+                length = int(declared[0])
+                if length > self.limits.request_bytes:
+                    raise ProxyClientError(413)
+            self._require_private_socket()
+            await self._slot(self._http_slots)
+            acquired = True
+            deadline = asyncio.get_running_loop().time() + self.limits.request_seconds
+            first = await self._first_body(receive, deadline)
+            if first is None:
+                return
+            first_chunk, more = first
+            if not more and length is not None and length != len(first_chunk):
+                raise ProxyClientError(400)
+
+            async def body_stream():
+                size = len(first_chunk)
+                if first_chunk:
+                    yield first_chunk
+                pending = more
+                while pending:
+                    event = await self._first_body(receive, deadline)
+                    if event is None:
+                        raise ProxyClientError(400)
+                    chunk, pending = event
+                    size += len(chunk)
+                    if size > self.limits.request_bytes:
+                        raise ProxyClientError(413)
+                    if length is not None and size > length:
+                        raise ProxyClientError(400)
+                    if chunk:
+                        yield chunk
+                if length is not None and size != length:
+                    raise ProxyClientError(400)
+
+            url = httpx.URL("http://" + self.public_host.decode("ascii")).copy_with(
+                raw_path=target
+            )
+            request = httpx.Request(
+                method,
+                url,
+                headers=forwarded,
+                content=body_stream() if first_chunk or more else None,
+            )
+            transport = httpx.AsyncHTTPTransport(
+                uds=str(self.puma_socket), trust_env=False
+            )
+            timeout = self._upstream_timeout()
+            async with httpx.AsyncClient(
+                transport=transport, trust_env=False, timeout=timeout
+            ) as client:
+                response_deadline = (
+                    asyncio.get_running_loop().time() + self.limits.response_seconds
+                )
+                async with asyncio.timeout_at(response_deadline):
+                    response = await client.send(request, stream=True)
+                    try:
+                        response_headers = self._response_headers(response.headers.raw)
+                        content_length = next(
+                            (
+                                value
+                                for name, value in response_headers
+                                if name == b"content-length"
+                            ),
+                            None,
+                        )
+                        if content_length is not None and (
+                            not content_length.isdigit()
+                            or int(content_length) > self.limits.response_bytes
+                        ):
+                            raise ProxyUpstreamError
+                        candidate_id = self._project_candidate_id(
+                            method,
+                            target,
+                            first_chunk,
+                            more,
+                            response.status_code,
+                            response_headers,
+                        )
+                        candidate_chunks: list[bytes] = []
+                        promoted_project = False
+                        response_chunks = response.aiter_raw(
+                            chunk_size=16 * 1024 if candidate_id is not None else None
+                        )
+                        if candidate_id is not None:
+                            candidate_size = 0
+                            async for chunk in response_chunks:
+                                candidate_chunks.append(chunk)
+                                candidate_size += len(chunk)
+                                if candidate_size > MAX_PROJECT_JSON_BYTES:
+                                    break
+                            else:
+                                original = b"".join(candidate_chunks)
+                                read_budget = min(
+                                    PROJECT_READ_SECONDS,
+                                    response_deadline
+                                    - asyncio.get_running_loop().time()
+                                    - PROJECT_SEND_RESERVE_SECONDS,
+                                )
+                                if read_budget >= PROJECT_MIN_READ_SECONDS:
+                                    try:
+                                        candidate = await asyncio.wait_for(
+                                            asyncio.to_thread(
+                                                project_json_with_oracle,
+                                                self.project_database,
+                                                candidate_id,
+                                                original,
+                                            ),
+                                            timeout=read_budget,
+                                        )
+                                    except (ProjectRouteUnavailable, TimeoutError):
+                                        pass
+                                    else:
+                                        if candidate == original:
+                                            candidate_chunks = [candidate]
+                                            promoted_project = True
+                        await send(
+                            {
+                                "type": "http.response.start",
+                                "status": response.status_code,
+                                "headers": response_headers,
+                            }
+                        )
+                        started = True
+                        size = 0
+                        for chunk in candidate_chunks:
+                            size += len(chunk)
+                            if size > self.limits.response_bytes:
+                                raise ProxyUpstreamError
+                            await send(
+                                {
+                                    "type": "http.response.body",
+                                    "body": chunk,
+                                    "more_body": True,
+                                }
+                            )
+                        async for chunk in response_chunks:
+                            size += len(chunk)
+                            if size > self.limits.response_bytes:
+                                raise ProxyUpstreamError
+                            await send(
+                                {
+                                    "type": "http.response.body",
+                                    "body": chunk,
+                                    "more_body": True,
+                                }
+                            )
+                        await send(
+                            {
+                                "type": "http.response.body",
+                                "body": b"",
+                                "more_body": False,
+                            }
+                        )
+                        if promoted_project:
+                            self.project_promotions += 1
+                    finally:
+                        await response.aclose()
+        except ProxyClientError as exc:
+            if not started:
+                await self._respond(send, exc.status)
+        except (OSError, TimeoutError, httpx.HTTPError, ProxyUpstreamError, ValueError):
+            if not started:
+                await self._respond(send, 502)
+        finally:
+            if acquired:
+                self._http_slots.release()
+
+    def _project_candidate_id(
+        self,
+        method: str,
+        target: bytes,
+        first_chunk: bytes,
+        more: bool,
+        status: int,
+        headers: list[tuple[bytes, bytes]],
+    ) -> int | None:
+        if (
+            self.project_database is None
+            or method != "GET"
+            or first_chunk
+            or more
+            or status != 200
+        ):
+            return None
+        match = PROJECT_JSON_PATH.fullmatch(target)
+        if match is None:
+            return None
+        values = [value for name, value in headers if name == b"content-type"]
+        if (
+            len(values) != 1
+            or values[0].split(b";", 1)[0].strip().lower() != b"application/json"
+            or any(
+                name in {b"content-encoding", b"content-range"} for name, _ in headers
+            )
+            or any(
+                name == b"content-length" and int(value) > MAX_PROJECT_JSON_BYTES
+                for name, value in headers
+            )
+        ):
+            return None
+        return int(match.group(1))
+
+    def _upstream_timeout(self) -> httpx.Timeout:
+        return httpx.Timeout(
+            connect=5,
+            read=self.limits.response_seconds,
+            write=self.limits.request_seconds,
+            pool=5,
+        )
+
+    def _response_headers(
+        self, headers: list[tuple[bytes, bytes]]
+    ) -> list[tuple[bytes, bytes]]:
+        if len(headers) > self.limits.header_count:
+            raise ProxyUpstreamError
+        connection_names = set()
+        total = 0
+        framing = set()
+        for name, value in headers:
+            lower = name.lower()
+            total += len(name) + len(value)
+            if (
+                len(value) > self.limits.header_value_bytes
+                or total > self.limits.header_total_bytes
+                or not HEADER_NAME.fullmatch(name)
+                or any(byte in value for byte in b"\x00\r\n")
+            ):
+                raise ProxyUpstreamError
+            if lower in {b"content-length", b"transfer-encoding"}:
+                if lower in framing:
+                    raise ProxyUpstreamError
+                framing.add(lower)
+            if name.lower() == b"connection":
+                connection_names.update(
+                    token.strip().lower() for token in value.split(b",")
+                )
+        if {b"content-length", b"transfer-encoding"} <= framing:
+            raise ProxyUpstreamError
+        excluded = HOP_HEADERS | connection_names
+        return [
+            (name.lower(), value)
+            for name, value in headers
+            if name.lower() not in excluded
+        ]
+
+    async def _websocket(self, scope: dict, receive: Any, send: Any) -> None:
+        event = await receive()
+        if event.get("type") != "websocket.connect":
+            return
+        if scope.get("scheme") != "wss" or scope.get("root_path") not in (None, ""):
+            await send({"type": "websocket.close", "code": 1008})
+            return
+
+        acquired = False
+        accepted = False
+        try:
+            target = self._target(scope)
+            headers = self._headers(scope)
+            if any(
+                name in {b"content-length", b"transfer-encoding", b"expect"}
+                for name, _ in headers
+            ):
+                raise ProxyClientError(400)
+            peer = self._peer(scope)
+            origins = [value for name, value in headers if name == b"origin"]
+            if len(origins) > 1:
+                raise ProxyClientError(400)
+            subprotocols = scope.get("subprotocols", [])
+            if (
+                not isinstance(subprotocols, list)
+                or len(subprotocols) > 16
+                or any(
+                    not isinstance(item, str) or not item.isascii() or len(item) > 128
+                    for item in subprotocols
+                )
+            ):
+                raise ProxyClientError(400)
+            forwarded = self._forward_headers(headers, peer, websocket=True)
+            self._require_private_socket()
+            await self._slot(self._websocket_slots)
+            acquired = True
+            additional = [
+                (name.decode("ascii"), value.decode("latin-1"))
+                for name, value in forwarded
+                if name != b"host"
+            ]
+            origin = origins[0].decode("latin-1") if origins else None
+            uri = "ws://" + self.public_host.decode("ascii") + target.decode("ascii")
+            async with unix_connect(
+                self.puma_socket,
+                uri=uri,
+                origin=origin,
+                subprotocols=subprotocols or None,
+                additional_headers=additional,
+                user_agent_header=None,
+                proxy=None,
+                compression=None,
+                open_timeout=5,
+                close_timeout=5,
+                max_size=self.limits.websocket_message_bytes,
+                max_queue=4,
+            ) as upstream:
+                response_headers = self._response_headers(
+                    [
+                        (name.encode("ascii"), value.encode("latin-1"))
+                        for name, value in upstream.response.headers.raw_items()
+                    ]
+                )
+                response_headers = [
+                    (name, value)
+                    for name, value in response_headers
+                    if not name.startswith(b"sec-websocket-")
+                    and name not in {b"content-length", b"content-type"}
+                ]
+                await send(
+                    {
+                        "type": "websocket.accept",
+                        "subprotocol": upstream.subprotocol,
+                        "headers": response_headers,
+                    }
+                )
+                accepted = True
+
+                async def client_to_rails():
+                    while True:
+                        message = await receive()
+                        if message.get("type") == "websocket.disconnect":
+                            code = message.get("code", 1000)
+                            if not isinstance(code, int) or not (
+                                code
+                                in {
+                                    1000,
+                                    1001,
+                                    1002,
+                                    1003,
+                                    1007,
+                                    1008,
+                                    1009,
+                                    1010,
+                                    1011,
+                                    1012,
+                                    1013,
+                                    1014,
+                                }
+                                or 3000 <= code < 5000
+                            ):
+                                upstream.transport.abort()
+                                return
+                            reason = message.get("reason", "")
+                            if (
+                                not isinstance(reason, str)
+                                or len(reason.encode("utf-8")) > 123
+                            ):
+                                reason = ""
+                            await upstream.close(code=code, reason=reason)
+                            return
+                        if message.get("type") != "websocket.receive":
+                            return
+                        if message.get("text") is not None:
+                            value = message["text"]
+                            if (
+                                not isinstance(value, str)
+                                or len(value.encode("utf-8"))
+                                > self.limits.websocket_message_bytes
+                            ):
+                                await upstream.close(code=1009)
+                                await send({"type": "websocket.close", "code": 1009})
+                                return
+                            await upstream.send(value)
+                        elif message.get("bytes") is not None:
+                            value = message["bytes"]
+                            if (
+                                not isinstance(value, bytes)
+                                or len(value) > self.limits.websocket_message_bytes
+                            ):
+                                await upstream.close(code=1009)
+                                await send({"type": "websocket.close", "code": 1009})
+                                return
+                            await upstream.send(value)
+
+                async def rails_to_client():
+                    try:
+                        async for message in upstream:
+                            if isinstance(message, bytes):
+                                await send({"type": "websocket.send", "bytes": message})
+                            else:
+                                await send({"type": "websocket.send", "text": message})
+                    except ConnectionClosed:
+                        pass
+
+                tasks = [
+                    asyncio.create_task(client_to_rails()),
+                    asyncio.create_task(rails_to_client()),
+                ]
+                done, pending = await asyncio.wait(
+                    tasks, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                if tasks[1] in done:
+                    code = upstream.close_code or 1000
+                    if code in {1005, 1006, 1015}:
+                        code = 1011
+                    await send(
+                        {
+                            "type": "websocket.close",
+                            "code": code,
+                            "reason": upstream.close_reason or "",
+                        }
+                    )
+        except (
+            ProxyClientError,
+            OSError,
+            TimeoutError,
+            WebSocketException,
+            ValueError,
+        ):
+            if accepted:
+                await send({"type": "websocket.close", "code": 1011})
+            else:
+                await send({"type": "websocket.close", "code": 1008})
+        finally:
+            if acquired:
+                self._websocket_slots.release()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.parse_args()
+
+    import uvicorn
+
+    certificate = Path(os.environ["REDMINE_PYTHON_FRONT_TLS_CERT_FILE"])
+    private_key = Path(os.environ["REDMINE_PYTHON_FRONT_TLS_KEY_FILE"])
+    puma_socket = Path(os.environ["REDMINE_PYTHON_FRONT_PUMA_SOCKET"])
+    public_host = os.environ["REDMINE_PYTHON_FRONT_PUBLIC_HOST"]
+    listen_host = os.environ.get("REDMINE_PYTHON_FRONT_LISTEN_HOST", "127.0.0.1")
+    listen_port = int(os.environ.get("REDMINE_PYTHON_FRONT_LISTEN_PORT", "8443"))
+    if (
+        not certificate.is_file()
+        or not private_key.is_file()
+        or not 1 <= listen_port <= 65535
+    ):
+        raise ValueError(
+            "Python front controller TLS or listener configuration is invalid"
+        )
+    require_private_file(private_key)
+
+    key_path = os.environ.get("REDMINE_GIT_HOST_INGRESS_KEY_FILE")
+    key = read_private_key(key_path) if key_path else None
+    gateway = (
+        GitHostIngressGateway(key=key, puma_socket=puma_socket, public_host=public_host)
+        if key is not None
+        else None
+    )
+    application = PythonFrontController(
+        puma_socket=puma_socket,
+        public_host=public_host,
+        limits=ProxyLimits.from_environment(),
+        git_gateway=gateway,
+        project_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_PROJECT_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_PROJECT_SQLITE_DB")
+            else None
+        ),
+    )
+    uvicorn.run(
+        application,
+        host=listen_host,
+        port=listen_port,
+        ssl_certfile=str(certificate),
+        ssl_keyfile=str(private_key),
+        proxy_headers=False,
+        forwarded_allow_ips="",
+        access_log=False,
+        limit_concurrency=(
+            application.limits.http_connections
+            + application.limits.websocket_connections
+        )
+        * 2,
+        timeout_keep_alive=5,
+        ws_max_size=application.limits.websocket_message_bytes,
+        ws_max_queue=4,
+    )
+
+
+if __name__ == "__main__":
+    main()

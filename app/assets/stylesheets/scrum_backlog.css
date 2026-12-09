@@ -1,0 +1,131 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+
+.scrum-backlog-description {
+  color: var(--oc-gray-7);
+  margin-block-end: 1rem;
+}
+
+.scrum-backlog-limit {
+  background: var(--oc-yellow-0);
+  border-inline-start: 3px solid var(--oc-yellow-6);
+  padding: 0.75rem 1rem;
+}
+
+.scrum-backlog-groups {
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+}
+
+.scrum-backlog-section {
+  background: var(--oc-gray-0);
+  border: 1px solid var(--oc-gray-3);
+  border-radius: 0.5rem;
+  min-width: 0;
+  padding: 0.75rem;
+}
+
+.scrum-backlog-section h3 {
+  align-items: center;
+  display: flex;
+  gap: 0.5rem;
+  justify-content: space-between;
+  margin: 0;
+}
+
+.scrum-backlog-count {
+  background: var(--oc-gray-2);
+  border-radius: 1rem;
+  font-size: 0.8rem;
+  padding: 0.2rem 0.55rem;
+}
+
+.scrum-backlog-dates,
+.scrum-backlog-empty {
+  color: var(--oc-gray-6);
+}
+
+.scrum-backlog-state {
+  font-weight: 600;
+}
+
+.scrum-sprint-actions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-block-end: 0.75rem;
+}
+
+.scrum-sprint-actions form {
+  margin: 0;
+}
+
+.scrum-sprint-history {
+  display: grid;
+  gap: 0.75rem;
+  padding-inline-start: 1.5rem;
+}
+
+.scrum-sprint-history li {
+  background: var(--oc-gray-0);
+  border: 1px solid var(--oc-gray-3);
+  border-radius: 0.4rem;
+  overflow-wrap: anywhere;
+  padding: 0.75rem;
+}
+
+.scrum-sprint-history dl {
+  display: grid;
+  gap: 0.25rem 0.75rem;
+  grid-template-columns: minmax(7rem, auto) 1fr;
+  margin-block-end: 0;
+}
+
+.scrum-backlog-issues {
+  display: grid;
+  gap: 0.6rem;
+  list-style: none;
+  margin: 0.75rem 0 0;
+  padding: 0;
+}
+
+.scrum-backlog-issue {
+  background: white;
+  border: 1px solid var(--oc-gray-3);
+  border-radius: 0.4rem;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+  overflow-wrap: anywhere;
+  padding: 0.75rem;
+}
+
+.scrum-backlog-issue-link {
+  display: block;
+  margin-block-end: 0.5rem;
+}
+
+.scrum-backlog-assignment-form {
+  align-items: center;
+  display: grid;
+  gap: 0.4rem;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
+
+.scrum-backlog-assignment-form select {
+  min-width: 0;
+}
+
+.scrum-sprint-form {
+  max-width: 32rem;
+}
+
+.scrum-sprint-form p {
+  display: grid;
+  gap: 0.4rem;
+}
+
+@media (max-width: 600px) {
+  .scrum-backlog-assignment-form {
+    grid-template-columns: 1fr;
+  }
+}

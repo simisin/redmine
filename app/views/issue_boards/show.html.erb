@@ -1,0 +1,62 @@
+<%# SPDX-License-Identifier: GPL-2.0-or-later %>
+
+<% content_for :header_tags do %>
+  <%= stylesheet_link_tag 'issue_board', :media => 'all' %>
+<% end %>
+
+<div class="contextual">
+  <%= link_to l(:label_kanban_wip_limits), project_issue_board_limits_path(@project) if User.current.allowed_to?(:edit_project, @project) %>
+  <%= link_to l(:label_scrum_backlog), project_scrum_backlog_path(@project) %>
+</div>
+
+<h2><%= l(:label_kanban_board) %></h2>
+<% html_title(l(:label_kanban_board)) %>
+
+<p class="issue-board-description"><%= l(:label_kanban_board_read_only) %></p>
+<%= form_tag project_issue_board_path(@project), :method => :get, :class => 'issue-board-filter' do %>
+  <%= label_tag 'issue_board_sprint', l(:label_kanban_sprint_filter) %>
+  <%= select_tag :sprint,
+                 options_for_select([[l(:label_kanban_all_issues), ''], [l(:label_kanban_unassigned), 'unassigned']] +
+                   @sprints.map {|sprint| [sprint.name, sprint.id]}, @selected_sprint),
+                 :id => 'issue_board_sprint' %>
+  <%= submit_tag l(:button_apply), :name => nil %>
+<% end %>
+<% if @issue_count > @issues.length %>
+  <p class="issue-board-limit"><%= l(@selected_sprint == '' ? :label_kanban_board_limit : :label_kanban_board_limit_filtered, :shown => @issues.length, :total => @issue_count) %></p>
+<% end %>
+
+<div class="issue-board">
+  <% @statuses.each do |status| %>
+    <% status_issues = @issues_by_status.fetch(status.id, []) %>
+    <% status_total = @status_issue_counts.fetch(status.id, 0) %>
+    <% status_limit = @status_limits[status.id] %>
+    <% project_wip_count = @wip_issue_counts.fetch(status.id, 0) %>
+    <% over_limit = status_limit && project_wip_count > status_limit %>
+    <section class="issue-board-column <%= 'issue-board-column--over-limit' if over_limit %>" aria-labelledby="issue-board-status-<%= status.id %>">
+      <h3 id="issue-board-status-<%= status.id %>">
+        <%= status.name %>
+        <span class="issue-board-counts">
+          <span class="issue-board-count"<% if status_limit && @selected_sprint == '' %> aria-label="<%= l(:label_kanban_wip_count, :count => project_wip_count, :limit => status_limit) %>"<% end %>><%= status_total %><%= " / #{status_limit}" if status_limit && @selected_sprint == '' %></span>
+          <% if status_limit && @selected_sprint != '' %>
+            <span class="issue-board-wip-count"><%= l(:label_kanban_project_wip_count, :count => project_wip_count, :limit => status_limit) %></span>
+          <% end %>
+        </span>
+      </h3>
+      <% if over_limit %>
+        <p class="issue-board-wip-warning" role="status"><%= l(:label_kanban_wip_exceeded) %></p>
+      <% end %>
+      <% if status_issues.any? %>
+        <ul class="issue-board-cards">
+          <% status_issues.each do |issue| %>
+            <li class="issue-board-card"><%= link_to "##{issue.id} #{issue.subject}", issue_path(issue) %></li>
+          <% end %>
+        </ul>
+      <% elsif status_total.zero? %>
+        <p class="nodata"><%= l(:label_no_data) %></p>
+      <% end %>
+      <% if status_total > status_issues.length %>
+        <p class="issue-board-sample-notice"><%= l(:label_kanban_outside_sample) %></p>
+      <% end %>
+    </section>
+  <% end %>
+</div>

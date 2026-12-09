@@ -1,0 +1,43 @@
+# Allowlisted Git Host Mirror Fetch Plan
+
+## Step 1: scope and design
+
+Add an operator-only, opt-in command that downloads objects for one configured public HTTPS Git repository and advances the sole local mirror head only to an operator-supplied expected SHA. The operator obtains this SHA from a verified pending delivery; the fetch command does not itself authenticate the delivery. The existing Python worker and Rails bridge retain the independent authenticated delivery, checkpoint, one-head, lock, and atomic import gates and refuse to import a head that differs from the pending delivery. The fetch command neither calls a webhook URL nor obtains a URL from a delivery. It does not import Changesets, poll host APIs, reconcile missed events, delete branches, process force pushes, or send writes to a Git host.
+
+An operator-owned 0600 JSON file in an owner-only directory binds an absolute bare mirror path to a provider, canonical remote URL, and one branch ref. The CLI accepts only that config path and the expected 40-hex SHA. Initial support is for public repositories on `github.com`, `gitlab.com`, `bitbucket.org`, and `dev.azure.com`; self-managed GitLab, URL credentials, private repositories, proxies, SSH, arbitrary HTTPS hosts, alternate ports, redirects, and encoded or unusual repository paths remain outside this slice. The configured URL is checked against the fixed provider host and canonical path shape. The config file is never committed.
+
+The operator command takes the same exclusive mirror-directory lock as the worker. Under the lock it validates the mirror, its sole head, and a narrow local Git config allowlist. It requires Git 2.37 or later because earlier versions do not support `http.curloptResolve`. It resolves the configured hostname to IPv4, rejects any nonpublic answer, and pins one vetted address in Git/libcurl with `http.curloptResolve`. Git runs with a minimal environment, HTTPS-only protocol, certificate verification, disabled redirects and proxies, no credential helper or prompt, no automatic tags, submodules, maintenance, or ref updates during fetch. Its wall time, CPU, memory, output, and local pack-file size are bounded. It reads the single fetched branch tip from a fresh temporary `FETCH_HEAD`, removes that file before changing the local head, and requires the expected commit to be the fetched tip or its ancestor. Interrupted fetch residue is removed only if it is an owner-controlled regular file; unsafe residue aborts. The command then uses the existing fast-forward-only head updater while still holding the lock. The worker independently verifies the authenticated after SHA and checkpoint before import.
+
+Files: a new `tools/git_host_mirror_fetch.py`, a small lock-preserving refactor of `tools/git_host_mirror_update.py`, optional bounded-process extension in `tools/git_host_sync_worker.py`, focused `tests/test_git_host_mirror_fetch.py`, and root `README.md`/`MIGRATION.md` updates. No Rails schema, model, controller, ingress, or webhook changes are planned.
+
+Risks and checks: reject SSRF through URL syntax, DNS to private or loopback addresses, HTTP redirects, Git URL rewrites, proxy variables, and local Git config; reject credential-bearing URLs and avoid logging URL or command stderr. Reject deleted/missing remote branches, missing or rewritten expected commits, multi-head mirrors, and non-fast-forward local updates without changing the head. Test local mirror behavior with temporary Git repositories and mock the HTTPS transport/DNS; tests must make no external host requests or writes. Run Python tests, lint/syntax, focused Git behavior checks, and a diff secret scan. Hosted CI is the normal publication gate. If GitHub Actions cannot start jobs for an account billing reason, an opt-in, operator-only CLI may be merged only after the complete local Python suite, a read-only public-host smoke, an independent security review, and an explicit PR disclosure of the unverified hosted matrix. Deployment remains opt-in.
+
+Git documents [`http.curloptResolve`](https://git-scm.com/docs/git-config) for pinned libcurl resolution and [`FETCH_HEAD`](https://git-scm.com/docs/git-fetch) for inspecting the fetched branch tip without changing the mirror's refs. The Git 2.37 release introduced `http.curloptResolve`.
+
+## Step 2: plan review
+
+- 2-1: The first draft implied that the fetch command could prove the operator-supplied SHA came from a verified delivery. It cannot. The worker remains the import authority and checks the authenticated event SHA after the operator advances the mirror.
+- 2-2: Older Git versions could silently ignore the DNS pinning option. Added a minimum Git 2.37 runtime gate and an explicit HTTPS certificate verification requirement.
+- 2-3: Zero findings. The public-only, manual operator boundary and fail-closed network rules are implementable without changing webhook or import authority.
+
+## Step 3: implementation
+
+Added the owner-only configuration parser, fixed public-host URL and DNS policy, bounded Git fetch, fetched-tip inspection, and fast-forward mirror update under the shared lock. Refactored the existing operator updater to share its locked head checks without changing its CLI. Added offline tests for URL, DNS, Git config and environment, lock, force rewrite, temporary `FETCH_HEAD`, hooks, and resource limits. Early reviewer feedback exposed a missing fetched-tip check, which was added before verification; the later home-directory and hook findings were fixed by returning to this step and rerunning Step 4.
+
+## Step 4: verification
+
+The focused fetch and existing sync worker suites passed (28 tests). The complete Python suite passed (76 tests), as did `py_compile`, `git diff --check`, and the staged-diff Gitleaks scan (zero leaks). A repository-wide directory scan reported 15 findings in the existing baseline; the staged change set was clean. A read-only smoke fetch of the small public `github.com/octocat/Hello-World.git` repository used the pinned public IPv4 address, advanced a temporary mirror from a parent commit to the fetched tip, and left no `FETCH_HEAD`. No test or smoke check wrote to an external host. The full suite, focused tests, diff checks, secret scan, and public smoke were rerun after the home-directory isolation and hook controls changed.
+
+The GitHub Actions account billing or spending limit prevents new hosted jobs from starting. This local evidence supports review of the opt-in operator command under the documented exception; it does not prove GitLab, Bitbucket Cloud, Azure DevOps, or all hosted runner combinations. Any future broad rollout requires those host and matrix checks.
+
+## Step 5: code review
+
+The fetched-tip review found that an object-only fetch could advance to a locally present commit even after the remote branch was rewritten. The command now inspects the freshly fetched branch tip under the shared lock, removes temporary `FETCH_HEAD`, and requires the expected SHA to lie on that fetched branch; regression tests cover unrelated remote history and interrupted-fetch residue. A Codex Security diff scan of the seven changed files then completed with zero reportable findings (scan `83fe3caa-9ebb-49b1-926f-4391ba735b82`).
+
+The next review found that an unset `HOME` could permit Git/libcurl to read a home-directory `.netrc`. The child environment now fixes `HOME`, `XDG_CONFIG_HOME`, and `CURL_HOME` to `/dev/null`. The same pass made hook execution impossible during fetch and reference update by explicitly setting `core.hooksPath=/dev/null`; the offline test proved an installed reference-transaction hook is not invoked. After the full verification rerun, the final source and security review found zero remaining actionable issues. The completed Codex Security scan predates these last isolated changes; they were independently reviewed and tested as above.
+
+The delivery review found that the original hosted-CI gate cannot execute because jobs are rejected before any steps run. The plan now permits a narrowly scoped, opt-in operator CLI merge with the equivalent local suite, one live read-only GitHub check, the immutable security scan, and explicit hosted-coverage limits in the PR. The source and network trust boundary are unchanged by this decision. No remaining review findings.
+
+## Step 6: engineering rule
+
+The root migration guide now records the rule for future networked mirror writers: isolate home-directory credentials and hooks, pin a public IP for one fixed HTTPS host, attest the fetched ref tip before fast-forwarding, and preserve the shared lock and worker import gate. This prevents a later fetch implementation from silently widening the trusted boundary.

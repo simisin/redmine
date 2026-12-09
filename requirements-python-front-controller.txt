@@ -1,0 +1,4 @@
+# HTTPX and Uvicorn are BSD-3-Clause; websockets is BSD-3-Clause.
+-r requirements-git-host-ingress.txt
+httpx==0.29.0
+websockets==17.4
