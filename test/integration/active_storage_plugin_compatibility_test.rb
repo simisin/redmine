@@ -1,0 +1,105 @@
+# frozen_string_literal: true
+
+require_relative '../test_helper'
+require 'stringio'
+require 'tmpdir'
+
+class ActiveStoragePluginRecord < ApplicationRecord
+  self.table_name = 'documents'
+
+  has_one_attached :private_file
+end
+
+class ActiveStoragePluginCompatibilityTest < ActionDispatch::IntegrationTest
+  def test_plugin_style_attachment_uses_separate_tables_and_test_service
+    record = ActiveStoragePluginRecord.find(1)
+    content = 'private plugin content'
+
+    record.private_file.attach(
+      io: StringIO.new(content),
+      filename: 'private.txt',
+      content_type: 'text/plain'
+    )
+
+    assert record.reload.private_file.attached?
+    assert_equal content, record.private_file.download
+    assert_equal 'test', record.private_file.blob.service_name
+    assert_equal 'ActiveStoragePluginRecord', record.private_file.attachment.record_type
+  ensure
+    record&.private_file&.purge
+  end
+
+  def test_signed_blob_url_is_unreachable_without_authentication
+    blob = ActiveStorage::Blob.create_and_upload!(
+      io: StringIO.new('private plugin content'),
+      filename: 'private.txt',
+      content_type: 'text/plain'
+    )
+
+    get "/rails/active_storage/blobs/redirect/#{blob.signed_id}/private.txt"
+
+    assert_response :not_found
+    assert_not Rails.application.routes.routes.any? { |route| route.defaults[:controller].to_s.start_with?('active_storage/') }
+  ensure
+    blob&.purge
+  end
+end
+
+class ActiveStorageDiskRootTest < ActiveSupport::TestCase
+  def test_creates_owner_only_root_outside_public_directory
+    with_storage_directories do |root, files, public_dir|
+      disk_root = Redmine::ActiveStorageDiskRoot.prepare!(files_root: files, public_root: public_dir)
+
+      assert_equal files.join('active_storage').realpath, disk_root
+      assert_equal 0, disk_root.stat.mode & 0o077 unless Gem.win_platform?
+      assert_not disk_root.to_s.start_with?(root.join('public').to_s)
+    end
+  end
+
+  def test_rejects_parent_symlink_into_public_directory
+    skip 'Creating directory symlinks requires special privileges on Windows' if Gem.win_platform?
+
+    with_storage_directories(create_files: false) do |_root, files, public_dir|
+      File.symlink(public_dir, files)
+
+      assert_raises(Redmine::ActiveStorageDiskRoot::UnsafeRoot) do
+        Redmine::ActiveStorageDiskRoot.prepare!(files_root: files, public_root: public_dir)
+      end
+    end
+  end
+
+  def test_rejects_group_or_world_writable_parent
+    skip 'POSIX permission bits are required' if Gem.win_platform?
+
+    with_storage_directories do |_root, files, public_dir|
+      File.chmod(0o777, files)
+
+      assert_raises(Redmine::ActiveStorageDiskRoot::UnsafeRoot) do
+        Redmine::ActiveStorageDiskRoot.prepare!(files_root: files, public_root: public_dir)
+      end
+    end
+  end
+
+  def test_rejects_existing_file_at_disk_root
+    with_storage_directories do |_root, files, public_dir|
+      files.join('active_storage').write('core file')
+
+      assert_raises(Redmine::ActiveStorageDiskRoot::UnsafeRoot) do
+        Redmine::ActiveStorageDiskRoot.prepare!(files_root: files, public_root: public_dir)
+      end
+    end
+  end
+
+  private
+
+  def with_storage_directories(create_files: true)
+    Dir.mktmpdir('redmine-active-storage-') do |directory|
+      root = Pathname.new(directory)
+      files = root.join('files')
+      public_dir = root.join('public')
+      files.mkdir if create_files
+      public_dir.mkdir
+      yield root, files, public_dir
+    end
+  end
+end

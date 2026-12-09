@@ -44,8 +44,8 @@ Rails.application.configure do
   # Disable sessions verifications in test environment.
   config.redmine_verify_sessions = false
 
-  # Store uploaded files on the local file system in a temporary directory.
-  # config.active_storage.service = :test
+  # Store plugin files separately from Redmine's attachment fixtures.
+  config.active_storage.service = :test
 
   config.action_mailer.perform_caching = false
 
