@@ -147,7 +147,7 @@ class IssueBoardsControllerTest < Redmine::ControllerTest
 
     assert_response :success
     assert_select '#issue-board-status-1 .issue-board-count', :text => '1'
-    assert_select '#issue-board-status-1 .issue-board-wip-count', :text => 'Project WIP: 3 / 1'
+    assert_select '#issue-board-status-1 .issue-board-wip-count', :text => 'Visible project issues: 3 / WIP limit 1'
     assert_select '.issue-board-column--over-limit', 1
 
     Issue.where(:id => 1).update_all(:is_private => true)
@@ -156,7 +156,7 @@ class IssueBoardsControllerTest < Redmine::ControllerTest
     assert_response :success
     assert_select '.issue-board-card', 0
     assert_select '#issue-board-status-1 .issue-board-count', :text => '0'
-    assert_select '#issue-board-status-1 .issue-board-wip-count', :text => 'Project WIP: 2 / 1'
+    assert_select '#issue-board-status-1 .issue-board-wip-count', :text => 'Visible project issues: 2 / WIP limit 1'
   end
 
   def test_show_rejects_foreign_or_invalid_sprint_selector

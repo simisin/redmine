@@ -516,20 +516,22 @@ ja:
   label_scrum_field_ends_on: 終了日
   label_scrum_field_state: 状態
   error_scrum_invalid_transition: スプリントの状態が変更されました。再読み込みしてからやり直してください。
-  label_kanban_board_read_only: このプロジェクトで閲覧できるチケットの読み取り専用表示
+  label_kanban_board_read_only: 閲覧できるチケットの読み取り専用表示です。状態変更時の WIP 上限は、非公開チケットも含むプロジェクト全体に適用されます。
   label_kanban_board_limit: "閲覧できるチケット %{total} 件中 %{shown} 件を表示"
   label_kanban_board_limit_filtered: "この表示のチケット %{total} 件中 %{shown} 件を表示"
   label_kanban_sprint_filter: スプリント
   label_kanban_all_issues: すべてのチケット
   label_kanban_unassigned: スプリントなし
-  label_kanban_project_wip_count: "プロジェクト全体の WIP: %{count} / %{limit}"
+  label_kanban_project_wip_count: "閲覧できるプロジェクトのチケット: %{count} / WIP 上限 %{limit}"
   label_kanban_outside_sample: このステータスのチケットは表示対象の範囲外です。
   label_kanban_wip_limits: WIP 上限
-  label_kanban_wip_limits_description: ステータスごとに閲覧できるチケット件数の目安となる上限を設定します。
-  label_kanban_wip_limits_blank: 空欄にすると上限を解除します。チケットの変更は制限されません。
-  label_kanban_wip_count: "閲覧できるチケット %{count} 件、WIP 上限 %{limit} 件"
+  label_kanban_wip_limits_description: 通常のチケット作成・状態変更で、ステータスごとのプロジェクト全体のチケット件数を制限します。
+  label_kanban_wip_limits_blank: 空欄にすると上限を解除します。設定時点で上限を超えているチケットは残せますが、新たにその状態へ移せません。
+  label_kanban_wip_count: "閲覧できるチケット %{count} 件、プロジェクト全体の WIP 上限 %{limit} 件"
   label_kanban_wip_exceeded: 閲覧できるチケット件数がこのステータスの WIP 上限を超えています。
   error_kanban_wip_limit_invalid: 1 から 10,000 までの整数を入力するか、空欄にしてください。
+  error_kanban_wip_limit_reached: 選択したステータスは WIP 上限に達しています。
+  error_kanban_wip_isolation_unsupported: チケットの作成・状態変更には PostgreSQL の READ COMMITTED トランザクションが必要です。
   label_issue_view_all: すべてのチケットを表示
   label_issues_by: "%{value} 別のチケット"
   label_issue_added: チケットの追加

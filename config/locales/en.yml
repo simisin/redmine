@@ -675,20 +675,22 @@ en:
   label_scrum_field_ends_on: End date
   label_scrum_field_state: State
   error_scrum_invalid_transition: The sprint state has changed. Reload the sprint and try again.
-  label_kanban_board_read_only: Read-only view of this project's visible issues
+  label_kanban_board_read_only: Read-only view of issues you can see. Status changes respect WIP limits across all project issues.
   label_kanban_board_limit: "Showing %{shown} of %{total} visible issues"
   label_kanban_board_limit_filtered: "Showing %{shown} of %{total} issues in this view"
   label_kanban_sprint_filter: Sprint
   label_kanban_all_issues: All issues
   label_kanban_unassigned: No sprint
-  label_kanban_project_wip_count: "Project WIP: %{count} / %{limit}"
+  label_kanban_project_wip_count: "Visible project issues: %{count} / WIP limit %{limit}"
   label_kanban_outside_sample: Issues in this status are outside the displayed sample.
   label_kanban_wip_limits: WIP limits
-  label_kanban_wip_limits_description: Set an advisory maximum number of visible issues for each status.
-  label_kanban_wip_limits_blank: Leave a field blank to remove its limit. Issue changes are not blocked.
-  label_kanban_wip_count: "%{count} visible issues; WIP limit %{limit}"
+  label_kanban_wip_limits_description: Set the maximum number of project issues in each status for ordinary issue creation and status changes.
+  label_kanban_wip_limits_blank: Leave a field blank to remove its limit. Existing issues can remain above a newly set limit, but new entries are blocked.
+  label_kanban_wip_count: "%{count} visible issues; WIP limit %{limit} for all project issues"
   label_kanban_wip_exceeded: Visible issues exceed this status's WIP limit.
   error_kanban_wip_limit_invalid: Enter a whole number from 1 to 10,000, or leave the field blank.
+  error_kanban_wip_limit_reached: The selected status has reached its WIP limit.
+  error_kanban_wip_isolation_unsupported: Issue creation and status changes require a READ COMMITTED PostgreSQL transaction.
   label_issue_view_all: View all issues
   label_issues_by: "Issues by %{value}"
   label_issue_added: Issue added

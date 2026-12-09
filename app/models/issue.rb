@@ -252,8 +252,16 @@ class Issue < ApplicationRecord
     end
   end
 
+  def save!(...)
+    previous_wip_strict_save = @wip_strict_save
+    @wip_strict_save = true
+    super
+  ensure
+    @wip_strict_save = previous_wip_strict_save
+  end
+
   def create_or_update(*args)
-    super()
+    IssueBoardLimit.with_capacity_for(self, :raise_on_failure => @wip_strict_save) { super() }
   ensure
     @status_was = nil
   end

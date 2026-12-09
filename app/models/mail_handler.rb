@@ -221,8 +221,10 @@ class MailHandler < ActionMailer::Base
     end
 
     # add To and Cc as watchers before saving so the watchers can reply to Redmine
-    add_watchers(issue)
-    issue.save!
+    Issue.transaction(:requires_new => true) do
+      add_watchers(issue)
+      issue.save!
+    end
     add_attachments(issue)
     logger&.info "MailHandler: issue ##{issue.id} created by #{user}"
     issue
@@ -259,8 +261,10 @@ class MailHandler < ActionMailer::Base
     journal.notes = cleaned_up_text_body
 
     # add To and Cc as watchers before saving so the watchers can reply to Redmine
-    add_watchers(issue)
-    issue.save!
+    Issue.transaction(:requires_new => true) do
+      add_watchers(issue)
+      issue.save!
+    end
     add_attachments(issue)
     logger&.info "MailHandler: issue ##{issue.id} updated by #{user}"
     journal
