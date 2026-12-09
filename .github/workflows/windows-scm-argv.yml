@@ -33,6 +33,9 @@ jobs:
       - name: Verify native Ruby argv handling
         run: ruby tools/windows_scm_argv_check.rb
 
+      - name: Verify Commonmarker native extension
+        run: bundle exec ruby tools/windows_commonmarker_check.rb
+
       - name: Prepare Rails database and Git fixture
         env:
           RAILS_ENV: test
