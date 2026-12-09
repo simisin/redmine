@@ -78,3 +78,19 @@ Risk: strict required checks demand an up-to-date branch, and a rebase can chang
 ## Public delivery Step 2 — Rebase plan review
 
 Iteration 2-1: reviewed the expected base SHA, clean branch ancestry, touched-file boundary, three-database CI matrix, forbidden paths, independent review, and merge gate. No plan findings remain.
+
+## Public delivery Step 3 — Rebase implementation
+
+Fetched the canonical public repository and rebased the three issue-candidate commits onto `2d921e1a7964c7a7b43a3bafb35059e1fa568c90` without conflicts. The resulting branch has only the planned nine changed files, no archived private commit ancestry, and no tracked prohibited paths.
+
+## Public delivery Step 4 — Verification
+
+On the rebased tree, the complete Python suite passed (110 tests), Python compilation and Ruby syntax passed, and the real Rails/SQLite issue candidate, issue shadow, and project route tests passed together (9 runs, 39 assertions, no failures or skips). The disposable SQLite migration passed with Ruby 3.3.14 and the cached bundle. The source inventory was deterministic across two runs. The public source guard, three-commit clean ancestry check, final diff check, and isolated Gitleaks scan of the nine changed files passed with zero leaks. Hosted 19-check CI remains required before merge.
+
+## Public delivery Step 5 — Code review
+
+Iteration 5-1: compared the rebased diff with the approved scope and checked the updated database-adapter base for conflicts, source-path leakage, authorization changes, missing fallback, and dependency assumptions. No findings remain. A fresh independent PR review remains required before merge.
+
+## Public delivery Step 6 — Rule update
+
+Maintainer rule: after a protected-main rebase, verify that the merge base equals the current public `main`, inspect every changed path, and rerun the source guard, Python suite, real Rails differential tests, diff check, and changed-file secret scan before opening the PR. Re-run hosted checks if `main` advances. This rule is recorded in this public root plan without adding private `docs/` or `CLAUDE.md` files.
