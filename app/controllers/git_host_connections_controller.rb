@@ -3,9 +3,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 require 'redmine/git_host/change_request_observation'
+require 'redmine/git_host/change_request_reconciliation_evidence'
 
 class GitHostConnectionsController < ApplicationController
-  accept_api_auth :index, :create, :change_requests, :change_request_observation, :destroy
+  accept_api_auth :index, :create, :change_requests, :change_request_observation,
+                  :change_request_reconciliation_evidence, :destroy
 
   before_action :require_trusted_tls
   before_action :require_header_api_key
@@ -47,6 +49,31 @@ class GitHostConnectionsController < ApplicationController
     return render_404 unless observation
 
     render json: observation
+  end
+
+  def change_request_reconciliation_evidence
+    return render_404 unless ENV['REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE'] == '1'
+
+    path = request.env['PATH_INFO'].to_s.b
+    match = Redmine::GitHost::BodyGate.reconciliation_evidence_path(path)
+    return render_404 unless match && request.env['QUERY_STRING'].to_s.empty? &&
+                             params[:project_id] == match[:project] &&
+                             params[:id].to_s == match[:connection] &&
+                             params[:number].to_s == match[:number] &&
+                             request.body.read(1).to_s.empty?
+
+    payload = Redmine::GitHost::ChangeRequestReconciliationEvidence.read(
+      project_id: @project.id, connection_id: match[:connection].to_i,
+      number: match[:number].to_i, actor_id: User.current.id
+    )
+    render json: payload
+  rescue Redmine::GitHost::ChangeRequestReconciliationEvidence::Refused => e
+    case e.status
+    when :not_found then render_404
+    when :forbidden then render_403
+    when :conflict then head :conflict
+    else head :service_unavailable
+    end
   end
 
   def create
@@ -106,6 +133,8 @@ class GitHostConnectionsController < ApplicationController
   end
 
   def authorize_manager
+    return render_404 if action_name == 'change_request_reconciliation_evidence' && !@project.active?
+
     render_403 unless @project.active? && User.current.allowed_to?(:manage_repository, @project)
   end
 

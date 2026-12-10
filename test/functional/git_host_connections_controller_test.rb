@@ -203,6 +203,66 @@ class GitHostConnectionsControllerTest < Redmine::ControllerTest
     assert_response :service_unavailable
   end
 
+  def test_reconciliation_evidence_is_opt_in_and_uses_saved_historical_state
+    connection = sync_connection_for_change_requests
+    event = add_change_request_event(connection, 'evidence-event', 'Synthetic request', Time.current.iso8601(6))
+    fetched_at = Time.current.change(usec: 0)
+    run = connection.provider_snapshot_runs.create!(
+      repository: connection.repository, run_id: SecureRandom.uuid,
+      binding_sha256: 'a' * 64, page_sha256: 'b' * 64,
+      db_identity_sha256: Redmine::GitHost::DbIdentity.sha256(connection),
+      after_number: 0, has_more: false, item_count: 1,
+      recorded_at: fetched_at + 1.second
+    )
+    run.snapshots.create!(
+      git_host_connection_id: connection.id, number: 7,
+      provider_state: 'closed', fetched_at: fetched_at,
+      journal_status: 'observed', journal_state: 'open',
+      journal_event_at: event.event_at, comparison: 'different'
+    )
+
+    request_evidence(connection)
+    assert_response :not_found
+    with_evidence_feature do
+      before = [GitHostChangeRequestEvent.count, GitHostChangeRequestProviderSnapshot.count,
+                GitHostChangeRequestIssueLink.count]
+      request_evidence(connection)
+      assert_response :success
+      result = JSON.parse(response.body)
+      assert_equal 'possible_missed_transition', result['evidence_status']
+      assert_equal 'closed', result['provider_state']
+      assert_equal run.recorded_at.utc.iso8601(6), result['checked_at']
+      assert_equal false, result['authoritative']
+      assert_equal false, result['operator_config_verified']
+      assert_equal 'no-store', response.headers['Cache-Control']
+      assert_not_includes response.body, 'Synthetic request'
+      assert_equal before, [GitHostChangeRequestEvent.count, GitHostChangeRequestProviderSnapshot.count,
+                            GitHostChangeRequestIssueLink.count]
+    end
+  end
+
+  def test_reconciliation_evidence_denies_wrong_project_key_tls_and_noncanonical_path
+    connection = sync_connection_for_change_requests
+    add_change_request_event(connection, 'evidence-auth-event', 'Synthetic request', Time.current.iso8601(6))
+    with_evidence_feature do
+      request_evidence(connection, path: "/projects/#{@project.identifier}/git_host_connections/0#{connection.id}/change_requests/7/reconciliation_evidence")
+      assert_response :not_found
+
+      @request.headers['X-Redmine-API-Key'] = User.find_by_login('dlopper').api_key
+      request_evidence(connection)
+      assert_response :forbidden
+
+      @request.headers['X-Redmine-API-Key'] = nil
+      request_evidence(connection)
+      assert_response :unauthorized
+
+      @request.headers['X-Redmine-API-Key'] = User.find_by_login('jsmith').api_key
+      @request.env[Redmine::GitHost::Ingress::TLS_VERIFIED_KEY] = false
+      request_evidence(connection)
+      assert_response :service_unavailable
+    end
+  end
+
   def test_administrator_can_bind_gitlab_project_without_exposing_signing_token
     repository = Repository::Git.create!(project: @project, identifier: 'gitlab-managed-sync', url: '/tmp/gitlab-managed-sync.git')
     @request.headers['X-Redmine-API-Key'] = User.find_by_login('admin').api_key
@@ -346,6 +406,22 @@ class GitHostConnectionsControllerTest < Redmine::ControllerTest
   end
 
   private
+
+  def with_evidence_feature
+    previous = ENV['REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE']
+    ENV['REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE'] = '1'
+    yield
+  ensure
+    ENV['REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE'] = previous
+  end
+
+  def request_evidence(connection, path: nil)
+    @request.env['PATH_INFO'] = path ||
+      "/projects/#{@project.identifier}/git_host_connections/#{connection.id}/change_requests/7/reconciliation_evidence"
+    @request.env['QUERY_STRING'] = ''
+    get :change_request_reconciliation_evidence,
+        params: {project_id: @project.identifier, id: connection.id, number: '7'}, format: :json
+  end
 
   def sync_connection_for_change_requests(project: @project)
     repository = Repository::Git.create!(project: project, identifier: 'change-request-sync', url: '/tmp/change-request-sync.git')

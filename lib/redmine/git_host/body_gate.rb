@@ -17,11 +17,23 @@ module Redmine
       CONNECTION_PATH = %r{\A/projects/[^/]+/git_host_connections/[0-9]+\z}
       CHANGE_REQUESTS_PATH = %r{\A/projects/[^/]+/git_host_connections/[0-9]+/change_requests\z}
       CHANGE_REQUEST_OBSERVATION_PATH = %r{\A/projects/[^/]+/git_host_connections/[0-9]+/change_requests/[1-9][0-9]{0,18}/observation\z}
+      RECONCILIATION_EVIDENCE_PATH = %r{
+        \A/projects/(?<project>[a-z0-9][a-z0-9_-]{0,99})
+        /git_host_connections/(?<connection>[1-9][0-9]{0,18})
+        /change_requests/(?<number>[1-9][0-9]{0,18})/reconciliation_evidence\z
+      }x
       ISSUE_LINK_PATH = %r{\A/projects/(?<project>[a-z0-9_-]{1,100})/issues/(?<issue>[1-9][0-9]{0,18})/git_host_change_requests\z}
 
       def self.issue_link_path(path)
         match = ISSUE_LINK_PATH.match(path)
         return unless match && !match[:project].match?(/\A[0-9]+\z/) && match[:issue].to_i <= MAX_ID
+
+        match
+      end
+
+      def self.reconciliation_evidence_path(path)
+        match = RECONCILIATION_EVIDENCE_PATH.match(path)
+        return unless match && match[:connection].to_i <= MAX_ID && match[:number].to_i <= MAX_ID
 
         match
       end
@@ -32,6 +44,7 @@ module Redmine
         return 0 if method == 'GET' && path.match?(CONNECTIONS_PATH)
         return 0 if method == 'GET' && path.match?(CHANGE_REQUESTS_PATH)
         return 0 if method == 'GET' && path.match?(CHANGE_REQUEST_OBSERVATION_PATH)
+        return 0 if method == 'GET' && reconciliation_evidence_path(path)
         return 0 if method == 'GET' && issue_link_path(path)
         return MAX_ISSUE_LINK_BODY_BYTES if method == 'POST' && issue_link_path(path)
         return 0 if method == 'DELETE' && path.match?(CONNECTION_PATH)
