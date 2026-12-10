@@ -27,6 +27,7 @@ from python_front_controller import (
     TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER,
     DOCUMENT_CATEGORIES_PREFLIGHT_HEADER,
     ISSUE_STATUS_PREFLIGHT_HEADER,
+    ROLES_PREFLIGHT_HEADER,
     TRACKERS_PREFLIGHT_HEADER,
     ProxyLimits,
     ProxyUpstreamError,
@@ -44,6 +45,7 @@ from python_document_categories_route import (
 )
 from python_issue_status_route import issue_status_json, issue_status_json_with_oracle
 from python_project_route import project_json, project_json_with_oracle
+from python_roles_route import roles_json
 from python_trackers_route import CORE_FIELDS, trackers_json, trackers_json_with_oracle
 
 
@@ -2644,6 +2646,149 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 issue_categories_database=Path(self.directory.name) / "missing.sqlite3",
                 issue_categories_owner_mode=True,
                 issue_categories_owner_token=token,
+            )
+
+    def prepare_roles_owner(self):
+        database_path = Path(self.directory.name) / "roles.sqlite3"
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute(
+                "CREATE TABLE roles (id INTEGER PRIMARY KEY, builtin INTEGER, "
+                "position INTEGER, name TEXT)"
+            )
+            database.executemany(
+                "INSERT INTO roles VALUES (?, ?, ?, ?)",
+                [(1, 0, 1, "Manager"), (2, 0, 2, "Developer"), (4, 1, 3, "Non member")],
+            )
+        original = b'{"roles":[{"id":1,"name":"Rails extension"}]}'
+        self.backend.response_status = 200
+        self.backend.response_headers = [(b"content-type", b"application/json")]
+        self.backend.response_chunks = [original]
+        token = b"synthetic-roles-token-with-no-production-use"
+        front = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test",
+            roles_database=database_path,
+            roles_owner_mode=True,
+            roles_owner_token=token,
+        )
+        return database_path, original, token, front
+
+    async def test_roles_owner_uses_private_preflight_and_python_bytes(self):
+        database_path, _, token, front = self.prepare_roles_owner()
+        self.backend.response_status = 204
+        self.backend.response_headers = [
+            (ROLES_PREFLIGHT_HEADER, b"approved"),
+            (b"content-type", b"text/plain"),
+            (b"etag", b'"old"'),
+            (b"cache-control", b"public"),
+            (b"set-cookie", b"session=rails; Secure; HttpOnly"),
+        ]
+        self.backend.response_chunks = [b""]
+        output = await self.request(
+            front=front, method="GET", path=b"/roles.json", query=b"", chunks=[b""],
+            headers=[
+                (b"host", b"redmine.example.test"),
+                (b"x-redmine-api-key", b"synthetic-api-key"),
+                (ROLES_PREFLIGHT_HEADER, b"forged"),
+            ],
+        )
+        expected = roles_json(database_path)
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.roles_owned_responses)
+        sent = self.backend.requests[-1]["headers"]
+        self.assertEqual(
+            [(ROLES_PREFLIGHT_HEADER, token)],
+            [(name, value) for name, value in sent if name == ROLES_PREFLIGHT_HEADER],
+        )
+        self.assertIn((b"x-redmine-api-key", b"synthetic-api-key"), sent)
+        headers = output[0]["headers"]
+        self.assertIn((b"content-type", b"application/json; charset=utf-8"), headers)
+        self.assertIn((b"content-length", str(len(expected)).encode()), headers)
+        self.assertIn((b"cache-control", b"no-store"), headers)
+        self.assertIn((b"set-cookie", b"session=rails; Secure; HttpOnly"), headers)
+        self.assertNotIn(ROLES_PREFLIGHT_HEADER, [name for name, _ in headers])
+        self.assertNotIn(b"etag", [name for name, _ in headers])
+
+    async def test_roles_owner_keeps_rails_denial_and_retries_failed_preflight(self):
+        _, original, _, front = self.prepare_roles_owner()
+        self.backend.response_status = 401
+        self.backend.response_headers = [(b"content-length", b"6")]
+        self.backend.response_chunks = [b"denied"]
+        output = await self.request(
+            front=front, method="GET", path=b"/roles.json", query=b"", chunks=[b""],
+        )
+        self.assertEqual(401, output[0]["status"])
+        self.assertEqual(b"denied", b"".join(item.get("body", b"") for item in output[1:]))
+
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [
+            (204, [(ROLES_PREFLIGHT_HEADER, b"wrong")], [b""]),
+            (200, [(b"content-type", b"application/json")], [original]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/roles.json", query=b"", chunks=[b""],
+        )
+        self.assertEqual(original, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertNotIn(
+            ROLES_PREFLIGHT_HEADER,
+            [name for name, _ in self.backend.requests[-1]["headers"]],
+        )
+        self.assertEqual(0, front.roles_owned_responses)
+
+    async def test_roles_owner_rejects_unsafe_data_and_ineligible_requests(self):
+        database_path, original, _, front = self.prepare_roles_owner()
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("UPDATE roles SET position = 1 WHERE id = 2")
+        self.backend.scripted_responses = [
+            (204, [(ROLES_PREFLIGHT_HEADER, b"approved")], [b""]),
+            (200, [(b"content-type", b"application/json")], [original]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/roles.json", query=b"", chunks=[b""],
+        )
+        self.assertEqual(original, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(0, front.roles_owned_responses)
+        for method, path, query, chunks, extra in (
+            ("GET", b"/roles.json/", b"", [b""], []),
+            ("GET", b"/roles.xml", b"", [b""], []),
+            ("GET", b"/roles.json", b"unused=1", [b""], []),
+            ("POST", b"/roles.json", b"", [b""], []),
+            ("GET", b"/roles.json", b"", [b"body"], []),
+            ("GET", b"/roles.json", b"", [b""], [(b"if-none-match", b'"old"')]),
+        ):
+            with self.subTest(method=method, path=path, query=query, extra=extra):
+                output = await self.request(
+                    front=front, method=method, path=path, query=query, chunks=chunks,
+                    headers=[(b"host", b"redmine.example.test"), *extra],
+                )
+                self.assertEqual(original, b"".join(item.get("body", b"") for item in output[1:]))
+                self.assertNotIn(
+                    ROLES_PREFLIGHT_HEADER,
+                    [name for name, _ in self.backend.requests[-1]["headers"]],
+                )
+
+    async def test_roles_owner_rejects_reused_token_and_unsafe_database(self):
+        database_path, _, token, _ = self.prepare_roles_owner()
+        with self.assertRaisesRegex(ValueError, "Owner route tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path,
+                public_host="redmine.example.test",
+                issue_status_database=database_path,
+                issue_status_owner_mode=True,
+                issue_status_owner_token=token,
+                roles_database=database_path,
+                roles_owner_mode=True,
+                roles_owner_token=token,
+            )
+        with self.assertRaisesRegex(ValueError, "owner database is invalid"):
+            PythonFrontController(
+                puma_socket=self.socket_path,
+                public_host="redmine.example.test",
+                roles_database=Path(self.directory.name) / "missing.sqlite3",
+                roles_owner_mode=True,
+                roles_owner_token=token,
             )
 
 if __name__ == "__main__":
