@@ -9,6 +9,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -21,6 +22,7 @@ from websockets.exceptions import ConnectionClosed
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from python_front_controller import (
+    ISSUE_CATEGORIES_PREFLIGHT_HEADER,
     ISSUE_PRIORITIES_PREFLIGHT_HEADER,
     TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER,
     DOCUMENT_CATEGORIES_PREFLIGHT_HEADER,
@@ -31,6 +33,7 @@ from python_front_controller import (
     PythonFrontController,
     valid_public_host,
 )
+from python_issue_categories_route import issue_categories_json
 from python_issue_route import issue_json_with_oracle, issue_scalars
 from python_issue_priorities_route import issue_priorities_json, issue_priorities_json_with_oracle
 from python_time_entry_activities_route import (
@@ -2470,6 +2473,177 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 document_categories_database=database_path,
                 document_categories_owner_mode=True,
                 document_categories_owner_token=token,
+            )
+
+    def prepare_issue_categories_owner(self):
+        database_path = Path(self.directory.name) / "issue-categories.sqlite3"
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT)")
+            database.execute(
+                "CREATE TABLE issue_categories (id INTEGER PRIMARY KEY, "
+                "project_id INTEGER, name TEXT, assigned_to_id INTEGER)"
+            )
+            database.execute("INSERT INTO projects VALUES (2, 'Project Two')")
+            database.execute(
+                "INSERT INTO issue_categories VALUES (7, 2, 'Category', NULL)"
+            )
+        original = b'{"issue_categories":[{"id":7}],"total_count":1}'
+        self.backend.response_status = 200
+        self.backend.response_headers = [(b"content-type", b"application/json")]
+        self.backend.response_chunks = [original]
+        token = b"synthetic-categories-token-with-no-production-use"
+        front = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test",
+            issue_categories_database=database_path,
+            issue_categories_owner_mode=True,
+            issue_categories_owner_token=token,
+        )
+        return database_path, original, token, front
+
+    async def test_issue_categories_owner_uses_project_path_and_rails_preflight(self):
+        database_path, _, token, front = self.prepare_issue_categories_owner()
+        self.backend.response_status = 204
+        self.backend.response_headers = [
+            (ISSUE_CATEGORIES_PREFLIGHT_HEADER, b"approved"),
+            (b"content-type", b"text/plain"),
+            (b"etag", b'"preflight"'),
+            (b"cache-control", b"public"),
+            (b"set-cookie", b"session=rails; Secure; HttpOnly"),
+        ]
+        self.backend.response_chunks = [b""]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/2/issue_categories.json",
+            query=b"", chunks=[b""], headers=[
+                (b"host", b"redmine.example.test"),
+                (b"x-redmine-api-key", b"synthetic-api-key"),
+                (ISSUE_CATEGORIES_PREFLIGHT_HEADER, b"forged"),
+            ],
+        )
+        expected = issue_categories_json(database_path, 2)
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.issue_categories_owned_responses)
+        sent = self.backend.requests[-1]["headers"]
+        self.assertEqual(
+            [(ISSUE_CATEGORIES_PREFLIGHT_HEADER, token)],
+            [(name, value) for name, value in sent if name == ISSUE_CATEGORIES_PREFLIGHT_HEADER],
+        )
+        self.assertIn((b"x-redmine-api-key", b"synthetic-api-key"), sent)
+        headers = output[0]["headers"]
+        self.assertIn((b"content-type", b"application/json; charset=utf-8"), headers)
+        self.assertIn((b"content-length", str(len(expected)).encode()), headers)
+        self.assertIn((b"cache-control", b"no-store"), headers)
+        self.assertIn((b"set-cookie", b"session=rails; Secure; HttpOnly"), headers)
+        for name in (ISSUE_CATEGORIES_PREFLIGHT_HEADER, b"etag"):
+            self.assertNotIn(name, [header[0] for header in headers])
+
+    async def test_issue_categories_owner_preserves_denial_and_assignment_fallback(self):
+        database_path, original, _, front = self.prepare_issue_categories_owner()
+        self.backend.response_status = 403
+        self.backend.response_headers = [(b"content-length", b"6")]
+        self.backend.response_chunks = [b"denied"]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/2/issue_categories.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(403, output[0]["status"])
+        self.assertEqual(b"denied", b"".join(item.get("body", b"") for item in output[1:]))
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("UPDATE issue_categories SET assigned_to_id = 3 WHERE id = 7")
+        self.backend.scripted_responses = [
+            (204, [(ISSUE_CATEGORIES_PREFLIGHT_HEADER, b"approved")], [b""]),
+            (200, [(b"content-type", b"application/json")], [original]),
+        ]
+        self.backend.requests.clear()
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/2/issue_categories.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(original, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertNotIn(
+            ISSUE_CATEGORIES_PREFLIGHT_HEADER,
+            [name for name, _ in self.backend.requests[-1]["headers"]],
+        )
+        self.assertEqual(0, front.issue_categories_owned_responses)
+
+    async def test_issue_categories_owner_retries_after_bad_approval_or_deadline(self):
+        database_path, original, _, front = self.prepare_issue_categories_owner()
+        self.backend.scripted_responses = [
+            (204, [(ISSUE_CATEGORIES_PREFLIGHT_HEADER, b"rejected")], [b""]),
+            (200, [(b"content-type", b"application/json")], [original]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/2/issue_categories.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(original, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+
+        def slow_renderer(database, project_id):
+            time.sleep(0.35)
+            return issue_categories_json(database, project_id)
+
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [
+            (204, [(ISSUE_CATEGORIES_PREFLIGHT_HEADER, b"approved")], [b""]),
+            (200, [(b"content-type", b"application/json")], [original]),
+        ]
+        with patch("python_front_controller.issue_categories_json", side_effect=slow_renderer):
+            output = await self.request(
+                front=front, method="GET", path=b"/projects/2/issue_categories.json",
+                query=b"", chunks=[b""],
+            )
+        self.assertEqual(original, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(0, front.issue_categories_owned_responses)
+
+    async def test_issue_categories_owner_rejects_ineligible_paths_and_headers(self):
+        _, original, _, front = self.prepare_issue_categories_owner()
+        for method, path, query, chunks, extra in (
+            ("GET", b"/projects/02/issue_categories.json", b"", [b""], []),
+            ("GET", b"/projects/0/issue_categories.json", b"", [b""], []),
+            ("GET", b"/projects/9223372036854775808/issue_categories.json", b"", [b""], []),
+            ("GET", b"/projects/2/issue_categories.xml", b"", [b""], []),
+            ("POST", b"/projects/2/issue_categories.json", b"", [b""], []),
+            ("GET", b"/projects/2/issue_categories.json", b"unused=1", [b""], []),
+            ("GET", b"/projects/2/issue_categories.json", b"", [b"body"], []),
+            ("GET", b"/projects/2/issue_categories.json", b"", [b""], [(b"range", b"bytes=0-1")]),
+            ("GET", b"/projects/2/issue_categories.json", b"", [b""], [(b"x-redmine-nometa", b"1")]),
+        ):
+            with self.subTest(method=method, path=path, query=query, extra=extra):
+                output = await self.request(
+                    front=front, method=method, path=path, query=query,
+                    chunks=chunks, headers=[(b"host", b"redmine.example.test"), *extra],
+                )
+                self.assertEqual(original, b"".join(item.get("body", b"") for item in output[1:]))
+                self.assertNotIn(
+                    ISSUE_CATEGORIES_PREFLIGHT_HEADER,
+                    [name for name, _ in self.backend.requests[-1]["headers"]],
+                )
+        self.assertEqual(0, front.issue_categories_owned_responses)
+
+    async def test_issue_categories_owner_requires_distinct_token_and_safe_database(self):
+        database_path, _, token, _ = self.prepare_issue_categories_owner()
+        with self.assertRaisesRegex(ValueError, "Owner route tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path,
+                public_host="redmine.example.test",
+                issue_status_database=database_path,
+                issue_status_owner_mode=True,
+                issue_status_owner_token=token,
+                issue_categories_database=database_path,
+                issue_categories_owner_mode=True,
+                issue_categories_owner_token=token,
+            )
+        with self.assertRaisesRegex(ValueError, "owner database is invalid"):
+            PythonFrontController(
+                puma_socket=self.socket_path,
+                public_host="redmine.example.test",
+                issue_categories_database=Path(self.directory.name) / "missing.sqlite3",
+                issue_categories_owner_mode=True,
+                issue_categories_owner_token=token,
             )
 
 if __name__ == "__main__":
