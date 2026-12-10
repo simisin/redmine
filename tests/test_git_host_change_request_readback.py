@@ -271,6 +271,27 @@ class ReadbackTest(unittest.TestCase):
 
 
 class TransportTest(unittest.TestCase):
+    def test_list_json_array_uses_same_bounded_transport_and_rejects_duplicates(self) -> None:
+        for body, expected in ((b'[{"number":7}]', [{"number": 7}]),
+                               (b'{"values":[]}', {"values": []})):
+            fake = mock.Mock()
+            fake.getresponse.return_value = FakeResponse(body=body)
+            with mock.patch.object(readback, "_public_ipv4", return_value="93.184.216.34"):
+                with mock.patch.object(readback, "PinnedHTTPSConnection", return_value=fake):
+                    self.assertEqual(expected, readback.fetch_json_value("api.github.com", "/fixed", {}))
+            fake.request.assert_called_once()
+            fake.close.assert_called_once()
+        for body in (b'[{"number":7,"number":8}]', b'null'):
+            fake = mock.Mock()
+            fake.getresponse.return_value = FakeResponse(body=body)
+            with mock.patch.object(readback, "_public_ipv4", return_value="93.184.216.34"):
+                with mock.patch.object(readback, "PinnedHTTPSConnection", return_value=fake):
+                    with self.assertRaises(readback.ReadbackError):
+                        if body == b'null':
+                            readback.fetch_json("api.github.com", "/fixed", {})
+                        else:
+                            readback.fetch_json_value("api.github.com", "/fixed", {})
+
     def test_mixed_private_dns_answer_is_rejected(self) -> None:
         dns_output = b"93.184.216.34 STREAM api.github.com\n127.0.0.1 STREAM api.github.com\n"
         with mock.patch.object(git_host_mirror_fetch, "run_bounded", return_value=(0, dns_output)):

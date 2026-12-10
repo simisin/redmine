@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Audit the first page of open provider requests for journal-presence candidates."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools import git_host_change_request_readback as readback  # noqa: E402
+from tools.git_host_sync_worker import SyncError, _json_object, run_bounded, safe_git_environment  # noqa: E402
+
+
+MAX_PAGE_ITEMS = 10
+MAX_OUTPUT_BYTES = 8192
+
+
+def _bridge(*arguments: str) -> dict[str, object]:
+    try:
+        code, output = run_bounded(
+            [str(readback.RAILS), "runner", str(readback.BRIDGE), *arguments],
+            timeout=60, output_limit=readback.MAX_BRIDGE_BYTES,
+            memory_limit=2 * 1024**3, failure_code="bridge_failed", cwd=readback.ROOT,
+            env=safe_git_environment(),
+        )
+        if code != 0 or output.count(b"\n") != 1:
+            raise readback.ReadbackError("bridge_failed")
+        return _json_object(output, "bridge_failed")
+    except (SyncError, OSError) as exc:
+        raise readback.ReadbackError("bridge_failed") from exc
+
+
+def bridge_binding(connection_id: int) -> dict[str, object]:
+    return _bridge("binding", str(connection_id))
+
+
+def bridge_observed(connection_id: int, numbers: list[int]) -> dict[str, object]:
+    return _bridge("observed", str(connection_id), ",".join(map(str, numbers)) if numbers else "-")
+
+
+def _metadata(binding: readback.Binding, result: dict[str, object], numbers: list[int] | None = None) -> set[int]:
+    expected = {
+        "status": "ready", "connection_id": binding.connection_id,
+        "project_id": binding.project_id, "provider": binding.provider,
+        "provider_instance": binding.provider_instance,
+        "external_repository_id": binding.external_repository_id,
+    }
+    keys = set(expected) if numbers is None else set(expected) | {"observed_numbers"}
+    if not isinstance(result, dict) or set(result) != keys:
+        raise readback.ReadbackError("binding_mismatch")
+    if any(type(result[key]) is not type(value) or result[key] != value for key, value in expected.items()):
+        raise readback.ReadbackError("binding_mismatch")
+    if numbers is None:
+        return set()
+    observed = result["observed_numbers"]
+    if (not isinstance(observed, list) or len(observed) > len(numbers)
+            or any(type(number) is not int or number not in numbers for number in observed)
+            or len(observed) != len(set(observed))):
+        raise readback.ReadbackError("bridge_failed")
+    return set(observed)
+
+
+def _list_request(binding: readback.Binding, token: str) -> tuple[str, str, dict[str, str]]:
+    host, _, headers = readback._request(binding, 1, token)
+    path = binding.repository_path
+    if binding.provider == "github":
+        return host, f"/repos/{path}/pulls?state=open&per_page=10&page=1", headers
+    if binding.provider == "gitlab":
+        return host, (
+            f"/api/v4/projects/{binding.external_repository_id}/merge_requests"
+            "?state=opened&per_page=10&page=1"
+        ), headers
+    if binding.provider == "bitbucket":
+        return host, f"/2.0/repositories/{path}/pullrequests?state=OPEN&pagelen=10&page=1", headers
+    organization, project, _ = path.split("/")
+    return host, (
+        f"/{organization}/{project}/_apis/git/repositories/"
+        f"{binding.external_repository_id}/pullrequests"
+        "?searchCriteria.status=active&$top=10&$skip=0&api-version=7.1"
+    ), headers
+
+
+def _list_numbers(provider: str, payload: object) -> list[int]:
+    if provider in {"github", "gitlab"}:
+        items = payload
+    elif isinstance(payload, dict):
+        items = payload.get("values" if provider == "bitbucket" else "value")
+    else:
+        items = None
+    if not isinstance(items, list) or len(items) > MAX_PAGE_ITEMS:
+        raise readback.ReadbackError("response_invalid")
+    key = {"github": "number", "gitlab": "iid", "bitbucket": "id", "azure_devops": "pullRequestId"}[provider]
+    numbers: list[int] = []
+    for item in items:
+        number = item.get(key) if isinstance(item, dict) else None
+        if type(number) is not int or not 0 < number <= readback.MAX_ID or number in numbers:
+            raise readback.ReadbackError("response_invalid")
+        numbers.append(number)
+    return numbers
+
+
+def discover(
+    binding: readback.Binding,
+    *,
+    binding_bridge: Callable[[int], dict[str, object]] = bridge_binding,
+    observed_bridge: Callable[[int, list[int]], dict[str, object]] = bridge_observed,
+    fetch_list: Callable[[str, str, dict[str, str]], object] = readback.fetch_json_value,
+    fetch_detail: Callable[[str, str, dict[str, str]], dict[str, object]] = readback.fetch_json,
+    token_reader: Callable[[Path], str] = readback._read_token,
+) -> dict[str, object]:
+    readback._validate_binding(binding)
+    _metadata(binding, binding_bridge(binding.connection_id))
+    token = token_reader(binding.token_file)
+    host, path, headers = _list_request(binding, token)
+    numbers = _list_numbers(binding.provider, fetch_list(host, path, headers))
+    for number in numbers:
+        detail_host, detail_path, detail_headers = readback._request(binding, number, token)
+        current = readback.normalize(binding, number, fetch_detail(detail_host, detail_path, detail_headers))
+        if current["state"] != "open":
+            raise readback.ReadbackError("response_invalid")
+    observed = _metadata(binding, observed_bridge(binding.connection_id, numbers), numbers)
+    missing = [number for number in numbers if number not in observed]
+    return {
+        "connection_id": binding.connection_id,
+        "source": "provider_api", "coverage": "first_page_only",
+        "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "verified_open": len(numbers),
+        "requests": [{"number": number, "journal_event_present": number in observed} for number in numbers],
+        "possible_missing_event_numbers": missing,
+        "authoritative": False, "persisted": False,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--connection-id", required=True)
+    parser.add_argument("--fetch", action="store_true", help="Explicitly allow up to eleven provider API GETs")
+    args = parser.parse_args()
+    try:
+        if not args.fetch:
+            raise readback.ReadbackError("fetch_required")
+        if not args.connection_id.isascii() or not args.connection_id.isdecimal():
+            raise readback.ReadbackError("binding_invalid")
+        connection_id = readback._positive_id(int(args.connection_id))
+        binding = readback.read_config(args.config)
+        if binding.connection_id != connection_id:
+            raise readback.ReadbackError("binding_mismatch")
+        result = json.dumps(discover(binding), separators=(",", ":"), ensure_ascii=True)
+        if len(result.encode("ascii")) > MAX_OUTPUT_BYTES:
+            raise readback.ReadbackError("response_too_large")
+    except (readback.ReadbackError, UnicodeError, ValueError, OSError) as exc:
+        code = exc.code if isinstance(exc, readback.ReadbackError) else "discovery_failed"
+        print(f"Change request discovery refused: {code}", file=sys.stderr)
+        return 2
+    print(result)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

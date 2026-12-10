@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.git_host_mirror_fetch import _public_ipv4, _safe_owned_file  # noqa: E402
 from tools.git_host_sync_worker import (  # noqa: E402
-    MAX_ID, RAILS, ROOT, SyncError, _json_object, run_bounded, safe_git_environment,
+    MAX_ID, RAILS, ROOT, SyncError, _json_object, _unique_object, run_bounded, safe_git_environment,
 )
 
 
@@ -279,7 +279,7 @@ def _check_json_depth(value: object) -> None:
             stack.extend((child, depth + 1) for child in item)
 
 
-def fetch_json(host: str, path: str, headers: dict[str, str]) -> dict[str, object]:
+def fetch_json_value(host: str, path: str, headers: dict[str, str]) -> object:
     """Make one bounded GET without redirects, proxies, or inherited TLS options."""
     connection = None
     try:
@@ -305,8 +305,8 @@ def fetch_json(host: str, path: str, headers: dict[str, str]) -> dict[str, objec
             if declared is not None and len(raw) != int(declared):
                 raise ReadbackError("response_invalid")
             try:
-                payload = _json_object(raw, "response_invalid")
-            except SyncError as exc:
+                payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+            except (ValueError, UnicodeDecodeError, RecursionError) as exc:
                 raise ReadbackError("response_invalid") from exc
             _check_json_depth(payload)
             return payload
@@ -317,6 +317,14 @@ def fetch_json(host: str, path: str, headers: dict[str, str]) -> dict[str, objec
     finally:
         if connection is not None:
             connection.close()
+
+
+def fetch_json(host: str, path: str, headers: dict[str, str]) -> dict[str, object]:
+    """Fetch a detail response that must contain one JSON object."""
+    payload = fetch_json_value(host, path, headers)
+    if not isinstance(payload, dict):
+        raise ReadbackError("response_invalid")
+    return payload
 
 
 def _value(payload: dict[str, object], *keys: str) -> object:

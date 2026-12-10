@@ -26,6 +26,36 @@ module Redmine
         }
       end
 
+      def binding_details(connection_id)
+        return {status: 'unavailable'} unless valid_id?(connection_id)
+
+        connection = GitHostConnection.includes(:project, :repository).find_by(id: connection_id)
+        return {status: 'unavailable'} unless bound?(connection)
+
+        binding_metadata(connection)
+      end
+
+      def observed_numbers(connection_id, numbers)
+        return {status: 'unavailable'} unless valid_id?(connection_id) && numbers.is_a?(Array) &&
+                                            numbers.length <= 10 && numbers.uniq.length == numbers.length &&
+                                            numbers.all? { |number| valid_id?(number) }
+
+        connection = GitHostConnection.includes(:project, :repository).find_by(id: connection_id)
+        return {status: 'unavailable'} unless bound?(connection)
+
+        binding_metadata(connection).merge(
+          observed_numbers: connection.change_request_events.where(number: numbers).distinct.pluck(:number).sort
+        )
+      end
+
+      def binding_metadata(connection)
+        {
+          status: 'ready', connection_id: connection.id, project_id: connection.project_id,
+          provider: connection.provider, provider_instance: connection.provider_instance,
+          external_repository_id: connection.external_repository_id
+        }
+      end
+
       def valid_id?(value)
         value.is_a?(Integer) && value.positive? && value <= MAX_ID
       end
