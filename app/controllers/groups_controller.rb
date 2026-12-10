@@ -31,6 +31,8 @@ class GroupsController < ApplicationController
   helper :principal_memberships
 
   def index
+    return if python_groups_preflight?
+
     respond_to do |format|
       format.html do
         scope = Group.sorted
@@ -164,6 +166,22 @@ class GroupsController < ApplicationController
   end
 
   private
+
+  def python_groups_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_GROUPS_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Groups-Preflight']
+    return false unless request.get? && request.path == '/groups.json' && request.query_string.empty?
+    return false unless request.format.json? && token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker
+
+    plugin_directories = Redmine::PluginLoader.directories
+    return false unless plugin_directories.is_a?(Array) && plugin_directories.empty?
+    return false unless Redmine::Plugin.registered_plugins.empty?
+    return false if GroupCustomField.exists?
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+
+    head :no_content, 'X-Redmine-Python-Groups-Preflight' => 'approved'
+    true
+  end
 
   def find_group
     @group = Group.visible.find(params[:id])

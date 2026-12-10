@@ -47,6 +47,12 @@ from python_document_categories_route import (
     document_categories_json,
     document_categories_json_with_oracle,
 )
+from python_groups_route import (
+    MAX_GROUPS_JSON_BYTES,
+    GroupsRouteUnavailable,
+    groups_json,
+    groups_json_with_oracle,
+)
 from python_issue_status_route import (
     MAX_ISSUE_STATUS_JSON_BYTES,
     IssueStatusRouteUnavailable,
@@ -98,6 +104,8 @@ ISSUE_CATEGORIES_JSON_PATH = re.compile(
 ISSUE_CATEGORIES_PREFLIGHT_HEADER = b"x-redmine-python-issue-categories-preflight"
 ROLES_JSON_PATH = b"/roles.json"
 ROLES_PREFLIGHT_HEADER = b"x-redmine-python-roles-preflight"
+GROUPS_JSON_PATH = b"/groups.json"
+GROUPS_PREFLIGHT_HEADER = b"x-redmine-python-groups-preflight"
 OWNER_PREFLIGHT_HEADERS = {
     ISSUE_STATUS_PREFLIGHT_HEADER,
     TRACKERS_PREFLIGHT_HEADER,
@@ -106,6 +114,7 @@ OWNER_PREFLIGHT_HEADERS = {
     DOCUMENT_CATEGORIES_PREFLIGHT_HEADER,
     ISSUE_CATEGORIES_PREFLIGHT_HEADER,
     ROLES_PREFLIGHT_HEADER,
+    GROUPS_PREFLIGHT_HEADER,
 }
 OWNER_TOKEN = re.compile(rb"\A[A-Za-z0-9_-]{32,128}\Z")
 OWNER_UNSUPPORTED_REQUEST_HEADERS = {
@@ -288,6 +297,9 @@ class PythonFrontController:
         roles_database: Path | None = None,
         roles_owner_mode: bool = False,
         roles_owner_token: bytes | None = None,
+        groups_database: Path | None = None,
+        groups_owner_mode: bool = False,
+        groups_owner_token: bytes | None = None,
     ) -> None:
         if not puma_socket.is_absolute():
             raise ValueError("Puma socket path must be absolute")
@@ -317,6 +329,8 @@ class PythonFrontController:
             raise ValueError("Issue categories SQLite database path must be absolute")
         if roles_database is not None and not roles_database.is_absolute():
             raise ValueError("Roles SQLite database path must be absolute")
+        if groups_database is not None and not groups_database.is_absolute():
+            raise ValueError("Groups SQLite database path must be absolute")
         if type(issue_status_owner_mode) is not bool:
             raise ValueError("Issue status owner mode is invalid")
         if issue_status_owner_mode and (
@@ -373,6 +387,14 @@ class PythonFrontController:
             or not OWNER_TOKEN.fullmatch(roles_owner_token)
         ):
             raise ValueError("Roles owner configuration is invalid")
+        if type(groups_owner_mode) is not bool:
+            raise ValueError("Groups owner mode is invalid")
+        if groups_owner_mode and (
+            groups_database is None
+            or not isinstance(groups_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(groups_owner_token)
+        ):
+            raise ValueError("Groups owner configuration is invalid")
         owner_tokens = [
             token for enabled, token in (
                 (issue_status_owner_mode, issue_status_owner_token),
@@ -382,6 +404,7 @@ class PythonFrontController:
                 (document_categories_owner_mode, document_categories_owner_token),
                 (issue_categories_owner_mode, issue_categories_owner_token),
                 (roles_owner_mode, roles_owner_token),
+                (groups_owner_mode, groups_owner_token),
             ) if enabled
         ]
         if len(set(owner_tokens)) != len(owner_tokens):
@@ -421,6 +444,11 @@ class PythonFrontController:
                 _sqlite_file(roles_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Roles owner database is invalid") from exc
+        if groups_owner_mode:
+            try:
+                _sqlite_file(groups_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Groups owner database is invalid") from exc
         self.puma_socket = puma_socket
         self.public_host = public_host.lower().encode("ascii")
         self.limits = limits or ProxyLimits()
@@ -456,6 +484,9 @@ class PythonFrontController:
         self.roles_database = roles_database
         self.roles_owner_mode = roles_owner_mode
         self.roles_owner_token = roles_owner_token if roles_owner_mode else None
+        self.groups_database = groups_database
+        self.groups_owner_mode = groups_owner_mode
+        self.groups_owner_token = groups_owner_token if groups_owner_mode else None
         self._owned_json_routes = {}
         if issue_status_owner_mode:
             self._owned_json_routes[ISSUE_STATUSES_JSON_PATH] = OwnedJSONRoute(
@@ -490,6 +521,11 @@ class PythonFrontController:
                 "roles", ROLES_PREFLIGHT_HEADER, roles_owner_token,
                 roles_database, roles_json,
             )
+        if groups_owner_mode:
+            self._owned_json_routes[GROUPS_JSON_PATH] = OwnedJSONRoute(
+                "groups", GROUPS_PREFLIGHT_HEADER,
+                groups_owner_token, groups_database, groups_json,
+            )
         self.project_promotions = 0
         self.issue_promotions = 0
         self.issue_status_promotions = 0
@@ -504,6 +540,8 @@ class PythonFrontController:
         self.document_categories_owned_responses = 0
         self.issue_categories_owned_responses = 0
         self.roles_owned_responses = 0
+        self.groups_promotions = 0
+        self.groups_owned_responses = 0
         self._http_slots = asyncio.Semaphore(self.limits.http_connections)
         self._websocket_slots = asyncio.Semaphore(self.limits.websocket_connections)
 
@@ -912,6 +950,7 @@ class PythonFrontController:
                                         DocumentCategoriesRouteUnavailable,
                                         IssueCategoriesRouteUnavailable,
                                         RolesRouteUnavailable,
+                                        GroupsRouteUnavailable,
                                         TimeoutError,
                                     ):
                                         pass
@@ -948,6 +987,8 @@ class PythonFrontController:
                                         self.issue_categories_owned_responses += 1
                                     elif owner_route.kind == "roles":
                                         self.roles_owned_responses += 1
+                                    elif owner_route.kind == "groups":
+                                        self.groups_owned_responses += 1
                                     return
                             await response.aclose()
                             response = await client.send(
@@ -1012,6 +1053,7 @@ class PythonFrontController:
                                         IssuePrioritiesRouteUnavailable,
                                         TimeEntryActivitiesRouteUnavailable,
                                         DocumentCategoriesRouteUnavailable,
+                                        GroupsRouteUnavailable,
                                         TimeoutError,
                                     ):
                                         pass
@@ -1071,6 +1113,8 @@ class PythonFrontController:
                             self.time_entry_activities_promotions += 1
                         elif promoted_kind == "document_categories":
                             self.document_categories_promotions += 1
+                        elif promoted_kind == "groups":
+                            self.groups_promotions += 1
                     finally:
                         await response.aclose()
         except ProxyClientError as exc:
@@ -1177,6 +1221,16 @@ class PythonFrontController:
                     document_categories_json_with_oracle,
                     self.document_categories_database,
                 ),
+            )
+        if (
+            candidate is None
+            and self.groups_database is not None
+            and target == GROUPS_JSON_PATH
+        ):
+            candidate = JSONCandidate(
+                "groups",
+                MAX_GROUPS_JSON_BYTES,
+                partial(groups_json_with_oracle, self.groups_database),
             )
         if candidate is None:
             return None
@@ -1494,6 +1548,10 @@ def main() -> None:
     if roles_owner_mode not in {"0", "1"}:
         raise ValueError("Roles owner mode is invalid")
     roles_owner_token = os.environ.get("REDMINE_PYTHON_FRONT_ROLES_OWNER_TOKEN")
+    groups_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_GROUPS_OWNER", "0")
+    if groups_owner_mode not in {"0", "1"}:
+        raise ValueError("Groups owner mode is invalid")
+    groups_owner_token = os.environ.get("REDMINE_PYTHON_FRONT_GROUPS_OWNER_TOKEN")
     application = PythonFrontController(
         puma_socket=puma_socket,
         public_host=public_host,
@@ -1582,6 +1640,17 @@ def main() -> None:
         roles_owner_token=(
             roles_owner_token.encode("ascii")
             if roles_owner_mode == "1" and roles_owner_token
+            else None
+        ),
+        groups_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_GROUPS_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_GROUPS_SQLITE_DB")
+            else None
+        ),
+        groups_owner_mode=groups_owner_mode == "1",
+        groups_owner_token=(
+            groups_owner_token.encode("ascii")
+            if groups_owner_mode == "1" and groups_owner_token
             else None
         ),
     )
