@@ -65,6 +65,16 @@ The Rails SQLite differential test uses committed disposable fixtures and verifi
 
 Maintainer rule for tracker candidates: keep `CORE_FIELDS` aligned with `Tracker::CORE_FIELDS`, cap rows and text before materialization, bind collection readers without a placeholder record ID, preserve extension fields, and require complete byte equality after Rails authorization. Recheck real Rails responses whenever tracker serialization, default status behavior, or login policy changes.
 
+## Opt-in Python issue priority list response
+
+Set `REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_SQLITE_DB` to the absolute path of the live SQLite database to enable the independent issue priority candidate. It uses the same canonical, process-owned file and WAL-sidecar checks as the other SQLite candidates. Leave the setting unset for PostgreSQL, MySQL, or a deployment without its own differential evidence. Unset it and restart the front controller to stop the candidate.
+
+Only an empty-body `GET /enumerations/issue_priorities.json` without a query is eligible. Rails handles authentication, global login policy, plugin behavior, and rendering first. On a successful, unencoded JSON response of at most 64 KiB, Python reads at most 256 shared `IssuePriority` rows in Rails' position order, including inactive priorities. It compares `id`, `name`, `is_default`, and `active` with Rails and leaves custom values and plugin fields in the Rails response. Candidate bytes are sent only when the entire response matches Rails byte-for-byte. Denial, mismatched data or ordering, an unsupported file, a deadline miss, or an oversized response stays on Rails. The process-local `issue_priorities_promotions` counter is diagnostic only; the route remains Ruby-owned.
+
+The Rails SQLite differential test uses committed fixtures and verifies anonymous and API-key success, invalid-key behavior with optional login, required-login denial, shared and inactive ordering, and preservation of a visible custom value. The Python process receives only the test database path and successful Rails body. Installed-plugin and deployment-specific compatibility remain unverified.
+
+Maintainer rule for priority candidates: match the `IssuePriority.shared.sorted` scope exactly, including inactive rows, and preserve visible custom values from Rails. Keep the row and text limits, full-byte equality gate, and Rails-first authorization before considering any further response candidate.
+
 The default bounds are 128 request or response headers, 16 KiB per header value, 64 KiB for all headers, 16 KiB for raw path plus query, 2 GiB per request or response, 1 MiB per WebSocket message, 32 concurrent HTTP requests, 64 concurrent WebSockets, 300 seconds for a request body, and 600 seconds for an HTTP exchange. Each bound can be changed with `REDMINE_PYTHON_FRONT_<UPPERCASE_FIELD_NAME>`, such as `REDMINE_PYTHON_FRONT_REQUEST_BYTES` or `REDMINE_PYTHON_FRONT_WEBSOCKET_CONNECTIONS`; every value remains subject to a hard ceiling. The upstream write and read idle timeouts follow the request and response time bounds. Match these limits to the deployment's Rails attachment, export, and plugin behavior before routing users through the controller. When the public TLS port is not 443, include it in `REDMINE_PYTHON_FRONT_PUBLIC_HOST` to match browser Host headers.
 
 ## Compatibility gate
