@@ -210,7 +210,7 @@ class AttachmentsControllerTest < Redmine::ControllerTest
   def test_show_text_file_formatted_markdown
     set_tmp_attachments_directory
     a = Attachment.new(:container => Issue.find(1),
-                       :file => uploaded_test_file('testfile.md', 'text/plain'),
+                       :file => Rack::Test::UploadedFile.new(Rails.root.join('md/testfile.md').to_s, 'text/plain'),
                        :author => User.find(1))
     assert a.save
     assert_equal 'testfile.md', a.filename

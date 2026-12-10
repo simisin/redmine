@@ -11,7 +11,12 @@ def is_prohibited_path(path: bytes) -> bool:
     """Match path components without relying on the checkout filesystem."""
     text = path.decode("utf-8", errors="surrogateescape")
     components = text.replace("\\", "/").casefold().split("/")
-    return any(component in PROHIBITED_COMPONENTS for component in components)
+    if any(component in PROHIBITED_COMPONENTS for component in components):
+        return True
+    if not components[-1].endswith(".md"):
+        return False
+    direct = text.split("/")
+    return text != "README.md" and not (len(direct) == 2 and direct[0] == "md")
 
 
 def main() -> int:
