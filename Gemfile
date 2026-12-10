@@ -28,7 +28,7 @@ gem 'propshaft', '~> 1.3.0'
 gem 'rack', '>= 3.2.9'
 gem "stimulus-rails", "~> 1.3"
 gem "importmap-rails", "~> 2.0"
-gem 'commonmarker', '~> 3.0.0'
+gem 'commonmarker', '~> 3.0.0', force_ruby_platform: Gem.win_platform?
 gem "doorkeeper", "~> 5.9.9"
 gem "bcrypt", require: false
 gem "doorkeeper-i18n", "~> 5.2"
