@@ -3,7 +3,7 @@
 require 'commonmarker'
 
 version = Gem.loaded_specs.fetch('commonmarker').version
-requirement = Gem::Requirement.new('~> 2.10.1')
+requirement = Gem::Requirement.new('~> 3.0.0')
 abort "Unexpected Commonmarker version: #{version}" unless requirement.satisfied_by?(version)
 
 html = Commonmarker.to_html('# Native extension', options: { extension: { header_ids: nil } })
