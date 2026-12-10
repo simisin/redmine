@@ -48,6 +48,32 @@ module Redmine
         )
       end
 
+      def known_page(connection_id, after_number)
+        return {status: 'unavailable'} unless valid_id?(connection_id) && valid_cursor?(after_number)
+
+        connection = GitHostConnection.includes(:project, :repository).find_by(id: connection_id)
+        return {status: 'unavailable'} unless bound?(connection)
+
+        numbers = connection.change_request_events.where('number > ?', after_number)
+                            .distinct.order(:number).limit(11).pluck(:number)
+        has_more = numbers.length > 10
+        numbers = numbers.first(10)
+        observations = numbers.map do |number|
+          observation = ChangeRequestObservation.resolve(connection, number)
+          return {status: 'unavailable'} unless observation
+
+          {
+            number: number, status: observation[:status],
+            state: observation[:status] == 'observed' ? observation[:state] : nil,
+            event_at: observation[:event_at]
+          }
+        end
+        binding_metadata(connection).merge(
+          after_number: after_number, numbers: numbers,
+          has_more: has_more, observations: observations
+        )
+      end
+
       def binding_metadata(connection)
         {
           status: 'ready', connection_id: connection.id, project_id: connection.project_id,
@@ -58,6 +84,10 @@ module Redmine
 
       def valid_id?(value)
         value.is_a?(Integer) && value.positive? && value <= MAX_ID
+      end
+
+      def valid_cursor?(value)
+        value.is_a?(Integer) && value >= 0 && value <= MAX_ID
       end
 
       def bound?(connection)
