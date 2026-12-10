@@ -53,6 +53,22 @@ def detail(provider: str, number: int) -> dict:
     return value
 
 
+def terminal_detail(provider: str, number: int, state: str) -> dict:
+    value = detail(provider, number)
+    if provider == "github":
+        value["state"] = "closed"
+        value["merged"] = state == "merged"
+    elif provider == "gitlab":
+        value["state"] = state
+    elif provider == "bitbucket":
+        value["state"] = {
+            "closed": "DECLINED", "superseded": "SUPERSEDED", "merged": "MERGED"
+        }[state]
+    else:
+        value["status"] = {"closed": "abandoned", "merged": "completed"}[state]
+    return value
+
+
 def bounded_page(provider: str, numbers: list[int], page: int, *, next_page: int | None = None) -> object:
     payload = list_payload(provider, numbers)
     if provider == "bitbucket":
@@ -67,6 +83,212 @@ def bounded_page(provider: str, numbers: list[int], page: int, *, next_page: int
 
 
 class DiscoveryTest(unittest.TestCase):
+    def test_terminal_first_page_uses_fixed_provider_filters_and_detail_paths(self) -> None:
+        filters = {
+            "github": {
+                "closed": "/repos/example/sync/pulls?state=closed&per_page=10&page=1",
+                "merged": "/repos/example/sync/pulls?state=closed&per_page=10&page=1",
+            },
+            "gitlab": {
+                "closed": "/api/v4/projects/12345/merge_requests?state=closed&per_page=10&page=1",
+                "merged": "/api/v4/projects/12345/merge_requests?state=merged&per_page=10&page=1",
+            },
+            "bitbucket": {
+                "closed": "/2.0/repositories/workspace/repo/pullrequests?state=DECLINED&state=SUPERSEDED&pagelen=10&page=1",
+                "merged": "/2.0/repositories/workspace/repo/pullrequests?state=MERGED&pagelen=10&page=1",
+            },
+            "azure_devops": {
+                "closed": "/example/project/_apis/git/repositories/f5f5f5f5-aaaa-bbbb-cccc-d6d6d6d6d6d6/pullrequests?searchCriteria.status=abandoned&$top=10&$skip=0&api-version=7.1",
+                "merged": "/example/project/_apis/git/repositories/f5f5f5f5-aaaa-bbbb-cccc-d6d6d6d6d6d6/pullrequests?searchCriteria.status=completed&$top=10&$skip=0&api-version=7.1",
+            },
+        }
+        for provider, states in filters.items():
+            for state, expected_path in states.items():
+                with self.subTest(provider=provider, state=state):
+                    item = binding(provider)
+                    calls: list[tuple[str, str]] = []
+                    observed = mock.Mock(return_value=metadata(item, [7]))
+                    active = mock.Mock(return_value=metadata(item))
+
+                    def fetch_list(host: str, path: str, _headers: dict) -> object:
+                        calls.append((host, path))
+                        return list_payload(provider, [7], malicious_link=True)
+
+                    def fetch_detail(host: str, path: str, _headers: dict) -> dict:
+                        calls.append((host, path))
+                        return terminal_detail(provider, 7, state)
+
+                    result = discover.discover(
+                        item, state=state, binding_bridge=active, observed_bridge=observed,
+                        fetch_list=fetch_list, fetch_detail=fetch_detail,
+                        token_reader=lambda _: "synthetic-token",
+                    )
+                    self.assertEqual(expected_path, calls[0][1])
+                    self.assertEqual(2, len(calls))
+                    self.assertEqual(1, result["listed_terminal"])
+                    self.assertEqual(1, result[f"verified_{state}"])
+                    self.assertEqual(state, result["requested_state"])
+                    self.assertEqual([7], [entry["number"] for entry in result["requests"]])
+                    self.assertEqual([], result["possible_missing_event_numbers"])
+                    self.assertEqual("first_provider_filter_page_only", result["coverage"])
+                    self.assertFalse(result["authoritative"])
+                    self.assertFalse(result["persisted"])
+                    self.assertNotIn("synthetic-token", json.dumps(result))
+                    self.assertNotIn("127.0.0.1", json.dumps(result))
+                    self.assertEqual(2, active.call_count)
+                    observed.assert_called_once_with(41, [7])
+
+    def test_github_terminal_modes_classify_mixed_closed_page_without_claiming_full_coverage(self) -> None:
+        item = binding("github")
+        for requested, selected in (("closed", [7, 9]), ("merged", [8])):
+            with self.subTest(requested=requested):
+                observed = mock.Mock(return_value=metadata(item, []))
+                details = mock.Mock(side_effect=lambda _host, path, _headers: terminal_detail(
+                    "github", int(path.split("/")[-1]), "merged" if path.endswith("/8") else "closed"
+                ))
+                result = discover.discover(
+                    item, state=requested,
+                    binding_bridge=lambda _: metadata(item), observed_bridge=observed,
+                    fetch_list=lambda *_: list_payload("github", [7, 8, 9]),
+                    fetch_detail=details, token_reader=lambda _: "synthetic-token",
+                )
+                self.assertEqual(3, result["listed_terminal"])
+                self.assertEqual(len(selected), result[f"verified_{requested}"])
+                self.assertEqual(selected, [entry["number"] for entry in result["requests"]])
+                self.assertEqual(selected, result["possible_missing_event_numbers"])
+                self.assertEqual("first_provider_filter_page_only", result["coverage"])
+                self.assertEqual(3, details.call_count)
+                observed.assert_called_once_with(41, selected)
+
+    def test_bitbucket_closed_filter_accepts_declined_and_superseded(self) -> None:
+        item = binding("bitbucket")
+        details = mock.Mock(side_effect=lambda _host, path, _headers: terminal_detail(
+            "bitbucket", int(path.split("/")[-1]),
+            "superseded" if path.endswith("/8") else "closed",
+        ))
+        result = discover.discover(
+            item, state="closed", binding_bridge=lambda _: metadata(item),
+            observed_bridge=lambda _id, numbers: metadata(item, numbers),
+            fetch_list=lambda *_: list_payload("bitbucket", [7, 8]),
+            fetch_detail=details, token_reader=lambda _: "synthetic-token",
+        )
+        self.assertEqual(2, details.call_count)
+        self.assertEqual(2, result["listed_terminal"])
+        self.assertEqual(2, result["verified_closed"])
+        self.assertEqual([7, 8], [entry["number"] for entry in result["requests"]])
+
+    def test_other_provider_terminal_filter_rejects_the_opposite_terminal_state(self) -> None:
+        for provider in ("gitlab", "bitbucket", "azure_devops"):
+            item = binding(provider)
+            for requested, returned in (("closed", "merged"), ("merged", "closed")):
+                with self.subTest(provider=provider, requested=requested):
+                    observed = mock.Mock(side_effect=AssertionError("journal must not be read"))
+                    with self.assertRaises(readback.ReadbackError):
+                        discover.discover(
+                            item, state=requested, binding_bridge=lambda _: metadata(item),
+                            observed_bridge=observed,
+                            fetch_list=lambda *_: list_payload(provider, [7]),
+                            fetch_detail=lambda *_: terminal_detail(provider, 7, returned),
+                            token_reader=lambda _: "synthetic-token",
+                        )
+                    observed.assert_not_called()
+
+    def test_terminal_full_page_and_final_binding_revocation_remain_bounded(self) -> None:
+        item = binding("gitlab")
+        details = mock.Mock(side_effect=lambda _host, path, _headers: terminal_detail(
+            "gitlab", int(path.split("/")[-1]), "merged"
+        ))
+        listing = mock.Mock(return_value=list_payload("gitlab", list(range(1, 11))))
+        result = discover.discover(
+            item, state="merged", binding_bridge=lambda _: metadata(item),
+            observed_bridge=lambda _id, numbers: metadata(item, numbers),
+            fetch_list=listing, fetch_detail=details, token_reader=lambda _: "synthetic-token",
+        )
+        listing.assert_called_once()
+        self.assertEqual(10, details.call_count)
+        self.assertEqual(10, result["listed_terminal"])
+        self.assertEqual(10, result["verified_merged"])
+
+        active = mock.Mock(side_effect=[metadata(item), {"status": "unavailable"}])
+        with self.assertRaises(readback.ReadbackError):
+            discover.discover(
+                item, state="merged", binding_bridge=active,
+                observed_bridge=lambda _id, numbers: metadata(item, numbers),
+                fetch_list=lambda *_: list_payload("gitlab", [7]),
+                fetch_detail=lambda *_: terminal_detail("gitlab", 7, "merged"),
+                token_reader=lambda _: "synthetic-token",
+            )
+        self.assertEqual(2, active.call_count)
+
+    def test_terminal_empty_page_reads_no_detail_and_reports_no_candidates(self) -> None:
+        for provider in ("github", "gitlab", "bitbucket", "azure_devops"):
+            with self.subTest(provider=provider):
+                item = binding(provider)
+                details = mock.Mock(side_effect=AssertionError("empty page has no details"))
+                observed = mock.Mock(return_value=metadata(item, []))
+                result = discover.discover(
+                    item, state="closed", binding_bridge=lambda _: metadata(item),
+                    observed_bridge=observed,
+                    fetch_list=lambda *_: list_payload(provider, []), fetch_detail=details,
+                    token_reader=lambda _: "synthetic-token",
+                )
+                details.assert_not_called()
+                observed.assert_called_once_with(41, [])
+                self.assertEqual(0, result["listed_terminal"])
+                self.assertEqual(0, result["verified_closed"])
+                self.assertEqual([], result["requests"])
+                self.assertEqual([], result["possible_missing_event_numbers"])
+
+    def test_terminal_detail_state_drift_and_repository_mismatch_fail_closed(self) -> None:
+        for provider in ("github", "gitlab", "bitbucket", "azure_devops"):
+            item = binding(provider)
+            for state in ("closed", "merged"):
+                for defect in ("open", "identity"):
+                    with self.subTest(provider=provider, state=state, defect=defect):
+                        value = detail(provider, 7) if defect == "open" else terminal_detail(provider, 7, state)
+                        if defect == "identity":
+                            if provider == "github":
+                                value["base"]["repo"]["id"] = 999
+                            elif provider == "gitlab":
+                                value["target_project_id"] = 999
+                            elif provider == "bitbucket":
+                                value["destination"]["repository"]["uuid"] = "wrong"
+                            else:
+                                value["repository"]["project"]["id"] = "wrong"
+                        observed = mock.Mock(side_effect=AssertionError("journal must not be read"))
+                        with self.assertRaises(readback.ReadbackError):
+                            discover.discover(
+                                item, state=state, binding_bridge=lambda _: metadata(item),
+                                observed_bridge=observed,
+                                fetch_list=lambda *_: list_payload(provider, [7]),
+                                fetch_detail=lambda *_: value,
+                                token_reader=lambda _: "synthetic-token",
+                            )
+                        observed.assert_not_called()
+
+    def test_terminal_invalid_state_or_pages_fails_before_binding_and_cli_config(self) -> None:
+        item = binding("github")
+        active = mock.Mock(side_effect=AssertionError("binding must not be read"))
+        for state, pages, error in (("all", 1, "state_invalid"), (True, 1, "state_invalid"),
+                                    ("closed", 2, "page_invalid"), ("merged", 2, "page_invalid")):
+            with self.subTest(state=state, pages=pages):
+                with self.assertRaisesRegex(readback.ReadbackError, error):
+                    discover.discover(item, state=state, pages=pages, binding_bridge=active)
+        active.assert_not_called()
+        for state, pages, error in (("all", "1", "state_invalid"),
+                                    ("closed", "2", "page_invalid")):
+            with self.subTest(cli_state=state, pages=pages):
+                output, errors = io.StringIO(), io.StringIO()
+                with mock.patch("sys.argv", ["discover", "--config", "/private/config.json",
+                                             "--connection-id", "41", "--state", state,
+                                             "--pages", pages, "--fetch"]), \
+                     mock.patch.object(discover.readback, "read_config") as config, \
+                     redirect_stdout(output), redirect_stderr(errors):
+                    self.assertEqual(2, discover.main())
+                config.assert_not_called()
+                self.assertEqual("", output.getvalue())
+                self.assertIn(error, errors.getvalue())
+
     def test_two_bounded_pages_use_fixed_paths_and_per_page_bridge(self) -> None:
         second_paths = {
             "github": "/repos/example/sync/pulls?state=open&per_page=10&page=2",
