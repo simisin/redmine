@@ -73,7 +73,7 @@ Maintainer rule for later provider API work: keep API tokens separate from webho
 python3 tools/git_host_change_request_readback.py --config /private/redmine-git-readback/binding.json --connection-id 41 --number 7 --fetch
 ```
 
-The separate operator discovery command audits at most the first ten currently
+The separate operator discovery command defaults to the first ten currently
 open pull or merge requests for one bound connection. It uses the same private
 binding and token files. It first checks the active Redmine binding, then makes
 one fixed provider list GET and at most ten serial detail GETs. Every detail
@@ -90,11 +90,31 @@ or pagination links.
 python3 tools/git_host_change_request_discover.py --config /private/redmine-git-readback/binding.json --connection-id 41 --fetch
 ```
 
-Maintainer rule for discovery: keep the first-page coverage label and fixed
-list URL parameters explicit. Treat list entries only as candidate numbers;
-verify stable repository and project identities with individual detail reads,
-then revalidate the Redmine binding before reporting journal presence. Never
-turn a pagination link, PR web URL, or webhook field into a fetch target.
+An explicit `--pages 2` invocation inspects at most two pages, 20 distinct
+numbers, and 22 fixed-host provider GETs. It checks journal presence through
+the existing ten-number Rails bridge once per page and rechecks the active
+binding after all reads. `coverage: bounded_pages_only`, `pages_fetched`, and
+`max_pages: 2` describe this bounded audit, never a complete or synchronized
+inventory. Offset pages can drift while requests are opened or closed. For
+Bitbucket Cloud, a `next` link is validated only as an exact HTTPS API origin,
+bound raw path, fixed filters, and next numeric page; the command constructs
+its own URL and refuses opaque or unexpected cursors. No response URL is used
+as a fetch target. A failed page, detail, or binding check emits no partial
+result.
+
+```sh
+python3 tools/git_host_change_request_discover.py --config /private/redmine-git-readback/binding.json --connection-id 41 --pages 2 --fetch
+```
+
+Maintainer rule for discovery: preserve the default first-page output and
+coverage label. Keep all page and offset URL parameters fixed and the two-page
+budget explicit. Treat list entries only as candidate numbers; reject
+cross-page duplicates, verify stable repository and project identities with
+individual detail reads, check journal presence per ten-number page, then
+revalidate the Redmine binding before reporting. Never turn a pagination
+link, PR web URL, or webhook field into a fetch target. Preserve the strict
+Bitbucket origin, port, raw path, and query validation; unsupported cursors
+must fail closed until separately designed and tested.
 
 The manual known-request audit checks at most ten distinct PR/MR numbers that
 already have signed journal events. Start with `--after-number 0`; when the

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Audit the first page of open provider requests for journal-presence candidates."""
+"""Audit bounded pages of open provider requests for journal-presence candidates."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
+from urllib.parse import parse_qsl, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -18,6 +19,7 @@ from tools.git_host_sync_worker import SyncError, _json_object, run_bounded, saf
 
 
 MAX_PAGE_ITEMS = 10
+MAX_PAGES = 2
 MAX_OUTPUT_BYTES = 8192
 
 
@@ -66,23 +68,23 @@ def _metadata(binding: readback.Binding, result: dict[str, object], numbers: lis
     return set(observed)
 
 
-def _list_request(binding: readback.Binding, token: str) -> tuple[str, str, dict[str, str]]:
+def _list_request(binding: readback.Binding, token: str, page: int = 1) -> tuple[str, str, dict[str, str]]:
     host, _, headers = readback._request(binding, 1, token)
     path = binding.repository_path
     if binding.provider == "github":
-        return host, f"/repos/{path}/pulls?state=open&per_page=10&page=1", headers
+        return host, f"/repos/{path}/pulls?state=open&per_page=10&page={page}", headers
     if binding.provider == "gitlab":
         return host, (
             f"/api/v4/projects/{binding.external_repository_id}/merge_requests"
-            "?state=opened&per_page=10&page=1"
+            f"?state=opened&per_page=10&page={page}"
         ), headers
     if binding.provider == "bitbucket":
-        return host, f"/2.0/repositories/{path}/pullrequests?state=OPEN&pagelen=10&page=1", headers
+        return host, f"/2.0/repositories/{path}/pullrequests?state=OPEN&pagelen=10&page={page}", headers
     organization, project, _ = path.split("/")
     return host, (
         f"/{organization}/{project}/_apis/git/repositories/"
         f"{binding.external_repository_id}/pullrequests"
-        "?searchCriteria.status=active&$top=10&$skip=0&api-version=7.1"
+        f"?searchCriteria.status=active&$top=10&$skip={(page - 1) * 10}&api-version=7.1"
     ), headers
 
 
@@ -105,54 +107,111 @@ def _list_numbers(provider: str, payload: object) -> list[int]:
     return numbers
 
 
+def _bitbucket_has_next(binding: readback.Binding, payload: object, page: int, numbers: list[int]) -> bool:
+    if not isinstance(payload, dict):
+        raise readback.ReadbackError("response_invalid")
+    for key, expected in (("page", page), ("pagelen", MAX_PAGE_ITEMS)):
+        if key in payload and (type(payload[key]) is not int or payload[key] != expected):
+            raise readback.ReadbackError("response_invalid")
+    if "next" not in payload:
+        return False
+    link = payload["next"]
+    if (not isinstance(link, str) or not 0 < len(link) <= 1024
+            or not link.isascii() or "#" in link
+            or any(ord(char) < 33 or ord(char) > 126 for char in link)):
+        raise readback.ReadbackError("response_invalid")
+    try:
+        parsed = urlsplit(link)
+        pairs = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)
+        query = dict(pairs)
+        expected_path = f"/2.0/repositories/{binding.repository_path}/pullrequests"
+        if (parsed.scheme != "https" or parsed.netloc not in {"api.bitbucket.org", "api.bitbucket.org:443"}
+                or parsed.username is not None or parsed.password is not None
+                or parsed.hostname != "api.bitbucket.org" or parsed.port not in {None, 443}
+                or parsed.path != expected_path or parsed.fragment
+                or len(pairs) != 3 or len(query) != 3
+                or query != {"state": "OPEN", "pagelen": "10", "page": str(page + 1)}
+                or not numbers):
+            raise readback.ReadbackError("response_invalid")
+    except ValueError as exc:
+        raise readback.ReadbackError("response_invalid") from exc
+    return True
+
+
 def discover(
     binding: readback.Binding,
     *,
+    pages: int = 1,
     binding_bridge: Callable[[int], dict[str, object]] = bridge_binding,
     observed_bridge: Callable[[int, list[int]], dict[str, object]] = bridge_observed,
     fetch_list: Callable[[str, str, dict[str, str]], object] = readback.fetch_json_value,
     fetch_detail: Callable[[str, str, dict[str, str]], dict[str, object]] = readback.fetch_json,
     token_reader: Callable[[Path], str] = readback._read_token,
 ) -> dict[str, object]:
+    if type(pages) is not int or not 1 <= pages <= MAX_PAGES:
+        raise readback.ReadbackError("page_invalid")
     readback._validate_binding(binding)
     _metadata(binding, binding_bridge(binding.connection_id))
     token = token_reader(binding.token_file)
-    host, path, headers = _list_request(binding, token)
-    numbers = _list_numbers(binding.provider, fetch_list(host, path, headers))
-    for number in numbers:
-        detail_host, detail_path, detail_headers = readback._request(binding, number, token)
-        current = readback.normalize(binding, number, fetch_detail(detail_host, detail_path, detail_headers))
-        if current["state"] != "open":
+    numbers: list[int] = []
+    observed: set[int] = set()
+    pages_fetched = 0
+    for page in range(1, pages + 1):
+        host, path, headers = _list_request(binding, token, page)
+        payload = fetch_list(host, path, headers)
+        page_numbers = _list_numbers(binding.provider, payload)
+        has_next = pages == 2 and (
+            _bitbucket_has_next(binding, payload, page, page_numbers)
+            if binding.provider == "bitbucket" else len(page_numbers) == MAX_PAGE_ITEMS
+        )
+        if any(number in numbers for number in page_numbers):
             raise readback.ReadbackError("response_invalid")
-    observed = _metadata(binding, observed_bridge(binding.connection_id, numbers), numbers)
+        for number in page_numbers:
+            detail_host, detail_path, detail_headers = readback._request(binding, number, token)
+            current = readback.normalize(binding, number, fetch_detail(detail_host, detail_path, detail_headers))
+            if current["state"] != "open":
+                raise readback.ReadbackError("response_invalid")
+        page_observed = _metadata(binding, observed_bridge(binding.connection_id, page_numbers), page_numbers)
+        numbers.extend(page_numbers)
+        observed.update(page_observed)
+        pages_fetched += 1
+        if not has_next:
+            break
+    _metadata(binding, binding_bridge(binding.connection_id))
     missing = [number for number in numbers if number not in observed]
-    return {
+    result = {
         "connection_id": binding.connection_id,
-        "source": "provider_api", "coverage": "first_page_only",
+        "source": "provider_api", "coverage": "first_page_only" if pages == 1 else "bounded_pages_only",
         "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
         "verified_open": len(numbers),
         "requests": [{"number": number, "journal_event_present": number in observed} for number in numbers],
         "possible_missing_event_numbers": missing,
         "authoritative": False, "persisted": False,
     }
+    if pages == 2:
+        result.update({"pages_fetched": pages_fetched, "max_pages": MAX_PAGES})
+    return result
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--connection-id", required=True)
-    parser.add_argument("--fetch", action="store_true", help="Explicitly allow up to eleven provider API GETs")
+    parser.add_argument("--pages", default="1", help="Explicitly inspect one or two bounded pages")
+    parser.add_argument("--fetch", action="store_true", help="Explicitly allow up to 22 provider API GETs")
     args = parser.parse_args()
     try:
         if not args.fetch:
             raise readback.ReadbackError("fetch_required")
+        if args.pages not in {"1", "2"}:
+            raise readback.ReadbackError("page_invalid")
         if not args.connection_id.isascii() or not args.connection_id.isdecimal():
             raise readback.ReadbackError("binding_invalid")
         connection_id = readback._positive_id(int(args.connection_id))
         binding = readback.read_config(args.config)
         if binding.connection_id != connection_id:
             raise readback.ReadbackError("binding_mismatch")
-        result = json.dumps(discover(binding), separators=(",", ":"), ensure_ascii=True)
+        result = json.dumps(discover(binding, pages=int(args.pages)), separators=(",", ":"), ensure_ascii=True)
         if len(result.encode("ascii")) > MAX_OUTPUT_BYTES:
             raise readback.ReadbackError("response_too_large")
     except (readback.ReadbackError, UnicodeError, ValueError, OSError) as exc:
