@@ -1,6 +1,6 @@
 local:
   service: Disk
-  root: <%= Rails.root.join('files', 'active_storage') %>
+  root: <%= Redmine::ActiveStorageDiskRoot.local_service_root %>
 
 test:
   service: Disk

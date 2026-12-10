@@ -68,6 +68,49 @@ class ActiveStorageDiskRootTest < ActiveSupport::TestCase
     end
   end
 
+  def test_accepts_private_parent_symlink
+    skip 'Creating directory symlinks requires special privileges on Windows' if Gem.win_platform?
+
+    with_storage_directories(create_files: false) do |root, files, public_dir|
+      private_dir = root.join('private')
+      private_dir.mkdir
+      File.symlink(private_dir, files)
+
+      disk_root = Redmine::ActiveStorageDiskRoot.prepare!(files_root: files, public_root: public_dir)
+
+      assert_equal private_dir.join('active_storage').realpath, disk_root
+    end
+  end
+
+  def test_rejects_writable_symlink_target_ancestor
+    skip 'POSIX permission bits are required' if Gem.win_platform?
+
+    with_storage_directories(create_files: false) do |root, files, public_dir|
+      writable = root.join('writable')
+      writable.mkdir
+      private_dir = writable.join('private')
+      private_dir.mkdir
+      File.chmod(0o777, writable)
+      File.symlink(private_dir, files)
+
+      assert_raises(Redmine::ActiveStorageDiskRoot::UnsafeRoot) do
+        Redmine::ActiveStorageDiskRoot.prepare!(files_root: files, public_root: public_dir)
+      end
+    end
+  end
+
+  def test_rejects_leaf_symlink_into_public_directory
+    skip 'Creating directory symlinks requires special privileges on Windows' if Gem.win_platform?
+
+    with_storage_directories do |_root, files, public_dir|
+      File.symlink(public_dir, files.join('active_storage'))
+
+      assert_raises(Redmine::ActiveStorageDiskRoot::UnsafeRoot) do
+        Redmine::ActiveStorageDiskRoot.prepare!(files_root: files, public_root: public_dir)
+      end
+    end
+  end
+
   def test_rejects_group_or_world_writable_parent
     skip 'POSIX permission bits are required' if Gem.win_platform?
 
@@ -93,7 +136,7 @@ class ActiveStorageDiskRootTest < ActiveSupport::TestCase
   private
 
   def with_storage_directories(create_files: true)
-    Dir.mktmpdir('redmine-active-storage-') do |directory|
+    Dir.mktmpdir('redmine-active-storage-', Rails.root.join('tmp')) do |directory|
       root = Pathname.new(directory)
       files = root.join('files')
       public_dir = root.join('public')

@@ -9,17 +9,19 @@ module Redmine
     module_function
 
     def prepare!(files_root:, public_root:)
-      files_root = Pathname.new(files_root).realpath
+      files_path = Pathname.new(files_root).expand_path
       public_root = Pathname.new(public_root).realpath
+      trusted_owners = [Process.uid, 0, Rails.root.realpath.stat.uid].uniq
+
+      if files_path.symlink? && !trusted_owners.include?(files_path.lstat.uid)
+        raise UnsafeRoot, 'Active Storage files symlink has unsafe ownership'
+      end
+
+      check_ancestors!(files_path.parent, trusted_owners)
+      files_root = files_path.realpath
+      check_ancestors!(files_root, trusted_owners)
 
       raise UnsafeRoot, 'Active Storage files root resolves under public/' if within?(files_root, public_root)
-
-      unless Gem.win_platform?
-        parent_stat = files_root.stat
-        unless [Process.uid, 0].include?(parent_stat.uid) && (parent_stat.mode & 0o022).zero?
-          raise UnsafeRoot, 'Active Storage files root has unsafe ownership or permissions'
-        end
-      end
 
       disk_root = files_root.join('active_storage')
       raise UnsafeRoot, 'Active Storage disk root is a symlink' if disk_root.symlink?
@@ -45,6 +47,28 @@ module Redmine
       resolved_root
     end
 
+    def canonical_root
+      @canonical_root ||= prepare!(
+        files_root: Rails.root.join('files'),
+        public_root: Rails.public_path
+      )
+    end
+
+    def local_service_root
+      canonical_root if Rails.application.config.active_storage.service == :local
+    end
+
+    def check_ancestors!(path, trusted_owners)
+      return if Gem.win_platform?
+
+      path.ascend do |ancestor|
+        stat = ancestor.stat
+        unless stat.directory? && trusted_owners.include?(stat.uid) && (stat.mode & 0o022).zero?
+          raise UnsafeRoot, 'Active Storage files root has an unsafe ancestor'
+        end
+      end
+    end
+
     def within?(path, root)
       path == root || path.to_s.start_with?("#{root}#{File::SEPARATOR}")
     end
@@ -52,8 +76,5 @@ module Redmine
 end
 
 if Rails.application.config.active_storage.service == :local
-  Redmine::ActiveStorageDiskRoot.prepare!(
-    files_root: Rails.root.join('files'),
-    public_root: Rails.public_path
-  )
+  Redmine::ActiveStorageDiskRoot.canonical_root
 end

@@ -1,3 +1,9 @@
+# frozen_string_literal: true
+
+# Schema generated from Rails Active Storage 8.1.4.1.
+# Source: https://github.com/rails/rails/blob/v8.1.4.1/activestorage/db/migrate/20170806125915_create_active_storage_tables.rb
+# License notice: doc/licenses/active-storage.txt
+
 class CreateActiveStorageTables < ActiveRecord::Migration[7.0]
   def change
     # Use Active Record's configured type for primary and foreign keys
