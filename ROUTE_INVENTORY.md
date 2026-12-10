@@ -19,4 +19,6 @@ The independent opt-in `GET /issues/<numeric-id>.json` scalar candidate applies 
 
 The independent opt-in `GET /issue_statuses.json` list candidate reads up to 256 ordered rows with four fields each from a guarded live SQLite database. Rails still decides authentication, login policy, plugin behavior, and the complete response. It retains Rails-owned extension fields and requires byte equality before a candidate is sent. This route also remains Ruby-owned; its promotion counter is diagnostic only.
 
+The independent opt-in `GET /trackers.json` list candidate compares up to 256 ordered trackers with their standard fields and optional default status from a guarded live SQLite database. Rails decides authentication and the full response; Python preserves extension fields and requires exact response-byte equality. This route remains Ruby-owned, and its promotion counter is diagnostic only.
+
 For every later Python route migration, record an explicit reviewed ownership mapping against an export generated with the pinned plugin set. Keep a route on Ruby until authorization, responses, side effects, and plugin behavior pass differential tests. Regenerate the export when Rails, Redmine, routes, or installed plugins change; declaration ordinals and identifiers can change when route order changes. Never commit a generated export from a production instance.

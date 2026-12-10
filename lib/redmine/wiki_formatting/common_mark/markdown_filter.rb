@@ -26,6 +26,9 @@ module Redmine
       # does not allow for straightforward configuration of render and parsing
       # options
       class MarkdownFilter
+        # Commonmarker 2.9 removed tagfilter while Redmine still relies on its GFM output.
+        DISALLOWED_RAW_HTML_TAGS = /<\/?(?:title|textarea|style|xmp|iframe|noembed|noframes|script|plaintext)(?=[\t\n\f\r \/>])/i
+
         attr_reader :context
 
         def initialize(text, context = nil)
@@ -34,17 +37,51 @@ module Redmine
         end
 
         def call
-          html = Commonmarker.to_html(@text, options: {
-                                        extension: extensions,
+          options = {
+            extension: extensions,
             render: render_options,
             parse: parse_options
-                                      }, plugins: plugins)
+          }
+          html =
+            if @text.match?(DISALLOWED_RAW_HTML_TAGS)
+              document = Commonmarker.parse(@text, options: options)
+              document.walk do |node|
+                next unless [:html_inline, :html_block].include?(node.type)
+                next if inside_image?(node)
+
+                if node.type == :html_inline
+                  match = DISALLOWED_RAW_HTML_TAGS.match(node.literal)
+                  next unless match && match.begin(0).zero?
+
+                  node.literal = node.literal.sub(DISALLOWED_RAW_HTML_TAGS) do |tag|
+                    "&lt;#{tag[1..]}"
+                  end
+                else
+                  node.literal = node.literal.gsub(DISALLOWED_RAW_HTML_TAGS) do |tag|
+                    "&lt;#{tag[1..]}"
+                  end
+                end
+              end
+              document.to_html(options: options, plugins: plugins)
+            else
+              Commonmarker.to_html(@text, options: options, plugins: plugins)
+            end
 
           html.rstrip!
           html
         end
 
         private
+
+        def inside_image?(node)
+          ancestor = node.parent
+          while ancestor
+            return true if ancestor.type == :image
+
+            ancestor = ancestor.parent
+          end
+          false
+        end
 
         def extensions
           context.fetch :commonmarker_extensions, {}

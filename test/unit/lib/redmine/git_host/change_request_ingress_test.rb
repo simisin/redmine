@@ -5,6 +5,7 @@
 require_relative '../../../../test_helper'
 require 'base64'
 require 'stringio'
+require 'redmine/git_host/change_request_observation'
 
 class Redmine::GitHost::ChangeRequestIngressTest < ActiveSupport::TestCase
   BITBUCKET_ID = '{673a6070-3421-46c9-9d48-90745f7bfe8e}'
@@ -140,6 +141,63 @@ class Redmine::GitHost::ChangeRequestIngressTest < ActiveSupport::TestCase
     assert_equal 'ignored', connection.deliveries.sole.sync_status
   end
 
+  def test_observation_orders_signed_events_and_rejects_same_time_conflicts_on_all_hosts
+    {
+      'github' => ['12345', 'github.com', 'github-secret', 7],
+      'gitlab' => ['12345', 'gitlab.example.test', gitlab_secret, 8],
+      'bitbucket' => [BITBUCKET_ID, 'bitbucket.org', 'bitbucket-secret', 9],
+      'azure_devops' => [AZURE_ID, 'dev.azure.com/example', 'user:azure-secret', 10]
+    }.each do |provider, (external_id, instance, secret, number)|
+      connection = sync_connection(provider, external_id, instance, secret)
+      recent_body, recent_headers = observation_fixture(provider, 'latest', '2026-12-10T04:00:00Z', :updated)
+      old_body, old_headers = observation_fixture(provider, 'old', '2026-12-10T01:00:00Z', :created)
+      same_body, same_headers = observation_fixture(provider, 'latest', '2026-12-10T04:00:00Z', :created)
+      conflict_body, conflict_headers = observation_fixture(provider, 'conflict', '2026-12-10T04:00:00Z', :updated)
+
+      assert_equal 202, deliver(connection, recent_body, recent_headers).first, provider
+      assert_equal 202, deliver(connection, old_body, old_headers).first, provider
+      assert_equal 202, deliver(connection, same_body, same_headers).first, provider
+      observation = Redmine::GitHost::ChangeRequestObservation.resolve(connection, number)
+      assert_equal 'observed', observation[:status], provider
+      assert_equal 'latest', observation[:title], provider
+      assert_equal false, observation[:authoritative], provider
+      assert_equal 3, connection.change_request_events.count, provider
+
+      assert_equal 202, deliver(connection, conflict_body, conflict_headers).first, provider
+      observation = Redmine::GitHost::ChangeRequestObservation.resolve(connection, number)
+      assert_equal 'conflict', observation[:status], provider
+      assert_equal false, observation[:authoritative], provider
+      assert_not observation.key?(:state), provider
+      assert_not observation.key?(:title), provider
+      assert_not observation.key?(:url), provider
+    end
+  end
+
+  def test_observation_caps_identical_equal_timestamp_events
+    connection = sync_connection('github', '12345', 'github.com', 'github-secret')
+    timestamp = Time.iso8601('2026-12-10T04:00:00Z')
+
+    101.times do |index|
+      digest = Digest::SHA256.hexdigest(index.to_s)
+      delivery = connection.deliveries.create!(
+        delivery_id: "observation-cap-#{index}", body_sha256: digest,
+        replay_key: "body:#{digest}", received_at: Time.current
+      )
+      connection.change_request_events.create!(
+        git_host_delivery: delivery, number: 7, title: 'same', state: 'open', action: 'updated',
+        url: 'https://github.com/example/sync/pull/7', event_at: timestamp
+      )
+      next unless index == 99
+
+      assert_equal 'observed', Redmine::GitHost::ChangeRequestObservation.resolve(connection, 7)[:status]
+    end
+
+    observation = Redmine::GitHost::ChangeRequestObservation.resolve(connection, 7)
+    assert_equal 'indeterminate', observation[:status]
+    assert_equal false, observation[:authoritative]
+    assert_not observation.key?(:state)
+  end
+
   private
 
   def sync_connection(provider, external_id, instance, secret)
@@ -197,9 +255,9 @@ class Redmine::GitHost::ChangeRequestIngressTest < ActiveSupport::TestCase
     }
   end
 
-  def bitbucket_headers(body, id)
+  def bitbucket_headers(body, id, event = 'pullrequest:fulfilled')
     signature = "sha256=#{OpenSSL::HMAC.hexdigest('SHA256', 'bitbucket-secret', body)}"
-    [['X-Hub-Signature', signature], ['X-Request-UUID', id], ['X-Event-Key', 'pullrequest:fulfilled']]
+    [['X-Hub-Signature', signature], ['X-Request-UUID', id], ['X-Event-Key', event]]
   end
 
   def bitbucket_payload
@@ -222,5 +280,41 @@ class Redmine::GitHost::ChangeRequestIngressTest < ActiveSupport::TestCase
                      'pullRequestId' => 10, 'title' => 'Azure change', 'status' => 'active'},
       'resourceContainers' => {'account' => {'baseUrl' => 'https://dev.azure.com/example/'}}
     }
+  end
+
+  def observation_fixture(provider, title, event_time, phase)
+    case provider
+    when 'github'
+      payload = github_payload
+      payload['action'] = phase == :created ? 'opened' : 'edited'
+      payload['pull_request']['title'] = title
+      payload['pull_request']['updated_at'] = event_time
+      body = JSON.generate(payload)
+      [body, github_headers(body, "gh-observation-#{phase}-#{title}")]
+    when 'gitlab'
+      payload = gitlab_payload
+      payload['object_attributes']['state'] = 'opened'
+      payload['object_attributes']['action'] = phase == :created ? 'open' : 'update'
+      payload['object_attributes']['title'] = title
+      payload['object_attributes']['updated_at'] = event_time
+      body = JSON.generate(payload)
+      [body, gitlab_headers(body, "gl-observation-#{phase}-#{title}")]
+    when 'bitbucket'
+      payload = bitbucket_payload
+      payload['pullrequest']['state'] = 'OPEN'
+      payload['pullrequest']['title'] = title
+      payload['pullrequest']['updated_on'] = event_time
+      payload['pullrequest']['description'] = 'Created event' if phase == :created
+      body = JSON.generate(payload)
+      event = phase == :created ? 'pullrequest:created' : 'pullrequest:updated'
+      [body, bitbucket_headers(body, "bb-observation-#{phase}-#{title}", event)]
+    when 'azure_devops'
+      payload = azure_payload
+      payload['id'] = SecureRandom.uuid
+      payload['eventType'] = phase == :created ? 'git.pullrequest.created' : 'git.pullrequest.updated'
+      payload['resource']['title'] = title
+      payload['createdDate'] = event_time
+      [JSON.generate(payload), azure_headers]
+    end
   end
 end

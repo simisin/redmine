@@ -22,6 +22,7 @@ HOST = b"redmine.example.test"
 COLLECTION = b"/projects/ecookbook/git_host_connections"
 DELIVERY = COLLECTION + b"/" + b"a" * 48 + b"/deliveries"
 CHANGE_REQUESTS = COLLECTION + b"/42/change_requests"
+CHANGE_REQUEST_OBSERVATION = CHANGE_REQUESTS + b"/7/observation"
 
 
 class GitHostIngressGatewayTest(unittest.IsolatedAsyncioTestCase):
@@ -143,6 +144,20 @@ class GitHostIngressGatewayTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(400, await self.request(method="GET", path=CHANGE_REQUESTS, headers=headers, query=b"key=leak"))
         self.assertEqual(413, await self.request(method="GET", path=CHANGE_REQUESTS, headers=headers, chunks=[b"x"]))
         self.assertEqual(404, await self.request(method="GET", path=COLLECTION + b"/../42/change_requests", headers=headers))
+        self.assertEqual([], self.forwarded)
+
+    async def test_change_request_observation_is_bounded_management_route(self):
+        headers = [(b"host", HOST), (b"x-redmine-api-key", b"example-key")]
+        self.assertEqual(202, await self.request(method="GET", path=CHANGE_REQUEST_OBSERVATION, headers=headers))
+        self.assertEqual(("GET", CHANGE_REQUEST_OBSERVATION.decode(), b""), self.forwarded[0][:3])
+        self.assertEqual("application/json", self.forwarded[0][3]["Accept"])
+
+        self.forwarded.clear()
+        self.assertEqual(401, await self.request(method="GET", path=CHANGE_REQUEST_OBSERVATION))
+        self.assertEqual(400, await self.request(method="GET", path=CHANGE_REQUEST_OBSERVATION, headers=headers, query=b"key=leak"))
+        self.assertEqual(413, await self.request(method="GET", path=CHANGE_REQUEST_OBSERVATION, headers=headers, chunks=[b"x"]))
+        self.assertEqual(404, await self.request(method="GET", path=CHANGE_REQUESTS + b"/0/observation", headers=headers))
+        self.assertEqual(404, await self.request(method="GET", path=CHANGE_REQUESTS + b"/" + b"9" * 20 + b"/observation", headers=headers))
         self.assertEqual([], self.forwarded)
 
     def test_private_key_file_rejects_world_access(self):

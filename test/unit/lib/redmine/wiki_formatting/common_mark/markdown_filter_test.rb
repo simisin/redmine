@@ -34,5 +34,46 @@ if Object.const_defined?(:Commonmarker)
     def test_should_render_markdown
       assert_equal "<p><strong>bold</strong></p>", filter("**bold**")
     end
+
+    def test_should_escape_gfm_disallowed_raw_html_tags
+      block_tags = %w[title textarea style iframe noframes script]
+      %w[title textarea style xmp iframe noembed noframes script plaintext].each do |tag|
+        escaped = "&lt;#{tag}>content&lt;/#{tag}>"
+        expected = block_tags.include?(tag) ? escaped : "<p>#{escaped}</p>"
+        assert_equal expected, filter("<#{tag}>content</#{tag}>")
+      end
+    end
+
+    def test_should_escape_disallowed_raw_html_without_changing_code_or_entities
+      input = "A <ScRiPt>alert(1)</ScRiPt> `<script>` &lt;script&gt;"
+      expected = '<p>A &lt;ScRiPt>alert(1)&lt;/ScRiPt> <code>&lt;script&gt;</code> &lt;script&gt;</p>'
+      assert_equal expected, filter(input)
+    end
+
+    def test_should_escape_disallowed_raw_html_blocks
+      input = "<script>\nalert(1)\n</script>\n\n`<script>`"
+      expected = "&lt;script>\nalert(1)\n&lt;/script>\n<p><code>&lt;script&gt;</code></p>"
+      assert_equal expected, filter(input)
+    end
+
+    def test_should_not_double_escape_disallowed_tags_in_image_alt_text
+      input = 'A ![<script>ok</script>](http://example.com) B'
+      expected = '<p>A <img src="http://example.com" alt="&lt;script&gt;ok&lt;/script&gt;" /> B</p>'
+      assert_equal expected, filter(input)
+    end
+
+    def test_should_not_double_escape_disallowed_tags_nested_in_image_alt_text
+      input = '[![*<script>ok</script>*](http://example.com)](http://example.net)'
+      expected = '<p><a href="http://example.net"><img src="http://example.com" alt="&lt;script&gt;ok&lt;/script&gt;" /></a></p>'
+      assert_equal expected, filter(input)
+    end
+
+    def test_should_preserve_nested_tags_in_inline_comments_and_attributes
+      assert_equal '<p>A <!-- <script> --> B</p>', filter('A <!-- <script> --> B')
+      assert_equal '<p>A <a title="<script>">B</a></p>', filter('A <a title="<script>">B</a>')
+      assert_equal '<p>A &lt;script title="<style>">B&lt;/script></p>',
+                   filter('A <script title="<style>">B</script>')
+      assert_equal '<p>A <scripted>keep</scripted> B</p>', filter('A <scripted>keep</scripted> B')
+    end
   end
 end

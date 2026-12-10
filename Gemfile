@@ -28,7 +28,7 @@ gem 'propshaft', '~> 1.3.0'
 gem 'rack', '>= 3.1.3'
 gem "stimulus-rails", "~> 1.3"
 gem "importmap-rails", "~> 2.0"
-gem 'commonmarker', '~> 2.8.3'
+gem 'commonmarker', '~> 2.10.1'
 gem "doorkeeper", "~> 5.9.9"
 gem "bcrypt", require: false
 gem "doorkeeper-i18n", "~> 5.2"
@@ -36,7 +36,7 @@ gem "requestjs-rails", "~> 0.0.13"
 
 #  Ruby Standard Gems
 gem 'csv', '~> 3.3.5'
-gem 'net-imap', '~> 0.6.1'
+gem 'net-imap', '~> 0.6.9'
 gem 'net-pop', '~> 0.1.2'
 gem 'net-smtp', '~> 0.5.1'
 gem 'ostruct'

@@ -2,8 +2,10 @@
 
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+require 'redmine/git_host/change_request_observation'
+
 class GitHostConnectionsController < ApplicationController
-  accept_api_auth :index, :create, :change_requests, :destroy
+  accept_api_auth :index, :create, :change_requests, :change_request_observation, :destroy
 
   before_action :require_trusted_tls
   before_action :require_header_api_key
@@ -29,6 +31,22 @@ class GitHostConnectionsController < ApplicationController
         action: event.action, url: event.url, event_at: event.event_at.iso8601
       }
     }
+  end
+
+  def change_request_observation
+    raw_number = params[:number]
+    return render_404 unless raw_number.is_a?(String) && raw_number.match?(/\A[1-9][0-9]{0,18}\z/)
+
+    number = raw_number.to_i
+    return render_404 if number > Redmine::GitHost::ChangeRequest::MAX_NUMBER
+
+    connection = GitHostConnection.where(project_id: @project.id, sync_enabled: true).find_by(id: params[:id])
+    return render_404 unless connection
+
+    observation = Redmine::GitHost::ChangeRequestObservation.resolve(connection, number)
+    return render_404 unless observation
+
+    render json: observation
   end
 
   def create

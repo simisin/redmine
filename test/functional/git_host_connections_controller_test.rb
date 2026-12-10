@@ -135,6 +135,74 @@ class GitHostConnectionsControllerTest < Redmine::ControllerTest
     assert_not GitHostChangeRequestEvent.exists?(event.id)
   end
 
+  def test_change_request_observation_selects_provider_time_and_hides_conflict_state
+    connection = sync_connection_for_change_requests
+    add_change_request_event(connection, 'recent', 'latest', '2026-12-10T04:00:00Z')
+    add_change_request_event(connection, 'old', 'old', '2026-12-10T01:00:00Z')
+
+    get :change_request_observation,
+        params: {project_id: @project.identifier, id: connection.id, number: '7'}, format: :json
+    assert_response :success
+    observed = JSON.parse(response.body)
+    assert_equal 'observed', observed['status']
+    assert_equal 'latest', observed['title']
+    assert_equal 'open', observed['state']
+    assert_equal false, observed['authoritative']
+    assert_equal 'signed_event_journal', observed['source']
+
+    add_change_request_event(connection, 'conflict', 'LATEST', '2026-12-10T04:00:00Z')
+    get :change_request_observation,
+        params: {project_id: @project.identifier, id: connection.id, number: '7'}, format: :json
+    assert_response :success
+    conflict = JSON.parse(response.body)
+    assert_equal 'conflict', conflict['status']
+    assert_equal false, conflict['authoritative']
+    assert_not conflict.key?('title')
+    assert_not conflict.key?('state')
+    assert_not conflict.key?('url')
+  end
+
+  def test_change_request_observation_enforces_number_scope_key_and_tls
+    connection = sync_connection_for_change_requests
+    add_change_request_event(connection, 'only', 'latest', '2026-12-10T04:00:00Z')
+
+    %w[0 -1 1e3 9223372036854775808].each do |number|
+      get :change_request_observation,
+          params: {project_id: @project.identifier, id: connection.id, number: number}, format: :json
+      assert_response :not_found
+    end
+    get :change_request_observation,
+        params: {project_id: @project.identifier, id: connection.id, number: '8'}, format: :json
+    assert_response :not_found
+    other = sync_connection_for_change_requests(project: Project.find('subproject1'))
+    add_change_request_event(other, 'other', 'private', '2026-12-10T05:00:00Z')
+    get :change_request_observation,
+        params: {project_id: @project.identifier, id: other.id, number: '7'}, format: :json
+    assert_response :not_found
+
+    @request.headers['X-Redmine-API-Key'] = User.find_by_login('dlopper').api_key
+    get :change_request_observation,
+        params: {project_id: @project.identifier, id: connection.id, number: '7'}, format: :json
+    assert_response :forbidden
+
+    @request.headers['X-Redmine-API-Key'] = nil
+    get :change_request_observation,
+        params: {project_id: @project.identifier, id: connection.id, number: '7'}, format: :json
+    assert_response :unauthorized
+
+    @request.headers['X-Redmine-API-Key'] = User.find_by_login('jsmith').api_key
+    Setting.rest_api_enabled = '0'
+    get :change_request_observation,
+        params: {project_id: @project.identifier, id: connection.id, number: '7'}, format: :json
+    assert_response :unauthorized
+
+    Setting.rest_api_enabled = '1'
+    @request.env[Redmine::GitHost::Ingress::TLS_VERIFIED_KEY] = false
+    get :change_request_observation,
+        params: {project_id: @project.identifier, id: connection.id, number: '7'}, format: :json
+    assert_response :service_unavailable
+  end
+
   def test_administrator_can_bind_gitlab_project_without_exposing_signing_token
     repository = Repository::Git.create!(project: @project, identifier: 'gitlab-managed-sync', url: '/tmp/gitlab-managed-sync.git')
     @request.headers['X-Redmine-API-Key'] = User.find_by_login('admin').api_key
@@ -288,5 +356,16 @@ class GitHostConnectionsControllerTest < Redmine::ControllerTest
     connection.secret = 'synthetic-secret-value'
     Redmine::GitHost::RepositoryLock.with_lock(repository.id) { connection.save! }
     connection
+  end
+
+  def add_change_request_event(connection, delivery_id, title, event_time)
+    digest = Digest::SHA256.hexdigest(delivery_id)
+    delivery = connection.deliveries.create!(
+      delivery_id: delivery_id, body_sha256: digest, replay_key: "body:#{digest}", received_at: Time.current
+    )
+    connection.change_request_events.create!(
+      git_host_delivery: delivery, number: 7, title: title, state: 'open', action: 'updated',
+      url: 'https://github.com/example/sync/pull/7', event_at: Time.iso8601(event_time)
+    )
   end
 end
