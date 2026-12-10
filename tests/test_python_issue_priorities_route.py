@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from python_issue_priorities_route import (  # noqa: E402
     MAX_ISSUE_PRIORITIES_JSON_BYTES,
     IssuePrioritiesRouteUnavailable,
+    issue_priorities_json,
     issue_priorities_json_with_oracle,
     issue_priority_scalars,
 )
@@ -30,6 +31,7 @@ class PythonIssuePrioritiesRouteTest(unittest.TestCase):
                 "type TEXT, project_id INTEGER, position INTEGER, "
                 "is_default INTEGER, active INTEGER)"
             )
+            database.execute("CREATE TABLE custom_fields (id INTEGER PRIMARY KEY, type TEXT)")
             database.executemany(
                 "INSERT INTO enumerations VALUES (?, ?, ?, ?, ?, ?, ?)",
                 [
@@ -59,6 +61,40 @@ class PythonIssuePrioritiesRouteTest(unittest.TestCase):
         self.assertEqual(before, self.database.read_bytes())
         self.assertFalse(Path(f"{self.database}-wal").exists())
         self.assertFalse(Path(f"{self.database}-shm").exists())
+
+    def test_owner_renders_core_json_with_rails_order_and_escaping(self):
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute(
+                "UPDATE enumerations SET name = ? WHERE id = 1",
+                ('日本語 "Normal" & <high> \u2028 \u2029',),
+            )
+        body = issue_priorities_json(self.database)
+        self.assertIn(
+            b'"id":1,"name":', body
+        )
+        self.assertIn(b"\\u0026 \\u003chigh\\u003e \\u2028 \\u2029", body)
+        self.assertEqual(
+            ["id", "name", "is_default", "active"],
+            list(json.loads(body)["issue_priorities"][0]),
+        )
+
+    def test_owner_rejects_custom_fields_ambiguous_order_and_missing_table(self):
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute(
+                "INSERT INTO custom_fields VALUES (1, 'IssuePriorityCustomField')"
+            )
+        with self.assertRaisesRegex(IssuePrioritiesRouteUnavailable, "custom fields"):
+            issue_priorities_json(self.database)
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("DELETE FROM custom_fields")
+            database.execute("UPDATE enumerations SET position = 1 WHERE id = 1")
+        with self.assertRaisesRegex(IssuePrioritiesRouteUnavailable, "ambiguous"):
+            issue_priorities_json(self.database)
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("UPDATE enumerations SET position = 2 WHERE id = 1")
+            database.execute("DROP TABLE custom_fields")
+        with self.assertRaisesRegex(IssuePrioritiesRouteUnavailable, "unavailable"):
+            issue_priorities_json(self.database)
 
     def test_preserves_rails_custom_values_and_plugin_fields(self):
         oracle = self.oracle()

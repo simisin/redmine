@@ -21,6 +21,7 @@ from websockets.exceptions import ConnectionClosed
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from python_front_controller import (
+    ISSUE_PRIORITIES_PREFLIGHT_HEADER,
     ISSUE_STATUS_PREFLIGHT_HEADER,
     TRACKERS_PREFLIGHT_HEADER,
     ProxyLimits,
@@ -29,7 +30,7 @@ from python_front_controller import (
     valid_public_host,
 )
 from python_issue_route import issue_json_with_oracle, issue_scalars
-from python_issue_priorities_route import issue_priorities_json_with_oracle
+from python_issue_priorities_route import issue_priorities_json, issue_priorities_json_with_oracle
 from python_issue_status_route import issue_status_json, issue_status_json_with_oracle
 from python_project_route import project_json, project_json_with_oracle
 from python_trackers_route import CORE_FIELDS, trackers_json, trackers_json_with_oracle
@@ -1755,6 +1756,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 "type TEXT, project_id INTEGER, position INTEGER, "
                 "is_default INTEGER, active INTEGER)"
             )
+            database.execute("CREATE TABLE custom_fields (id INTEGER PRIMARY KEY, type TEXT)")
             database.execute(
                 "INSERT INTO enumerations VALUES (2, 'Inactive', 'IssuePriority', NULL, 1, 0, 0)"
             )
@@ -1861,6 +1863,114 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
         reader.assert_not_called()
         self.assertEqual(0, front.issue_priorities_promotions)
+
+    def prepare_issue_priorities_owner(self):
+        database_path, original_body, _ = self.prepare_issue_priorities_route()
+        token = b"synthetic-priorities-token-with-no-production-use"
+        front = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test",
+            issue_priorities_database=database_path,
+            issue_priorities_owner_mode=True,
+            issue_priorities_owner_token=token,
+        )
+        return database_path, original_body, token, front
+
+    async def test_issue_priorities_owner_uses_rails_preflight_and_python_body(self):
+        database_path, _, token, front = self.prepare_issue_priorities_owner()
+        self.backend.response_status = 204
+        self.backend.response_headers = [
+            (ISSUE_PRIORITIES_PREFLIGHT_HEADER, b"approved"),
+            (b"content-length", b"0"),
+            (b"content-type", b"text/plain"),
+            (b"etag", b'"rails-preflight"'),
+            (b"cache-control", b"public, max-age=3600"),
+            (b"set-cookie", b"session=rails; Secure; HttpOnly"),
+        ]
+        self.backend.response_chunks = [b""]
+        output = await self.request(
+            front=front, method="GET", path=b"/enumerations/issue_priorities.json",
+            query=b"", chunks=[b""],
+            headers=[
+                (b"host", b"redmine.example.test"),
+                (b"x-redmine-api-key", b"synthetic-api-key"),
+                (ISSUE_PRIORITIES_PREFLIGHT_HEADER, b"forged"),
+            ],
+        )
+        expected = issue_priorities_json(database_path)
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.issue_priorities_owned_responses)
+        self.assertEqual(0, front.issue_priorities_promotions)
+        sent = self.backend.requests[-1]["headers"]
+        self.assertEqual(
+            [(ISSUE_PRIORITIES_PREFLIGHT_HEADER, token)],
+            [(name, value) for name, value in sent if name == ISSUE_PRIORITIES_PREFLIGHT_HEADER],
+        )
+        self.assertIn((b"x-redmine-api-key", b"synthetic-api-key"), sent)
+        headers = output[0]["headers"]
+        self.assertIn((b"content-type", b"application/json; charset=utf-8"), headers)
+        self.assertIn((b"content-length", str(len(expected)).encode()), headers)
+        self.assertIn((b"cache-control", b"no-store"), headers)
+        self.assertIn((b"set-cookie", b"session=rails; Secure; HttpOnly"), headers)
+        for name in (ISSUE_PRIORITIES_PREFLIGHT_HEADER, b"etag"):
+            self.assertNotIn(name, [header[0] for header in headers])
+
+    async def test_issue_priorities_owner_preserves_denial_and_retries_on_custom_fields(self):
+        database_path, original_body, _, front = self.prepare_issue_priorities_owner()
+        self.backend.response_status = 401
+        self.backend.response_headers = [(b"content-length", b"6")]
+        self.backend.response_chunks = [b"denied"]
+        output = await self.request(
+            front=front, method="GET", path=b"/enumerations/issue_priorities.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(401, output[0]["status"])
+        self.assertEqual(b"denied", b"".join(item.get("body", b"") for item in output[1:]))
+
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute(
+                "INSERT INTO custom_fields VALUES (1, 'IssuePriorityCustomField')"
+            )
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [
+            (204, [(ISSUE_PRIORITIES_PREFLIGHT_HEADER, b"approved")], [b""]),
+            (200, [(b"content-type", b"application/json")], [original_body]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/enumerations/issue_priorities.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertNotIn(ISSUE_PRIORITIES_PREFLIGHT_HEADER, [
+            name for name, _ in self.backend.requests[-1]["headers"]
+        ])
+        self.assertEqual(0, front.issue_priorities_owned_responses)
+
+    async def test_issue_priorities_owner_rejects_ineligible_request_and_bad_token(self):
+        _, original_body, _, front = self.prepare_issue_priorities_owner()
+        for headers, query, chunks in (
+            ([(b"host", b"redmine.example.test"), (b"range", b"bytes=0-1")], b"", [b""]),
+            ([(b"host", b"redmine.example.test")], b"key=invalid", [b""]),
+            ([(b"host", b"redmine.example.test")], b"", [b"body"]),
+        ):
+            output = await self.request(
+                front=front, method="GET", path=b"/enumerations/issue_priorities.json",
+                query=query, chunks=chunks, headers=headers,
+            )
+            self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
+            self.assertNotIn(ISSUE_PRIORITIES_PREFLIGHT_HEADER, [
+                name for name, _ in self.backend.requests[-1]["headers"]
+            ])
+        with self.assertRaisesRegex(ValueError, "owner configuration"):
+            PythonFrontController(
+                puma_socket=self.socket_path,
+                public_host="redmine.example.test",
+                issue_priorities_database=Path(self.directory.name) / "missing.sqlite3",
+                issue_priorities_owner_mode=True,
+                issue_priorities_owner_token=b"short",
+            )
 
 if __name__ == "__main__":
     unittest.main()
