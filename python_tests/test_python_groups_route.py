@@ -8,12 +8,14 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from python_groups_route import (  # noqa: E402
     MAX_GROUPS_JSON_BYTES,
     GroupsRouteUnavailable,
+    group_detail_json,
     group_scalars,
     groups_json,
     groups_json_with_oracle,
@@ -151,6 +153,83 @@ class PythonGroupsRouteTest(unittest.TestCase):
             )
         with self.assertRaisesRegex(GroupsRouteUnavailable, "exceeds the limit"):
             groups_json(self.database)
+
+    def test_detail_reads_one_ordinary_group_without_writes(self):
+        before = self.database.read_bytes()
+        self.assertEqual(
+            b'{"group":{"id":10,"name":"Z Team"}}',
+            group_detail_json(self.database, group_id=10),
+        )
+        self.assertEqual(before, self.database.read_bytes())
+        self.assertFalse(Path(f"{self.database}-wal").exists())
+        self.assertFalse(Path(f"{self.database}-shm").exists())
+
+    def test_detail_escapes_rails_json_and_rejects_invalid_ids_and_types(self):
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute(
+                "UPDATE users SET lastname = ? WHERE id = 10",
+                ('日本語 & <group> \u2028 \u2029',),
+            )
+        self.assertIn(
+            b"\\u0026 \\u003cgroup\\u003e \\u2028 \\u2029",
+            group_detail_json(self.database, group_id=10),
+        )
+        for group_id in (False, 0, -1, 2**63, "10", 12, 14, 999):
+            with self.subTest(group_id=group_id), self.assertRaises(GroupsRouteUnavailable):
+                group_detail_json(self.database, group_id=group_id)
+
+    def test_detail_falls_back_for_custom_fields_and_malformed_name(self):
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("INSERT INTO custom_fields VALUES (1, 'GroupCustomField')")
+        with self.assertRaisesRegex(GroupsRouteUnavailable, "custom fields"):
+            group_detail_json(self.database, group_id=10)
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("DELETE FROM custom_fields")
+            database.execute("UPDATE users SET lastname = '' WHERE id = 10")
+        with self.assertRaises(GroupsRouteUnavailable):
+            group_detail_json(self.database, group_id=10)
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("UPDATE users SET lastname = ? WHERE id = 10", ("日" * 2000,))
+        with self.assertRaises(GroupsRouteUnavailable):
+            group_detail_json(self.database, group_id=10)
+
+    def test_detail_rejects_unsafe_file_and_changed_identity(self):
+        link = Path(self.directory.name) / "link.sqlite3"
+        link.symlink_to(self.database)
+        with self.assertRaises(GroupsRouteUnavailable):
+            group_detail_json(link, group_id=10)
+        from python_groups_route import _sqlite_file
+        with patch("python_groups_route._sqlite_file", side_effect=[_sqlite_file(self.database), OSError()]):
+            with self.assertRaises(GroupsRouteUnavailable):
+                group_detail_json(self.database, group_id=10)
+
+    def test_detail_rejects_missing_schema_and_oversized_body(self):
+        with patch("python_groups_route._rails_json_bytes", return_value=b"x" * 65537):
+            with self.assertRaisesRegex(GroupsRouteUnavailable, "exceeds the limit"):
+                group_detail_json(self.database, group_id=10)
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("DROP TABLE custom_fields")
+        with self.assertRaises(GroupsRouteUnavailable):
+            group_detail_json(self.database, group_id=10)
+
+    def test_detail_reads_wal_snapshot_with_owned_sidecars(self):
+        with closing(sqlite3.connect(self.database)) as writer:
+            self.assertEqual("wal", writer.execute("PRAGMA journal_mode=WAL").fetchone()[0])
+            writer.execute("SELECT id FROM users WHERE id = 10").fetchone()
+            self.assertEqual(
+                b'{"group":{"id":10,"name":"Z Team"}}',
+                group_detail_json(self.database, group_id=10),
+            )
+
+    def test_detail_read_deadline_declines_large_custom_field_scan(self):
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.executemany(
+                "INSERT INTO custom_fields VALUES (?, 'Other')",
+                [(number,) for number in range(1, 5001)],
+            )
+        with patch("python_groups_route.time.monotonic", side_effect=[0.0] + [1.0] * 1000):
+            with self.assertRaises(GroupsRouteUnavailable):
+                group_detail_json(self.database, group_id=10)
 
 
 if __name__ == "__main__":

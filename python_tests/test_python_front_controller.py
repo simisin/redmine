@@ -28,6 +28,7 @@ from python_front_controller import (
     TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER,
     DOCUMENT_CATEGORIES_PREFLIGHT_HEADER,
     GROUPS_PREFLIGHT_HEADER,
+    GROUP_DETAIL_PREFLIGHT_HEADER,
     ISSUE_STATUS_PREFLIGHT_HEADER,
     ROLES_PREFLIGHT_HEADER,
     TRACKERS_PREFLIGHT_HEADER,
@@ -46,7 +47,7 @@ from python_time_entry_activities_route import (
 from python_document_categories_route import (
     document_categories_json, document_categories_json_with_oracle,
 )
-from python_groups_route import groups_json, groups_json_with_oracle
+from python_groups_route import group_detail_json, groups_json, groups_json_with_oracle
 from python_issue_status_route import issue_status_json, issue_status_json_with_oracle
 from python_project_route import project_json, project_json_with_oracle
 from python_roles_route import roles_json
@@ -2960,6 +2961,138 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 groups_owner_token=token,
                 issue_status_database=database_path, issue_status_owner_mode=True,
                 issue_status_owner_token=token,
+            )
+
+    def prepare_group_detail_owner(self):
+        database_path, _, _ = self.prepare_groups_route()
+        token = b"synthetic-group-detail-owner-token-123456"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            group_detail_database=database_path, group_detail_owner_mode=True,
+            group_detail_owner_token=token,
+        )
+        return database_path, token, front
+
+    async def test_group_detail_owner_uses_private_preflight_and_exact_json(self):
+        database_path, token, front = self.prepare_group_detail_owner()
+        self.backend.response_status = 204
+        self.backend.response_headers = [
+            (GROUP_DETAIL_PREFLIGHT_HEADER, b"approved"),
+            (b"content-type", b"text/plain"),
+            (b"content-length", b"0"),
+            (b"etag", b'"stale"'),
+            (b"cache-control", b"public"),
+            (b"set-cookie", b"session=rails; Secure; HttpOnly"),
+        ]
+        self.backend.response_chunks = [b""]
+        output = await self.request(
+            front=front, method="GET", path=b"/groups/10.json", query=b"", chunks=[b""],
+            headers=[(b"host", b"redmine.example.test"),
+                     (GROUP_DETAIL_PREFLIGHT_HEADER, b"forged")],
+        )
+        expected = group_detail_json(database_path, group_id=10)
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.group_detail_owned_responses)
+        sent = self.backend.requests[0]["headers"]
+        self.assertEqual([(GROUP_DETAIL_PREFLIGHT_HEADER, token)], [
+            (name, value) for name, value in sent if name == GROUP_DETAIL_PREFLIGHT_HEADER
+        ])
+        headers = output[0]["headers"]
+        self.assertIn((b"content-type", b"application/json; charset=utf-8"), headers)
+        self.assertIn((b"content-length", str(len(expected)).encode()), headers)
+        self.assertIn((b"cache-control", b"no-store"), headers)
+        self.assertIn((b"set-cookie", b"session=rails; Secure; HttpOnly"), headers)
+        self.assertNotIn(GROUP_DETAIL_PREFLIGHT_HEADER, [name for name, _ in headers])
+        self.assertNotIn(b"etag", [name for name, _ in headers])
+
+    async def test_group_detail_owner_falls_back_on_marker_database_and_cap(self):
+        database_path, _, front = self.prepare_group_detail_owner()
+        original = b'{"group":{"id":10,"name":"Rails fallback"}}'
+        for preflight_headers in (
+            [],
+            [(GROUP_DETAIL_PREFLIGHT_HEADER, b"wrong")],
+            [(GROUP_DETAIL_PREFLIGHT_HEADER, b"approved")] * 2,
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [
+                (204, preflight_headers, [b""]),
+                (200, [(b"content-type", b"application/json")], [original]),
+            ]
+            output = await self.request(
+                front=front, method="GET", path=b"/groups/10.json", query=b"", chunks=[b""],
+            )
+            self.assertEqual(200, output[0]["status"])
+            self.assertEqual(original, b"".join(item.get("body", b"") for item in output[1:]))
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertNotIn(GROUP_DETAIL_PREFLIGHT_HEADER, [
+                name for name, _ in self.backend.requests[1]["headers"]
+            ])
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("INSERT INTO custom_fields VALUES (1, 'GroupCustomField')")
+        self.backend.scripted_responses = [
+            (204, [(GROUP_DETAIL_PREFLIGHT_HEADER, b"approved")], [b""]),
+            (200, [(b"content-type", b"application/json")], [original]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/groups/10.json", query=b"", chunks=[b""],
+        )
+        self.assertEqual(original, b"".join(item.get("body", b"") for item in output[1:]))
+        capped = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            group_detail_database=database_path, group_detail_owner_mode=True,
+            group_detail_owner_token=b"synthetic-group-detail-owner-token-123456",
+            limits=ProxyLimits(response_bytes=10),
+        )
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("DELETE FROM custom_fields")
+        self.backend.scripted_responses = [
+            (204, [(GROUP_DETAIL_PREFLIGHT_HEADER, b"approved")], [b""]),
+            (200, [(b"content-type", b"application/json")], [b"{}"]),
+        ]
+        output = await self.request(
+            front=capped, method="GET", path=b"/groups/10.json", query=b"", chunks=[b""],
+        )
+        self.assertEqual(b"{}", b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(0, capped.group_detail_owned_responses)
+        self.assertEqual(0, front.group_detail_owned_responses)
+
+    async def test_group_detail_owner_skips_unsupported_requests_and_token_collision(self):
+        database_path, token, front = self.prepare_group_detail_owner()
+        for path, query, headers in (
+            (b"/groups/010.json", b"", []),
+            (b"/groups/9223372036854775808.json", b"", []),
+            (b"/groups/%31%30.json", b"", []),
+            (b"/groups/10.json", b"include=users", []),
+            (b"/groups/10.json", b"", [(b"if-none-match", b'"x"')]),
+            (b"/groups/10.json", b"", [(b"x-redmine-nometa", b"1")]),
+        ):
+            self.backend.requests.clear()
+            output = await self.request(
+                front=front, method="GET", path=path, query=query, chunks=[b""],
+                headers=[(b"host", b"redmine.example.test"), *headers],
+            )
+            self.assertEqual(200, output[0]["status"])
+            self.assertNotIn(GROUP_DETAIL_PREFLIGHT_HEADER, [
+                name for name, _ in self.backend.requests[0]["headers"]
+            ])
+        for method, body in (("HEAD", b""), ("POST", b""), ("GET", b"body")):
+            self.backend.requests.clear()
+            await self.request(
+                front=front, method=method, path=b"/groups/10.json", query=b"",
+                chunks=[body],
+            )
+            self.assertNotIn(GROUP_DETAIL_PREFLIGHT_HEADER, [
+                name for name, _ in self.backend.requests[0]["headers"]
+            ])
+        self.assertEqual(0, front.group_detail_owned_responses)
+        with self.assertRaisesRegex(ValueError, "tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                groups_database=database_path, groups_owner_mode=True,
+                groups_owner_token=token,
+                group_detail_database=database_path, group_detail_owner_mode=True,
+                group_detail_owner_token=token,
             )
 
     def prepare_documents_owner(self):
