@@ -60,3 +60,24 @@ an end-to-end Puma deployment, third-party plugin behavior, or compatibility
 of the pinned 30-plugin set. Repeat the route, hook, write, denial, migration,
 and combined-plugin checks against each unchanged pinned plugin on isolated
 data before certifying compatibility.
+
+## Private 30-plugin evidence check
+
+From the repository root, verify the pinned private smoke record without
+publishing its manifest, logs, or third-party plugin source:
+
+```sh
+python3 tools/plugin_evidence_gate.py \
+  --manifest /private/PLUGIN_CANDIDATES_30.json \
+  --results /private/PLUGIN_SMOKE_RESULTS.json \
+  --log-root /private/work
+```
+
+The gate checks pinned plugin identities, recorded stage outcomes, every log
+digest, and the exact Redmine baseline. It rejects a selection that does not
+exclude a recorded confirmed security finding and exits with status 2 when
+the smoke baseline differs from the current checkout. This verifies metadata
+consistency, not the authenticity of the results document or a repair of
+third-party code. Even a valid smoke run reports
+`full_compatibility_certified: false`; routes, writes, hooks, databases,
+combined plugins, and Python paths need separate verification.
