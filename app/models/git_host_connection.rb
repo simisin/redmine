@@ -19,6 +19,8 @@ class GitHostConnection < ApplicationRecord
   has_many :deliveries, class_name: 'GitHostDelivery', dependent: :delete_all
   has_many :change_request_events, class_name: 'GitHostChangeRequestEvent', dependent: :delete_all
   has_many :provider_snapshot_runs, class_name: 'GitHostChangeRequestProviderSnapshotRun', dependent: :delete_all
+  has_many :issue_links, class_name: 'GitHostChangeRequestIssueLink', dependent: :delete_all
+  has_many :issue_link_commands, class_name: 'GitHostChangeRequestIssueLinkCommand', dependent: :delete_all
 
   before_validation :assign_public_id, on: :create
   before_create :lock_repository_for_sync, if: :sync_enabled?

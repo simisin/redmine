@@ -488,6 +488,32 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([path], routed)
         self.assertEqual([], self.backend.requests)
 
+    async def test_issue_link_route_uses_the_signed_gateway(self):
+        path = b"/projects/ecookbook/issues/1/git_host_change_requests"
+        denied = await self.request(method="GET", path=path, query=b"", chunks=[b""])
+        self.assertEqual(503, denied[0]["status"])
+        self.assertEqual([], self.backend.requests)
+
+        routed = []
+
+        async def gateway(scope, _receive, send):
+            routed.append((scope["method"], scope["raw_path"]))
+            await send({"type": "http.response.start", "status": 204, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+        front = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test",
+            git_gateway=gateway,
+        )
+        for method, chunks in (("GET", [b""]), ("POST", [b"{}"])):
+            result = await self.request(
+                method=method, path=path, query=b"", chunks=chunks, front=front
+            )
+            self.assertEqual(204, result[0]["status"])
+        self.assertEqual([("GET", path), ("POST", path)], routed)
+        self.assertEqual([], self.backend.requests)
+
     async def test_websocket_preserves_origin_cookie_subprotocol_and_messages(self):
         incoming = asyncio.Queue()
         await incoming.put({"type": "websocket.connect"})

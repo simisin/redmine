@@ -22,6 +22,7 @@ from git_host_ingress_gateway import (
     COLLECTION,
     CONNECTION,
     DELIVERY,
+    issue_link_path,
     GitHostIngressGateway,
     read_private_key,
     require_private_file,
@@ -858,6 +859,7 @@ class PythonFrontController:
             or CHANGE_REQUESTS.fullmatch(path)
             or CHANGE_REQUEST_OBSERVATION.fullmatch(path)
             or DELIVERY.fullmatch(path)
+            or issue_link_path(path)
         ):
             if self.git_gateway is None:
                 await self._respond(send, 503)

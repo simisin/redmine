@@ -18,6 +18,7 @@
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
 class Issue < ApplicationRecord
+  has_many :git_host_change_request_issue_links, dependent: :delete_all
   include Redmine::SafeAttributes
   include Redmine::Utils::DateCalculation
   include Redmine::I18n
@@ -1752,6 +1753,14 @@ class Issue < ApplicationRecord
 
   def after_project_change
     IssueSprintAssignment.where(:issue_id => id).delete_all
+
+    GitHostChangeRequestIssueLink.where(
+      issue_id: id, project_id: [project_id_before_last_save, project_id]
+    ).update_all(
+      active: false,
+      last_move_version: Arel.sql(GitHostChangeRequestIssueLink.connection.quote_column_name('version')),
+      updated_at: Time.current
+    )
 
     # Update project_id on related time entries
     TimeEntry.where({:issue_id => id}).update_all(["project_id = ?", project_id])

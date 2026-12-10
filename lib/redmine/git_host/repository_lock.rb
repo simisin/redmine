@@ -15,8 +15,10 @@ module Redmine
         Thread.current.thread_variable_get(THREAD_KEY)&.key?(repository_id) || false
       end
 
-      def self.with_lock(repository_id)
+      def self.with_lock(repository_id, wait_timeout: nil)
         raise UnsafeLock, 'Repository ID is invalid' unless repository_id.is_a?(Integer) && repository_id.positive?
+        raise UnsafeLock, 'Repository lock timeout is invalid' unless wait_timeout.nil? ||
+          (wait_timeout.is_a?(Numeric) && wait_timeout.finite? && wait_timeout.between?(0, 5))
 
         held = Thread.current.thread_variable_get(THREAD_KEY) || {}
         return yield if held.key?(repository_id)
@@ -48,7 +50,20 @@ module Redmine
           raise UnsafeLock, 'Repository lock file is unsafe' unless valid_file?(file_stat, directory_stat) &&
             valid_file?(current, directory_stat) && file_stat.dev == current.dev && file_stat.ino == current.ino
 
-          raise UnsafeLock, 'Repository lock is unavailable' unless file.flock(File::LOCK_EX)
+          acquired = if wait_timeout.nil?
+                       file.flock(File::LOCK_EX)
+                     else
+                       deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + wait_timeout
+                       loop do
+                         break true if file.flock(File::LOCK_EX | File::LOCK_NB)
+
+                         remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+                         break false if remaining <= 0
+
+                         sleep [remaining, 0.01].min
+                       end
+                     end
+          raise UnsafeLock, 'Repository lock is unavailable' unless acquired
 
           latest_directory = File.lstat(directory)
           latest_file = File.lstat(path)

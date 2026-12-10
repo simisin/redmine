@@ -42,6 +42,10 @@ Rails.application.routes.draw do
   get 'projects/:project_id/git_host_connections/:id/change_requests', to: 'git_host_connections#change_requests', as: 'project_git_host_change_requests'
   get 'projects/:project_id/git_host_connections/:id/change_requests/:number/observation',
       to: 'git_host_connections#change_request_observation', as: 'project_git_host_change_request_observation'
+  get 'projects/:project_id/issues/:issue_id/git_host_change_requests',
+      to: 'git_host_change_request_issue_links#index', as: 'project_issue_git_host_change_requests'
+  post 'projects/:project_id/issues/:issue_id/git_host_change_requests',
+       to: 'git_host_change_request_issue_links#create'
   delete 'projects/:project_id/git_host_connections/:id', to: 'git_host_connections#destroy', as: 'project_git_host_connection'
   post 'projects/:project_id/git_host_connections/:public_id/deliveries', to: Redmine::GitHost::Ingress.new, as: 'project_git_host_delivery'
 

@@ -26,7 +26,13 @@ class Redmine::GitHost::ChangeRequestProviderSnapshotBridgeTest < ActiveSupport:
     assert_equal 'closed', created[:receipt][:requests].sole[:provider_state]
     assert_equal 'different', created[:receipt][:requests].sole[:comparison]
     assert_equal 1, connection.provider_snapshot_runs.count
+    assert_equal Redmine::GitHost::DbIdentity.sha256(connection),
+                 connection.provider_snapshot_runs.sole.db_identity_sha256
     assert_equal 1, GitHostChangeRequestProviderSnapshot.count
+    assert_equal connection.id, GitHostChangeRequestProviderSnapshot.sole.git_host_connection_id
+    wrong_binding = GitHostChangeRequestProviderSnapshot.sole.dup
+    wrong_binding.git_host_connection_id = connection.id + 1
+    assert_not wrong_binding.valid?
 
     replay = @bridge.lookup(arguments[0], RUN_ID, arguments[5])
     assert_equal true, replay[:receipt][:replayed]

@@ -203,6 +203,90 @@ Configuration updates must coordinate on the same lock or wait for the pass
 to finish: an uncoordinated edit after the final check cannot be excluded by
 this single-process control.
 
+### Explicit issue links for observed change requests
+
+The Ruby-owned `GET` and `POST`
+`/projects/:project_identifier/issues/:issue_id/git_host_change_requests`
+API passes only through the signed direct-TLS Git-host gateway. The project
+segment is a lower-case, nonnumeric Redmine identifier and the Issue ID is a
+canonical positive decimal. Both actions require an API key, a visible Issue
+in the same active project, issue tracking and repository modules, and
+`view_changesets`. POST also requires `manage_issue_relations`. It accepts at
+most 1 KiB of exact JSON with `connection_id`, `number`, Boolean `active`,
+`expected_version`, and a new lower-case UUIDv4 `command_id`. For example:
+
+```json
+{"connection_id":41,"number":7,"active":true,"expected_version":0,"command_id":"12345678-1234-4234-8234-123456789abc"}
+```
+
+An initial link or reactivation requires a signed journal event and a
+persisted provider snapshot no older than ten minutes, with no later signed
+event. The snapshot run must carry the current database binding digest.
+Historical runs without that digest require a fresh operator poll. The digest
+covers the connection, project, repository, provider, instance, and external
+repository ID; it cannot prove that the owner-only repository path or Azure
+project GUID is unchanged. Those settings require coordinated operator
+configuration and a fresh poll after a move.
+
+Each command records its versioned result. Reusing the same command ID with
+the same actor and exact payload returns the original receipt without a new
+provider request or link mutation; reusing it with different input is a
+conflict. A later unlink does not make an old activation replay active again.
+An ordinary Issue move atomically invalidates links in both the source and
+destination projects, including links from a prior visit. Historical links
+and command receipts remain stored. A link from another project is never
+listed or counted toward the current project's 20-link limit. After a move,
+replaying an old active receipt returns `refresh_required`; a same-project
+unlink still permits immutable replay of its earlier active receipt without
+reactivation. A new activation needs fresh signed-event and provider-snapshot
+evidence. A relation manager can correct a current-project tombstone.
+
+If a plugin or old writer bypassed Issue callbacks while changing `project_id`,
+stop that writer and run the operator-only, idempotent maintenance task:
+
+```sh
+RAILS_ENV=production REDMINE_GIT_HOST_MOVE_REPAIR=1 bundle exec rails redmine:git_host:repair_moved_issue_links
+```
+
+It invalidates only rows whose stored project differs from the Issue's
+current project, preserves their command ledger, and reports an aggregate
+count. Run it during a maintenance window. A move away and back performed
+entirely without callbacks cannot be proven from the current link rows;
+inspect such Issue history and reconcile it before enabling links. Keep all
+callback-bypassing writers stopped during and after repair.
+
+Inactive or rebound links are visible only to relation managers for
+correction, without a provider-state badge. Ordinary readers see only active
+links on the current database binding. GET reports `last_provider_state`, its
+fetch timestamp, comparison, and `observation_status`; these are historical,
+always `authoritative:false`, and never update Issue status, journals,
+notifications, changesets, or provider data. Missing webhooks and unknown
+PR/MR numbers remain unlinked until independently reconciled.
+
+The Issue-link history migration copies existing snapshot connection IDs
+from their saved run headers and derives each signed event's
+`latest_signal_at` from its event and delivery receipt timestamps. It does
+not invent a DB binding digest for older runs. New indexed lookups use the
+connection and request number. A snapshot row written by an older process
+after migration can lack its connection ID; any such row temporarily blocks
+provider-state projection and activation for that PR/MR number across all
+connections. A missing event signal timestamp also blocks activation and
+marks the observation as needing refresh. These gates avoid selecting an
+older observation while a newer record is unidentified.
+
+After stopping every older writer, the operator can repair these nullable
+history fields with the idempotent maintenance task:
+
+```sh
+RAILS_ENV=production REDMINE_GIT_HOST_HISTORY_REPAIR=1 bundle exec rails redmine:git_host:backfill_issue_link_history
+```
+
+The task reports only aggregate row counts. Run it during a maintenance
+window for a large history table; it does not call a provider or change an
+Issue. Keep older writers stopped until the new version is active on every
+application process. Existing Issue links remain historical projections,
+including immediately after repair.
+
 Engineering rule for subsequent reconciliation work: preserve `authoritative: false` until each provider has an authenticated readback and a defined stale-result policy. Test delayed signed deliveries, equal-time disagreements, and semantically identical snapshots with distinct signed bodies and delivery IDs; some providers deduplicate byte-identical bodies despite different event headers. Keep the observation endpoint read-only and within the existing direct-TLS gateway and project permission boundary.
 
 Engineering rule for concurrent schema work: reserve unique migration versions across queued branches before integration. Validate a renamed pre-merge migration with a clean test database and without an ignored generated `db/schema.rb`, which may preload an index and old version. Never renumber a published migration; use a new corrective migration for an installed release.

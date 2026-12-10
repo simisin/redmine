@@ -9,12 +9,22 @@ module Redmine
     class BodyGate
       MAX_BODY_BYTES = 1024 * 1024
       MAX_MANAGEMENT_BODY_BYTES = 8 * 1024
+      MAX_ISSUE_LINK_BODY_BYTES = 1024
+      MAX_ID = (2**63) - 1
       BOUNDED_BODY_KEY = 'redmine.git_host.bounded_body'
       RECEIPT_PATH = %r{\A/projects/[^/]+/git_host_connections/[^/]+/deliveries\z}
       CONNECTIONS_PATH = %r{\A/projects/[^/]+/git_host_connections\z}
       CONNECTION_PATH = %r{\A/projects/[^/]+/git_host_connections/[0-9]+\z}
       CHANGE_REQUESTS_PATH = %r{\A/projects/[^/]+/git_host_connections/[0-9]+/change_requests\z}
       CHANGE_REQUEST_OBSERVATION_PATH = %r{\A/projects/[^/]+/git_host_connections/[0-9]+/change_requests/[1-9][0-9]{0,18}/observation\z}
+      ISSUE_LINK_PATH = %r{\A/projects/(?<project>[a-z0-9_-]{1,100})/issues/(?<issue>[1-9][0-9]{0,18})/git_host_change_requests\z}
+
+      def self.issue_link_path(path)
+        match = ISSUE_LINK_PATH.match(path)
+        return unless match && !match[:project].match?(/\A[0-9]+\z/) && match[:issue].to_i <= MAX_ID
+
+        match
+      end
 
       def self.limit_for(method, path)
         return MAX_BODY_BYTES if method == 'POST' && path.match?(RECEIPT_PATH)
@@ -22,6 +32,8 @@ module Redmine
         return 0 if method == 'GET' && path.match?(CONNECTIONS_PATH)
         return 0 if method == 'GET' && path.match?(CHANGE_REQUESTS_PATH)
         return 0 if method == 'GET' && path.match?(CHANGE_REQUEST_OBSERVATION_PATH)
+        return 0 if method == 'GET' && issue_link_path(path)
+        return MAX_ISSUE_LINK_BODY_BYTES if method == 'POST' && issue_link_path(path)
         return 0 if method == 'DELETE' && path.match?(CONNECTION_PATH)
 
         nil

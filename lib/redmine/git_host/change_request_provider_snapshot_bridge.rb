@@ -6,6 +6,7 @@ require 'digest'
 require 'json'
 require 'time'
 require 'redmine/git_host/change_request_readback_bridge'
+require 'redmine/git_host/db_identity'
 require 'redmine/git_host/repository_lock'
 
 module Redmine
@@ -211,6 +212,7 @@ module Redmine
 
           run = connection.provider_snapshot_runs.create!(
             repository: repository, run_id: run_id, binding_sha256: binding_digest,
+            db_identity_sha256: DbIdentity.sha256(connection),
             after_number: after_number, has_more: has_more, item_count: rows.length,
             page_sha256: page_digest, recorded_at: Time.current
           )
@@ -225,6 +227,7 @@ module Redmine
                            'indeterminate'
                          end
             run.snapshots.create!(
+              git_host_connection_id: connection.id,
               number: row[:number], provider_state: row[:state], fetched_at: row[:time],
               journal_status: observation[:status], journal_state: state,
               journal_event_at: Time.iso8601(observation[:event_at]),

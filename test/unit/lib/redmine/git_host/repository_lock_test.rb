@@ -66,6 +66,30 @@ class Redmine::GitHost::RepositoryLockTest < ActiveSupport::TestCase
     end
   end
 
+  def test_bounded_lock_refuses_contention_without_waiting_for_release
+    with_lock_directory do
+      entered = Queue.new
+      release = Queue.new
+      first = Thread.new do
+        Redmine::GitHost::RepositoryLock.with_lock(123) do
+          entered << true
+          release.pop
+        end
+      end
+      entered.pop
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      assert_raises(Redmine::GitHost::RepositoryLock::UnsafeLock) do
+        Redmine::GitHost::RepositoryLock.with_lock(123, wait_timeout: 0.05) { flunk 'lock acquired' }
+      end
+      assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 0.5
+      release << true
+      first.join
+    ensure
+      release << true if first&.alive?
+      first&.join
+    end
+  end
+
   private
 
   def with_lock_directory

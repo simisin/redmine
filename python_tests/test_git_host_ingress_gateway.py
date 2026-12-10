@@ -23,6 +23,7 @@ COLLECTION = b"/projects/ecookbook/git_host_connections"
 DELIVERY = COLLECTION + b"/" + b"a" * 48 + b"/deliveries"
 CHANGE_REQUESTS = COLLECTION + b"/42/change_requests"
 CHANGE_REQUEST_OBSERVATION = CHANGE_REQUESTS + b"/7/observation"
+ISSUE_LINKS = b"/projects/ecookbook/issues/1/git_host_change_requests"
 
 
 class GitHostIngressGatewayTest(unittest.IsolatedAsyncioTestCase):
@@ -158,6 +159,34 @@ class GitHostIngressGatewayTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(413, await self.request(method="GET", path=CHANGE_REQUEST_OBSERVATION, headers=headers, chunks=[b"x"]))
         self.assertEqual(404, await self.request(method="GET", path=CHANGE_REQUESTS + b"/0/observation", headers=headers))
         self.assertEqual(404, await self.request(method="GET", path=CHANGE_REQUESTS + b"/" + b"9" * 20 + b"/observation", headers=headers))
+        self.assertEqual([], self.forwarded)
+
+    async def test_issue_link_route_is_exact_and_bounded(self):
+        headers = [(b"host", HOST), (b"x-redmine-api-key", b"example-key")]
+        self.assertEqual(202, await self.request(method="GET", path=ISSUE_LINKS, headers=headers))
+        self.assertEqual(("GET", ISSUE_LINKS.decode(), b""), self.forwarded[-1][:3])
+        self.assertEqual(
+            202,
+            await self.request(method="POST", path=ISSUE_LINKS, headers=headers, chunks=[b"{}"]),
+        )
+        self.assertEqual(("POST", ISSUE_LINKS.decode(), b"{}"), self.forwarded[-1][:3])
+
+        self.forwarded.clear()
+        self.assertEqual(401, await self.request(method="GET", path=ISSUE_LINKS))
+        self.assertEqual(400, await self.request(method="GET", path=ISSUE_LINKS, headers=headers, query=b"key=leak"))
+        self.assertEqual(413, await self.request(method="GET", path=ISSUE_LINKS, headers=headers, chunks=[b"x"]))
+        self.assertEqual(413, await self.request(method="POST", path=ISSUE_LINKS, headers=headers, chunks=[b"x" * 1025]))
+        for invalid in (
+            b"/projects/123/issues/1/git_host_change_requests",
+            b"/projects/Ecookbook/issues/1/git_host_change_requests",
+            b"/projects/ecookbook/issues/01/git_host_change_requests",
+            b"/projects/ecookbook/issues/9223372036854775808/git_host_change_requests",
+            b"/projects/ecookbook/issues/%2f/git_host_change_requests",
+            b"/projects/ecookbook//issues/1/git_host_change_requests",
+            b"/projects/./issues/1/git_host_change_requests",
+            ISSUE_LINKS + b"/",
+        ):
+            self.assertEqual(404, await self.request(method="GET", path=invalid, headers=headers), invalid)
         self.assertEqual([], self.forwarded)
 
     def test_private_key_file_rejects_world_access(self):
