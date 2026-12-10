@@ -27,6 +27,16 @@ COLLECTION = re.compile(rb"\A/projects/[a-z0-9][a-z0-9_-]{0,99}/git_host_connect
 CONNECTION = re.compile(rb"\A/projects/[a-z0-9][a-z0-9_-]{0,99}/git_host_connections/[0-9]{1,20}\Z")
 CHANGE_REQUESTS = re.compile(rb"\A/projects/[a-z0-9][a-z0-9_-]{0,99}/git_host_connections/[0-9]{1,20}/change_requests\Z")
 CHANGE_REQUEST_OBSERVATION = re.compile(rb"\A/projects/[a-z0-9][a-z0-9_-]{0,99}/git_host_connections/[0-9]{1,20}/change_requests/[1-9][0-9]{0,18}/observation\Z")
+ISSUE_LINKS = re.compile(rb"\A/projects/([a-z0-9_-]{1,100})/issues/([1-9][0-9]{0,18})/git_host_change_requests\Z")
+MAX_CANONICAL_ID = (1 << 63) - 1
+MAX_ISSUE_LINK_BODY = 1024
+
+
+def issue_link_path(raw_path: bytes) -> bool:
+    match = ISSUE_LINKS.fullmatch(raw_path)
+    return bool(match and not match.group(1).isdigit() and int(match.group(2)) <= MAX_CANONICAL_ID)
+
+
 HEADER_NAME = re.compile(rb"\A[a-z0-9-]+\Z", re.IGNORECASE)
 PUBLIC_HOST = re.compile(r"\A[a-z0-9.-]+(?::[0-9]{1,5})?\Z", re.IGNORECASE)
 MAX_HEADERS = 64
@@ -191,6 +201,10 @@ class GitHostIngressGateway:
             return 0
         if method == "GET" and CHANGE_REQUEST_OBSERVATION.fullmatch(raw_path):
             return 0
+        if method == "GET" and issue_link_path(raw_path):
+            return 0
+        if method == "POST" and issue_link_path(raw_path):
+            return MAX_ISSUE_LINK_BODY
         if method == "DELETE" and CONNECTION.fullmatch(raw_path):
             return 0
         return None

@@ -14,6 +14,8 @@ class GitHostChangeRequestProviderSnapshotRun < ApplicationRecord
   }
   validates :binding_sha256, :page_sha256,
             format: {with: /\A[0-9a-f]{64}\z/}
+  validates :db_identity_sha256, presence: true, on: :create
+  validates :db_identity_sha256, format: {with: /\A[0-9a-f]{64}\z/}, allow_nil: true
   validates :after_number, numericality: {only_integer: true, greater_than_or_equal_to: 0}
   validates :item_count, numericality: {only_integer: true, greater_than_or_equal_to: 0, less_than_or_equal_to: 10}
   validates :recorded_at, presence: true

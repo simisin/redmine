@@ -281,6 +281,50 @@ class Redmine::GitHost::IngressTest < ActiveSupport::TestCase
     assert_equal 413, app.call(too_large).first
   end
 
+  def test_issue_link_path_is_canonical_and_has_a_one_kibibyte_post_limit
+    path = '/projects/ecookbook/issues/1/git_host_change_requests'
+    gate = Redmine::GitHost::BodyGate
+    assert_equal 0, gate.limit_for('GET', path)
+    assert_equal 1024, gate.limit_for('POST', path)
+    assert_equal 413, gate.new(->(_env) { [200, {}, []] }).call(
+      Rack::MockRequest.env_for(path, method: 'POST', input: 'x' * 1025)
+    ).first
+
+    [
+      '/projects/123/issues/1/git_host_change_requests',
+      '/projects/Ecookbook/issues/1/git_host_change_requests',
+      '/projects/ecookbook/issues/01/git_host_change_requests',
+      '/projects/ecookbook/issues/9223372036854775808/git_host_change_requests',
+      '/projects/ecookbook/issues/%2f/git_host_change_requests',
+      '/projects/ecookbook//issues/1/git_host_change_requests',
+      '/projects/./issues/1/git_host_change_requests',
+      "#{path}/"
+    ].each do |invalid|
+      assert_nil gate.limit_for('GET', invalid), invalid
+      assert_nil gate.limit_for('POST', invalid), invalid
+    end
+  end
+
+  def test_issue_link_route_requires_a_signed_gateway_envelope
+    with_ingress_key do |key_file, key|
+      captured = nil
+      endpoint = ->(env) { captured = env; [200, {'content-type' => 'application/json'}, ['{}']] }
+      receiver = Redmine::GitHost::BodyGate.new(Redmine::GitHost::TrustedIngress.new(endpoint, key_file: key_file))
+      path = '/projects/ecookbook/issues/1/git_host_change_requests'
+      unsigned = Rack::MockRequest.env_for(path, method: 'GET', input: '')
+      unsigned['HTTP_X_REDMINE_API_KEY'] = 'synthetic-api-key'
+      assert_equal 503, receiver.call(unsigned).first
+      assert_nil captured
+
+      signed = Rack::MockRequest.env_for(path, method: 'GET', input: '')
+      signed['HTTP_X_REDMINE_API_KEY'] = 'synthetic-api-key'
+      sign_envelope(signed, key, headers: [], api_key: 'synthetic-api-key')
+      assert_equal 200, receiver.call(signed).first
+      assert_equal true, captured[Redmine::GitHost::Ingress::TLS_VERIFIED_KEY]
+      assert_equal '', captured[Redmine::GitHost::BodyGate::BOUNDED_BODY_KEY]
+    end
+  end
+
   private
 
   def connection(provider, secret)
