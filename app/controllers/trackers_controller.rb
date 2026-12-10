@@ -26,6 +26,8 @@ class TrackersController < ApplicationController
   accept_api_auth :index
 
   def index
+    return if python_trackers_preflight?
+
     @trackers = Tracker.sorted.preload(:default_status).to_a
     respond_to do |format|
       format.html {render :layout => false if request.xhr?}
@@ -118,5 +120,22 @@ class TrackersController < ApplicationController
     end
     @trackers = Tracker.sorted.to_a
     @custom_fields = IssueCustomField.sorted
+  end
+
+  private
+
+  def python_trackers_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_TRACKERS_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Trackers-Preflight']
+    return false unless request.get? && request.path == '/trackers.json' && request.query_string.empty?
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker
+
+    plugin_directories = Redmine::PluginLoader.directories
+    return false unless plugin_directories.is_a?(Array) && plugin_directories.empty?
+    return false unless Redmine::Plugin.registered_plugins.empty?
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+
+    head :no_content, 'X-Redmine-Python-Trackers-Preflight' => 'approved'
+    true
   end
 end

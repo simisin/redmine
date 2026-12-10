@@ -163,6 +163,16 @@ class PythonTrackersRouteTest(unittest.TestCase):
         with self.assertRaises(TrackersRouteUnavailable):
             tracker_scalars(link)
 
+    def test_ambiguous_or_invalid_position_falls_back_to_rails(self):
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("UPDATE trackers SET position = 2 WHERE id = 2")
+        with self.assertRaisesRegex(TrackersRouteUnavailable, "ambiguous"):
+            tracker_scalars(self.database)
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("UPDATE trackers SET position = 'invalid' WHERE id = 2")
+        with self.assertRaisesRegex(TrackersRouteUnavailable, "position is invalid"):
+            tracker_scalars(self.database)
+
 
 if __name__ == "__main__":
     unittest.main()

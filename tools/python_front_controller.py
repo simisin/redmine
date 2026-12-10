@@ -51,6 +51,7 @@ from python_project_route import (
 from python_trackers_route import (
     MAX_TRACKERS_JSON_BYTES,
     TrackersRouteUnavailable,
+    trackers_json,
     trackers_json_with_oracle,
 )
 from websockets.asyncio.client import unix_connect
@@ -63,8 +64,11 @@ ISSUE_JSON_PATH = re.compile(rb"\A/issues/([1-9][0-9]{0,18})\.json\Z")
 ISSUE_STATUSES_JSON_PATH = b"/issue_statuses.json"
 ISSUE_STATUS_PREFLIGHT_HEADER = b"x-redmine-python-issue-status-preflight"
 ISSUE_STATUS_PREFLIGHT_APPROVED = b"approved"
-ISSUE_STATUS_OWNER_TOKEN = re.compile(rb"\A[A-Za-z0-9_-]{32,128}\Z")
-ISSUE_STATUS_OWNER_UNSUPPORTED_REQUEST_HEADERS = {
+TRACKERS_JSON_PATH = b"/trackers.json"
+TRACKERS_PREFLIGHT_HEADER = b"x-redmine-python-trackers-preflight"
+OWNER_PREFLIGHT_HEADERS = {ISSUE_STATUS_PREFLIGHT_HEADER, TRACKERS_PREFLIGHT_HEADER}
+OWNER_TOKEN = re.compile(rb"\A[A-Za-z0-9_-]{32,128}\Z")
+OWNER_UNSUPPORTED_REQUEST_HEADERS = {
     b"if-match",
     b"if-none-match",
     b"if-modified-since",
@@ -72,7 +76,7 @@ ISSUE_STATUS_OWNER_UNSUPPORTED_REQUEST_HEADERS = {
     b"if-range",
     b"range",
 }
-ISSUE_STATUS_OWNER_REPLACED_HEADERS = {
+OWNER_REPLACED_HEADERS = {
     b"content-length",
     b"content-type",
     b"content-encoding",
@@ -89,7 +93,6 @@ ISSUE_STATUS_OWNER_REPLACED_HEADERS = {
     b"surrogate-control",
     b"surrogate-key",
 }
-TRACKERS_JSON_PATH = b"/trackers.json"
 ISSUE_PRIORITIES_JSON_PATH = b"/enumerations/issue_priorities.json"
 HOP_HEADERS = {
     b"connection",
@@ -151,6 +154,15 @@ class JSONCandidate:
     kind: str
     max_bytes: int
     render: Callable[[bytes], bytes]
+
+
+@dataclass(frozen=True)
+class OwnedJSONRoute:
+    kind: str
+    marker: bytes
+    token: bytes
+    database: Path
+    render: Callable[[Path], bytes]
 
 
 @dataclass(frozen=True)
@@ -220,6 +232,8 @@ class PythonFrontController:
         issue_status_owner_mode: bool = False,
         issue_status_owner_token: bytes | None = None,
         trackers_database: Path | None = None,
+        trackers_owner_mode: bool = False,
+        trackers_owner_token: bytes | None = None,
         issue_priorities_database: Path | None = None,
     ) -> None:
         if not puma_socket.is_absolute():
@@ -241,14 +255,33 @@ class PythonFrontController:
         if issue_status_owner_mode and (
             issue_status_database is None
             or not isinstance(issue_status_owner_token, bytes)
-            or not ISSUE_STATUS_OWNER_TOKEN.fullmatch(issue_status_owner_token)
+            or not OWNER_TOKEN.fullmatch(issue_status_owner_token)
         ):
             raise ValueError("Issue status owner configuration is invalid")
+        if type(trackers_owner_mode) is not bool:
+            raise ValueError("Trackers owner mode is invalid")
+        if trackers_owner_mode and (
+            trackers_database is None
+            or not isinstance(trackers_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(trackers_owner_token)
+        ):
+            raise ValueError("Trackers owner configuration is invalid")
+        if (
+            issue_status_owner_mode
+            and trackers_owner_mode
+            and issue_status_owner_token == trackers_owner_token
+        ):
+            raise ValueError("Owner route tokens must differ")
         if issue_status_owner_mode:
             try:
                 _sqlite_file(issue_status_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Issue status owner database is invalid") from exc
+        if trackers_owner_mode:
+            try:
+                _sqlite_file(trackers_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Trackers owner database is invalid") from exc
         self.puma_socket = puma_socket
         self.public_host = public_host.lower().encode("ascii")
         self.limits = limits or ProxyLimits()
@@ -259,12 +292,26 @@ class PythonFrontController:
         self.issue_status_owner_mode = issue_status_owner_mode
         self.issue_status_owner_token = issue_status_owner_token if issue_status_owner_mode else None
         self.trackers_database = trackers_database
+        self.trackers_owner_mode = trackers_owner_mode
+        self.trackers_owner_token = trackers_owner_token if trackers_owner_mode else None
         self.issue_priorities_database = issue_priorities_database
+        self._owned_json_routes = {}
+        if issue_status_owner_mode:
+            self._owned_json_routes[ISSUE_STATUSES_JSON_PATH] = OwnedJSONRoute(
+                "issue_status", ISSUE_STATUS_PREFLIGHT_HEADER,
+                issue_status_owner_token, issue_status_database, issue_status_json,
+            )
+        if trackers_owner_mode:
+            self._owned_json_routes[TRACKERS_JSON_PATH] = OwnedJSONRoute(
+                "trackers", TRACKERS_PREFLIGHT_HEADER,
+                trackers_owner_token, trackers_database, trackers_json,
+            )
         self.project_promotions = 0
         self.issue_promotions = 0
         self.issue_status_promotions = 0
         self.issue_status_owned_responses = 0
         self.trackers_promotions = 0
+        self.trackers_owned_responses = 0
         self.issue_priorities_promotions = 0
         self._http_slots = asyncio.Semaphore(self.limits.http_connections)
         self._websocket_slots = asyncio.Semaphore(self.limits.websocket_connections)
@@ -401,7 +448,7 @@ class PythonFrontController:
             and not name.startswith(b"x-forwarded-")
             and name not in {b"x-real-ip", b"x-original-url", b"x-rewrite-url"}
             and not name.startswith(b"x-redmine-git-host-")
-            and name != ISSUE_STATUS_PREFLIGHT_HEADER
+            and name not in OWNER_PREFLIGHT_HEADERS
         ]
         port = (
             self.public_host.rsplit(b":", 1)[1] if b":" in self.public_host else b"443"
@@ -472,34 +519,31 @@ class PythonFrontController:
             raise ProxyClientError(413)
         return body, more
 
-    def _issue_status_owner_request(
+    def _owned_json_request(
         self,
         method: str,
         target: bytes,
         body: bytes,
         more: bool,
         headers: list[tuple[bytes, bytes]],
-    ) -> bool:
-        return (
-            self.issue_status_owner_mode
-            and method == "GET"
-            and target == ISSUE_STATUSES_JSON_PATH
-            and not body
-            and not more
-            and not any(
-                name in ISSUE_STATUS_OWNER_UNSUPPORTED_REQUEST_HEADERS
-                for name, _ in headers
-            )
-        )
+    ) -> OwnedJSONRoute | None:
+        if (
+            method != "GET"
+            or body
+            or more
+            or any(name in OWNER_UNSUPPORTED_REQUEST_HEADERS for name, _ in headers)
+        ):
+            return None
+        return self._owned_json_routes.get(target)
 
-    def _issue_status_owner_headers(
+    def _owned_json_headers(
         self, headers: list[tuple[bytes, bytes]], body_size: int
     ) -> list[tuple[bytes, bytes]] | None:
         result = [
             (name, value)
             for name, value in headers
-            if name not in ISSUE_STATUS_OWNER_REPLACED_HEADERS
-            and name != ISSUE_STATUS_PREFLIGHT_HEADER
+            if name not in OWNER_REPLACED_HEADERS
+            and name not in OWNER_PREFLIGHT_HEADERS
         ]
         result.extend(
             [
@@ -598,13 +642,13 @@ class PythonFrontController:
             url = httpx.URL("http://" + self.public_host.decode("ascii")).copy_with(
                 raw_path=target
             )
-            owner_request = self._issue_status_owner_request(
+            owner_route = self._owned_json_request(
                 method, target, first_chunk, more, headers
             )
             request_headers = forwarded
-            if owner_request:
+            if owner_route is not None:
                 request_headers = forwarded + [
-                    (ISSUE_STATUS_PREFLIGHT_HEADER, self.issue_status_owner_token)
+                    (owner_route.marker, owner_route.token)
                 ]
             request = httpx.Request(
                 method,
@@ -626,12 +670,16 @@ class PythonFrontController:
                     response = await client.send(request, stream=True)
                     try:
                         response_headers = self._response_headers(response.headers.raw)
-                        approved = [
-                            value
-                            for name, value in response.headers.raw
-                            if name.lower() == ISSUE_STATUS_PREFLIGHT_HEADER
-                        ]
-                        if owner_request and response.status_code == 204:
+                        approved = (
+                            [
+                                value
+                                for name, value in response.headers.raw
+                                if name.lower() == owner_route.marker
+                            ]
+                            if owner_route is not None
+                            else []
+                        )
+                        if owner_route is not None and response.status_code == 204:
                             if approved == [ISSUE_STATUS_PREFLIGHT_APPROVED]:
                                 rendered = None
                                 read_budget = min(
@@ -644,14 +692,18 @@ class PythonFrontController:
                                     try:
                                         rendered = await asyncio.wait_for(
                                             asyncio.to_thread(
-                                                issue_status_json, self.issue_status_database
+                                                owner_route.render, owner_route.database
                                             ),
                                             timeout=read_budget,
                                         )
-                                    except (IssueStatusRouteUnavailable, TimeoutError):
+                                    except (
+                                        IssueStatusRouteUnavailable,
+                                        TrackersRouteUnavailable,
+                                        TimeoutError,
+                                    ):
                                         pass
                                 owned_headers = (
-                                    self._issue_status_owner_headers(
+                                    self._owned_json_headers(
                                         response_headers, len(rendered)
                                     )
                                     if rendered is not None
@@ -669,7 +721,10 @@ class PythonFrontController:
                                     await send(
                                         {"type": "http.response.body", "body": rendered}
                                     )
-                                    self.issue_status_owned_responses += 1
+                                    if owner_route.kind == "issue_status":
+                                        self.issue_status_owned_responses += 1
+                                    else:
+                                        self.trackers_owned_responses += 1
                                     return
                             await response.aclose()
                             response = await client.send(
@@ -926,7 +981,7 @@ class PythonFrontController:
             (name.lower(), value)
             for name, value in headers
             if name.lower() not in excluded
-            and name.lower() != ISSUE_STATUS_PREFLIGHT_HEADER
+            and name.lower() not in OWNER_PREFLIGHT_HEADERS
         ]
 
     async def _websocket(self, scope: dict, receive: Any, send: Any) -> None:
@@ -1144,6 +1199,10 @@ def main() -> None:
     if owner_mode not in {"0", "1"}:
         raise ValueError("Issue status owner mode is invalid")
     owner_token = os.environ.get("REDMINE_PYTHON_FRONT_ISSUE_STATUS_OWNER_TOKEN")
+    trackers_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_TRACKERS_OWNER", "0")
+    if trackers_owner_mode not in {"0", "1"}:
+        raise ValueError("Trackers owner mode is invalid")
+    trackers_owner_token = os.environ.get("REDMINE_PYTHON_FRONT_TRACKERS_OWNER_TOKEN")
     application = PythonFrontController(
         puma_socket=puma_socket,
         public_host=public_host,
@@ -1171,6 +1230,12 @@ def main() -> None:
         trackers_database=(
             Path(os.environ["REDMINE_PYTHON_FRONT_TRACKERS_SQLITE_DB"])
             if os.environ.get("REDMINE_PYTHON_FRONT_TRACKERS_SQLITE_DB")
+            else None
+        ),
+        trackers_owner_mode=trackers_owner_mode == "1",
+        trackers_owner_token=(
+            trackers_owner_token.encode("ascii")
+            if trackers_owner_mode == "1" and trackers_owner_token
             else None
         ),
         issue_priorities_database=(
