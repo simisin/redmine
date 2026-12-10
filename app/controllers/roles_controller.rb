@@ -37,6 +37,8 @@ class RolesController < ApplicationController
         render :layout => false if request.xhr?
       end
       format.api do
+        return if python_roles_preflight?
+
         @roles = Role.givable.to_a
       end
     end
@@ -138,6 +140,21 @@ class RolesController < ApplicationController
   end
 
   private
+
+  def python_roles_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_ROLES_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Roles-Preflight']
+    return false unless request.get? && request.path == '/roles.json' && request.query_string.empty?
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker
+
+    plugin_directories = Redmine::PluginLoader.directories
+    return false unless plugin_directories.is_a?(Array) && plugin_directories.empty?
+    return false unless Redmine::Plugin.registered_plugins.empty?
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+
+    head :no_content, 'X-Redmine-Python-Roles-Preflight' => 'approved'
+    true
+  end
 
   def find_role
     @role = Role.find(params[:id])
