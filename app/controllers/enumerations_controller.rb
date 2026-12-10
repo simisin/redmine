@@ -36,6 +36,7 @@ class EnumerationsController < ApplicationController
         @klass = Enumeration.get_subclass(params[:type])
         if @klass
           return if python_issue_priorities_preflight?
+          return if python_time_entry_activities_preflight?
 
           @enumerations = @klass.shared.sorted.to_a
         else
@@ -107,6 +108,23 @@ class EnumerationsController < ApplicationController
     return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
 
     head :no_content, 'X-Redmine-Python-Issue-Priorities-Preflight' => 'approved'
+    true
+  end
+
+  def python_time_entry_activities_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_TIME_ENTRY_ACTIVITIES_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Time-Entry-Activities-Preflight']
+    return false unless @klass == TimeEntryActivity
+    return false unless request.get? && request.path == '/enumerations/time_entry_activities.json' && request.query_string.empty?
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker
+
+    plugin_directories = Redmine::PluginLoader.directories
+    return false unless plugin_directories.is_a?(Array) && plugin_directories.empty?
+    return false unless Redmine::Plugin.registered_plugins.empty?
+    return false if TimeEntryActivityCustomField.exists?
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+
+    head :no_content, 'X-Redmine-Python-Time-Entry-Activities-Preflight' => 'approved'
     true
   end
 
