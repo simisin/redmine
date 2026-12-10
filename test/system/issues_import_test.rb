@@ -42,6 +42,7 @@ class IssuesImportTest < ApplicationSystemTestCase
 
     assert_difference 'Issue.count', 3 do
       click_button 'Import'
+      assert_current_path %r{\A/imports/[0-9a-f]{32}\z}
       assert page.has_content?('3 items have been imported')
     end
   end
