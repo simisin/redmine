@@ -1,10 +1,11 @@
 # Ruby plugin attachment compatibility
 
-Rails Active Storage is available to Ruby plugins that declare attachments
-with `has_one_attached` or `has_many_attached`. Redmine's existing `Attachment`
-model, `files/` layout, and authenticated attachment routes continue to
-operate separately. Run the core database migrations before migrating a
-plugin that uses Active Storage:
+Rails Active Storage is enabled for Ruby plugins. This compatibility slice
+verifies a plugin attachment declared with `has_one_attached`; other attachment
+patterns remain unverified. Redmine's existing `Attachment` model, `files/`
+layout, and authenticated attachment routes continue to operate separately.
+Run the core database migrations before migrating a plugin that uses Active
+Storage:
 
 ```sh
 RAILS_ENV=production bundle exec rails db:migrate
