@@ -24,8 +24,14 @@ jobs:
           @('test:', '  adapter: sqlite3', '  database: db/test.sqlite3') |
             Set-Content -Path config/database.yml -Encoding utf8
 
+      - name: Install MinGW Rust target
+        shell: pwsh
+        run: rustup target add x86_64-pc-windows-gnu
+
       - name: Set up Ruby
         uses: ruby/setup-ruby@v1
+        env:
+          RUST_TARGET: x86_64-pc-windows-gnu
         with:
           ruby-version: '3.3.14'
           bundler-cache: true
