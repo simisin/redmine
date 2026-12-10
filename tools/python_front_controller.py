@@ -26,6 +26,10 @@ from git_host_ingress_gateway import (
     read_private_key,
     require_private_file,
 )
+from python_issue_categories_route import (
+    IssueCategoriesRouteUnavailable,
+    issue_categories_json,
+)
 from python_issue_route import (
     MAX_ISSUE_JSON_BYTES,
     IssueRouteUnavailable,
@@ -87,12 +91,17 @@ TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER = (
 )
 DOCUMENT_CATEGORIES_JSON_PATH = b"/enumerations/document_categories.json"
 DOCUMENT_CATEGORIES_PREFLIGHT_HEADER = b"x-redmine-python-document-categories-preflight"
+ISSUE_CATEGORIES_JSON_PATH = re.compile(
+    rb"\A/projects/([1-9][0-9]{0,18})/issue_categories\.json\Z"
+)
+ISSUE_CATEGORIES_PREFLIGHT_HEADER = b"x-redmine-python-issue-categories-preflight"
 OWNER_PREFLIGHT_HEADERS = {
     ISSUE_STATUS_PREFLIGHT_HEADER,
     TRACKERS_PREFLIGHT_HEADER,
     ISSUE_PRIORITIES_PREFLIGHT_HEADER,
     TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER,
     DOCUMENT_CATEGORIES_PREFLIGHT_HEADER,
+    ISSUE_CATEGORIES_PREFLIGHT_HEADER,
 }
 OWNER_TOKEN = re.compile(rb"\A[A-Za-z0-9_-]{32,128}\Z")
 OWNER_UNSUPPORTED_REQUEST_HEADERS = {
@@ -269,6 +278,9 @@ class PythonFrontController:
         document_categories_database: Path | None = None,
         document_categories_owner_mode: bool = False,
         document_categories_owner_token: bytes | None = None,
+        issue_categories_database: Path | None = None,
+        issue_categories_owner_mode: bool = False,
+        issue_categories_owner_token: bytes | None = None,
     ) -> None:
         if not puma_socket.is_absolute():
             raise ValueError("Puma socket path must be absolute")
@@ -294,6 +306,8 @@ class PythonFrontController:
             and not document_categories_database.is_absolute()
         ):
             raise ValueError("Document categories SQLite database path must be absolute")
+        if issue_categories_database is not None and not issue_categories_database.is_absolute():
+            raise ValueError("Issue categories SQLite database path must be absolute")
         if type(issue_status_owner_mode) is not bool:
             raise ValueError("Issue status owner mode is invalid")
         if issue_status_owner_mode and (
@@ -334,6 +348,14 @@ class PythonFrontController:
             or not OWNER_TOKEN.fullmatch(document_categories_owner_token)
         ):
             raise ValueError("Document categories owner configuration is invalid")
+        if type(issue_categories_owner_mode) is not bool:
+            raise ValueError("Issue categories owner mode is invalid")
+        if issue_categories_owner_mode and (
+            issue_categories_database is None
+            or not isinstance(issue_categories_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(issue_categories_owner_token)
+        ):
+            raise ValueError("Issue categories owner configuration is invalid")
         owner_tokens = [
             token for enabled, token in (
                 (issue_status_owner_mode, issue_status_owner_token),
@@ -341,6 +363,7 @@ class PythonFrontController:
                 (issue_priorities_owner_mode, issue_priorities_owner_token),
                 (time_entry_activities_owner_mode, time_entry_activities_owner_token),
                 (document_categories_owner_mode, document_categories_owner_token),
+                (issue_categories_owner_mode, issue_categories_owner_token),
             ) if enabled
         ]
         if len(set(owner_tokens)) != len(owner_tokens):
@@ -370,6 +393,11 @@ class PythonFrontController:
                 _sqlite_file(document_categories_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Document categories owner database is invalid") from exc
+        if issue_categories_owner_mode:
+            try:
+                _sqlite_file(issue_categories_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Issue categories owner database is invalid") from exc
         self.puma_socket = puma_socket
         self.public_host = public_host.lower().encode("ascii")
         self.limits = limits or ProxyLimits()
@@ -396,6 +424,11 @@ class PythonFrontController:
         self.document_categories_owner_mode = document_categories_owner_mode
         self.document_categories_owner_token = (
             document_categories_owner_token if document_categories_owner_mode else None
+        )
+        self.issue_categories_database = issue_categories_database
+        self.issue_categories_owner_mode = issue_categories_owner_mode
+        self.issue_categories_owner_token = (
+            issue_categories_owner_token if issue_categories_owner_mode else None
         )
         self._owned_json_routes = {}
         if issue_status_owner_mode:
@@ -438,6 +471,7 @@ class PythonFrontController:
         self.time_entry_activities_owned_responses = 0
         self.document_categories_promotions = 0
         self.document_categories_owned_responses = 0
+        self.issue_categories_owned_responses = 0
         self._http_slots = asyncio.Semaphore(self.limits.http_connections)
         self._websocket_slots = asyncio.Semaphore(self.limits.websocket_connections)
 
@@ -659,7 +693,24 @@ class PythonFrontController:
             or any(name in OWNER_UNSUPPORTED_REQUEST_HEADERS for name, _ in headers)
         ):
             return None
-        return self._owned_json_routes.get(target)
+        route = self._owned_json_routes.get(target)
+        if route is not None:
+            return route
+        if not self.issue_categories_owner_mode or any(
+            name == b"x-redmine-nometa" for name, _ in headers
+        ):
+            return None
+        match = ISSUE_CATEGORIES_JSON_PATH.fullmatch(target)
+        if match is None:
+            return None
+        project_id = int(match.group(1))
+        if project_id > 2**63 - 1:
+            return None
+        return OwnedJSONRoute(
+            "issue_categories", ISSUE_CATEGORIES_PREFLIGHT_HEADER,
+            self.issue_categories_owner_token, self.issue_categories_database,
+            partial(issue_categories_json, project_id=project_id),
+        )
 
     def _owned_json_headers(
         self, headers: list[tuple[bytes, bytes]], body_size: int
@@ -827,6 +878,7 @@ class PythonFrontController:
                                         IssuePrioritiesRouteUnavailable,
                                         TimeEntryActivitiesRouteUnavailable,
                                         DocumentCategoriesRouteUnavailable,
+                                        IssueCategoriesRouteUnavailable,
                                         TimeoutError,
                                     ):
                                         pass
@@ -859,6 +911,8 @@ class PythonFrontController:
                                         self.time_entry_activities_owned_responses += 1
                                     elif owner_route.kind == "document_categories":
                                         self.document_categories_owned_responses += 1
+                                    elif owner_route.kind == "issue_categories":
+                                        self.issue_categories_owned_responses += 1
                                     return
                             await response.aclose()
                             response = await client.send(
@@ -1393,6 +1447,14 @@ def main() -> None:
     document_categories_owner_token = os.environ.get(
         "REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_OWNER_TOKEN"
     )
+    issue_categories_owner_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_ISSUE_CATEGORIES_OWNER", "0"
+    )
+    if issue_categories_owner_mode not in {"0", "1"}:
+        raise ValueError("Issue categories owner mode is invalid")
+    issue_categories_owner_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_ISSUE_CATEGORIES_OWNER_TOKEN"
+    )
     application = PythonFrontController(
         puma_socket=puma_socket,
         public_host=public_host,
@@ -1459,6 +1521,17 @@ def main() -> None:
         document_categories_owner_token=(
             document_categories_owner_token.encode("ascii")
             if document_categories_owner_mode == "1" and document_categories_owner_token
+            else None
+        ),
+        issue_categories_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_ISSUE_CATEGORIES_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_ISSUE_CATEGORIES_SQLITE_DB")
+            else None
+        ),
+        issue_categories_owner_mode=issue_categories_owner_mode == "1",
+        issue_categories_owner_token=(
+            issue_categories_owner_token.encode("ascii")
+            if issue_categories_owner_mode == "1" and issue_categories_owner_token
             else None
         ),
     )

@@ -30,7 +30,11 @@ class IssueCategoriesController < ApplicationController
   def index
     respond_to do |format|
       format.html {redirect_to_settings_in_projects}
-      format.api {@categories = @project.issue_categories.to_a}
+      format.api do
+        return if python_issue_categories_preflight?
+
+        @categories = @project.issue_categories.to_a
+      end
     end
   end
 
@@ -114,6 +118,23 @@ class IssueCategoriesController < ApplicationController
   end
 
   private
+
+  def python_issue_categories_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_ISSUE_CATEGORIES_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Issue-Categories-Preflight']
+    return false unless @project && @project.id.to_s == params[:project_id]
+    return false unless request.get? && request.path == "/projects/#{@project.id}/issue_categories.json"
+    return false unless request.query_string.empty? && request.headers['X-Redmine-Nometa'].nil?
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker
+
+    plugin_directories = Redmine::PluginLoader.directories
+    return false unless plugin_directories.is_a?(Array) && plugin_directories.empty?
+    return false unless Redmine::Plugin.registered_plugins.empty?
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+
+    head :no_content, 'X-Redmine-Python-Issue-Categories-Preflight' => 'approved'
+    true
+  end
 
   def redirect_to_settings_in_projects
     redirect_to settings_project_path(@project, :tab => 'categories')
