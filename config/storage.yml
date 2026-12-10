@@ -1,0 +1,7 @@
+local:
+  service: Disk
+  root: <%= JSON.generate(Redmine::ActiveStorageDiskRoot.local_service_root&.to_s) %>
+
+test:
+  service: Disk
+  root: <%= JSON.generate(Rails.root.join('tmp', 'storage').to_s) %>
