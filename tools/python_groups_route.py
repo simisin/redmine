@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Build a bounded group-index API candidate after Rails handled the request."""
+"""Build bounded group-index and group-detail JSON from guarded SQLite reads."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from pathlib import Path
 from python_project_route import ProjectRouteUnavailable, _sqlite_file
 
 MAX_GROUPS_JSON_BYTES = 64 * 1024
+MAX_GROUP_DETAIL_JSON_BYTES = 64 * 1024
 MAX_GROUPS = 256
 MAX_NAME_BYTES = 4096
 MAX_NAME_CHARACTERS = MAX_NAME_BYTES + 1
@@ -91,21 +92,9 @@ def group_scalars(
 def groups_json(database_path: Path) -> bytes:
     """Render the complete ordinary-group JSON body without a Rails oracle."""
     try:
-        serialized = json.dumps(
+        body = _rails_json_bytes(
             {"groups": group_scalars(database_path, require_no_custom_fields=True)},
-            ensure_ascii=False,
-            allow_nan=False,
-            separators=(",", ":"),
         )
-        for character, escape in (
-            ("&", "\\u0026"),
-            ("<", "\\u003c"),
-            (">", "\\u003e"),
-            ("\u2028", "\\u2028"),
-            ("\u2029", "\\u2029"),
-        ):
-            serialized = serialized.replace(character, escape)
-        body = serialized.encode("utf-8")
     except GroupsRouteUnavailable:
         raise
     except (ValueError, UnicodeError, RecursionError, TypeError, OverflowError) as exc:
@@ -113,6 +102,73 @@ def groups_json(database_path: Path) -> bytes:
     if len(body) > MAX_GROUPS_JSON_BYTES:
         raise GroupsRouteUnavailable("Python group JSON exceeds the limit")
     return body
+
+
+def group_detail_json(database_path: Path, *, group_id: int) -> bytes:
+    """Render one ordinary group from a guarded, read-only SQLite snapshot."""
+    if type(group_id) is not int or not 0 < group_id <= 2**63 - 1:
+        raise GroupsRouteUnavailable("Group ID is invalid")
+    try:
+        identity = _sqlite_file(database_path)
+        deadline = time.monotonic() + SQLITE_READ_SECONDS
+        uri = database_path.as_uri() + "?mode=ro&cache=private"
+        with closing(sqlite3.connect(uri, uri=True, timeout=SQLITE_READ_SECONDS)) as database:
+            database.execute("PRAGMA query_only = ON")
+            database.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
+            database.row_factory = sqlite3.Row
+            if database.execute("PRAGMA journal_mode").fetchone()[0] not in {
+                "delete", "persist", "truncate", "wal"
+            }:
+                raise GroupsRouteUnavailable("Group database journal mode is unsupported")
+            database.execute("BEGIN")
+            if database.execute(
+                "SELECT 1 FROM custom_fields WHERE type = ? LIMIT 1",
+                ("GroupCustomField",),
+            ).fetchone():
+                raise GroupsRouteUnavailable("Group custom fields require Rails")
+            rows = database.execute(
+                "SELECT id, type, substr(lastname, 1, ?) AS name "
+                "FROM users WHERE id = ? LIMIT 2",
+                (MAX_NAME_CHARACTERS, group_id),
+            ).fetchall()
+        if _sqlite_file(database_path) != identity:
+            raise GroupsRouteUnavailable("Group database changed during read")
+        if len(rows) != 1 or type(rows[0]["id"]) is not int or rows[0]["id"] != group_id:
+            raise GroupsRouteUnavailable("Ordinary group is unavailable")
+        if rows[0]["type"] != "Group":
+            raise GroupsRouteUnavailable("Ordinary group is unavailable")
+        body = _rails_json_bytes({"group": {"id": group_id, "name": _name(rows[0]["name"])}})
+    except GroupsRouteUnavailable:
+        raise
+    except (
+        ProjectRouteUnavailable,
+        OSError,
+        sqlite3.Error,
+        UnicodeError,
+        OverflowError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+    ) as exc:
+        raise GroupsRouteUnavailable("Group detail database is unavailable") from exc
+    if len(body) > MAX_GROUP_DETAIL_JSON_BYTES:
+        raise GroupsRouteUnavailable("Group detail JSON exceeds the limit")
+    return body
+
+
+def _rails_json_bytes(value: object) -> bytes:
+    serialized = json.dumps(
+        value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+    )
+    for character, escape in (
+        ("&", "\\u0026"),
+        ("<", "\\u003c"),
+        (">", "\\u003e"),
+        ("\u2028", "\\u2028"),
+        ("\u2029", "\\u2029"),
+    ):
+        serialized = serialized.replace(character, escape)
+    return serialized.encode("utf-8")
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:

@@ -51,6 +51,7 @@ from python_document_categories_route import (
 from python_groups_route import (
     MAX_GROUPS_JSON_BYTES,
     GroupsRouteUnavailable,
+    group_detail_json,
     groups_json,
     groups_json_with_oracle,
 )
@@ -108,6 +109,8 @@ ROLES_JSON_PATH = b"/roles.json"
 ROLES_PREFLIGHT_HEADER = b"x-redmine-python-roles-preflight"
 GROUPS_JSON_PATH = b"/groups.json"
 GROUPS_PREFLIGHT_HEADER = b"x-redmine-python-groups-preflight"
+GROUP_DETAIL_JSON_PATH = re.compile(rb"\A/groups/([1-9][0-9]{0,18})\.json\Z")
+GROUP_DETAIL_PREFLIGHT_HEADER = b"x-redmine-python-group-detail-preflight"
 DOCUMENTS_JSON_PATH = re.compile(
     rb"\A/projects/([1-9][0-9]{0,18})/documents\.json\Z"
 )
@@ -121,6 +124,7 @@ OWNER_PREFLIGHT_HEADERS = {
     ISSUE_CATEGORIES_PREFLIGHT_HEADER,
     ROLES_PREFLIGHT_HEADER,
     GROUPS_PREFLIGHT_HEADER,
+    GROUP_DETAIL_PREFLIGHT_HEADER,
     DOCUMENTS_PREFLIGHT_HEADER,
 }
 OWNER_TOKEN = re.compile(rb"\A[A-Za-z0-9_-]{32,128}\Z")
@@ -307,6 +311,9 @@ class PythonFrontController:
         groups_database: Path | None = None,
         groups_owner_mode: bool = False,
         groups_owner_token: bytes | None = None,
+        group_detail_database: Path | None = None,
+        group_detail_owner_mode: bool = False,
+        group_detail_owner_token: bytes | None = None,
         documents_database: Path | None = None,
         documents_owner_mode: bool = False,
         documents_owner_token: bytes | None = None,
@@ -341,6 +348,8 @@ class PythonFrontController:
             raise ValueError("Roles SQLite database path must be absolute")
         if groups_database is not None and not groups_database.is_absolute():
             raise ValueError("Groups SQLite database path must be absolute")
+        if group_detail_database is not None and not group_detail_database.is_absolute():
+            raise ValueError("Group detail SQLite database path must be absolute")
         if documents_database is not None and not documents_database.is_absolute():
             raise ValueError("Documents SQLite database path must be absolute")
         if type(issue_status_owner_mode) is not bool:
@@ -407,6 +416,14 @@ class PythonFrontController:
             or not OWNER_TOKEN.fullmatch(groups_owner_token)
         ):
             raise ValueError("Groups owner configuration is invalid")
+        if type(group_detail_owner_mode) is not bool:
+            raise ValueError("Group detail owner mode is invalid")
+        if group_detail_owner_mode and (
+            group_detail_database is None
+            or not isinstance(group_detail_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(group_detail_owner_token)
+        ):
+            raise ValueError("Group detail owner configuration is invalid")
         if type(documents_owner_mode) is not bool:
             raise ValueError("Documents owner mode is invalid")
         if documents_owner_mode and (
@@ -425,6 +442,7 @@ class PythonFrontController:
                 (issue_categories_owner_mode, issue_categories_owner_token),
                 (roles_owner_mode, roles_owner_token),
                 (groups_owner_mode, groups_owner_token),
+                (group_detail_owner_mode, group_detail_owner_token),
                 (documents_owner_mode, documents_owner_token),
             ) if enabled
         ]
@@ -470,6 +488,11 @@ class PythonFrontController:
                 _sqlite_file(groups_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Groups owner database is invalid") from exc
+        if group_detail_owner_mode:
+            try:
+                _sqlite_file(group_detail_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Group detail owner database is invalid") from exc
         if documents_owner_mode:
             try:
                 _sqlite_file(documents_database)
@@ -513,6 +536,11 @@ class PythonFrontController:
         self.groups_database = groups_database
         self.groups_owner_mode = groups_owner_mode
         self.groups_owner_token = groups_owner_token if groups_owner_mode else None
+        self.group_detail_database = group_detail_database
+        self.group_detail_owner_mode = group_detail_owner_mode
+        self.group_detail_owner_token = (
+            group_detail_owner_token if group_detail_owner_mode else None
+        )
         self.documents_database = documents_database
         self.documents_owner_mode = documents_owner_mode
         self.documents_owner_token = documents_owner_token if documents_owner_mode else None
@@ -571,6 +599,7 @@ class PythonFrontController:
         self.roles_owned_responses = 0
         self.groups_promotions = 0
         self.groups_owned_responses = 0
+        self.group_detail_owned_responses = 0
         self.documents_owned_responses = 0
         self._http_slots = asyncio.Semaphore(self.limits.http_connections)
         self._websocket_slots = asyncio.Semaphore(self.limits.websocket_connections)
@@ -798,6 +827,17 @@ class PythonFrontController:
             return route
         if any(name == b"x-redmine-nometa" for name, _ in headers):
             return None
+        if self.group_detail_owner_mode:
+            match = GROUP_DETAIL_JSON_PATH.fullmatch(target)
+            if match is not None:
+                group_id = int(match.group(1))
+                if group_id > 2**63 - 1:
+                    return None
+                return OwnedJSONRoute(
+                    "group_detail", GROUP_DETAIL_PREFLIGHT_HEADER,
+                    self.group_detail_owner_token, self.group_detail_database,
+                    partial(group_detail_json, group_id=group_id),
+                )
         if self.issue_categories_owner_mode:
             match = ISSUE_CATEGORIES_JSON_PATH.fullmatch(target)
             if match is not None:
@@ -1033,6 +1073,8 @@ class PythonFrontController:
                                         self.roles_owned_responses += 1
                                     elif owner_route.kind == "groups":
                                         self.groups_owned_responses += 1
+                                    elif owner_route.kind == "group_detail":
+                                        self.group_detail_owned_responses += 1
                                     elif owner_route.kind == "documents":
                                         self.documents_owned_responses += 1
                                     return
@@ -1598,6 +1640,14 @@ def main() -> None:
     if groups_owner_mode not in {"0", "1"}:
         raise ValueError("Groups owner mode is invalid")
     groups_owner_token = os.environ.get("REDMINE_PYTHON_FRONT_GROUPS_OWNER_TOKEN")
+    group_detail_owner_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_GROUP_DETAIL_OWNER", "0"
+    )
+    if group_detail_owner_mode not in {"0", "1"}:
+        raise ValueError("Group detail owner mode is invalid")
+    group_detail_owner_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_GROUP_DETAIL_OWNER_TOKEN"
+    )
     documents_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_DOCUMENTS_OWNER", "0")
     if documents_owner_mode not in {"0", "1"}:
         raise ValueError("Documents owner mode is invalid")
@@ -1701,6 +1751,17 @@ def main() -> None:
         groups_owner_token=(
             groups_owner_token.encode("ascii")
             if groups_owner_mode == "1" and groups_owner_token
+            else None
+        ),
+        group_detail_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_GROUP_DETAIL_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_GROUP_DETAIL_SQLITE_DB")
+            else None
+        ),
+        group_detail_owner_mode=group_detail_owner_mode == "1",
+        group_detail_owner_token=(
+            group_detail_owner_token.encode("ascii")
+            if group_detail_owner_mode == "1" and group_detail_owner_token
             else None
         ),
         documents_database=(

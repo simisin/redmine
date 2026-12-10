@@ -56,7 +56,9 @@ class GroupsController < ApplicationController
       format.html do
         render :layout => 'base'
       end
-      format.api
+      format.api do
+        return if python_group_detail_preflight?
+      end
     end
   end
 
@@ -180,6 +182,26 @@ class GroupsController < ApplicationController
     return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
 
     head :no_content, 'X-Redmine-Python-Groups-Preflight' => 'approved'
+    true
+  end
+
+  def python_group_detail_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_GROUP_DETAIL_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Group-Detail-Preflight']
+    return false unless request.get? && request.format.json? && request.query_string.empty?
+    return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+    return false unless Setting.rest_api_enabled? && User.current.admin?
+    return false unless @group.instance_of?(Group) && @group.type == 'Group'
+    return false unless request.path == "/groups/#{@group.id}.json" && params[:id].to_s == @group.id.to_s
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker
+
+    plugin_directories = Redmine::PluginLoader.directories
+    return false unless plugin_directories.is_a?(Array) && plugin_directories.empty?
+    return false unless Redmine::Plugin.registered_plugins.empty?
+    return false if GroupCustomField.exists?
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+
+    head :no_content, 'X-Redmine-Python-Group-Detail-Preflight' => 'approved'
     true
   end
 
