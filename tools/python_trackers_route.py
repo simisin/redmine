@@ -77,7 +77,7 @@ def tracker_scalars(database_path: Path) -> list[dict[str, object]]:
             }:
                 raise TrackersRouteUnavailable("Tracker database journal mode is unsupported")
             rows = database.execute(
-                "SELECT t.id, substr(t.name, 1, ?) AS name, "
+                "SELECT t.id, t.position, substr(t.name, 1, ?) AS name, "
                 "substr(t.description, 1, ?) AS description, t.fields_bits, "
                 "s.id AS status_id, substr(s.name, 1, ?) AS status_name "
                 "FROM trackers AS t LEFT JOIN issue_statuses AS s "
@@ -90,7 +90,14 @@ def tracker_scalars(database_path: Path) -> list[dict[str, object]]:
         if _sqlite_file(database_path) != identity:
             raise TrackersRouteUnavailable("Tracker database changed during read")
         result: list[dict[str, object]] = []
+        seen_positions = set()
         for row in rows:
+            position = row["position"]
+            if position is not None and type(position) is not int:
+                raise TrackersRouteUnavailable("Tracker position is invalid")
+            if position in seen_positions:
+                raise TrackersRouteUnavailable("Tracker ordering is ambiguous")
+            seen_positions.add(position)
             tracker: dict[str, object] = {
                 "id": _id(row["id"]),
                 "name": _text(row["name"], required=True),
@@ -113,6 +120,39 @@ def tracker_scalars(database_path: Path) -> list[dict[str, object]]:
         RuntimeError,
     ) as exc:
         raise TrackersRouteUnavailable("Tracker database is unavailable") from exc
+
+
+def trackers_json(database_path: Path) -> bytes:
+    """Render the complete core tracker API document without a Rails body."""
+    trackers = []
+    for scalar in tracker_scalars(database_path):
+        tracker = {"id": scalar["id"], "name": scalar["name"]}
+        if "default_status" in scalar:
+            tracker["default_status"] = scalar["default_status"]
+        tracker["description"] = scalar["description"]
+        tracker["enabled_standard_fields"] = scalar["enabled_standard_fields"]
+        trackers.append(tracker)
+    try:
+        serialized = json.dumps(
+            {"trackers": trackers},
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+        for character, escape in (
+            ("&", "\\u0026"),
+            ("<", "\\u003c"),
+            (">", "\\u003e"),
+            ("\u2028", "\\u2028"),
+            ("\u2029", "\\u2029"),
+        ):
+            serialized = serialized.replace(character, escape)
+        body = serialized.encode("utf-8")
+    except (ValueError, UnicodeError, RecursionError, TypeError, OverflowError) as exc:
+        raise TrackersRouteUnavailable("Python tracker JSON is unavailable") from exc
+    if len(body) > MAX_TRACKERS_JSON_BYTES:
+        raise TrackersRouteUnavailable("Python tracker JSON exceeds the limit")
+    return body
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:

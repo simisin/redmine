@@ -1,6 +1,6 @@
 # Opt-in Python front controller
 
-The Python ASGI front controller forwards existing Redmine HTTP and WebSocket traffic to Rails over a private Unix socket. A separately gated SQLite-only pilot can own the complete `GET /issue_statuses.json` response. Authentication, sessions, CSRF, authorization, database writes, and unchanged Ruby plugins still execute in Rails. This is a migration entry point, not a completed Python rewrite.
+The Python ASGI front controller forwards existing Redmine HTTP and WebSocket traffic to Rails over a private Unix socket. Separately gated SQLite-only pilots can own the complete `GET /issue_statuses.json` and `GET /trackers.json` responses. Authentication, sessions, CSRF, authorization, database writes, and unchanged Ruby plugins still execute in Rails. This is a migration entry point, not a completed Python rewrite.
 
 ## Run in a disposable environment first
 
@@ -72,6 +72,16 @@ Only an empty-body `GET /trackers.json` with no query is eligible. Rails handles
 The Rails SQLite differential test uses committed disposable fixtures and verifies ordinary and modified tracker lists, anonymous and API-key success, optional-login invalid-key behavior, and required-login denial. The Python process receives only the test database path and the authorized Rails body. Installed-plugin and deployment-specific compatibility remain unverified.
 
 Maintainer rule for tracker candidates: keep `CORE_FIELDS` aligned with `Tracker::CORE_FIELDS`, cap rows and text before materialization, bind collection readers without a placeholder record ID, preserve extension fields, and require complete byte equality after Rails authorization. Recheck real Rails responses whenever tracker serialization, default status behavior, or login policy changes.
+
+### Opt-in Python ownership pilot for tracker JSON
+
+Set `REDMINE_PYTHON_FRONT_TRACKERS_OWNER=1`, keep `REDMINE_PYTHON_FRONT_TRACKERS_SQLITE_DB` set to the guarded live SQLite file, and supply the same randomly generated 32 to 128 character URL-safe `REDMINE_PYTHON_FRONT_TRACKERS_OWNER_TOKEN` to both the Python front controller and the private Rails process. Use a token distinct from the issue-status owner token and store it only in private process configuration. Owner mode checks the canonical database file and WAL sidecars at startup. If they are absent or unsafe, startup fails closed. Unset owner mode and restart Python to return to the Rails-first tracker candidate.
+
+Only an empty-body, no-query `GET /trackers.json` without conditional or range headers is eligible. Python removes any client-supplied preflight marker, then sends its own marker to the owner-only Puma Unix socket. Rails runs the original `TrackersController#index` authentication and authorization callbacks. A valid token with no registered plugins and no initialized plugin directories yields a marked 204 before Rails reads trackers or renders JSON. Python then reads at most 256 ordered trackers from guarded SQLite and independently renders the complete core JSON. It reproduces the Rails template's property order (`id`, `name`, optional `default_status`, `description`, `enabled_standard_fields`) and JSON escaping. The `trackers_owned_responses` counter increments only after delivery. Python discards the 204 entity, framing, cache, and validator headers, sets the exact JSON length and content type, and disables caching.
+
+Rails handles denied requests and requests with an installed plugin, including a plugin directory that does not register. A missing or invalid approval marker, database failure, ambiguous tracker positions, deadline miss, or unsupported response header causes a retry through the normal Rails GET without the private marker. HTML, XML, writes, queries, and requests with conditional or range headers stay with Rails. This SQLite-only pilot still relies on Rails for authentication and plugin behavior; it does not certify PostgreSQL, MySQL, installed plugin compatibility, or complete tracker route ownership. The independent serializer has a byte-for-byte differential test against real Rails responses.
+
+Maintainer rule for tracker ownership: keep the preflight after Rails authentication and authorization, require both plugin checks, and retain exact path and request eligibility gates. Recheck the independent serializer's property order, escaping, and response bytes against real Rails whenever the API template or `Tracker::CORE_FIELDS` changes. Never forward client-supplied private markers or reuse the issue-status owner token.
 
 ## Opt-in Python issue priority list response
 
