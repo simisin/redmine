@@ -53,6 +53,8 @@ class DocumentsController < ApplicationController
         render :layout => false if request.xhr?
       end
       format.api do
+        return if python_documents_preflight?
+
         @offset, @limit = api_offset_and_limit
         scope = @project.documents
         @document_count = scope.count
@@ -151,6 +153,24 @@ class DocumentsController < ApplicationController
   end
 
   private
+
+  def python_documents_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_DOCUMENTS_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Documents-Preflight']
+    return false unless @project && @project.id.to_s == params[:project_id]
+    return false unless request.get? && request.path == "/projects/#{@project.id}/documents.json"
+    return false unless request.query_string.empty? && request.headers['X-Redmine-Nometa'].nil?
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker
+
+    plugin_directories = Redmine::PluginLoader.directories
+    return false unless plugin_directories.is_a?(Array) && plugin_directories.empty?
+    return false unless Redmine::Plugin.registered_plugins.empty?
+    return false if DocumentCustomField.exists?
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+
+    head :no_content, 'X-Redmine-Python-Documents-Preflight' => 'approved'
+    true
+  end
 
   def validate_api_document_payload
     return unless api_request?

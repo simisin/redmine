@@ -22,6 +22,7 @@ from websockets.exceptions import ConnectionClosed
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from python_front_controller import (
+    DOCUMENTS_PREFLIGHT_HEADER,
     ISSUE_CATEGORIES_PREFLIGHT_HEADER,
     ISSUE_PRIORITIES_PREFLIGHT_HEADER,
     TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER,
@@ -36,6 +37,7 @@ from python_front_controller import (
     valid_public_host,
 )
 from python_issue_categories_route import issue_categories_json
+from python_documents_route import documents_json
 from python_issue_route import issue_json_with_oracle, issue_scalars
 from python_issue_priorities_route import issue_priorities_json, issue_priorities_json_with_oracle
 from python_time_entry_activities_route import (
@@ -2933,6 +2935,201 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 issue_status_database=database_path, issue_status_owner_mode=True,
                 issue_status_owner_token=token,
             )
+
+    def prepare_documents_owner(self):
+        database_path = Path(self.directory.name) / "documents.sqlite3"
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT)")
+            database.execute("CREATE TABLE custom_fields (id INTEGER PRIMARY KEY, type TEXT)")
+            database.execute(
+                "CREATE TABLE enumerations (id INTEGER PRIMARY KEY, type TEXT, name TEXT)"
+            )
+            database.execute(
+                "CREATE TABLE documents (id INTEGER PRIMARY KEY, project_id INTEGER, "
+                "category_id INTEGER, title TEXT, description TEXT, created_on TEXT)"
+            )
+            database.execute(
+                "CREATE TABLE attachments (id INTEGER PRIMARY KEY, container_type TEXT, "
+                "container_id INTEGER, created_on TEXT)"
+            )
+            database.execute("INSERT INTO projects VALUES (2, 'Project Two')")
+            database.execute("INSERT INTO enumerations VALUES (1, 'DocumentCategory', 'Manual')")
+            database.execute(
+                "INSERT INTO documents VALUES "
+                "(7, 2, 1, 'Document', 'Description', '2024-01-01 00:00:00')"
+            )
+        original = b'{"documents":[{"id":7}],"total_count":1,"offset":0,"limit":25}'
+        self.backend.response_status = 200
+        self.backend.response_headers = [(b"content-type", b"application/json")]
+        self.backend.response_chunks = [original]
+        token = b"synthetic-documents-token-with-no-production-use"
+        front = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test",
+            documents_database=database_path,
+            documents_owner_mode=True,
+            documents_owner_token=token,
+        )
+        return database_path, original, token, front
+
+    async def test_documents_owner_uses_project_path_and_rails_preflight(self):
+        database_path, _, token, front = self.prepare_documents_owner()
+        self.backend.response_status = 204
+        self.backend.response_headers = [
+            (DOCUMENTS_PREFLIGHT_HEADER, b"approved"),
+            (b"content-type", b"text/plain"),
+            (b"etag", b'"preflight"'),
+            (b"cache-control", b"public"),
+            (b"set-cookie", b"session=rails; Secure; HttpOnly"),
+        ]
+        self.backend.response_chunks = [b""]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/2/documents.json",
+            query=b"", chunks=[b""], headers=[
+                (b"host", b"redmine.example.test"),
+                (DOCUMENTS_PREFLIGHT_HEADER, b"forged"),
+            ],
+        )
+        expected = documents_json(database_path, 2)
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.documents_owned_responses)
+        sent = self.backend.requests[-1]["headers"]
+        self.assertEqual(
+            [(DOCUMENTS_PREFLIGHT_HEADER, token)],
+            [(name, value) for name, value in sent if name == DOCUMENTS_PREFLIGHT_HEADER],
+        )
+        headers = output[0]["headers"]
+        self.assertIn((b"content-type", b"application/json; charset=utf-8"), headers)
+        self.assertIn((b"content-length", str(len(expected)).encode()), headers)
+        self.assertIn((b"cache-control", b"no-store"), headers)
+        self.assertIn((b"set-cookie", b"session=rails; Secure; HttpOnly"), headers)
+        for name in (DOCUMENTS_PREFLIGHT_HEADER, b"etag"):
+            self.assertNotIn(name, [header[0] for header in headers])
+
+    async def test_documents_owner_denial_and_custom_field_fallback(self):
+        database_path, original, _, front = self.prepare_documents_owner()
+        self.backend.response_status = 403
+        self.backend.response_headers = [(b"content-length", b"6")]
+        self.backend.response_chunks = [b"denied"]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/2/documents.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(403, output[0]["status"])
+        self.assertEqual(b"denied", b"".join(item.get("body", b"") for item in output[1:]))
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("INSERT INTO custom_fields VALUES (1, 'DocumentCustomField')")
+        self.backend.scripted_responses = [
+            (204, [(DOCUMENTS_PREFLIGHT_HEADER, b"approved")], [b""]),
+            (200, [(b"content-type", b"application/json")], [original]),
+        ]
+        self.backend.requests.clear()
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/2/documents.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(original, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertNotIn(
+            DOCUMENTS_PREFLIGHT_HEADER,
+            [name for name, _ in self.backend.requests[-1]["headers"]],
+        )
+        self.assertEqual(0, front.documents_owned_responses)
+
+    async def test_documents_owner_retries_after_invalid_approval(self):
+        _, original, _, front = self.prepare_documents_owner()
+        self.backend.scripted_responses = [
+            (204, [(DOCUMENTS_PREFLIGHT_HEADER, b"rejected")], [b""]),
+            (200, [(b"content-type", b"application/json")], [original]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/2/documents.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(original, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertNotIn(
+            DOCUMENTS_PREFLIGHT_HEADER,
+            [name for name, _ in self.backend.requests[-1]["headers"]],
+        )
+        self.assertEqual(0, front.documents_owned_responses)
+
+    async def test_documents_owner_respects_configured_response_limit(self):
+        database_path, original, token, _ = self.prepare_documents_owner()
+        self.assertGreater(len(documents_json(database_path, 2)), len(original))
+        front = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test",
+            limits=ProxyLimits(response_bytes=len(original)),
+            documents_database=database_path,
+            documents_owner_mode=True,
+            documents_owner_token=token,
+        )
+        self.backend.scripted_responses = [
+            (204, [(DOCUMENTS_PREFLIGHT_HEADER, b"approved")], [b""]),
+            (200, [(b"content-type", b"application/json")], [original]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/2/documents.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(original, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertNotIn(
+            DOCUMENTS_PREFLIGHT_HEADER,
+            [name for name, _ in self.backend.requests[-1]["headers"]],
+        )
+        self.assertEqual(0, front.documents_owned_responses)
+
+    async def test_documents_owner_rejects_ineligible_paths_and_headers(self):
+        _, original, _, front = self.prepare_documents_owner()
+        for method, path, query, chunks, extra in (
+            ("GET", b"/projects/02/documents.json", b"", [b""], []),
+            ("GET", b"/projects/0/documents.json", b"", [b""], []),
+            ("GET", b"/projects/9223372036854775808/documents.json", b"", [b""], []),
+            ("GET", b"/projects/2/documents.xml", b"", [b""], []),
+            ("POST", b"/projects/2/documents.json", b"", [b""], []),
+            ("GET", b"/projects/2/documents.json", b"limit=1", [b""], []),
+            ("GET", b"/projects/2/documents.json", b"", [b"body"], []),
+            ("GET", b"/projects/2/documents.json", b"", [b""], [(b"range", b"bytes=0-1")]),
+            ("GET", b"/projects/2/documents.json", b"", [b""], [(b"x-redmine-nometa", b"1")]),
+        ):
+            with self.subTest(method=method, path=path, query=query, extra=extra):
+                output = await self.request(
+                    front=front, method=method, path=path, query=query,
+                    chunks=chunks, headers=[(b"host", b"redmine.example.test"), *extra],
+                )
+                self.assertEqual(original, b"".join(item.get("body", b"") for item in output[1:]))
+                self.assertNotIn(
+                    DOCUMENTS_PREFLIGHT_HEADER,
+                    [name for name, _ in self.backend.requests[-1]["headers"]],
+                )
+        self.assertEqual(0, front.documents_owned_responses)
+
+    def test_documents_owner_requires_distinct_token_and_safe_database(self):
+        database_path, _, token, _ = self.prepare_documents_owner()
+        with self.assertRaisesRegex(ValueError, "Owner route tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path,
+                public_host="redmine.example.test",
+                issue_categories_database=database_path,
+                issue_categories_owner_mode=True,
+                issue_categories_owner_token=token,
+                documents_database=database_path,
+                documents_owner_mode=True,
+                documents_owner_token=token,
+            )
+        with self.assertRaisesRegex(ValueError, "owner database is invalid"):
+            PythonFrontController(
+                puma_socket=self.socket_path,
+                public_host="redmine.example.test",
+                documents_database=Path(self.directory.name) / "missing.sqlite3",
+                documents_owner_mode=True,
+                documents_owner_token=token,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
