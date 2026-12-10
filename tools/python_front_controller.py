@@ -37,6 +37,12 @@ from python_issue_priorities_route import (
     issue_priorities_json,
     issue_priorities_json_with_oracle,
 )
+from python_document_categories_route import (
+    MAX_DOCUMENT_CATEGORIES_JSON_BYTES,
+    DocumentCategoriesRouteUnavailable,
+    document_categories_json,
+    document_categories_json_with_oracle,
+)
 from python_issue_status_route import (
     MAX_ISSUE_STATUS_JSON_BYTES,
     IssueStatusRouteUnavailable,
@@ -79,11 +85,14 @@ TIME_ENTRY_ACTIVITIES_JSON_PATH = b"/enumerations/time_entry_activities.json"
 TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER = (
     b"x-redmine-python-time-entry-activities-preflight"
 )
+DOCUMENT_CATEGORIES_JSON_PATH = b"/enumerations/document_categories.json"
+DOCUMENT_CATEGORIES_PREFLIGHT_HEADER = b"x-redmine-python-document-categories-preflight"
 OWNER_PREFLIGHT_HEADERS = {
     ISSUE_STATUS_PREFLIGHT_HEADER,
     TRACKERS_PREFLIGHT_HEADER,
     ISSUE_PRIORITIES_PREFLIGHT_HEADER,
     TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER,
+    DOCUMENT_CATEGORIES_PREFLIGHT_HEADER,
 }
 OWNER_TOKEN = re.compile(rb"\A[A-Za-z0-9_-]{32,128}\Z")
 OWNER_UNSUPPORTED_REQUEST_HEADERS = {
@@ -257,6 +266,9 @@ class PythonFrontController:
         time_entry_activities_database: Path | None = None,
         time_entry_activities_owner_mode: bool = False,
         time_entry_activities_owner_token: bytes | None = None,
+        document_categories_database: Path | None = None,
+        document_categories_owner_mode: bool = False,
+        document_categories_owner_token: bytes | None = None,
     ) -> None:
         if not puma_socket.is_absolute():
             raise ValueError("Puma socket path must be absolute")
@@ -277,6 +289,11 @@ class PythonFrontController:
             and not time_entry_activities_database.is_absolute()
         ):
             raise ValueError("Time entry activities SQLite database path must be absolute")
+        if (
+            document_categories_database is not None
+            and not document_categories_database.is_absolute()
+        ):
+            raise ValueError("Document categories SQLite database path must be absolute")
         if type(issue_status_owner_mode) is not bool:
             raise ValueError("Issue status owner mode is invalid")
         if issue_status_owner_mode and (
@@ -309,12 +326,21 @@ class PythonFrontController:
             or not OWNER_TOKEN.fullmatch(time_entry_activities_owner_token)
         ):
             raise ValueError("Time entry activities owner configuration is invalid")
+        if type(document_categories_owner_mode) is not bool:
+            raise ValueError("Document categories owner mode is invalid")
+        if document_categories_owner_mode and (
+            document_categories_database is None
+            or not isinstance(document_categories_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(document_categories_owner_token)
+        ):
+            raise ValueError("Document categories owner configuration is invalid")
         owner_tokens = [
             token for enabled, token in (
                 (issue_status_owner_mode, issue_status_owner_token),
                 (trackers_owner_mode, trackers_owner_token),
                 (issue_priorities_owner_mode, issue_priorities_owner_token),
                 (time_entry_activities_owner_mode, time_entry_activities_owner_token),
+                (document_categories_owner_mode, document_categories_owner_token),
             ) if enabled
         ]
         if len(set(owner_tokens)) != len(owner_tokens):
@@ -339,6 +365,11 @@ class PythonFrontController:
                 _sqlite_file(time_entry_activities_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Time entry activities owner database is invalid") from exc
+        if document_categories_owner_mode:
+            try:
+                _sqlite_file(document_categories_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Document categories owner database is invalid") from exc
         self.puma_socket = puma_socket
         self.public_host = public_host.lower().encode("ascii")
         self.limits = limits or ProxyLimits()
@@ -360,6 +391,11 @@ class PythonFrontController:
         self.time_entry_activities_owner_mode = time_entry_activities_owner_mode
         self.time_entry_activities_owner_token = (
             time_entry_activities_owner_token if time_entry_activities_owner_mode else None
+        )
+        self.document_categories_database = document_categories_database
+        self.document_categories_owner_mode = document_categories_owner_mode
+        self.document_categories_owner_token = (
+            document_categories_owner_token if document_categories_owner_mode else None
         )
         self._owned_json_routes = {}
         if issue_status_owner_mode:
@@ -384,6 +420,12 @@ class PythonFrontController:
                 time_entry_activities_owner_token, time_entry_activities_database,
                 time_entry_activities_json,
             )
+        if document_categories_owner_mode:
+            self._owned_json_routes[DOCUMENT_CATEGORIES_JSON_PATH] = OwnedJSONRoute(
+                "document_categories", DOCUMENT_CATEGORIES_PREFLIGHT_HEADER,
+                document_categories_owner_token, document_categories_database,
+                document_categories_json,
+            )
         self.project_promotions = 0
         self.issue_promotions = 0
         self.issue_status_promotions = 0
@@ -394,6 +436,8 @@ class PythonFrontController:
         self.issue_priorities_owned_responses = 0
         self.time_entry_activities_promotions = 0
         self.time_entry_activities_owned_responses = 0
+        self.document_categories_promotions = 0
+        self.document_categories_owned_responses = 0
         self._http_slots = asyncio.Semaphore(self.limits.http_connections)
         self._websocket_slots = asyncio.Semaphore(self.limits.websocket_connections)
 
@@ -782,6 +826,7 @@ class PythonFrontController:
                                         TrackersRouteUnavailable,
                                         IssuePrioritiesRouteUnavailable,
                                         TimeEntryActivitiesRouteUnavailable,
+                                        DocumentCategoriesRouteUnavailable,
                                         TimeoutError,
                                     ):
                                         pass
@@ -812,6 +857,8 @@ class PythonFrontController:
                                         self.issue_priorities_owned_responses += 1
                                     elif owner_route.kind == "time_entry_activities":
                                         self.time_entry_activities_owned_responses += 1
+                                    elif owner_route.kind == "document_categories":
+                                        self.document_categories_owned_responses += 1
                                     return
                             await response.aclose()
                             response = await client.send(
@@ -875,6 +922,7 @@ class PythonFrontController:
                                         TrackersRouteUnavailable,
                                         IssuePrioritiesRouteUnavailable,
                                         TimeEntryActivitiesRouteUnavailable,
+                                        DocumentCategoriesRouteUnavailable,
                                         TimeoutError,
                                     ):
                                         pass
@@ -932,6 +980,8 @@ class PythonFrontController:
                             self.issue_priorities_promotions += 1
                         elif promoted_kind == "time_entry_activities":
                             self.time_entry_activities_promotions += 1
+                        elif promoted_kind == "document_categories":
+                            self.document_categories_promotions += 1
                     finally:
                         await response.aclose()
         except ProxyClientError as exc:
@@ -1024,6 +1074,19 @@ class PythonFrontController:
                 partial(
                     time_entry_activities_json_with_oracle,
                     self.time_entry_activities_database,
+                ),
+            )
+        if (
+            candidate is None
+            and self.document_categories_database is not None
+            and target == DOCUMENT_CATEGORIES_JSON_PATH
+        ):
+            candidate = JSONCandidate(
+                "document_categories",
+                MAX_DOCUMENT_CATEGORIES_JSON_BYTES,
+                partial(
+                    document_categories_json_with_oracle,
+                    self.document_categories_database,
                 ),
             )
         if candidate is None:
@@ -1322,6 +1385,14 @@ def main() -> None:
     time_entry_activities_owner_token = os.environ.get(
         "REDMINE_PYTHON_FRONT_TIME_ENTRY_ACTIVITIES_OWNER_TOKEN"
     )
+    document_categories_owner_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_OWNER", "0"
+    )
+    if document_categories_owner_mode not in {"0", "1"}:
+        raise ValueError("Document categories owner mode is invalid")
+    document_categories_owner_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_OWNER_TOKEN"
+    )
     application = PythonFrontController(
         puma_socket=puma_socket,
         public_host=public_host,
@@ -1377,6 +1448,17 @@ def main() -> None:
         time_entry_activities_owner_token=(
             time_entry_activities_owner_token.encode("ascii")
             if time_entry_activities_owner_mode == "1" and time_entry_activities_owner_token
+            else None
+        ),
+        document_categories_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_SQLITE_DB")
+            else None
+        ),
+        document_categories_owner_mode=document_categories_owner_mode == "1",
+        document_categories_owner_token=(
+            document_categories_owner_token.encode("ascii")
+            if document_categories_owner_mode == "1" and document_categories_owner_token
             else None
         ),
     )

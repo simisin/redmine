@@ -37,6 +37,7 @@ class EnumerationsController < ApplicationController
         if @klass
           return if python_issue_priorities_preflight?
           return if python_time_entry_activities_preflight?
+          return if python_document_categories_preflight?
 
           @enumerations = @klass.shared.sorted.to_a
         else
@@ -125,6 +126,23 @@ class EnumerationsController < ApplicationController
     return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
 
     head :no_content, 'X-Redmine-Python-Time-Entry-Activities-Preflight' => 'approved'
+    true
+  end
+
+  def python_document_categories_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Document-Categories-Preflight']
+    return false unless @klass == DocumentCategory
+    return false unless request.get? && request.path == '/enumerations/document_categories.json' && request.query_string.empty?
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker
+
+    plugin_directories = Redmine::PluginLoader.directories
+    return false unless plugin_directories.is_a?(Array) && plugin_directories.empty?
+    return false unless Redmine::Plugin.registered_plugins.empty?
+    return false if DocumentCategoryCustomField.exists?
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+
+    head :no_content, 'X-Redmine-Python-Document-Categories-Preflight' => 'approved'
     true
   end
 
