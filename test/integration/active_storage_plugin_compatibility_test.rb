@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative '../test_helper'
+require 'active_support/configuration_file'
 require 'stringio'
 require 'tmpdir'
 
@@ -46,6 +47,35 @@ class ActiveStoragePluginCompatibilityTest < ActionDispatch::IntegrationTest
 end
 
 class ActiveStorageDiskRootTest < ActiveSupport::TestCase
+  def test_storage_configuration_preserves_hash_in_paths
+    assert_storage_configuration_paths(
+      local_root: '/srv/redmine # archive/files/active_storage',
+      checkout_root: '/srv/redmine # checkout'
+    )
+  end
+
+  def test_storage_configuration_preserves_newlines_in_paths
+    assert_storage_configuration_paths(
+      local_root: "/srv/redmine\narchive/files/active_storage",
+      checkout_root: "/srv/redmine\ncheckout"
+    )
+  end
+
+  def test_storage_configuration_preserves_backslashes_in_paths
+    assert_storage_configuration_paths(
+      local_root: 'C:\\Redmine # archive\\files\\active_storage',
+      checkout_root: 'C:\\Redmine # checkout'
+    )
+  end
+
+  def test_storage_configuration_keeps_inactive_local_service_null
+    Redmine::ActiveStorageDiskRoot.stubs(:local_service_root).returns(nil)
+
+    configuration = ActiveSupport::ConfigurationFile.parse(Rails.root.join('config/storage.yml'))
+
+    assert_nil configuration.dig('local', 'root')
+  end
+
   def test_creates_owner_only_root_outside_public_directory
     with_storage_directories do |root, files, public_dir|
       disk_root = Redmine::ActiveStorageDiskRoot.prepare!(files_root: files, public_root: public_dir)
@@ -134,6 +164,18 @@ class ActiveStorageDiskRootTest < ActiveSupport::TestCase
   end
 
   private
+
+  def assert_storage_configuration_paths(local_root:, checkout_root:)
+    configuration_file = Rails.root.join('config/storage.yml')
+    Redmine::ActiveStorageDiskRoot.stubs(:local_service_root).returns(Pathname.new(local_root))
+    Rails.stubs(:root).returns(Pathname.new(checkout_root))
+
+    configuration = ActiveSupport::ConfigurationFile.parse(configuration_file)
+
+    assert_equal local_root, configuration.dig('local', 'root')
+    assert_equal Pathname.new(checkout_root).join('tmp', 'storage').to_s,
+                 configuration.dig('test', 'root')
+  end
 
   def with_storage_directories(create_files: true)
     Dir.mktmpdir('redmine-active-storage-', Rails.root.join('tmp')) do |directory|
