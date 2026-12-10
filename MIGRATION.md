@@ -106,6 +106,25 @@ result.
 python3 tools/git_host_change_request_discover.py --config /private/redmine-git-readback/binding.json --connection-id 41 --pages 2 --fetch
 ```
 
+To audit terminal requests, select one state explicitly. Each invocation reads
+only the first provider-filtered page, with at most ten listed requests and ten
+fixed-host detail GETs. GitHub's closed list also contains merged requests; the
+detail read selects only the requested state. Terminal modes do not support
+`--pages 2`.
+
+```sh
+python3 tools/git_host_change_request_discover.py --config /private/redmine-git-readback/binding.json --connection-id 41 --state closed --fetch
+python3 tools/git_host_change_request_discover.py --config /private/redmine-git-readback/binding.json --connection-id 41 --state merged --fetch
+```
+
+The `first_provider_filter_page_only` coverage label describes this limited
+read. `requested_state` records the selected state; `listed_terminal` counts
+entries on that provider page, while `verified_closed` or `verified_merged`
+counts entries confirmed by detail reads. `possible_missing_event_numbers`
+contains bounded journal-presence audit candidates. The result is read-only
+and non-authoritative: it neither inventories later pages nor establishes
+complete Git-host synchronization.
+
 Maintainer rule for discovery: preserve the default first-page output and
 coverage label. Keep all page and offset URL parameters fixed and the two-page
 budget explicit. Treat list entries only as candidate numbers; reject
@@ -139,6 +158,50 @@ batch bridge responses limited to number, state, observation status, and
 event time. Require an explicit operator invocation, read-only API token,
 fixed-host GET, and bounded serial calls. A later persistent sync design
 requires an independent freshness, authorization, and idempotence contract.
+
+An operator can persist one bounded page of journal-known provider states with
+`git_host_change_request_snapshot.py`. It uses the same owner-only binding and
+read-only token files, verifies the active repository binding, reads at most ten
+fixed provider detail URLs, and rechecks the exact journal page before one
+transaction writes a run header and zero to ten child snapshots. This is a
+point-in-time observation, not an authoritative current state or a signed
+delivery. It does not change issues, changesets, or journal events. It does not
+find unknown requests, follow provider pagination links, run on a schedule, or
+repair missing webhooks.
+
+```sh
+python3 tools/git_host_change_request_snapshot.py --config /private/redmine-git-readback/binding.json --connection-id 41 --after-number 0 --run-id 12345678-1234-4234-8234-123456789abc --fetch --persist
+```
+
+Use a new lower-case UUIDv4 run ID for every fresh poll, including a later
+page. Start at cursor zero and use `next_after_number` only when `has_more` is
+true. Reuse the same run ID and cursor only after an interrupted invocation:
+if that run committed, the command returns its original stored receipt with
+`replayed: true` without reading the token or contacting the provider. A replay
+does not detect a later provider change. If the current locked database binding,
+saved operator binding fingerprint, or cursor differs, the command refuses the
+retry. An empty page commits a header
+too, so its run ID cannot be silently reused for another cursor.
+
+The header stores connection and repository IDs, the cursor, run ID, binding
+fingerprint, page digest, count, and recording time. Child rows store only the
+request number, normalized provider state, fetch time, journal observation
+status/state/time, and state comparison. No API token, raw response, title, URL,
+or webhook body is stored. A `different` result is a possible missed state
+transition that still needs operator investigation; `indeterminate` does not
+imply agreement. The command is local operator-only and takes one owner-only
+per-connection lock. It has a 300-second pass deadline, at most ten serial
+20-second GETs, and no automatic retry. Its lock is a single-host control;
+multi-host operation requires a separate lease design. Each connection is
+limited to 100,000 run headers and 100,000 child rows, then new writes refuse
+until an independently approved retention policy exists.
+
+The operator binding is loaded under the local connection lock and read again
+immediately before persistence or replay output. A changed binding, including
+its repository path, Azure project ID, or token-file path, refuses the pass.
+Configuration updates must coordinate on the same lock or wait for the pass
+to finish: an uncoordinated edit after the final check cannot be excluded by
+this single-process control.
 
 Engineering rule for subsequent reconciliation work: preserve `authoritative: false` until each provider has an authenticated readback and a defined stale-result policy. Test delayed signed deliveries, equal-time disagreements, and semantically identical snapshots with distinct signed bodies and delivery IDs; some providers deduplicate byte-identical bodies despite different event headers. Keep the observation endpoint read-only and within the existing direct-TLS gateway and project permission boundary.
 
