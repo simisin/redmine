@@ -39,7 +39,9 @@ def _boolean(value: object) -> bool:
     return bool(value)
 
 
-def issue_priority_scalars(database_path: Path) -> list[dict[str, object]]:
+def issue_priority_scalars(
+    database_path: Path, *, require_no_custom_fields: bool = False
+) -> list[dict[str, object]]:
     """Read shared priorities, including inactive rows, from guarded SQLite."""
     try:
         identity = _sqlite_file(database_path)
@@ -55,8 +57,16 @@ def issue_priority_scalars(database_path: Path) -> list[dict[str, object]]:
                 raise IssuePrioritiesRouteUnavailable(
                     "Issue priority database journal mode is unsupported"
                 )
+            database.execute("BEGIN")
+            if require_no_custom_fields and database.execute(
+                "SELECT 1 FROM custom_fields WHERE type = ? LIMIT 1",
+                ("IssuePriorityCustomField",),
+            ).fetchone():
+                raise IssuePrioritiesRouteUnavailable(
+                    "Issue priority custom fields require Rails"
+                )
             rows = database.execute(
-                "SELECT id, substr(name, 1, ?) AS name, is_default, active "
+                "SELECT id, position, substr(name, 1, ?) AS name, is_default, active "
                 "FROM enumerations WHERE type = ? AND project_id IS NULL "
                 "ORDER BY position LIMIT ?",
                 (MAX_NAME_CHARACTERS, "IssuePriority", MAX_PRIORITIES + 1),
@@ -66,10 +76,18 @@ def issue_priority_scalars(database_path: Path) -> list[dict[str, object]]:
         if _sqlite_file(database_path) != identity:
             raise IssuePrioritiesRouteUnavailable("Issue priority database changed during read")
         result: list[dict[str, object]] = []
+        seen_positions: set[int | None] = set()
         for row in rows:
             identifier = row["id"]
             if type(identifier) is not int or not 0 < identifier <= 2**63 - 1:
                 raise IssuePrioritiesRouteUnavailable("Issue priority ID is invalid")
+            if require_no_custom_fields:
+                position = row["position"]
+                if position is not None and type(position) is not int:
+                    raise IssuePrioritiesRouteUnavailable("Issue priority position is invalid")
+                if position in seen_positions:
+                    raise IssuePrioritiesRouteUnavailable("Issue priority ordering is ambiguous")
+                seen_positions.add(position)
             result.append(
                 {
                     "id": identifier,
@@ -88,6 +106,36 @@ def issue_priority_scalars(database_path: Path) -> list[dict[str, object]]:
         RuntimeError,
     ) as exc:
         raise IssuePrioritiesRouteUnavailable("Issue priority database is unavailable") from exc
+
+
+def issue_priorities_json(database_path: Path) -> bytes:
+    """Render the core priority API body without a Rails JSON oracle."""
+    try:
+        priorities = issue_priority_scalars(
+            database_path, require_no_custom_fields=True
+        )
+        serialized = json.dumps(
+            {"issue_priorities": priorities},
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+        for character, escape in (
+            ("&", "\\u0026"),
+            ("<", "\\u003c"),
+            (">", "\\u003e"),
+            ("\u2028", "\\u2028"),
+            ("\u2029", "\\u2029"),
+        ):
+            serialized = serialized.replace(character, escape)
+        body = serialized.encode("utf-8")
+    except IssuePrioritiesRouteUnavailable:
+        raise
+    except (ValueError, UnicodeError, RecursionError, TypeError, OverflowError) as exc:
+        raise IssuePrioritiesRouteUnavailable("Python issue priority JSON is unavailable") from exc
+    if len(body) > MAX_ISSUE_PRIORITIES_JSON_BYTES:
+        raise IssuePrioritiesRouteUnavailable("Python issue priority JSON exceeds the limit")
+    return body
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:

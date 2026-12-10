@@ -34,6 +34,7 @@ from python_issue_route import (
 from python_issue_priorities_route import (
     MAX_ISSUE_PRIORITIES_JSON_BYTES,
     IssuePrioritiesRouteUnavailable,
+    issue_priorities_json,
     issue_priorities_json_with_oracle,
 )
 from python_issue_status_route import (
@@ -66,7 +67,13 @@ ISSUE_STATUS_PREFLIGHT_HEADER = b"x-redmine-python-issue-status-preflight"
 ISSUE_STATUS_PREFLIGHT_APPROVED = b"approved"
 TRACKERS_JSON_PATH = b"/trackers.json"
 TRACKERS_PREFLIGHT_HEADER = b"x-redmine-python-trackers-preflight"
-OWNER_PREFLIGHT_HEADERS = {ISSUE_STATUS_PREFLIGHT_HEADER, TRACKERS_PREFLIGHT_HEADER}
+ISSUE_PRIORITIES_JSON_PATH = b"/enumerations/issue_priorities.json"
+ISSUE_PRIORITIES_PREFLIGHT_HEADER = b"x-redmine-python-issue-priorities-preflight"
+OWNER_PREFLIGHT_HEADERS = {
+    ISSUE_STATUS_PREFLIGHT_HEADER,
+    TRACKERS_PREFLIGHT_HEADER,
+    ISSUE_PRIORITIES_PREFLIGHT_HEADER,
+}
 OWNER_TOKEN = re.compile(rb"\A[A-Za-z0-9_-]{32,128}\Z")
 OWNER_UNSUPPORTED_REQUEST_HEADERS = {
     b"if-match",
@@ -93,7 +100,6 @@ OWNER_REPLACED_HEADERS = {
     b"surrogate-control",
     b"surrogate-key",
 }
-ISSUE_PRIORITIES_JSON_PATH = b"/enumerations/issue_priorities.json"
 HOP_HEADERS = {
     b"connection",
     b"proxy-connection",
@@ -235,6 +241,8 @@ class PythonFrontController:
         trackers_owner_mode: bool = False,
         trackers_owner_token: bytes | None = None,
         issue_priorities_database: Path | None = None,
+        issue_priorities_owner_mode: bool = False,
+        issue_priorities_owner_token: bytes | None = None,
     ) -> None:
         if not puma_socket.is_absolute():
             raise ValueError("Puma socket path must be absolute")
@@ -266,11 +274,22 @@ class PythonFrontController:
             or not OWNER_TOKEN.fullmatch(trackers_owner_token)
         ):
             raise ValueError("Trackers owner configuration is invalid")
-        if (
-            issue_status_owner_mode
-            and trackers_owner_mode
-            and issue_status_owner_token == trackers_owner_token
+        if type(issue_priorities_owner_mode) is not bool:
+            raise ValueError("Issue priorities owner mode is invalid")
+        if issue_priorities_owner_mode and (
+            issue_priorities_database is None
+            or not isinstance(issue_priorities_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(issue_priorities_owner_token)
         ):
+            raise ValueError("Issue priorities owner configuration is invalid")
+        owner_tokens = [
+            token for enabled, token in (
+                (issue_status_owner_mode, issue_status_owner_token),
+                (trackers_owner_mode, trackers_owner_token),
+                (issue_priorities_owner_mode, issue_priorities_owner_token),
+            ) if enabled
+        ]
+        if len(set(owner_tokens)) != len(owner_tokens):
             raise ValueError("Owner route tokens must differ")
         if issue_status_owner_mode:
             try:
@@ -282,6 +301,11 @@ class PythonFrontController:
                 _sqlite_file(trackers_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Trackers owner database is invalid") from exc
+        if issue_priorities_owner_mode:
+            try:
+                _sqlite_file(issue_priorities_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Issue priorities owner database is invalid") from exc
         self.puma_socket = puma_socket
         self.public_host = public_host.lower().encode("ascii")
         self.limits = limits or ProxyLimits()
@@ -295,6 +319,10 @@ class PythonFrontController:
         self.trackers_owner_mode = trackers_owner_mode
         self.trackers_owner_token = trackers_owner_token if trackers_owner_mode else None
         self.issue_priorities_database = issue_priorities_database
+        self.issue_priorities_owner_mode = issue_priorities_owner_mode
+        self.issue_priorities_owner_token = (
+            issue_priorities_owner_token if issue_priorities_owner_mode else None
+        )
         self._owned_json_routes = {}
         if issue_status_owner_mode:
             self._owned_json_routes[ISSUE_STATUSES_JSON_PATH] = OwnedJSONRoute(
@@ -306,6 +334,12 @@ class PythonFrontController:
                 "trackers", TRACKERS_PREFLIGHT_HEADER,
                 trackers_owner_token, trackers_database, trackers_json,
             )
+        if issue_priorities_owner_mode:
+            self._owned_json_routes[ISSUE_PRIORITIES_JSON_PATH] = OwnedJSONRoute(
+                "issue_priorities", ISSUE_PRIORITIES_PREFLIGHT_HEADER,
+                issue_priorities_owner_token, issue_priorities_database,
+                issue_priorities_json,
+            )
         self.project_promotions = 0
         self.issue_promotions = 0
         self.issue_status_promotions = 0
@@ -313,6 +347,7 @@ class PythonFrontController:
         self.trackers_promotions = 0
         self.trackers_owned_responses = 0
         self.issue_priorities_promotions = 0
+        self.issue_priorities_owned_responses = 0
         self._http_slots = asyncio.Semaphore(self.limits.http_connections)
         self._websocket_slots = asyncio.Semaphore(self.limits.websocket_connections)
 
@@ -699,6 +734,7 @@ class PythonFrontController:
                                     except (
                                         IssueStatusRouteUnavailable,
                                         TrackersRouteUnavailable,
+                                        IssuePrioritiesRouteUnavailable,
                                         TimeoutError,
                                     ):
                                         pass
@@ -723,8 +759,10 @@ class PythonFrontController:
                                     )
                                     if owner_route.kind == "issue_status":
                                         self.issue_status_owned_responses += 1
-                                    else:
+                                    elif owner_route.kind == "trackers":
                                         self.trackers_owned_responses += 1
+                                    elif owner_route.kind == "issue_priorities":
+                                        self.issue_priorities_owned_responses += 1
                                     return
                             await response.aclose()
                             response = await client.send(
@@ -1203,6 +1241,14 @@ def main() -> None:
     if trackers_owner_mode not in {"0", "1"}:
         raise ValueError("Trackers owner mode is invalid")
     trackers_owner_token = os.environ.get("REDMINE_PYTHON_FRONT_TRACKERS_OWNER_TOKEN")
+    issue_priorities_owner_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_OWNER", "0"
+    )
+    if issue_priorities_owner_mode not in {"0", "1"}:
+        raise ValueError("Issue priorities owner mode is invalid")
+    issue_priorities_owner_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_OWNER_TOKEN"
+    )
     application = PythonFrontController(
         puma_socket=puma_socket,
         public_host=public_host,
@@ -1241,6 +1287,12 @@ def main() -> None:
         issue_priorities_database=(
             Path(os.environ["REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_SQLITE_DB"])
             if os.environ.get("REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_SQLITE_DB")
+            else None
+        ),
+        issue_priorities_owner_mode=issue_priorities_owner_mode == "1",
+        issue_priorities_owner_token=(
+            issue_priorities_owner_token.encode("ascii")
+            if issue_priorities_owner_mode == "1" and issue_priorities_owner_token
             else None
         ),
     )

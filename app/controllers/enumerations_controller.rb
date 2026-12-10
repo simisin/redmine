@@ -35,6 +35,8 @@ class EnumerationsController < ApplicationController
       format.api do
         @klass = Enumeration.get_subclass(params[:type])
         if @klass
+          return if python_issue_priorities_preflight?
+
           @enumerations = @klass.shared.sorted.to_a
         else
           render_404
@@ -90,6 +92,23 @@ class EnumerationsController < ApplicationController
   end
 
   private
+
+  def python_issue_priorities_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Issue-Priorities-Preflight']
+    return false unless @klass == IssuePriority
+    return false unless request.get? && request.path == '/enumerations/issue_priorities.json' && request.query_string.empty?
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker
+
+    plugin_directories = Redmine::PluginLoader.directories
+    return false unless plugin_directories.is_a?(Array) && plugin_directories.empty?
+    return false unless Redmine::Plugin.registered_plugins.empty?
+    return false if IssuePriorityCustomField.exists?
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+
+    head :no_content, 'X-Redmine-Python-Issue-Priorities-Preflight' => 'approved'
+    true
+  end
 
   def build_new_enumeration
     class_name = params[:enumeration] && params[:enumeration][:type] || params[:type]
