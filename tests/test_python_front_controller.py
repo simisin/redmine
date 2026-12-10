@@ -27,6 +27,7 @@ from python_front_controller import (
     valid_public_host,
 )
 from python_issue_route import issue_json_with_oracle, issue_scalars
+from python_issue_priorities_route import issue_priorities_json_with_oracle
 from python_issue_status_route import issue_status_json_with_oracle
 from python_project_route import project_json, project_json_with_oracle
 from python_trackers_route import CORE_FIELDS, trackers_json_with_oracle
@@ -1323,6 +1324,121 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
         reader.assert_not_called()
         self.assertEqual(0, front.trackers_promotions)
+
+    def prepare_issue_priorities_route(self):
+        database_path = Path(self.directory.name) / "priorities.sqlite3"
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute(
+                "CREATE TABLE enumerations (id INTEGER PRIMARY KEY, name TEXT, "
+                "type TEXT, project_id INTEGER, position INTEGER, "
+                "is_default INTEGER, active INTEGER)"
+            )
+            database.execute(
+                "INSERT INTO enumerations VALUES (2, 'Inactive', 'IssuePriority', NULL, 1, 0, 0)"
+            )
+            database.execute(
+                "INSERT INTO enumerations VALUES (3, 'Project', 'IssuePriority', 7, 0, 0, 1)"
+            )
+        payload = {
+            "issue_priorities": [
+                {
+                    "id": 2,
+                    "name": "Inactive",
+                    "is_default": False,
+                    "active": False,
+                    "custom_fields": [{"id": 12, "value": "Kept"}],
+                }
+            ]
+        }
+        body = json.dumps(payload, separators=(",", ":")).encode()
+        self.backend.response_status = 200
+        self.backend.response_headers = [
+            (b"content-type", b"application/json; charset=utf-8"),
+            (b"content-length", str(len(body)).encode()),
+            (b"etag", b'"rails-priorities"'),
+            (b"set-cookie", b"session=rails; Secure; HttpOnly"),
+        ]
+        self.backend.response_chunks = [body[:20], body[20:]]
+        front = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test",
+            issue_priorities_database=database_path,
+        )
+        return database_path, body, front
+
+    async def test_issue_priorities_candidate_keeps_rails_custom_fields_and_headers(self):
+        database_path, body, front = self.prepare_issue_priorities_route()
+        with patch(
+            "python_front_controller.issue_priorities_json_with_oracle",
+            wraps=issue_priorities_json_with_oracle,
+        ) as reader:
+            output = await self.request(
+                front=front, method="GET", path=b"/enumerations/issue_priorities.json",
+                query=b"", chunks=[b""],
+            )
+        reader.assert_called_once_with(database_path, body)
+        self.assertEqual(1, front.issue_priorities_promotions)
+        self.assertEqual(200, output[0]["status"])
+        for header in self.backend.response_headers:
+            self.assertIn(header, output[0]["headers"])
+        self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+
+    async def test_issue_priorities_candidate_falls_back_on_changed_data_or_bytes(self):
+        database_path, body, front = self.prepare_issue_priorities_route()
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("UPDATE enumerations SET name = 'Changed' WHERE id = 2")
+        output = await self.request(
+            front=front, method="GET", path=b"/enumerations/issue_priorities.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(0, front.issue_priorities_promotions)
+
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("UPDATE enumerations SET name = 'Inactive' WHERE id = 2")
+        pretty = json.dumps(json.loads(body), indent=2).encode()
+        self.backend.response_chunks = [pretty]
+        self.backend.response_headers[1] = (b"content-length", str(len(pretty)).encode())
+        output = await self.request(
+            front=front, method="GET", path=b"/enumerations/issue_priorities.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(pretty, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(0, front.issue_priorities_promotions)
+
+    async def test_issue_priorities_candidate_skips_denied_and_ineligible_requests(self):
+        _, body, front = self.prepare_issue_priorities_route()
+        with patch(
+            "python_front_controller.issue_priorities_json_with_oracle",
+            wraps=issue_priorities_json_with_oracle,
+        ) as reader:
+            for method, path, query, chunks in (
+                ("GET", b"/enumerations/issue_priorities.json", b"key=invalid", [b""]),
+                ("GET", b"/enumerations/issue_priorities.json/", b"", [b""]),
+                ("GET", b"/enumerations/issue_priorities.xml", b"", [b""]),
+                ("POST", b"/enumerations/issue_priorities.json", b"", [b""]),
+                ("GET", b"/enumerations/issue_priorities.json", b"", [b"body"]),
+            ):
+                with self.subTest(method=method, path=path, query=query):
+                    output = await self.request(
+                        front=front, method=method, path=path, query=query, chunks=chunks,
+                    )
+                    self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+            self.backend.response_status = 401
+            output = await self.request(
+                front=front, method="GET", path=b"/enumerations/issue_priorities.json",
+                query=b"", chunks=[b""],
+            )
+            self.assertEqual(401, output[0]["status"])
+            self.backend.response_status = 200
+            self.backend.response_headers.append((b"content-encoding", b"gzip"))
+            output = await self.request(
+                front=front, method="GET", path=b"/enumerations/issue_priorities.json",
+                query=b"", chunks=[b""],
+            )
+            self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+        reader.assert_not_called()
+        self.assertEqual(0, front.issue_priorities_promotions)
 
 if __name__ == "__main__":
     unittest.main()
