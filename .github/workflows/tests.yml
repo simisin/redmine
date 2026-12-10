@@ -8,10 +8,12 @@ on:
 permissions:
   contents: read
 
+# Keep apt-backed tests on a pinned runner until Ubuntu 26.04 images
+# consistently provide Ubuntu APT sources; verify Ruby and Chrome before changing it.
 jobs:
   tests:
     name: test ${{matrix.db}} ruby-${{ matrix.ruby.series }}
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-24.04
 
     strategy:
       matrix:
@@ -77,7 +79,7 @@ jobs:
 
   system-tests:
     name: system test
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout code
