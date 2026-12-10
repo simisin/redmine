@@ -73,6 +73,29 @@ Maintainer rule for later provider API work: keep API tokens separate from webho
 python3 tools/git_host_change_request_readback.py --config /private/redmine-git-readback/binding.json --connection-id 41 --number 7 --fetch
 ```
 
+The separate operator discovery command audits at most the first ten currently
+open pull or merge requests for one bound connection. It uses the same private
+binding and token files. It first checks the active Redmine binding, then makes
+one fixed provider list GET and at most ten serial detail GETs. Every detail
+must confirm the bound repository identity and open state. A final Redmine
+read rechecks the binding and reports whether the signed event journal contains
+any event for each number. Its `possible_missing_event_numbers` are audit
+candidates only; `coverage: first_page_only` does not certify that later pages,
+closed requests, or inaccessible requests have no missed events. Journal
+presence does not establish current state. The command does not write an issue,
+repository, receipt, or synchronized state and does not follow response URLs
+or pagination links.
+
+```sh
+python3 tools/git_host_change_request_discover.py --config /private/redmine-git-readback/binding.json --connection-id 41 --fetch
+```
+
+Maintainer rule for discovery: keep the first-page coverage label and fixed
+list URL parameters explicit. Treat list entries only as candidate numbers;
+verify stable repository and project identities with individual detail reads,
+then revalidate the Redmine binding before reporting journal presence. Never
+turn a pagination link, PR web URL, or webhook field into a fetch target.
+
 Engineering rule for subsequent reconciliation work: preserve `authoritative: false` until each provider has an authenticated readback and a defined stale-result policy. Test delayed signed deliveries, equal-time disagreements, and semantically identical snapshots with distinct signed bodies and delivery IDs; some providers deduplicate byte-identical bodies despite different event headers. Keep the observation endpoint read-only and within the existing direct-TLS gateway and project permission boundary.
 
 Engineering rule for concurrent schema work: reserve unique migration versions across queued branches before integration. Validate a renamed pre-merge migration with a clean test database and without an ignored generated `db/schema.rb`, which may preload an index and old version. Never renumber a published migration; use a new corrective migration for an installed release.
