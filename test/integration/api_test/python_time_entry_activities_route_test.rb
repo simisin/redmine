@@ -7,17 +7,14 @@ require 'open3'
 require 'pathname'
 
 class Redmine::ApiTest::PythonTimeEntryActivitiesRouteTest < Redmine::ApiTest::Base
+  self.use_transactional_tests = false
   OWNER_HEADER = 'X-Redmine-Python-Time-Entry-Activities-Preflight'
   OWNER_TOKEN = 'synthetic-activities-token-with-no-production-use'
 
   def setup
-    super
-    @previous_login_required = Setting.login_required
-    Setting.login_required = '0'
-  end
-
-  def teardown
-    Setting.login_required = @previous_login_required
+    Setting.stubs(:rest_api_enabled=)
+    Setting.stubs(:rest_api_enabled?).returns(true)
+    Setting.stubs(:login_required?).returns(false)
     super
   end
 
@@ -58,13 +55,13 @@ class Redmine::ApiTest::PythonTimeEntryActivitiesRouteTest < Redmine::ApiTest::B
   end
 
   test 'login-required anonymous time-entry activity JSON is denied before comparison' do
-    Setting.login_required = '1'
+    Setting.stubs(:login_required?).returns(true)
     get '/enumerations/time_entry_activities.json'
     assert_response :unauthorized
   end
 
   test 'invalid API key follows Rails denial when login is required' do
-    Setting.login_required = '1'
+    Setting.stubs(:login_required?).returns(true)
     get '/enumerations/time_entry_activities.json', :headers => {'X-Redmine-API-Key' => 'invalid'}
     assert_response :unauthorized
   end
@@ -79,7 +76,7 @@ class Redmine::ApiTest::PythonTimeEntryActivitiesRouteTest < Redmine::ApiTest::B
       assert_equal 'approved', response.headers[OWNER_HEADER]
       assert_empty response.body
 
-      Setting.login_required = '1'
+      Setting.stubs(:login_required?).returns(true)
       get '/enumerations/time_entry_activities.json', :headers => {OWNER_HEADER => OWNER_TOKEN}
       assert_response :unauthorized
       token = Token.create!(:user => User.find(1), :action => 'api')
