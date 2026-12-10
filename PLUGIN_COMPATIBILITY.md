@@ -27,6 +27,11 @@ local service. On Windows, restrict the corresponding NTFS ACL to the
 service identity and administrators and verify it during deployment; POSIX
 mode checks do not validate Windows ACLs.
 
+Keep ERB-derived paths in `config/storage.yml` JSON-encoded so YAML parses
+them as quoted strings. Test paths containing ` #`, newlines, and backslashes
+with Rails' configuration parser. The parsed local DiskService root must
+match the validated canonical directory exactly.
+
 The default Rails blob and direct-upload routes are disabled. A signed blob
 URL alone does not establish Redmine authorization. Plugins that expose
 Active Storage files must provide routes that check the current user's
