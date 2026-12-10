@@ -23,6 +23,7 @@ COLLECTION = b"/projects/ecookbook/git_host_connections"
 DELIVERY = COLLECTION + b"/" + b"a" * 48 + b"/deliveries"
 CHANGE_REQUESTS = COLLECTION + b"/42/change_requests"
 CHANGE_REQUEST_OBSERVATION = CHANGE_REQUESTS + b"/7/observation"
+RECONCILIATION_EVIDENCE = CHANGE_REQUESTS + b"/7/reconciliation_evidence"
 ISSUE_LINKS = b"/projects/ecookbook/issues/1/git_host_change_requests"
 
 
@@ -159,6 +160,29 @@ class GitHostIngressGatewayTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(413, await self.request(method="GET", path=CHANGE_REQUEST_OBSERVATION, headers=headers, chunks=[b"x"]))
         self.assertEqual(404, await self.request(method="GET", path=CHANGE_REQUESTS + b"/0/observation", headers=headers))
         self.assertEqual(404, await self.request(method="GET", path=CHANGE_REQUESTS + b"/" + b"9" * 20 + b"/observation", headers=headers))
+        self.assertEqual([], self.forwarded)
+
+    async def test_reconciliation_evidence_requires_canonical_bounded_get(self):
+        headers = [(b"host", HOST), (b"x-redmine-api-key", b"example-key")]
+        self.assertEqual(202, await self.request(method="GET", path=RECONCILIATION_EVIDENCE, headers=headers))
+        self.assertEqual(("GET", RECONCILIATION_EVIDENCE.decode(), b""), self.forwarded[0][:3])
+        self.assertEqual("application/json", self.forwarded[0][3]["Accept"])
+        self.forwarded.clear()
+        self.assertEqual(401, await self.request(method="GET", path=RECONCILIATION_EVIDENCE))
+        self.assertEqual(400, await self.request(method="GET", path=RECONCILIATION_EVIDENCE, headers=headers, query=b"key=leak"))
+        self.assertEqual(413, await self.request(method="GET", path=RECONCILIATION_EVIDENCE, headers=headers, chunks=[b"x"]))
+        self.assertEqual(404, await self.request(method="POST", path=RECONCILIATION_EVIDENCE, headers=headers))
+        for invalid in (
+            CHANGE_REQUESTS + b"/0/reconciliation_evidence",
+            CHANGE_REQUESTS + b"/07/reconciliation_evidence",
+            CHANGE_REQUESTS + b"/9223372036854775808/reconciliation_evidence",
+            COLLECTION + b"/042/change_requests/7/reconciliation_evidence",
+            COLLECTION + b"/9223372036854775808/change_requests/7/reconciliation_evidence",
+            b"/projects/Ecookbook/git_host_connections/42/change_requests/7/reconciliation_evidence",
+            b"/projects/ecookbook%2fother/git_host_connections/42/change_requests/7/reconciliation_evidence",
+            CHANGE_REQUESTS + b"/7/reconciliation_evidence/",
+        ):
+            self.assertEqual(404, await self.request(method="GET", path=invalid, headers=headers), invalid)
         self.assertEqual([], self.forwarded)
 
     async def test_issue_link_route_is_exact_and_bounded(self):

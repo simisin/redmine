@@ -25,6 +25,7 @@ from git_host_ingress_gateway import (
     issue_link_path,
     GitHostIngressGateway,
     read_private_key,
+    reconciliation_evidence_path,
     require_private_file,
 )
 from python_issue_categories_route import (
@@ -898,6 +899,7 @@ class PythonFrontController:
             or CONNECTION.fullmatch(path)
             or CHANGE_REQUESTS.fullmatch(path)
             or CHANGE_REQUEST_OBSERVATION.fullmatch(path)
+            or reconciliation_evidence_path(path)
             or DELIVERY.fullmatch(path)
             or issue_link_path(path)
         ):
