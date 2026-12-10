@@ -50,6 +50,35 @@ class PublicSourcePathTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIn("passed", result.stdout)
 
+    def test_direct_markdown_directory_is_allowed(self):
+        directory = self.repository / "md"
+        directory.mkdir()
+        (directory / "guide.md").write_text("Public guide\n")
+        (directory / "fixture.MD").write_text("Public fixture\n")
+        self.git("add", "md/guide.md", "md/fixture.MD")
+
+        result = self.run_guard()
+
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("passed", result.stdout)
+
+    def test_other_markdown_locations_are_rejected_without_content_output(self):
+        (self.repository / "OTHER.md").write_text("DO_NOT_PRINT_THIS_PRIVATE_CONTENT\n")
+        (self.repository / "README.MD").write_text("DO_NOT_PRINT_THIS_PRIVATE_CONTENT\n")
+        nested = self.repository / "md" / "nested"
+        nested.mkdir(parents=True)
+        (nested / "guide.md").write_text("DO_NOT_PRINT_THIS_PRIVATE_CONTENT\n")
+        mixed_case = self.repository / "MD"
+        mixed_case.mkdir()
+        (mixed_case / "guide.MD").write_text("DO_NOT_PRINT_THIS_PRIVATE_CONTENT\n")
+        self.git("add", "OTHER.md", "README.MD", "md/nested/guide.md", "MD/guide.MD")
+
+        result = self.run_guard()
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Prohibited tracked source paths: 4", result.stdout)
+        self.assertNotIn("DO_NOT_PRINT_THIS_PRIVATE_CONTENT", result.stdout + result.stderr)
+
     def test_mixed_case_nested_paths_are_rejected_without_content_output(self):
         private = self.repository / "nested" / "DoCs" / "private.md"
         private.parent.mkdir(parents=True)
