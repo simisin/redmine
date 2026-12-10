@@ -464,4 +464,9 @@ Rails.application.routes.draw do
     puts "An error occurred while loading the routes definition of #{plugin_name} plugin (#{plugin_routes_path}): #{e.message}."
     exit 1
   end
+
+  require 'redmine/plugin_compatibility/mega_calendar_issue_guard'
+  if Redmine::PluginCompatibility::MegaCalendarIssueGuard.route_enabled?
+    patch '/calendar/change_issue', :to => 'calendar#change_issue', :as => :mega_calendar_issue_compat
+  end
 end
