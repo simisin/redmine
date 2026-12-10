@@ -18,14 +18,14 @@ gem 'roadie-rails', '~> 3.4.0'
 # css_parser 3.3.0 fixes SSRF, local-file read, and ReDoS advisories.
 gem 'css_parser', '>= 3.3.0', require: false
 gem 'marcel'
-gem 'mail', '~> 2.9.0'
+gem 'mail', '~> 2.9.0', '>= 2.9.1'
 gem 'nokogiri', '~> 1.19.7'
 gem 'i18n', '~> 1.15.2'
 gem 'rbpdf', '~> 1.21.4'
 gem 'addressable'
 gem 'rubyzip', '~> 3.7.1'
 gem 'propshaft', '~> 1.3.0'
-gem 'rack', '>= 3.1.3'
+gem 'rack', '>= 3.2.9'
 gem "stimulus-rails", "~> 1.3"
 gem "importmap-rails", "~> 2.0"
 gem 'commonmarker', '~> 2.10.1'
