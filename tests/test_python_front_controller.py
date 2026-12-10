@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from python_front_controller import (
     ISSUE_PRIORITIES_PREFLIGHT_HEADER,
+    TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER,
     ISSUE_STATUS_PREFLIGHT_HEADER,
     TRACKERS_PREFLIGHT_HEADER,
     ProxyLimits,
@@ -31,6 +32,9 @@ from python_front_controller import (
 )
 from python_issue_route import issue_json_with_oracle, issue_scalars
 from python_issue_priorities_route import issue_priorities_json, issue_priorities_json_with_oracle
+from python_time_entry_activities_route import (
+    time_entry_activities_json, time_entry_activities_json_with_oracle,
+)
 from python_issue_status_route import issue_status_json, issue_status_json_with_oracle
 from python_project_route import project_json, project_json_with_oracle
 from python_trackers_route import CORE_FIELDS, trackers_json, trackers_json_with_oracle
@@ -1970,6 +1974,252 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 issue_priorities_database=Path(self.directory.name) / "missing.sqlite3",
                 issue_priorities_owner_mode=True,
                 issue_priorities_owner_token=b"short",
+            )
+
+    def prepare_time_entry_activities_route(self):
+        database_path = Path(self.directory.name) / "activities.sqlite3"
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute(
+                "CREATE TABLE enumerations (id INTEGER PRIMARY KEY, name TEXT, "
+                "type TEXT, project_id INTEGER, position INTEGER, "
+                "is_default INTEGER, active INTEGER)"
+            )
+            database.execute("CREATE TABLE custom_fields (id INTEGER PRIMARY KEY, type TEXT)")
+            database.execute(
+                "INSERT INTO enumerations VALUES (2, 'Inactive', 'TimeEntryActivity', NULL, 1, 0, 0)"
+            )
+            database.execute(
+                "INSERT INTO enumerations VALUES (3, 'Project', 'TimeEntryActivity', 7, 0, 0, 1)"
+            )
+        payload = {
+            "time_entry_activities": [
+                {
+                    "id": 2,
+                    "name": "Inactive",
+                    "is_default": False,
+                    "active": False,
+                    "custom_fields": [{"id": 12, "value": "Kept"}],
+                }
+            ]
+        }
+        body = json.dumps(payload, separators=(",", ":")).encode()
+        self.backend.response_status = 200
+        self.backend.response_headers = [
+            (b"content-type", b"application/json; charset=utf-8"),
+            (b"content-length", str(len(body)).encode()),
+            (b"etag", b'"rails-activities"'),
+            (b"set-cookie", b"session=rails; Secure; HttpOnly"),
+        ]
+        self.backend.response_chunks = [body[:20], body[20:]]
+        front = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test",
+            time_entry_activities_database=database_path,
+        )
+        return database_path, body, front
+
+    async def test_time_entry_activities_candidate_keeps_rails_custom_fields_and_headers(self):
+        database_path, body, front = self.prepare_time_entry_activities_route()
+        with patch(
+            "python_front_controller.time_entry_activities_json_with_oracle",
+            wraps=time_entry_activities_json_with_oracle,
+        ) as reader:
+            output = await self.request(
+                front=front, method="GET", path=b"/enumerations/time_entry_activities.json",
+                query=b"", chunks=[b""],
+            )
+        reader.assert_called_once_with(database_path, body)
+        self.assertEqual(1, front.time_entry_activities_promotions)
+        self.assertEqual(200, output[0]["status"])
+        for header in self.backend.response_headers:
+            self.assertIn(header, output[0]["headers"])
+        self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+
+    async def test_time_entry_activities_candidate_falls_back_on_changed_data_or_bytes(self):
+        database_path, body, front = self.prepare_time_entry_activities_route()
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("UPDATE enumerations SET name = 'Changed' WHERE id = 2")
+        output = await self.request(
+            front=front, method="GET", path=b"/enumerations/time_entry_activities.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(0, front.time_entry_activities_promotions)
+
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("UPDATE enumerations SET name = 'Inactive' WHERE id = 2")
+        pretty = json.dumps(json.loads(body), indent=2).encode()
+        self.backend.response_chunks = [pretty]
+        self.backend.response_headers[1] = (b"content-length", str(len(pretty)).encode())
+        output = await self.request(
+            front=front, method="GET", path=b"/enumerations/time_entry_activities.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(pretty, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(0, front.time_entry_activities_promotions)
+
+    async def test_time_entry_activities_candidate_skips_denied_and_ineligible_requests(self):
+        _, body, front = self.prepare_time_entry_activities_route()
+        with patch(
+            "python_front_controller.time_entry_activities_json_with_oracle",
+            wraps=time_entry_activities_json_with_oracle,
+        ) as reader:
+            for method, path, query, chunks in (
+                ("GET", b"/enumerations/time_entry_activities.json", b"key=invalid", [b""]),
+                ("GET", b"/enumerations/time_entry_activities.json/", b"", [b""]),
+                ("GET", b"/enumerations/time_entry_activities.xml", b"", [b""]),
+                ("POST", b"/enumerations/time_entry_activities.json", b"", [b""]),
+                ("GET", b"/enumerations/time_entry_activities.json", b"", [b"body"]),
+            ):
+                with self.subTest(method=method, path=path, query=query):
+                    output = await self.request(
+                        front=front, method=method, path=path, query=query, chunks=chunks,
+                    )
+                    self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+            self.backend.response_status = 401
+            output = await self.request(
+                front=front, method="GET", path=b"/enumerations/time_entry_activities.json",
+                query=b"", chunks=[b""],
+            )
+            self.assertEqual(401, output[0]["status"])
+            self.backend.response_status = 200
+            self.backend.response_headers.append((b"content-encoding", b"gzip"))
+            output = await self.request(
+                front=front, method="GET", path=b"/enumerations/time_entry_activities.json",
+                query=b"", chunks=[b""],
+            )
+            self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+        reader.assert_not_called()
+        self.assertEqual(0, front.time_entry_activities_promotions)
+
+    def prepare_time_entry_activities_owner(self):
+        database_path, original_body, _ = self.prepare_time_entry_activities_route()
+        token = b"synthetic-activities-token-with-no-production-use"
+        front = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test",
+            time_entry_activities_database=database_path,
+            time_entry_activities_owner_mode=True,
+            time_entry_activities_owner_token=token,
+        )
+        return database_path, original_body, token, front
+
+    async def test_time_entry_activities_owner_uses_rails_preflight_and_python_body(self):
+        database_path, _, token, front = self.prepare_time_entry_activities_owner()
+        self.backend.response_status = 204
+        self.backend.response_headers = [
+            (TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER, b"approved"),
+            (b"content-length", b"0"),
+            (b"content-type", b"text/plain"),
+            (b"etag", b'"rails-preflight"'),
+            (b"cache-control", b"public, max-age=3600"),
+            (b"set-cookie", b"session=rails; Secure; HttpOnly"),
+        ]
+        self.backend.response_chunks = [b""]
+        output = await self.request(
+            front=front, method="GET", path=b"/enumerations/time_entry_activities.json",
+            query=b"", chunks=[b""],
+            headers=[
+                (b"host", b"redmine.example.test"),
+                (b"x-redmine-api-key", b"synthetic-api-key"),
+                (TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER, b"forged"),
+            ],
+        )
+        expected = time_entry_activities_json(database_path)
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.time_entry_activities_owned_responses)
+        self.assertEqual(0, front.time_entry_activities_promotions)
+        sent = self.backend.requests[-1]["headers"]
+        self.assertEqual(
+            [(TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER, token)],
+            [(name, value) for name, value in sent if name == TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER],
+        )
+        self.assertIn((b"x-redmine-api-key", b"synthetic-api-key"), sent)
+        headers = output[0]["headers"]
+        self.assertIn((b"content-type", b"application/json; charset=utf-8"), headers)
+        self.assertIn((b"content-length", str(len(expected)).encode()), headers)
+        self.assertIn((b"cache-control", b"no-store"), headers)
+        self.assertIn((b"set-cookie", b"session=rails; Secure; HttpOnly"), headers)
+        for name in (TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER, b"etag"):
+            self.assertNotIn(name, [header[0] for header in headers])
+
+    async def test_time_entry_activities_owner_preserves_denial_and_retries_on_custom_fields(self):
+        database_path, original_body, _, front = self.prepare_time_entry_activities_owner()
+        self.backend.response_status = 401
+        self.backend.response_headers = [(b"content-length", b"6")]
+        self.backend.response_chunks = [b"denied"]
+        output = await self.request(
+            front=front, method="GET", path=b"/enumerations/time_entry_activities.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(401, output[0]["status"])
+        self.assertEqual(b"denied", b"".join(item.get("body", b"") for item in output[1:]))
+
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute(
+                "INSERT INTO custom_fields VALUES (1, 'TimeEntryActivityCustomField')"
+            )
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [
+            (204, [(TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER, b"approved")], [b""]),
+            (200, [(b"content-type", b"application/json")], [original_body]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/enumerations/time_entry_activities.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertNotIn(TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER, [
+            name for name, _ in self.backend.requests[-1]["headers"]
+        ])
+        self.assertEqual(0, front.time_entry_activities_owned_responses)
+
+    async def test_time_entry_activities_owner_rejects_ineligible_request_and_bad_token(self):
+        _, original_body, _, front = self.prepare_time_entry_activities_owner()
+        for headers, query, chunks in (
+            ([(b"host", b"redmine.example.test"), (b"range", b"bytes=0-1")], b"", [b""]),
+            ([(b"host", b"redmine.example.test")], b"key=invalid", [b""]),
+            ([(b"host", b"redmine.example.test")], b"", [b"body"]),
+        ):
+            output = await self.request(
+                front=front, method="GET", path=b"/enumerations/time_entry_activities.json",
+                query=query, chunks=chunks, headers=headers,
+            )
+            self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
+            self.assertNotIn(TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER, [
+                name for name, _ in self.backend.requests[-1]["headers"]
+            ])
+        with self.assertRaisesRegex(ValueError, "owner configuration"):
+            PythonFrontController(
+                puma_socket=self.socket_path,
+                public_host="redmine.example.test",
+                time_entry_activities_database=Path(self.directory.name) / "missing.sqlite3",
+                time_entry_activities_owner_mode=True,
+                time_entry_activities_owner_token=b"short",
+            )
+
+    def test_time_entry_activities_owner_rejects_missing_database_and_reused_token(self):
+        database_path, _, token, _ = self.prepare_time_entry_activities_owner()
+        with self.assertRaisesRegex(ValueError, "owner database"):
+            PythonFrontController(
+                puma_socket=self.socket_path,
+                public_host="redmine.example.test",
+                time_entry_activities_database=Path(self.directory.name) / "missing.sqlite3",
+                time_entry_activities_owner_mode=True,
+                time_entry_activities_owner_token=token,
+            )
+        with self.assertRaisesRegex(ValueError, "tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path,
+                public_host="redmine.example.test",
+                issue_priorities_database=database_path,
+                issue_priorities_owner_mode=True,
+                issue_priorities_owner_token=token,
+                time_entry_activities_database=database_path,
+                time_entry_activities_owner_mode=True,
+                time_entry_activities_owner_token=token,
             )
 
 if __name__ == "__main__":
