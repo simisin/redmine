@@ -7889,6 +7889,86 @@ class IssuesControllerTest < Redmine::ControllerTest
     end
   end
 
+  def test_bulk_update_should_call_after_save_hook_with_saved_issues_and_journals
+    @request.session[:user_id] = 2
+    contexts = []
+    @controller.stubs(:call_hook).with do |hook, context|
+      contexts << context if hook == :controller_issues_bulk_edit_after_save
+      true
+    end
+
+    post(
+      :bulk_update,
+      :params => {
+        :ids => [1, 2],
+        :notes => 'Bulk editing',
+        :issue => {:priority_id => 7}
+      }
+    )
+
+    assert_response :found
+    assert_equal [1, 2], contexts.map {|context| context[:issue].id}.sort
+    assert_equal [7, 7], contexts.map {|context| Issue.find(context[:issue].id).priority_id}
+    assert contexts.all? {|context| context[:journal].persisted?}
+    assert_equal ['Bulk editing'], contexts.map {|context| context[:journal].notes}.uniq
+    assert contexts.all? {|context| context[:params][:notes] == 'Bulk editing'}
+  end
+
+  def test_bulk_update_should_not_call_after_save_hook_when_save_fails
+    @request.session[:user_id] = 2
+    @controller.expects(:call_hook).with(:controller_issues_bulk_edit_after_save, anything).never
+    @controller.stubs(:call_hook).with(:controller_issues_bulk_edit_before_save, anything)
+
+    post(
+      :bulk_update,
+      :params => {
+        :ids => [1, 2],
+        :issue => {:start_date => 'invalid'}
+      }
+    )
+
+    assert_response :success
+  end
+
+  def test_bulk_update_should_not_call_after_save_hook_without_permission
+    @request.session[:user_id] = 3
+    @controller.expects(:call_hook).with(:controller_issues_bulk_edit_after_save, anything).never
+
+    post(
+      :bulk_update,
+      :params => {
+        :ids => [1, 6],
+        :issue => {:priority_id => 7}
+      }
+    )
+
+    assert_response :forbidden
+  end
+
+  def test_bulk_copy_should_call_after_save_hook_with_copied_issues
+    @request.session[:user_id] = 2
+    contexts = []
+    @controller.stubs(:call_hook).with do |hook, context|
+      contexts << context if hook == :controller_issues_bulk_edit_after_save
+      true
+    end
+
+    post(
+      :bulk_update,
+      :params => {
+        :ids => [1, 2],
+        :issue => {:project_id => '2'},
+        :copy => '1'
+      }
+    )
+
+    assert_response :found
+    assert_equal 2, contexts.size
+    assert contexts.all? {|context| ![1, 2].include?(context[:issue].id)}
+    assert contexts.all? {|context| Issue.find(context[:issue].id).project_id == 2}
+    assert contexts.all? {|context| context[:journal].present?}
+  end
+
   def test_bulk_update_project
     @request.session[:user_id] = 2
     post(
