@@ -98,6 +98,33 @@ def issue_status_scalars(database_path: Path) -> list[dict[str, object]]:
         raise IssueStatusRouteUnavailable("Issue status database is unavailable") from exc
 
 
+def issue_status_json(database_path: Path) -> bytes:
+    """Render the complete core issue-status API document without a Rails body."""
+    try:
+        serialized = json.dumps(
+            {"issue_statuses": issue_status_scalars(database_path)},
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+        for character, escape in (
+            ("&", "\\u0026"),
+            ("<", "\\u003c"),
+            (">", "\\u003e"),
+            ("\u2028", "\\u2028"),
+            ("\u2029", "\\u2029"),
+        ):
+            serialized = serialized.replace(character, escape)
+        body = serialized.encode("utf-8")
+    except IssueStatusRouteUnavailable:
+        raise
+    except (ValueError, UnicodeError, RecursionError, TypeError, OverflowError) as exc:
+        raise IssueStatusRouteUnavailable("Python issue status JSON is unavailable") from exc
+    if len(body) > MAX_ISSUE_STATUS_JSON_BYTES:
+        raise IssueStatusRouteUnavailable("Python issue status JSON exceeds the limit")
+    return body
+
+
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:

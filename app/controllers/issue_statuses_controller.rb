@@ -26,6 +26,8 @@ class IssueStatusesController < ApplicationController
   accept_api_auth :index
 
   def index
+    return if python_issue_status_preflight?
+
     @issue_statuses = IssueStatus.sorted.to_a
     respond_to do |format|
       format.html {render :layout => false if request.xhr?}
@@ -86,5 +88,21 @@ class IssueStatusesController < ApplicationController
       flash[:error] =  l(:error_issue_done_ratios_not_updated)
     end
     redirect_to issue_statuses_path
+  end
+
+  private
+
+  def python_issue_status_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_ISSUE_STATUS_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Issue-Status-Preflight']
+    plugin_directories = Redmine::PluginLoader.directories
+    return false unless request.get? && request.path == '/issue_statuses.json'
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker
+    return false unless plugin_directories.is_a?(Array) && plugin_directories.empty?
+    return false unless Redmine::Plugin.registered_plugins.empty?
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+
+    head :no_content, 'X-Redmine-Python-Issue-Status-Preflight' => 'approved'
+    true
   end
 end
