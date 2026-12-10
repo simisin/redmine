@@ -224,6 +224,52 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+    async def test_plugin_write_path_stays_on_private_backend(self):
+        front = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test",
+            project_database=Path(self.directory.name) / "project.sqlite3",
+            issue_database=Path(self.directory.name) / "issue.sqlite3",
+            issue_status_database=Path(self.directory.name) / "status.sqlite3",
+            trackers_database=Path(self.directory.name) / "trackers.sqlite3",
+            issue_priorities_database=Path(self.directory.name) / "priorities.sqlite3",
+        )
+        body = b"subject=Changed+by+plugin+route"
+        output = await self.request(
+            front=front,
+            method="PATCH",
+            path=b"/plugin_contract/issues/1",
+            query=b"",
+            chunks=[body],
+            headers=[
+                (b"host", b"redmine.example.test"),
+                (b"content-type", b"application/x-www-form-urlencoded"),
+                (b"cookie", b"_redmine_session=synthetic"),
+                (b"x-csrf-token", b"synthetic-token"),
+            ],
+        )
+
+        self.assertEqual(201, output[0]["status"])
+        self.assertEqual(
+            b"hello world", b"".join(item.get("body", b"") for item in output[1:])
+        )
+        observed = self.backend.requests[-1]
+        self.assertEqual("PATCH", observed["method"])
+        self.assertEqual(b"/plugin_contract/issues/1", observed["raw_path"])
+        self.assertEqual(body, observed["body"])
+        self.assertIn((b"cookie", b"_redmine_session=synthetic"), observed["headers"])
+        self.assertIn((b"x-csrf-token", b"synthetic-token"), observed["headers"])
+        self.assertEqual(
+            (0, 0, 0, 0, 0),
+            (
+                front.project_promotions,
+                front.issue_promotions,
+                front.issue_status_promotions,
+                front.trackers_promotions,
+                front.issue_priorities_promotions,
+            ),
+        )
+
     async def test_nonstandard_tls_port_uses_matching_host_for_http_and_websocket(self):
         front = PythonFrontController(
             puma_socket=self.socket_path,

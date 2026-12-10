@@ -48,3 +48,15 @@ read/write, and unauthorized signed-URL probe. This does not certify all DMSF
 features or other Ruby plugins. SQLite has been tested locally;
 PostgreSQL, MySQL, and Windows hosted CI are required before publishing
 this compatibility change.
+
+The first-party `redmine_test_plugin_contract` fixture provides a separate
+regression gate for the Rails plugin host: its route performs an authorized
+issue update, denies a read-only member update without a database write, and its
+listener changes the persisted result of a core issue creation request.
+The Python front controller test checks that the same plugin path and write
+request are forwarded unchanged to a private backend and are not counted as
+a Python read promotion. Its backend is synthetic; these tests do not prove
+an end-to-end Puma deployment, third-party plugin behavior, or compatibility
+of the pinned 30-plugin set. Repeat the route, hook, write, denial, migration,
+and combined-plugin checks against each unchanged pinned plugin on isolated
+data before certifying compatibility.
