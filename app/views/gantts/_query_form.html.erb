@@ -10,11 +10,14 @@
   <div id="query_form_with_buttons" class="hide-when-print">
     <div id="query_form_content">
       <fieldset id="filters" class="collapsible <%= query.new_record? ? '' : 'collapsed' %>">
-        <legend onclick="toggleFieldset(this);" class="icon icon-<%= query.new_record? ? 'expanded' : 'collapsed' %>">
-          <%= sprite_icon(query.new_record? ? 'angle-down' : 'angle-right', rtl: !query.new_record?) %>
-          <%= l(:label_filter_plural) %>
+        <legend class="icon icon-<%= query.new_record? ? 'expanded' : 'collapsed' %>">
+          <button type="button" class="gantt-query-toggle" aria-controls="gantt-filters-content"
+                  aria-expanded="<%= query.new_record? %>" onclick="toggleFieldset(this);">
+            <%= sprite_icon(query.new_record? ? 'angle-down' : 'angle-right', rtl: !query.new_record?) %>
+            <%= l(:label_filter_plural) %>
+          </button>
         </legend>
-        <div style="<%= query.new_record? ? '' : 'display: none;' %>">
+        <div id="gantt-filters-content" style="<%= query.new_record? ? '' : 'display: none;' %>">
           <%= render partial: 'queries/filters', locals: {query: query} %>
         </div>
       </fieldset>
@@ -23,12 +26,15 @@
                 data-controller="gantt--options"
                 data-gantt--options-unavailable-columns-value="<%= Redmine::Helpers::Gantt::UNAVAILABLE_COLUMNS.map(&:to_s).to_json %>">
 
-        <legend onclick="toggleFieldset(this);" class="icon icon-collapsed">
-          <%= sprite_icon('angle-right', rtl: true) %>
-          <%= l(:label_options) %>
+        <legend class="icon icon-collapsed">
+          <button type="button" class="gantt-query-toggle" aria-controls="gantt-options-content"
+                  aria-expanded="false" onclick="toggleFieldset(this);">
+            <%= sprite_icon('angle-right', rtl: true) %>
+            <%= l(:label_options) %>
+          </button>
         </legend>
 
-        <div style="display: none;">
+        <div id="gantt-options-content" style="display: none;">
           <div>
             <fieldset>
               <legend><%= l(:field_column_names) %></legend>
