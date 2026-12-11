@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import re
 import resource
@@ -76,6 +77,17 @@ def _positive_id(value: object) -> int:
     if type(value) is not int or not 0 < value <= MAX_ID:
         raise SyncError("bridge_failed")
     return value
+
+
+def _remaining_timeout(deadline: float | None, cap: float) -> float:
+    if deadline is None:
+        return cap
+    if type(deadline) not in (float, int) or not math.isfinite(deadline):
+        raise SyncError("timeout")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise SyncError("timeout")
+    return min(cap, remaining)
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -367,8 +379,10 @@ def run_bounded(
 class Bridge:
     """Call the private Rails command using only fixed subcommands and IDs."""
 
-    def call(self, command: str, *args: int | str) -> dict[str, object]:
-        if command not in {"list", "import", "satisfy", "reconcile", "fail"}:
+    def call(
+        self, command: str, *args: int | str, deadline: float | None = None
+    ) -> dict[str, object]:
+        if command not in {"list", "import", "satisfy", "reconcile", "fail", "inspect"}:
             raise SyncError("bridge_failed")
         if command == "list":
             if len(args) != 2 or any(type(arg) is not int or not 0 <= arg <= MAX_ID for arg in args):
@@ -388,12 +402,17 @@ class Bridge:
                 or args[1] not in FAIL_CODES
             ):
                 raise SyncError("bridge_failed")
+        elif command == "inspect":
+            if len(args) != 2 or any(
+                type(arg) is not int or not 0 < arg <= MAX_ID for arg in args
+            ):
+                raise SyncError("bridge_failed")
         elif len(args) != 1 or type(args[0]) is not int or not 0 < args[0] <= MAX_ID:
             raise SyncError("bridge_failed")
 
         code, output = run_bounded(
             [str(RAILS), "runner", str(BRIDGE), command, *(str(arg) for arg in args)],
-            timeout=180, output_limit=MAX_BRIDGE_BYTES,
+            timeout=_remaining_timeout(deadline, 180), output_limit=MAX_BRIDGE_BYTES,
             memory_limit=2 * 1024**3, failure_code="bridge_failed", cwd=ROOT,
             env=safe_git_environment(),
         )
@@ -402,9 +421,44 @@ class Bridge:
         payload = _json_object(output, "bridge_failed")
         if command == "list":
             _validate_page(payload, args[0], args[1])
+        elif command == "inspect":
+            _validate_inspection(payload, args[0], args[1])
         elif payload.get("status") not in STATUSES:
             raise SyncError("bridge_failed")
         return payload
+
+
+def _validate_inspection(
+    payload: dict[str, object], connection_id: int, repository_id: int
+) -> None:
+    if set(payload) != {
+        "connection_id", "repository_id", "provider", "identity",
+        "checkpoint_ref", "checkpoint_sha", "delivery_cursor", "work_present",
+    }:
+        raise SyncError("bridge_failed")
+    ref = payload["checkpoint_ref"]
+    sha = payload["checkpoint_sha"]
+    cursor = payload["delivery_cursor"]
+    if (
+        payload["connection_id"] != connection_id
+        or type(payload["connection_id"]) is not int
+        or payload["repository_id"] != repository_id
+        or type(payload["repository_id"]) is not int
+        or not isinstance(payload["provider"], str)
+        or payload["provider"] not in PROVIDERS
+        or not isinstance(payload["identity"], str)
+        or not re.fullmatch(r"[0-9a-f]{64}", payload["identity"])
+        or not ((ref is None and sha is None) or (
+            isinstance(ref, str) and REF.fullmatch(ref)
+            and len(ref.encode("utf-8")) <= 255
+            and isinstance(sha, str) and SHA.fullmatch(sha)
+        ))
+        or (cursor is not None and (
+            type(cursor) is not int or not 0 < cursor <= MAX_ID
+        ))
+        or type(payload["work_present"]) is not bool
+    ):
+        raise SyncError("bridge_failed")
 
 
 def _validate_page(payload: dict[str, object], pending_cursor: int, repository_cursor: int) -> None:
@@ -457,10 +511,14 @@ def _validate_page(payload: dict[str, object], pending_cursor: int, repository_c
 class LocalGit:
     """Inspect one already-updated bare mirror without network operations."""
 
-    def _run(self, mirror: Path, *args: str, limit: int = MAX_GIT_BYTES) -> tuple[int, str]:
+    def _run(
+        self, mirror: Path, *args: str, limit: int = MAX_GIT_BYTES,
+        deadline: float | None = None,
+    ) -> tuple[int, str]:
         code, output = run_bounded(
             [str(GIT), "-c", "protocol.allow=never", f"--git-dir={mirror}", *args],
-            timeout=20, output_limit=limit, memory_limit=512 * 1024**2,
+            timeout=_remaining_timeout(deadline, 20), output_limit=limit,
+            memory_limit=512 * 1024**2,
             failure_code="git_failed", env=safe_git_environment(),
         )
         try:
@@ -468,22 +526,22 @@ class LocalGit:
         except UnicodeDecodeError as exc:
             raise SyncError("git_failed") from exc
 
-    def check_capacity(self, mirror: Path) -> None:
+    def check_capacity(self, mirror: Path, *, deadline: float | None = None) -> None:
         for relative in ("info/grafts", "shallow", "commondir", "refs/replace"):
             if os.path.lexists(mirror / relative):
                 raise SyncError("mirror_unavailable")
-        code, output = self._run(mirror, "rev-parse", "--is-bare-repository")
+        code, output = self._run(mirror, "rev-parse", "--is-bare-repository", deadline=deadline)
         if code != 0 or output.strip() != "true":
             raise SyncError("mirror_unavailable")
         code, output = self._run(
             mirror, "for-each-ref", "--count=1", "--format=%(refname)",
-            "refs/replace",
+            "refs/replace", deadline=deadline,
         )
         if code != 0 or output.strip():
             raise SyncError("mirror_unavailable")
         code, output = self._run(
             mirror, "for-each-ref", f"--count={MAX_REFS + 1}",
-            "--format=%(objectname)", "refs/heads",
+            "--format=%(objectname)", "refs/heads", deadline=deadline,
         )
         if code != 0:
             raise SyncError("git_failed")
@@ -491,6 +549,7 @@ class LocalGit:
             raise SyncError("capacity_exceeded")
         code, output = self._run(
             mirror, "rev-list", "--count", f"--max-count={MAX_COMMITS + 1}", "--all",
+            deadline=deadline,
         )
         if code != 0 or not output.strip().isdigit():
             raise SyncError("git_failed")
@@ -501,6 +560,7 @@ class LocalGit:
         self, mirror: Path, ref: str, expected: str,
         checkpoint_ref: str | None = None, checkpoint_sha: str | None = None,
         before: str | None = None,
+        *, deadline: float | None = None,
     ) -> None:
         if not isinstance(ref, str) or not isinstance(expected, str):
             raise SyncError("ref_missing")
@@ -516,22 +576,25 @@ class LocalGit:
             raise SyncError("ref_missing")
         if not SHA.fullmatch(expected):
             raise SyncError("commit_missing")
-        code, _ = self._run(mirror, "check-ref-format", ref)
+        code, _ = self._run(mirror, "check-ref-format", ref, deadline=deadline)
         if code != 0:
             raise SyncError("ref_missing")
         code, output = self._run(
-            mirror, "for-each-ref", "--count=2", "--format=%(refname)", "refs/heads"
+            mirror, "for-each-ref", "--count=2", "--format=%(refname)", "refs/heads",
+            deadline=deadline,
         )
         if code != 0 or output.splitlines() != [ref]:
             raise SyncError("ref_missing")
         code, output = self._run(
             mirror, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}",
+            deadline=deadline,
         )
         if code != 0 or not SHA.fullmatch(output.strip()):
             raise SyncError("ref_missing")
         head = output.strip()
         code, output = self._run(
             mirror, "rev-parse", "--verify", "--end-of-options", f"{expected}^{{commit}}",
+            deadline=deadline,
         )
         if code != 0 or output.strip() != expected:
             raise SyncError("commit_missing")
@@ -545,7 +608,8 @@ class LocalGit:
             ):
                 raise SyncError("not_ancestor")
             code, _ = self._run(
-                mirror, "merge-base", "--is-ancestor", checkpoint_sha, head
+                mirror, "merge-base", "--is-ancestor", checkpoint_sha, head,
+                deadline=deadline,
             )
             if code != 0:
                 raise SyncError("not_ancestor" if code == 1 else "git_failed")
@@ -555,12 +619,13 @@ class LocalGit:
             if before != "0" * 40:
                 code, output = self._run(
                     mirror, "rev-parse", "--verify", "--end-of-options",
-                    f"{before}^{{commit}}",
+                    f"{before}^{{commit}}", deadline=deadline,
                 )
                 if code != 0 or output.strip() != before:
                     raise SyncError("commit_missing")
                 code, _ = self._run(
                     mirror, "merge-base", "--is-ancestor", before, head,
+                    deadline=deadline,
                 )
                 if code != 0:
                     raise SyncError("not_ancestor" if code == 1 else "git_failed")

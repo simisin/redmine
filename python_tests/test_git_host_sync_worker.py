@@ -97,6 +97,39 @@ class GitHostSyncWorkerTest(unittest.TestCase):
             with worker.single_worker_lock(self.registry):
                 pass
 
+    def test_inspect_bridge_requires_exact_ids_schema_and_remaining_budget(self):
+        payload = {
+            "connection_id": 41, "repository_id": 17, "provider": "github",
+            "identity": "a" * 64, "checkpoint_ref": "refs/heads/main",
+            "checkpoint_sha": "b" * 40, "delivery_cursor": 3,
+            "work_present": False,
+        }
+        bridge = worker.Bridge()
+        with mock.patch.object(worker, "run_bounded", return_value=(0, json.dumps(payload).encode() + b"\n")) as run:
+            self.assertEqual(payload, bridge.call("inspect", 41, 17, deadline=time.monotonic() + 1))
+            argv = run.call_args.args[0]
+            self.assertEqual(["inspect", "41", "17"], argv[-3:])
+            self.assertLessEqual(run.call_args.kwargs["timeout"], 1)
+        for bad in (0, -1, worker.MAX_ID + 1, True, "41", 1.0):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(worker.SyncError, "bridge_failed"):
+                    bridge.call("inspect", bad, 17)
+        for changes in (
+            {"connection_id": 42}, {"repository_id": 18},
+            {"work_present": 0}, {"provider": []},
+            {"checkpoint_sha": None}, {"delivery_cursor": True},
+            {"unexpected": "value"},
+        ):
+            with self.subTest(changes=changes):
+                invalid = {**payload, **changes}
+                with mock.patch.object(worker, "run_bounded", return_value=(0, json.dumps(invalid).encode() + b"\n")):
+                    with self.assertRaisesRegex(worker.SyncError, "bridge_failed"):
+                        bridge.call("inspect", 41, 17)
+        with mock.patch.object(worker, "run_bounded") as run:
+            with self.assertRaisesRegex(worker.SyncError, "timeout"):
+                bridge.call("inspect", 41, 17, deadline=time.monotonic() - 1)
+            run.assert_not_called()
+
     def test_mirror_path_owner_root_and_symlink_checks(self):
         mirror = self.mirror_root / "project.git"
         self.run_git("init", "--bare", str(mirror))
