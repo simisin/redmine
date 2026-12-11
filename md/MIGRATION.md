@@ -276,6 +276,19 @@ write to a Git host, or perform multi-host distributed locking. Stop the
 scheduled invocations to roll it back, and retain the queue and snapshot
 history. A failed request is not automatically reset by this slice.
 
+The existing management `change_requests` JSON listing now includes a
+`refresh` object for each event with a queue row. It reports only the stored
+`pending`, `completed`, or `failed` processing status, attempt count, retry
+time, processing time, and sanitized error code. A delayed retry remains
+`pending` with a future `next_retry_at`; `refresh: null` means the event has
+no queue row, as with older history. `completed` means a saved historical
+provider snapshot satisfied that queue item, not that the provider is still
+in that state. Investigate terminal failures separately. The listing retains
+its 100-event bound and existing direct-TLS, header-API-key, project
+permission, JSON, and no-store gates. Keep queue metadata reads bounded to
+the authorized connection and listed event IDs; never use this projection
+as provider-state or issue-link authority.
+
 ### Explicit issue links for observed change requests
 
 The Ruby-owned `GET` and `POST`

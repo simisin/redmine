@@ -87,6 +87,7 @@ class GitHostConnectionsControllerTest < Redmine::ControllerTest
     assert_equal 101, rows.first['number']
     assert_equal 2, rows.last['number']
     assert_equal 'Change 100', rows.first['title']
+    assert_nil rows.first['refresh']
     assert_not_includes response.body, 'synthetic-secret-value'
     assert_not rows.first.key?('body_sha256')
 
@@ -97,6 +98,75 @@ class GitHostConnectionsControllerTest < Redmine::ControllerTest
     @request.headers['X-Redmine-API-Key'] = nil
     get :change_requests, params: {project_id: @project.identifier, id: connection.id}, format: :json
     assert_response :unauthorized
+  end
+
+  def test_change_request_listing_exposes_only_bounded_refresh_queue_metadata
+    connection = sync_connection_for_change_requests
+    now = Time.current.change(usec: 0)
+    events = Array.new(6) do |number|
+      delivery = connection.deliveries.create!(
+        delivery_id: "refresh-status-#{number}", body_sha256: Digest::SHA256.hexdigest(number.to_s),
+        replay_key: "id:#{Digest::SHA256.hexdigest("refresh-status-#{number}")}", received_at: now
+      )
+      connection.change_request_events.create!(
+        git_host_delivery: delivery, number: number + 1, title: "Change #{number}",
+        state: 'open', action: 'updated',
+        url: "https://github.com/example/sync/pull/#{number + 1}", event_at: now
+      )
+    end
+    queue = [
+      {status: 'pending', attempt_count: 0},
+      {status: 'pending', attempt_count: 1, next_retry_at: now + 5.minutes, last_error_code: 'timeout'},
+      {status: 'completed', attempt_count: 0, processed_at: now},
+      {status: 'failed', attempt_count: 4, processed_at: now, last_error_code: 'snapshot_failed'},
+      {status: 'pending', attempt_count: 0}
+    ].each_with_index.map do |attributes, number|
+      GitHostChangeRequestRefreshRequest.create!(
+        git_host_connection: connection, git_host_change_request_event: events[number],
+        number: number + 1, run_id: "12345678-1234-4234-8234-123456789ab#{number}",
+        db_identity_sha256: 'a' * 64, enqueued_at: now, **attributes
+      )
+    end
+    queue.last.update_column(:git_host_connection_id, sync_connection_for_change_requests(project: Project.find('subproject1')).id)
+    before = queue.map { |request| request.reload.attributes }
+    queries = []
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |_name, _start, _finish, _id, payload|
+      sql = payload[:sql].to_s
+      queries << sql if sql.match?(/\ASELECT\b/i) && sql.include?('git_host_change_request_refresh_requests')
+    end
+
+    get :change_requests, params: {project_id: @project.identifier, id: connection.id}, format: :json
+
+    assert_response :success
+    rows = JSON.parse(response.body)
+    assert_equal [6, 5, 4, 3, 2, 1], rows.pluck('number')
+    assert_nil rows[0]['refresh']
+    assert_nil rows[1]['refresh']
+    assert_equal 'failed', rows[2]['refresh']['status']
+    assert_equal 4, rows[2]['refresh']['attempt_count']
+    assert_equal 'snapshot_failed', rows[2]['refresh']['last_error_code']
+    assert_equal({'status' => 'completed', 'attempt_count' => 0,
+                  'next_retry_at' => nil, 'processed_at' => now.iso8601,
+                  'last_error_code' => nil}, rows[3]['refresh'])
+    assert_equal 'pending', rows[4]['refresh']['status']
+    assert_equal (now + 5.minutes).iso8601, rows[4]['refresh']['next_retry_at']
+    assert_equal 'timeout', rows[4]['refresh']['last_error_code']
+    assert_equal 'pending', rows[5]['refresh']['status']
+    assert_equal 1, queries.size
+    assert_equal before, queue.map { |request| request.reload.attributes }
+    assert_not_includes response.body, 'db_identity_sha256'
+    assert_not_includes response.body, 'run_id'
+    assert_not_includes response.body, 'body_sha256'
+
+    queue.first.update_column(:status, 'unexpected')
+    get :change_requests, params: {project_id: @project.identifier, id: connection.id}, format: :json
+    assert_response :service_unavailable
+
+    queue.first.update_columns(status: 'pending', last_error_code: 'unexpected')
+    get :change_requests, params: {project_id: @project.identifier, id: connection.id}, format: :json
+    assert_response :service_unavailable
+  ensure
+    ActiveSupport::Notifications.unsubscribe(subscriber) if subscriber
   end
 
   def test_change_request_listing_rejects_unbound_and_cross_project_connections
