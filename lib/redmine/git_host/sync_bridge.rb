@@ -4,6 +4,7 @@
 
 require 'redmine/git_host/mirror_registry'
 require 'redmine/git_host/repository_lock'
+require 'redmine/git_host/db_identity'
 
 module Redmine
   module GitHost
@@ -25,6 +26,8 @@ module Redmine
           fail_delivery(parse_id(delivery_id), code)
         in ['retry', delivery_id]
           retry_delivery(parse_id(delivery_id))
+        in ['inspect', connection_id, repository_id]
+          inspect_mirror(parse_id(connection_id), parse_id(repository_id))
         else
           raise ArgumentError, 'Invalid Git host sync command'
         end
@@ -126,6 +129,39 @@ module Redmine
 
       def self.reconcile(_repository_id)
         {status: 'skipped'}
+      end
+
+      def self.inspect_mirror(connection_id, repository_id)
+        RepositoryLock.with_lock(repository_id, wait_timeout: 5) do
+          Repository.transaction do
+            connection = GitHostConnection.find_by(id: connection_id)
+            repository = bound_repository(connection)
+            raise ArgumentError, 'Invalid Git host sync binding' unless repository&.id == repository_id
+
+            MirrorRegistry.new.validate_repository!(repository)
+            ref = repository.git_host_checkpoint_ref
+            sha = repository.git_host_checkpoint_sha
+            valid_pair = (ref.nil? && sha.nil?) ||
+              (ref.is_a?(String) && ref.bytesize <= 255 && ref.match?(/\Arefs\/heads\/[A-Za-z0-9][A-Za-z0-9._\/-]{0,200}\z/) &&
+               sha.is_a?(String) && valid_checkpoint_sha?(sha))
+            raise ArgumentError, 'Invalid Git host sync checkpoint' unless valid_pair
+
+            history = Changeset.where(repository_id: repository_id)
+            consistent = sha ? history.exists?(scmid: sha) : !history.exists?
+            raise ArgumentError, 'Invalid Git host sync checkpoint' unless consistent
+
+            cursor, work = GitHostDelivery.where(git_host_connection_id: connection_id).pick(
+              Arel.sql('MAX(id)'),
+              Arel.sql("MAX(CASE WHEN sync_status IN ('pending', 'failed') THEN 1 ELSE 0 END)")
+            )
+            {
+              connection_id: connection_id, repository_id: repository_id,
+              provider: connection.provider, identity: DbIdentity.sha256(connection),
+              checkpoint_ref: ref, checkpoint_sha: sha,
+              delivery_cursor: cursor, work_present: work == 1
+            }
+          end
+        end
       end
 
       def self.fail_delivery(delivery_id, code)
