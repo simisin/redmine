@@ -72,7 +72,7 @@ class DocumentsController < ApplicationController
     @attachments = @document.attachments.to_a
     respond_to do |format|
       format.html
-      format.api
+      format.api {return if python_document_detail_preflight?}
     end
   end
 
@@ -153,6 +153,69 @@ class DocumentsController < ApplicationController
   end
 
   private
+
+  def python_document_detail_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_DOCUMENT_DETAIL_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Document-Detail-Preflight']
+    return false unless ENV['REDMINE_PYTHON_FRONT_DOCUMENT_DETAIL_OWNER'] == '1'
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker.is_a?(String)
+    return false unless @document && @project && @document.project_id == @project.id
+    return false unless @document.category.is_a?(DocumentCategory)
+
+    user = User.current
+    ids = [@document.id, @project.id, @document.category_id, user&.id]
+    return false unless ids.all? {|id| id.is_a?(Integer) && id.positive?}
+    return false unless request.get? && request.format.json? && request.query_string.empty?
+    return false unless request.path == "/documents/#{@document.id}.json" && params[:id].to_s == @document.id.to_s
+    return false unless request.content_length.to_i.zero?
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
+
+      position = body.pos
+      body.rewind
+      has_body = !body.read(1).to_s.empty?
+      body.seek(position)
+      return false if has_body
+    end
+    return false unless user.instance_of?(User) && user.active? && user.admin?
+    return false unless request.headers['X-Redmine-API-Key'].present? ||
+                        /\A(?:Basic|Bearer) /i.match?(request.authorization.to_s)
+    unsupported_headers = %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since If-Range Range X-Redmine-Nometa]
+    return false if unsupported_headers.any? {|name| !request.headers[name].nil?}
+    return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+    return false unless ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero?
+    return false unless Setting.rest_api_enabled?
+    return false unless @project.active? && @project.is_public? && @project.enabled_module('documents')
+    return false if DocumentCustomField.exists?
+
+    plugin_directories = Redmine::PluginLoader.directories
+    return false unless plugin_directories.is_a?(Array) && plugin_directories.empty?
+    return false unless Redmine::Plugin.registered_plugins.empty?
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+
+    fields = [@project.name, @document.category.name, @document.title, @document.description,
+              @document.created_on&.utc&.iso8601, @document.updated_on&.utc&.iso8601]
+    return false unless fields.all? {|field| field.nil? || (field.is_a?(String) && field.valid_encoding?)}
+    return false unless fields[0..2].all?(&:present?)
+    digest_input = fields.map do |field|
+      next '-1:'.b if field.nil?
+
+      encoded = field.encode(Encoding::UTF_8).b
+      "#{encoded.bytesize}:".b + encoded
+    end.join
+    digest = Digest::SHA256.hexdigest(digest_input)
+
+    head :no_content,
+         'X-Redmine-Python-Document-Detail-Preflight' => 'approved',
+         'X-Redmine-Python-Document-Detail-Document-ID' => @document.id.to_s,
+         'X-Redmine-Python-Document-Detail-Project-ID' => @project.id.to_s,
+         'X-Redmine-Python-Document-Detail-Category-ID' => @document.category_id.to_s,
+         'X-Redmine-Python-Document-Detail-Admin-ID' => user.id.to_s,
+         'X-Redmine-Python-Document-Detail-Digest' => digest
+    true
+  rescue ArgumentError, EncodingError, TypeError
+    false
+  end
 
   def python_documents_preflight?
     token = ENV['REDMINE_PYTHON_FRONT_DOCUMENTS_OWNER_TOKEN']

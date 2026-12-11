@@ -16,6 +16,8 @@ from python_documents_route import (  # noqa: E402
     MAX_ATTACHMENTS_PER_DOCUMENT,
     MAX_DOCUMENTS,
     DocumentsRouteUnavailable,
+    _detail_digest,
+    document_detail_json,
     documents_json,
 )
 
@@ -176,6 +178,130 @@ class PythonDocumentsRouteTest(unittest.TestCase):
             )
         with self.assertRaisesRegex(DocumentsRouteUnavailable, "JSON exceeds"):
             documents_json(self.database, 1)
+
+
+class PythonDocumentDetailRouteTest(unittest.TestCase):
+    def setUp(self):
+        PythonDocumentsRouteTest.setUp(self)
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("ALTER TABLE projects ADD COLUMN status INTEGER")
+            database.execute("ALTER TABLE projects ADD COLUMN is_public INTEGER")
+            database.execute("UPDATE projects SET status = 1, is_public = 1")
+            database.execute(
+                "CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT)"
+            )
+            database.execute("INSERT INTO settings VALUES (1, 'rest_api_enabled', '1')")
+            database.execute(
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER, admin INTEGER)"
+            )
+            database.execute("INSERT INTO users VALUES (1, 'User', 1, 1)")
+            database.execute(
+                "CREATE TABLE enabled_modules (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT)"
+            )
+            database.execute("INSERT INTO enabled_modules VALUES (1, 1, 'documents')")
+
+    def render(self, document_id=1, digest=None):
+        if digest is None:
+            digest = _detail_digest((
+                "Project", "Manual", "First", "Description",
+                "2024-01-01T00:00:00Z", "2024-01-04T00:00:00Z",
+            ))
+        return document_detail_json(
+            self.database, document_id, expected_document_id=document_id,
+            expected_project_id=1, expected_category_id=1,
+            expected_admin_id=1, expected_digest=digest,
+        )
+
+    def test_detail_bytes_and_index_bytes_remain_stable(self):
+        before = self.database.read_bytes()
+        self.assertEqual(
+            b'{"document":{"id":1,"project":{"id":1,"name":"Project"},'
+            b'"category":{"id":1,"name":"Manual"},"title":"First",'
+            b'"description":"Description","created_on":"2024-01-01T00:00:00Z",'
+            b'"updated_on":"2024-01-04T00:00:00Z"}}',
+            self.render(),
+        )
+        self.assertIn(b'"total_count":2', documents_json(self.database, 1))
+        self.assertEqual(before, self.database.read_bytes())
+
+    def test_detail_null_description_without_attachment_or_timestamp(self):
+        digest = _detail_digest((
+            "Project", "Manual", "Second", None,
+            "2024-01-02T00:00:00Z", "2024-01-02T00:00:00Z",
+        ))
+        expected = (
+            b'{"document":{"id":2,"project":{"id":1,"name":"Project"},'
+            b'"category":{"id":1,"name":"Manual"},"title":"Second",'
+            b'"description":null,"created_on":"2024-01-02T00:00:00Z",'
+            b'"updated_on":"2024-01-02T00:00:00Z"}}'
+        )
+        self.assertEqual(expected, self.render(document_id=2, digest=digest))
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute(
+                "INSERT INTO attachments VALUES (6, 'Document', 2, NULL)"
+            )
+        self.assertEqual(expected, self.render(document_id=2, digest=digest))
+
+    def test_detail_equal_attachment_timestamps_keep_exact_bytes(self):
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute(
+                "UPDATE attachments SET created_on = '2024-01-03 00:00:00+00:00' "
+                "WHERE id = 4"
+            )
+        digest = _detail_digest((
+            "Project", "Manual", "First", "Description",
+            "2024-01-01T00:00:00Z", "2024-01-03T00:00:00Z",
+        ))
+        self.assertEqual(
+            b'{"document":{"id":1,"project":{"id":1,"name":"Project"},'
+            b'"category":{"id":1,"name":"Manual"},"title":"First",'
+            b'"description":"Description","created_on":"2024-01-01T00:00:00Z",'
+            b'"updated_on":"2024-01-03T00:00:00Z"}}',
+            self.render(digest=digest),
+        )
+    def test_detail_digest_binds_mutable_fields_and_preserves_escaping(self):
+        original = _detail_digest((
+            "Project", "Manual", "First", "Description",
+            "2024-01-01T00:00:00Z", "2024-01-04T00:00:00Z",
+        ))
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("UPDATE projects SET name = '日本語 & <P>' WHERE id = 1")
+            database.execute("UPDATE documents SET title = ? WHERE id = 1", ("T\u2028&<",))
+        with self.assertRaisesRegex(DocumentsRouteUnavailable, "approval changed"):
+            self.render(digest=original)
+        updated = _detail_digest((
+            "日本語 & <P>", "Manual", "T\u2028&<", "Description",
+            "2024-01-01T00:00:00Z", "2024-01-04T00:00:00Z",
+        ))
+        body = self.render(digest=updated)
+        self.assertIn(b"\\u0026 \\u003cP\\u003e", body)
+        self.assertIn(b"T\\u2028\\u0026\\u003c", body)
+
+    def test_detail_denies_changed_authorization_and_unsafe_bindings(self):
+        for statement, restore in (
+            ("UPDATE users SET admin = 0 WHERE id = 1", "UPDATE users SET admin = 1 WHERE id = 1"),
+            ("UPDATE projects SET is_public = 0 WHERE id = 1", "UPDATE projects SET is_public = 1 WHERE id = 1"),
+            ("DELETE FROM enabled_modules WHERE id = 1", "INSERT INTO enabled_modules VALUES (1, 1, 'documents')"),
+            ("UPDATE settings SET value = '0' WHERE id = 1", "UPDATE settings SET value = '1' WHERE id = 1"),
+            ("INSERT INTO custom_fields VALUES (1, 'DocumentCustomField')", "DELETE FROM custom_fields WHERE id = 1"),
+            ("UPDATE documents SET project_id = 2 WHERE id = 1", "UPDATE documents SET project_id = 1 WHERE id = 1"),
+            ("UPDATE documents SET category_id = 9 WHERE id = 1", "UPDATE documents SET category_id = 1 WHERE id = 1"),
+        ):
+            with self.subTest(statement=statement):
+                with closing(sqlite3.connect(self.database)) as database, database:
+                    database.execute(statement)
+                with self.assertRaises(DocumentsRouteUnavailable):
+                    self.render()
+                with closing(sqlite3.connect(self.database)) as database, database:
+                    database.execute(restore)
+        with self.assertRaises(DocumentsRouteUnavailable):
+            self.render(digest="0" * 64)
+        with self.assertRaises(DocumentsRouteUnavailable):
+            document_detail_json(
+                self.database, 1, expected_document_id=2,
+                expected_project_id=1, expected_category_id=1,
+                expected_admin_id=1, expected_digest="0" * 64,
+            )
 
 
 if __name__ == "__main__":
