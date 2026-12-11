@@ -136,3 +136,21 @@ the plugin for both permitted and denied roles. Include callback effects,
 workflow limits, concurrent core paths, and nearby core tests. Reassess any
 plugin, host, or Rails change and keep this candidate excluded until the failed
 tests are resolved and the remaining deployment gates pass.
+
+## Theme Changer compatibility status
+
+The unchanged, pinned Theme Changer 0.7.1 plugin showed an account-state
+consistency blocker in isolated HTML and API checks. A first-party guard for
+the account-save route passed bounded checks on SQLite, PostgreSQL, and
+MySQL/Trilogy without changing the plugin source. The plugin's own tests cannot
+start with the current SimpleCov API. Other plugin features, combined plugins,
+Windows, and production directory-writer policy remain unverified. Keep the
+candidate excluded from the safe 30-plugin roster; the guard does not certify
+full compatibility or security.
+
+Maintainer rule: any plugin version or source change, or a core account-action
+change, requires a new verified source pin and real-route comparison on all
+three databases. Recheck successful and rejected saves, CSRF, sudo, API
+authentication, session-token renewal, and no-plugin behavior. Keep the host
+guard active and the candidate excluded until the plugin's own tests and the
+remaining selection gates pass.
