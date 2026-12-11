@@ -20,6 +20,11 @@ begin
              bridge.retry_failed(connection_id.to_i, request_id.to_i, old_run_id, new_run_id,
                                  project_id: project_id.to_i, provider: provider,
                                  provider_instance: instance, external_repository_id: external_id)
+           in ['inspect_failed', connection_id, request_id,
+               project_id, provider, instance, external_id] if decimal.call(connection_id) && decimal.call(request_id) && decimal.call(project_id)
+             bridge.inspect_failed(connection_id.to_i, request_id.to_i,
+                                   project_id: project_id.to_i, provider: provider,
+                                   provider_instance: instance, external_repository_id: external_id)
            else
              raise bridge::Refused
            end

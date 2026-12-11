@@ -193,6 +193,75 @@ class Redmine::GitHost::ChangeRequestRefreshBridgeTest < ActiveSupport::TestCase
     assert_nil other.reload.previous_run_id
   end
 
+  def test_inspection_returns_only_one_failed_run_without_writing
+    connection = sync_connection
+    request = add_request(connection, 7, 'inspect-one')
+    assert_raises(@bridge::Refused) { @bridge.inspect_failed(connection.id, request.id, binding(connection)) }
+    4.times { @bridge.fail_request(connection.id, request.id, RUN_ID, 'timeout') }
+    before = request.reload.attributes
+
+    receipt = @bridge.inspect_failed(connection.id, request.id, binding(connection))
+    assert_equal({status: 'failed', connection_id: connection.id, request_id: request.id,
+                  run_id: RUN_ID, authoritative: false}, receipt)
+    assert_equal before, request.reload.attributes
+    assert_not_includes JSON.generate(receipt), 'Private title'
+    assert_not_includes JSON.generate(receipt), 'synthetic-secret-value'
+    assert_equal({status: 'idle'}, @bridge.next_request(connection.id))
+
+    @bridge.retry_failed(connection.id, request.id, RUN_ID, RETRY_ID, binding(connection))
+    assert_raises(@bridge::Refused) { @bridge.inspect_failed(connection.id, request.id, binding(connection)) }
+    4.times { @bridge.fail_request(connection.id, request.id, RETRY_ID, 'timeout') }
+    assert_raises(@bridge::Refused) { @bridge.inspect_failed(connection.id, request.id, binding(connection)) }
+  end
+
+  def test_inspection_rejects_changed_binding_and_stale_identity
+    connection = sync_connection
+    request = add_request(connection, 7, 'inspect-two')
+    4.times { @bridge.fail_request(connection.id, request.id, RUN_ID, 'timeout') }
+
+    mismatches = [
+      {project_id: connection.project_id + 1}, {provider: 'gitlab'},
+      {provider_instance: 'gitlab.example.test'}, {external_repository_id: '999'}
+    ]
+    mismatches.each do |mismatch|
+      assert_raises(@bridge::Refused) do
+        @bridge.inspect_failed(connection.id, request.id, binding(connection).merge(mismatch))
+      end
+    end
+    assert_raises(@bridge::Refused) { @bridge.inspect_failed(connection.id + 1, request.id, binding(connection)) }
+    assert_raises(@bridge::Refused) { @bridge.inspect_failed(connection.id, 0, binding(connection)) }
+
+    original_repository_id = connection.repository_id
+    other_repository = Repository::Git.create!(project: @project, identifier: 'inspect-other', url: '/tmp/other.git')
+    connection.update_columns(repository_id: other_repository.id)
+    assert_raises(@bridge::Refused) { @bridge.inspect_failed(connection.id, request.id, binding(connection.reload)) }
+    connection.update_columns(repository_id: original_repository_id)
+
+    request.update_columns(db_identity_sha256: '0' * 64)
+    assert_raises(@bridge::Refused) { @bridge.inspect_failed(connection.id, request.id, binding(connection)) }
+    request.update_columns(db_identity_sha256: Redmine::GitHost::DbIdentity.sha256(connection))
+    request.update_columns(number: 8)
+    assert_raises(@bridge::Refused) { @bridge.inspect_failed(connection.id, request.id, binding(connection)) }
+    request.update_columns(number: 7)
+    connection.update_columns(active: false)
+    assert_raises(@bridge::Refused) { @bridge.inspect_failed(connection.id, request.id, binding(connection)) }
+  end
+
+  def test_inspection_rejects_completed_and_malformed_terminal_rows
+    connection = sync_connection
+    request = add_request(connection, 7, 'inspect-three')
+    persist_snapshot(connection, request)
+    @bridge.complete(connection.id, request.id, RUN_ID)
+    assert_raises(@bridge::Refused) { @bridge.inspect_failed(connection.id, request.id, binding(connection)) }
+
+    request.update_columns(status: 'failed', attempt_count: 4, last_error_code: 'timeout', processed_at: nil)
+    assert_raises(@bridge::Refused) { @bridge.inspect_failed(connection.id, request.id, binding(connection)) }
+    request.update_columns(processed_at: Time.current, last_error_code: 'invalid_error')
+    assert_raises(@bridge::Refused) { @bridge.inspect_failed(connection.id, request.id, binding(connection)) }
+    request.update_columns(last_error_code: 'timeout', next_retry_at: 1.minute.from_now)
+    assert_raises(@bridge::Refused) { @bridge.inspect_failed(connection.id, request.id, binding(connection)) }
+  end
+
   private
 
   def sync_connection
@@ -419,7 +488,84 @@ class Redmine::GitHost::ChangeRequestRefreshRaceTest < ActiveSupport::TestCase
     end
   end
 
+  def test_inspection_wins_repository_lock_before_retry_and_receipt_becomes_stale
+    request, outcomes = inspect_vs_retry(first: :inspect)
+    assert_equal ['failed', RUN_ID], outcomes[0].values_at(:status, :run_id)
+    assert_equal({status: 'pending', replayed: false, authoritative: false}, outcomes[1])
+    assert_equal ['pending', NEXT_ID], [request.reload.status, request.run_id]
+    assert_raises(Redmine::GitHost::ChangeRequestRefreshBridge::Refused) do
+      Redmine::GitHost::ChangeRequestRefreshBridge.retry_failed(
+        @connection.id, request.id, outcomes[0][:run_id], OTHER_ID,
+        project_id: @connection.project_id, provider: 'github',
+        provider_instance: 'github.com', external_repository_id: '12345'
+      )
+    end
+  end
+
+  def test_retry_wins_repository_lock_before_inspection_and_inspection_refuses
+    request, outcomes = inspect_vs_retry(first: :retry)
+    assert_equal({status: 'pending', replayed: false, authoritative: false}, outcomes[0])
+    assert_kind_of Redmine::GitHost::ChangeRequestRefreshBridge::Refused, outcomes[1]
+    assert_equal ['pending', NEXT_ID], [request.reload.status, request.run_id]
+  end
+
   private
+
+  def inspect_vs_retry(first:)
+    project = Project.find('ecookbook')
+    @repository = Repository::Git.create!(
+      project: project, identifier: "inspect-race-#{SecureRandom.hex(4)}", url: '/tmp/inspect-race.git'
+    )
+    @connection = GitHostConnection.new(
+      project: project, provider: 'github', repository: @repository,
+      external_repository_id: '12345', provider_instance: 'github.com', sync_enabled: true
+    )
+    @connection.secret = 'synthetic-race-secret'
+    Redmine::GitHost::RepositoryLock.with_lock(@repository.id) { @connection.save! }
+    request = insert_event_and_request(7, 'inspect-race-event', RUN_ID)
+    bridge = Redmine::GitHost::ChangeRequestRefreshBridge
+    4.times { bridge.fail_request(@connection.id, request.id, RUN_ID, 'timeout') }
+    binding = {
+      project_id: project.id, provider: 'github', provider_instance: 'github.com',
+      external_repository_id: '12345'
+    }
+    inspect_action = -> { bridge.inspect_failed(@connection.id, request.id, binding) }
+    retry_action = -> { bridge.retry_failed(@connection.id, request.id, RUN_ID, NEXT_ID, binding) }
+    first_action, second_action = first == :inspect ? [inspect_action, retry_action] : [retry_action, inspect_action]
+
+    entered = Queue.new
+    started = Queue.new
+    release = Queue.new
+    first_thread = Thread.new do
+      ActiveRecord::Base.connection_pool.with_connection do
+        Redmine::GitHost::RepositoryLock.with_lock(@repository.id) do
+          entered << true
+          release.pop
+          first_action.call
+        end
+      rescue StandardError => e
+        e
+      end
+    end
+    entered.pop
+    second_thread = Thread.new do
+      ActiveRecord::Base.connection_pool.with_connection do
+        started << true
+        begin
+          second_action.call
+        rescue StandardError => e
+          e
+        end
+      end
+    end
+    started.pop
+    Thread.pass
+    release << true
+    joined = [first_thread, second_thread].map { |thread| thread.join(10) }
+    [first_thread, second_thread].zip(joined).each { |thread, done| thread.kill unless done }
+    assert joined.all?, 'inspection/retry race did not finish'
+    [request, [first_thread.value, second_thread.value]]
+  end
 
   def retry_vs_old_action(first:, old_action:, snapshot: false, lock_row: false)
     project = Project.find('ecookbook')
