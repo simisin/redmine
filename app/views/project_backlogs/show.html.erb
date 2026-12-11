@@ -33,21 +33,37 @@
   <% @sprints.each do |sprint| %>
     <% sprint_issues = @issues_by_sprint.fetch(sprint.id, []) %>
     <% sprint_count = @sprint_issue_counts.fetch(sprint.id, 0) %>
+    <% sprint_name_id = "scrum-sprint-name-#{sprint.id}" %>
     <section class="scrum-backlog-section" aria-labelledby="scrum-sprint-<%= sprint.id %>">
-      <h3 id="scrum-sprint-<%= sprint.id %>"><%= sprint.name %> <span class="scrum-backlog-count"><%= sprint_count %></span></h3>
+      <h3 id="scrum-sprint-<%= sprint.id %>"><span id="<%= sprint_name_id %>" class="scrum-sprint-name"><%= sprint.name %></span> <span class="scrum-backlog-count"><%= sprint_count %></span></h3>
       <p class="scrum-backlog-dates"><%= format_date(sprint.starts_on) %> – <%= format_date(sprint.ends_on) %></p>
       <p class="scrum-backlog-state"><%= l(:label_scrum_state) %>: <%= l(:"label_scrum_state_#{sprint.state}") %></p>
       <% if User.current.allowed_to?(:edit_project, @project) %>
         <div class="scrum-sprint-actions">
-          <%= link_to l(:label_scrum_history), project_sprint_path(@project, sprint) %>
-          <%= link_to l(:button_edit), edit_project_sprint_path(@project, sprint) unless sprint.state == 'closed' %>
+          <% history_id = "scrum-sprint-history-#{sprint.id}" %>
+          <%= link_to l(:label_scrum_history), project_sprint_path(@project, sprint),
+                      :id => history_id, :aria => {:labelledby => "#{history_id} #{sprint_name_id}"} %>
+          <% unless sprint.state == 'closed' %>
+            <% edit_id = "scrum-sprint-edit-#{sprint.id}" %>
+            <%= link_to l(:button_edit), edit_project_sprint_path(@project, sprint),
+                        :id => edit_id, :aria => {:labelledby => "#{edit_id} #{sprint_name_id}"} %>
+          <% end %>
           <% case sprint.state %>
           <% when 'planned' %>
-            <%= button_to l(:label_scrum_start), start_project_sprint_path(@project, sprint), :method => :patch %>
+            <% start_id = "scrum-sprint-start-#{sprint.id}" %>
+            <%= button_to l(:label_scrum_start), start_project_sprint_path(@project, sprint),
+                          :method => :patch, :id => start_id,
+                          :aria => {:labelledby => "#{start_id} #{sprint_name_id}"} %>
           <% when 'active' %>
-            <%= button_to l(:label_scrum_close), close_project_sprint_path(@project, sprint), :method => :patch %>
+            <% close_id = "scrum-sprint-close-#{sprint.id}" %>
+            <%= button_to l(:label_scrum_close), close_project_sprint_path(@project, sprint),
+                          :method => :patch, :id => close_id,
+                          :aria => {:labelledby => "#{close_id} #{sprint_name_id}"} %>
           <% when 'closed' %>
-            <%= button_to l(:label_scrum_reopen), reopen_project_sprint_path(@project, sprint), :method => :patch %>
+            <% reopen_id = "scrum-sprint-reopen-#{sprint.id}" %>
+            <%= button_to l(:label_scrum_reopen), reopen_project_sprint_path(@project, sprint),
+                          :method => :patch, :id => reopen_id,
+                          :aria => {:labelledby => "#{reopen_id} #{sprint_name_id}"} %>
           <% end %>
         </div>
       <% end %>
