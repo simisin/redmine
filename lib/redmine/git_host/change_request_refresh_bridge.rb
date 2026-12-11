@@ -137,6 +137,29 @@ module Redmine
         end
       end
 
+      def inspect_failed(connection_id, request_id, binding)
+        raise Refused unless valid_id?(connection_id) && valid_id?(request_id) && binding.is_a?(Hash)
+
+        with_locked_request_identity(connection_id, request_id) do |request, _event, _delivery, connection, _repository|
+          raise Refused unless binding == {
+            project_id: connection.project_id, provider: connection.provider,
+            provider_instance: connection.provider_instance,
+            external_repository_id: connection.external_repository_id
+          }
+          raise Refused unless request.status == 'failed' &&
+                               request.attempt_count == GitHostChangeRequestRefreshRequest::MAX_ATTEMPTS &&
+                               request.operator_retry_count == 0 && request.previous_run_id.nil? &&
+                               request.previous_error_code.nil? && request.operator_retried_at.nil? &&
+                               request.processed_at && request.next_retry_at.nil? &&
+                               GitHostChangeRequestRefreshRequest::ERROR_CODES.include?(request.last_error_code)
+
+          {
+            status: 'failed', connection_id: connection.id, request_id: request.id,
+            run_id: request.run_id, authoritative: false
+          }
+        end
+      end
+
       def with_locked_request(connection_id, request_id, run_id)
         raise Refused unless valid_id?(connection_id) && valid_id?(request_id) &&
                              GitHostChangeRequestRefreshRequest::UUID_V4.match?(run_id)
