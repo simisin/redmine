@@ -61,6 +61,14 @@ of the pinned 30-plugin set. Repeat the route, hook, write, denial, migration,
 and combined-plugin checks against each unchanged pinned plugin on isolated
 data before certifying compatibility.
 
+Maintainer rule for pinned callback guards: verify the exact plugin source and
+callback event conditions before installation and each guarded action. Keep the
+host wrapper's model lock order aligned with core write paths, and test
+concurrent core and plugin updates on SQLite, PostgreSQL, and MySQL/Trilogy.
+Any plugin, host, or Rails callback change requires a new source pin and
+authenticated route and persisted-state comparison. A passing guard alone
+does not select a plugin for the safe roster.
+
 ## Private 30-plugin evidence check
 
 From the repository root, verify the pinned private smoke record without
@@ -113,16 +121,18 @@ risks and the remaining compatibility gates are resolved.
 
 ## Redmine Auto Assign compatibility status
 
-The unchanged Redmine Auto Assign 2026.10.0 plugin has a reproducible
-issue-permission boundary blocker in isolated SQLite checks. Three nearby core
-tests also fail with the plugin enabled. The plugin remains excluded from the
-safe 30-plugin roster; this is not a full compatibility or security assessment.
-Other databases, Windows, combined plugins, background jobs, and
-Python-forwarded paths remain unverified.
+The unchanged Redmine Auto Assign 2026.10.0 plugin showed an issue-permission
+boundary blocker in isolated tests. A pinned first-party host guard passed
+bounded route and persisted-state checks on SQLite, PostgreSQL, and
+MySQL/Trilogy; the plugin source remains unchanged. Three nearby core tests
+still fail with the plugin enabled. The plugin remains excluded from the safe
+30-plugin roster; this is not a full compatibility or security assessment.
+Windows, combined plugins, background jobs, Python-forwarded paths, and
+production deployment remain unverified.
 
 Maintainer rule: verify an unchanged pinned plugin checkout before and after
 testing, then compare authenticated routes and persisted state with and without
 the plugin for both permitted and denied roles. Include callback effects,
-workflow limits, and nearby core tests. Reassess any plugin or host change and
-keep this candidate excluded until the permission boundary and failed tests
-are resolved and the remaining deployment gates pass.
+workflow limits, concurrent core paths, and nearby core tests. Reassess any
+plugin, host, or Rails change and keep this candidate excluded until the failed
+tests are resolved and the remaining deployment gates pass.
