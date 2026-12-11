@@ -38,6 +38,7 @@ class IssueRelationsController < ApplicationController
 
   def show
     raise Unauthorized unless @relation.visible?
+    return if api_request? && python_issue_relation_detail_preflight?
 
     respond_to do |format|
       format.html {head :ok}
@@ -100,6 +101,56 @@ class IssueRelationsController < ApplicationController
   end
 
   private
+
+  def python_issue_relation_detail_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Issue-Relation-Detail-Preflight']
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker
+
+    user = User.current
+    source = @relation.issue_from
+    target = @relation.issue_to
+    project = source&.project
+    return false unless [@relation.id, source&.id, target&.id, project&.id, user&.id].all? do |id|
+      id.is_a?(Integer) && id.positive?
+    end
+    return false unless source.project_id == project.id && target.project_id == project.id
+    return false unless request.get? && request.format.json? && request.query_string.empty?
+    return false unless request.path == "/relations/#{@relation.id}.json" && params[:id].to_s == @relation.id.to_s
+    return false unless request.content_length.to_i.zero?
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
+
+      position = body.pos
+      body.rewind
+      has_body = !body.read(1).to_s.empty?
+      body.seek(position)
+      return false if has_body
+    end
+    return false unless user.instance_of?(User) && user.active? && user.admin?
+
+    unsupported_headers = %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since If-Range Range X-Redmine-Nometa]
+    return false if unsupported_headers.any? {|name| !request.headers[name].nil?}
+    return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+    return false unless Setting.rest_api_enabled?
+    return false unless project.active? && project.is_public? && project.enabled_module('issue_tracking')
+    return false if source.is_private? || target.is_private?
+
+    plugin_directories = Redmine::PluginLoader.directories
+    return false unless plugin_directories.is_a?(Array) && plugin_directories.empty?
+    return false unless Redmine::Plugin.registered_plugins.empty?
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+
+    head :no_content,
+         'X-Redmine-Python-Issue-Relation-Detail-Preflight' => 'approved',
+         'X-Redmine-Python-Issue-Relation-Detail-Relation-ID' => @relation.id.to_s,
+         'X-Redmine-Python-Issue-Relation-Detail-From-ID' => source.id.to_s,
+         'X-Redmine-Python-Issue-Relation-Detail-To-ID' => target.id.to_s,
+         'X-Redmine-Python-Issue-Relation-Detail-Project-ID' => project.id.to_s,
+         'X-Redmine-Python-Issue-Relation-Detail-Admin-ID' => user.id.to_s
+    true
+  end
 
   def python_issue_relations_preflight?
     token = ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATIONS_OWNER_TOKEN']
