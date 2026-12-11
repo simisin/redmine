@@ -168,6 +168,7 @@ class DocumentsController < ApplicationController
     return false unless request.get? && request.format.json? && request.query_string.empty?
     return false unless request.path == "/documents/#{@document.id}.json" && params[:id].to_s == @document.id.to_s
     return false unless request.content_length.to_i.zero?
+
     if (body = request.body)
       return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
 
@@ -180,6 +181,7 @@ class DocumentsController < ApplicationController
     return false unless user.instance_of?(User) && user.active? && user.admin?
     return false unless request.headers['X-Redmine-API-Key'].present? ||
                         /\A(?:Basic|Bearer) /i.match?(request.authorization.to_s)
+
     unsupported_headers = %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since If-Range Range X-Redmine-Nometa]
     return false if unsupported_headers.any? {|name| !request.headers[name].nil?}
     return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
@@ -197,6 +199,7 @@ class DocumentsController < ApplicationController
               @document.created_on&.utc&.iso8601, @document.updated_on&.utc&.iso8601]
     return false unless fields.all? {|field| field.nil? || (field.is_a?(String) && field.valid_encoding?)}
     return false unless fields[0..2].all?(&:present?)
+
     digest_input = fields.map do |field|
       next '-1:'.b if field.nil?
 
