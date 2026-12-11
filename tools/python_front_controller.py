@@ -10,7 +10,9 @@ import ipaddress
 import os
 import re
 import stat
+import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable
@@ -73,6 +75,7 @@ from python_project_route import (
     MAX_PROJECT_JSON_BYTES,
     ProjectRouteUnavailable,
     _sqlite_file,
+    project_owned_json,
     project_json_with_oracle,
 )
 from python_roles_route import RolesRouteUnavailable, roles_json
@@ -88,6 +91,7 @@ from websockets.exceptions import ConnectionClosed, WebSocketException
 HEADER_NAME = re.compile(rb"\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 PUBLIC_HOST = re.compile(r"\A[a-z0-9.-]+(?::[0-9]{1,5})?\Z", re.IGNORECASE)
 PROJECT_JSON_PATH = re.compile(rb"\A/projects/([1-9][0-9]{0,18})\.json\Z")
+PROJECT_PREFLIGHT_HEADER = b"x-redmine-python-project-preflight"
 ISSUE_JSON_PATH = re.compile(rb"\A/issues/([1-9][0-9]{0,18})\.json\Z")
 ISSUE_STATUSES_JSON_PATH = b"/issue_statuses.json"
 ISSUE_STATUS_PREFLIGHT_HEADER = b"x-redmine-python-issue-status-preflight"
@@ -117,6 +121,7 @@ DOCUMENTS_JSON_PATH = re.compile(
 )
 DOCUMENTS_PREFLIGHT_HEADER = b"x-redmine-python-documents-preflight"
 OWNER_PREFLIGHT_HEADERS = {
+    PROJECT_PREFLIGHT_HEADER,
     ISSUE_STATUS_PREFLIGHT_HEADER,
     TRACKERS_PREFLIGHT_HEADER,
     ISSUE_PRIORITIES_PREFLIGHT_HEADER,
@@ -287,6 +292,8 @@ class PythonFrontController:
         limits: ProxyLimits | None = None,
         git_gateway: GitHostIngressGateway | None = None,
         project_database: Path | None = None,
+        project_owner_mode: bool = False,
+        project_owner_token: bytes | None = None,
         issue_database: Path | None = None,
         issue_status_database: Path | None = None,
         issue_status_owner_mode: bool = False,
@@ -325,6 +332,21 @@ class PythonFrontController:
             raise ValueError("Public host is invalid")
         if project_database is not None and not project_database.is_absolute():
             raise ValueError("Project SQLite database path must be absolute")
+        if type(project_owner_mode) is not bool:
+            raise ValueError("Project owner mode is invalid")
+        if project_owner_mode and (
+            project_database is None
+            or not isinstance(project_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(project_owner_token)
+        ):
+            raise ValueError("Project owner configuration is invalid")
+        if project_owner_mode:
+            if os.environ.get("TZ") != "UTC":
+                raise ValueError("Project owner process timezone must be UTC")
+            if hasattr(time, "tzset"):
+                time.tzset()
+            if datetime.now().astimezone().utcoffset() != timedelta(0):
+                raise ValueError("Project owner process timezone must be UTC")
         if issue_database is not None and not issue_database.is_absolute():
             raise ValueError("Issue SQLite database path must be absolute")
         if issue_status_database is not None and not issue_status_database.is_absolute():
@@ -435,6 +457,7 @@ class PythonFrontController:
             raise ValueError("Documents owner configuration is invalid")
         owner_tokens = [
             token for enabled, token in (
+                (project_owner_mode, project_owner_token),
                 (issue_status_owner_mode, issue_status_owner_token),
                 (trackers_owner_mode, trackers_owner_token),
                 (issue_priorities_owner_mode, issue_priorities_owner_token),
@@ -449,6 +472,11 @@ class PythonFrontController:
         ]
         if len(set(owner_tokens)) != len(owner_tokens):
             raise ValueError("Owner route tokens must differ")
+        if project_owner_mode:
+            try:
+                _sqlite_file(project_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Project owner database is invalid") from exc
         if issue_status_owner_mode:
             try:
                 _sqlite_file(issue_status_database)
@@ -504,6 +532,8 @@ class PythonFrontController:
         self.limits = limits or ProxyLimits()
         self.git_gateway = git_gateway
         self.project_database = project_database
+        self.project_owner_mode = project_owner_mode
+        self.project_owner_token = project_owner_token if project_owner_mode else None
         self.issue_database = issue_database
         self.issue_status_database = issue_status_database
         self.issue_status_owner_mode = issue_status_owner_mode
@@ -585,6 +615,7 @@ class PythonFrontController:
                 groups_owner_token, groups_database, groups_json,
             )
         self.project_promotions = 0
+        self.project_owned_responses = 0
         self.issue_promotions = 0
         self.issue_status_promotions = 0
         self.issue_status_owned_responses = 0
@@ -828,6 +859,17 @@ class PythonFrontController:
             return route
         if any(name == b"x-redmine-nometa" for name, _ in headers):
             return None
+        if self.project_owner_mode:
+            match = PROJECT_JSON_PATH.fullmatch(target)
+            if match is not None:
+                project_id = int(match.group(1))
+                if project_id > 2**63 - 1:
+                    return None
+                return OwnedJSONRoute(
+                    "project", PROJECT_PREFLIGHT_HEADER,
+                    self.project_owner_token, self.project_database,
+                    partial(project_owned_json, project_id=project_id),
+                )
         if self.group_detail_owner_mode:
             match = GROUP_DETAIL_JSON_PATH.fullmatch(target)
             if match is not None:
@@ -1028,6 +1070,7 @@ class PythonFrontController:
                                             timeout=read_budget,
                                         )
                                     except (
+                                        ProjectRouteUnavailable,
                                         IssueStatusRouteUnavailable,
                                         TrackersRouteUnavailable,
                                         IssuePrioritiesRouteUnavailable,
@@ -1061,6 +1104,8 @@ class PythonFrontController:
                                     )
                                     if owner_route.kind == "issue_status":
                                         self.issue_status_owned_responses += 1
+                                    elif owner_route.kind == "project":
+                                        self.project_owned_responses += 1
                                     elif owner_route.kind == "trackers":
                                         self.trackers_owned_responses += 1
                                     elif owner_route.kind == "issue_priorities":
@@ -1598,6 +1643,10 @@ def main() -> None:
     if owner_mode not in {"0", "1"}:
         raise ValueError("Issue status owner mode is invalid")
     owner_token = os.environ.get("REDMINE_PYTHON_FRONT_ISSUE_STATUS_OWNER_TOKEN")
+    project_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_PROJECT_OWNER", "0")
+    if project_owner_mode not in {"0", "1"}:
+        raise ValueError("Project owner mode is invalid")
+    project_owner_token = os.environ.get("REDMINE_PYTHON_FRONT_PROJECT_OWNER_TOKEN")
     trackers_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_TRACKERS_OWNER", "0")
     if trackers_owner_mode not in {"0", "1"}:
         raise ValueError("Trackers owner mode is invalid")
@@ -1662,6 +1711,12 @@ def main() -> None:
         project_database=(
             Path(os.environ["REDMINE_PYTHON_FRONT_PROJECT_SQLITE_DB"])
             if os.environ.get("REDMINE_PYTHON_FRONT_PROJECT_SQLITE_DB")
+            else None
+        ),
+        project_owner_mode=project_owner_mode == "1",
+        project_owner_token=(
+            project_owner_token.encode("ascii")
+            if project_owner_mode == "1" and project_owner_token
             else None
         ),
         issue_database=(

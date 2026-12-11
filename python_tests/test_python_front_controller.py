@@ -22,6 +22,7 @@ from websockets.exceptions import ConnectionClosed
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from python_front_controller import (
+    PROJECT_PREFLIGHT_HEADER,
     DOCUMENTS_PREFLIGHT_HEADER,
     ISSUE_CATEGORIES_PREFLIGHT_HEADER,
     ISSUE_PRIORITIES_PREFLIGHT_HEADER,
@@ -49,7 +50,7 @@ from python_document_categories_route import (
 )
 from python_groups_route import group_detail_json, groups_json, groups_json_with_oracle
 from python_issue_status_route import issue_status_json, issue_status_json_with_oracle
-from python_project_route import project_json, project_json_with_oracle
+from python_project_route import project_json, project_json_with_oracle, project_owned_json
 from python_roles_route import roles_json
 from python_trackers_route import CORE_FIELDS, trackers_json, trackers_json_with_oracle
 
@@ -777,12 +778,14 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 "CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT, "
                 "identifier TEXT, description TEXT, homepage TEXT, status INTEGER, "
                 "is_public INTEGER, inherit_members INTEGER, created_on TEXT, "
-                "updated_on TEXT)"
+                "updated_on TEXT, parent_id INTEGER, default_version_id INTEGER, "
+                "default_assigned_to_id INTEGER)"
             )
+            database.execute("CREATE TABLE custom_fields (id INTEGER PRIMARY KEY, type TEXT)")
             database.execute(
                 "INSERT INTO projects VALUES "
                 "(1, 'Example', 'example', 'Description', '', 1, 1, 0, "
-                "'2026-12-10 00:00:00', '2026-12-10 00:01:00')"
+                "'2026-12-10 00:00:00', '2026-12-10 00:01:00', NULL, NULL, NULL)"
             )
         self.backend.response_status = 200
         body = project_json(database_path, 1)
@@ -799,6 +802,162 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             project_database=database_path,
         )
         return database_path, body, front
+
+    def prepare_project_owner(self):
+        database_path, original, _ = self.prepare_project_route()
+        previous_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+        def restore_tz():
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            if hasattr(time, "tzset"):
+                time.tzset()
+
+        self.addCleanup(restore_tz)
+        token = b"synthetic-project-owner-token-for-tests-only"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            project_database=database_path, project_owner_mode=True,
+            project_owner_token=token,
+        )
+        return database_path, original, token, front
+
+    async def test_project_owner_uses_private_preflight_and_exact_json(self):
+        database_path, _, token, front = self.prepare_project_owner()
+        self.backend.response_status = 204
+        self.backend.response_headers = [
+            (PROJECT_PREFLIGHT_HEADER, b"approved"),
+            (b"content-type", b"text/plain"),
+            (b"etag", b'"rails-preflight"'),
+            (b"cache-control", b"public"),
+            (b"set-cookie", b"session=rails; Secure; HttpOnly"),
+        ]
+        self.backend.response_chunks = [b""]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/1.json", query=b"",
+            chunks=[b""], headers=[
+                (b"host", b"redmine.example.test"),
+                (PROJECT_PREFLIGHT_HEADER, b"forged"),
+            ],
+        )
+        expected = project_owned_json(database_path, 1)
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.project_owned_responses)
+        self.assertEqual(0, front.project_promotions)
+        self.assertEqual(
+            [(PROJECT_PREFLIGHT_HEADER, token)],
+            [(name, value) for name, value in self.backend.requests[-1]["headers"]
+             if name == PROJECT_PREFLIGHT_HEADER],
+        )
+        headers = output[0]["headers"]
+        self.assertIn((b"content-type", b"application/json; charset=utf-8"), headers)
+        self.assertIn((b"content-length", str(len(expected)).encode()), headers)
+        self.assertIn((b"cache-control", b"no-store"), headers)
+        self.assertIn((b"set-cookie", b"session=rails; Secure; HttpOnly"), headers)
+        for name in (PROJECT_PREFLIGHT_HEADER, b"etag"):
+            self.assertNotIn(name, [header[0] for header in headers])
+
+    async def test_project_owner_denial_and_failed_renderer_use_rails(self):
+        database_path, original, _, front = self.prepare_project_owner()
+        self.backend.response_status = 403
+        self.backend.response_headers = [(b"content-type", b"text/plain")]
+        self.backend.response_chunks = [b"denied"]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/1.json", query=b"", chunks=[b""],
+        )
+        self.assertEqual(403, output[0]["status"])
+        self.assertEqual(b"denied", b"".join(item.get("body", b"") for item in output[1:]))
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("INSERT INTO custom_fields VALUES (1, 'ProjectCustomField')")
+        self.backend.scripted_responses = [
+            (204, [(PROJECT_PREFLIGHT_HEADER, b"approved")], [b""]),
+            (200, [(b"content-type", b"application/json")], [original]),
+        ]
+        self.backend.requests.clear()
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/1.json", query=b"", chunks=[b""],
+        )
+        self.assertEqual(original, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertNotIn(PROJECT_PREFLIGHT_HEADER, [
+            name for name, _ in self.backend.requests[-1]["headers"]
+        ])
+        self.assertEqual(0, front.project_owned_responses)
+
+    async def test_project_owner_rejects_invalid_approval_and_ineligible_requests(self):
+        _, original, _, front = self.prepare_project_owner()
+        self.backend.scripted_responses = [
+            (204, [(PROJECT_PREFLIGHT_HEADER, b"wrong")], [b""]),
+            (200, [(b"content-type", b"application/json")], [original]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/1.json", query=b"", chunks=[b""],
+        )
+        self.assertEqual(original, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(0, front.project_owned_responses)
+        self.backend.scripted_responses.clear()
+        self.backend.response_status = 200
+        self.backend.response_headers = [(b"content-type", b"application/json")]
+        self.backend.response_chunks = [original]
+        for method, path, query, chunks, extra in (
+            ("GET", b"/projects/01.json", b"", [b""], []),
+            ("GET", b"/projects/0.json", b"", [b""], []),
+            ("GET", b"/projects/9223372036854775808.json", b"", [b""], []),
+            ("GET", b"/projects/1.xml", b"", [b""], []),
+            ("POST", b"/projects/1.json", b"", [b""], []),
+            ("GET", b"/projects/1.json", b"include=trackers", [b""], []),
+            ("GET", b"/projects/1.json", b"", [b"body"], []),
+            ("GET", b"/projects/1.json", b"", [b""], [(b"range", b"bytes=0-1")]),
+            ("GET", b"/projects/1.json", b"", [b""], [(b"if-none-match", b'"x"')]),
+            ("GET", b"/projects/1.json", b"", [b""], [(b"x-redmine-nometa", b"1")]),
+        ):
+            with self.subTest(method=method, path=path, query=query, extra=extra):
+                await self.request(
+                    front=front, method=method, path=path, query=query, chunks=chunks,
+                    headers=[(b"host", b"redmine.example.test"), *extra],
+                )
+                self.assertNotIn(PROJECT_PREFLIGHT_HEADER, [
+                    name for name, _ in self.backend.requests[-1]["headers"]
+                ])
+        self.assertEqual(0, front.project_owned_responses)
+
+    def test_project_owner_requires_utc_distinct_token_and_safe_database(self):
+        database_path, _, token, _ = self.prepare_project_owner()
+        with self.assertRaisesRegex(ValueError, "tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                project_database=database_path, project_owner_mode=True,
+                project_owner_token=token,
+                issue_status_database=database_path, issue_status_owner_mode=True,
+                issue_status_owner_token=token,
+            )
+        os.environ.pop("TZ")
+        if hasattr(time, "tzset"):
+            time.tzset()
+        with self.assertRaisesRegex(ValueError, "timezone must be UTC"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                project_database=database_path, project_owner_mode=True,
+                project_owner_token=token,
+            )
+        os.environ["TZ"] = "UTC"
+        if hasattr(time, "tzset"):
+            time.tzset()
+        alias = Path(self.directory.name) / "alias.sqlite3"
+        alias.symlink_to(database_path)
+        with self.assertRaisesRegex(ValueError, "database is invalid"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                project_database=alias, project_owner_mode=True,
+                project_owner_token=token,
+            )
 
     async def test_simple_project_candidate_runs_after_rails_and_preserves_response(
         self,
