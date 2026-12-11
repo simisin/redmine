@@ -53,3 +53,9 @@ Iteration 5-2 compared the full-tree Gitleaks result with a clean `origin/main` 
 - When a full-tree secret scan reports findings, compare with a clean base-tree scan and scan the changed files separately. A stable inherited count does not clear the baseline, but it distinguishes this patch's exposure from pre-existing findings.
 - For a compatible Yarn transitive update, regenerate only its lock entry with Yarn Classic, verify the registry integrity and frozen install, then run the existing audit and lint gates. Keep the parent dependency range and unrelated lock entries unchanged.
 - When Rails constrains a direct gem below its latest major release, document the newest compatible floor and verify the affected behavior. A fresh resolution may already select that version; keep `Gemfile.lock` local and require the hosted compatibility matrix before merging.
+
+## Node.js 26 stylelint runtime, 2026-12-11
+
+Node.js 26 is in Active LTS; [26.15.0](https://nodejs.org/en/blog/release/v26.15.0/) is a security release. The stylelint job requests the latest 26.x patch through `setup-node@v7` and `check-latest`. This may require a download even when an older 26.x is cached. The Ubuntu 26.04 runner provides Yarn Classic separately; Node 26 does not bundle Corepack.
+
+When changing this runtime, verify the actual Node and Yarn versions, frozen-lockfile install, dependency audit, and Stylelint result on the runner. Keep all 19 required check names and the branch ruleset unchanged. If compatibility or download availability blocks the job, revert the Node selector to 24 and remove `check-latest` without changing dependency files or weakening the audit.
