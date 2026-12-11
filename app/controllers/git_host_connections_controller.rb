@@ -26,11 +26,25 @@ class GitHostConnectionsController < ApplicationController
     connection = GitHostConnection.where(project_id: @project.id, sync_enabled: true).find_by(id: params[:id])
     return render_404 unless connection
 
-    events = connection.change_request_events.order(id: :desc).limit(100)
+    events = connection.change_request_events.order(id: :desc).limit(100).to_a
+    refresh_by_event = GitHostChangeRequestRefreshRequest.where(
+      git_host_connection_id: connection.id, git_host_change_request_event_id: events.map(&:id)
+    ).pluck(:git_host_change_request_event_id, :status, :attempt_count,
+            :next_retry_at, :processed_at, :last_error_code).index_by(&:first)
+    unless refresh_by_event.values.all? { |row| valid_refresh_row?(row) }
+      return head :service_unavailable
+    end
+
     render json: events.map { |event|
+      refresh = refresh_by_event[event.id]
       {
         id: event.id, number: event.number, title: event.title, state: event.state,
-        action: event.action, url: event.url, event_at: event.event_at.iso8601
+        action: event.action, url: event.url, event_at: event.event_at.iso8601,
+        refresh: refresh && {
+          status: refresh[1], attempt_count: refresh[2],
+          next_retry_at: refresh[3]&.iso8601, processed_at: refresh[4]&.iso8601,
+          last_error_code: refresh[5]
+        }
       }
     }
   end
@@ -114,6 +128,14 @@ class GitHostConnectionsController < ApplicationController
   end
 
   private
+
+  def valid_refresh_row?(row)
+    row.size == 6 && row[0].is_a?(Integer) &&
+      GitHostChangeRequestRefreshRequest::STATUSES.include?(row[1]) &&
+      row[2].is_a?(Integer) && row[2].between?(0, GitHostChangeRequestRefreshRequest::MAX_ATTEMPTS) &&
+      [row[3], row[4]].all? { |value| value.nil? || value.respond_to?(:iso8601) } &&
+      (row[5].nil? || GitHostChangeRequestRefreshRequest::ERROR_CODES.include?(row[5]))
+  end
 
   def require_trusted_tls
     head :service_unavailable unless request.env[Redmine::GitHost::Ingress::TLS_VERIFIED_KEY] == true
