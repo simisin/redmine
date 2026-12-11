@@ -142,18 +142,24 @@ tests are resolved and the remaining deployment gates pass.
 The unchanged, pinned Theme Changer 0.7.1 plugin showed an account-state
 consistency blocker in isolated HTML and API checks. A first-party guard for
 the account-save route passed bounded checks on SQLite, PostgreSQL, and
-MySQL/Trilogy without changing the plugin source. The plugin's own tests cannot
-start with the current SimpleCov API. Other plugin features, combined plugins,
-Windows, and production directory-writer policy remain unverified. Keep the
-candidate excluded from the safe 30-plugin roster; the guard does not certify
-full compatibility or security.
+MySQL/Trilogy without changing the plugin source. An explicitly loaded,
+test-only SimpleCov 1.3.2 adapter allowed the plugin's three unchanged test
+files to pass with 8 runs and 23 assertions on each database. Other plugin
+features, combined plugins, Windows, and production directory-writer policy
+remain unverified. Keep the candidate pending and excluded from the safe
+30-plugin roster; these bounded tests do not certify full compatibility or
+security.
 
 Maintainer rule: any plugin version or source change, or a core account-action
 change, requires a new verified source pin and real-route comparison on all
 three databases. Recheck successful and rejected saves, CSRF, sudo, API
 authentication, session-token renewal, and no-plugin behavior. Keep the host
-guard active and the candidate excluded until the plugin's own tests and the
-remaining selection gates pass.
+guard active and the candidate excluded until the remaining selection gates
+pass. Load the coverage adapter only in an explicit test process. After a
+SimpleCov, plugin, or host test-helper change, recheck the pinned source, run
+the unchanged plugin tests and host/no-plugin controls on all three databases,
+and verify that generated coverage is removed from the plugin source tree
+before each subsequent test boot.
 
 ## Redmine Start Page compatibility status
 
