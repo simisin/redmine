@@ -110,3 +110,19 @@ GET and HEAD refusal, valid and invalid CSRF tokens, ordinary POST deletion,
 file paths, listings, and a symlinked log root. Never bypass the guard for an
 unrecognized plugin. Keep the plugin excluded until deployment writer/rotation
 risks and the remaining compatibility gates are resolved.
+
+## Redmine Auto Assign compatibility status
+
+The unchanged Redmine Auto Assign 2026.10.0 plugin has a reproducible
+issue-permission boundary blocker in isolated SQLite checks. Three nearby core
+tests also fail with the plugin enabled. The plugin remains excluded from the
+safe 30-plugin roster; this is not a full compatibility or security assessment.
+Other databases, Windows, combined plugins, background jobs, and
+Python-forwarded paths remain unverified.
+
+Maintainer rule: verify an unchanged pinned plugin checkout before and after
+testing, then compare authenticated routes and persisted state with and without
+the plugin for both permitted and denied roles. Include callback effects,
+workflow limits, and nearby core tests. Reassess any plugin or host change and
+keep this candidate excluded until the permission boundary and failed tests
+are resolved and the remaining deployment gates pass.
