@@ -440,6 +440,7 @@ class Redmine::ApiTest::PythonDocumentsRouteTest < Redmine::ApiTest::Base
       'PYTHONUTF8' => '1',
       'PYTHONDONTWRITEBYTECODE' => '1'
     }
+    environment['TZ'] = ENV['TZ'] if ENV.key?('TZ')
     candidate, _error, status = Open3.capture3(
       environment, 'python3', '-c', script, Rails.root.join('tools').to_s,
       database.to_s, project_id.to_s, :chdir => Rails.root.to_s,
