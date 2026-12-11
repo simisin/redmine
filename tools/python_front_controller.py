@@ -90,7 +90,7 @@ from python_project_route import (
     project_owned_json,
     project_json_with_oracle,
 )
-from python_roles_route import RolesRouteUnavailable, roles_json
+from python_roles_route import RolesRouteUnavailable, role_detail_json, roles_json
 from python_trackers_route import (
     MAX_TRACKERS_JSON_BYTES,
     TrackersRouteUnavailable,
@@ -131,6 +131,11 @@ ISSUE_CATEGORY_DETAIL_CATEGORY_DIGEST_HEADER = b"x-redmine-python-issue-category
 ISSUE_CATEGORY_DETAIL_PROJECT_DIGEST_HEADER = b"x-redmine-python-issue-category-detail-project-name-sha256"
 ROLES_JSON_PATH = b"/roles.json"
 ROLES_PREFLIGHT_HEADER = b"x-redmine-python-roles-preflight"
+ROLE_DETAIL_JSON_PATH = re.compile(rb"\A/roles/([1-9][0-9]{0,18})\.json\Z")
+ROLE_DETAIL_PREFLIGHT_HEADER = b"x-redmine-python-role-detail-preflight"
+ROLE_DETAIL_ROLE_ID_HEADER = b"x-redmine-python-role-detail-role-id"
+ROLE_DETAIL_ADMIN_ID_HEADER = b"x-redmine-python-role-detail-admin-id"
+ROLE_DETAIL_DIGEST_HEADER = b"x-redmine-python-role-detail-digest"
 GROUPS_JSON_PATH = b"/groups.json"
 GROUPS_PREFLIGHT_HEADER = b"x-redmine-python-groups-preflight"
 GROUP_DETAIL_JSON_PATH = re.compile(rb"\A/groups/([1-9][0-9]{0,18})\.json\Z")
@@ -184,6 +189,10 @@ OWNER_PREFLIGHT_HEADERS = {
     ISSUE_CATEGORY_DETAIL_CATEGORY_DIGEST_HEADER,
     ISSUE_CATEGORY_DETAIL_PROJECT_DIGEST_HEADER,
     ROLES_PREFLIGHT_HEADER,
+    ROLE_DETAIL_PREFLIGHT_HEADER,
+    ROLE_DETAIL_ROLE_ID_HEADER,
+    ROLE_DETAIL_ADMIN_ID_HEADER,
+    ROLE_DETAIL_DIGEST_HEADER,
     GROUPS_PREFLIGHT_HEADER,
     GROUP_DETAIL_PREFLIGHT_HEADER,
     DOCUMENTS_PREFLIGHT_HEADER,
@@ -401,6 +410,9 @@ class PythonFrontController:
         roles_database: Path | None = None,
         roles_owner_mode: bool = False,
         roles_owner_token: bytes | None = None,
+        role_detail_database: Path | None = None,
+        role_detail_owner_mode: bool = False,
+        role_detail_owner_token: bytes | None = None,
         groups_database: Path | None = None,
         groups_owner_mode: bool = False,
         groups_owner_token: bytes | None = None,
@@ -547,6 +559,14 @@ class PythonFrontController:
             or not OWNER_TOKEN.fullmatch(roles_owner_token)
         ):
             raise ValueError("Roles owner configuration is invalid")
+        if type(role_detail_owner_mode) is not bool:
+            raise ValueError("Role detail owner mode is invalid")
+        if role_detail_owner_mode and (
+            role_detail_database is None
+            or not isinstance(role_detail_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(role_detail_owner_token)
+        ):
+            raise ValueError("Role detail owner configuration is invalid")
         if type(groups_owner_mode) is not bool:
             raise ValueError("Groups owner mode is invalid")
         if groups_owner_mode and (
@@ -643,6 +663,7 @@ class PythonFrontController:
                 (issue_categories_owner_mode, issue_categories_owner_token),
                 (issue_category_detail_owner_mode, issue_category_detail_owner_token),
                 (roles_owner_mode, roles_owner_token),
+                (role_detail_owner_mode, role_detail_owner_token),
                 (groups_owner_mode, groups_owner_token),
                 (group_detail_owner_mode, group_detail_owner_token),
                 (documents_owner_mode, documents_owner_token),
@@ -700,6 +721,11 @@ class PythonFrontController:
                 _sqlite_file(roles_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Roles owner database is invalid") from exc
+        if role_detail_owner_mode:
+            try:
+                _sqlite_file(role_detail_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Role detail owner database is invalid") from exc
         if groups_owner_mode:
             try:
                 _sqlite_file(groups_database)
@@ -782,6 +808,11 @@ class PythonFrontController:
         self.roles_database = roles_database
         self.roles_owner_mode = roles_owner_mode
         self.roles_owner_token = roles_owner_token if roles_owner_mode else None
+        self.role_detail_database = role_detail_database
+        self.role_detail_owner_mode = role_detail_owner_mode
+        self.role_detail_owner_token = (
+            role_detail_owner_token if role_detail_owner_mode else None
+        )
         self.groups_database = groups_database
         self.groups_owner_mode = groups_owner_mode
         self.groups_owner_token = groups_owner_token if groups_owner_mode else None
@@ -869,6 +900,7 @@ class PythonFrontController:
         self.issue_categories_owned_responses = 0
         self.issue_category_detail_owned_responses = 0
         self.roles_owned_responses = 0
+        self.role_detail_owned_responses = 0
         self.groups_promotions = 0
         self.groups_owned_responses = 0
         self.group_detail_owned_responses = 0
@@ -1126,6 +1158,17 @@ class PythonFrontController:
                     self.group_detail_owner_token, self.group_detail_database,
                     partial(group_detail_json, group_id=group_id),
                 )
+        if self.role_detail_owner_mode:
+            match = ROLE_DETAIL_JSON_PATH.fullmatch(target)
+            if match is not None:
+                role_id = int(match.group(1))
+                if role_id > 2**63 - 1:
+                    return None
+                return OwnedJSONRoute(
+                    "role_detail", ROLE_DETAIL_PREFLIGHT_HEADER,
+                    self.role_detail_owner_token, self.role_detail_database,
+                    partial(role_detail_json, role_id=role_id),
+                )
         if self.issue_categories_owner_mode:
             match = ISSUE_CATEGORIES_JSON_PATH.fullmatch(target)
             if match is not None:
@@ -1367,6 +1410,37 @@ class PythonFrontController:
                             if approved == [ISSUE_STATUS_PREFLIGHT_APPROVED]:
                                 rendered = None
                                 render = owner_route.render
+                                if owner_route.kind == "role_detail":
+                                    bound_ids = []
+                                    for header in (
+                                        ROLE_DETAIL_ROLE_ID_HEADER, ROLE_DETAIL_ADMIN_ID_HEADER,
+                                    ):
+                                        values = [
+                                            value for name, value in response.headers.raw
+                                            if name.lower() == header
+                                        ]
+                                        if (
+                                            len(values) != 1
+                                            or OWNER_APPROVED_ID.fullmatch(values[0]) is None
+                                            or int(values[0]) > 2**63 - 1
+                                        ):
+                                            break
+                                        bound_ids.append(int(values[0]))
+                                    digests = [
+                                        value for name, value in response.headers.raw
+                                        if name.lower() == ROLE_DETAIL_DIGEST_HEADER
+                                    ]
+                                    if (
+                                        len(bound_ids) == 2 and len(digests) == 1
+                                        and OWNER_APPROVED_DIGEST.fullmatch(digests[0])
+                                    ):
+                                        render = partial(
+                                            render, expected_role_id=bound_ids[0],
+                                            expected_admin_id=bound_ids[1],
+                                            expected_digest=digests[0].decode("ascii"),
+                                        )
+                                    else:
+                                        render = None
                                 if owner_route.kind == "document_detail":
                                     bound_ids = []
                                     for header in (
@@ -1633,6 +1707,8 @@ class PythonFrontController:
                                         self.issue_category_detail_owned_responses += 1
                                     elif owner_route.kind == "roles":
                                         self.roles_owned_responses += 1
+                                    elif owner_route.kind == "role_detail":
+                                        self.role_detail_owned_responses += 1
                                     elif owner_route.kind == "groups":
                                         self.groups_owned_responses += 1
                                     elif owner_route.kind == "group_detail":
@@ -2220,6 +2296,10 @@ def main() -> None:
     if roles_owner_mode not in {"0", "1"}:
         raise ValueError("Roles owner mode is invalid")
     roles_owner_token = os.environ.get("REDMINE_PYTHON_FRONT_ROLES_OWNER_TOKEN")
+    role_detail_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_ROLE_DETAIL_OWNER", "0")
+    if role_detail_owner_mode not in {"0", "1"}:
+        raise ValueError("Role detail owner mode is invalid")
+    role_detail_owner_token = os.environ.get("REDMINE_PYTHON_FRONT_ROLE_DETAIL_OWNER_TOKEN")
     groups_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_GROUPS_OWNER", "0")
     if groups_owner_mode not in {"0", "1"}:
         raise ValueError("Groups owner mode is invalid")
@@ -2373,6 +2453,17 @@ def main() -> None:
         roles_owner_token=(
             roles_owner_token.encode("ascii")
             if roles_owner_mode == "1" and roles_owner_token
+            else None
+        ),
+        role_detail_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_ROLE_DETAIL_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_ROLE_DETAIL_SQLITE_DB")
+            else None
+        ),
+        role_detail_owner_mode=role_detail_owner_mode == "1",
+        role_detail_owner_token=(
+            role_detail_owner_token.encode("ascii")
+            if role_detail_owner_mode == "1" and role_detail_owner_token
             else None
         ),
         groups_database=(

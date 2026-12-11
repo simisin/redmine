@@ -194,6 +194,14 @@ Only an empty-body, no-query `GET /roles.json` without conditional or range head
 
 The existing API may return roles to an anonymous caller when global login is optional; this pilot does not add an admin restriction or make an independent access decision. It is disabled by default and supports local SQLite only. HTML/XML, role detail, permissions, writes, PostgreSQL/MySQL, and installed-plugin behavior remain Rails-owned. Independent Python bytes are compared with real Rails responses on committed SQLite fixtures. Preserve that differential test and the Rails fallback whenever the API template or `Role.givable` scope changes.
 
+## Opt-in Python ownership pilot for ordinary role detail JSON
+
+Set `REDMINE_PYTHON_FRONT_ROLE_DETAIL_OWNER=1` and `REDMINE_PYTHON_FRONT_ROLE_DETAIL_SQLITE_DB` to the canonical, process-owned live SQLite file. Give Rails and Python the same private, randomly generated 32 to 128 character URL-safe `REDMINE_PYTHON_FRONT_ROLE_DETAIL_OWNER_TOKEN`, distinct from every other owner token. Unset owner mode and restart Python to return detail reads to Rails immediately.
+
+Only an empty-body, query-free `GET /roles/<canonical-positive-numeric-id>.json` is eligible. Rails completes its existing API authentication and role lookup before private approval. Approval additionally requires an active ordinary administrator using API credentials, enabled REST API, an ordinary role, SQLite, and no plugin directories or registered plugins. The private response binds role and administrator IDs plus a SHA-256 digest of typed, length-prefixed UTF-8 values in template order: name, assignable, three visibility settings, ordered permission count and permission symbols. Python rechecks these fields and authorization state in one guarded read-only snapshot. It mirrors the core ASCII permission scan without YAML object construction. Changed data, malformed metadata, an unsupported request, or a failed read returns to ordinary Rails. Private headers never reach clients.
+
+Maintainer rule: keep Rails authentication before ownership, bind every mutable output value including permission order, and compare full Rails/Python detail bytes and unchanged role-index bytes. Plugin behavior, non-SQLite reads, builtin roles, other formats, and writes remain Rails-owned. This pilot does not establish full Python or data parity.
+
 ## Opt-in Python group index response
 
 Set `REDMINE_PYTHON_FRONT_GROUPS_SQLITE_DB` to the absolute path of the live, process-owned SQLite database to enable a Rails-first candidate for the default `GET /groups.json`. The candidate checks at most 256 ordinary `Group` rows in the Rails `lastname` order, preserves Rails extension fields in its shadow comparison, and sends Python bytes only on complete byte equality. Leave it unset for PostgreSQL, MySQL, or an unverified deployment.

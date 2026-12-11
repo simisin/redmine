@@ -64,6 +64,10 @@ from python_front_controller import (
     GROUP_DETAIL_PREFLIGHT_HEADER,
     ISSUE_STATUS_PREFLIGHT_HEADER,
     ROLES_PREFLIGHT_HEADER,
+    ROLE_DETAIL_PREFLIGHT_HEADER,
+    ROLE_DETAIL_ROLE_ID_HEADER,
+    ROLE_DETAIL_ADMIN_ID_HEADER,
+    ROLE_DETAIL_DIGEST_HEADER,
     TRACKERS_PREFLIGHT_HEADER,
     ProxyLimits,
     ProxyUpstreamError,
@@ -87,7 +91,7 @@ from python_documents_route import _detail_digest, document_detail_json
 from python_groups_route import group_detail_json, groups_json, groups_json_with_oracle
 from python_issue_status_route import issue_status_json, issue_status_json_with_oracle
 from python_project_route import project_json, project_json_with_oracle, project_owned_json
-from python_roles_route import roles_json
+from python_roles_route import _role_detail_digest, role_detail_json, roles_json
 from python_trackers_route import CORE_FIELDS, trackers_json, trackers_json_with_oracle
 
 
@@ -3180,6 +3184,121 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 roles_owner_token=token,
             )
 
+    def prepare_role_detail_owner(self):
+        database, original, _, _ = self.prepare_roles_owner()
+        with closing(sqlite3.connect(database)) as connection, connection:
+            for column in (
+                "assignable INTEGER", "issues_visibility TEXT", "time_entries_visibility TEXT",
+                "users_visibility TEXT", "permissions TEXT",
+            ):
+                connection.execute(f"ALTER TABLE roles ADD COLUMN {column}")
+            connection.execute("CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT)")
+            connection.execute(
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER, admin INTEGER)"
+            )
+            connection.execute("INSERT INTO settings VALUES (1, 'rest_api_enabled', '1')")
+            connection.execute("INSERT INTO users VALUES (3, 'User', 1, 1)")
+            connection.execute(
+                "UPDATE roles SET assignable = 1, issues_visibility = 'default', "
+                "time_entries_visibility = 'all', users_visibility = 'all', "
+                "permissions = '- :view_issues' WHERE id = 1"
+            )
+        token = b"synthetic-role-detail-token-for-tests-only"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            role_detail_database=database, role_detail_owner_mode=True,
+            role_detail_owner_token=token,
+        )
+        approval = [
+            (ROLE_DETAIL_PREFLIGHT_HEADER, b"approved"),
+            (ROLE_DETAIL_ROLE_ID_HEADER, b"1"),
+            (ROLE_DETAIL_ADMIN_ID_HEADER, b"3"),
+            (ROLE_DETAIL_DIGEST_HEADER, _role_detail_digest((
+                "Manager", True, "default", "all", "all", 1, "view_issues",
+            )).encode()),
+        ]
+        return database, original, token, front, approval
+
+    async def test_role_detail_owner_uses_bound_snapshot_and_private_headers(self):
+        database, _, token, front, approval = self.prepare_role_detail_owner()
+        self.backend.response_status = 204
+        self.backend.response_headers = [*approval, (b"etag", b'"stale"')]
+        self.backend.response_chunks = [b""]
+        output = await self.request(
+            front=front, method="GET", path=b"/roles/1.json", query=b"", chunks=[b""],
+            headers=[(b"host", b"redmine.example.test"),
+                     (ROLE_DETAIL_PREFLIGHT_HEADER, b"forged"),
+                     (ROLE_DETAIL_ADMIN_ID_HEADER, b"99")],
+        )
+        expected = role_detail_json(
+            database, 1, expected_role_id=1, expected_admin_id=3,
+            expected_digest=approval[-1][1].decode(),
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.role_detail_owned_responses)
+        self.assertIn((ROLE_DETAIL_PREFLIGHT_HEADER, token), self.backend.requests[0]["headers"])
+        for name, _ in approval:
+            self.assertNotIn(name, [header for header, _ in output[0]["headers"]])
+        self.assertNotIn(b"etag", [name for name, _ in output[0]["headers"]])
+
+    async def test_role_detail_owner_falls_back_for_changed_or_malformed_approval(self):
+        database, original, _, front, approval = self.prepare_role_detail_owner()
+        fallback = (200, [(b"content-type", b"application/json")], [original])
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("UPDATE roles SET name = 'Changed' WHERE id = 1")
+        self.backend.scripted_responses = [(204, approval, [b""]), fallback]
+        output = await self.request(
+            front=front, method="GET", path=b"/roles/1.json", query=b"", chunks=[b""],
+        )
+        self.assertEqual(original, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(0, front.role_detail_owned_responses)
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("UPDATE roles SET name = 'Manager' WHERE id = 1")
+        for bad in (
+            [*approval, (ROLE_DETAIL_ADMIN_ID_HEADER, b"3")],
+            [(name, b"01" if name == ROLE_DETAIL_ROLE_ID_HEADER else value)
+             for name, value in approval],
+            [(name, b"F" * 64 if name == ROLE_DETAIL_DIGEST_HEADER else value)
+             for name, value in approval],
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(204, bad, [b""]), fallback]
+            await self.request(
+                front=front, method="GET", path=b"/roles/1.json", query=b"", chunks=[b""],
+            )
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(0, front.role_detail_owned_responses)
+
+    async def test_role_detail_owner_skips_ineligible_requests_and_colliding_token(self):
+        database, _, token, front, _ = self.prepare_role_detail_owner()
+        for method, path, query, headers, chunks in (
+            ("GET", b"/roles/01.json", b"", [], [b""]),
+            ("GET", b"/roles/9223372036854775808.json", b"", [], [b""]),
+            ("GET", b"/roles/1.xml", b"", [], [b""]),
+            ("GET", b"/roles/1.json", b"callback=x", [], [b""]),
+            ("GET", b"/roles/1.json", b"", [(b"range", b"bytes=0-1")], [b""]),
+            ("GET", b"/roles/1.json", b"", [(b"x-redmine-nometa", b"1")], [b""]),
+            ("GET", b"/roles/1.json", b"", [], [b"body"]),
+            ("POST", b"/roles/1.json", b"", [], [b""]),
+        ):
+            self.backend.requests.clear()
+            await self.request(
+                front=front, method=method, path=path, query=query, chunks=chunks,
+                headers=[(b"host", b"redmine.example.test"), *headers],
+            )
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertNotIn(ROLE_DETAIL_PREFLIGHT_HEADER, [
+                name for name, _ in self.backend.requests[0]["headers"]
+            ])
+        with self.assertRaisesRegex(ValueError, "tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                roles_database=database, roles_owner_mode=True, roles_owner_token=token,
+                role_detail_database=database, role_detail_owner_mode=True,
+                role_detail_owner_token=token,
+            )
     def prepare_groups_route(self):
         database_path = Path(self.directory.name) / "groups.sqlite3"
         with closing(sqlite3.connect(database_path)) as database, database:
