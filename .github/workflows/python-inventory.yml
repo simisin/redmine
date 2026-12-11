@@ -17,6 +17,7 @@ jobs:
         with:
           # Recheck the full inventory suite and private Puma fallback when changing this runtime.
           python-version: '3.15'
+          check-latest: true
       - name: Install Python front controller dependencies
         run: python -m pip install -r requirements-python-front-controller.txt
       - name: Check source inventory
