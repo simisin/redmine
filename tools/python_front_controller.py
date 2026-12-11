@@ -59,7 +59,11 @@ from python_groups_route import (
     groups_json,
     groups_json_with_oracle,
 )
-from python_documents_route import DocumentsRouteUnavailable, documents_json
+from python_documents_route import (
+    DocumentsRouteUnavailable,
+    document_detail_json,
+    documents_json,
+)
 from python_news_route import NewsRouteUnavailable, news_detail_json
 from python_news_index_route import news_index_json
 from python_issue_relations_route import (
@@ -135,6 +139,13 @@ DOCUMENTS_JSON_PATH = re.compile(
     rb"\A/projects/([1-9][0-9]{0,18})/documents\.json\Z"
 )
 DOCUMENTS_PREFLIGHT_HEADER = b"x-redmine-python-documents-preflight"
+DOCUMENT_DETAIL_JSON_PATH = re.compile(rb"\A/documents/([1-9][0-9]{0,18})\.json\Z")
+DOCUMENT_DETAIL_PREFLIGHT_HEADER = b"x-redmine-python-document-detail-preflight"
+DOCUMENT_DETAIL_DOCUMENT_ID_HEADER = b"x-redmine-python-document-detail-document-id"
+DOCUMENT_DETAIL_PROJECT_ID_HEADER = b"x-redmine-python-document-detail-project-id"
+DOCUMENT_DETAIL_CATEGORY_ID_HEADER = b"x-redmine-python-document-detail-category-id"
+DOCUMENT_DETAIL_ADMIN_ID_HEADER = b"x-redmine-python-document-detail-admin-id"
+DOCUMENT_DETAIL_DIGEST_HEADER = b"x-redmine-python-document-detail-digest"
 NEWS_DETAIL_JSON_PATH = re.compile(rb"\A/news/([1-9][0-9]{0,18})\.json\Z")
 NEWS_DETAIL_PREFLIGHT_HEADER = b"x-redmine-python-news-detail-preflight"
 NEWS_DETAIL_PROJECT_ID_HEADER = b"x-redmine-python-news-detail-project-id"
@@ -176,6 +187,12 @@ OWNER_PREFLIGHT_HEADERS = {
     GROUPS_PREFLIGHT_HEADER,
     GROUP_DETAIL_PREFLIGHT_HEADER,
     DOCUMENTS_PREFLIGHT_HEADER,
+    DOCUMENT_DETAIL_PREFLIGHT_HEADER,
+    DOCUMENT_DETAIL_DOCUMENT_ID_HEADER,
+    DOCUMENT_DETAIL_PROJECT_ID_HEADER,
+    DOCUMENT_DETAIL_CATEGORY_ID_HEADER,
+    DOCUMENT_DETAIL_ADMIN_ID_HEADER,
+    DOCUMENT_DETAIL_DIGEST_HEADER,
     NEWS_DETAIL_PREFLIGHT_HEADER,
     NEWS_DETAIL_PROJECT_ID_HEADER,
     NEWS_DETAIL_AUTHOR_ID_HEADER,
@@ -393,6 +410,9 @@ class PythonFrontController:
         documents_database: Path | None = None,
         documents_owner_mode: bool = False,
         documents_owner_token: bytes | None = None,
+        document_detail_database: Path | None = None,
+        document_detail_owner_mode: bool = False,
+        document_detail_owner_token: bytes | None = None,
         news_detail_database: Path | None = None,
         news_detail_owner_mode: bool = False,
         news_detail_owner_token: bytes | None = None,
@@ -551,6 +571,21 @@ class PythonFrontController:
             or not OWNER_TOKEN.fullmatch(documents_owner_token)
         ):
             raise ValueError("Documents owner configuration is invalid")
+        if type(document_detail_owner_mode) is not bool:
+            raise ValueError("Document detail owner mode is invalid")
+        if document_detail_owner_mode and (
+            document_detail_database is None
+            or not isinstance(document_detail_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(document_detail_owner_token)
+        ):
+            raise ValueError("Document detail owner configuration is invalid")
+        if document_detail_owner_mode:
+            if os.environ.get("TZ") != "UTC":
+                raise ValueError("Document detail owner process timezone must be UTC")
+            if hasattr(time, "tzset"):
+                time.tzset()
+            if datetime.now().astimezone().utcoffset() != timedelta(0):
+                raise ValueError("Document detail owner process timezone must be UTC")
         if type(news_detail_owner_mode) is not bool:
             raise ValueError("News detail owner mode is invalid")
         if news_detail_owner_mode and (
@@ -611,6 +646,7 @@ class PythonFrontController:
                 (groups_owner_mode, groups_owner_token),
                 (group_detail_owner_mode, group_detail_owner_token),
                 (documents_owner_mode, documents_owner_token),
+                (document_detail_owner_mode, document_detail_owner_token),
                 (news_detail_owner_mode, news_detail_owner_token),
                 (news_index_owner_mode, news_index_owner_token),
                 (issue_relations_owner_mode, issue_relations_owner_token),
@@ -679,6 +715,11 @@ class PythonFrontController:
                 _sqlite_file(documents_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Documents owner database is invalid") from exc
+        if document_detail_owner_mode:
+            try:
+                _sqlite_file(document_detail_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Document detail owner database is invalid") from exc
         if news_detail_owner_mode:
             try:
                 _sqlite_file(news_detail_database)
@@ -752,6 +793,11 @@ class PythonFrontController:
         self.documents_database = documents_database
         self.documents_owner_mode = documents_owner_mode
         self.documents_owner_token = documents_owner_token if documents_owner_mode else None
+        self.document_detail_database = document_detail_database
+        self.document_detail_owner_mode = document_detail_owner_mode
+        self.document_detail_owner_token = (
+            document_detail_owner_token if document_detail_owner_mode else None
+        )
         self.news_detail_database = news_detail_database
         self.news_detail_owner_mode = news_detail_owner_mode
         self.news_detail_owner_token = news_detail_owner_token if news_detail_owner_mode else None
@@ -827,6 +873,7 @@ class PythonFrontController:
         self.groups_owned_responses = 0
         self.group_detail_owned_responses = 0
         self.documents_owned_responses = 0
+        self.document_detail_owned_responses = 0
         self.news_detail_owned_responses = 0
         self.news_index_owned_responses = 0
         self.issue_relations_owned_responses = 0
@@ -1112,6 +1159,17 @@ class PythonFrontController:
                     self.documents_owner_token, self.documents_database,
                     partial(documents_json, project_id=project_id),
                 )
+        if self.document_detail_owner_mode:
+            match = DOCUMENT_DETAIL_JSON_PATH.fullmatch(target)
+            if match is not None:
+                document_id = int(match.group(1))
+                if document_id > 2**63 - 1:
+                    return None
+                return OwnedJSONRoute(
+                    "document_detail", DOCUMENT_DETAIL_PREFLIGHT_HEADER,
+                    self.document_detail_owner_token, self.document_detail_database,
+                    partial(document_detail_json, document_id=document_id),
+                )
         if self.news_detail_owner_mode:
             match = NEWS_DETAIL_JSON_PATH.fullmatch(target)
             if match is not None:
@@ -1309,7 +1367,44 @@ class PythonFrontController:
                             if approved == [ISSUE_STATUS_PREFLIGHT_APPROVED]:
                                 rendered = None
                                 render = owner_route.render
-                                if owner_route.kind == "news_detail":
+                                if owner_route.kind == "document_detail":
+                                    bound_ids = []
+                                    for header in (
+                                        DOCUMENT_DETAIL_DOCUMENT_ID_HEADER,
+                                        DOCUMENT_DETAIL_PROJECT_ID_HEADER,
+                                        DOCUMENT_DETAIL_CATEGORY_ID_HEADER,
+                                        DOCUMENT_DETAIL_ADMIN_ID_HEADER,
+                                    ):
+                                        values = [
+                                            value for name, value in response.headers.raw
+                                            if name.lower() == header
+                                        ]
+                                        if (
+                                            len(values) != 1
+                                            or OWNER_APPROVED_ID.fullmatch(values[0]) is None
+                                            or int(values[0]) > 2**63 - 1
+                                        ):
+                                            break
+                                        bound_ids.append(int(values[0]))
+                                    digests = [
+                                        value for name, value in response.headers.raw
+                                        if name.lower() == DOCUMENT_DETAIL_DIGEST_HEADER
+                                    ]
+                                    if (
+                                        len(bound_ids) == 4 and len(digests) == 1
+                                        and OWNER_APPROVED_DIGEST.fullmatch(digests[0])
+                                    ):
+                                        render = partial(
+                                            render,
+                                            expected_document_id=bound_ids[0],
+                                            expected_project_id=bound_ids[1],
+                                            expected_category_id=bound_ids[2],
+                                            expected_admin_id=bound_ids[3],
+                                            expected_digest=digests[0].decode("ascii"),
+                                        )
+                                    else:
+                                        render = None
+                                elif owner_route.kind == "news_detail":
                                     bound_ids = []
                                     for header in (
                                         NEWS_DETAIL_PROJECT_ID_HEADER,
@@ -1544,6 +1639,8 @@ class PythonFrontController:
                                         self.group_detail_owned_responses += 1
                                     elif owner_route.kind == "documents":
                                         self.documents_owned_responses += 1
+                                    elif owner_route.kind == "document_detail":
+                                        self.document_detail_owned_responses += 1
                                     elif owner_route.kind == "news_detail":
                                         self.news_detail_owned_responses += 1
                                     elif owner_route.kind == "news_index":
@@ -2139,6 +2236,14 @@ def main() -> None:
     if documents_owner_mode not in {"0", "1"}:
         raise ValueError("Documents owner mode is invalid")
     documents_owner_token = os.environ.get("REDMINE_PYTHON_FRONT_DOCUMENTS_OWNER_TOKEN")
+    document_detail_owner_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_DOCUMENT_DETAIL_OWNER", "0"
+    )
+    if document_detail_owner_mode not in {"0", "1"}:
+        raise ValueError("Document detail owner mode is invalid")
+    document_detail_owner_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_DOCUMENT_DETAIL_OWNER_TOKEN"
+    )
     news_detail_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_NEWS_DETAIL_OWNER", "0")
     if news_detail_owner_mode not in {"0", "1"}:
         raise ValueError("News detail owner mode is invalid")
@@ -2301,6 +2406,17 @@ def main() -> None:
         documents_owner_token=(
             documents_owner_token.encode("ascii")
             if documents_owner_mode == "1" and documents_owner_token
+            else None
+        ),
+        document_detail_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_DOCUMENT_DETAIL_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_DOCUMENT_DETAIL_SQLITE_DB")
+            else None
+        ),
+        document_detail_owner_mode=document_detail_owner_mode == "1",
+        document_detail_owner_token=(
+            document_detail_owner_token.encode("ascii")
+            if document_detail_owner_mode == "1" and document_detail_owner_token
             else None
         ),
         news_detail_database=(

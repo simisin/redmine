@@ -25,6 +25,12 @@ sys.path.insert(0, str(ROOT / "tools"))
 from python_front_controller import (
     PROJECT_PREFLIGHT_HEADER,
     DOCUMENTS_PREFLIGHT_HEADER,
+    DOCUMENT_DETAIL_PREFLIGHT_HEADER,
+    DOCUMENT_DETAIL_DOCUMENT_ID_HEADER,
+    DOCUMENT_DETAIL_PROJECT_ID_HEADER,
+    DOCUMENT_DETAIL_CATEGORY_ID_HEADER,
+    DOCUMENT_DETAIL_ADMIN_ID_HEADER,
+    DOCUMENT_DETAIL_DIGEST_HEADER,
     NEWS_DETAIL_PREFLIGHT_HEADER,
     NEWS_DETAIL_PROJECT_ID_HEADER,
     NEWS_DETAIL_AUTHOR_ID_HEADER,
@@ -77,6 +83,7 @@ from python_time_entry_activities_route import (
 from python_document_categories_route import (
     document_categories_json, document_categories_json_with_oracle,
 )
+from python_documents_route import _detail_digest, document_detail_json
 from python_groups_route import group_detail_json, groups_json, groups_json_with_oracle
 from python_issue_status_route import issue_status_json, issue_status_json_with_oracle
 from python_project_route import project_json, project_json_with_oracle, project_owned_json
@@ -3638,6 +3645,143 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 documents_database=Path(self.directory.name) / "missing.sqlite3",
                 documents_owner_mode=True,
                 documents_owner_token=token,
+            )
+
+    def prepare_document_detail_owner(self):
+        database_path, original, _, _ = self.prepare_documents_owner()
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.executescript("""
+                ALTER TABLE projects ADD COLUMN status INTEGER DEFAULT 1;
+                ALTER TABLE projects ADD COLUMN is_public INTEGER DEFAULT 1;
+                CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT);
+                CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER, admin INTEGER);
+                CREATE TABLE enabled_modules (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT);
+                INSERT INTO settings VALUES (1, 'rest_api_enabled', '1');
+                INSERT INTO users VALUES (3, 'User', 1, 1);
+                INSERT INTO enabled_modules VALUES (1, 2, 'documents');
+            """)
+        previous_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+        def restore_tz():
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            if hasattr(time, "tzset"):
+                time.tzset()
+
+        self.addCleanup(restore_tz)
+        token = b"synthetic-document-detail-token-for-tests-only"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            document_detail_database=database_path, document_detail_owner_mode=True,
+            document_detail_owner_token=token,
+        )
+        approval = [
+            (DOCUMENT_DETAIL_PREFLIGHT_HEADER, b"approved"),
+            (DOCUMENT_DETAIL_DOCUMENT_ID_HEADER, b"7"),
+            (DOCUMENT_DETAIL_PROJECT_ID_HEADER, b"2"),
+            (DOCUMENT_DETAIL_CATEGORY_ID_HEADER, b"1"),
+            (DOCUMENT_DETAIL_ADMIN_ID_HEADER, b"3"),
+            (DOCUMENT_DETAIL_DIGEST_HEADER, _detail_digest((
+                "Project Two", "Manual", "Document", "Description",
+                "2024-01-01T00:00:00Z", "2024-01-01T00:00:00Z",
+            )).encode()),
+        ]
+        return database_path, original, token, front, approval
+
+    async def test_document_detail_owner_uses_bound_snapshot_and_private_headers(self):
+        database, _, token, front, approval = self.prepare_document_detail_owner()
+        self.backend.response_status = 204
+        self.backend.response_headers = [
+            *approval, (b"etag", b'"stale"'),
+            (b"set-cookie", b"session=rails; Secure; HttpOnly"),
+        ]
+        self.backend.response_chunks = [b""]
+        output = await self.request(
+            front=front, method="GET", path=b"/documents/7.json", query=b"",
+            chunks=[b""], headers=[
+                (b"host", b"redmine.example.test"),
+                (DOCUMENT_DETAIL_PREFLIGHT_HEADER, b"forged"),
+                (DOCUMENT_DETAIL_PROJECT_ID_HEADER, b"99"),
+            ],
+        )
+        expected = document_detail_json(
+            database, 7, expected_document_id=7, expected_project_id=2,
+            expected_category_id=1, expected_admin_id=3,
+            expected_digest=approval[-1][1].decode(),
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.document_detail_owned_responses)
+        self.assertIn((DOCUMENT_DETAIL_PREFLIGHT_HEADER, token), self.backend.requests[0]["headers"])
+        self.assertNotIn(DOCUMENT_DETAIL_PROJECT_ID_HEADER, [
+            name for name, _ in self.backend.requests[0]["headers"]
+        ])
+        for name, _ in approval:
+            self.assertNotIn(name, [header for header, _ in output[0]["headers"]])
+        self.assertNotIn(b"etag", [name for name, _ in output[0]["headers"]])
+
+    async def test_document_detail_owner_retries_changed_data_and_invalid_approval(self):
+        database, _, _, front, approval = self.prepare_document_detail_owner()
+        fallback = (200, [(b"content-type", b"application/json")], [b'{"document":{"id":7}}'])
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("UPDATE projects SET name = 'Changed' WHERE id = 2")
+        self.backend.scripted_responses = [(204, approval, [b""]), fallback]
+        output = await self.request(
+            front=front, method="GET", path=b"/documents/7.json", query=b"", chunks=[b""],
+        )
+        self.assertEqual(fallback[2][0], b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(0, front.document_detail_owned_responses)
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("UPDATE projects SET name = 'Project Two' WHERE id = 2")
+        for bad in (
+            [*approval, (DOCUMENT_DETAIL_DOCUMENT_ID_HEADER, b"7")],
+            [(name, b"07" if name == DOCUMENT_DETAIL_DOCUMENT_ID_HEADER else value)
+             for name, value in approval],
+            [(name, b"F" * 64 if name == DOCUMENT_DETAIL_DIGEST_HEADER else value)
+             for name, value in approval],
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(204, bad, [b""]), fallback]
+            await self.request(
+                front=front, method="GET", path=b"/documents/7.json", query=b"", chunks=[b""],
+            )
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(0, front.document_detail_owned_responses)
+
+    async def test_document_detail_owner_skips_ineligible_requests_and_token_collision(self):
+        database, _, token, front, _ = self.prepare_document_detail_owner()
+        for path, query, headers, chunks in (
+            (b"/documents/07.json", b"", [], [b""]),
+            (b"/documents/9223372036854775808.json", b"", [], [b""]),
+            (b"/documents/7.xml", b"", [], [b""]),
+            (b"/documents/7.json", b"include=attachments", [], [b""]),
+            (b"/documents/7.json", b"", [(b"if-none-match", b'"tag"')], [b""]),
+            (b"/documents/7.json", b"", [(b"range", b"bytes=0-1")], [b""]),
+            (b"/documents/7.json", b"", [(b"x-redmine-nometa", b"1")], [b""]),
+            (b"/documents/7.json", b"", [], [b"body"]),
+        ):
+            self.backend.requests.clear()
+            await self.request(
+                front=front, method="GET", path=path, query=query, chunks=chunks,
+                headers=[(b"host", b"redmine.example.test"), *headers],
+            )
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertNotIn(DOCUMENT_DETAIL_PREFLIGHT_HEADER, [
+                name for name, _ in self.backend.requests[0]["headers"]
+            ])
+        with self.assertRaisesRegex(ValueError, "tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                documents_database=database, documents_owner_mode=True,
+                documents_owner_token=token,
+                document_detail_database=database, document_detail_owner_mode=True,
+                document_detail_owner_token=token,
             )
 
     def prepare_issue_relations_owner(self):
