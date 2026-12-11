@@ -235,6 +235,47 @@ Changeset, or write to a Git host. Every receipt and the combined result are
 provider state. Stop invoking this wrapper to roll it back. Keep any saved
 snapshot rows for historical continuity.
 
+### Event-driven refresh of signed-journal-known requests
+
+An accepted, repository-bound change-request event now creates one durable
+refresh request in the same transaction as its delivery and journal row.
+GitHub, GitLab, and Bitbucket use the existing signed webhook checks; Azure
+DevOps uses its existing Basic credential over trusted direct TLS. Duplicate
+deliveries and body replays do not enqueue another request. The webhook
+handler does not contact the provider.
+
+An operator can schedule a conservative, one-pass invocation per connection:
+
+```sh
+python3 tools/git_host_change_request_refresh_worker.py --config /private/redmine-git-readback/binding.json --connection-id 41 --once --fetch --persist
+```
+
+Keep the owner-only binding and provider token separate from the webhook
+secret. The worker account must own the application's `tmp/` directory, which
+must not be group or world writable. Its fixed owner-only refresh lock under
+`tmp/` serializes passes for a connection even when config paths differ; do
+not relocate that lock per config file. Run schedulers for a DB and connection
+through one application root; multiple roots, including on the same host,
+cannot share this lock and are unsupported. A pass consumes at most one due
+event and calls the existing snapshot child for a page beginning at that
+event's number. It makes at most ten fixed-host detail GETs; up to nine higher
+numbered journal-known requests may
+share the page. The worker has a 430-second outer deadline and a 300-second
+Python child-group timeout. A separately started Rails bridge can still
+commit after that child times out. The saved queue UUID is reused on retry,
+so an already committed page replays. Failures wait 5, 15, then 60 minutes;
+the fourth failed attempt marks the request failed for operator investigation.
+Do not schedule invocations in a tight loop or infer provider rate-limit
+headroom from a successful pass.
+
+The event is a trigger, not an ordering or current-state authority. A later
+signed event for the same number may be the journal state compared by the
+snapshot. Every result remains historical and `authoritative:false`. This
+worker does not discover missing requests, update Issue or Changeset rows,
+write to a Git host, or perform multi-host distributed locking. Stop the
+scheduled invocations to roll it back, and retain the queue and snapshot
+history. A failed request is not automatically reset by this slice.
+
 ### Explicit issue links for observed change requests
 
 The Ruby-owned `GET` and `POST`
