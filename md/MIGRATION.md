@@ -299,6 +299,51 @@ The response has `authoritative:false`, `binding_scope:"historical_db_identity_o
 
 Unset `REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE` and restart the private Rails process to disable the route. A code rollback removes the read-only route without migrating or deleting the existing journal and snapshot records.
 
+### Historical discovery audit runs
+
+An operator can explicitly save one first-page discovery audit for an active,
+unique Git-host binding. The command requires an owner-only binding and a
+separate read-only provider token, a lower-case UUIDv4 run ID, and both `--fetch`
+and `--persist`. It makes one fixed-host list GET and at most ten fixed-host
+detail GETs for GitHub, GitLab, Bitbucket Cloud, or Azure DevOps. The existing
+discovery command remains read-only and keeps its original output.
+
+```sh
+python3 tools/git_host_change_request_discovery_snapshot.py --config /private/redmine-git-readback/binding.json --connection-id 41 --state open --run-id 12345678-1234-4234-8234-123456789abc --fetch --persist
+```
+
+Use a new run ID for each fresh read; an exact retry returns the saved receipt
+without reading a token or contacting the provider. The receipt records the
+requested state, first-page coverage, original provider order, selected
+request numbers, historical journal-presence flags, provider listed count,
+and whether that provider page was full. GitHub's `closed` and `merged` modes
+share a provider `closed` list before detail-state filtering: zero selected
+rows may still mean that all ten listed rows had the other terminal state.
+The persisted run includes a digest of the owner binding and a separate digest
+of the database binding. It stores no token, title, URL, raw response, or
+webhook body. The output is always `authoritative:false` and cannot prove
+that no webhook was missed or that pages beyond the first are empty.
+
+The DB bridge rechecks journal presence before writing the run. Signed-event
+ingress does not share the bridge's repository and connection locks, so an
+event arriving after that read can make the stored absence flag stale. Treat
+every flag as a historical observation at the DB recheck, never as current
+provider or journal state. The command has a 300-second pass deadline, bounded
+file and database lock waits, and a per-connection cap of 100,000 run headers
+and 100,000 child rows. It is local and single-host only; it does not replay a
+webhook, change an Issue or Changeset, schedule polling, or write to a host.
+
+Stop invoking this command to disable it. A code rollback can remove the
+command and bridge while leaving saved audit rows and their tables intact for
+forensic continuity. No issue-link or reconciliation route consumes these
+records as authoritative state.
+
+Maintainer rule for this command: pass the same remaining monotonic deadline
+to every new provider GET or Rails bridge call, including calls added inside
+discovery helpers. Keep the standalone discovery defaults intact. Retest
+cumulative delays, timeout exceptions, and absence of partial audit rows.
+Do not add an outer `SIGALRM`; the provider transport owns that timer.
+
 Engineering rule for concurrent schema work: reserve unique migration versions across queued branches before integration. Validate a renamed pre-merge migration with a clean test database and without an ignored generated `db/schema.rb`, which may preload an index and old version. Never renumber a published migration; use a new corrective migration for an installed release.
 
 1. Add `repository_id`, `external_repository_id`, `provider_instance`, and `sync_enabled` to Git-host connections. Only a server administrator may enable sync. Require a Git repository in the same project. Accept `github.com` with a positive decimal GitHub `repository.id`, a canonical lower-case DNS GitLab instance with a positive decimal GitLab `project.id`, `bitbucket.org` with a canonical Bitbucket repository UUID, or `dev.azure.com/<organization>` with a canonical Azure repository GUID. Other provider instances remain receipt-only.

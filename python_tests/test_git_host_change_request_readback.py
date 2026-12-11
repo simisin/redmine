@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import copy
+from contextlib import nullcontext
 from dataclasses import replace
 import json
 import os
 import ssl
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -93,6 +95,33 @@ class FakeResponse:
 
 
 class ReadbackTest(unittest.TestCase):
+    def test_fractional_transport_deadline_interrupts_a_blocked_read(self) -> None:
+        with mock.patch.object(readback, "_public_ipv4", side_effect=lambda _host: time.sleep(1)):
+            started = time.monotonic()
+            with self.assertRaises(readback.ReadbackError) as caught:
+                readback.fetch_json_value("api.github.com", "/fixed", {}, timeout=0.02)
+            self.assertEqual("provider_unavailable", caught.exception.code)
+            self.assertLess(time.monotonic() - started, 0.5)
+
+    def test_transport_accepts_only_finite_positive_budgets_and_keeps_default(self) -> None:
+        deadlines: list[float] = []
+        connection = mock.Mock()
+        connection.getresponse.return_value = FakeResponse()
+        with (mock.patch.object(readback, "_deadline", side_effect=lambda seconds: deadlines.append(seconds) or nullcontext()),
+              mock.patch.object(readback, "_public_ipv4", return_value="203.0.113.1"),
+              mock.patch.object(readback, "PinnedHTTPSConnection", return_value=connection)):
+            self.assertEqual({}, readback.fetch_json_value("api.github.com", "/fixed", {}))
+            self.assertEqual({}, readback.fetch_json_value("api.github.com", "/fixed", {}, timeout=0.25))
+            self.assertEqual([20, 0.25], deadlines)
+            for invalid in (True, False, 0, -1, float("nan"), float("inf"), -float("inf"), "1"):
+                with self.subTest(invalid=invalid), self.assertRaises(readback.ReadbackError) as caught:
+                    readback.fetch_json_value("api.github.com", "/fixed", {}, timeout=invalid)
+                self.assertEqual("argument_invalid", caught.exception.code)
+            self.assertEqual([20, 0.25], deadlines)
+        with mock.patch.object(readback, "fetch_json_value", return_value={}) as fetch:
+            self.assertEqual({}, readback.fetch_json("api.github.com", "/fixed", {}, timeout=0.5))
+            fetch.assert_called_once_with("api.github.com", "/fixed", {}, timeout=0.5)
+
     def test_all_four_provider_endpoints_and_repository_identity(self) -> None:
         expected_hosts = {
             "github": "api.github.com", "gitlab": "gitlab.example.test",
