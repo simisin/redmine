@@ -34,7 +34,7 @@ FAIL_CODES = frozenset({"snapshot_failed", "timeout", "binding_mismatch", "lock_
 
 
 def bridge_call(command: str, connection_id: int, *args: int | str, timeout: float) -> dict[str, object]:
-    if command not in {"next", "complete", "fail"} or type(connection_id) is not int or not 0 < connection_id <= readback.MAX_ID:
+    if command not in {"next", "complete", "fail", "retry_failed"} or type(connection_id) is not int or not 0 < connection_id <= readback.MAX_ID:
         raise readback.ReadbackError("argument_invalid")
     try:
         code, output = run_bounded(

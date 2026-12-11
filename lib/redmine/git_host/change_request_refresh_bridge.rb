@@ -86,14 +86,74 @@ module Redmine
         end
       end
 
+      def retry_failed(connection_id, request_id, expected_run_id, new_run_id, binding)
+        raise Refused unless valid_id?(connection_id) && valid_id?(request_id) &&
+                             GitHostChangeRequestRefreshRequest::UUID_V4.match?(expected_run_id) &&
+                             GitHostChangeRequestRefreshRequest::UUID_V4.match?(new_run_id) &&
+                             expected_run_id != new_run_id && binding.is_a?(Hash)
+
+        with_locked_request_identity(connection_id, request_id) do |request, _event, _delivery, connection, _repository|
+          raise Refused unless binding == {
+            project_id: connection.project_id, provider: connection.provider,
+            provider_instance: connection.provider_instance,
+            external_repository_id: connection.external_repository_id
+          }
+
+          if request.operator_retry_count == 1 && request.previous_run_id == expected_run_id &&
+             request.run_id == new_run_id
+            raise Refused unless request.operator_retried_at &&
+                                 GitHostChangeRequestRefreshRequest::ERROR_CODES.include?(request.previous_error_code)
+
+            next {status: request.status, replayed: true, authoritative: false}
+          end
+
+          raise Refused unless request.status == 'failed' &&
+                               request.attempt_count == GitHostChangeRequestRefreshRequest::MAX_ATTEMPTS &&
+                               request.operator_retry_count == 0 && request.run_id == expected_run_id &&
+                               request.previous_run_id.nil? && request.previous_error_code.nil? &&
+                               request.operator_retried_at.nil? && request.processed_at &&
+                               GitHostChangeRequestRefreshRequest::ERROR_CODES.include?(request.last_error_code)
+          raise Refused if GitHostChangeRequestRefreshRequest.where(
+            git_host_connection_id: connection_id, run_id: new_run_id
+          ).exists? || GitHostChangeRequestRefreshRequest.where(
+            git_host_connection_id: connection_id, previous_run_id: new_run_id
+          ).exists? || GitHostChangeRequestProviderSnapshotRun.where(
+            git_host_connection_id: connection_id, run_id: new_run_id
+          ).exists?
+
+          updated = GitHostChangeRequestRefreshRequest.where(
+            id: request_id, git_host_connection_id: connection_id,
+            status: 'failed', attempt_count: GitHostChangeRequestRefreshRequest::MAX_ATTEMPTS,
+            operator_retry_count: 0, run_id: expected_run_id
+          ).update_all(
+            status: 'pending', attempt_count: 0, operator_retry_count: 1,
+            previous_run_id: expected_run_id, previous_error_code: request.last_error_code,
+            operator_retried_at: Time.current, run_id: new_run_id, next_retry_at: nil,
+            processed_at: nil, last_error_code: nil
+          )
+          raise Refused unless updated == 1
+
+          {status: 'pending', replayed: false, authoritative: false}
+        end
+      end
+
       def with_locked_request(connection_id, request_id, run_id)
         raise Refused unless valid_id?(connection_id) && valid_id?(request_id) &&
                              GitHostChangeRequestRefreshRequest::UUID_V4.match?(run_id)
 
+        with_locked_request_identity(connection_id, request_id) do |request, event, delivery, connection, repository|
+          raise Refused unless request.run_id == run_id
+
+          yield request, event, delivery, connection, repository
+        end
+      end
+
+      def with_locked_request_identity(connection_id, request_id)
+        raise Refused unless valid_id?(connection_id) && valid_id?(request_id)
+
         candidate = GitHostChangeRequestRefreshRequest.find_by(id: request_id)
         repository_id = candidate&.git_host_connection&.repository_id
-        raise Refused unless candidate&.git_host_connection_id == connection_id && candidate.run_id == run_id &&
-                             valid_id?(repository_id)
+        raise Refused unless candidate&.git_host_connection_id == connection_id && valid_id?(repository_id)
 
         RepositoryLock.with_lock(repository_id, wait_timeout: LOCK_WAIT_SECONDS) do
           Repository.transaction do
@@ -103,7 +163,7 @@ module Redmine
             event = GitHostChangeRequestEvent.lock.find_by(id: request&.git_host_change_request_event_id)
             delivery = GitHostDelivery.lock.find_by(id: event&.git_host_delivery_id)
             raise Refused unless repository.is_a?(Repository::Git) && connection&.repository_id == repository.id &&
-                                 request&.git_host_connection_id == connection.id && request.run_id == run_id &&
+                                 request&.git_host_connection_id == connection.id &&
                                  valid_request?(request, event, delivery, connection)
 
             yield request, event, delivery, connection, repository

@@ -9,6 +9,7 @@ require 'redmine/git_host/change_request_refresh_bridge'
 
 class Redmine::GitHost::ChangeRequestRefreshBridgeTest < ActiveSupport::TestCase
   RUN_ID = '12345678-1234-4234-8234-123456789abc'
+  RETRY_ID = '87654321-1234-4234-8234-123456789abc'
 
   setup do
     @project = Project.find('ecookbook')
@@ -96,6 +97,102 @@ class Redmine::GitHost::ChangeRequestRefreshBridgeTest < ActiveSupport::TestCase
     assert_equal 1, connection.provider_snapshot_runs.count
   end
 
+  def test_terminal_failure_allows_one_operator_retry_with_new_snapshot_identity
+    connection = sync_connection
+    request = add_request(connection, 7, 'operator-retry-one')
+    4.times { @bridge.fail_request(connection.id, request.id, RUN_ID, 'timeout') }
+    assert_equal 'failed', request.reload.status
+    original_enqueued_at = request.enqueued_at
+
+    result = @bridge.retry_failed(connection.id, request.id, RUN_ID, RETRY_ID, binding(connection))
+    assert_equal({status: 'pending', replayed: false, authoritative: false}, result)
+    request.reload
+    assert_equal [1, RUN_ID, RETRY_ID, 'timeout', 0],
+                 [request.operator_retry_count, request.previous_run_id, request.run_id,
+                  request.previous_error_code, request.attempt_count]
+    assert_equal original_enqueued_at, request.enqueued_at
+    assert request.operator_retried_at
+    assert_nil request.last_error_code
+    assert_nil request.processed_at
+    assert_equal RETRY_ID, @bridge.next_request(connection.id)[:run_id]
+    assert_equal({status: 'pending', replayed: true, authoritative: false},
+                 @bridge.retry_failed(connection.id, request.id, RUN_ID, RETRY_ID, binding(connection)))
+    assert_raises(@bridge::Refused) do
+      @bridge.retry_failed(connection.id, request.id, RUN_ID,
+                           'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', binding(connection))
+    end
+    assert_raises(@bridge::Refused) { @bridge.fail_request(connection.id, request.id, RUN_ID, 'timeout') }
+    assert_raises(@bridge::Refused) { @bridge.complete(connection.id, request.id, RUN_ID) }
+
+    persist_snapshot(connection, request)
+    assert_equal({status: 'completed'}, @bridge.complete(connection.id, request.id, RETRY_ID))
+    assert_equal({status: 'completed', replayed: true, authoritative: false},
+                 @bridge.retry_failed(connection.id, request.id, RUN_ID, RETRY_ID, binding(connection)))
+    assert_equal 1, request.reload.operator_retry_count
+  end
+
+  def test_retry_rejects_wrong_binding_and_existing_queue_or_snapshot_run
+    connection = sync_connection
+    request = add_request(connection, 7, 'operator-retry-two')
+    4.times { @bridge.fail_request(connection.id, request.id, RUN_ID, 'snapshot_failed') }
+    assert_raises(@bridge::Refused) do
+      @bridge.retry_failed(connection.id, request.id, RUN_ID, RETRY_ID,
+                           binding(connection).merge(external_repository_id: '999'))
+    end
+    other = add_request(connection, 8, 'operator-retry-three', RETRY_ID)
+    assert_raises(@bridge::Refused) do
+      @bridge.retry_failed(connection.id, request.id, RUN_ID, RETRY_ID, binding(connection))
+    end
+    persist_snapshot(connection, other)
+    other.update_columns(run_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')
+    assert_raises(@bridge::Refused) do
+      @bridge.retry_failed(connection.id, request.id, RUN_ID, RETRY_ID, binding(connection))
+    end
+    request.reload
+    assert_equal ['failed', 0, RUN_ID], [request.status, request.operator_retry_count, request.run_id]
+  end
+
+  def test_retry_rejects_historical_run_collision_and_second_cycle
+    connection = sync_connection
+    first = add_request(connection, 7, 'operator-retry-four')
+    second = add_request(connection, 8, 'operator-retry-five', RETRY_ID)
+    4.times { @bridge.fail_request(connection.id, first.id, RUN_ID, 'timeout') }
+    4.times { @bridge.fail_request(connection.id, second.id, RETRY_ID, 'timeout') }
+    second_retry = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    @bridge.retry_failed(connection.id, second.id, RETRY_ID, second_retry, binding(connection))
+    assert_raises(@bridge::Refused) do
+      @bridge.retry_failed(connection.id, first.id, RUN_ID, RETRY_ID, binding(connection))
+    end
+    4.times { @bridge.fail_request(connection.id, second.id, second_retry, 'timeout') }
+    assert_equal 'failed', second.reload.status
+    assert_raises(@bridge::Refused) do
+      @bridge.retry_failed(connection.id, second.id, second_retry,
+                           'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', binding(connection))
+    end
+    assert_equal({status: 'failed', replayed: true, authoritative: false},
+                 @bridge.retry_failed(connection.id, second.id, RETRY_ID, second_retry, binding(connection)))
+  end
+
+  def test_database_rejects_operator_retry_count_outside_one
+    connection = sync_connection
+    request = add_request(connection, 7, 'operator-retry-six')
+    assert_raises(ActiveRecord::StatementInvalid) do
+      GitHostChangeRequestRefreshRequest.transaction(requires_new: true) do
+        request.update_columns(operator_retry_count: 2)
+      end
+    end
+    assert_equal 0, request.reload.operator_retry_count
+
+    other = add_request(connection, 8, 'operator-retry-seven', RETRY_ID)
+    request.update_columns(previous_run_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')
+    assert_raises(ActiveRecord::StatementInvalid) do
+      GitHostChangeRequestRefreshRequest.transaction(requires_new: true) do
+        other.update_columns(previous_run_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')
+      end
+    end
+    assert_nil other.reload.previous_run_id
+  end
+
   private
 
   def sync_connection
@@ -140,12 +237,22 @@ class Redmine::GitHost::ChangeRequestRefreshBridgeTest < ActiveSupport::TestCase
       @snapshot_bridge.page_sha256(metadata, request.run_id, request.number - 1, false, rows)
     )
   end
+
+  def binding(connection)
+    {
+      project_id: connection.project_id, provider: connection.provider,
+      provider_instance: connection.provider_instance,
+      external_repository_id: connection.external_repository_id
+    }
+  end
 end
 
 class Redmine::GitHost::ChangeRequestRefreshRaceTest < ActiveSupport::TestCase
   self.use_transactional_tests = false
   RUN_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
   NEXT_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+  OTHER_ID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  EVENT_ID = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
 
   teardown do
     @connection&.destroy! if @connection&.persisted?
@@ -208,7 +315,181 @@ class Redmine::GitHost::ChangeRequestRefreshRaceTest < ActiveSupport::TestCase
     assert_equal 1, @connection.provider_snapshot_runs.count
   end
 
+  def test_competing_operator_retries_and_new_event_allow_only_one_reset
+    project = Project.find('ecookbook')
+    @repository = Repository::Git.create!(
+      project: project, identifier: "retry-race-#{SecureRandom.hex(4)}", url: '/tmp/retry-race.git'
+    )
+    @connection = GitHostConnection.new(
+      project: project, provider: 'github', repository: @repository,
+      external_repository_id: '12345', provider_instance: 'github.com', sync_enabled: true
+    )
+    @connection.secret = 'synthetic-race-secret'
+    Redmine::GitHost::RepositoryLock.with_lock(@repository.id) { @connection.save! }
+    first = insert_event_and_request(7, 'operator-race-one', RUN_ID)
+    bridge = Redmine::GitHost::ChangeRequestRefreshBridge
+    4.times { bridge.fail_request(@connection.id, first.id, RUN_ID, 'timeout') }
+    binding = {
+      project_id: project.id, provider: 'github', provider_instance: 'github.com',
+      external_repository_id: '12345'
+    }
+
+    ready = Queue.new
+    start = Queue.new
+    operations = [
+      -> { bridge.retry_failed(@connection.id, first.id, RUN_ID, NEXT_ID, binding) },
+      -> { bridge.retry_failed(@connection.id, first.id, RUN_ID, OTHER_ID, binding) },
+      -> { insert_event_and_request(8, 'operator-race-two', EVENT_ID) }
+    ]
+    threads = operations.map do |operation|
+      Thread.new do
+        ActiveRecord::Base.connection_pool.with_connection do
+          ready << true
+          start.pop
+          begin
+            operation.call
+          rescue StandardError => e
+            e
+          end
+        end
+      end
+    end
+    3.times { ready.pop }
+    3.times { start << true }
+    joined = threads.map { |thread| thread.join(10) }
+    threads.zip(joined).each { |thread, done| thread.kill unless done }
+    assert joined.all?, 'competing operator retries did not finish'
+    outcomes = threads.map(&:value)
+    successes = outcomes.first(2).count { |outcome| outcome.is_a?(Hash) && outcome[:replayed] == false }
+    assert_operator successes, :<=, 1
+    outcomes.first(2).each do |outcome|
+      next if outcome.is_a?(Hash) || outcome.is_a?(bridge::Refused)
+
+      assert sqlite_busy?(outcome), "unexpected retry race error: #{outcome.class}"
+    end
+    assert outcomes.last.is_a?(GitHostChangeRequestRefreshRequest) || sqlite_busy?(outcomes.last)
+
+    if first.reload.operator_retry_count == 0
+      bridge.retry_failed(@connection.id, first.id, RUN_ID, NEXT_ID, binding)
+    end
+    first.reload
+    assert_equal 1, first.operator_retry_count
+    assert_equal RUN_ID, first.previous_run_id
+    assert_includes [NEXT_ID, OTHER_ID], first.run_id
+    assert_equal 'pending', first.status
+    unless GitHostChangeRequestRefreshRequest.where(git_host_connection_id: @connection.id, run_id: EVENT_ID).exists?
+      insert_event_and_request(8, 'operator-race-two', EVENT_ID)
+    end
+    assert_equal 2, GitHostChangeRequestRefreshRequest.where(git_host_connection_id: @connection.id).count
+  end
+
+  def test_old_completion_wins_race_and_refuses_retry
+    request, outcomes = retry_vs_old_action(first: :old, old_action: :complete, snapshot: true)
+    assert_equal({status: 'completed'}, outcomes[0])
+    assert_kind_of Redmine::GitHost::ChangeRequestRefreshBridge::Refused, outcomes[1]
+    assert_equal ['completed', 0, RUN_ID],
+                 [request.reload.status, request.operator_retry_count, request.run_id]
+  end
+
+  def test_retry_wins_race_and_refuses_old_completion
+    request, outcomes = retry_vs_old_action(first: :retry, old_action: :complete, snapshot: true)
+    assert_equal({status: 'pending', replayed: false, authoritative: false}, outcomes[0])
+    assert_kind_of Redmine::GitHost::ChangeRequestRefreshBridge::Refused, outcomes[1]
+    assert_equal ['pending', 1, NEXT_ID],
+                 [request.reload.status, request.operator_retry_count, request.run_id]
+  end
+
+  def test_old_failure_wins_race_before_retry
+    request, outcomes = retry_vs_old_action(first: :old, old_action: :fail)
+    assert_equal({status: 'failed'}, outcomes[0])
+    assert_equal({status: 'pending', replayed: false, authoritative: false}, outcomes[1])
+    assert_equal ['pending', 1, NEXT_ID],
+                 [request.reload.status, request.operator_retry_count, request.run_id]
+  end
+
+  def test_retry_wins_row_lock_race_and_refuses_old_failure
+    request, outcomes = retry_vs_old_action(first: :retry, old_action: :fail, lock_row: true)
+    assert_equal({status: 'pending', replayed: false, authoritative: false}, outcomes[0])
+    assert outcomes[1].is_a?(Redmine::GitHost::ChangeRequestRefreshBridge::Refused) || sqlite_busy?(outcomes[1]),
+           "unexpected old failure race outcome: #{outcomes[1].class}"
+    assert_equal ['pending', 1, NEXT_ID],
+                 [request.reload.status, request.operator_retry_count, request.run_id]
+    assert_raises(Redmine::GitHost::ChangeRequestRefreshBridge::Refused) do
+      Redmine::GitHost::ChangeRequestRefreshBridge.fail_request(@connection.id, request.id, RUN_ID, 'timeout')
+    end
+  end
+
   private
+
+  def retry_vs_old_action(first:, old_action:, snapshot: false, lock_row: false)
+    project = Project.find('ecookbook')
+    @repository = Repository::Git.create!(
+      project: project, identifier: "retry-order-#{SecureRandom.hex(4)}", url: '/tmp/retry-order.git'
+    )
+    @connection = GitHostConnection.new(
+      project: project, provider: 'github', repository: @repository,
+      external_repository_id: '12345', provider_instance: 'github.com', sync_enabled: true
+    )
+    @connection.secret = 'synthetic-race-secret'
+    Redmine::GitHost::RepositoryLock.with_lock(@repository.id) { @connection.save! }
+    request = insert_event_and_request(7, 'retry-order-event', RUN_ID)
+    persist_snapshot(request, project) if snapshot
+    bridge = Redmine::GitHost::ChangeRequestRefreshBridge
+    4.times { bridge.fail_request(@connection.id, request.id, RUN_ID, 'timeout') }
+    binding = {
+      project_id: project.id, provider: 'github', provider_instance: 'github.com',
+      external_repository_id: '12345'
+    }
+    retry_action = -> { bridge.retry_failed(@connection.id, request.id, RUN_ID, NEXT_ID, binding) }
+    old_action_call = if old_action == :complete
+                        -> { bridge.complete(@connection.id, request.id, RUN_ID) }
+                      else
+                        -> { bridge.fail_request(@connection.id, request.id, RUN_ID, 'timeout') }
+                      end
+    first_action, second_action = first == :retry ? [retry_action, old_action_call] : [old_action_call, retry_action]
+
+    entered = Queue.new
+    started = Queue.new
+    release = Queue.new
+    first_thread = Thread.new do
+      ActiveRecord::Base.connection_pool.with_connection do
+        Redmine::GitHost::RepositoryLock.with_lock(@repository.id) do
+          if lock_row
+            GitHostChangeRequestRefreshRequest.transaction do
+              GitHostChangeRequestRefreshRequest.lock.find(request.id)
+              entered << true
+              release.pop
+              first_action.call
+            end
+          else
+            entered << true
+            release.pop
+            first_action.call
+          end
+        end
+      rescue StandardError => e
+        e
+      end
+    end
+    entered.pop
+    second_thread = Thread.new do
+      ActiveRecord::Base.connection_pool.with_connection do
+        started << true
+        begin
+          second_action.call
+        rescue StandardError => e
+          e
+        end
+      end
+    end
+    started.pop
+    Thread.pass
+    release << true
+    joined = [first_thread, second_thread].map { |thread| thread.join(10) }
+    [first_thread, second_thread].zip(joined).each { |thread, done| thread.kill unless done }
+    assert joined.all?, 'old-run race did not finish'
+    [request, [first_thread.value, second_thread.value]]
+  end
 
   def insert_event_and_request(number, delivery_id, run_id)
     GitHostDelivery.transaction do

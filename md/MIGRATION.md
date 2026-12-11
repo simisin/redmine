@@ -291,6 +291,32 @@ permission, JSON, and no-store gates. Keep queue metadata reads bounded to
 the authorized connection and listed event IDs; never use this projection
 as provider-state or issue-link authority.
 
+An application operator may give one terminal `failed` refresh request one
+additional four-attempt cycle. Use the owner-only binding from the same
+single-host application root, the request ID and old run ID from private
+operations records, and a newly generated lower-case UUIDv4. This is a local
+command; it makes no provider request and does not add an HTTP retry route.
+
+```sh
+python3 tools/git_host_change_request_refresh_retry.py --config /private/redmine-git-readback/binding.json --connection-id 41 --request-id 72 --expected-run-id 12345678-1234-4234-8234-123456789abc --new-run-id 87654321-1234-4234-8234-123456789abc --retry-failed
+```
+
+The command keeps the signed event and database binding, records the previous
+run and sanitized error, and queues a new snapshot identity. An exact command
+retry returns a replay receipt even if the reset committed before its output
+was lost. A different new ID, a second operator reset, a changed binding, or
+a used snapshot ID is refused. The scheduled one-pass worker still performs
+the bounded provider read. `completed` means a historical snapshot was saved;
+neither the operator receipt nor the management listing establishes current
+provider state. Stop invoking this command to disable new resets. On code
+rollback, retain the additive audit columns and historical snapshot rows;
+investigate a request already reset before changing its worker deployment.
+
+Maintainers must preserve the original event and repository binding, the
+one-reset database limit, and a fresh snapshot run ID when changing this
+operator path. Recheck old-run completion and failure races on SQLite,
+PostgreSQL, and MySQL before widening the retry workflow.
+
 ### Explicit issue links for observed change requests
 
 The Ruby-owned `GET` and `POST`
