@@ -84,8 +84,8 @@ def _timestamp(value: object) -> str | None:
     return parsed.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def project_json(database_path: Path, project_id: int) -> bytes:
-    """Return only a bounded simple-project JSON candidate, never an authorization decision."""
+def _project_json(database_path: Path, project_id: int, *, owned: bool) -> bytes:
+    """Read one bounded project without making an authorization decision."""
     if type(project_id) is not int or not 0 < project_id <= 2**63 - 1:
         raise ProjectRouteUnavailable("Project ID is invalid")
     try:
@@ -107,6 +107,17 @@ def project_json(database_path: Path, project_id: int) -> bytes:
                 raise ProjectRouteUnavailable(
                     "Project database journal mode is unsupported"
                 )
+            if owned:
+                database.execute("BEGIN")
+                if database.execute(
+                    "SELECT 1 FROM custom_fields WHERE type = ? LIMIT 1",
+                    ("ProjectCustomField",),
+                ).fetchone():
+                    raise ProjectRouteUnavailable("Project custom fields require Rails")
+            owner_columns = (
+                ", parent_id, default_version_id, default_assigned_to_id"
+                if owned else ""
+            )
             row = database.execute(
                 "SELECT id, substr(name, 1, ?) AS name, "
                 "substr(identifier, 1, ?) AS identifier, "
@@ -114,6 +125,7 @@ def project_json(database_path: Path, project_id: int) -> bytes:
                 "substr(homepage, 1, ?) AS homepage, status, is_public, "
                 "inherit_members, substr(created_on, 1, 41) AS created_on, "
                 "substr(updated_on, 1, 41) AS updated_on "
+                + owner_columns + " "
                 "FROM projects WHERE id = ?",
                 (MAX_FIELD_CHARACTERS,) * 4 + (project_id,),
             ).fetchone()
@@ -129,6 +141,17 @@ def project_json(database_path: Path, project_id: int) -> bytes:
             or row["inherit_members"] not in (0, 1)
         ):
             raise ProjectRouteUnavailable("Project scalar values are invalid")
+        if owned and (
+            row["status"] != 1
+            or row["is_public"] != 1
+            or any(
+                row[column] is not None
+                for column in (
+                    "parent_id", "default_version_id", "default_assigned_to_id"
+                )
+            )
+        ):
+            raise ProjectRouteUnavailable("Project requires Rails rendering")
         fields = {}
         for name in ("name", "identifier", "description", "homepage"):
             value = row[name]
@@ -155,9 +178,19 @@ def project_json(database_path: Path, project_id: int) -> bytes:
                 "updated_on": _timestamp(row["updated_on"]),
             }
         }
-        result = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
-            "utf-8"
+        serialized = json.dumps(
+            payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")
         )
+        if owned:
+            for character, escape in (
+                ("&", "\\u0026"),
+                ("<", "\\u003c"),
+                (">", "\\u003e"),
+                ("\u2028", "\\u2028"),
+                ("\u2029", "\\u2029"),
+            ):
+                serialized = serialized.replace(character, escape)
+        result = serialized.encode("utf-8")
         if len(result) > MAX_PROJECT_JSON_BYTES:
             raise ProjectRouteUnavailable(
                 "Project response exceeds the candidate limit"
@@ -165,6 +198,16 @@ def project_json(database_path: Path, project_id: int) -> bytes:
         return result
     except (OSError, sqlite3.Error, UnicodeError, OverflowError, RuntimeError) as exc:
         raise ProjectRouteUnavailable("Project database is unavailable") from exc
+
+
+def project_json(database_path: Path, project_id: int) -> bytes:
+    """Return a Rails-oracle project scalar candidate."""
+    return _project_json(database_path, project_id, owned=False)
+
+
+def project_owned_json(database_path: Path, project_id: int) -> bytes:
+    """Render an eligible public project after private Rails authorization."""
+    return _project_json(database_path, project_id, owned=True)
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:

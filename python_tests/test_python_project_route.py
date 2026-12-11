@@ -20,6 +20,7 @@ from python_project_route import (
     ProjectRouteUnavailable,
     project_json,
     project_json_with_oracle,
+    project_owned_json,
 )
 
 
@@ -29,10 +30,14 @@ def create_project_database(path: Path) -> None:
             "CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT, "
             "identifier TEXT, description TEXT, homepage TEXT, status INTEGER, "
             "is_public INTEGER, inherit_members INTEGER, created_on TEXT, "
-            "updated_on TEXT)"
+            "updated_on TEXT, parent_id INTEGER, default_version_id INTEGER, "
+            "default_assigned_to_id INTEGER)"
         )
         database.execute(
-            "INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "CREATE TABLE custom_fields (id INTEGER PRIMARY KEY, type TEXT)"
+        )
+        database.execute(
+            "INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 1,
                 "Example",
@@ -44,6 +49,9 @@ def create_project_database(path: Path) -> None:
                 0,
                 "2026-12-10 00:00:00",
                 "2026-12-10 00:01:00",
+                None,
+                None,
+                None,
             ),
         )
 
@@ -206,3 +214,88 @@ class PythonProjectRouteTest(unittest.TestCase):
         ):
             with self.subTest(body=body), self.assertRaises(ProjectRouteUnavailable):
                 project_json_with_oracle(self.database, 1, body)
+
+    def test_owned_project_json_escapes_rails_sensitive_characters(self):
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute(
+                "UPDATE projects SET name = ?, description = ?, homepage = NULL "
+                "WHERE id = 1",
+                ("日本語 & <Project> \u2028 \u2029", "Description & <body>"),
+            )
+        body = project_owned_json(self.database, 1)
+        self.assertIn(b"\\u0026", body)
+        self.assertIn(b"\\u003c", body)
+        self.assertIn(b"\\u003e", body)
+        self.assertIn(b"\\u2028", body)
+        self.assertIn(b"\\u2029", body)
+        self.assertIsNone(json.loads(body)["project"]["homepage"])
+
+    def test_owned_project_rejects_nonpublic_related_and_customized_rows(self):
+        for change in (
+            "status = 2", "is_public = 0", "parent_id = 2",
+            "default_version_id = 3", "default_assigned_to_id = 4",
+        ):
+            with self.subTest(change=change):
+                with closing(sqlite3.connect(self.database)) as database, database:
+                    database.execute(f"UPDATE projects SET {change} WHERE id = 1")
+                with self.assertRaises(ProjectRouteUnavailable):
+                    project_owned_json(self.database, 1)
+                with closing(sqlite3.connect(self.database)) as database, database:
+                    database.execute(
+                        "UPDATE projects SET status = 1, is_public = 1, "
+                        "parent_id = NULL, default_version_id = NULL, "
+                        "default_assigned_to_id = NULL WHERE id = 1"
+                    )
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("INSERT INTO custom_fields VALUES (1, 'ProjectCustomField')")
+        with self.assertRaises(ProjectRouteUnavailable):
+            project_owned_json(self.database, 1)
+
+    def test_owned_project_uses_one_sqlite_snapshot_across_gate_and_row(self):
+        keeper = sqlite3.connect(self.database)
+        self.assertEqual("wal", keeper.execute("PRAGMA journal_mode=WAL").fetchone()[0])
+        keeper.execute("UPDATE projects SET name = name WHERE id = 1")
+        keeper.commit()
+        real_connect = sqlite3.connect
+        changed = False
+
+        class InterleavedReader:
+            def __init__(self, connection):
+                self.connection = connection
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+            def __setattr__(self, name, value):
+                if name == "connection":
+                    object.__setattr__(self, name, value)
+                else:
+                    setattr(self.connection, name, value)
+
+            def execute(self, sql, *args):
+                nonlocal changed
+                cursor = self.connection.execute(sql, *args)
+                if "FROM custom_fields" in sql and not changed:
+                    cursor.fetchone()
+                    with closing(real_connect(self_path)) as writer, writer:
+                        writer.execute(
+                            "UPDATE projects SET name = 'Changed' WHERE id = 1"
+                        )
+                    changed = True
+                    return self.connection.execute("SELECT 0 WHERE 1 = 0")
+                return cursor
+
+            def close(self):
+                self.connection.close()
+
+        self_path = self.database
+        try:
+            with patch("python_project_route.sqlite3.connect", side_effect=lambda *args, **kwargs: InterleavedReader(real_connect(*args, **kwargs))):
+                body = project_owned_json(self.database, 1)
+            self.assertTrue(changed)
+            self.assertEqual("Example", json.loads(body)["project"]["name"])
+            self.assertEqual(
+                "Changed", keeper.execute("SELECT name FROM projects WHERE id = 1").fetchone()[0]
+            )
+        finally:
+            keeper.close()
