@@ -33,6 +33,8 @@ class NewsController < ApplicationController
   helper :attachments
 
   def index
+    return if api_request? && python_news_index_preflight?
+
     case params[:format]
     when 'xml', 'json'
       @offset, @limit = api_offset_and_limit
@@ -138,6 +140,50 @@ class NewsController < ApplicationController
   end
 
   private
+
+  def python_news_index_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_NEWS_INDEX_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-News-Index-Preflight']
+    user = User.current
+    return false unless @project && @project.id.is_a?(Integer) && @project.id.positive?
+    return false unless request.get? && request.format.json? && request.query_string.empty?
+    return false unless request.path == "/projects/#{@project.id}/news.json" && params[:project_id].to_s == @project.id.to_s
+    return false unless user.instance_of?(AnonymousUser) && user.id.is_a?(Integer) && user.id.positive?
+
+    unsupported_headers = %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since If-Range Range X-Redmine-Nometa]
+    return false if unsupported_headers.any? {|name| !request.headers[name].nil?}
+    return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+    return false unless Setting.rest_api_enabled? && !Setting.login_required? && Setting.user_format == :firstname_lastname
+    return false unless ENV['TZ'] == 'UTC' && Time.now.getlocal.utc_offset.zero?
+    return false unless @project.active? && @project.is_public? && @project.enabled_module('news')
+
+    group_ids = GroupAnonymous.unscoped.where(:type => 'GroupAnonymous').limit(2).pluck(:id)
+    roles = Role.unscoped.where(:builtin => Role::BUILTIN_ANONYMOUS).limit(2).to_a
+    return false unless group_ids.one? && roles.one?
+
+    group_id, role = group_ids.first, roles.first
+    return false unless group_id.is_a?(Integer) && group_id.positive? && role.id.is_a?(Integer) && role.id.positive?
+    return false if Member.where(:project_id => @project.id, :user_id => [user.id, group_id]).exists?
+    return false unless user.allowed_to?(:view_news, @project) && role.allowed_to?(:view_news)
+
+    raw_permissions = role.read_attribute_before_type_cast(:permissions)
+    return false unless raw_permissions.is_a?(String)
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker
+
+    plugin_directories = Redmine::PluginLoader.directories
+    return false unless plugin_directories.is_a?(Array) && plugin_directories.empty?
+    return false unless Redmine::Plugin.registered_plugins.empty?
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+
+    head :no_content,
+         'X-Redmine-Python-News-Index-Preflight' => 'approved',
+         'X-Redmine-Python-News-Index-Project-ID' => @project.id.to_s,
+         'X-Redmine-Python-News-Index-Anonymous-ID' => user.id.to_s,
+         'X-Redmine-Python-News-Index-Group-ID' => group_id.to_s,
+         'X-Redmine-Python-News-Index-Role-ID' => role.id.to_s,
+         'X-Redmine-Python-News-Index-Role-Digest' => Digest::SHA256.hexdigest(raw_permissions)
+    true
+  end
 
   def python_news_detail_preflight?
     token = ENV['REDMINE_PYTHON_FRONT_NEWS_DETAIL_OWNER_TOKEN']
