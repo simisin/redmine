@@ -34,6 +34,10 @@ from python_front_controller import (
     NEWS_INDEX_GROUP_ID_HEADER,
     NEWS_INDEX_ROLE_ID_HEADER,
     NEWS_INDEX_ROLE_DIGEST_HEADER,
+    ISSUE_RELATIONS_PREFLIGHT_HEADER,
+    ISSUE_RELATIONS_ISSUE_ID_HEADER,
+    ISSUE_RELATIONS_PROJECT_ID_HEADER,
+    ISSUE_RELATIONS_ADMIN_ID_HEADER,
     ISSUE_CATEGORIES_PREFLIGHT_HEADER,
     ISSUE_PRIORITIES_PREFLIGHT_HEADER,
     TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER,
@@ -52,6 +56,7 @@ from python_issue_categories_route import issue_categories_json
 from python_documents_route import documents_json
 from python_news_route import news_detail_json
 from python_news_index_route import news_index_json
+from python_issue_relations_route import issue_relations_json
 from python_issue_route import issue_json_with_oracle, issue_scalars
 from python_issue_priorities_route import issue_priorities_json, issue_priorities_json_with_oracle
 from python_time_entry_activities_route import (
@@ -3484,6 +3489,110 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 documents_owner_mode=True,
                 documents_owner_token=token,
             )
+
+    def prepare_issue_relations_owner(self):
+        database_path = Path(self.directory.name) / "relations.sqlite3"
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.executescript("""
+                CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT);
+                CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER, admin INTEGER);
+                CREATE TABLE projects (id INTEGER PRIMARY KEY, status INTEGER, is_public INTEGER);
+                CREATE TABLE enabled_modules (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT);
+                CREATE TABLE issues (id INTEGER PRIMARY KEY, project_id INTEGER, is_private INTEGER);
+                CREATE TABLE issue_relations (id INTEGER PRIMARY KEY, issue_from_id INTEGER,
+                    issue_to_id INTEGER, relation_type TEXT, delay INTEGER);
+                INSERT INTO settings VALUES (1, 'rest_api_enabled', '1');
+                INSERT INTO users VALUES (3, 'User', 1, 1);
+                INSERT INTO projects VALUES (2, 1, 1);
+                INSERT INTO enabled_modules VALUES (1, 2, 'issue_tracking');
+                INSERT INTO issues VALUES (7, 2, 0), (8, 2, 0);
+                INSERT INTO issue_relations VALUES (9, 7, 8, 'blocks', NULL);
+            """)
+        token = b"synthetic-issue-relations-token-for-tests"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            issue_relations_database=database_path,
+            issue_relations_owner_mode=True,
+            issue_relations_owner_token=token,
+        )
+        approval = [
+            (ISSUE_RELATIONS_PREFLIGHT_HEADER, b"approved"),
+            (ISSUE_RELATIONS_ISSUE_ID_HEADER, b"7"),
+            (ISSUE_RELATIONS_PROJECT_ID_HEADER, b"2"),
+            (ISSUE_RELATIONS_ADMIN_ID_HEADER, b"3"),
+        ]
+        return database_path, token, front, approval
+
+    async def test_issue_relations_owner_uses_bound_snapshot_and_strips_headers(self):
+        database, token, front, approval = self.prepare_issue_relations_owner()
+        self.backend.response_status = 204
+        self.backend.response_headers = [*approval, (b"etag", b'"stale"')]
+        self.backend.response_chunks = [b""]
+        output = await self.request(
+            front=front, method="GET", path=b"/issues/7/relations.json", query=b"",
+            chunks=[b""], headers=[
+                (b"host", b"redmine.example.test"),
+                (ISSUE_RELATIONS_PROJECT_ID_HEADER, b"99"),
+                (ISSUE_RELATIONS_PREFLIGHT_HEADER, b"forged"),
+            ],
+        )
+        expected = issue_relations_json(
+            database, 7, expected_issue_id=7, expected_project_id=2,
+            expected_admin_id=3,
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.issue_relations_owned_responses)
+        self.assertIn((ISSUE_RELATIONS_PREFLIGHT_HEADER, token), self.backend.requests[0]["headers"])
+        self.assertNotIn(ISSUE_RELATIONS_PROJECT_ID_HEADER, [name for name, _ in self.backend.requests[0]["headers"]])
+        self.assertNotIn(b"etag", [name for name, _ in output[0]["headers"]])
+        for name, _ in approval:
+            self.assertNotIn(name, [header for header, _ in output[0]["headers"]])
+
+    async def test_issue_relations_owner_retries_changed_authorization_and_bad_ids(self):
+        database, _, front, approval = self.prepare_issue_relations_owner()
+        self.backend.scripted_responses = [
+            (204, approval, [b""]),
+            (403, [(b"content-type", b"text/plain")], [b"denied"]),
+        ]
+
+        def revoked_admin(path, issue_id, **bindings):
+            with closing(sqlite3.connect(path)) as connection, connection:
+                connection.execute("UPDATE users SET admin = 0 WHERE id = 3")
+            return issue_relations_json(path, issue_id, **bindings)
+
+        with patch("python_front_controller.issue_relations_json", side_effect=revoked_admin):
+            output = await self.request(
+                front=front, method="GET", path=b"/issues/7/relations.json",
+                query=b"", chunks=[b""],
+            )
+        self.assertEqual(403, output[0]["status"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(0, front.issue_relations_owned_responses)
+        for name, _ in approval:
+            self.assertNotIn(name, [header for header, _ in self.backend.requests[-1]["headers"]])
+
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("UPDATE users SET admin = 1 WHERE id = 3")
+        for bad_headers in (
+            [*approval, (ISSUE_RELATIONS_ADMIN_ID_HEADER, b"3")],
+            [(name, b"03" if name == ISSUE_RELATIONS_ADMIN_ID_HEADER else value)
+             for name, value in approval],
+            [(name, b"4" if name == ISSUE_RELATIONS_PROJECT_ID_HEADER else value)
+             for name, value in approval],
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [
+                (204, bad_headers, [b""]),
+                (200, [(b"content-type", b"application/json")], [b'{"relations":[]}']),
+            ]
+            output = await self.request(
+                front=front, method="GET", path=b"/issues/7/relations.json",
+                query=b"", chunks=[b""],
+            )
+            self.assertEqual(200, output[0]["status"])
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(0, front.issue_relations_owned_responses)
 
     def prepare_news_index_owner(self):
         database_path, _, _, _ = self.prepare_news_detail_owner()
