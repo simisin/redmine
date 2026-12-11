@@ -22,6 +22,57 @@ class GanttsTest < ApplicationSystemTestCase
     assert_operator area.evaluate_script('this.scrollLeft'), :>, 0
   end
 
+  test 'query sections can be operated with the keyboard' do
+    visit_gantt
+
+    filters = find('#filters > legend > button.gantt-query-toggle')
+    options = find('#options > legend > button.gantt-query-toggle')
+
+    assert_equal 'button', filters.native.aria_role
+    assert_equal I18n.t(:label_filter_plural), filters.native.accessible_name
+    assert_equal 'button', options.native.aria_role
+    assert_equal I18n.t(:label_options), options.native.accessible_name
+    assert_equal 'true', filters[:'aria-expanded']
+    assert_equal 'false', options[:'aria-expanded']
+    assert_selector '#gantt-filters-content', visible: true
+    assert_selector '#gantt-options-content', visible: false
+
+    filters.execute_script('this.focus()')
+    assert filters.evaluate_script('this === document.activeElement')
+    assert_equal 'solid', filters.evaluate_script('getComputedStyle(this).outlineStyle')
+    filters.send_keys(:enter)
+    assert_equal 'false', filters[:'aria-expanded']
+    assert_selector '#gantt-filters-content', visible: false
+
+    filters.send_keys(:space)
+    assert_equal 'true', filters[:'aria-expanded']
+    assert_selector '#gantt-filters-content', visible: true
+
+    filters.send_keys(:enter)
+    filters.send_keys(:tab)
+    assert options.evaluate_script('this === document.activeElement')
+    options.send_keys(:enter)
+    assert_equal 'true', options[:'aria-expanded']
+    assert_selector '#gantt-options-content', visible: true
+    options.send_keys(:space)
+    assert_equal 'false', options[:'aria-expanded']
+    assert_selector '#gantt-options-content', visible: false
+  end
+
+  test 'query section controls remain visible on a narrow viewport' do
+    visit_gantt
+    page.current_window.resize_to(375, 800)
+
+    ['filters', 'options'].each do |id|
+      button = find("##{id} > legend > button.gantt-query-toggle")
+      assert button.evaluate_script('this.getBoundingClientRect().width > 0')
+      assert button.evaluate_script('this.getBoundingClientRect().right <= window.innerWidth')
+      assert button.evaluate_script('this.getBoundingClientRect().left >= 0')
+    end
+  ensure
+    page.current_window.resize_to(1024, 900)
+  end
+
   test 'columns display toggle shows status priority assignee updated' do
     visit_gantt
     expand_options
@@ -163,8 +214,8 @@ class GanttsTest < ApplicationSystemTestCase
   end
 
   def expand_options
-    legend = find('fieldset#options legend')
-    legend.click if legend[:class].to_s.include?('collapsed')
+    button = find('fieldset#options legend > button.gantt-query-toggle')
+    button.click if button[:'aria-expanded'] == 'false'
   end
 
   def column_width(id)

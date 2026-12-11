@@ -38,8 +38,14 @@ class GanttsControllerTest < Redmine::ControllerTest
     assert_select 'form#query_form' do
       assert_select 'div#query_form_with_buttons.hide-when-print' do
         assert_select 'div#query_form_content' do
-          assert_select 'fieldset#filters.collapsible'
-          assert_select 'fieldset#options'
+          assert_select 'fieldset#filters.collapsible' do
+            assert_select 'legend > button.gantt-query-toggle[type="button"][aria-controls="gantt-filters-content"][aria-expanded="true"]', text: I18n.t(:label_filter_plural)
+            assert_select 'div#gantt-filters-content'
+          end
+          assert_select 'fieldset#options.collapsed' do
+            assert_select 'legend > button.gantt-query-toggle[type="button"][aria-controls="gantt-options-content"][aria-expanded="false"]', text: I18n.t(:label_options)
+            assert_select 'div#gantt-options-content[style*="display: none;"]'
+          end
         end
         assert_select 'p.contextual' do
           prev_month, next_month = User.current.today.prev_month, User.current.today.next_month
@@ -120,6 +126,10 @@ class GanttsControllerTest < Redmine::ControllerTest
     assert_response :success
     assert_select 'h2', :text => query.name
     assert_select '#sidebar a.query.selected[title=?]', query.description, :text => query.name
+    assert_select 'fieldset#filters.collapsed' do
+      assert_select 'legend > button.gantt-query-toggle[type="button"][aria-controls="gantt-filters-content"][aria-expanded="false"]', text: I18n.t(:label_filter_plural)
+      assert_select 'div#gantt-filters-content[style*="display: none;"]'
+    end
   end
 
   def test_gantt_should_work_cross_project

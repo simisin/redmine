@@ -119,6 +119,7 @@ function toggleFieldset(el) {
   fieldset.children('legend').toggleClass('icon-expanded icon-collapsed');
   toggleExpandCollapseIcon(fieldset.children('legend')[0])
   fieldset.children('div').toggle();
+  fieldset.children('legend').children('button[aria-expanded]').attr('aria-expanded', !fieldset.hasClass('collapsed'));
 }
 
 function hideFieldset(el) {

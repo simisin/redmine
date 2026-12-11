@@ -53,6 +53,28 @@ table.gantt-table td {
   outline-offset: -2px;
 }
 
+#query_form_content > fieldset > legend > .gantt-query-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-inline-size: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  white-space: normal;
+  cursor: pointer;
+}
+
+#query_form_content > fieldset > legend > .gantt-query-toggle:focus-visible {
+  outline: 2px solid var(--oc-blue-7);
+  outline-offset: 2px;
+}
+
 #today_line {
   border-inline-start: 2px solid var(--oc-red-7);
 }
