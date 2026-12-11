@@ -84,6 +84,41 @@ class ProjectBacklogsControllerTest < Redmine::ControllerTest
     assert_select "section[aria-labelledby=\"scrum-sprint-#{sprint.id}\"] .scrum-sprint-actions", 0
   end
 
+  def test_show_names_each_sprint_action_without_changing_lifecycle_forms
+    @request.session[:user_id] = 2
+    sprints = %w(planned active closed).map do |state|
+      ProjectSprint.create!(:project_id => 1, :name => "#{state.capitalize} sprint",
+                            :starts_on => Date.current, :ends_on => Date.current + 14,
+                            :state => state)
+    end
+
+    get :show, :params => {:project_id => 1}
+
+    assert_response :success
+    sprints.each do |sprint|
+      name_id = "scrum-sprint-name-#{sprint.id}"
+      history_id = "scrum-sprint-history-#{sprint.id}"
+      assert_select "section[aria-labelledby=\"scrum-sprint-#{sprint.id}\"]" do
+        assert_select "h3 span##{name_id}.scrum-sprint-name", :text => sprint.name
+        assert_select "a##{history_id}[aria-labelledby=\"#{history_id} #{name_id}\"]",
+                      :text => I18n.t(:label_scrum_history)
+
+        unless sprint.state == 'closed'
+          edit_id = "scrum-sprint-edit-#{sprint.id}"
+          assert_select "a##{edit_id}[aria-labelledby=\"#{edit_id} #{name_id}\"]",
+                        :text => I18n.t(:button_edit)
+        end
+
+        action = {'planned' => 'start', 'active' => 'close', 'closed' => 'reopen'}.fetch(sprint.state)
+        action_id = "scrum-sprint-#{action}-#{sprint.id}"
+        assert_select "form[action=\"/projects/ecookbook/issues/sprints/#{sprint.id}/#{action}\"][method=post]" do
+          assert_select 'input[name=_method][value=patch]'
+          assert_select "input##{action_id}[type=submit][aria-labelledby=\"#{action_id} #{name_id}\"][value=\"#{I18n.t(:"label_scrum_#{action}")}\"]"
+        end
+      end
+    end
+  end
+
   def test_show_only_offers_assignment_forms_to_issue_editors
     get :show, :params => {:project_id => 1}
     assert_select 'form.scrum-backlog-assignment-form', 0
