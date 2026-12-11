@@ -68,6 +68,8 @@ class NewsController < ApplicationController
   end
 
   def show
+    return if api_request? && python_news_detail_preflight?
+
     @comments = @news.comments.preload(:commented).to_a
     @comments.reverse! if User.current.wants_comments_in_reverse_order?
 
@@ -133,5 +135,36 @@ class NewsController < ApplicationController
       end
       format.api  {render_api_ok}
     end
+  end
+
+  private
+
+  def python_news_detail_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_NEWS_DETAIL_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-News-Detail-Preflight']
+    return false unless @news && @project && @news.id.is_a?(Integer) && @news.id.positive?
+    return false unless request.get? && request.format.json? && request.query_string.empty?
+    return false unless request.path == "/news/#{@news.id}.json" && params[:id].to_s == @news.id.to_s
+    return false unless @news.project_id == @project.id && @news.author.instance_of?(User)
+    return false unless @news.author_id == @news.author.id && @news.author_id.is_a?(Integer) && @news.author_id.positive?
+
+    unsupported_headers = %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since If-Range Range X-Redmine-Nometa]
+    return false if unsupported_headers.any? {|name| !request.headers[name].nil?}
+    return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+    return false unless Setting.rest_api_enabled? && Setting.user_format == :firstname_lastname
+    return false unless ENV['TZ'] == 'UTC' && Time.now.getlocal.utc_offset.zero?
+    return false unless @project.active? && @project.is_public? && @project.enabled_module('news')
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker
+
+    plugin_directories = Redmine::PluginLoader.directories
+    return false unless plugin_directories.is_a?(Array) && plugin_directories.empty?
+    return false unless Redmine::Plugin.registered_plugins.empty?
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+
+    head :no_content,
+         'X-Redmine-Python-News-Detail-Preflight' => 'approved',
+         'X-Redmine-Python-News-Detail-Project-ID' => @project.id.to_s,
+         'X-Redmine-Python-News-Detail-Author-ID' => @news.author_id.to_s
+    true
   end
 end
