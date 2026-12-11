@@ -26,7 +26,8 @@ jobs:
 
     services:
       postgres:
-        image: postgres:14
+        # Keep this service on a supported major; validate every PostgreSQL Ruby job when updating it.
+        image: postgres:19
         env:
           POSTGRES_DB: redmine_test
           POSTGRES_USER: root
