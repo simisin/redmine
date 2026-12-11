@@ -2,6 +2,7 @@
 """Exercise the opt-in front controller against a real private Unix backend."""
 
 import asyncio
+import hashlib
 import json
 import os
 import sqlite3
@@ -27,6 +28,12 @@ from python_front_controller import (
     NEWS_DETAIL_PREFLIGHT_HEADER,
     NEWS_DETAIL_PROJECT_ID_HEADER,
     NEWS_DETAIL_AUTHOR_ID_HEADER,
+    NEWS_INDEX_PREFLIGHT_HEADER,
+    NEWS_INDEX_PROJECT_ID_HEADER,
+    NEWS_INDEX_ANONYMOUS_ID_HEADER,
+    NEWS_INDEX_GROUP_ID_HEADER,
+    NEWS_INDEX_ROLE_ID_HEADER,
+    NEWS_INDEX_ROLE_DIGEST_HEADER,
     ISSUE_CATEGORIES_PREFLIGHT_HEADER,
     ISSUE_PRIORITIES_PREFLIGHT_HEADER,
     TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER,
@@ -44,6 +51,7 @@ from python_front_controller import (
 from python_issue_categories_route import issue_categories_json
 from python_documents_route import documents_json
 from python_news_route import news_detail_json
+from python_news_index_route import news_index_json
 from python_issue_route import issue_json_with_oracle, issue_scalars
 from python_issue_priorities_route import issue_priorities_json, issue_priorities_json_with_oracle
 from python_time_entry_activities_route import (
@@ -3476,6 +3484,118 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 documents_owner_mode=True,
                 documents_owner_token=token,
             )
+
+    def prepare_news_index_owner(self):
+        database_path, _, _, _ = self.prepare_news_detail_owner()
+        raw_permissions = "---\n- :view_news\n"
+        digest = hashlib.sha256(raw_permissions.encode()).hexdigest().encode()
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("CREATE TABLE roles (id INTEGER PRIMARY KEY, builtin INTEGER, permissions TEXT)")
+            database.execute("CREATE TABLE members (id INTEGER PRIMARY KEY, project_id INTEGER, user_id INTEGER)")
+            database.execute("INSERT INTO users VALUES (6, 'AnonymousUser', '', 'Anonymous')")
+            database.execute("INSERT INTO users VALUES (13, 'GroupAnonymous', '', 'Anonymous users')")
+            database.execute("INSERT INTO roles VALUES (5, 2, ?)", (raw_permissions,))
+        token = b"synthetic-news-index-owner-token-for-tests-only"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            news_index_database=database_path, news_index_owner_mode=True,
+            news_index_owner_token=token,
+        )
+        approval = [
+            (NEWS_INDEX_PREFLIGHT_HEADER, b"approved"),
+            (NEWS_INDEX_PROJECT_ID_HEADER, b"2"),
+            (NEWS_INDEX_ANONYMOUS_ID_HEADER, b"6"),
+            (NEWS_INDEX_GROUP_ID_HEADER, b"13"),
+            (NEWS_INDEX_ROLE_ID_HEADER, b"5"),
+            (NEWS_INDEX_ROLE_DIGEST_HEADER, digest),
+        ]
+        return database_path, token, front, approval, digest
+
+    async def test_news_index_owner_private_binding_and_exact_response(self):
+        database_path, token, front, approval, digest = self.prepare_news_index_owner()
+        self.backend.response_status = 204
+        self.backend.response_headers = [*approval, (b"etag", b'"stale"')]
+        self.backend.response_chunks = [b""]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/2/news.json", query=b"",
+            chunks=[b""], headers=[
+                (b"host", b"redmine.example.test"),
+                (NEWS_INDEX_PROJECT_ID_HEADER, b"99"),
+                (NEWS_INDEX_PREFLIGHT_HEADER, b"forged"),
+            ],
+        )
+        expected = news_index_json(
+            database_path, 2, expected_project_id=2, expected_anonymous_id=6,
+            expected_group_id=13, expected_role_id=5,
+            expected_role_digest=digest.decode(),
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.news_index_owned_responses)
+        self.assertIn((NEWS_INDEX_PREFLIGHT_HEADER, token), self.backend.requests[0]["headers"])
+        for private_header, _ in approval:
+            self.assertNotIn(private_header, [name for name, _ in output[0]["headers"]])
+            if private_header != NEWS_INDEX_PREFLIGHT_HEADER:
+                self.assertNotIn(private_header, [name for name, _ in self.backend.requests[0]["headers"]])
+        self.assertNotIn(b"etag", [name for name, _ in output[0]["headers"]])
+
+    async def test_news_index_owner_retries_on_membership_race_and_bad_binding(self):
+        database_path, _, front, approval, _ = self.prepare_news_index_owner()
+        self.backend.scripted_responses = [
+            (204, approval, [b""]),
+            (403, [(b"content-type", b"text/plain")], [b"denied"]),
+        ]
+
+        def changed_membership(path, project_id, **bindings):
+            with closing(sqlite3.connect(path)) as database, database:
+                database.execute("INSERT INTO members VALUES (1, 2, 13)")
+            return news_index_json(path, project_id, **bindings)
+
+        with patch("python_front_controller.news_index_json", side_effect=changed_membership):
+            output = await self.request(
+                front=front, method="GET", path=b"/projects/2/news.json",
+                query=b"", chunks=[b""],
+            )
+        self.assertEqual(403, output[0]["status"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(0, front.news_index_owned_responses)
+        for name, _ in approval:
+            self.assertNotIn(name, [header for header, _ in self.backend.requests[-1]["headers"]])
+
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("DELETE FROM members")
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [
+            (204, approval, [b""]),
+            (403, [(b"content-type", b"text/plain")], [b"login required"]),
+        ]
+
+        def changed_login_setting(path, project_id, **bindings):
+            with closing(sqlite3.connect(path)) as database, database:
+                database.execute("INSERT INTO settings VALUES (2, 'login_required', '1')")
+            return news_index_json(path, project_id, **bindings)
+
+        with patch("python_front_controller.news_index_json", side_effect=changed_login_setting):
+            output = await self.request(
+                front=front, method="GET", path=b"/projects/2/news.json",
+                query=b"", chunks=[b""],
+            )
+        self.assertEqual(403, output[0]["status"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(0, front.news_index_owned_responses)
+
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [
+            (204, [*approval, (NEWS_INDEX_ROLE_ID_HEADER, b"5")], [b""]),
+            (200, [(b"content-type", b"application/json")], [b'{"news":[]}']),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/2/news.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(0, front.news_index_owned_responses)
 
     def prepare_news_detail_owner(self):
         database_path = Path(self.directory.name) / "news.sqlite3"
