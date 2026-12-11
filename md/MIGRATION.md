@@ -19,6 +19,8 @@ The private 2026-12-09 plugin smoke record does not satisfy the plugin gate: 22 
 
 Plugin evidence rule: verify the pinned manifest, all recorded stage log digests, and the exact Redmine baseline before reusing a smoke result. A confirmed security finding must remain excluded until its source or a separately validated core guard repairs the issue; a smoke pass and internally consistent metadata are not security approval. A historical or incomplete smoke run must remain explicitly uncertified. Keep the manifest, execution logs, and third-party plugin source in private local storage; do not commit them under `docs/` or count replacement plugins toward the original 30.
 
+The pinned Redmine Logs host file-boundary guard is a limited current-main repair. The plugin remains excluded: its state-changing GET deletion route and complete feature, database, and combined-plugin compatibility are not cleared by this guard.
+
 ## Migration sequence
 
 1. Freeze the reference release, select and pin the 30 plugins, export expanded Rails routes and permission behavior, and establish a Python-versus-Ruby differential harness on disposable databases. Record every route and job as Ruby-owned, Python-shadowed, or Python-owned; do not infer ownership from GitHub language percentages.
