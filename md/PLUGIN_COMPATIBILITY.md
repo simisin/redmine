@@ -82,27 +82,31 @@ third-party code. Even a valid smoke run reports
 `full_compatibility_certified: false`; routes, writes, hooks, databases,
 combined plugins, and Python paths need separate verification.
 
-## Redmine Logs file boundary
+## Redmine Logs host guard
 
 The host guard for the unchanged, pinned Redmine Logs 0.4.0 plugin verifies its
 source and requires the plugin's log-directory constant to resolve to the Rails
 log directory. It accepts the configured path and its canonical path when the
 log directory is symlinked, but rejects outside targets and descendant symlinks
 in file targets or recursive listings. The file actions and listing enforce
-administrator access even if a plugin callback is changed. Listings stop at
-16 levels, 4,096 entries,
-or 200 ms and fail closed on an unexpected entry or filesystem error. An
-unrecognized plugin version or changed source cannot run these routes without
-the guard. Before deployment, verify the service UID, log-directory ownership
-and permissions, and every writer or log rotator. A local writer able to swap a
-path after validation can still race the plugin's path-based file operation.
-Only disposable local fixtures have been exercised; the plugin is still
-excluded from the safe 30-plugin roster. Its state-changing GET deletion route
-remains a separate method and CSRF concern. Do not treat this file guard as
-complete plugin security or compatibility approval.
+administrator access even if a plugin callback is changed. The host refuses
+GET and HEAD deletion with 405 and allows deletion only through an administrator
+HTML POST with active Rails forgery protection and a valid CSRF token. The
+ordinary index and show deletion forms remain POST forms. Listings stop at
+16 levels, 4,096 entries, or 200 ms and fail closed on an unexpected entry or
+filesystem error. An unrecognized plugin version or changed source cannot run
+these routes without the guard. Before deployment, verify the service UID,
+log-directory ownership and permissions, and every writer or log rotator. A
+local writer able to swap a path after validation can still race the plugin's
+path-based file operation. Only disposable local fixtures have been exercised;
+the plugin is still excluded from the safe 30-plugin roster. The plugin's GET
+route declaration remains, but the host action is inert for GET and HEAD. Do
+not treat these guards as complete plugin security or compatibility approval.
 
-Maintainer rule: a Redmine Logs version, source, route, or callback change
-requires a new pin and real-route authorization, path, listing, and symlink-root
-checks before this guard is used. Never bypass the guard for an unrecognized
-plugin. Keep the plugin excluded until the separate GET deletion and deployment
-writer/rotation risks are resolved.
+Maintainer rule: a Redmine Logs version or source change requires a new verified
+pin. Any plugin route, callback, or view change, or a Rails forgery-protection
+change, requires protected real-route checks for administrator authorization,
+GET and HEAD refusal, valid and invalid CSRF tokens, ordinary POST deletion,
+file paths, listings, and a symlinked log root. Never bypass the guard for an
+unrecognized plugin. Keep the plugin excluded until deployment writer/rotation
+risks and the remaining compatibility gates are resolved.

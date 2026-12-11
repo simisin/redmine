@@ -8,19 +8,51 @@ require 'redmine/plugin_compatibility/redmine_logs_file_guard'
 class RedmineLogsGuardActionProbe
   prepend Redmine::PluginCompatibility::RedmineLogsFileGuard::ControllerMethods
 
-  attr_reader :params, :calls, :head_status
+  attr_accessor :http_method, :format_html, :forgery_protection, :request_verified, :verification_error
+  attr_reader :params, :calls, :head_status, :head_options
 
   def initialize
     @params = {}
     @calls = Hash.new(0)
+    @http_method = 'POST'
+    @format_html = true
+    @forgery_protection = true
+    @request_verified = true
   end
 
   [:index, :show, :download, :delete].each do |action|
     define_method(action) { @calls[action] += 1 }
   end
 
-  def head(status)
+  def request
+    self
+  end
+
+  def post?
+    http_method == 'POST'
+  end
+
+  def format
+    self
+  end
+
+  def html?
+    format_html
+  end
+
+  def protect_against_forgery?
+    forgery_protection
+  end
+
+  def verified_request?
+    raise ActionController::InvalidAuthenticityToken if verification_error
+
+    request_verified
+  end
+
+  def head(status, options = {})
     @head_status = status
+    @head_options = options
   end
 end
 
@@ -109,6 +141,43 @@ class RedmineLogsFileGuardTest < ActiveSupport::TestCase
       assert_equal :forbidden, probe.head_status
       assert_equal 0, probe.calls[action]
     end
+  end
+
+  def test_delete_requires_post_html_and_verified_csrf_before_the_plugin_method
+    valid = File.join(@root, 'valid.log')
+    File.write(valid, 'ordinary')
+    Guard.stubs(:verified_root!).returns([@root, @canonical])
+    User.current = User.find(1)
+
+    probe = RedmineLogsGuardActionProbe.new
+    probe.params[:path] = valid
+    probe.http_method = 'GET'
+    probe.delete
+    assert_equal :method_not_allowed, probe.head_status
+    assert_equal({'Allow' => 'POST'}, probe.head_options)
+    assert_equal 0, probe.calls[:delete]
+
+    probe = RedmineLogsGuardActionProbe.new
+    probe.params[:path] = valid
+    probe.format_html = false
+    probe.delete
+    assert_equal :not_acceptable, probe.head_status
+    assert_equal 0, probe.calls[:delete]
+
+    [:forgery_protection, :request_verified, :verification_error].each do |failure|
+      probe = RedmineLogsGuardActionProbe.new
+      probe.params[:path] = valid
+      probe.public_send("#{failure}=", failure == :verification_error)
+      probe.delete
+      assert_equal :unprocessable_content, probe.head_status
+      assert_equal 0, probe.calls[:delete]
+    end
+
+    probe = RedmineLogsGuardActionProbe.new
+    probe.params[:path] = valid
+    probe.delete
+    assert_equal 1, probe.calls[:delete]
+    assert_equal File.realpath(valid), probe.params[:path]
   end
 
   def test_symlinked_log_root_accepts_only_lexical_and_canonical_in_root_paths

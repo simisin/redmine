@@ -259,6 +259,11 @@ module Redmine
         end
 
         def delete
+          guard_admin!
+          return head(:method_not_allowed, 'Allow' => 'POST') unless request.post?
+          return head(:not_acceptable) unless request.format.html?
+          return head(:unprocessable_content) unless delete_csrf_verified?
+
           guard_file_action!
           super
         rescue Rejected
@@ -266,6 +271,12 @@ module Redmine
         end
 
         private
+
+        def delete_csrf_verified?
+          protect_against_forgery? && verified_request?
+        rescue StandardError
+          false
+        end
 
         def guard_file_action!
           guard_admin!
