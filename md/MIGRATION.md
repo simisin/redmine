@@ -344,6 +344,46 @@ discovery helpers. Keep the standalone discovery defaults intact. Retest
 cumulative delays, timeout exceptions, and absence of partial audit rows.
 Do not add an outer `SIGALRM`; the provider transport owns that timer.
 
+### Provider state for one discovered request
+
+The local operator can select one number from a persisted discovery run no
+more than ten minutes old and save a fresh provider state observation. This
+works even when the signed-event journal has no event for the number. It
+requires the same owner-only binding and separate read-only provider token,
+the saved discovery run ID, a distinct new UUIDv4 run ID, and both explicit
+flags. The command makes exactly one fixed-host detail GET and rechecks the
+active repository binding and discovery-run membership before persistence.
+
+```sh
+python3 tools/git_host_change_request_discovered_state.py --config /private/redmine-git-readback/binding.json --connection-id 41 --discovery-run-id 12345678-1234-4234-8234-123456789abc --number 7 --run-id 87654321-1234-4234-8234-123456789abc --fetch --persist
+```
+
+The separate observation records the normalized provider state, provider
+fetch time, signed-journal status at the database recheck, and `same`,
+`different`, `indeterminate`, or `missing_from_journal` comparison. It does
+not copy a provider title, URL, token, raw response, or webhook body. An exact
+retry of a committed run returns its original receipt without a token read
+or provider GET; use a new run ID for a fresh read. The result is always
+`authoritative:false` and covers only that one request. A signed event may
+arrive after the journal recheck, leaving a historical `missing` result.
+
+This local command has a cumulative 180-second deadline, a maximum of one
+20-second provider GET, bounded Rails and database lock waits, no automatic
+retry, and a per-connection cap of 100,000 observation rows. A provider rate
+limit or failure refuses the pass; operators must respect provider quotas.
+It does not synthesize or replay a signed webhook, link an Issue, change an
+Issue or Changeset, fetch a mirror, write to a Git host, follow pagination,
+or reconcile offset drift. No web route or materialized current-state view
+consumes these rows. Stop invoking the command to disable it; a code rollback
+leaves historical rows and their table intact for forensic continuity.
+
+Maintainer rule for discovered-provider observations: keep these rows separate
+from signed journal events and never use them as current authoritative state.
+Pass the remaining monotonic deadline to every new provider or Rails bridge
+I/O call, including failure paths. Retest timeout normalization and a signed
+event arriving after the journal recheck; the saved comparison must remain
+historical.
+
 Engineering rule for concurrent schema work: reserve unique migration versions across queued branches before integration. Validate a renamed pre-merge migration with a clean test database and without an ignored generated `db/schema.rb`, which may preload an index and old version. Never renumber a published migration; use a new corrective migration for an installed release.
 
 1. Add `repository_id`, `external_repository_id`, `provider_instance`, and `sync_enabled` to Git-host connections. Only a server administrator may enable sync. Require a Git repository in the same project. Accept `github.com` with a positive decimal GitHub `repository.id`, a canonical lower-case DNS GitLab instance with a positive decimal GitLab `project.id`, `bitbucket.org` with a canonical Bitbucket repository UUID, or `dev.azure.com/<organization>` with a canonical Azure repository GUID. Other provider instances remain receipt-only.
