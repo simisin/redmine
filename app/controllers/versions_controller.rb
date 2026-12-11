@@ -61,6 +61,7 @@ class VersionsController < ApplicationController
       end
       format.api do
         @versions = @project.shared_versions.to_a
+        return if python_versions_preflight?
       end
     end
   end
@@ -179,6 +180,102 @@ class VersionsController < ApplicationController
   end
 
   private
+
+  def python_versions_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_VERSIONS_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Versions-Preflight']
+    return false unless ENV['REDMINE_PYTHON_FRONT_VERSIONS_OWNER'] == '1'
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker.is_a?(String)
+    return false unless @project && @versions.is_a?(Array)
+
+    identifier = @project.identifier
+    return false unless identifier.is_a?(String) && identifier.match?(/\A(?![0-9]+\z)[a-z0-9_-]{1,100}\z/)
+    return false unless params[:project_id].to_s == identifier
+    return false unless request.get? && request.format.json? && request.query_string.empty?
+    return false unless request.path == "/projects/#{identifier}/versions.json"
+    return false unless request.content_length.to_i.zero?
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
+
+      position = body.pos
+      body.rewind
+      has_body = !body.read(1).to_s.empty?
+      body.seek(position)
+      return false if has_body
+    end
+
+    user = User.current
+    return false unless user.instance_of?(User) && user.id.is_a?(Integer) && user.id.positive? && user.active? && user.admin?
+    return false unless request.headers['X-Redmine-API-Key'].present? ||
+                        /\A(?:Basic|Bearer) /i.match?(request.authorization.to_s)
+
+    unsupported_headers = %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since If-Range Range X-Redmine-Nometa]
+    return false if unsupported_headers.any? {|name| !request.headers[name].nil?}
+    return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+    return false unless ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero?
+    return false unless Setting.rest_api_enabled?
+
+    module_record = @project.enabled_module('issue_tracking')
+    return false unless @project.active? && module_record
+    return false if VersionCustomField.exists?
+
+    plugin_directories = Redmine::PluginLoader.directories
+    return false unless plugin_directories.is_a?(Array) && plugin_directories.empty?
+    return false unless Redmine::Plugin.registered_plugins.empty?
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+
+    project_id = @project.id
+    module_id = module_record.id
+    return false unless [project_id, module_id].all? {|id| id.is_a?(Integer) && id.positive? && id <= 2**63 - 1}
+    return false unless @project.name.is_a?(String) && @project.name.valid_encoding? &&
+                        @project.name.present? && @project.name.bytesize <= 4096
+
+    global_versions = Version.limit(513).pluck(:id, :sharing)
+    return false unless global_versions.length <= 512 && global_versions.all? {|_, sharing| sharing == 'none'}
+    return false if @versions.length > 128
+
+    eligible_versions = @versions.all? do |version|
+      version.instance_of?(Version) && version.project_id == project_id &&
+        version.id.is_a?(Integer) && version.id.positive? && version.id <= 2**63 - 1 &&
+        version.sharing == 'none'
+    end
+    return false unless eligible_versions
+    return false unless @versions.each_cons(2).all? {|left, right| left.id < right.id}
+
+    values = [project_id, identifier, @project.name, @project.status, module_id, user.id, @versions.length]
+    @versions.each do |version|
+      times = [version.created_on, version.updated_on]
+      return false unless times.all? {|value| value.nil? || (value.respond_to?(:nsec) && value.nsec.zero?)}
+
+      fields = [version.name, version.description, version.status, version.sharing, version.wiki_page_title]
+      return false unless fields.all? {|value| value.nil? || (value.is_a?(String) && value.valid_encoding? && value.bytesize <= 4096)}
+      return false unless fields[0].present? && %w(open locked closed).include?(version.status)
+
+      values.push(version.id, project_id, version.name, version.description, version.status,
+                  version.effective_date&.iso8601, version.sharing, version.wiki_page_title,
+                  version.created_on&.utc&.iso8601, version.updated_on&.utc&.iso8601)
+    end
+    digest_input = values.map do |value|
+      case value
+      when nil then 'N'.b
+      when Integer then "I#{value}:".b
+      when String
+        encoded = value.encode(Encoding::UTF_8).b
+        "S#{encoded.bytesize}:".b + encoded
+      end
+    end.join
+    digest = Digest::SHA256.hexdigest(digest_input)
+
+    head :no_content,
+         'X-Redmine-Python-Versions-Preflight' => 'approved',
+         'X-Redmine-Python-Versions-Project-ID' => project_id.to_s,
+         'X-Redmine-Python-Versions-Admin-ID' => user.id.to_s,
+         'X-Redmine-Python-Versions-Digest' => digest
+    true
+  rescue ArgumentError, EncodingError, TypeError
+    false
+  end
 
   def retrieve_selected_tracker_ids(selectable_trackers, default_trackers=nil)
     if ids = params[:tracker_ids]

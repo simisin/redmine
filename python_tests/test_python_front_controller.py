@@ -68,6 +68,10 @@ from python_front_controller import (
     ROLE_DETAIL_ROLE_ID_HEADER,
     ROLE_DETAIL_ADMIN_ID_HEADER,
     ROLE_DETAIL_DIGEST_HEADER,
+    VERSIONS_PREFLIGHT_HEADER,
+    VERSIONS_PROJECT_ID_HEADER,
+    VERSIONS_ADMIN_ID_HEADER,
+    VERSIONS_DIGEST_HEADER,
     TRACKERS_PREFLIGHT_HEADER,
     ProxyLimits,
     ProxyUpstreamError,
@@ -92,6 +96,7 @@ from python_groups_route import group_detail_json, groups_json, groups_json_with
 from python_issue_status_route import issue_status_json, issue_status_json_with_oracle
 from python_project_route import project_json, project_json_with_oracle, project_owned_json
 from python_roles_route import _role_detail_digest, role_detail_json, roles_json
+from python_versions_route import _digest as _versions_digest, versions_json
 from python_trackers_route import CORE_FIELDS, trackers_json, trackers_json_with_oracle
 
 
@@ -222,6 +227,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         chunks=None,
         scheme="https",
         front=None,
+        decoded_path=None,
     ):
         headers = (
             headers if headers is not None else [(b"host", b"redmine.example.test")]
@@ -233,6 +239,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             "root_path": "",
             "method": method,
             "raw_path": path,
+            "path": decoded_path if decoded_path is not None else path.decode("ascii"),
             "query_string": query,
             "headers": headers,
             "client": ("203.0.113.9", 1234),
@@ -3299,6 +3306,138 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 role_detail_database=database, role_detail_owner_mode=True,
                 role_detail_owner_token=token,
             )
+
+    def prepare_versions_owner(self):
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        database = Path(self.directory.name) / "versions.sqlite3"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.executescript("""
+                CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT);
+                CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER, admin INTEGER);
+                CREATE TABLE projects (id INTEGER PRIMARY KEY, identifier TEXT, name TEXT, status INTEGER);
+                CREATE TABLE enabled_modules (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT);
+                CREATE TABLE custom_fields (id INTEGER PRIMARY KEY, type TEXT);
+                CREATE TABLE versions (
+                    id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT, description TEXT,
+                    status TEXT, effective_date TEXT, sharing TEXT, wiki_page_title TEXT,
+                    created_on TEXT, updated_on TEXT
+                );
+                INSERT INTO settings VALUES (1, 'rest_api_enabled', '1');
+                INSERT INTO users VALUES (7, 'User', 1, 1);
+                INSERT INTO projects VALUES (1, 'ecookbook', 'Roadmap', 1);
+                INSERT INTO enabled_modules VALUES (4, 1, 'issue_tracking');
+                INSERT INTO versions VALUES (
+                    2, 1, 'Release', NULL, 'open', NULL, 'none', NULL,
+                    '2026-12-11 00:00:00', '2026-12-11 00:00:00'
+                );
+            """)
+        digest = _versions_digest((
+            1, "ecookbook", "Roadmap", 1, 4, 7, 1,
+            2, 1, "Release", None, "open", None, "none", None,
+            "2026-12-11T00:00:00Z", "2026-12-11T00:00:00Z",
+        ))
+        token = b"synthetic-versions-owner-token-for-tests"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            versions_database=database, versions_owner_mode=True, versions_owner_token=token,
+        )
+        approval = [
+            (VERSIONS_PREFLIGHT_HEADER, b"approved"),
+            (VERSIONS_PROJECT_ID_HEADER, b"1"),
+            (VERSIONS_ADMIN_ID_HEADER, b"7"),
+            (VERSIONS_DIGEST_HEADER, digest.encode()),
+        ]
+        return database, token, front, approval
+
+    async def test_versions_owner_uses_bound_snapshot_and_private_headers(self):
+        database, token, front, approval = self.prepare_versions_owner()
+        self.backend.response_status = 204
+        self.backend.response_headers = [*approval, (b"etag", b'"stale"')]
+        self.backend.response_chunks = [b""]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/ecookbook/versions.json",
+            query=b"", chunks=[b""],
+            headers=[(b"host", b"redmine.example.test"),
+                     (VERSIONS_PREFLIGHT_HEADER, b"forged")],
+        )
+        expected = versions_json(
+            database, "ecookbook", expected_project_id=1, expected_admin_id=7,
+            expected_digest=approval[-1][1].decode(),
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.versions_owned_responses)
+        self.assertIn((VERSIONS_PREFLIGHT_HEADER, token), self.backend.requests[0]["headers"])
+        for name, _ in approval:
+            self.assertNotIn(name, [header for header, _ in output[0]["headers"]])
+        self.assertNotIn(b"etag", [name for name, _ in output[0]["headers"]])
+
+    async def test_versions_owner_falls_back_on_changed_data_or_ineligible_path(self):
+        database, token, front, approval = self.prepare_versions_owner()
+        fallback = (200, [(b"content-type", b"application/json")], [b'{"versions":[]}'])
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("UPDATE versions SET name = 'Changed' WHERE id = 2")
+        self.backend.scripted_responses = [(204, approval, [b""]), fallback]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/ecookbook/versions.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(b'{"versions":[]}', b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(0, front.versions_owned_responses)
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("UPDATE versions SET name = 'Release' WHERE id = 2")
+        for bad in (
+            [*approval, (VERSIONS_PROJECT_ID_HEADER, b"1")],
+            [(name, b"01" if name == VERSIONS_PROJECT_ID_HEADER else value)
+             for name, value in approval],
+            [(name, b"F" * 64 if name == VERSIONS_DIGEST_HEADER else value)
+             for name, value in approval],
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(204, bad, [b""]), fallback]
+            await self.request(
+                front=front, method="GET", path=b"/projects/ecookbook/versions.json",
+                query=b"", chunks=[b""],
+            )
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(0, front.versions_owned_responses)
+        for method, path, decoded, query, chunks in (
+            ("GET", b"/projects/123/versions.json", None, b"", [b""]),
+            ("GET", b"/projects/e%63ookbook/versions.json", None, b"", [b""]),
+            ("GET", b"/projects/ecookbook/versions.json", "/projects/other/versions.json", b"", [b""]),
+            ("GET", b"/projects/ecookbook/versions.json", None, b"page=1", [b""]),
+            ("POST", b"/projects/ecookbook/versions.json", None, b"", [b""]),
+            ("GET", b"/projects/ecookbook/versions.json", None, b"", [b"body"]),
+        ):
+            self.backend.requests.clear()
+            await self.request(
+                front=front, method=method, path=path, decoded_path=decoded,
+                query=query, chunks=chunks,
+            )
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertNotIn(VERSIONS_PREFLIGHT_HEADER, [
+                name for name, _ in self.backend.requests[0]["headers"]
+            ])
+        with self.assertRaisesRegex(ValueError, "tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                versions_database=database, versions_owner_mode=True, versions_owner_token=token,
+                role_detail_database=database, role_detail_owner_mode=True,
+                role_detail_owner_token=token,
+            )
+
     def prepare_groups_route(self):
         database_path = Path(self.directory.name) / "groups.sqlite3"
         with closing(sqlite3.connect(database_path)) as database, database:

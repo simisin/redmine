@@ -240,6 +240,12 @@ Maintainer rule: keep Rails callbacks and API authorization before preflight, re
 
 For every Python ownership slice that changes a Rails controller, run the full `bundle exec rubocop --parallel` suite before publishing the PR.
 
+## Opt-in Python ownership pilot for project versions JSON
+
+Set `REDMINE_PYTHON_FRONT_VERSIONS_OWNER=1` and `REDMINE_PYTHON_FRONT_VERSIONS_SQLITE_DB` to the guarded live SQLite file. Give Rails and Python the same private, distinct 32 to 128 character URL-safe `REDMINE_PYTHON_FRONT_VERSIONS_OWNER_TOKEN`. Run both with `TZ=UTC`; start Rails before Python when WAL sidecars are needed. Unset owner mode and restart Python to restore Rails ownership.
+
+Maintainer rule: keep Rails project resolution, `authorize`, and the authoritative `shared_versions` selection before the private preflight. Own only an empty-body, query-free JSON GET with a canonical project identifier, an active API-authenticated administrator, no plugins or version custom fields, and an ascending list of ordinary project versions without sharing. Bind the project, administrator, module, ordered version fields, and timestamps with the length-prefixed digest; verify them in one bounded, read-only SQLite snapshot and compare complete output bytes with Rails. If authorization, order, sharing, data, or the snapshot changes, return to ordinary Rails. Other formats, writes, plugins, custom fields, non-SQLite databases, and full Redmine data compatibility remain Rails-owned.
+
 ## Compatibility gate
 
 Local tests exercised a real private Unix-socket backend for encoded paths, streaming HTTP, cookies, CSRF headers, repeated Set-Cookie headers, hostile forwarded headers, Git-host route isolation, WebSocket subprotocols, messages, and close codes. A disposable Rails/Puma probe also returned the login page through the controller and completed an ActionCable `/cable` handshake and message exchange.
