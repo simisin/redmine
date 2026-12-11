@@ -154,3 +154,20 @@ three databases. Recheck successful and rejected saves, CSRF, sudo, API
 authentication, session-token renewal, and no-plugin behavior. Keep the host
 guard active and the candidate excluded until the plugin's own tests and the
 remaining selection gates pass.
+
+## Redmine Start Page compatibility status
+
+The unchanged, pinned Redmine Start Page 0.2.0 plugin showed a redirect-origin
+boundary in isolated administrator-configured routes. A first-party host guard
+passed bounded SQLite, PostgreSQL, and MySQL/Trilogy checks, including normal
+internal redirects and welcome behavior without the plugin. This guard addresses
+one observed boundary; it does not certify the plugin. The plugin has no own test
+suite, and combined plugins, production proxy configuration, and Python-forwarded
+welcome routes remain unverified. Keep the candidate pending and excluded from
+the safe 30-plugin roster.
+
+Maintainer rule: verify the unchanged plugin source and callback shape, then
+check the final generated redirect Location against the configured site origin
+and mount path. Repeat real-route comparisons and origin checks after any
+plugin, host, Rails, or proxy change. Keep the guard active and the candidate
+excluded until the remaining selection gates pass.
