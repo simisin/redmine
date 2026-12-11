@@ -228,6 +228,8 @@ Only an empty-body, query-free `GET /documents/<canonical-positive-numeric-id>.j
 
 Maintainer rule: keep Rails callbacks and API authorization before preflight, restore the GET body cursor on fallback, and compare complete Rails/Python detail bytes and existing documents-index bytes when the template, attachment ordering, or timestamp handling changes. The pilot does not own other formats, writes, Ruby-plugin responses, or PostgreSQL/MySQL/Trilogy reads, and does not establish full Python or data parity.
 
+For every Python ownership slice that changes a Rails controller, run the full `bundle exec rubocop --parallel` suite before publishing the PR.
+
 ## Compatibility gate
 
 Local tests exercised a real private Unix-socket backend for encoded paths, streaming HTTP, cookies, CSRF headers, repeated Set-Cookie headers, hostile forwarded headers, Git-host route isolation, WebSocket subprotocols, messages, and close codes. A disposable Rails/Puma probe also returned the login page through the controller and completed an ActionCable `/cable` handshake and message exchange.
