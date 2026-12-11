@@ -8,11 +8,13 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from python_issue_relations_route import (
     IssueRelationsRouteUnavailable,
+    issue_relation_detail_json,
     issue_relations_json,
 )
 
@@ -45,6 +47,16 @@ class PythonIssueRelationsRouteTest(unittest.TestCase):
         return issue_relations_json(
             self.database, 7,
             expected_issue_id=bindings.get("issue_id", 7),
+            expected_project_id=bindings.get("project_id", 2),
+            expected_admin_id=bindings.get("admin_id", 3),
+        )
+
+    def render_detail(self, relation_id=11, **bindings):
+        return issue_relation_detail_json(
+            self.database, relation_id,
+            expected_relation_id=bindings.get("relation_id", relation_id),
+            expected_from_id=bindings.get("from_id", 7),
+            expected_to_id=bindings.get("to_id", 8),
             expected_project_id=bindings.get("project_id", 2),
             expected_admin_id=bindings.get("admin_id", 3),
         )
@@ -120,6 +132,93 @@ class PythonIssueRelationsRouteTest(unittest.TestCase):
     def test_empty_list(self):
         self.update("DELETE FROM issue_relations")
         self.assertEqual(b'{"relations":[]}', self.render())
+
+    def test_detail_bytes_and_all_relation_types(self):
+        before = self.database.read_bytes()
+        self.assertEqual(
+            b'{"relation":{"id":11,"issue_id":7,"issue_to_id":8,'
+            b'"relation_type":"blocks","delay":null}}',
+            self.render_detail(),
+        )
+        self.assertEqual(before, self.database.read_bytes())
+        for relation_type in (
+            "relates", "duplicates", "duplicated", "blocks", "blocked",
+            "precedes", "follows", "copied_to", "copied_from",
+        ):
+            with self.subTest(relation_type=relation_type):
+                self.update(
+                    "UPDATE issue_relations SET relation_type = ?, delay = 2 WHERE id = 11",
+                    (relation_type,),
+                )
+                self.assertEqual(
+                    relation_type,
+                    json.loads(self.render_detail())["relation"]["relation_type"],
+                )
+                self.assertEqual(2, json.loads(self.render_detail())["relation"]["delay"])
+
+    def test_detail_bindings_and_authorization_changes_fail_closed(self):
+        for bindings in (
+            {"relation_id": 12}, {"from_id": 9}, {"to_id": 9},
+            {"project_id": 9}, {"admin_id": 9},
+        ):
+            with self.subTest(bindings=bindings), self.assertRaises(IssueRelationsRouteUnavailable):
+                self.render_detail(**bindings)
+        with self.assertRaises(IssueRelationsRouteUnavailable):
+            self.render_detail(relation_id=999)
+        changes = (
+            ("UPDATE users SET admin = 0 WHERE id = 3", "UPDATE users SET admin = 1 WHERE id = 3"),
+            ("UPDATE users SET status = 3 WHERE id = 3", "UPDATE users SET status = 1 WHERE id = 3"),
+            ("UPDATE projects SET is_public = 0 WHERE id = 2", "UPDATE projects SET is_public = 1 WHERE id = 2"),
+            ("UPDATE projects SET status = 5 WHERE id = 2", "UPDATE projects SET status = 1 WHERE id = 2"),
+            ("DELETE FROM enabled_modules WHERE id = 1", "INSERT INTO enabled_modules VALUES (1, 2, 'issue_tracking')"),
+            ("UPDATE issues SET is_private = 1 WHERE id = 7", "UPDATE issues SET is_private = 0 WHERE id = 7"),
+            ("UPDATE issues SET is_private = 1 WHERE id = 8", "UPDATE issues SET is_private = 0 WHERE id = 8"),
+            ("UPDATE issues SET project_id = 3 WHERE id = 8", "UPDATE issues SET project_id = 2 WHERE id = 8"),
+            ("DELETE FROM issues WHERE id = 7", "INSERT INTO issues VALUES (7, 2, 0)"),
+            ("DELETE FROM settings WHERE id = 1", "INSERT INTO settings VALUES (1, 'rest_api_enabled', '1')"),
+            ("UPDATE settings SET value = '0' WHERE id = 1", "UPDATE settings SET value = '1' WHERE id = 1"),
+        )
+        for change, restore in changes:
+            with self.subTest(change=change):
+                self.update(change)
+                with self.assertRaises(IssueRelationsRouteUnavailable):
+                    self.render_detail()
+                self.update(restore)
+                self.render_detail()
+
+    def test_detail_relation_row_changes_fail_closed(self):
+        changes = (
+            ("UPDATE issue_relations SET issue_from_id = 9 WHERE id = 11", "UPDATE issue_relations SET issue_from_id = 7 WHERE id = 11"),
+            ("UPDATE issue_relations SET issue_to_id = 9 WHERE id = 11", "UPDATE issue_relations SET issue_to_id = 8 WHERE id = 11"),
+            ("UPDATE issue_relations SET relation_type = 'invalid' WHERE id = 11", "UPDATE issue_relations SET relation_type = 'blocks' WHERE id = 11"),
+            ("UPDATE issue_relations SET delay = 'invalid' WHERE id = 11", "UPDATE issue_relations SET delay = NULL WHERE id = 11"),
+        )
+        for change, restore in changes:
+            with self.subTest(change=change):
+                self.update(change)
+                with self.assertRaises(IssueRelationsRouteUnavailable):
+                    self.render_detail()
+                self.update(restore)
+                self.render_detail()
+
+    def test_detail_unsafe_file_changed_identity_and_size_fail_closed(self):
+        backing = self.database.with_name("backing.sqlite3")
+        self.database.rename(backing)
+        self.database.symlink_to(backing)
+        try:
+            with self.assertRaises(IssueRelationsRouteUnavailable):
+                self.render_detail()
+        finally:
+            self.database.unlink()
+            backing.rename(self.database)
+        self.render_detail()
+
+        with patch("python_issue_relations_route._sqlite_file", side_effect=[(1,), (2,)]):
+            with self.assertRaises(IssueRelationsRouteUnavailable):
+                self.render_detail()
+        with patch("python_issue_relations_route.MAX_JSON_BYTES", 10):
+            with self.assertRaises(IssueRelationsRouteUnavailable):
+                self.render_detail()
 
 
 if __name__ == "__main__":

@@ -63,6 +63,7 @@ from python_news_route import NewsRouteUnavailable, news_detail_json
 from python_news_index_route import news_index_json
 from python_issue_relations_route import (
     IssueRelationsRouteUnavailable,
+    issue_relation_detail_json,
     issue_relations_json,
 )
 from python_issue_status_route import (
@@ -142,6 +143,13 @@ ISSUE_RELATIONS_PREFLIGHT_HEADER = b"x-redmine-python-issue-relations-preflight"
 ISSUE_RELATIONS_ISSUE_ID_HEADER = b"x-redmine-python-issue-relations-issue-id"
 ISSUE_RELATIONS_PROJECT_ID_HEADER = b"x-redmine-python-issue-relations-project-id"
 ISSUE_RELATIONS_ADMIN_ID_HEADER = b"x-redmine-python-issue-relations-admin-id"
+ISSUE_RELATION_DETAIL_JSON_PATH = re.compile(rb"\A/relations/([1-9][0-9]{0,18})\.json\Z")
+ISSUE_RELATION_DETAIL_PREFLIGHT_HEADER = b"x-redmine-python-issue-relation-detail-preflight"
+ISSUE_RELATION_DETAIL_RELATION_ID_HEADER = b"x-redmine-python-issue-relation-detail-relation-id"
+ISSUE_RELATION_DETAIL_FROM_ID_HEADER = b"x-redmine-python-issue-relation-detail-from-id"
+ISSUE_RELATION_DETAIL_TO_ID_HEADER = b"x-redmine-python-issue-relation-detail-to-id"
+ISSUE_RELATION_DETAIL_PROJECT_ID_HEADER = b"x-redmine-python-issue-relation-detail-project-id"
+ISSUE_RELATION_DETAIL_ADMIN_ID_HEADER = b"x-redmine-python-issue-relation-detail-admin-id"
 OWNER_PREFLIGHT_HEADERS = {
     PROJECT_PREFLIGHT_HEADER,
     ISSUE_STATUS_PREFLIGHT_HEADER,
@@ -167,6 +175,12 @@ OWNER_PREFLIGHT_HEADERS = {
     ISSUE_RELATIONS_ISSUE_ID_HEADER,
     ISSUE_RELATIONS_PROJECT_ID_HEADER,
     ISSUE_RELATIONS_ADMIN_ID_HEADER,
+    ISSUE_RELATION_DETAIL_PREFLIGHT_HEADER,
+    ISSUE_RELATION_DETAIL_RELATION_ID_HEADER,
+    ISSUE_RELATION_DETAIL_FROM_ID_HEADER,
+    ISSUE_RELATION_DETAIL_TO_ID_HEADER,
+    ISSUE_RELATION_DETAIL_PROJECT_ID_HEADER,
+    ISSUE_RELATION_DETAIL_ADMIN_ID_HEADER,
 }
 OWNER_TOKEN = re.compile(rb"\A[A-Za-z0-9_-]{32,128}\Z")
 OWNER_APPROVED_ID = re.compile(rb"\A[1-9][0-9]{0,18}\Z")
@@ -371,6 +385,9 @@ class PythonFrontController:
         issue_relations_database: Path | None = None,
         issue_relations_owner_mode: bool = False,
         issue_relations_owner_token: bytes | None = None,
+        issue_relation_detail_database: Path | None = None,
+        issue_relation_detail_owner_mode: bool = False,
+        issue_relation_detail_owner_token: bytes | None = None,
     ) -> None:
         if not puma_socket.is_absolute():
             raise ValueError("Puma socket path must be absolute")
@@ -427,6 +444,8 @@ class PythonFrontController:
             raise ValueError("News index SQLite database path must be absolute")
         if issue_relations_database is not None and not issue_relations_database.is_absolute():
             raise ValueError("Issue relations SQLite database path must be absolute")
+        if issue_relation_detail_database is not None and not issue_relation_detail_database.is_absolute():
+            raise ValueError("Issue relation detail SQLite database path must be absolute")
         if type(issue_status_owner_mode) is not bool:
             raise ValueError("Issue status owner mode is invalid")
         if issue_status_owner_mode and (
@@ -545,6 +564,14 @@ class PythonFrontController:
             or not OWNER_TOKEN.fullmatch(issue_relations_owner_token)
         ):
             raise ValueError("Issue relations owner configuration is invalid")
+        if type(issue_relation_detail_owner_mode) is not bool:
+            raise ValueError("Issue relation detail owner mode is invalid")
+        if issue_relation_detail_owner_mode and (
+            issue_relation_detail_database is None
+            or not isinstance(issue_relation_detail_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(issue_relation_detail_owner_token)
+        ):
+            raise ValueError("Issue relation detail owner configuration is invalid")
         owner_tokens = [
             token for enabled, token in (
                 (project_owner_mode, project_owner_token),
@@ -561,6 +588,7 @@ class PythonFrontController:
                 (news_detail_owner_mode, news_detail_owner_token),
                 (news_index_owner_mode, news_index_owner_token),
                 (issue_relations_owner_mode, issue_relations_owner_token),
+                (issue_relation_detail_owner_mode, issue_relation_detail_owner_token),
             ) if enabled
         ]
         if len(set(owner_tokens)) != len(owner_tokens):
@@ -635,6 +663,11 @@ class PythonFrontController:
                 _sqlite_file(issue_relations_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Issue relations owner database is invalid") from exc
+        if issue_relation_detail_owner_mode:
+            try:
+                _sqlite_file(issue_relation_detail_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Issue relation detail owner database is invalid") from exc
         self.puma_socket = puma_socket
         self.public_host = public_host.lower().encode("ascii")
         self.limits = limits or ProxyLimits()
@@ -693,6 +726,11 @@ class PythonFrontController:
         self.issue_relations_owner_mode = issue_relations_owner_mode
         self.issue_relations_owner_token = (
             issue_relations_owner_token if issue_relations_owner_mode else None
+        )
+        self.issue_relation_detail_database = issue_relation_detail_database
+        self.issue_relation_detail_owner_mode = issue_relation_detail_owner_mode
+        self.issue_relation_detail_owner_token = (
+            issue_relation_detail_owner_token if issue_relation_detail_owner_mode else None
         )
         self._owned_json_routes = {}
         if issue_status_owner_mode:
@@ -755,6 +793,7 @@ class PythonFrontController:
         self.news_detail_owned_responses = 0
         self.news_index_owned_responses = 0
         self.issue_relations_owned_responses = 0
+        self.issue_relation_detail_owned_responses = 0
         self._http_slots = asyncio.Semaphore(self.limits.http_connections)
         self._websocket_slots = asyncio.Semaphore(self.limits.websocket_connections)
 
@@ -1058,6 +1097,17 @@ class PythonFrontController:
                     self.issue_relations_owner_token, self.issue_relations_database,
                     partial(issue_relations_json, issue_id=issue_id),
                 )
+        if self.issue_relation_detail_owner_mode:
+            match = ISSUE_RELATION_DETAIL_JSON_PATH.fullmatch(target)
+            if match is not None:
+                relation_id = int(match.group(1))
+                if relation_id > 2**63 - 1:
+                    return None
+                return OwnedJSONRoute(
+                    "issue_relation_detail", ISSUE_RELATION_DETAIL_PREFLIGHT_HEADER,
+                    self.issue_relation_detail_owner_token, self.issue_relation_detail_database,
+                    partial(issue_relation_detail_json, relation_id=relation_id),
+                )
         return None
 
     def _owned_json_headers(
@@ -1301,6 +1351,37 @@ class PythonFrontController:
                                         )
                                     else:
                                         render = None
+                                elif owner_route.kind == "issue_relation_detail":
+                                    bound_ids = []
+                                    for header in (
+                                        ISSUE_RELATION_DETAIL_RELATION_ID_HEADER,
+                                        ISSUE_RELATION_DETAIL_FROM_ID_HEADER,
+                                        ISSUE_RELATION_DETAIL_TO_ID_HEADER,
+                                        ISSUE_RELATION_DETAIL_PROJECT_ID_HEADER,
+                                        ISSUE_RELATION_DETAIL_ADMIN_ID_HEADER,
+                                    ):
+                                        values = [
+                                            value for name, value in response.headers.raw
+                                            if name.lower() == header
+                                        ]
+                                        if (
+                                            len(values) != 1
+                                            or OWNER_APPROVED_ID.fullmatch(values[0]) is None
+                                            or int(values[0]) > 2**63 - 1
+                                        ):
+                                            break
+                                        bound_ids.append(int(values[0]))
+                                    if len(bound_ids) == 5:
+                                        render = partial(
+                                            render,
+                                            expected_relation_id=bound_ids[0],
+                                            expected_from_id=bound_ids[1],
+                                            expected_to_id=bound_ids[2],
+                                            expected_project_id=bound_ids[3],
+                                            expected_admin_id=bound_ids[4],
+                                        )
+                                    else:
+                                        render = None
                                 read_budget = min(
                                     SCALAR_READ_SECONDS,
                                     response_deadline
@@ -1378,6 +1459,8 @@ class PythonFrontController:
                                         self.news_index_owned_responses += 1
                                     elif owner_route.kind == "issue_relations":
                                         self.issue_relations_owned_responses += 1
+                                    elif owner_route.kind == "issue_relation_detail":
+                                        self.issue_relation_detail_owned_responses += 1
                                     return
                             await response.aclose()
                             response = await client.send(
@@ -1973,6 +2056,14 @@ def main() -> None:
     issue_relations_owner_token = os.environ.get(
         "REDMINE_PYTHON_FRONT_ISSUE_RELATIONS_OWNER_TOKEN"
     )
+    issue_relation_detail_owner_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER", "0"
+    )
+    if issue_relation_detail_owner_mode not in {"0", "1"}:
+        raise ValueError("Issue relation detail owner mode is invalid")
+    issue_relation_detail_owner_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER_TOKEN"
+    )
     application = PythonFrontController(
         puma_socket=puma_socket,
         public_host=public_host,
@@ -2133,6 +2224,17 @@ def main() -> None:
         issue_relations_owner_token=(
             issue_relations_owner_token.encode("ascii")
             if issue_relations_owner_mode == "1" and issue_relations_owner_token
+            else None
+        ),
+        issue_relation_detail_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_SQLITE_DB")
+            else None
+        ),
+        issue_relation_detail_owner_mode=issue_relation_detail_owner_mode == "1",
+        issue_relation_detail_owner_token=(
+            issue_relation_detail_owner_token.encode("ascii")
+            if issue_relation_detail_owner_mode == "1" and issue_relation_detail_owner_token
             else None
         ),
     )

@@ -24,6 +24,8 @@ require 'pathname'
 class IssueRelationsControllerTest < Redmine::ControllerTest
   OWNER_HEADER = 'X-Redmine-Python-Issue-Relations-Preflight'
   OWNER_TOKEN = 'synthetic-issue-relations-token-for-tests'
+  DETAIL_OWNER_HEADER = 'X-Redmine-Python-Issue-Relation-Detail-Preflight'
+  DETAIL_OWNER_TOKEN = 'synthetic-issue-relation-detail-token-for-tests'
 
   def setup
     User.current = nil
@@ -506,6 +508,227 @@ class IssueRelationsControllerTest < Redmine::ControllerTest
     token&.destroy
     ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATIONS_OWNER_TOKEN'] = previous
   end
+
+  def test_python_relation_detail_preflight_requires_admin_and_exact_request
+    skip 'The relation detail owner supports SQLite only' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+    previous = ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER_TOKEN']
+    ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER_TOKEN'] = DETAIL_OWNER_TOKEN
+    Redmine::Plugin.stubs(:registered_plugins).returns({})
+    Redmine::PluginLoader.stubs(:directories).returns([])
+    Setting.rest_api_enabled = '1'
+    @request.headers[DETAIL_OWNER_HEADER] = DETAIL_OWNER_TOKEN
+    @request.session[:user_id] = 1
+    User.current = nil
+
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_not_equal 204, response.status
+    assert_nil response.headers[DETAIL_OWNER_HEADER]
+
+    @request.headers['X-Redmine-API-Key'] = 'invalid'
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_not_equal 204, response.status
+
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    @request.headers['X-Redmine-API-Key'] = token.value
+    @request.headers[DETAIL_OWNER_HEADER] = 'invalid'
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_not_equal 204, response.status
+    @request.headers[DETAIL_OWNER_HEADER] = DETAIL_OWNER_TOKEN
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_response :no_content
+    assert_equal 'approved', response.headers[DETAIL_OWNER_HEADER]
+    assert_equal '2', response.headers['X-Redmine-Python-Issue-Relation-Detail-Relation-ID']
+    assert_equal '2', response.headers['X-Redmine-Python-Issue-Relation-Detail-From-ID']
+    assert_equal '3', response.headers['X-Redmine-Python-Issue-Relation-Detail-To-ID']
+    assert_equal '1', response.headers['X-Redmine-Python-Issue-Relation-Detail-Project-ID']
+    assert_equal '1', response.headers['X-Redmine-Python-Issue-Relation-Detail-Admin-ID']
+    assert_empty response.body
+
+    get :show, :params => {:id => '2', :format => 'json', :limit => '1'}
+    assert_not_equal 204, response.status
+    @request.headers['If-None-Match'] = '"stale"'
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_not_equal 204, response.status
+  ensure
+    token&.destroy
+    ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER_TOKEN'] = previous
+  end
+
+  def test_python_relation_detail_preflight_rejects_non_sqlite_adapter
+    previous = ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER_TOKEN']
+    ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER_TOKEN'] = DETAIL_OWNER_TOKEN
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    @request.headers['X-Redmine-API-Key'] = token.value
+    @request.headers[DETAIL_OWNER_HEADER] = DETAIL_OWNER_TOKEN
+    Redmine::Plugin.stubs(:registered_plugins).returns({})
+    Redmine::PluginLoader.stubs(:directories).returns([])
+    ActiveRecord::Base.connection.stubs(:adapter_name).returns('PostgreSQL')
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_not_equal 204, response.status
+    assert_nil response.headers[DETAIL_OWNER_HEADER]
+  ensure
+    token&.destroy
+    ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER_TOKEN'] = previous
+  end
+
+  def test_python_relation_detail_preflight_rejects_request_body
+    skip 'The relation detail owner supports SQLite only' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+    previous = ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER_TOKEN']
+    ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER_TOKEN'] = DETAIL_OWNER_TOKEN
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    @request.headers['X-Redmine-API-Key'] = token.value
+    @request.headers[DETAIL_OWNER_HEADER] = DETAIL_OWNER_TOKEN
+    body = StringIO.new('x')
+    ActionController::TestRequest.any_instance.stubs(:body).returns(body)
+    Redmine::Plugin.stubs(:registered_plugins).returns({})
+    Redmine::PluginLoader.stubs(:directories).returns([])
+
+    [0, body.size].each do |position|
+      body.pos = position
+      get :show, :params => {:id => '2', :format => 'json'}
+      assert_equal 0, @request.content_length.to_i
+      assert_equal position, body.pos
+      assert_equal 200, response.status
+      assert_nil response.headers[DETAIL_OWNER_HEADER]
+    end
+  ensure
+    token&.destroy
+    ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER_TOKEN'] = previous
+  end
+
+  def test_python_relation_detail_preflight_rejects_orphaned_endpoint
+    skip 'The relation detail owner supports SQLite only' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+    previous = ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER_TOKEN']
+    ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER_TOKEN'] = DETAIL_OWNER_TOKEN
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    @request.headers['X-Redmine-API-Key'] = token.value
+    @request.headers[DETAIL_OWNER_HEADER] = DETAIL_OWNER_TOKEN
+    Redmine::Plugin.stubs(:registered_plugins).returns({})
+    Redmine::PluginLoader.stubs(:directories).returns([])
+    IssueRelation.any_instance.stubs(:issue_to).returns(nil)
+
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_not_equal 204, response.status
+    assert_nil response.headers[DETAIL_OWNER_HEADER]
+  ensure
+    token&.destroy
+    ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER_TOKEN'] = previous
+  end
+
+  def test_python_relation_detail_preflight_follows_rails_authentication_and_oauth_scope
+    skip 'The relation detail owner supports SQLite only' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+    previous = ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER_TOKEN']
+    ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER_TOKEN'] = DETAIL_OWNER_TOKEN
+    Redmine::Plugin.stubs(:registered_plugins).returns({})
+    Redmine::PluginLoader.stubs(:directories).returns([])
+    Setting.rest_api_enabled = '1'
+    @request.headers[DETAIL_OWNER_HEADER] = DETAIL_OWNER_TOKEN
+
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_not_equal 204, response.status
+    nonadmin_key = Token.create!(:user => User.find(3), :action => 'api')
+    @request.headers['X-Redmine-API-Key'] = nonadmin_key.value
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_not_equal 204, response.status
+    @request.headers['X-Redmine-API-Key'] = nil
+
+    Setting.login_required = '1'
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_not_equal 204, response.status
+    Setting.login_required = '0'
+
+    application = Doorkeeper::Application.create!(
+      :name => 'Python relation detail owner test',
+      :redirect_uri => 'http://localhost/callback',
+      :scopes => 'admin view_issues'
+    )
+    without_admin = Doorkeeper::AccessToken.create!(
+      :application_id => application.id, :resource_owner_id => 1,
+      :scopes => 'view_issues', :expires_in => 7200
+    )
+    @request.headers['Authorization'] = "Bearer #{without_admin.plaintext_token}"
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_not_equal 204, response.status
+
+    with_admin = Doorkeeper::AccessToken.create!(
+      :application_id => application.id, :resource_owner_id => 1,
+      :scopes => 'admin', :expires_in => 7200
+    )
+    @request.headers['Authorization'] = "Bearer #{with_admin.plaintext_token}"
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_response :no_content
+    assert_equal 'approved', response.headers[DETAIL_OWNER_HEADER]
+  ensure
+    nonadmin_key&.destroy
+    without_admin&.destroy
+    with_admin&.destroy
+    application&.destroy
+    Setting.login_required = '0'
+    ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER_TOKEN'] = previous
+  end
+
+  def test_python_relation_detail_preflight_rejects_setting_project_endpoint_and_plugin_changes
+    skip 'The relation detail owner supports SQLite only' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+    previous = ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER_TOKEN']
+    ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER_TOKEN'] = DETAIL_OWNER_TOKEN
+    Redmine::Plugin.stubs(:registered_plugins).returns({})
+    Redmine::PluginLoader.stubs(:directories).returns([])
+    Setting.rest_api_enabled = '1'
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    @request.headers['X-Redmine-API-Key'] = token.value
+    @request.headers[DETAIL_OWNER_HEADER] = DETAIL_OWNER_TOKEN
+    project = Project.find(1)
+    source = Issue.find(2)
+    target = Issue.find(3)
+
+    Setting.rest_api_enabled = '0'
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_not_equal 204, response.status
+    Setting.rest_api_enabled = '1'
+
+    project.update_column(:is_public, false)
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_not_equal 204, response.status
+    project.update_column(:is_public, true)
+
+    project.update_column(:status, Project::STATUS_CLOSED)
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_not_equal 204, response.status
+    project.update_column(:status, Project::STATUS_ACTIVE)
+
+    module_row = EnabledModule.find_by!(:project_id => project.id, :name => 'issue_tracking')
+    module_row.destroy!
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_not_equal 204, response.status
+    EnabledModule.create!(:project_id => project.id, :name => 'issue_tracking')
+
+    source.update_column(:is_private, true)
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_not_equal 204, response.status
+    source.update_column(:is_private, false)
+
+    target.update_column(:is_private, true)
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_not_equal 204, response.status
+    target.update_column(:is_private, false)
+
+    target.update_column(:project_id, 2)
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_not_equal 204, response.status
+    target.update_column(:project_id, 1)
+
+    Redmine::PluginLoader.stubs(:directories).returns(['synthetic'])
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_not_equal 204, response.status
+    Redmine::PluginLoader.stubs(:directories).returns([])
+    Redmine::Plugin.stubs(:registered_plugins).returns({:synthetic => Object.new})
+    get :show, :params => {:id => '2', :format => 'json'}
+    assert_not_equal 204, response.status
+    assert_nil response.headers[DETAIL_OWNER_HEADER]
+  ensure
+    token&.destroy
+    ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_OWNER_TOKEN'] = previous
+  end
 end
 
 class PythonIssueRelationsByteTest < Redmine::ApiTest::Base
@@ -547,6 +770,52 @@ class PythonIssueRelationsByteTest < Redmine::ApiTest::Base
     ([target, first, second, third] + Array(extra_issues)).compact.each(&:destroy)
   end
 
+  test 'committed relation details match independent Python bytes for every type' do
+    skip 'The relation detail owner supports SQLite only' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+
+    Setting.rest_api_enabled = '1'
+    source = Issue.generate!(:project_id => 1, :is_private => false)
+    types = IssueRelation::TYPES.keys
+    assert_equal 9, types.size
+    endpoints = types.map {Issue.generate!(:project_id => 1, :is_private => false)}
+    reverse_endpoints = types.map {Issue.generate!(:project_id => 1, :is_private => false)}
+    IssueRelation.insert_all!(types.zip(endpoints).map do |relation_type, endpoint|
+      {
+        :issue_from_id => source.id, :issue_to_id => endpoint.id,
+        :relation_type => relation_type,
+        :delay => (relation_type == 'precedes' ? 2 : nil)
+      }
+    end)
+    IssueRelation.insert_all!(types.zip(reverse_endpoints).map do |relation_type, endpoint|
+      {
+        :issue_from_id => endpoint.id, :issue_to_id => source.id,
+        :relation_type => relation_type,
+        :delay => (relation_type == 'precedes' ? 3 : nil)
+      }
+    end)
+    forward = IssueRelation.where(:issue_from_id => source.id).order(:id).to_a
+    reverse = IssueRelation.where(:issue_to_id => source.id).order(:id).to_a
+    assert_equal types, forward.map(&:relation_type)
+    assert_equal types, reverse.map(&:relation_type)
+    relations = forward + reverse
+    token = Token.create!(:user => User.find(1), :action => 'api')
+
+    relations.each do |relation|
+      get "/relations/#{relation.id}.json", :headers => {'X-Redmine-API-Key' => token.value}
+      assert_response :success, "relation type #{relation.relation_type}"
+      assert_equal relation.id, response.parsed_body.fetch('relation').fetch('id')
+      assert_python_relation_detail_json_matches(relation)
+    end
+
+    relations.first.delete
+    get "/relations/#{relations.first.id}.json", :headers => {'X-Redmine-API-Key' => token.value}
+    assert_response :not_found
+  ensure
+    token&.destroy
+    IssueRelation.where('issue_from_id = ? OR issue_to_id = ?', source.id, source.id).delete_all if source
+    ([source] + Array(endpoints) + Array(reverse_endpoints)).compact.each(&:destroy)
+  end
+
   private
 
   def assert_python_relation_json_matches(issue_id)
@@ -576,5 +845,37 @@ class PythonIssueRelationsByteTest < Redmine::ApiTest::Base
     )
     assert status.success?, "Python relation renderer failed (exit #{status.exitstatus}): #{error.lines.last}"
     assert_equal response.body, candidate, 'Python relation JSON differs from Rails bytes'
+  end
+
+  def assert_python_relation_detail_json_matches(relation)
+    database = Pathname.new(ActiveRecord::Base.connection_db_config.database)
+    database = Rails.root.join(database) unless database.absolute?
+    script = <<~PYTHON
+      import sys
+      from pathlib import Path
+      sys.path.insert(0, sys.argv[1])
+      from python_issue_relations_route import issue_relation_detail_json
+      sys.stdout.buffer.write(issue_relation_detail_json(
+          Path(sys.argv[2]), int(sys.argv[3]),
+          expected_relation_id=int(sys.argv[3]),
+          expected_from_id=int(sys.argv[4]),
+          expected_to_id=int(sys.argv[5]),
+          expected_project_id=int(sys.argv[6]),
+          expected_admin_id=int(sys.argv[7])
+      ))
+    PYTHON
+    environment = {
+      'PATH' => ENV.fetch('PATH', '/usr/bin:/bin'),
+      'PYTHONUTF8' => '1',
+      'PYTHONDONTWRITEBYTECODE' => '1'
+    }
+    candidate, error, status = Open3.capture3(
+      environment, 'python3', '-c', script, Rails.root.join('tools').to_s,
+      database.to_s, relation.id.to_s, relation.issue_from_id.to_s,
+      relation.issue_to_id.to_s, '1', '1',
+      :chdir => Rails.root.to_s, :unsetenv_others => true
+    )
+    assert status.success?, "Python relation detail renderer failed (exit #{status.exitstatus}): #{error.lines.last}"
+    assert_equal response.body, candidate, 'Python relation detail JSON differs from Rails bytes'
   end
 end

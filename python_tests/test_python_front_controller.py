@@ -38,6 +38,12 @@ from python_front_controller import (
     ISSUE_RELATIONS_ISSUE_ID_HEADER,
     ISSUE_RELATIONS_PROJECT_ID_HEADER,
     ISSUE_RELATIONS_ADMIN_ID_HEADER,
+    ISSUE_RELATION_DETAIL_PREFLIGHT_HEADER,
+    ISSUE_RELATION_DETAIL_RELATION_ID_HEADER,
+    ISSUE_RELATION_DETAIL_FROM_ID_HEADER,
+    ISSUE_RELATION_DETAIL_TO_ID_HEADER,
+    ISSUE_RELATION_DETAIL_PROJECT_ID_HEADER,
+    ISSUE_RELATION_DETAIL_ADMIN_ID_HEADER,
     ISSUE_CATEGORIES_PREFLIGHT_HEADER,
     ISSUE_PRIORITIES_PREFLIGHT_HEADER,
     TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER,
@@ -56,7 +62,7 @@ from python_issue_categories_route import issue_categories_json
 from python_documents_route import documents_json
 from python_news_route import news_detail_json
 from python_news_index_route import news_index_json
-from python_issue_relations_route import issue_relations_json
+from python_issue_relations_route import issue_relation_detail_json, issue_relations_json
 from python_issue_route import issue_json_with_oracle, issue_scalars
 from python_issue_priorities_route import issue_priorities_json, issue_priorities_json_with_oracle
 from python_time_entry_activities_route import (
@@ -3593,6 +3599,147 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(200, output[0]["status"])
             self.assertEqual(2, len(self.backend.requests))
             self.assertEqual(0, front.issue_relations_owned_responses)
+
+    def prepare_issue_relation_detail_owner(self):
+        database, _, _, _ = self.prepare_issue_relations_owner()
+        token = b"synthetic-issue-relation-detail-token-for-tests"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            issue_relation_detail_database=database,
+            issue_relation_detail_owner_mode=True,
+            issue_relation_detail_owner_token=token,
+        )
+        approval = [
+            (ISSUE_RELATION_DETAIL_PREFLIGHT_HEADER, b"approved"),
+            (ISSUE_RELATION_DETAIL_RELATION_ID_HEADER, b"9"),
+            (ISSUE_RELATION_DETAIL_FROM_ID_HEADER, b"7"),
+            (ISSUE_RELATION_DETAIL_TO_ID_HEADER, b"8"),
+            (ISSUE_RELATION_DETAIL_PROJECT_ID_HEADER, b"2"),
+            (ISSUE_RELATION_DETAIL_ADMIN_ID_HEADER, b"3"),
+        ]
+        return database, token, front, approval
+
+    async def test_issue_relation_detail_owner_bound_snapshot_and_headers(self):
+        database, token, front, approval = self.prepare_issue_relation_detail_owner()
+        self.backend.response_status = 204
+        self.backend.response_headers = [*approval, (b"etag", b'"stale"')]
+        self.backend.response_chunks = [b""]
+        output = await self.request(
+            front=front, method="GET", path=b"/relations/9.json", query=b"",
+            chunks=[b""], headers=[
+                (b"host", b"redmine.example.test"),
+                (ISSUE_RELATION_DETAIL_PROJECT_ID_HEADER, b"99"),
+                (ISSUE_RELATION_DETAIL_PREFLIGHT_HEADER, b"forged"),
+            ],
+        )
+        expected = issue_relation_detail_json(
+            database, 9, expected_relation_id=9, expected_from_id=7,
+            expected_to_id=8, expected_project_id=2, expected_admin_id=3,
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.issue_relation_detail_owned_responses)
+        self.assertIn((ISSUE_RELATION_DETAIL_PREFLIGHT_HEADER, token), self.backend.requests[0]["headers"])
+        self.assertNotIn(
+            ISSUE_RELATION_DETAIL_PROJECT_ID_HEADER,
+            [name for name, _ in self.backend.requests[0]["headers"]],
+        )
+        self.assertNotIn(b"etag", [name for name, _ in output[0]["headers"]])
+        for name, _ in approval:
+            self.assertNotIn(name, [header for header, _ in output[0]["headers"]])
+
+    async def test_issue_relation_detail_owner_retries_changed_state_and_bad_ids(self):
+        database, _, front, approval = self.prepare_issue_relation_detail_owner()
+        self.backend.scripted_responses = [
+            (204, approval, [b""]),
+            (403, [(b"content-type", b"text/plain")], [b"denied"]),
+        ]
+
+        def changed_endpoint(path, relation_id, **bindings):
+            with closing(sqlite3.connect(path)) as connection, connection:
+                connection.execute("UPDATE issues SET is_private = 1 WHERE id = 8")
+            return issue_relation_detail_json(path, relation_id, **bindings)
+
+        with patch("python_front_controller.issue_relation_detail_json", side_effect=changed_endpoint):
+            output = await self.request(
+                front=front, method="GET", path=b"/relations/9.json",
+                query=b"", chunks=[b""],
+            )
+        self.assertEqual(403, output[0]["status"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(0, front.issue_relation_detail_owned_responses)
+        for name, _ in approval:
+            self.assertNotIn(name, [header for header, _ in self.backend.requests[-1]["headers"]])
+
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("UPDATE issues SET is_private = 0 WHERE id = 8")
+        bad_approvals = (
+            [*approval, (ISSUE_RELATION_DETAIL_FROM_ID_HEADER, b"7")],
+            [(name, b"09" if name == ISSUE_RELATION_DETAIL_RELATION_ID_HEADER else value)
+             for name, value in approval],
+            [(name, b"4" if name == ISSUE_RELATION_DETAIL_TO_ID_HEADER else value)
+             for name, value in approval],
+        )
+        for bad in bad_approvals:
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [
+                (204, bad, [b""]),
+                (200, [(b"content-type", b"application/json")], [b'{"relation":{}}']),
+            ]
+            output = await self.request(
+                front=front, method="GET", path=b"/relations/9.json",
+                query=b"", chunks=[b""],
+            )
+            self.assertEqual(200, output[0]["status"])
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(0, front.issue_relation_detail_owned_responses)
+
+    async def test_issue_relation_detail_owner_retries_after_read_timeout(self):
+        _, _, front, approval = self.prepare_issue_relation_detail_owner()
+        self.backend.scripted_responses = [
+            (204, approval, [b""]),
+            (200, [(b"content-type", b"application/json")], [b'{"relation":{}}']),
+        ]
+
+        def slow_render(*_args, **_kwargs):
+            time.sleep(0.4)
+            return b"unused"
+
+        with patch("python_front_controller.issue_relation_detail_json", side_effect=slow_render):
+            output = await self.request(
+                front=front, method="GET", path=b"/relations/9.json",
+                query=b"", chunks=[b""],
+            )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(0, front.issue_relation_detail_owned_responses)
+
+    async def test_issue_relation_detail_owner_rejects_unsupported_requests_and_tokens(self):
+        database, token, front, _ = self.prepare_issue_relation_detail_owner()
+        for path, query, headers, chunks in (
+            (b"/relations/09.json", b"", [], [b""]),
+            (b"/relations/9.json", b"limit=1", [], [b""]),
+            (b"/relations/9.xml", b"", [], [b""]),
+            (b"/relations/9.json", b"", [(b"if-none-match", b'"etag"')], [b""]),
+            (b"/relations/9.json", b"", [], [b"x"]),
+        ):
+            self.backend.requests.clear()
+            await self.request(front=front, method="GET", path=path, query=query,
+                               chunks=chunks, headers=[(b"host", b"redmine.example.test"), *headers])
+            self.assertEqual(1, len(self.backend.requests), (path, query, headers))
+            self.assertNotIn(
+                ISSUE_RELATION_DETAIL_PREFLIGHT_HEADER,
+                [name for name, _ in self.backend.requests[0]["headers"]],
+            )
+        with self.assertRaisesRegex(ValueError, "tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                issue_relations_database=database, issue_relations_owner_mode=True,
+                issue_relations_owner_token=token,
+                issue_relation_detail_database=database,
+                issue_relation_detail_owner_mode=True,
+                issue_relation_detail_owner_token=token,
+            )
 
     def prepare_news_index_owner(self):
         database_path, _, _, _ = self.prepare_news_detail_owner()
