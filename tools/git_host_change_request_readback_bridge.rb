@@ -12,6 +12,8 @@ begin
              Redmine::GitHost::ChangeRequestReadbackBridge.details(ARGV[0].to_i, ARGV[1].to_i)
            elsif ARGV.size == 2 && ARGV[0] == 'binding' && valid_id.call(ARGV[1])
              Redmine::GitHost::ChangeRequestReadbackBridge.binding_details(ARGV[1].to_i)
+           elsif ARGV.size == 3 && ARGV[0] == 'sync_binding' && valid_id.call(ARGV[1]) && valid_id.call(ARGV[2])
+             Redmine::GitHost::ChangeRequestReadbackBridge.sync_binding(ARGV[1].to_i, ARGV[2].to_i)
            elsif ARGV.size == 3 && ARGV[0] == 'observed' && valid_id.call(ARGV[1])
              raw_numbers = ARGV[2] == '-' ? [] : ARGV[2].split(',', -1)
              raise ArgumentError unless raw_numbers.length <= 10 && raw_numbers.all? { |value| valid_id.call(value) }

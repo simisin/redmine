@@ -35,6 +35,29 @@ module Redmine
         binding_metadata(connection)
       end
 
+      def sync_binding(connection_id, repository_id)
+        return {status: 'unavailable'} unless valid_id?(connection_id) && valid_id?(repository_id)
+
+        connection = GitHostConnection.includes(:project, :repository).find_by(id: connection_id)
+        return {status: 'unavailable'} unless bound?(connection) && connection.repository_id == repository_id
+
+        repository = connection.repository
+        ref = repository.git_host_checkpoint_ref
+        sha = repository.git_host_checkpoint_sha
+        valid_pair = (ref.nil? && sha.nil?) ||
+          (ref.is_a?(String) && ref.bytesize <= 255 &&
+           ref.match?(/\Arefs\/heads\/[A-Za-z0-9][A-Za-z0-9._\/-]{0,200}\z/) &&
+           sha.is_a?(String) && sha.match?(/\A[0-9a-f]{40}\z/) && sha != '0' * 40)
+        return {status: 'unavailable'} unless valid_pair
+
+        history = repository.changesets
+        return {status: 'unavailable'} unless sha ? history.exists?(scmid: sha) : !history.exists?
+
+        binding_metadata(connection).merge(
+          repository_id: repository_id, checkpoint_ref: ref, checkpoint_sha: sha
+        )
+      end
+
       def observed_numbers(connection_id, numbers)
         return {status: 'unavailable'} unless valid_id?(connection_id) && numbers.is_a?(Array) &&
                                             numbers.length <= 10 && numbers.uniq.length == numbers.length &&
