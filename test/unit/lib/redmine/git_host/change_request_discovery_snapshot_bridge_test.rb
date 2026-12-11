@@ -15,6 +15,17 @@ class Redmine::GitHost::ChangeRequestDiscoverySnapshotBridgeTest < ActiveSupport
     @bridge = Redmine::GitHost::ChangeRequestDiscoverySnapshotBridge
   end
 
+  def test_two_page_digest_matches_python_golden_vector
+    metadata = {
+      connection_id: 41, project_id: 5, provider: 'github', provider_instance: 'github.com',
+      external_repository_id: '12345', repository_path: 'example/sync',
+      external_project_id: nil, token_file: '/unused/token'
+    }
+    rows = (0...11).map { |ordinal| {ordinal: ordinal, number: ordinal + 1, present: false} }
+    digest = @bridge.result_sha256_two(metadata, RUN_ID, 10, 1, 'a' * 64, '2026-12-11T00:00:00Z', rows)
+    assert_equal '60dc38de096ba49298a3244c4fce40a557828b88accf7678e96e698afcda314e', digest
+  end
+
   def test_persists_historical_presence_in_provider_order_and_replays_without_new_rows
     connection = sync_connection
     add_event(connection, 7)
@@ -110,6 +121,48 @@ class Redmine::GitHost::ChangeRequestDiscoverySnapshotBridgeTest < ActiveSupport
     Timeout.timeout(5) { holder&.value }
   end
 
+  def test_two_open_pages_persist_twenty_ordered_items_and_replay_exact_receipt
+    connection = sync_connection
+    args = two_page_arguments_for(connection, 10, 10)
+    created = @bridge.persist(*args, pages: 2, second_count: 10,
+                              continuation_digest: 'a' * 64)[:receipt]
+    assert_equal 'bounded_two_provider_pages_only', created[:coverage]
+    assert_equal 20, created[:count]
+    assert_equal (0...20).to_a, created[:requests].pluck(:ordinal)
+    assert_equal 10, created[:second_page_listed_count]
+    assert_equal 'a' * 64, created[:second_page_request_sha256]
+    assert_equal false, created[:authoritative]
+    assert_equal 20, GitHostChangeRequestDiscoveryItem.count
+
+    replay = @bridge.lookup(args[0], RUN_ID, 'open', args[6], pages: 2)[:receipt]
+    assert_equal created.except(:replayed), replay.except(:replayed)
+    assert_equal true, replay[:replayed]
+    assert_raises(@bridge::Refused) { @bridge.lookup(args[0], RUN_ID, 'open', args[6]) }
+    assert_equal 1, GitHostChangeRequestDiscoveryRun.where(git_host_connection_id: connection.id).count
+  end
+
+  def test_two_page_empty_second_page_and_invalid_rows_refuse_without_partial_write
+    connection = sync_connection
+    args = two_page_arguments_for(connection, 10, 0)
+    receipt = @bridge.persist(*args, pages: 2, second_count: 0,
+                              continuation_digest: 'a' * 64)[:receipt]
+    assert_equal 10, receipt[:count]
+    assert_equal 0, receipt[:second_page_listed_count]
+    assert_raises(@bridge::Refused) do
+      @bridge.persist(*args, pages: 2, second_count: 1, continuation_digest: 'a' * 64)
+    end
+    assert_raises(@bridge::Refused) { @bridge.parse_rows('0:7:0,1:7:0', pages: 2) }
+    assert_raises(@bridge::Refused) { @bridge.parse_rows('2:7:0,1:8:0', pages: 2) }
+
+    other = two_page_arguments_for(connection, 10, 1, run_id: '12345678-1234-4234-8234-123456789abd')
+    GitHostChangeRequestDiscoveryItem.any_instance.stubs(:save!).raises(ActiveRecord::RecordNotSaved)
+    assert_raises(ActiveRecord::RecordNotSaved) do
+      @bridge.persist(*other, pages: 2, second_count: 1, continuation_digest: 'a' * 64)
+    end
+    assert_equal 1, GitHostChangeRequestDiscoveryRun.where(git_host_connection_id: connection.id).count
+    assert_equal 10, GitHostChangeRequestDiscoveryItem.count
+  end
+
   private
 
   def with_max_stored(limit)
@@ -136,6 +189,17 @@ class Redmine::GitHost::ChangeRequestDiscoverySnapshotBridgeTest < ActiveSupport
     stamp = Time.current.utc.iso8601
     [metadata, run_id, state, listed_count, stamp, rows,
      @bridge.binding_sha256(metadata), @bridge.result_sha256(metadata, run_id, state, listed_count, stamp, rows)]
+  end
+
+  def two_page_arguments_for(connection, first_count, second_count, run_id: RUN_ID)
+    metadata = arguments_for(connection, 'open', 0, [], run_id: run_id)[0]
+    rows = @bridge.parse_rows((0...(first_count + second_count)).map do |ordinal|
+      "#{ordinal}:#{ordinal + 1}:0"
+    end.join(','), pages: 2)
+    stamp = Time.current.utc.iso8601
+    [metadata, run_id, 'open', first_count, stamp, rows,
+     @bridge.binding_sha256(metadata),
+     @bridge.result_sha256_two(metadata, run_id, first_count, second_count, 'a' * 64, stamp, rows)]
   end
 
   def add_event(connection, number)
@@ -247,6 +311,41 @@ class Redmine::GitHost::ChangeRequestDiscoverySnapshotRaceTest < ActiveSupport::
     Timeout.timeout(10) { holder&.value }
   end
 
+  def test_two_page_event_before_database_recheck_refuses_without_header
+    args = arguments_for_two
+    writer = Thread.new do
+      ActiveRecord::Base.connection_pool.with_connection do
+        add_event(GitHostConnection.find(@connection.id), 11)
+      end
+    end
+    Timeout.timeout(10) { writer.value }
+
+    assert_raises(@bridge::Refused) do
+      @bridge.persist(*args, pages: 2, second_count: 1, continuation_digest: 'a' * 64)
+    end
+    assert_equal 0, GitHostChangeRequestDiscoveryRun.where(git_host_connection_id: @connection.id).count
+    assert_equal 0, GitHostChangeRequestDiscoveryItem.where(number: 11).count
+  end
+
+  def test_two_page_same_run_id_from_two_database_connections_creates_one_header
+    args = arguments_for_two
+    starts = Queue.new
+    threads = Array.new(2) do
+      Thread.new do
+        ActiveRecord::Base.connection_pool.with_connection do
+          starts.pop
+          @bridge.persist(*args, pages: 2, second_count: 1, continuation_digest: 'a' * 64)
+        end
+      end
+    end
+    2.times { starts << true }
+    receipts = threads.map { |thread| Timeout.timeout(10) { thread.value[:receipt] } }
+    assert_equal 1, receipts.count { |receipt| receipt[:replayed] }
+    assert_equal 1, receipts.count { |receipt| !receipt[:replayed] }
+    assert_equal 1, GitHostChangeRequestDiscoveryRun.where(git_host_connection_id: @connection.id).count
+    assert_equal 11, GitHostChangeRequestDiscoveryItem.count
+  end
+
   private
 
   def arguments_for(present)
@@ -260,6 +359,15 @@ class Redmine::GitHost::ChangeRequestDiscoverySnapshotRaceTest < ActiveSupport::
     stamp = Time.current.utc.iso8601
     [metadata, RUN_ID, 'open', 1, stamp, rows,
      @bridge.binding_sha256(metadata), @bridge.result_sha256(metadata, RUN_ID, 'open', 1, stamp, rows)]
+  end
+
+  def arguments_for_two
+    metadata = arguments_for(false)[0]
+    rows = @bridge.parse_rows((0...11).map { |ordinal| "#{ordinal}:#{ordinal + 1}:0" }.join(','), pages: 2)
+    stamp = Time.current.utc.iso8601
+    [metadata, RUN_ID, 'open', 10, stamp, rows,
+     @bridge.binding_sha256(metadata),
+     @bridge.result_sha256_two(metadata, RUN_ID, 10, 1, 'a' * 64, stamp, rows)]
   end
 
   def add_event(connection, number)

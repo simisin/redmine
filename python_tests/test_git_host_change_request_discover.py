@@ -579,6 +579,55 @@ class DiscoveryTest(unittest.TestCase):
                         token_reader=lambda _: "synthetic-token",
                     )
 
+    def test_audit_two_page_uses_only_vetted_bitbucket_continuation(self) -> None:
+        item = binding("bitbucket")
+        base = "https://api.bitbucket.org/2.0/repositories/workspace/repo/pullrequests"
+        link = f"{base}?state=OPEN&pagelen=10&page=opaque_cursor-ABC_="
+        first = bounded_page("bitbucket", list(range(1, 11)), 1)
+        first["next"] = link
+        second = bounded_page("bitbucket", [11, 12], 2)
+        paths: list[str] = []
+        captured: list[dict] = []
+
+        def fetch_list(_host: str, path: str, _headers: dict) -> object:
+            paths.append(path)
+            return first if len(paths) == 1 else second
+
+        result = discover.discover(
+            item, pages=2, audit_two_page=True, capture_pages=captured,
+            binding_bridge=lambda _: metadata(item),
+            observed_bridge=lambda _, numbers: metadata(item, numbers),
+            fetch_list=fetch_list,
+            fetch_detail=lambda _, path, __: detail("bitbucket", int(path.split("/")[-1].split("?")[0])),
+            token_reader=lambda _: "synthetic-token",
+        )
+        self.assertEqual(2, result["pages_fetched"])
+        self.assertEqual("/2.0/repositories/workspace/repo/pullrequests?state=OPEN&pagelen=10&page=opaque_cursor-ABC_=", paths[1])
+        self.assertEqual(link, captured[0]["continuation_link"])
+        self.assertEqual(list(range(1, 11)), captured[0]["listed_numbers"])
+        with self.assertRaises(readback.ReadbackError):
+            discover._bitbucket_has_next(item, first, 1, list(range(1, 11)))
+
+    def test_audit_two_page_rejects_bitbucket_next_link_variants(self) -> None:
+        item = binding("bitbucket")
+        base = "https://api.bitbucket.org/2.0/repositories/workspace/repo/pullrequests"
+        invalid = (
+            base.replace("api.bitbucket.org", "127.0.0.1") + "?state=OPEN&pagelen=10&page=2",
+            base.replace("api.bitbucket.org", "api.bitbucket.org:8443") + "?state=OPEN&pagelen=10&page=2",
+            base.replace("/workspace/repo/", "/workspace%2Frepo/") + "?state=OPEN&pagelen=10&page=2",
+            base + "?state=OPEN&pagelen=10&page=3",
+            base + "?state=OPEN&pagelen=10&page=02",
+            base + "?state=OPEN&pagelen=10&page=cursor%2Fother",
+            base + "?state=OPEN&pagelen=10&page=2&page=2",
+            base + "?state=OPEN&pagelen=10&page=2&redirect=internal",
+            base + "?state=MERGED&pagelen=10&page=2",
+            base + "?state=OPEN&pagelen=10&page=2#",
+            "http://api.bitbucket.org/2.0/repositories/workspace/repo/pullrequests?state=OPEN&pagelen=10&page=2",
+        )
+        for link in invalid:
+            with self.subTest(link=link), self.assertRaises(readback.ReadbackError):
+                discover._audit_bitbucket_next(item, {"page": 1, "pagelen": 10, "next": link}, [7])
+
 
 if __name__ == "__main__":
     unittest.main()

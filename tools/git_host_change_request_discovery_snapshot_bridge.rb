@@ -23,11 +23,22 @@ begin
   result = if ARGV.size == 12 && ARGV[0] == 'lookup' &&
               bridge::STATES.include?(ARGV[10]) && bridge::SHA256.match?(ARGV[11])
              bridge.lookup(metadata.call, ARGV[2], ARGV[10], ARGV[11])
+           elsif ARGV.size == 13 && ARGV[0] == 'lookup' && ARGV[12] == '2' &&
+                 ARGV[10] == 'open' && bridge::SHA256.match?(ARGV[11])
+             bridge.lookup(metadata.call, ARGV[2], ARGV[10], ARGV[11], pages: 2)
            elsif ARGV.size == 16 && ARGV[0] == 'persist' &&
                  bridge::STATES.include?(ARGV[10]) && ARGV[11].match?(/\A(?:0|10|[1-9])\z/) &&
                  bridge::SHA256.match?(ARGV[13]) && bridge::SHA256.match?(ARGV[15])
              bridge.persist(metadata.call, ARGV[2], ARGV[10], ARGV[11].to_i,
                             ARGV[12], bridge.parse_rows(ARGV[14]), ARGV[13], ARGV[15])
+           elsif ARGV.size == 19 && ARGV[0] == 'persist' && ARGV[10] == 'open' &&
+                 ARGV[11].match?(/\A(?:0|10|[1-9])\z/) && ARGV[16] == '2' &&
+                 ARGV[17].match?(/\A(?:0|10|[1-9])\z/) &&
+                 bridge::SHA256.match?(ARGV[13]) && bridge::SHA256.match?(ARGV[15]) &&
+                 bridge::SHA256.match?(ARGV[18])
+             bridge.persist(metadata.call, ARGV[2], ARGV[10], ARGV[11].to_i,
+                            ARGV[12], bridge.parse_rows(ARGV[14], pages: 2), ARGV[13], ARGV[15],
+                            pages: 2, second_count: ARGV[17].to_i, continuation_digest: ARGV[18])
            else
              raise bridge::Refused
            end
