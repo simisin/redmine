@@ -5,9 +5,11 @@
 require 'digest'
 require 'json'
 require 'uri'
+require 'securerandom'
 require 'redmine/git_host/azure_push'
 require 'redmine/git_host/bitbucket_push'
 require 'redmine/git_host/change_request'
+require 'redmine/git_host/db_identity'
 
 module Redmine
   module GitHost
@@ -206,7 +208,12 @@ module Redmine
             **sync_attributes
           )
           if change_request.is_a?(Hash)
-            connection.change_request_events.create!(git_host_delivery: delivery, **change_request)
+            event = connection.change_request_events.create!(git_host_delivery: delivery, **change_request)
+            GitHostChangeRequestRefreshRequest.create!(
+              git_host_connection: connection, git_host_change_request_event: event,
+              number: event.number, run_id: SecureRandom.uuid,
+              db_identity_sha256: DbIdentity.sha256(connection), enqueued_at: Time.current
+            )
           end
         end
         response(202)

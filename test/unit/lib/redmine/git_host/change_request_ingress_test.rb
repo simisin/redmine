@@ -27,8 +27,12 @@ class Redmine::GitHost::ChangeRequestIngressTest < ActiveSupport::TestCase
 
     assert_equal 202, deliver(connection, body, headers).first
     event = connection.change_request_events.sole
+    refresh = GitHostChangeRequestRefreshRequest.where(git_host_connection_id: connection.id).sole
     assert_equal [7, 'Fix issue #5', 'open', 'opened', 'https://github.com/example/sync/pull/7'],
                  [event.number, event.title, event.state, event.action, event.url]
+    assert_equal [event.id, 7, Redmine::GitHost::DbIdentity.sha256(connection)],
+                 [refresh.git_host_change_request_event_id, refresh.number, refresh.db_identity_sha256]
+    assert_match GitHostChangeRequestRefreshRequest::UUID_V4, refresh.run_id
     assert_equal 'ignored', event.git_host_delivery.sync_status
     assert_equal issue_count, Issue.count
 
@@ -36,6 +40,7 @@ class Redmine::GitHost::ChangeRequestIngressTest < ActiveSupport::TestCase
     assert_equal 200, deliver(connection, body, github_headers(body, 'gh-pr-2')).first
     assert_equal 1, connection.change_request_events.count
     assert_equal 1, connection.deliveries.count
+    assert_equal 1, GitHostChangeRequestRefreshRequest.where(git_host_connection_id: connection.id).count
 
     changed = github_payload
     changed['repository']['id'] = 67890
@@ -50,6 +55,8 @@ class Redmine::GitHost::ChangeRequestIngressTest < ActiveSupport::TestCase
 
     assert_equal 202, deliver(connection, body, gitlab_headers(body, 'gl-mr-1')).first
     event = connection.change_request_events.sole
+    assert_equal event.id, GitHostChangeRequestRefreshRequest.where(git_host_connection_id: connection.id)
+                                                     .sole.git_host_change_request_event_id
     assert_equal [8, 'Merge update', 'merged', 'merged', 'https://gitlab.example.test/group/sync/-/merge_requests/8'],
                  [event.number, event.title, event.state, event.action, event.url]
 
@@ -86,6 +93,8 @@ class Redmine::GitHost::ChangeRequestIngressTest < ActiveSupport::TestCase
 
     assert_equal 202, deliver(connection, body, bitbucket_headers(body, 'bb-pr-1')).first
     event = connection.change_request_events.sole
+    assert_equal event.id, GitHostChangeRequestRefreshRequest.where(git_host_connection_id: connection.id)
+                                                     .sole.git_host_change_request_event_id
     assert_equal [9, 'Ship release', 'merged', 'merged', 'https://bitbucket.org/workspace/repo/pull-requests/9'],
                  [event.number, event.title, event.state, event.action, event.url]
 
@@ -102,6 +111,8 @@ class Redmine::GitHost::ChangeRequestIngressTest < ActiveSupport::TestCase
 
     assert_equal 202, deliver(connection, body, azure_headers).first
     event = connection.change_request_events.sole
+    assert_equal event.id, GitHostChangeRequestRefreshRequest.where(git_host_connection_id: connection.id)
+                                                     .sole.git_host_change_request_event_id
     assert_equal [10, 'Azure change', 'open', 'opened', 'https://dev.azure.com/example/project/_git/repo/pullrequest/10'],
                  [event.number, event.title, event.state, event.action, event.url]
 
@@ -128,6 +139,7 @@ class Redmine::GitHost::ChangeRequestIngressTest < ActiveSupport::TestCase
     assert_equal 202, deliver(connection, 'other event', github_headers('other event', 'unknown', 'issues')).first
     assert_equal 'ignored', connection.deliveries.sole.sync_status
     assert_equal 0, connection.change_request_events.count
+    assert_equal 0, GitHostChangeRequestRefreshRequest.where(git_host_connection_id: connection.id).count
   end
 
   def test_receipt_only_connection_keeps_change_request_as_ignored_receipt
@@ -139,6 +151,31 @@ class Redmine::GitHost::ChangeRequestIngressTest < ActiveSupport::TestCase
     assert_equal 202, deliver(connection, body, github_headers(body, 'receipt-only', 'pull_request', secret: 'receipt-secret')).first
     assert_equal 0, connection.change_request_events.count
     assert_equal 'ignored', connection.deliveries.sole.sync_status
+    assert_equal 0, GitHostChangeRequestRefreshRequest.where(git_host_connection_id: connection.id).count
+  end
+
+  def test_push_receipt_does_not_enqueue_change_request_refresh
+    connection = sync_connection('github', '12345', 'github.com', 'github-secret')
+    payload = {
+      'repository' => {'id' => 12345, 'full_name' => 'example/sync', 'html_url' => 'https://github.com/example/sync'},
+      'deleted' => false, 'forced' => false, 'ref' => 'refs/heads/main', 'after' => 'a' * 40
+    }
+    body = JSON.generate(payload)
+    assert_equal 202, deliver(connection, body, github_headers(body, 'push-only', 'push')).first
+    assert_equal 1, connection.deliveries.count
+    assert_equal 0, connection.change_request_events.count
+    assert_equal 0, GitHostChangeRequestRefreshRequest.where(git_host_connection_id: connection.id).count
+  end
+
+  def test_queue_insert_failure_rolls_back_signed_delivery_and_event
+    connection = sync_connection('github', '12345', 'github.com', 'github-secret')
+    body = JSON.generate(github_payload)
+    with_queue_failure do
+      assert_raises(RuntimeError) { deliver(connection, body, github_headers(body, 'queue-failure')) }
+    end
+    assert_equal 0, connection.deliveries.count
+    assert_equal 0, connection.change_request_events.count
+    assert_equal 0, GitHostChangeRequestRefreshRequest.where(git_host_connection_id: connection.id).count
   end
 
   def test_observation_orders_signed_events_and_rejects_same_time_conflicts_on_all_hosts
@@ -199,6 +236,15 @@ class Redmine::GitHost::ChangeRequestIngressTest < ActiveSupport::TestCase
   end
 
   private
+
+  def with_queue_failure
+    target = GitHostChangeRequestRefreshRequest.singleton_class
+    original = target.instance_method(:create!)
+    target.send(:define_method, :create!) { |**_attributes| raise 'synthetic queue failure' }
+    yield
+  ensure
+    target.send(:define_method, :create!, original)
+  end
 
   def sync_connection(provider, external_id, instance, secret)
     repository = Repository::Git.create!(project: @project, identifier: "#{provider}-pr", url: "/tmp/#{provider}-pr.git")
