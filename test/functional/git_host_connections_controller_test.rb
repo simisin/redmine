@@ -4,6 +4,8 @@
 
 require_relative '../test_helper'
 require 'tmpdir'
+require 'redmine/git_host/change_request_refresh_bridge'
+require 'redmine/git_host/db_identity'
 
 class GitHostConnectionsControllerTest < Redmine::ControllerTest
   tests GitHostConnectionsController
@@ -157,6 +159,24 @@ class GitHostConnectionsControllerTest < Redmine::ControllerTest
     assert_not_includes response.body, 'db_identity_sha256'
     assert_not_includes response.body, 'run_id'
     assert_not_includes response.body, 'body_sha256'
+
+    failed = queue[3]
+    failed.update_column(:db_identity_sha256, Redmine::GitHost::DbIdentity.sha256(connection))
+    Redmine::GitHost::ChangeRequestRefreshBridge.retry_failed(
+      connection.id, failed.id, failed.run_id, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      {project_id: connection.project_id, provider: connection.provider,
+       provider_instance: connection.provider_instance,
+       external_repository_id: connection.external_repository_id}
+    )
+    get :change_requests, params: {project_id: @project.identifier, id: connection.id}, format: :json
+    assert_response :success
+    retried = JSON.parse(response.body).find { |row| row['number'] == 4 }['refresh']
+    assert_equal 'pending', retried['status']
+    assert_equal 0, retried['attempt_count']
+    assert_nil retried['last_error_code']
+    assert_not_includes response.body, 'previous_run_id'
+    assert_not_includes response.body, 'previous_error_code'
+    assert_not_includes response.body, 'operator_retried_at'
 
     queue.first.update_column(:status, 'unexpected')
     get :change_requests, params: {project_id: @project.identifier, id: connection.id}, format: :json

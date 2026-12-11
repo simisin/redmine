@@ -16,6 +16,9 @@ class GitHostChangeRequestRefreshRequest < ApplicationRecord
   validates :db_identity_sha256, presence: true, format: {with: /\A[0-9a-f]{64}\z/}
   validates :status, inclusion: {in: STATUSES}
   validates :attempt_count, numericality: {only_integer: true, greater_than_or_equal_to: 0, less_than_or_equal_to: MAX_ATTEMPTS}
+  validates :operator_retry_count, numericality: {only_integer: true, greater_than_or_equal_to: 0, less_than_or_equal_to: 1}
+  validates :previous_run_id, format: {with: UUID_V4}, allow_nil: true
+  validates :previous_error_code, inclusion: {in: ERROR_CODES}, allow_nil: true
   validates :last_error_code, inclusion: {in: ERROR_CODES}, allow_nil: true
   validates :enqueued_at, presence: true
   validate :event_membership
