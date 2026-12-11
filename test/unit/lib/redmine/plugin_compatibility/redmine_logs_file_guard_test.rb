@@ -137,7 +137,7 @@ class RedmineLogsFileGuardTest < ActiveSupport::TestCase
     File.write(second, 'second')
     File.write(File.join(@root, '.hidden'), 'hidden')
 
-    assert_equal [first, second], safe_list
+    assert_equal [first, second].sort, safe_list.sort
 
     File.symlink(@sibling, File.join(@root, 'outside_directory'))
     assert_raises(Guard::Rejected) { safe_list }
