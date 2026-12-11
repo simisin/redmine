@@ -26,6 +26,8 @@ class IssueRelationsController < ApplicationController
   accept_api_auth :index, :show, :create, :destroy
 
   def index
+    return if api_request? && python_issue_relations_preflight?
+
     @relations = @issue.relations.select {|r| r.other_issue(@issue)&.visible?}
 
     respond_to do |format|
@@ -98,6 +100,38 @@ class IssueRelationsController < ApplicationController
   end
 
   private
+
+  def python_issue_relations_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATIONS_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Issue-Relations-Preflight']
+    user = User.current
+    return false unless @issue && @project && @issue.id.is_a?(Integer) && @issue.id.positive?
+    return false unless @issue.project_id == @project.id && @project.id.is_a?(Integer) && @project.id.positive?
+    return false unless request.get? && request.format.json? && request.query_string.empty?
+    return false unless request.path == "/issues/#{@issue.id}/relations.json" && params[:issue_id].to_s == @issue.id.to_s
+    return false unless user.instance_of?(User) && user.id.is_a?(Integer) && user.id.positive?
+    return false unless user.active? && user.admin?
+
+    unsupported_headers = %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since If-Range Range X-Redmine-Nometa]
+    return false if unsupported_headers.any? {|name| !request.headers[name].nil?}
+    return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+    return false unless Setting.rest_api_enabled?
+    return false unless @project.active? && @project.is_public? && @project.enabled_module('issue_tracking')
+    return false if @issue.is_private?
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker
+
+    plugin_directories = Redmine::PluginLoader.directories
+    return false unless plugin_directories.is_a?(Array) && plugin_directories.empty?
+    return false unless Redmine::Plugin.registered_plugins.empty?
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+
+    head :no_content,
+         'X-Redmine-Python-Issue-Relations-Preflight' => 'approved',
+         'X-Redmine-Python-Issue-Relations-Issue-ID' => @issue.id.to_s,
+         'X-Redmine-Python-Issue-Relations-Project-ID' => @project.id.to_s,
+         'X-Redmine-Python-Issue-Relations-Admin-ID' => user.id.to_s
+    true
+  end
 
   def find_issue
     @issue = Issue.find(params[:issue_id])
