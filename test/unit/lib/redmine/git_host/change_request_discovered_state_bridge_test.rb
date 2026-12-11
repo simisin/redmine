@@ -149,6 +149,37 @@ class Redmine::GitHost::ChangeRequestDiscoveredStateBridgeTest < ActiveSupport::
     Timeout.timeout(5) { holder&.value }
   end
 
+  def test_page_two_member_is_eligible_for_historical_state_observation
+    rows = @source_bridge.parse_rows((0...11).map { |ordinal| "#{ordinal}:#{ordinal + 1}:0" }.join(','), pages: 2)
+    stamp = Time.current.utc.iso8601
+    continuation_digest = 'a' * 64
+    result_digest = @source_bridge.result_sha256_two(
+      @metadata, SOURCE_RUN_ID, 10, 1, continuation_digest, stamp, rows
+    )
+    @source_bridge.persist(@metadata, SOURCE_RUN_ID, 'open', 10, stamp, rows, @binding_digest,
+                           result_digest, pages: 2, second_count: 1, continuation_digest: continuation_digest)
+
+    assert_equal 'eligible', @bridge.lookup(@metadata, SOURCE_RUN_ID, RUN_ID, 11, @binding_digest)[:status]
+    travel 11.minutes do
+      assert_raises(@bridge::Refused) do
+        @bridge.lookup(@metadata, SOURCE_RUN_ID, RUN_ID, 11, @binding_digest)
+      end
+    end
+    assert_raises(@bridge::Refused) { @bridge.lookup(@metadata, SOURCE_RUN_ID, RUN_ID, 12, @binding_digest) }
+    fetched_at = Time.current.utc.iso8601
+    input = @bridge.provider_input_sha256(@metadata, SOURCE_RUN_ID, RUN_ID, 11, 'open', fetched_at)
+    receipt = @bridge.persist(@metadata, SOURCE_RUN_ID, RUN_ID, 11, 'open', fetched_at,
+                              @binding_digest, input)[:receipt]
+    assert_equal 11, receipt[:number]
+    assert_equal false, receipt[:authoritative]
+
+    source = GitHostChangeRequestDiscoveryRun.find_by!(git_host_connection_id: @connection.id, run_id: SOURCE_RUN_ID)
+    source.update_column(:second_page_request_sha256, 'b' * 64)
+    assert_raises(@source_bridge::Refused) do
+      @bridge.lookup(@metadata, SOURCE_RUN_ID, RUN_ID, 11, @binding_digest)
+    end
+  end
+
   private
 
   def lookup

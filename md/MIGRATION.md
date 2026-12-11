@@ -344,6 +344,41 @@ discovery helpers. Keep the standalone discovery defaults intact. Retest
 cumulative delays, timeout exceptions, and absence of partial audit rows.
 Do not add an outer `SIGALRM`; the provider transport owns that timer.
 
+For a fresh two-page `open` audit, explicitly select `--pages 2`. The command
+reads at most two provider list pages and 20 detail responses, then rechecks
+page one before saving one historical run. GitHub, GitLab, and Azure DevOps use
+fixed page-two endpoints after a full first page. Bitbucket Cloud follows only
+a validated same-origin, same-endpoint, same-filter `page` continuation through
+the pinned API transport; unsupported cursor forms fail closed. No second page
+means no two-page run is saved. Use the default first-page command when that
+bounded coverage is sufficient.
+
+```sh
+python3 tools/git_host_change_request_discovery_snapshot.py --config /private/redmine-git-readback/binding.json --connection-id 41 --state open --pages 2 --run-id 12345678-1234-4234-8234-123456789abc --fetch --persist
+```
+
+The two-page receipt adds the second-page listed count and a digest of the
+validated continuation path. Global child ordinals preserve both provider
+pages, including a zero-item second page. A page-two number may be selected by
+the separate one-request observation command while the source run remains
+fresh. The receipt remains `authoritative:false`: an offset shift can omit a
+request even when the first page recheck matches. It cannot establish a full
+inventory or prove that no signed delivery was missed. One pass permits at
+most 23 provider GETs, has a cumulative 300-second deadline, and does not
+retry rate limits or provider failures. Stop invoking `--pages 2` to disable
+new two-page runs; a reviewed code rollback should retain the nullable columns
+and existing historical rows.
+
+Maintainer rule for two-page discovery persistence: preserve the legacy
+first-page receipt and digest bytes. Pass the remaining 300-second budget to
+every added provider or Rails bridge I/O, validate Bitbucket continuation
+before the pinned-host GET, and recheck ordered page-one numbers before the
+transaction. Keep the two-page digest bound to both counts, global ordinals,
+and continuation digest. Retest source-run membership and age, 20-child
+atomicity on all three databases, duplicate/replay refusal, and the 23-GET
+ceiling. Never present these rows as a complete provider inventory or a signed
+event replacement.
+
 ### Provider state for one discovered request
 
 The local operator can select one number from a persisted discovery run no

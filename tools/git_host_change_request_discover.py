@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -151,6 +152,36 @@ def _bitbucket_has_next(binding: readback.Binding, payload: object, page: int, n
     return True
 
 
+def _audit_bitbucket_next(binding: readback.Binding, payload: object, numbers: list[int]) -> tuple[str, str] | None:
+    if not isinstance(payload, dict):
+        raise readback.ReadbackError("response_invalid")
+    for key, expected in (("page", 1), ("pagelen", MAX_PAGE_ITEMS)):
+        if key in payload and (type(payload[key]) is not int or payload[key] != expected):
+            raise readback.ReadbackError("response_invalid")
+    if "next" not in payload:
+        return None
+    link = payload["next"]
+    if (not isinstance(link, str) or not 0 < len(link) <= 1024 or not link.isascii()
+            or "#" in link or any(ord(char) < 33 or ord(char) > 126 for char in link)
+            or not numbers):
+        raise readback.ReadbackError("response_invalid")
+    try:
+        parsed = urlsplit(link)
+        expected_path = f"/2.0/repositories/{binding.repository_path}/pullrequests"
+        match = re.fullmatch(r"state=OPEN&pagelen=10&page=([A-Za-z0-9._~-]{1,128}={0,2})", parsed.query)
+        if (parsed.scheme != "https" or parsed.netloc not in {"api.bitbucket.org", "api.bitbucket.org:443"}
+                or parsed.username is not None or parsed.password is not None
+                or parsed.hostname != "api.bitbucket.org" or parsed.port not in {None, 443}
+                or parsed.path != expected_path or parsed.fragment or match is None):
+            raise readback.ReadbackError("response_invalid")
+        cursor = match.group(1)
+        if cursor.isdecimal() and cursor != "2":
+            raise readback.ReadbackError("response_invalid")
+    except ValueError as exc:
+        raise readback.ReadbackError("response_invalid") from exc
+    return f"{parsed.path}?{parsed.query}", link
+
+
 def discover(
     binding: readback.Binding,
     *,
@@ -162,10 +193,13 @@ def discover(
     fetch_detail: Callable[[str, str, dict[str, str]], dict[str, object]] = readback.fetch_json,
     token_reader: Callable[[Path], str] = readback._read_token,
     capture_pages: list[dict[str, object]] | None = None,
+    audit_two_page: bool = False,
 ) -> dict[str, object]:
     if type(state) is not str or state not in REQUEST_STATES:
         raise readback.ReadbackError("state_invalid")
     if type(pages) is not int or not 1 <= pages <= MAX_PAGES or (state != "open" and pages != 1):
+        raise readback.ReadbackError("page_invalid")
+    if audit_two_page and (pages != 2 or state != "open"):
         raise readback.ReadbackError("page_invalid")
     readback._validate_binding(binding)
     _metadata(binding, binding_bridge(binding.connection_id))
@@ -175,14 +209,29 @@ def discover(
     pages_fetched = 0
     listed_terminal = 0
     captured_pages: list[dict[str, object]] = []
+    continuation_path: str | None = None
+    continuation_link: str | None = None
     for page in range(1, pages + 1):
         host, path, headers = _list_request(binding, token, page, state)
+        if audit_two_page and page == 2 and binding.provider == "bitbucket":
+            if continuation_path is None:
+                raise readback.ReadbackError("response_invalid")
+            path = continuation_path
         payload = fetch_list(host, path, headers)
         page_numbers = _list_numbers(binding.provider, payload)
-        has_next = state == "open" and pages == 2 and (
-            _bitbucket_has_next(binding, payload, page, page_numbers)
-            if binding.provider == "bitbucket" else len(page_numbers) == MAX_PAGE_ITEMS
-        )
+        if audit_two_page:
+            if page == 1 and binding.provider == "bitbucket":
+                continuation = _audit_bitbucket_next(binding, payload, page_numbers)
+                if continuation is not None:
+                    continuation_path, continuation_link = continuation
+            elif page == 1 and len(page_numbers) == MAX_PAGE_ITEMS:
+                _, continuation_path, _ = _list_request(binding, token, 2, state)
+            has_next = page == 1 and continuation_path is not None
+        else:
+            has_next = state == "open" and pages == 2 and (
+                _bitbucket_has_next(binding, payload, page, page_numbers)
+                if binding.provider == "bitbucket" else len(page_numbers) == MAX_PAGE_ITEMS
+            )
         if any(number in numbers for number in page_numbers):
             raise readback.ReadbackError("response_invalid")
         selected_numbers: list[int] = []
@@ -205,11 +254,17 @@ def discover(
         )
         numbers.extend(selected_numbers)
         observed.update(page_observed)
-        captured_pages.append({
+        captured = {
             "listed_count": len(page_numbers),
             "rows": [(ordinal, number, number in page_observed)
                      for ordinal, number in zip(selected_positions, selected_numbers)],
-        })
+        }
+        if audit_two_page:
+            captured["listed_numbers"] = page_numbers
+            if page == 1:
+                captured["continuation_path"] = continuation_path
+                captured["continuation_link"] = continuation_link
+        captured_pages.append(captured)
         pages_fetched += 1
         if state != "open":
             listed_terminal += len(page_numbers)
