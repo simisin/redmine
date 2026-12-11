@@ -124,18 +124,35 @@ risks and the remaining compatibility gates are resolved.
 The unchanged Redmine Auto Assign 2026.10.0 plugin showed an issue-permission
 boundary blocker in isolated tests. A pinned first-party host guard passed
 bounded route and persisted-state checks on SQLite, PostgreSQL, and
-MySQL/Trilogy; the plugin source remains unchanged. Three nearby core tests
-still fail with the plugin enabled. The plugin remains excluded from the safe
-30-plugin roster; this is not a full compatibility or security assessment.
-Windows, combined plugins, background jobs, Python-forwarded paths, and
-production deployment remain unverified.
+MySQL/Trilogy; the plugin source remains unchanged. On the current clean main,
+the 120-test TimelogController suite had the same two visibility failures with
+the plugin enabled, and none without it, on all three databases under default
+plugin settings. Both failures arise when the plugin callback saves an issue
+after a time entry is created, incrementing its lock version. The core tests
+then attempt `update_columns` on their stale issue instance;
+optimistic locking rejects the update, but the tests do not check its return
+value. The in-memory instance appears private while the persisted issue remains
+public. A separate test on each database persisted the private state from a
+fresh instance and confirmed that an unrelated viewer could not see the issue
+subject, category, or custom field, or filter the time entry by issue
+attributes. The previously reported issue-status sort mismatch did not occur
+under default settings. It reproduced on all three databases when the plugin
+was explicitly configured to move issues from status 1 to status 2, as in the
+earlier private guard probe. These findings classify the two visibility
+assertions as stale test setup, not evidence of a persisted private-issue
+disclosure; the sort mismatch reflects configured plugin behavior. The plugin
+remains excluded from the safe 30-plugin roster; this is not a full
+compatibility or security assessment. Windows, combined plugins, background
+jobs, Python-forwarded paths, and production deployment remain unverified.
 
 Maintainer rule: verify an unchanged pinned plugin checkout before and after
 testing, then compare authenticated routes and persisted state with and without
 the plugin for both permitted and denied roles. Include callback effects,
-workflow limits, concurrent core paths, and nearby core tests. Reassess any
-plugin, host, or Rails change and keep this candidate excluded until the failed
-tests are resolved and the remaining deployment gates pass.
+workflow limits, concurrent core paths, and nearby core tests. For visibility
+tests, assert that the private update persisted and reload the issue after the
+callback before evaluating access. Reassess any plugin, host, or Rails change
+and keep this candidate excluded until the core tests and remaining deployment
+gates pass.
 
 ## Theme Changer compatibility status
 
