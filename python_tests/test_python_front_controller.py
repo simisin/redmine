@@ -24,6 +24,9 @@ sys.path.insert(0, str(ROOT / "tools"))
 from python_front_controller import (
     PROJECT_PREFLIGHT_HEADER,
     DOCUMENTS_PREFLIGHT_HEADER,
+    NEWS_DETAIL_PREFLIGHT_HEADER,
+    NEWS_DETAIL_PROJECT_ID_HEADER,
+    NEWS_DETAIL_AUTHOR_ID_HEADER,
     ISSUE_CATEGORIES_PREFLIGHT_HEADER,
     ISSUE_PRIORITIES_PREFLIGHT_HEADER,
     TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER,
@@ -40,6 +43,7 @@ from python_front_controller import (
 )
 from python_issue_categories_route import issue_categories_json
 from python_documents_route import documents_json
+from python_news_route import news_detail_json
 from python_issue_route import issue_json_with_oracle, issue_scalars
 from python_issue_priorities_route import issue_priorities_json, issue_priorities_json_with_oracle
 from python_time_entry_activities_route import (
@@ -3471,6 +3475,249 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 documents_database=Path(self.directory.name) / "missing.sqlite3",
                 documents_owner_mode=True,
                 documents_owner_token=token,
+            )
+
+    def prepare_news_detail_owner(self):
+        database_path = Path(self.directory.name) / "news.sqlite3"
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT)")
+            database.execute("CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT, status INTEGER, is_public INTEGER)")
+            database.execute("CREATE TABLE enabled_modules (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT)")
+            database.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, firstname TEXT, lastname TEXT)")
+            database.execute("CREATE TABLE news (id INTEGER PRIMARY KEY, project_id INTEGER, author_id INTEGER, title TEXT, summary TEXT, description TEXT, created_on TEXT)")
+            database.execute("INSERT INTO settings VALUES (1, 'rest_api_enabled', '1')")
+            database.execute("INSERT INTO projects VALUES (2, 'Project', 1, 1)")
+            database.execute("INSERT INTO enabled_modules VALUES (1, 2, 'news')")
+            database.execute("INSERT INTO users VALUES (3, 'User', 'Jane', 'Smith')")
+            database.execute("INSERT INTO news VALUES (7, 2, 3, 'Title', 'Summary', 'Body', '2024-01-01 00:00:00')")
+        previous_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+        def restore_tz():
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            if hasattr(time, "tzset"):
+                time.tzset()
+
+        self.addCleanup(restore_tz)
+        token = b"synthetic-news-detail-owner-token-for-tests-only"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            news_detail_database=database_path, news_detail_owner_mode=True,
+            news_detail_owner_token=token,
+        )
+        original = b'{"news":{"id":7,"source":"rails"}}'
+        return database_path, original, token, front
+
+    async def test_news_detail_owner_uses_private_preflight_and_exact_response(self):
+        database_path, _, token, front = self.prepare_news_detail_owner()
+        self.backend.response_status = 204
+        self.backend.response_headers = [
+            (NEWS_DETAIL_PREFLIGHT_HEADER, b"approved"),
+            (NEWS_DETAIL_PROJECT_ID_HEADER, b"2"),
+            (NEWS_DETAIL_AUTHOR_ID_HEADER, b"3"),
+            (b"etag", b'"stale"'),
+            (b"cache-control", b"public"),
+            (b"set-cookie", b"session=rails; Secure; HttpOnly"),
+        ]
+        self.backend.response_chunks = [b""]
+        output = await self.request(
+            front=front, method="GET", path=b"/news/7.json", query=b"", chunks=[b""],
+            headers=[
+                (b"host", b"redmine.example.test"),
+                (NEWS_DETAIL_PREFLIGHT_HEADER, b"forged"),
+                (NEWS_DETAIL_PROJECT_ID_HEADER, b"99"),
+                (NEWS_DETAIL_AUTHOR_ID_HEADER, b"99"),
+            ],
+        )
+        expected = news_detail_json(database_path, 7, expected_project_id=2, expected_author_id=3)
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.news_detail_owned_responses)
+        self.assertEqual(
+            [(NEWS_DETAIL_PREFLIGHT_HEADER, token)],
+            [(name, value) for name, value in self.backend.requests[-1]["headers"]
+             if name == NEWS_DETAIL_PREFLIGHT_HEADER],
+        )
+        headers = output[0]["headers"]
+        self.assertIn((b"content-length", str(len(expected)).encode()), headers)
+        self.assertIn((b"cache-control", b"no-store"), headers)
+        self.assertNotIn(b"etag", [name for name, _ in headers])
+        self.assertNotIn(NEWS_DETAIL_PREFLIGHT_HEADER, [name for name, _ in headers])
+        for private_header in (NEWS_DETAIL_PROJECT_ID_HEADER, NEWS_DETAIL_AUTHOR_ID_HEADER):
+            self.assertNotIn(private_header, [name for name, _ in headers])
+            self.assertNotIn(private_header, [name for name, _ in self.backend.requests[0]["headers"]])
+
+    async def test_news_detail_owner_denial_and_changed_setting_retry_rails(self):
+        database_path, original, _, front = self.prepare_news_detail_owner()
+        self.backend.response_status = 403
+        self.backend.response_headers = [(b"content-type", b"text/plain")]
+        self.backend.response_chunks = [b"denied"]
+        output = await self.request(
+            front=front, method="GET", path=b"/news/7.json", query=b"", chunks=[b""],
+        )
+        self.assertEqual(403, output[0]["status"])
+        self.assertEqual(b"denied", b"".join(item.get("body", b"") for item in output[1:]))
+
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [
+            (204, [
+                (NEWS_DETAIL_PREFLIGHT_HEADER, b"approved"),
+                (NEWS_DETAIL_PROJECT_ID_HEADER, b"2"),
+                (NEWS_DETAIL_AUTHOR_ID_HEADER, b"3"),
+            ], [b""]),
+            (200, [(b"content-type", b"application/json")], [original]),
+        ]
+        def changed_setting(path, news_id, **bindings):
+            with closing(sqlite3.connect(path)) as database, database:
+                database.execute("UPDATE settings SET value = '0' WHERE name = 'rest_api_enabled'")
+            return news_detail_json(path, news_id, **bindings)
+
+        with patch("python_front_controller.news_detail_json", side_effect=changed_setting):
+            output = await self.request(
+                front=front, method="GET", path=b"/news/7.json", query=b"", chunks=[b""],
+            )
+        self.assertEqual(original, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertNotIn(NEWS_DETAIL_PREFLIGHT_HEADER, [
+            name for name, _ in self.backend.requests[-1]["headers"]
+        ])
+        self.assertEqual(0, front.news_detail_owned_responses)
+
+    async def test_news_detail_owner_rejects_invalid_marker_and_ineligible_requests(self):
+        _, original, _, front = self.prepare_news_detail_owner()
+        self.backend.scripted_responses = [
+            (204, [(NEWS_DETAIL_PREFLIGHT_HEADER, b"wrong")], [b""]),
+            (200, [(b"content-type", b"application/json")], [original]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/news/7.json", query=b"", chunks=[b""],
+        )
+        self.assertEqual(original, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.backend.response_status = 200
+        self.backend.response_headers = [(b"content-type", b"application/json")]
+        self.backend.response_chunks = [original]
+        for method, path, query, chunks, extra in (
+            ("GET", b"/news/07.json", b"", [b""], []),
+            ("GET", b"/news/0.json", b"", [b""], []),
+            ("GET", b"/news/9223372036854775808.json", b"", [b""], []),
+            ("GET", b"/news/7.xml", b"", [b""], []),
+            ("POST", b"/news/7.json", b"", [b""], []),
+            ("GET", b"/news/7.json", b"include=comments", [b""], []),
+            ("GET", b"/news/7.json", b"", [b"body"], []),
+            ("GET", b"/news/7.json", b"", [b""], [(b"range", b"bytes=0-1")]),
+            ("GET", b"/news/7.json", b"", [b""], [(b"x-redmine-nometa", b"1")]),
+        ):
+            with self.subTest(method=method, path=path, query=query, extra=extra):
+                await self.request(
+                    front=front, method=method, path=path, query=query, chunks=chunks,
+                    headers=[(b"host", b"redmine.example.test"), *extra],
+                )
+                self.assertNotIn(NEWS_DETAIL_PREFLIGHT_HEADER, [
+                    name for name, _ in self.backend.requests[-1]["headers"]
+                ])
+        self.assertEqual(0, front.news_detail_owned_responses)
+
+    async def test_news_detail_owner_rejects_invalid_authorization_ids(self):
+        _, original, _, front = self.prepare_news_detail_owner()
+        for header, values in (
+            (NEWS_DETAIL_PROJECT_ID_HEADER, []),
+            (NEWS_DETAIL_PROJECT_ID_HEADER, [b"2", b"2"]),
+            (NEWS_DETAIL_PROJECT_ID_HEADER, [b"02"]),
+            (NEWS_DETAIL_PROJECT_ID_HEADER, [b"-2"]),
+            (NEWS_DETAIL_PROJECT_ID_HEADER, [b"9223372036854775808"]),
+            (NEWS_DETAIL_AUTHOR_ID_HEADER, []),
+            (NEWS_DETAIL_AUTHOR_ID_HEADER, [b"3", b"3"]),
+            (NEWS_DETAIL_AUTHOR_ID_HEADER, [b"03"]),
+        ):
+            with self.subTest(header=header, values=values):
+                self.backend.requests.clear()
+                approval = [
+                    (NEWS_DETAIL_PREFLIGHT_HEADER, b"approved"),
+                    (NEWS_DETAIL_PROJECT_ID_HEADER, b"2"),
+                    (NEWS_DETAIL_AUTHOR_ID_HEADER, b"3"),
+                ]
+                approval = [(name, value) for name, value in approval if name != header]
+                approval.extend((header, value) for value in values)
+                self.backend.scripted_responses = [
+                    (204, approval, [b""]),
+                    (200, [
+                        (b"content-type", b"application/json"),
+                        (NEWS_DETAIL_PROJECT_ID_HEADER, b"private"),
+                        (NEWS_DETAIL_AUTHOR_ID_HEADER, b"private"),
+                    ], [original]),
+                ]
+                output = await self.request(
+                    front=front, method="GET", path=b"/news/7.json", query=b"", chunks=[b""],
+                )
+                self.assertEqual(original, b"".join(item.get("body", b"") for item in output[1:]))
+                self.assertEqual(2, len(self.backend.requests))
+                self.assertEqual(0, front.news_detail_owned_responses)
+                for private_header in (NEWS_DETAIL_PROJECT_ID_HEADER, NEWS_DETAIL_AUTHOR_ID_HEADER):
+                    self.assertNotIn(private_header, [name for name, _ in output[0]["headers"]])
+                    self.assertNotIn(private_header, [name for name, _ in self.backend.requests[-1]["headers"]])
+
+    async def test_news_detail_owner_reparent_to_other_public_project_retries_denial(self):
+        database_path, _, _, front = self.prepare_news_detail_owner()
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("INSERT INTO projects VALUES (4, 'Other public project', 1, 1)")
+            database.execute("INSERT INTO enabled_modules VALUES (2, 4, 'news')")
+        self.backend.scripted_responses = [
+            (204, [
+                (NEWS_DETAIL_PREFLIGHT_HEADER, b"approved"),
+                (NEWS_DETAIL_PROJECT_ID_HEADER, b"2"),
+                (NEWS_DETAIL_AUTHOR_ID_HEADER, b"3"),
+            ], [b""]),
+            (403, [(b"content-type", b"text/plain")], [b"denied by new project"]),
+        ]
+
+        def reparent(path, news_id, **bindings):
+            with closing(sqlite3.connect(path)) as database, database:
+                database.execute("UPDATE news SET project_id = 4 WHERE id = 7")
+            return news_detail_json(path, news_id, **bindings)
+
+        with patch("python_front_controller.news_detail_json", side_effect=reparent):
+            output = await self.request(
+                front=front, method="GET", path=b"/news/7.json", query=b"", chunks=[b""],
+            )
+        self.assertEqual(403, output[0]["status"])
+        self.assertEqual(b"denied by new project", b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(0, front.news_detail_owned_responses)
+        with closing(sqlite3.connect(database_path)) as database:
+            self.assertEqual(4, database.execute("SELECT project_id FROM news WHERE id = 7").fetchone()[0])
+
+    def test_news_detail_owner_rejects_unsafe_database_duplicate_token_and_non_utc(self):
+        database_path, _, token, _ = self.prepare_news_detail_owner()
+        with self.assertRaisesRegex(ValueError, "tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                news_detail_database=database_path, news_detail_owner_mode=True,
+                news_detail_owner_token=token,
+                documents_database=database_path, documents_owner_mode=True,
+                documents_owner_token=token,
+            )
+        alias = Path(self.directory.name) / "news-link.sqlite3"
+        alias.symlink_to(database_path)
+        with self.assertRaisesRegex(ValueError, "database is invalid"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                news_detail_database=alias, news_detail_owner_mode=True,
+                news_detail_owner_token=token,
+            )
+        os.environ["TZ"] = "Asia/Tokyo"
+        if hasattr(time, "tzset"):
+            time.tzset()
+        with self.assertRaisesRegex(ValueError, "timezone must be UTC"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                news_detail_database=database_path, news_detail_owner_mode=True,
+                news_detail_owner_token=token,
             )
 
 

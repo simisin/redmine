@@ -59,6 +59,7 @@ from python_groups_route import (
     groups_json_with_oracle,
 )
 from python_documents_route import DocumentsRouteUnavailable, documents_json
+from python_news_route import NewsRouteUnavailable, news_detail_json
 from python_issue_status_route import (
     MAX_ISSUE_STATUS_JSON_BYTES,
     IssueStatusRouteUnavailable,
@@ -120,6 +121,10 @@ DOCUMENTS_JSON_PATH = re.compile(
     rb"\A/projects/([1-9][0-9]{0,18})/documents\.json\Z"
 )
 DOCUMENTS_PREFLIGHT_HEADER = b"x-redmine-python-documents-preflight"
+NEWS_DETAIL_JSON_PATH = re.compile(rb"\A/news/([1-9][0-9]{0,18})\.json\Z")
+NEWS_DETAIL_PREFLIGHT_HEADER = b"x-redmine-python-news-detail-preflight"
+NEWS_DETAIL_PROJECT_ID_HEADER = b"x-redmine-python-news-detail-project-id"
+NEWS_DETAIL_AUTHOR_ID_HEADER = b"x-redmine-python-news-detail-author-id"
 OWNER_PREFLIGHT_HEADERS = {
     PROJECT_PREFLIGHT_HEADER,
     ISSUE_STATUS_PREFLIGHT_HEADER,
@@ -132,8 +137,12 @@ OWNER_PREFLIGHT_HEADERS = {
     GROUPS_PREFLIGHT_HEADER,
     GROUP_DETAIL_PREFLIGHT_HEADER,
     DOCUMENTS_PREFLIGHT_HEADER,
+    NEWS_DETAIL_PREFLIGHT_HEADER,
+    NEWS_DETAIL_PROJECT_ID_HEADER,
+    NEWS_DETAIL_AUTHOR_ID_HEADER,
 }
 OWNER_TOKEN = re.compile(rb"\A[A-Za-z0-9_-]{32,128}\Z")
+OWNER_APPROVED_ID = re.compile(rb"\A[1-9][0-9]{0,18}\Z")
 OWNER_UNSUPPORTED_REQUEST_HEADERS = {
     b"if-match",
     b"if-none-match",
@@ -325,6 +334,9 @@ class PythonFrontController:
         documents_database: Path | None = None,
         documents_owner_mode: bool = False,
         documents_owner_token: bytes | None = None,
+        news_detail_database: Path | None = None,
+        news_detail_owner_mode: bool = False,
+        news_detail_owner_token: bytes | None = None,
     ) -> None:
         if not puma_socket.is_absolute():
             raise ValueError("Puma socket path must be absolute")
@@ -375,6 +387,8 @@ class PythonFrontController:
             raise ValueError("Group detail SQLite database path must be absolute")
         if documents_database is not None and not documents_database.is_absolute():
             raise ValueError("Documents SQLite database path must be absolute")
+        if news_detail_database is not None and not news_detail_database.is_absolute():
+            raise ValueError("News detail SQLite database path must be absolute")
         if type(issue_status_owner_mode) is not bool:
             raise ValueError("Issue status owner mode is invalid")
         if issue_status_owner_mode and (
@@ -455,6 +469,21 @@ class PythonFrontController:
             or not OWNER_TOKEN.fullmatch(documents_owner_token)
         ):
             raise ValueError("Documents owner configuration is invalid")
+        if type(news_detail_owner_mode) is not bool:
+            raise ValueError("News detail owner mode is invalid")
+        if news_detail_owner_mode and (
+            news_detail_database is None
+            or not isinstance(news_detail_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(news_detail_owner_token)
+        ):
+            raise ValueError("News detail owner configuration is invalid")
+        if news_detail_owner_mode:
+            if os.environ.get("TZ") != "UTC":
+                raise ValueError("News detail owner process timezone must be UTC")
+            if hasattr(time, "tzset"):
+                time.tzset()
+            if datetime.now().astimezone().utcoffset() != timedelta(0):
+                raise ValueError("News detail owner process timezone must be UTC")
         owner_tokens = [
             token for enabled, token in (
                 (project_owner_mode, project_owner_token),
@@ -468,6 +497,7 @@ class PythonFrontController:
                 (groups_owner_mode, groups_owner_token),
                 (group_detail_owner_mode, group_detail_owner_token),
                 (documents_owner_mode, documents_owner_token),
+                (news_detail_owner_mode, news_detail_owner_token),
             ) if enabled
         ]
         if len(set(owner_tokens)) != len(owner_tokens):
@@ -527,6 +557,11 @@ class PythonFrontController:
                 _sqlite_file(documents_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Documents owner database is invalid") from exc
+        if news_detail_owner_mode:
+            try:
+                _sqlite_file(news_detail_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("News detail owner database is invalid") from exc
         self.puma_socket = puma_socket
         self.public_host = public_host.lower().encode("ascii")
         self.limits = limits or ProxyLimits()
@@ -575,6 +610,9 @@ class PythonFrontController:
         self.documents_database = documents_database
         self.documents_owner_mode = documents_owner_mode
         self.documents_owner_token = documents_owner_token if documents_owner_mode else None
+        self.news_detail_database = news_detail_database
+        self.news_detail_owner_mode = news_detail_owner_mode
+        self.news_detail_owner_token = news_detail_owner_token if news_detail_owner_mode else None
         self._owned_json_routes = {}
         if issue_status_owner_mode:
             self._owned_json_routes[ISSUE_STATUSES_JSON_PATH] = OwnedJSONRoute(
@@ -633,6 +671,7 @@ class PythonFrontController:
         self.groups_owned_responses = 0
         self.group_detail_owned_responses = 0
         self.documents_owned_responses = 0
+        self.news_detail_owned_responses = 0
         self._http_slots = asyncio.Semaphore(self.limits.http_connections)
         self._websocket_slots = asyncio.Semaphore(self.limits.websocket_connections)
 
@@ -903,6 +942,17 @@ class PythonFrontController:
                     self.documents_owner_token, self.documents_database,
                     partial(documents_json, project_id=project_id),
                 )
+        if self.news_detail_owner_mode:
+            match = NEWS_DETAIL_JSON_PATH.fullmatch(target)
+            if match is not None:
+                news_id = int(match.group(1))
+                if news_id > 2**63 - 1:
+                    return None
+                return OwnedJSONRoute(
+                    "news_detail", NEWS_DETAIL_PREFLIGHT_HEADER,
+                    self.news_detail_owner_token, self.news_detail_database,
+                    partial(news_detail_json, news_id=news_id),
+                )
         return None
 
     def _owned_json_headers(
@@ -1055,17 +1105,44 @@ class PythonFrontController:
                         if owner_route is not None and response.status_code == 204:
                             if approved == [ISSUE_STATUS_PREFLIGHT_APPROVED]:
                                 rendered = None
+                                render = owner_route.render
+                                if owner_route.kind == "news_detail":
+                                    bound_ids = []
+                                    for header in (
+                                        NEWS_DETAIL_PROJECT_ID_HEADER,
+                                        NEWS_DETAIL_AUTHOR_ID_HEADER,
+                                    ):
+                                        values = [
+                                            value
+                                            for name, value in response.headers.raw
+                                            if name.lower() == header
+                                        ]
+                                        if (
+                                            len(values) != 1
+                                            or OWNER_APPROVED_ID.fullmatch(values[0]) is None
+                                            or int(values[0]) > 2**63 - 1
+                                        ):
+                                            break
+                                        bound_ids.append(int(values[0]))
+                                    if len(bound_ids) == 2:
+                                        render = partial(
+                                            render,
+                                            expected_project_id=bound_ids[0],
+                                            expected_author_id=bound_ids[1],
+                                        )
+                                    else:
+                                        render = None
                                 read_budget = min(
                                     SCALAR_READ_SECONDS,
                                     response_deadline
                                     - asyncio.get_running_loop().time()
                                     - SCALAR_SEND_RESERVE_SECONDS,
                                 )
-                                if read_budget >= SCALAR_MIN_READ_SECONDS:
+                                if render is not None and read_budget >= SCALAR_MIN_READ_SECONDS:
                                     try:
                                         rendered = await asyncio.wait_for(
                                             asyncio.to_thread(
-                                                owner_route.render, owner_route.database
+                                                render, owner_route.database
                                             ),
                                             timeout=read_budget,
                                         )
@@ -1080,6 +1157,7 @@ class PythonFrontController:
                                         RolesRouteUnavailable,
                                         GroupsRouteUnavailable,
                                         DocumentsRouteUnavailable,
+                                        NewsRouteUnavailable,
                                         TimeoutError,
                                     ):
                                         pass
@@ -1124,6 +1202,8 @@ class PythonFrontController:
                                         self.group_detail_owned_responses += 1
                                     elif owner_route.kind == "documents":
                                         self.documents_owned_responses += 1
+                                    elif owner_route.kind == "news_detail":
+                                        self.news_detail_owned_responses += 1
                                     return
                             await response.aclose()
                             response = await client.send(
@@ -1703,6 +1783,10 @@ def main() -> None:
     if documents_owner_mode not in {"0", "1"}:
         raise ValueError("Documents owner mode is invalid")
     documents_owner_token = os.environ.get("REDMINE_PYTHON_FRONT_DOCUMENTS_OWNER_TOKEN")
+    news_detail_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_NEWS_DETAIL_OWNER", "0")
+    if news_detail_owner_mode not in {"0", "1"}:
+        raise ValueError("News detail owner mode is invalid")
+    news_detail_owner_token = os.environ.get("REDMINE_PYTHON_FRONT_NEWS_DETAIL_OWNER_TOKEN")
     application = PythonFrontController(
         puma_socket=puma_socket,
         public_host=public_host,
@@ -1830,6 +1914,17 @@ def main() -> None:
         documents_owner_token=(
             documents_owner_token.encode("ascii")
             if documents_owner_mode == "1" and documents_owner_token
+            else None
+        ),
+        news_detail_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_NEWS_DETAIL_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_NEWS_DETAIL_SQLITE_DB")
+            else None
+        ),
+        news_detail_owner_mode=news_detail_owner_mode == "1",
+        news_detail_owner_token=(
+            news_detail_owner_token.encode("ascii")
+            if news_detail_owner_mode == "1" and news_detail_owner_token
             else None
         ),
     )
