@@ -45,6 +45,12 @@ from python_front_controller import (
     ISSUE_RELATION_DETAIL_PROJECT_ID_HEADER,
     ISSUE_RELATION_DETAIL_ADMIN_ID_HEADER,
     ISSUE_CATEGORIES_PREFLIGHT_HEADER,
+    ISSUE_CATEGORY_DETAIL_PREFLIGHT_HEADER,
+    ISSUE_CATEGORY_DETAIL_CATEGORY_ID_HEADER,
+    ISSUE_CATEGORY_DETAIL_PROJECT_ID_HEADER,
+    ISSUE_CATEGORY_DETAIL_ADMIN_ID_HEADER,
+    ISSUE_CATEGORY_DETAIL_CATEGORY_DIGEST_HEADER,
+    ISSUE_CATEGORY_DETAIL_PROJECT_DIGEST_HEADER,
     ISSUE_PRIORITIES_PREFLIGHT_HEADER,
     TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER,
     DOCUMENT_CATEGORIES_PREFLIGHT_HEADER,
@@ -58,7 +64,7 @@ from python_front_controller import (
     PythonFrontController,
     valid_public_host,
 )
-from python_issue_categories_route import issue_categories_json
+from python_issue_categories_route import issue_category_detail_json, issue_categories_json
 from python_documents_route import documents_json
 from python_news_route import news_detail_json
 from python_news_index_route import news_index_json
@@ -2740,6 +2746,144 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             issue_categories_owner_token=token,
         )
         return database_path, original, token, front
+
+    def prepare_issue_category_detail_owner(self):
+        database, _, _, _ = self.prepare_issue_categories_owner()
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.executescript("""
+                ALTER TABLE projects ADD COLUMN status INTEGER DEFAULT 1;
+                ALTER TABLE projects ADD COLUMN is_public INTEGER DEFAULT 1;
+                CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT);
+                CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER, admin INTEGER);
+                CREATE TABLE enabled_modules (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT);
+                INSERT INTO settings VALUES (1, 'rest_api_enabled', '1');
+                INSERT INTO users VALUES (3, 'User', 1, 1);
+                INSERT INTO enabled_modules VALUES (1, 2, 'issue_tracking');
+            """)
+        token = b"synthetic-category-detail-token-for-tests-only"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            issue_category_detail_database=database,
+            issue_category_detail_owner_mode=True,
+            issue_category_detail_owner_token=token,
+        )
+        approval = [
+            (ISSUE_CATEGORY_DETAIL_PREFLIGHT_HEADER, b"approved"),
+            (ISSUE_CATEGORY_DETAIL_CATEGORY_ID_HEADER, b"7"),
+            (ISSUE_CATEGORY_DETAIL_PROJECT_ID_HEADER, b"2"),
+            (ISSUE_CATEGORY_DETAIL_ADMIN_ID_HEADER, b"3"),
+            (ISSUE_CATEGORY_DETAIL_CATEGORY_DIGEST_HEADER, hashlib.sha256(b"Category").hexdigest().encode()),
+            (ISSUE_CATEGORY_DETAIL_PROJECT_DIGEST_HEADER, hashlib.sha256(b"Project Two").hexdigest().encode()),
+        ]
+        return database, token, front, approval
+
+    async def test_issue_category_detail_owner_bound_snapshot_and_private_headers(self):
+        database, token, front, approval = self.prepare_issue_category_detail_owner()
+        self.backend.response_status = 204
+        self.backend.response_headers = [*approval, (b"etag", b'"stale"')]
+        self.backend.response_chunks = [b""]
+        output = await self.request(
+            front=front, method="GET", path=b"/issue_categories/7.json", query=b"",
+            chunks=[b""], headers=[
+                (b"host", b"redmine.example.test"),
+                (ISSUE_CATEGORY_DETAIL_PREFLIGHT_HEADER, b"forged"),
+                (ISSUE_CATEGORY_DETAIL_PROJECT_ID_HEADER, b"99"),
+            ],
+        )
+        expected = issue_category_detail_json(
+            database, 7, expected_category_id=7, expected_project_id=2, expected_admin_id=3,
+            expected_category_name_digest=hashlib.sha256(b"Category").hexdigest(),
+            expected_project_name_digest=hashlib.sha256(b"Project Two").hexdigest(),
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.issue_category_detail_owned_responses)
+        self.assertIn((ISSUE_CATEGORY_DETAIL_PREFLIGHT_HEADER, token), self.backend.requests[0]["headers"])
+        self.assertNotIn(
+            ISSUE_CATEGORY_DETAIL_PROJECT_ID_HEADER,
+            [name for name, _ in self.backend.requests[0]["headers"]],
+        )
+        for name, _ in approval:
+            self.assertNotIn(name, [header for header, _ in output[0]["headers"]])
+
+    async def test_issue_category_detail_owner_retries_changed_data_bad_bindings_and_timeout(self):
+        database, _, front, approval = self.prepare_issue_category_detail_owner()
+        fallback = (200, [(b"content-type", b"application/json")], [b'{"issue_category":{}}'])
+
+        def changed_name(path, category_id, **bindings):
+            with closing(sqlite3.connect(path)) as connection, connection:
+                connection.execute("UPDATE issue_categories SET name = 'Changed' WHERE id = 7")
+            return issue_category_detail_json(path, category_id, **bindings)
+
+        self.backend.scripted_responses = [(204, approval, [b""]), fallback]
+        with patch("python_front_controller.issue_category_detail_json", side_effect=changed_name):
+            output = await self.request(
+                front=front, method="GET", path=b"/issue_categories/7.json",
+                query=b"", chunks=[b""],
+            )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(0, front.issue_category_detail_owned_responses)
+        for name, _ in approval:
+            self.assertNotIn(name, [header for header, _ in self.backend.requests[-1]["headers"]])
+
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("UPDATE issue_categories SET name = 'Category' WHERE id = 7")
+        bad_approvals = (
+            [*approval, (ISSUE_CATEGORY_DETAIL_CATEGORY_ID_HEADER, b"7")],
+            [(name, b"07" if name == ISSUE_CATEGORY_DETAIL_CATEGORY_ID_HEADER else value)
+             for name, value in approval],
+            [(name, b"A" * 64 if name == ISSUE_CATEGORY_DETAIL_PROJECT_DIGEST_HEADER else value)
+             for name, value in approval],
+        )
+        for bad in bad_approvals:
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(204, bad, [b""]), fallback]
+            output = await self.request(
+                front=front, method="GET", path=b"/issue_categories/7.json",
+                query=b"", chunks=[b""],
+            )
+            self.assertEqual(200, output[0]["status"])
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(0, front.issue_category_detail_owned_responses)
+
+        def slow_render(*_args, **_kwargs):
+            time.sleep(0.4)
+            return b"unused"
+
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [(204, approval, [b""]), fallback]
+        with patch("python_front_controller.issue_category_detail_json", side_effect=slow_render):
+            await self.request(front=front, method="GET", path=b"/issue_categories/7.json",
+                               query=b"", chunks=[b""])
+        self.assertEqual(2, len(self.backend.requests))
+
+    async def test_issue_category_detail_owner_rejects_ineligible_requests_and_duplicate_token(self):
+        database, token, front, _ = self.prepare_issue_category_detail_owner()
+        for path, query, headers, chunks in (
+            (b"/issue_categories/07.json", b"", [], [b""]),
+            (b"/issue_categories/7.json", b"limit=1", [], [b""]),
+            (b"/issue_categories/7.xml", b"", [], [b""]),
+            (b"/issue_categories/7.json", b"", [(b"if-none-match", b'"etag"')], [b""]),
+            (b"/issue_categories/7.json", b"", [], [b"body"]),
+        ):
+            self.backend.requests.clear()
+            await self.request(front=front, method="GET", path=path, query=query,
+                               chunks=chunks, headers=[(b"host", b"redmine.example.test"), *headers])
+            self.assertEqual(1, len(self.backend.requests), (path, query, headers))
+            self.assertNotIn(
+                ISSUE_CATEGORY_DETAIL_PREFLIGHT_HEADER,
+                [name for name, _ in self.backend.requests[0]["headers"]],
+            )
+        with self.assertRaisesRegex(ValueError, "tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                issue_categories_database=database, issue_categories_owner_mode=True,
+                issue_categories_owner_token=token,
+                issue_category_detail_database=database,
+                issue_category_detail_owner_mode=True,
+                issue_category_detail_owner_token=token,
+            )
 
     async def test_issue_categories_owner_uses_project_path_and_rails_preflight(self):
         database_path, _, token, front = self.prepare_issue_categories_owner()
