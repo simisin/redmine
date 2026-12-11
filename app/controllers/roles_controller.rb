@@ -46,7 +46,7 @@ class RolesController < ApplicationController
 
   def show
     respond_to do |format|
-      format.api
+      format.api {return if python_role_detail_preflight?}
     end
   end
 
@@ -140,6 +140,77 @@ class RolesController < ApplicationController
   end
 
   private
+
+  def python_role_detail_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_ROLE_DETAIL_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Role-Detail-Preflight']
+    return false unless ENV['REDMINE_PYTHON_FRONT_ROLE_DETAIL_OWNER'] == '1'
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker.is_a?(String)
+    return false unless @role && @role.id.is_a?(Integer) && @role.id.positive? && @role.builtin == 0
+    return false unless request.get? && request.format.json? && request.query_string.empty?
+    return false unless request.path == "/roles/#{@role.id}.json" && params[:id].to_s == @role.id.to_s
+    return false unless request.content_length.to_i.zero?
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
+
+      position = body.pos
+      body.rewind
+      has_body = !body.read(1).to_s.empty?
+      body.seek(position)
+      return false if has_body
+    end
+
+    user = User.current
+    return false unless user.instance_of?(User) && user.id.is_a?(Integer) && user.id.positive? && user.active? && user.admin?
+    return false unless request.headers['X-Redmine-API-Key'].present? ||
+                        /\A(?:Basic|Bearer) /i.match?(request.authorization.to_s)
+
+    unsupported_headers = %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since If-Range Range X-Redmine-Nometa]
+    return false if unsupported_headers.any? {|name| !request.headers[name].nil?}
+    return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+    return false unless Setting.rest_api_enabled?
+
+    plugin_directories = Redmine::PluginLoader.directories
+    return false unless plugin_directories.is_a?(Array) && plugin_directories.empty?
+    return false unless Redmine::Plugin.registered_plugins.empty?
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+
+    raw_permissions = @role.read_attribute_before_type_cast(:permissions)
+    return false unless raw_permissions.nil? || (raw_permissions.is_a?(String) && raw_permissions.valid_encoding? && raw_permissions.bytesize <= 16_384)
+
+    permissions = @role.permissions.map(&:to_s)
+    return false unless permissions.length <= 256 && permissions.all? {|value| value.match?(/\A[a-z0-9_]{1,128}\z/)}
+
+    fields = [@role.name, @role.assignable, @role.issues_visibility,
+              @role.time_entries_visibility, @role.users_visibility]
+    return false unless fields[0].is_a?(String) && fields[0].present? && fields[0].valid_encoding? && fields[0].bytesize <= 4096
+    return false unless [true, false, nil].include?(fields[1])
+    return false unless fields[2..].all? {|value| value.nil? || (value.is_a?(String) && value.valid_encoding? && value.bytesize <= 128)}
+
+    values = fields + [permissions.length] + permissions
+    digest_input = values.map do |value|
+      case value
+      when nil then 'N'.b
+      when true then 'T'.b
+      when false then 'F'.b
+      when Integer then "I#{value}:".b
+      when String
+        encoded = value.encode(Encoding::UTF_8).b
+        "S#{encoded.bytesize}:".b + encoded
+      end
+    end.join
+    digest = Digest::SHA256.hexdigest(digest_input)
+
+    head :no_content,
+         'X-Redmine-Python-Role-Detail-Preflight' => 'approved',
+         'X-Redmine-Python-Role-Detail-Role-ID' => @role.id.to_s,
+         'X-Redmine-Python-Role-Detail-Admin-ID' => user.id.to_s,
+         'X-Redmine-Python-Role-Detail-Digest' => digest
+    true
+  rescue ArgumentError, EncodingError, TypeError
+    false
+  end
 
   def python_roles_preflight?
     token = ENV['REDMINE_PYTHON_FRONT_ROLES_OWNER_TOKEN']
