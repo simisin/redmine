@@ -8,6 +8,7 @@ import argparse
 import base64
 import http.client
 import json
+import math
 import os
 import re
 import signal
@@ -254,7 +255,7 @@ def _system_tls_context() -> ssl.SSLContext:
 
 
 @contextmanager
-def _deadline(seconds: int) -> Iterator[None]:
+def _deadline(seconds: float) -> Iterator[None]:
     def expired(_signum: int, _frame: object) -> None:
         raise TimeoutError("readback deadline")
 
@@ -279,11 +280,13 @@ def _check_json_depth(value: object) -> None:
             stack.extend((child, depth + 1) for child in item)
 
 
-def fetch_json_value(host: str, path: str, headers: dict[str, str]) -> object:
+def fetch_json_value(host: str, path: str, headers: dict[str, str], *, timeout: float = 20) -> object:
     """Make one bounded GET without redirects, proxies, or inherited TLS options."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ReadbackError("argument_invalid")
     connection = None
     try:
-        with _deadline(20):
+        with _deadline(min(20, timeout)):
             address = _public_ipv4(host)
             connection = PinnedHTTPSConnection(host, address)
             connection.request("GET", path, headers={**headers, "Accept-Encoding": "identity"})
@@ -319,9 +322,9 @@ def fetch_json_value(host: str, path: str, headers: dict[str, str]) -> object:
             connection.close()
 
 
-def fetch_json(host: str, path: str, headers: dict[str, str]) -> dict[str, object]:
+def fetch_json(host: str, path: str, headers: dict[str, str], *, timeout: float = 20) -> dict[str, object]:
     """Fetch a detail response that must contain one JSON object."""
-    payload = fetch_json_value(host, path, headers)
+    payload = fetch_json_value(host, path, headers, timeout=timeout)
     if not isinstance(payload, dict):
         raise ReadbackError("response_invalid")
     return payload

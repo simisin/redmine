@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,11 +25,13 @@ MAX_OUTPUT_BYTES = 8192
 REQUEST_STATES = frozenset({"open", "closed", "merged"})
 
 
-def _bridge(*arguments: str) -> dict[str, object]:
+def _bridge(*arguments: str, timeout: float = 60) -> dict[str, object]:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise readback.ReadbackError("argument_invalid")
     try:
         code, output = run_bounded(
             [str(readback.RAILS), "runner", str(readback.BRIDGE), *arguments],
-            timeout=60, output_limit=readback.MAX_BRIDGE_BYTES,
+            timeout=min(60, timeout), output_limit=readback.MAX_BRIDGE_BYTES,
             memory_limit=2 * 1024**3, failure_code="bridge_failed", cwd=readback.ROOT,
             env=safe_git_environment(),
         )
@@ -158,6 +161,7 @@ def discover(
     fetch_list: Callable[[str, str, dict[str, str]], object] = readback.fetch_json_value,
     fetch_detail: Callable[[str, str, dict[str, str]], dict[str, object]] = readback.fetch_json,
     token_reader: Callable[[Path], str] = readback._read_token,
+    capture_pages: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
     if type(state) is not str or state not in REQUEST_STATES:
         raise readback.ReadbackError("state_invalid")
@@ -170,6 +174,7 @@ def discover(
     observed: set[int] = set()
     pages_fetched = 0
     listed_terminal = 0
+    captured_pages: list[dict[str, object]] = []
     for page in range(1, pages + 1):
         host, path, headers = _list_request(binding, token, page, state)
         payload = fetch_list(host, path, headers)
@@ -181,7 +186,8 @@ def discover(
         if any(number in numbers for number in page_numbers):
             raise readback.ReadbackError("response_invalid")
         selected_numbers: list[int] = []
-        for number in page_numbers:
+        selected_positions: list[int] = []
+        for ordinal, number in enumerate(page_numbers):
             detail_host, detail_path, detail_headers = readback._request(binding, number, token)
             current = readback.normalize(binding, number, fetch_detail(detail_host, detail_path, detail_headers))
             if state == "open" and current["state"] != "open":
@@ -193,17 +199,25 @@ def discover(
                 raise readback.ReadbackError("response_invalid")
             if current["state"] == state:
                 selected_numbers.append(number)
+                selected_positions.append(ordinal)
         page_observed = _metadata(
             binding, observed_bridge(binding.connection_id, selected_numbers), selected_numbers
         )
         numbers.extend(selected_numbers)
         observed.update(page_observed)
+        captured_pages.append({
+            "listed_count": len(page_numbers),
+            "rows": [(ordinal, number, number in page_observed)
+                     for ordinal, number in zip(selected_positions, selected_numbers)],
+        })
         pages_fetched += 1
         if state != "open":
             listed_terminal += len(page_numbers)
         if not has_next:
             break
     _metadata(binding, binding_bridge(binding.connection_id))
+    if capture_pages is not None:
+        capture_pages.extend(captured_pages)
     missing = [number for number in numbers if number not in observed]
     coverage = "first_provider_filter_page_only" if state != "open" else (
         "first_page_only" if pages == 1 else "bounded_pages_only"
