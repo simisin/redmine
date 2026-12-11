@@ -205,6 +205,36 @@ Configuration updates must coordinate on the same lock or wait for the pass
 to finish: an uncoordinated edit after the final check cannot be excluded by
 this single-process control.
 
+For a bounded refresh of two consecutive signed-journal-known pages, use the
+operator-only sweep with two distinct lower-case UUIDv4 run IDs. It composes
+the existing one-page snapshot command and returns one or two historical
+receipts plus a numeric continuation. Each page writes independently; the
+sweep does not create an atomic two-page transaction.
+
+```sh
+python3 tools/git_host_change_request_snapshot_sweep.py --config /private/redmine-git-readback/binding.json --connection-id 41 --after-number 0 --first-run-id 12345678-1234-4234-8234-123456789abc --second-run-id 87654321-1234-4234-8234-123456789abc --fetch --persist
+```
+
+If `has_more` is true, pass the returned `next_after_number` to a later fresh
+invocation with two new run IDs. If the sweep is interrupted, repeat the
+original starting cursor and both original IDs: committed pages replay their
+saved receipts, while an uncommitted page can complete. A failed second page
+does not erase the first page. A timeout can occur after a page committed; a
+Rails bridge already started by the child may finish its bounded operation
+after the wrapper returns. An immediate retry may briefly refuse while that
+bridge finishes. Keep the same IDs and cursor for a later retry rather than
+assuming that timeout rolled back a page. The wrapper makes at most 20
+fixed-host detail GETs and has a 610-second outer caller deadline with a
+300-second hard timeout for each Python child process group. Rate limits and
+provider errors do not trigger automatic retries.
+
+The sweep reads only requests already present in the signed event journal.
+It does not discover missing requests, schedule polling, change an Issue or
+Changeset, or write to a Git host. Every receipt and the combined result are
+`authoritative:false`; a replay remains historical and cannot prove current
+provider state. Stop invoking this wrapper to roll it back. Keep any saved
+snapshot rows for historical continuity.
+
 ### Explicit issue links for observed change requests
 
 The Ruby-owned `GET` and `POST`
