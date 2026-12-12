@@ -52,7 +52,7 @@ class MembersController < ApplicationController
   def show
     respond_to do |format|
       format.html {head :not_acceptable}
-      format.api
+      format.api {return if python_membership_detail_preflight?}
     end
   end
 
@@ -136,6 +136,97 @@ class MembersController < ApplicationController
   end
 
   private
+
+  def python_membership_detail_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_MEMBERSHIP_DETAIL_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Membership-Detail-Preflight']
+    return false unless ENV['REDMINE_PYTHON_FRONT_MEMBERSHIP_DETAIL_OWNER'] == '1'
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker.is_a?(String)
+    return false unless @member.instance_of?(Member) && @project.instance_of?(Project)
+    return false unless request.get? && request.format.json? && request.query_string.empty?
+    return false unless @member.id.is_a?(Integer) && @member.id.positive? && @member.id <= 2**63 - 1
+    return false unless params[:id].to_s == @member.id.to_s &&
+                        request.path == "/memberships/#{@member.id}.json"
+    return false unless request.content_length.to_i.zero?
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
+
+      begin
+        position = body.pos
+        begin
+          body.rewind
+          has_body = !body.read(1).to_s.empty?
+        ensure
+          body.seek(position)
+        end
+      rescue SystemCallError, IOError
+        return false
+      end
+      return false if has_body
+    end
+
+    admin = User.current
+    return false unless admin.instance_of?(User) && admin.id.is_a?(Integer) && admin.id.positive? &&
+                        admin.active? && admin.admin?
+    return false unless request.headers['X-Redmine-API-Key'].present? ||
+                        /\A(?:Basic|Bearer) /i.match?(request.authorization.to_s)
+
+    unsupported_headers = %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since If-Range Range X-Redmine-Nometa]
+    return false if unsupported_headers.any? {|name| !request.headers[name].nil?}
+    return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+    return false unless ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero?
+    return false unless Setting.rest_api_enabled? && Setting.user_format == :firstname_lastname
+
+    project = @project
+    return false unless project.active? && project.is_public? && @member.project_id == project.id
+    return false unless admin.allowed_to?(:view_members, project)
+
+    principal = @member.principal
+    return false unless principal.instance_of?(User) && principal.active? && @member.user_id == principal.id
+    return false unless @member.member_roles.size == 1
+
+    member_role = @member.member_roles.first
+    role = member_role.role
+    return false unless member_role.instance_of?(MemberRole) && member_role.inherited_from.nil? &&
+                        role.instance_of?(Role) && role.builtin == 0
+
+    plugin_directories = Redmine::PluginLoader.directories
+    return false unless plugin_directories.is_a?(Array) && plugin_directories.empty?
+    return false unless Redmine::Plugin.registered_plugins.empty?
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+
+    ids = [project.id, principal.id, member_role.id, role.id, admin.id]
+    return false unless ids.all? {|id| id.is_a?(Integer) && id.positive? && id <= 2**63 - 1}
+
+    strings = [project.name, principal.firstname, principal.lastname, role.name]
+    return false unless strings.all? do |value|
+      value.is_a?(String) && value.present? && value.valid_encoding? && value.bytesize <= 4096
+    end
+
+    values = [@member.id, project.id, project.name, 1, 1, principal.id,
+              principal.firstname, principal.lastname, 1, member_role.id,
+              role.id, role.name, 0, admin.id, 1, 1, 'firstname_lastname']
+    digest_input = values.map do |value|
+      case value
+      when Integer then "I#{value}:".b
+      when String
+        encoded = value.encode(Encoding::UTF_8).b
+        "S#{encoded.bytesize}:".b + encoded
+      end
+    end.join
+    digest = Digest::SHA256.hexdigest(digest_input)
+
+    head :no_content,
+         'X-Redmine-Python-Membership-Detail-Preflight' => 'approved',
+         'X-Redmine-Python-Membership-Detail-Member-ID' => @member.id.to_s,
+         'X-Redmine-Python-Membership-Detail-Project-ID' => project.id.to_s,
+         'X-Redmine-Python-Membership-Detail-Admin-ID' => admin.id.to_s,
+         'X-Redmine-Python-Membership-Detail-Digest' => digest
+    true
+  rescue ArgumentError, EncodingError, TypeError, ActiveRecord::ActiveRecordError
+    false
+  end
 
   def redirect_to_settings_in_projects
     redirect_to settings_project_path(@project, :tab => 'members')
