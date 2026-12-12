@@ -100,6 +100,10 @@ from python_membership_detail_route import (
     MembershipDetailRouteUnavailable,
     membership_detail_json,
 )
+from python_memberships_index_route import (
+    MembershipsIndexRouteUnavailable,
+    memberships_index_json,
+)
 from python_trackers_route import (
     MAX_TRACKERS_JSON_BYTES,
     TrackersRouteUnavailable,
@@ -168,6 +172,13 @@ MEMBERSHIP_DETAIL_MEMBER_ID_HEADER = b"x-redmine-python-membership-detail-member
 MEMBERSHIP_DETAIL_PROJECT_ID_HEADER = b"x-redmine-python-membership-detail-project-id"
 MEMBERSHIP_DETAIL_ADMIN_ID_HEADER = b"x-redmine-python-membership-detail-admin-id"
 MEMBERSHIP_DETAIL_DIGEST_HEADER = b"x-redmine-python-membership-detail-digest"
+MEMBERSHIPS_INDEX_JSON_PATH = re.compile(
+    rb"\A/projects/([1-9][0-9]{0,18})/memberships\.json\Z"
+)
+MEMBERSHIPS_INDEX_PREFLIGHT_HEADER = b"x-redmine-python-memberships-index-preflight"
+MEMBERSHIPS_INDEX_PROJECT_ID_HEADER = b"x-redmine-python-memberships-index-project-id"
+MEMBERSHIPS_INDEX_ADMIN_ID_HEADER = b"x-redmine-python-memberships-index-admin-id"
+MEMBERSHIPS_INDEX_DIGEST_HEADER = b"x-redmine-python-memberships-index-digest"
 GROUPS_JSON_PATH = b"/groups.json"
 GROUPS_PREFLIGHT_HEADER = b"x-redmine-python-groups-preflight"
 GROUP_DETAIL_JSON_PATH = re.compile(rb"\A/groups/([1-9][0-9]{0,18})\.json\Z")
@@ -244,6 +255,10 @@ OWNER_PREFLIGHT_HEADERS = {
     MEMBERSHIP_DETAIL_PROJECT_ID_HEADER,
     MEMBERSHIP_DETAIL_ADMIN_ID_HEADER,
     MEMBERSHIP_DETAIL_DIGEST_HEADER,
+    MEMBERSHIPS_INDEX_PREFLIGHT_HEADER,
+    MEMBERSHIPS_INDEX_PROJECT_ID_HEADER,
+    MEMBERSHIPS_INDEX_ADMIN_ID_HEADER,
+    MEMBERSHIPS_INDEX_DIGEST_HEADER,
     GROUPS_PREFLIGHT_HEADER,
     GROUP_DETAIL_PREFLIGHT_HEADER,
     DOCUMENTS_PREFLIGHT_HEADER,
@@ -476,6 +491,9 @@ class PythonFrontController:
         membership_detail_database: Path | None = None,
         membership_detail_owner_mode: bool = False,
         membership_detail_owner_token: bytes | None = None,
+        memberships_index_database: Path | None = None,
+        memberships_index_owner_mode: bool = False,
+        memberships_index_owner_token: bytes | None = None,
         groups_database: Path | None = None,
         groups_owner_mode: bool = False,
         groups_owner_token: bytes | None = None,
@@ -669,6 +687,21 @@ class PythonFrontController:
                 time.tzset()
             if datetime.now().astimezone().utcoffset() != timedelta(0):
                 raise ValueError("Membership detail owner process timezone must be UTC")
+        if type(memberships_index_owner_mode) is not bool:
+            raise ValueError("Membership index owner mode is invalid")
+        if memberships_index_owner_mode and (
+            memberships_index_database is None
+            or not isinstance(memberships_index_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(memberships_index_owner_token)
+        ):
+            raise ValueError("Membership index owner configuration is invalid")
+        if memberships_index_owner_mode:
+            if os.environ.get("TZ") != "UTC":
+                raise ValueError("Membership index owner process timezone must be UTC")
+            if hasattr(time, "tzset"):
+                time.tzset()
+            if datetime.now().astimezone().utcoffset() != timedelta(0):
+                raise ValueError("Membership index owner process timezone must be UTC")
         if type(groups_owner_mode) is not bool:
             raise ValueError("Groups owner mode is invalid")
         if groups_owner_mode and (
@@ -770,6 +803,7 @@ class PythonFrontController:
                 (version_detail_owner_mode, version_detail_owner_token),
                 (time_entry_detail_owner_mode, time_entry_detail_owner_token),
                 (membership_detail_owner_mode, membership_detail_owner_token),
+                (memberships_index_owner_mode, memberships_index_owner_token),
                 (groups_owner_mode, groups_owner_token),
                 (group_detail_owner_mode, group_detail_owner_token),
                 (documents_owner_mode, documents_owner_token),
@@ -852,6 +886,11 @@ class PythonFrontController:
                 _sqlite_file(membership_detail_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Membership detail owner database is invalid") from exc
+        if memberships_index_owner_mode:
+            try:
+                _sqlite_file(memberships_index_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Membership index owner database is invalid") from exc
         if groups_owner_mode:
             try:
                 _sqlite_file(groups_database)
@@ -957,6 +996,11 @@ class PythonFrontController:
         self.membership_detail_owner_token = (
             membership_detail_owner_token if membership_detail_owner_mode else None
         )
+        self.memberships_index_database = memberships_index_database
+        self.memberships_index_owner_mode = memberships_index_owner_mode
+        self.memberships_index_owner_token = (
+            memberships_index_owner_token if memberships_index_owner_mode else None
+        )
         self.groups_database = groups_database
         self.groups_owner_mode = groups_owner_mode
         self.groups_owner_token = groups_owner_token if groups_owner_mode else None
@@ -1049,6 +1093,7 @@ class PythonFrontController:
         self.version_detail_owned_responses = 0
         self.time_entry_detail_owned_responses = 0
         self.membership_detail_owned_responses = 0
+        self.memberships_index_owned_responses = 0
         self.groups_promotions = 0
         self.groups_owned_responses = 0
         self.group_detail_owned_responses = 0
@@ -1358,6 +1403,17 @@ class PythonFrontController:
                     self.membership_detail_owner_token, self.membership_detail_database,
                     partial(membership_detail_json, member_id=member_id),
                 )
+        if self.memberships_index_owner_mode:
+            match = MEMBERSHIPS_INDEX_JSON_PATH.fullmatch(target)
+            if match is not None:
+                project_id = int(match.group(1))
+                if project_id > 2**63 - 1:
+                    return None
+                return OwnedJSONRoute(
+                    "memberships_index", MEMBERSHIPS_INDEX_PREFLIGHT_HEADER,
+                    self.memberships_index_owner_token, self.memberships_index_database,
+                    partial(memberships_index_json, project_id=project_id),
+                )
         if self.issue_categories_owner_mode:
             match = ISSUE_CATEGORIES_JSON_PATH.fullmatch(target)
             if match is not None:
@@ -1563,6 +1619,7 @@ class PythonFrontController:
             )
             if owner_route is not None and owner_route.kind in {
                 "versions", "version_detail", "time_entry_detail", "membership_detail",
+                "memberships_index",
             }:
                 if scope.get("path") != target.decode("ascii"):
                     owner_route = None
@@ -1764,6 +1821,38 @@ class PythonFrontController:
                                         render = partial(
                                             render, expected_project_id=bound_ids[1],
                                             expected_admin_id=bound_ids[2],
+                                            expected_digest=digests[0].decode("ascii"),
+                                        )
+                                    else:
+                                        render = None
+                                if owner_route.kind == "memberships_index":
+                                    bound_ids = []
+                                    for header in (
+                                        MEMBERSHIPS_INDEX_PROJECT_ID_HEADER,
+                                        MEMBERSHIPS_INDEX_ADMIN_ID_HEADER,
+                                    ):
+                                        values = [
+                                            value for name, value in response.headers.raw
+                                            if name.lower() == header
+                                        ]
+                                        if (
+                                            len(values) != 1
+                                            or OWNER_APPROVED_ID.fullmatch(values[0]) is None
+                                            or int(values[0]) > 2**63 - 1
+                                        ):
+                                            break
+                                        bound_ids.append(int(values[0]))
+                                    digests = [
+                                        value for name, value in response.headers.raw
+                                        if name.lower() == MEMBERSHIPS_INDEX_DIGEST_HEADER
+                                    ]
+                                    if (
+                                        len(bound_ids) == 2 and len(digests) == 1
+                                        and OWNER_APPROVED_DIGEST.fullmatch(digests[0])
+                                        and bound_ids[0] == owner_route.render.keywords["project_id"]
+                                    ):
+                                        render = partial(
+                                            render, expected_admin_id=bound_ids[1],
                                             expected_digest=digests[0].decode("ascii"),
                                         )
                                     else:
@@ -1997,6 +2086,7 @@ class PythonFrontController:
                                         VersionsRouteUnavailable,
                                         TimeEntryDetailRouteUnavailable,
                                         MembershipDetailRouteUnavailable,
+                                        MembershipsIndexRouteUnavailable,
                                         TimeoutError,
                                     ):
                                         pass
@@ -2047,6 +2137,8 @@ class PythonFrontController:
                                         self.time_entry_detail_owned_responses += 1
                                     elif owner_route.kind == "membership_detail":
                                         self.membership_detail_owned_responses += 1
+                                    elif owner_route.kind == "memberships_index":
+                                        self.memberships_index_owned_responses += 1
                                     elif owner_route.kind == "groups":
                                         self.groups_owned_responses += 1
                                     elif owner_route.kind == "group_detail":
@@ -2662,6 +2754,14 @@ def main() -> None:
     membership_detail_owner_token = os.environ.get(
         "REDMINE_PYTHON_FRONT_MEMBERSHIP_DETAIL_OWNER_TOKEN"
     )
+    memberships_index_owner_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_MEMBERSHIPS_INDEX_OWNER", "0"
+    )
+    if memberships_index_owner_mode not in {"0", "1"}:
+        raise ValueError("Membership index owner mode is invalid")
+    memberships_index_owner_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_MEMBERSHIPS_INDEX_OWNER_TOKEN"
+    )
     groups_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_GROUPS_OWNER", "0")
     if groups_owner_mode not in {"0", "1"}:
         raise ValueError("Groups owner mode is invalid")
@@ -2870,6 +2970,17 @@ def main() -> None:
         membership_detail_owner_token=(
             membership_detail_owner_token.encode("ascii")
             if membership_detail_owner_mode == "1" and membership_detail_owner_token
+            else None
+        ),
+        memberships_index_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_MEMBERSHIPS_INDEX_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_MEMBERSHIPS_INDEX_SQLITE_DB")
+            else None
+        ),
+        memberships_index_owner_mode=memberships_index_owner_mode == "1",
+        memberships_index_owner_token=(
+            memberships_index_owner_token.encode("ascii")
+            if memberships_index_owner_mode == "1" and memberships_index_owner_token
             else None
         ),
         groups_database=(
