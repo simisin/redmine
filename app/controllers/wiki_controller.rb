@@ -37,9 +37,13 @@ require 'digest'
 
 class WikiController < ApplicationController
   PYTHON_WIKI_INDEX_ROLE_BYTES = 16_384
+  PYTHON_WIKI_DETAIL_ROLE_BYTES = 16_384
+  PYTHON_WIKI_DETAIL_TEXT_BYTES = 16_384
 
   prepend_before_action :guard_python_wiki_index_builtins
   prepend_around_action :track_python_wiki_index_sql
+  prepend_before_action :guard_python_wiki_detail_builtins
+  prepend_around_action :track_python_wiki_detail_sql
   default_search_scope :wiki_pages
   before_action :find_wiki, :authorize
   before_action :find_existing_or_new_page, :only => [:show, :edit]
@@ -130,7 +134,9 @@ class WikiController < ApplicationController
 
     respond_to do |format|
       format.html
-      format.api
+      format.api do
+        return if python_wiki_detail_preflight?
+      end
     end
   end
 
@@ -562,6 +568,222 @@ class WikiController < ApplicationController
          'X-Redmine-Python-Wiki-Index-IDs' => ids_header,
          'X-Redmine-Python-Wiki-Index-Count' => ids.length.to_s,
          'X-Redmine-Python-Wiki-Index-Digest' => Digest::SHA256.hexdigest(digest_input)
+    true
+  rescue ArgumentError, EncodingError, TypeError, ActiveRecord::ActiveRecordError
+    false
+  end
+
+  def python_wiki_detail_marked?
+    action_name == 'show' && request.get? &&
+      request.path.match?(%r{\A/projects/(?![0-9]+/)[a-z0-9_-]{1,100}/wiki/[A-Z][A-Za-z0-9_-]{0,99}\.json\z}) &&
+      request.headers['X-Redmine-Python-Wiki-Detail-Preflight'].present?
+  end
+
+  def track_python_wiki_detail_sql
+    return yield unless python_wiki_detail_marked?
+
+    @python_wiki_detail_sql_wrote = false
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      @python_wiki_detail_sql_wrote = true unless /\ASELECT\b/i.match?(payload[:sql].to_s.lstrip)
+    end
+    begin
+      yield
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+  end
+
+  def guard_python_wiki_detail_builtins
+    return unless python_wiki_detail_marked?
+
+    anonymous = Principal.unscoped.where(type: 'AnonymousUser', lastname: 'Anonymous').
+      limit(2).pluck(:id, :status)
+    roles = Role.unscoped.where(builtin: Role::BUILTIN_ANONYMOUS).limit(2).pluck(:id)
+    groups = Principal.unscoped.where(type: 'GroupAnonymous').limit(2).pluck(:id)
+    return unless anonymous.length == 1 && anonymous.first.second == Principal::STATUS_ANONYMOUS &&
+                  roles.length == 1 && groups.length == 1
+
+    ids = [anonymous.first.first, roles.first, groups.first]
+    return unless ids.all? {|id| id.is_a?(Integer) && id.positive? && id <= 2**63 - 1}
+    return if Member.where(user_id: [ids.first, ids.third]).exists?
+
+    @python_wiki_detail_builtins = ids
+  end
+
+  def python_wiki_detail_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_WIKI_DETAIL_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Wiki-Detail-Preflight']
+    return false unless ENV['REDMINE_PYTHON_FRONT_WIKI_DETAIL_OWNER'] == '1'
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker.is_a?(String)
+    return false unless request.get? && request.format.json? && request.query_string.empty? &&
+                        request.content_length.to_i.zero? && params[:version].nil? &&
+                        request.path == "/projects/#{@project.identifier}/wiki/#{@page.title}.json" &&
+                        @project.identifier.match?(/\A(?![0-9]+\z)[a-z0-9_-]{1,100}\z/) &&
+                        @page.title.match?(/\A[A-Z][A-Za-z0-9_-]{0,99}\z/)
+    return false if request.authorization.present? || request.headers['Proxy-Authorization'].present? ||
+                    request.headers['Cookie'].present? || request.headers['X-Redmine-API-Key'].present? ||
+                    request.headers['X-Redmine-Switch-User'].present? ||
+                    request.headers['X-Auth-Request-User'].present? || request.headers['X-Remote-User'].present? ||
+                    request.headers['Forwarded'].present?
+
+    forwarded_headers = request.headers.env.keys.grep(/\AHTTP_X_FORWARDED_/)
+    return false if (forwarded_headers - %w[HTTP_X_FORWARDED_FOR HTTP_X_FORWARDED_HOST
+                                            HTTP_X_FORWARDED_PORT HTTP_X_FORWARDED_PROTO]).any?
+
+    unsupported = %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since If-Range Range X-Redmine-Nometa]
+    return false if unsupported.any? {|name| !request.headers[name].nil?}
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
+
+      begin
+        position = body.pos
+        begin
+          body.rewind
+          has_body = !body.read(1).to_s.empty?
+        ensure
+          body.seek(position)
+        end
+      rescue SystemCallError, IOError
+        return false
+      end
+      return false if has_body
+    end
+    return false unless @python_wiki_detail_builtins.is_a?(Array) &&
+                        @python_wiki_detail_builtins.length == 3 && @python_wiki_detail_sql_wrote == false
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+    return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+    return false unless ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero?
+    return false unless Setting.rest_api_enabled? && !Setting.login_required? &&
+                        Setting.user_format == :firstname_lastname
+    return false unless Redmine::PluginLoader.directories.empty? && Redmine::Plugin.registered_plugins.empty?
+    return false unless Redmine::Hook.hook_listeners(:controller_wiki_show_before_render).empty?
+
+    anonymous_id, role_id, group_id = @python_wiki_detail_builtins
+    anonymous = User.current
+    return false unless anonymous.instance_of?(AnonymousUser) && anonymous.id == anonymous_id &&
+                        anonymous.status == Principal::STATUS_ANONYMOUS &&
+                        anonymous.builtin_role.id == role_id
+
+    role = Role.find_by(id: role_id, builtin: Role::BUILTIN_ANONYMOUS)
+    return false unless role&.allowed_to?(:view_wiki_pages)
+    return false unless anonymous.allowed_to?(:view_wiki_pages, @project)
+    return false if Member.where(user_id: [anonymous_id, group_id]).exists?
+    return false unless @project.instance_of?(Project) && @project.id.is_a?(Integer) &&
+                        @project.id.positive? && @project.id <= 2**63 - 1 &&
+                        @project.active? && @project.is_public? && @project.parent_id.nil? &&
+                        @project.module_enabled?(:wiki)
+    return false unless @wiki.instance_of?(Wiki) && @wiki.id.is_a?(Integer) &&
+                        @wiki.id.positive? && @wiki.id <= 2**63 - 1 &&
+                        @wiki.project_id == @project.id
+    return false unless Wiki.where(project_id: @project.id).limit(2).pluck(:id) == [@wiki.id]
+    return false unless EnabledModule.where(project_id: @project.id, name: 'wiki').limit(2).count == 1
+    return false unless @page.instance_of?(WikiPage) && @page.persisted? &&
+                        @page.id.is_a?(Integer) && @page.id.positive? && @page.id <= 2**63 - 1 &&
+                        @page.wiki_id == @wiki.id && !@wiki.page_found_with_redirect? &&
+                        params[:id] == @page.title
+    return false unless WikiPage.where(wiki_id: @wiki.id).
+                        where('LOWER(title) = LOWER(?)', @page.title).limit(2).pluck(:id) == [@page.id]
+    return false unless @content.instance_of?(WikiContent) && @content.persisted? &&
+                        @content.id.is_a?(Integer) && @content.id.positive? &&
+                        @content.id <= 2**63 - 1 && @content.page_id == @page.id &&
+                        @page.content == @content &&
+                        WikiContent.where(page_id: @page.id).limit(2).pluck(:id) == [@content.id]
+
+    rendered_project = @page.project
+    return false unless rendered_project.instance_of?(Project) &&
+                        rendered_project.id == @project.id &&
+                        rendered_project.name == @project.name &&
+                        @page.project_id == @project.id
+
+    parent = @page.parent
+    if @page.parent_id
+      return false unless parent.instance_of?(WikiPage) && parent.id == @page.parent_id &&
+                          parent.wiki_id == @wiki.id && parent.id != @page.id &&
+                          WikiPage.where(id: parent.id, wiki_id: @wiki.id).limit(2).pluck(:title) == [parent.title]
+    else
+      return false unless parent.nil?
+    end
+
+    settings_rows = Setting.where(name: %w[rest_api_enabled login_required user_format]).pluck(:name, :value)
+    return false unless settings_rows.group_by(&:first).values.all? {|rows| rows.length == 1}
+
+    settings = settings_rows.to_h
+    return false unless settings['rest_api_enabled'] == '1' &&
+                        settings.fetch('login_required', '0') == '0' && !settings.key?('user_format')
+
+    size_sql = 'SELECT length(CAST(permissions AS BLOB)) FROM roles WHERE id = ?'
+    raw_permission_bytes = ActiveRecord::Base.connection.select_value(
+      ActiveRecord::Base.send(:sanitize_sql_array, [size_sql, role_id])
+    )
+    return false unless raw_permission_bytes.nil? ||
+                        raw_permission_bytes.is_a?(Integer) && raw_permission_bytes <= PYTHON_WIKI_DETAIL_ROLE_BYTES
+
+    raw_permissions = ActiveRecord::Base.connection.select_value(
+      ActiveRecord::Base.send(:sanitize_sql_array, ['SELECT permissions FROM roles WHERE id = ?', role_id])
+    )
+    return false unless raw_permissions.nil? || raw_permissions.is_a?(String) &&
+                        raw_permissions.valid_encoding? && raw_permissions.bytesize <= PYTHON_WIKI_DETAIL_ROLE_BYTES
+    return false unless role.permissions_before_type_cast == raw_permissions && role.allowed_to?(:view_wiki_pages)
+
+    strings = [@project.identifier, @project.name, @page.title, parent&.title, @content.comments]
+    return false unless strings.all? {|value| value.nil? || value.is_a?(String) && value.valid_encoding? && value.bytesize <= 4096}
+    return false unless @content.text.is_a?(String) && @content.text.valid_encoding? &&
+                        @content.text.bytesize <= PYTHON_WIKI_DETAIL_TEXT_BYTES &&
+                        @content.version.is_a?(Integer) && @content.version.positive? &&
+                        @content.version <= 2**63 - 1
+
+    author = @content.author_id.nil? ? nil : @content.author
+    author_id = author&.id
+    author_name = nil
+    if @content.author_id
+      return false unless author.instance_of?(User) && author_id == @content.author_id &&
+                          author_id.is_a?(Integer) && author_id.positive? && author_id <= 2**63 - 1
+
+      names = [author.firstname, author.lastname, author.name]
+      return false unless names.all? {|value| value.is_a?(String) && value.valid_encoding? && value.bytesize <= 4096}
+      return false unless author.name == "#{author.firstname} #{author.lastname}"
+      return false unless User.where(id: author_id, type: 'User').limit(2).pluck(:firstname, :lastname) ==
+                          [[author.firstname, author.lastname]]
+
+      author_name = author.name
+    end
+
+    dates = [@page.created_on, @content.updated_on]
+    return false unless dates.all? {|value| value.nil? || value.is_a?(Time) && value.usec.zero?}
+    return false if @python_wiki_detail_sql_wrote
+
+    values = ['wiki-detail-v1', anonymous_id, role_id, group_id, raw_permissions,
+              'rest_api_enabled=1', 'login_required=0', 'user_format=default',
+              @project.id, @project.identifier, @project.name, @project.status, 1,
+              @project.inherit_members? ? 1 : 0, @wiki.id, 'wiki_module=1',
+              @page.id, @page.wiki_id, @page.title, @page.parent_id, parent&.title,
+              dates.first&.utc&.iso8601, @content.id, @content.page_id, @content.text,
+              @content.version, @content.author_id, @content.comments,
+              dates.second&.utc&.iso8601, author_id, author&.firstname,
+              author&.lastname, author_name, 'anonymous_memberships=0',
+              'group_anonymous_memberships=0', 'wiki_show_hooks=0']
+    digest_input = values.map do |value|
+      case value
+      when Integer then "I#{value}:".b
+      when String
+        encoded = value.encode(Encoding::UTF_8).b
+        "S#{encoded.bytesize}:".b + encoded
+      when NilClass then 'N:'.b
+      end
+    end.join
+
+    head :no_content,
+         'X-Redmine-Python-Wiki-Detail-Preflight' => 'approved',
+         'X-Redmine-Python-Wiki-Detail-Project-ID' => @project.id.to_s,
+         'X-Redmine-Python-Wiki-Detail-Wiki-ID' => @wiki.id.to_s,
+         'X-Redmine-Python-Wiki-Detail-Page-ID' => @page.id.to_s,
+         'X-Redmine-Python-Wiki-Detail-Content-ID' => @content.id.to_s,
+         'X-Redmine-Python-Wiki-Detail-Author-ID' => (author_id || 0).to_s,
+         'X-Redmine-Python-Wiki-Detail-Digest' => Digest::SHA256.hexdigest(digest_input)
     true
   rescue ArgumentError, EncodingError, TypeError, ActiveRecord::ActiveRecordError
     false
