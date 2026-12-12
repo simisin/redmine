@@ -31,6 +31,10 @@ from python_front_controller import (
     QUERIES_INDEX_ANONYMOUS_ID_HEADER,
     QUERIES_INDEX_COUNT_HEADER,
     QUERIES_INDEX_DIGEST_HEADER,
+    USERS_DETAIL_PREFLIGHT_HEADER,
+    USERS_DETAIL_USER_ID_HEADER,
+    USERS_DETAIL_ANONYMOUS_ID_HEADER,
+    USERS_DETAIL_DIGEST_HEADER,
     PROJECT_PREFLIGHT_HEADER,
     DOCUMENTS_PREFLIGHT_HEADER,
     DOCUMENT_DETAIL_PREFLIGHT_HEADER,
@@ -4283,6 +4287,113 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 memberships_index_database=database, memberships_index_owner_mode=True,
                 memberships_index_owner_token=token,
             )
+
+    async def test_users_detail_owner_private_headers_and_fallbacks(self):
+        database = Path(self.directory.name) / "users-detail.sqlite3"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        token = b"synthetic-users-detail-owner-token-for-tests"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            users_detail_database=database, users_detail_owner_mode=True,
+            users_detail_owner_token=token,
+        )
+        digest = b"a" * 64
+        approval = [
+            (b"cache-control", b"no-cache"),
+            (USERS_DETAIL_PREFLIGHT_HEADER, b"approved"),
+            (USERS_DETAIL_USER_ID_HEADER, b"11"),
+            (USERS_DETAIL_ANONYMOUS_ID_HEADER, b"7"),
+            (USERS_DETAIL_DIGEST_HEADER, digest),
+        ]
+        fallback = (200, [(b"content-type", b"application/json; charset=utf-8")],
+                    [b'{"user":{"id":11}}'])
+        self.backend.scripted_responses = [(204, approval, [b""])]
+        with patch("python_front_controller.users_detail_json", return_value=b'{"user":{}}') as render:
+            output = await self.request(
+                front=front, method="GET", path=b"/users/11.json", query=b"",
+                chunks=[b""], headers=[(b"host", b"redmine.example.test"),
+                                        (USERS_DETAIL_PREFLIGHT_HEADER, b"forged")],
+            )
+        self.assertEqual(200, output[0]["status"])
+        owned_body = b'{"user":{}}'
+        self.assertEqual(owned_body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertIn(
+            (b"cache-control", b"max-age=0, private, must-revalidate"),
+            output[0]["headers"],
+        )
+        self.assertIn(
+            (b"etag", b'W/"' + hashlib.sha256(owned_body).hexdigest()[:32].encode() + b'"'),
+            output[0]["headers"],
+        )
+        self.assertEqual(1, front.users_detail_owned_responses)
+        self.assertIn((USERS_DETAIL_PREFLIGHT_HEADER, token), self.backend.requests[0]["headers"])
+        for name, _ in approval[1:]:
+            self.assertNotIn(name, [header for header, _ in output[0]["headers"]])
+        render.assert_called_once_with(
+            database, user_id=11, expected_anonymous_id=7,
+            expected_digest=digest.decode(),
+        )
+
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [fallback]
+        output = await self.request(
+            front=front, method="GET", path=b"/users/11.json", query=b"",
+            chunks=[b""],
+        )
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertIn((USERS_DETAIL_PREFLIGHT_HEADER, token),
+                      self.backend.requests[0]["headers"])
+        self.assertEqual(fallback[2][0], b"".join(
+            item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.users_detail_owned_responses)
+
+        for bad_approval in (
+            [*approval, (USERS_DETAIL_DIGEST_HEADER, digest)],
+            [(name, b"12" if name == USERS_DETAIL_USER_ID_HEADER else value)
+             for name, value in approval],
+            [(name, b"private" if name == b"cache-control" else value)
+             for name, value in approval],
+            [*approval, (b"etag", b'W/"synthetic"')],
+            [*approval, (b"last-modified", b"Tue, 01 Jan 2030 00:00:00 GMT")],
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(204, bad_approval, [b""]), fallback]
+            output = await self.request(
+                front=front, method="GET", path=b"/users/11.json", query=b"",
+                chunks=[b""],
+            )
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(fallback[2][0], b"".join(
+                item.get("body", b"") for item in output[1:]))
+
+        for path, query, headers in (
+            (b"/users/11.json", b"include=memberships", []),
+            (b"/users/11.json", b"", [(b"authorization", b"Bearer synthetic")]),
+            (b"/users/11.json", b"", [(b"cookie", b"session=synthetic")]),
+            (b"/users/11.json", b"", [(b"if-none-match", b"old")]),
+            (b"/users/011.json", b"", []),
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [fallback]
+            await self.request(front=front, method="GET", path=path, query=query,
+                               chunks=[b""], headers=[(b"host", b"redmine.example.test"),
+                                                      *headers])
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertNotIn(USERS_DETAIL_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[0]["headers"]])
 
     def prepare_groups_route(self):
         database_path = Path(self.directory.name) / "groups.sqlite3"
