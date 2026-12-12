@@ -145,7 +145,11 @@ class ApplicationController < ActionController::Base
   end
 
   def session_expiration
-    if session[:user_id] && Rails.application.config.redmine_verify_sessions != false
+    verify_administrator_session = Rails.application.config.redmine_verify_sessions == false &&
+      session[:user_id] && User.active.where(
+      id: session[:user_id], login: 'admin', admin: true, auth_source_id: nil
+    ).exists?
+    if session[:user_id] && (Rails.application.config.redmine_verify_sessions != false || verify_administrator_session)
       if session_expired? && !try_to_autologin
         set_localization(User.active.find_by_id(session[:user_id]))
         self.logged_user = nil
@@ -234,6 +238,11 @@ class ApplicationController < ActionController::Base
           return
         end
       end
+      if user && user[:admin] && user.login == 'admin' && user.auth_source_id.nil? &&
+         user.must_change_password?
+        render_error :message => 'You must change your password', :status => 403
+        return
+      end
       # Switch user if requested by an admin user
       if user && user.admin? && (username = api_switch_user_from_request)
         su = User.find_by_login(username)
@@ -244,6 +253,11 @@ class ApplicationController < ActionController::Base
           render_error :message => 'Invalid X-Redmine-Switch-User header', :status => 412
         end
       end
+    end
+    if user && params[:format] == 'atom' && user[:admin] && user.login == 'admin' &&
+       user.auth_source_id.nil? && user.must_change_password?
+      render_error :message => 'You must change your password', :status => 403
+      return
     end
     # store current ip address in user object ephemerally
     user.remote_ip = request.remote_ip if user
@@ -297,7 +311,8 @@ class ApplicationController < ActionController::Base
   end
 
   def check_password_change
-    if session[:pwd]
+    if session[:pwd] || (User.current.admin? && User.current.login == 'admin' &&
+                         User.current.auth_source_id.nil? && User.current.must_change_password?)
       if User.current.must_change_password?
         flash[:error] = l(:error_password_expired)
         redirect_to my_password_path

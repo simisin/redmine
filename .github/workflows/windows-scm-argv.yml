@@ -61,3 +61,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Windows Git repository tests failed' }
           bundle exec rails test test/unit/git_host_connection_test.rb -n '/test_windows_/'
           if ($LASTEXITCODE -ne 0) { throw 'Windows Git host connection tests failed' }
+
+      - name: Verify administrator bootstrap input and session controls
+        env:
+          RAILS_ENV: test
+        shell: pwsh
+        run: |
+          ruby -rio/console -e "abort 'Hidden input is unavailable' unless IO.method_defined?(:noecho)"
+          if ($LASTEXITCODE -ne 0) { throw 'Hidden terminal input is unavailable' }
+          bundle exec rails test test/unit/lib/redmine/initial_admin_bootstrap_test.rb test/integration/admin_bootstrap_security_test.rb
+          if ($LASTEXITCODE -ne 0) { throw 'Administrator bootstrap tests failed' }

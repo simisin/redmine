@@ -387,6 +387,22 @@ module Redmine
   end
 
   class ControllerTest < ActionController::TestCase
+    def process(action, **options)
+      supplied_session = options[:session] || {}
+      user_id = supplied_session[:user_id] || supplied_session['user_id'] ||
+        @request&.session&.[](:user_id) || @request&.session&.[]('user_id')
+      token_supplied = supplied_session.key?(:tk) || supplied_session.key?('tk') ||
+        @request&.session&.key?(:tk) || @request&.session&.key?('tk')
+      if Rails.application.config.redmine_verify_sessions == false && user_id && !token_supplied
+        administrator = User.active.find_by(id: user_id, login: 'admin', admin: true, auth_source_id: nil)
+        if administrator
+          # Controller tests inject a user ID; a real login also creates a session token.
+          options[:session] = supplied_session.merge(tk: administrator.generate_session_token)
+        end
+      end
+      super(action, **options)
+    end
+
     # Returns the issues that are displayed in the list in the same order
     def issues_in_list
       ids = css_select('tr.issue td.id').map {|e| e.text.to_i}
