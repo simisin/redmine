@@ -23,6 +23,10 @@ from websockets.exceptions import ConnectionClosed
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from python_front_controller import (
+    MEMBERSHIPS_INDEX_PREFLIGHT_HEADER,
+    MEMBERSHIPS_INDEX_PROJECT_ID_HEADER,
+    MEMBERSHIPS_INDEX_ADMIN_ID_HEADER,
+    MEMBERSHIPS_INDEX_DIGEST_HEADER,
     PROJECT_PREFLIGHT_HEADER,
     DOCUMENTS_PREFLIGHT_HEADER,
     DOCUMENT_DETAIL_PREFLIGHT_HEADER,
@@ -119,6 +123,10 @@ from python_time_entry_detail_route import (
 from python_membership_detail_route import (
     _digest as _membership_detail_digest,
     membership_detail_json,
+)
+from python_memberships_index_route import (
+    _digest as _memberships_index_digest,
+    memberships_index_json,
 )
 from python_trackers_route import CORE_FIELDS, trackers_json, trackers_json_with_oracle
 
@@ -3948,6 +3956,189 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     membership_detail_database=database,
                     membership_detail_owner_mode=True,
                     membership_detail_owner_token=token,
+                )
+
+    def prepare_memberships_index_owner(self):
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        database = Path(self.directory.name) / "memberships-index.sqlite3"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.executescript("""
+                CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT);
+                CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER,
+                    admin INTEGER, firstname TEXT, lastname TEXT);
+                CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT,
+                    status INTEGER, is_public INTEGER);
+                CREATE TABLE members (id INTEGER PRIMARY KEY, project_id INTEGER, user_id INTEGER);
+                CREATE TABLE roles (id INTEGER PRIMARY KEY, builtin INTEGER, name TEXT);
+                CREATE TABLE member_roles (id INTEGER PRIMARY KEY, member_id INTEGER,
+                    role_id INTEGER, inherited_from INTEGER);
+                INSERT INTO settings VALUES (1, 'rest_api_enabled', '1');
+                INSERT INTO settings VALUES (2, 'user_format', 'firstname_lastname');
+                INSERT INTO users VALUES (7, 'User', 1, 1, 'Redmine', 'Admin');
+                INSERT INTO users VALUES (8, 'User', 1, 0, 'A', 'Tester');
+                INSERT INTO projects VALUES (1, 'Project', 1, 1);
+                INSERT INTO members VALUES (2, 1, 8);
+                INSERT INTO roles VALUES (9, 0, 'Developer');
+                INSERT INTO member_roles VALUES (10, 2, 9, NULL);
+            """)
+        digest = _memberships_index_digest((
+            "memberships-index-v1", 1, "Project", 1, 1, 7, 1, 1,
+            "firstname_lastname", 1, 0, 25, 1,
+            2, 8, "A", "Tester", 1, 10, 9, "Developer", 0,
+        ))
+        token = b"synthetic-memberships-index-token-for-tests"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            memberships_index_database=database, memberships_index_owner_mode=True,
+            memberships_index_owner_token=token,
+        )
+        approval = [
+            (MEMBERSHIPS_INDEX_PREFLIGHT_HEADER, b"approved"),
+            (MEMBERSHIPS_INDEX_PROJECT_ID_HEADER, b"1"),
+            (MEMBERSHIPS_INDEX_ADMIN_ID_HEADER, b"7"),
+            (MEMBERSHIPS_INDEX_DIGEST_HEADER, digest.encode()),
+        ]
+        return database, token, front, approval
+
+    async def test_memberships_index_owner_renders_and_hides_headers(self):
+        database, token, front, approval = self.prepare_memberships_index_owner()
+        self.backend.response_status = 204
+        self.backend.response_headers = approval
+        self.backend.response_chunks = [b""]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/1/memberships.json",
+            query=b"", chunks=[b""],
+            headers=[(b"host", b"redmine.example.test"),
+                     (MEMBERSHIPS_INDEX_PREFLIGHT_HEADER, b"forged")],
+        )
+        expected = memberships_index_json(
+            database, 1, expected_admin_id=7, expected_digest=approval[-1][1].decode(),
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.memberships_index_owned_responses)
+        self.assertIn(
+            (b"content-type", b"application/json; charset=utf-8"),
+            output[0]["headers"],
+        )
+        self.assertIn((MEMBERSHIPS_INDEX_PREFLIGHT_HEADER, token), self.backend.requests[0]["headers"])
+        for name, _ in approval:
+            self.assertNotIn(name, [header for header, _ in output[0]["headers"]])
+
+    async def test_memberships_index_owner_falls_back_for_drift_and_unsupported_requests(self):
+        database, token, front, approval = self.prepare_memberships_index_owner()
+        fallback = (200, [(b"content-type", b"application/json")], [b'{"memberships":[]}'])
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("UPDATE roles SET name = 'Changed' WHERE id = 9")
+        self.backend.scripted_responses = [(204, approval, [b""]), fallback]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/1/memberships.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(b'{"memberships":[]}', b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("UPDATE roles SET name = 'Developer' WHERE id = 9")
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [(204, approval, [b""]), fallback]
+        with patch("python_front_controller.memberships_index_json", side_effect=TimeoutError):
+            await self.request(
+                front=front, method="GET", path=b"/projects/1/memberships.json",
+                query=b"", chunks=[b""],
+            )
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(0, front.memberships_index_owned_responses)
+        for bad in (
+            [*approval, (MEMBERSHIPS_INDEX_PROJECT_ID_HEADER, b"1")],
+            [(name, b"01" if name == MEMBERSHIPS_INDEX_PROJECT_ID_HEADER else value)
+             for name, value in approval],
+            [(name, b"3" if name == MEMBERSHIPS_INDEX_PROJECT_ID_HEADER else value)
+             for name, value in approval],
+            [(name, b"F" * 64 if name == MEMBERSHIPS_INDEX_DIGEST_HEADER else value)
+             for name, value in approval],
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(204, bad, [b""]), fallback]
+            await self.request(
+                front=front, method="GET", path=b"/projects/1/memberships.json",
+                query=b"", chunks=[b""],
+            )
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(0, front.memberships_index_owned_responses)
+        for method, path, decoded, query, chunks in (
+            ("GET", b"/projects/01/memberships.json", None, b"", [b""]),
+            ("GET", b"/projects/9223372036854775808/memberships.json", None, b"", [b""]),
+            ("GET", b"/projects/%31/memberships.json", None, b"", [b""]),
+            ("GET", b"/projects/1/memberships.json", "/projects/2/memberships.json", b"", [b""]),
+            ("GET", b"/projects/1/memberships.json", None, b"limit=1", [b""]),
+            ("GET", b"/projects/1/memberships.json", None, b"offset=1", [b""]),
+            ("GET", b"/projects/1/memberships.json", None, b"page=2", [b""]),
+            ("POST", b"/projects/1/memberships.json", None, b"", [b""]),
+            ("GET", b"/projects/1/memberships.json", None, b"", [b"body"]),
+        ):
+            self.backend.requests.clear()
+            await self.request(
+                front=front, method=method, path=path, decoded_path=decoded,
+                query=query, chunks=chunks,
+            )
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertNotIn(MEMBERSHIPS_INDEX_PREFLIGHT_HEADER, [
+                name for name, _ in self.backend.requests[0]["headers"]
+            ])
+        for name, value in (
+            (b"range", b"bytes=0-1"),
+            (b"if-none-match", b'"old"'),
+            (b"x-redmine-nometa", b"1"),
+        ):
+            self.backend.requests.clear()
+            await self.request(
+                front=front, method="GET", path=b"/projects/1/memberships.json",
+                query=b"", chunks=[b""],
+                headers=[(b"host", b"redmine.example.test"), (name, value)],
+            )
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertNotIn(MEMBERSHIPS_INDEX_PREFLIGHT_HEADER, [
+                header for header, _ in self.backend.requests[0]["headers"]
+            ])
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [fallback]
+        await self.request(
+            front=front, method="GET", path=b"/projects/1/memberships.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertEqual(0, front.memberships_index_owned_responses)
+        with self.assertRaisesRegex(ValueError, "tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                memberships_index_database=database, memberships_index_owner_mode=True,
+                memberships_index_owner_token=token,
+                membership_detail_database=database, membership_detail_owner_mode=True,
+                membership_detail_owner_token=token,
+            )
+        with self.assertRaisesRegex(ValueError, "database is invalid"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                memberships_index_database=database.with_name("missing.sqlite3"),
+                memberships_index_owner_mode=True, memberships_index_owner_token=token,
+            )
+        with patch.dict(os.environ, {"TZ": "Asia/Tokyo"}):
+            with self.assertRaisesRegex(ValueError, "timezone must be UTC"):
+                PythonFrontController(
+                    puma_socket=self.socket_path, public_host="redmine.example.test",
+                    memberships_index_database=database, memberships_index_owner_mode=True,
+                    memberships_index_owner_token=token,
                 )
 
     def prepare_groups_route(self):
