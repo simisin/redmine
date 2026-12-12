@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import argparse
 import fcntl
 import json
 import math
@@ -41,6 +42,7 @@ FAIL_CODES = frozenset({
 })
 STATUSES = frozenset({"completed", "pending", "failed", "skipped"})
 PROVIDERS = frozenset({"github", "gitlab", "bitbucket", "azure_devops"})
+TARGET_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
 
 
 class SyncError(Exception):
@@ -382,7 +384,7 @@ class Bridge:
     def call(
         self, command: str, *args: int | str, deadline: float | None = None
     ) -> dict[str, object]:
-        if command not in {"list", "import", "satisfy", "reconcile", "fail", "inspect"}:
+        if command not in {"list", "import", "satisfy", "reconcile", "fail", "inspect", "target"}:
             raise SyncError("bridge_failed")
         if command == "list":
             if len(args) != 2 or any(type(arg) is not int or not 0 <= arg <= MAX_ID for arg in args):
@@ -407,6 +409,11 @@ class Bridge:
                 type(arg) is not int or not 0 < arg <= MAX_ID for arg in args
             ):
                 raise SyncError("bridge_failed")
+        elif command == "target":
+            if len(args) != 3 or any(
+                type(arg) is not int or not 0 < arg <= MAX_ID for arg in args
+            ):
+                raise SyncError("bridge_failed")
         elif len(args) != 1 or type(args[0]) is not int or not 0 < args[0] <= MAX_ID:
             raise SyncError("bridge_failed")
 
@@ -423,6 +430,8 @@ class Bridge:
             _validate_page(payload, args[0], args[1])
         elif command == "inspect":
             _validate_inspection(payload, args[0], args[1])
+        elif command == "target":
+            _validate_target(payload, args[0], args[1], args[2])
         elif payload.get("status") not in STATUSES:
             raise SyncError("bridge_failed")
         return payload
@@ -457,6 +466,44 @@ def _validate_inspection(
             type(cursor) is not int or not 0 < cursor <= MAX_ID
         ))
         or type(payload["work_present"]) is not bool
+    ):
+        raise SyncError("bridge_failed")
+
+
+def _validate_target(
+    payload: dict[str, object], connection_id: int, repository_id: int, delivery_id: int
+) -> None:
+    if set(payload) != {
+        "status", "connection_id", "repository_id", "delivery_id", "provider",
+        "ref", "before", "after", "checkpoint_ref", "checkpoint_sha",
+        "identity", "observed_at", "authoritative",
+    }:
+        raise SyncError("bridge_failed")
+    ref = payload["ref"]
+    before = payload["before"]
+    after = payload["after"]
+    checkpoint_ref = payload["checkpoint_ref"]
+    checkpoint_sha = payload["checkpoint_sha"]
+    provider = payload["provider"]
+    if (
+        payload["status"] != "ready"
+        or type(payload["connection_id"]) is not int or payload["connection_id"] != connection_id
+        or type(payload["repository_id"]) is not int or payload["repository_id"] != repository_id
+        or type(payload["delivery_id"]) is not int or payload["delivery_id"] != delivery_id
+        or not isinstance(provider, str) or provider not in PROVIDERS
+        or not isinstance(ref, str) or not REF.fullmatch(ref)
+        or len(ref.encode("utf-8")) > 255
+        or not isinstance(after, str) or not SHA.fullmatch(after) or after == "0" * 40
+        or not ((provider == "github" and before is None) or
+                (provider != "github" and isinstance(before, str) and SHA.fullmatch(before)))
+        or not ((checkpoint_ref is None and checkpoint_sha is None) or
+                (isinstance(checkpoint_ref, str) and checkpoint_ref == ref
+                 and isinstance(checkpoint_sha, str) and SHA.fullmatch(checkpoint_sha)))
+        or not isinstance(payload["identity"], str)
+        or not re.fullmatch(r"[0-9a-f]{64}", payload["identity"])
+        or not isinstance(payload["observed_at"], str)
+        or not TARGET_TIME.fullmatch(payload["observed_at"])
+        or payload["authoritative"] is not False
     ):
         raise SyncError("bridge_failed")
 
@@ -747,12 +794,53 @@ class Worker:
             "reconciled": self.reconciled, "errors": self.errors,
         }
 
+    def run_target(self, connection_id: int, repository_id: int, delivery_id: int) -> dict[str, int]:
+        target = self.bridge.call("target", connection_id, repository_id, delivery_id)
+        _validate_target(target, connection_id, repository_id, delivery_id)
+        self._pending({
+            "id": delivery_id,
+            "connection_id": connection_id,
+            "repository_id": repository_id,
+            "provider": target["provider"],
+            "ref": target["ref"],
+            "before": target["before"],
+            "after": target["after"],
+            "checkpoint_ref": target["checkpoint_ref"],
+            "checkpoint_sha": target["checkpoint_sha"],
+        })
+        return {
+            "completed": self.completed, "retrying": self.retrying,
+            "failed": self.failed, "reconciled": 0, "errors": self.errors,
+        }
+
+
+def _cli_id(value: str) -> int:
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", value) or int(value) > MAX_ID:
+        raise SyncError("target_invalid")
+    return int(value)
+
 
 def main() -> int:
     def terminate(signum: int, _frame: object) -> None:
         raise SystemExit(128 + signum)
 
     signal.signal(signal.SIGTERM, terminate)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--connection-id")
+    parser.add_argument("--repository-id")
+    parser.add_argument("--delivery-id")
+    args = parser.parse_args()
+    raw_target = (args.connection_id, args.repository_id, args.delivery_id)
+    try:
+        if any(value is not None for value in raw_target):
+            if any(value is None for value in raw_target):
+                raise SyncError("target_invalid")
+            target = tuple(_cli_id(value) for value in raw_target)
+        else:
+            target = None
+    except SyncError as exc:
+        print(f"Git sync worker failed: {exc.code}", file=sys.stderr)
+        return 2
     registry_name = os.environ.get("REDMINE_GIT_SYNC_REGISTRY", "")
     root_name = os.environ.get("REDMINE_GIT_SYNC_MIRROR_ROOT", "")
     if not registry_name or not root_name:
@@ -763,7 +851,8 @@ def main() -> int:
         mapping = read_registry(registry_path)
         mirrors = MirrorRoot(Path(root_name))
         with single_worker_lock(registry_path):
-            summary = Worker(mapping, mirrors, Bridge(), LocalGit()).run()
+            worker = Worker(mapping, mirrors, Bridge(), LocalGit())
+            summary = worker.run() if target is None else worker.run_target(*target)
     except WorkerBusy:
         print("Git sync worker is already running", file=sys.stderr)
         return 75

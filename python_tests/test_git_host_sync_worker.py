@@ -433,6 +433,101 @@ class GitHostSyncWorkerTest(unittest.TestCase):
             with self.assertRaisesRegex(worker.SyncError, "bridge_failed"):
                 worker.Bridge().call("list", 0, 0)
 
+    def test_target_bridge_requires_exact_non_authoritative_schema(self):
+        payload = {
+            "status": "ready", "connection_id": 3, "repository_id": 2,
+            "delivery_id": 7, "provider": "github", "ref": "refs/heads/main",
+            "before": None, "after": "b" * 40, "checkpoint_ref": None,
+            "checkpoint_sha": None, "identity": "a" * 64,
+            "observed_at": "2026-12-12T00:00:00Z", "authoritative": False,
+        }
+        bridge = worker.Bridge()
+        with mock.patch.object(worker, "run_bounded", return_value=(0, json.dumps(payload).encode() + b"\n")) as run:
+            self.assertEqual(payload, bridge.call("target", 3, 2, 7))
+            self.assertEqual(["target", "3", "2", "7"], run.call_args.args[0][-4:])
+        for bad in (0, -1, worker.MAX_ID + 1, True, "7", 1.0):
+            with self.subTest(bad=bad), self.assertRaisesRegex(worker.SyncError, "bridge_failed"):
+                bridge.call("target", 3, 2, bad)
+        for change in (
+            {"status": "completed"}, {"connection_id": 4},
+            {"repository_id": 4}, {"delivery_id": 8},
+            {"provider": "unknown"}, {"provider": []}, {"after": "0" * 40},
+            {"before": "a" * 40}, {"checkpoint_ref": "refs/heads/other"},
+            {"identity": "not-a-digest"}, {"observed_at": "invalid"},
+            {"authoritative": True}, {"remote_url": "https://example.invalid/secret"},
+        ):
+            with self.subTest(change=change):
+                invalid = {**payload, **change}
+                with mock.patch.object(worker, "run_bounded", return_value=(0, json.dumps(invalid).encode() + b"\n")):
+                    with self.assertRaisesRegex(worker.SyncError, "bridge_failed"):
+                        bridge.call("target", 3, 2, 7)
+
+    def test_targeted_worker_processes_only_selected_delivery_for_each_provider(self):
+        mirror, _, previous, current = self.make_mirror()
+
+        class FakeBridge:
+            def __init__(self, provider):
+                self.calls = []
+                self.provider = provider
+
+            def call(self, command, *args):
+                self.calls.append((command, *args))
+                if command == "target" and args == (3, 2, 7):
+                    return {
+                        "status": "ready", "connection_id": 3,
+                        "repository_id": 2, "delivery_id": 7,
+                        "provider": self.provider, "ref": "refs/heads/main",
+                        "before": None if self.provider == "github" else previous,
+                        "after": current, "checkpoint_ref": "refs/heads/main",
+                        "checkpoint_sha": previous, "identity": "a" * 64,
+                        "observed_at": "2026-12-12T00:00:00Z", "authoritative": False,
+                    }
+                if command == "import" and args == (7, previous):
+                    return {"status": "completed"}
+                raise AssertionError("Targeted mode must not touch another delivery")
+
+        class FakeMirrors:
+            def validate(self, path):
+                return path
+
+        for provider in ("github", "gitlab", "bitbucket", "azure_devops"):
+            with self.subTest(provider=provider):
+                bridge = FakeBridge(provider)
+                instance = worker.Worker({2: mirror}, FakeMirrors(), bridge, worker.LocalGit())
+                self.assertEqual(
+                    {"completed": 1, "retrying": 0, "failed": 0,
+                     "reconciled": 0, "errors": 0},
+                    instance.run_target(3, 2, 7),
+                )
+                self.assertEqual([("target", 3, 2, 7), ("import", 7, previous)], bridge.calls)
+
+    def test_targeted_worker_refuses_stale_target_without_other_delivery_effects(self):
+        class FakeBridge:
+            def __init__(self):
+                self.calls = []
+
+            def call(self, command, *args):
+                self.calls.append((command, *args))
+                raise worker.SyncError("bridge_failed")
+
+        bridge = FakeBridge()
+        instance = worker.Worker({}, object(), bridge, object())
+        with self.assertRaisesRegex(worker.SyncError, "bridge_failed"):
+            instance.run_target(3, 2, 7)
+        self.assertEqual([("target", 3, 2, 7)], bridge.calls)
+        self.assertEqual((0, 0, 0), (instance.completed, instance.retrying, instance.failed))
+
+    def test_targeted_cli_requires_three_canonical_ids(self):
+        for values in (
+            ["--delivery-id", "7"],
+            ["--connection-id", "03", "--repository-id", "2", "--delivery-id", "7"],
+            ["--connection-id", "3", "--repository-id", "2", "--delivery-id", "0"],
+        ):
+            with self.subTest(values=values), mock.patch.object(sys, "argv", ["worker", *values]):
+                with mock.patch("builtins.print") as output:
+                    self.assertEqual(2, worker.main())
+                    self.assertIn("target_invalid", str(output.call_args_list))
+
     def test_worker_pages_retries_without_unsigned_reconciliation(self):
         pending = [
             {"id": index, "connection_id": 3, "repository_id": 2,
