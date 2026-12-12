@@ -77,6 +77,11 @@ from python_front_controller import (
     VERSION_DETAIL_PROJECT_ID_HEADER,
     VERSION_DETAIL_ADMIN_ID_HEADER,
     VERSION_DETAIL_DIGEST_HEADER,
+    TIME_ENTRY_DETAIL_PREFLIGHT_HEADER,
+    TIME_ENTRY_DETAIL_ENTRY_ID_HEADER,
+    TIME_ENTRY_DETAIL_PROJECT_ID_HEADER,
+    TIME_ENTRY_DETAIL_ADMIN_ID_HEADER,
+    TIME_ENTRY_DETAIL_DIGEST_HEADER,
     TRACKERS_PREFLIGHT_HEADER,
     ProxyLimits,
     ProxyUpstreamError,
@@ -102,6 +107,10 @@ from python_issue_status_route import issue_status_json, issue_status_json_with_
 from python_project_route import project_json, project_json_with_oracle, project_owned_json
 from python_roles_route import _role_detail_digest, role_detail_json, roles_json
 from python_versions_route import _digest as _versions_digest, version_detail_json, versions_json
+from python_time_entry_detail_route import (
+    _digest as _time_entry_detail_digest,
+    time_entry_detail_json,
+)
 from python_trackers_route import CORE_FIELDS, trackers_json, trackers_json_with_oracle
 
 
@@ -3586,6 +3595,173 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             PythonFrontController(
                 puma_socket=self.socket_path, public_host="redmine.example.test",
                 versions_database=database, versions_owner_mode=True, versions_owner_token=token,
+                version_detail_database=database, version_detail_owner_mode=True,
+                version_detail_owner_token=token,
+            )
+
+    def prepare_time_entry_detail_owner(self):
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        database = Path(self.directory.name) / "time-entry-detail.sqlite3"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.executescript("""
+                CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT);
+                CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER,
+                    admin INTEGER, firstname TEXT, lastname TEXT);
+                CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT,
+                    status INTEGER, is_public INTEGER);
+                CREATE TABLE enabled_modules (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT);
+                CREATE TABLE custom_fields (id INTEGER PRIMARY KEY, type TEXT);
+                CREATE TABLE custom_values (id INTEGER PRIMARY KEY, customized_type TEXT,
+                    customized_id INTEGER);
+                CREATE TABLE issues (id INTEGER PRIMARY KEY, project_id INTEGER);
+                CREATE TABLE enumerations (id INTEGER PRIMARY KEY, type TEXT, name TEXT,
+                    active INTEGER, project_id INTEGER);
+                CREATE TABLE time_entries (id INTEGER PRIMARY KEY, project_id INTEGER,
+                    issue_id INTEGER, user_id INTEGER, activity_id INTEGER, hours REAL,
+                    comments TEXT, spent_on TEXT, created_on TEXT, updated_on TEXT);
+                INSERT INTO settings VALUES (1, 'rest_api_enabled', '1');
+                INSERT INTO settings VALUES (2, 'user_format', 'firstname_lastname');
+                INSERT INTO users VALUES (7, 'User', 1, 1, 'Redmine', 'Admin');
+                INSERT INTO users VALUES (8, 'User', 1, 0, 'A', 'Tester');
+                INSERT INTO projects VALUES (1, 'Project', 1, 1);
+                INSERT INTO enabled_modules VALUES (4, 1, 'time_tracking');
+                INSERT INTO enabled_modules VALUES (5, 1, 'issue_tracking');
+                INSERT INTO issues VALUES (9, 1);
+                INSERT INTO enumerations VALUES (10, 'TimeEntryActivity', 'Design', 1, NULL);
+                INSERT INTO time_entries VALUES (2, 1, 9, 8, 10, 7.65, 'Initial',
+                    '2026-12-11', '2026-12-11 00:00:00', '2026-12-11 01:00:00');
+            """)
+        digest = _time_entry_detail_digest((
+            2, 1, "Project", 1, 1, 4, 5, 9, 8, "A", "Tester",
+            10, "Design", 7, 459, 765, "Initial", "2026-12-11",
+            "2026-12-11T00:00:00Z", "2026-12-11T01:00:00Z",
+            "firstname_lastname",
+        ))
+        token = b"synthetic-time-entry-detail-token-for-tests"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            time_entry_detail_database=database, time_entry_detail_owner_mode=True,
+            time_entry_detail_owner_token=token,
+        )
+        approval = [
+            (TIME_ENTRY_DETAIL_PREFLIGHT_HEADER, b"approved"),
+            (TIME_ENTRY_DETAIL_ENTRY_ID_HEADER, b"2"),
+            (TIME_ENTRY_DETAIL_PROJECT_ID_HEADER, b"1"),
+            (TIME_ENTRY_DETAIL_ADMIN_ID_HEADER, b"7"),
+            (TIME_ENTRY_DETAIL_DIGEST_HEADER, digest.encode()),
+        ]
+        return database, token, front, approval
+
+    async def test_time_entry_detail_owner_renders_snapshot_and_hides_headers(self):
+        database, token, front, approval = self.prepare_time_entry_detail_owner()
+        self.backend.response_status = 204
+        self.backend.response_headers = approval
+        self.backend.response_chunks = [b""]
+        output = await self.request(
+            front=front, method="GET", path=b"/time_entries/2.json",
+            query=b"", chunks=[b""],
+            headers=[(b"host", b"redmine.example.test"),
+                     (TIME_ENTRY_DETAIL_PREFLIGHT_HEADER, b"forged")],
+        )
+        expected = time_entry_detail_json(
+            database, 2, expected_project_id=1, expected_admin_id=7,
+            expected_digest=approval[-1][1].decode(),
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.time_entry_detail_owned_responses)
+        self.assertIn((TIME_ENTRY_DETAIL_PREFLIGHT_HEADER, token), self.backend.requests[0]["headers"])
+        for name, _ in approval:
+            self.assertNotIn(name, [header for header, _ in output[0]["headers"]])
+
+    async def test_time_entry_detail_owner_falls_back_on_race_bad_approval_and_plugin(self):
+        database, token, front, approval = self.prepare_time_entry_detail_owner()
+        fallback = (200, [(b"content-type", b"application/json")], [b'{"time_entry":{}}'])
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("UPDATE time_entries SET comments = 'Changed' WHERE id = 2")
+        self.backend.scripted_responses = [(204, approval, [b""]), fallback]
+        output = await self.request(
+            front=front, method="GET", path=b"/time_entries/2.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(b'{"time_entry":{}}', b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("UPDATE time_entries SET comments = 'Initial' WHERE id = 2")
+        for bad in (
+            [*approval, (TIME_ENTRY_DETAIL_PROJECT_ID_HEADER, b"1")],
+            [(name, b"02" if name == TIME_ENTRY_DETAIL_ENTRY_ID_HEADER else value)
+             for name, value in approval],
+            [(name, b"3" if name == TIME_ENTRY_DETAIL_ENTRY_ID_HEADER else value)
+             for name, value in approval],
+            [(name, b"F" * 64 if name == TIME_ENTRY_DETAIL_DIGEST_HEADER else value)
+             for name, value in approval],
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(204, bad, [b""]), fallback]
+            await self.request(
+                front=front, method="GET", path=b"/time_entries/2.json",
+                query=b"", chunks=[b""],
+            )
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(0, front.time_entry_detail_owned_responses)
+        for method, path, decoded, query, chunks in (
+            ("GET", b"/time_entries/02.json", None, b"", [b""]),
+            ("GET", b"/time_entries/9223372036854775808.json", None, b"", [b""]),
+            ("GET", b"/time_entries/%32.json", None, b"", [b""]),
+            ("GET", b"/time_entries/2.json", "/time_entries/3.json", b"", [b""]),
+            ("GET", b"/time_entries/2.json", None, b"include=issue", [b""]),
+            ("POST", b"/time_entries/2.json", None, b"", [b""]),
+            ("GET", b"/time_entries/2.json", None, b"", [b"body"]),
+        ):
+            self.backend.requests.clear()
+            await self.request(
+                front=front, method=method, path=path, decoded_path=decoded,
+                query=query, chunks=chunks,
+            )
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertNotIn(TIME_ENTRY_DETAIL_PREFLIGHT_HEADER, [
+                name for name, _ in self.backend.requests[0]["headers"]
+            ])
+        for name, value in (
+            (b"range", b"bytes=0-1"),
+            (b"if-none-match", b'"old"'),
+            (b"x-redmine-nometa", b"1"),
+        ):
+            self.backend.requests.clear()
+            await self.request(
+                front=front, method="GET", path=b"/time_entries/2.json",
+                query=b"", chunks=[b""],
+                headers=[(b"host", b"redmine.example.test"), (name, value)],
+            )
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertNotIn(TIME_ENTRY_DETAIL_PREFLIGHT_HEADER, [
+                header for header, _ in self.backend.requests[0]["headers"]
+            ])
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [fallback]
+        await self.request(
+            front=front, method="GET", path=b"/time_entries/2.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertEqual(0, front.time_entry_detail_owned_responses)
+        with self.assertRaisesRegex(ValueError, "tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                time_entry_detail_database=database, time_entry_detail_owner_mode=True,
+                time_entry_detail_owner_token=token,
                 version_detail_database=database, version_detail_owner_mode=True,
                 version_detail_owner_token=token,
             )
