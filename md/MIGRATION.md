@@ -15,6 +15,8 @@ The final architecture has a Python ASGI application as the public core. A priva
 | Plugins | Install each pinned plugin unchanged; verify migrations, routes, views, hooks, writes, permission checks, and combined behavior. A smoke test alone is insufficient. |
 | Release | Pass source and dependency scans, authorization tests, performance and rollback drills, differential tests, CI, PR review, and verification on `main`. |
 
+Python dependency audit rule: keep `requirements-python-front-controller.txt` recursively including `requirements-git-host-ingress.txt`, and run a strict CI audit of the resolved direct and transitive dependencies. For an advisory, identify the affected package and fixed version, make a separately reviewed scoped pin update, and rerun the audit. Do not suppress a known advisory to make CI pass.
+
 Gantt query control rule: keep each collapsible Filters and Options legend's native `type="button"` target, its `aria-controls` link to the direct panel, and `aria-expanded` synchronized with the visible panel and icon. When changing this UI or its shared toggle helper, check new and saved query states, Tab/Enter/Space, visible focus, and a narrow viewport in a real browser; preserve the behavior of other legacy fieldsets.
 
 Scrum sprint action rule: compose each repeated History, Edit, or lifecycle action's accessible name from its own visible label and the uniquely identified visible sprint name. Keep ARIA IDs numeric, sprint names escaped, and existing permission, route, PATCH, and CSRF behavior intact. Check computed names, Tab focus, and a narrow viewport in a real browser when changing these controls.
