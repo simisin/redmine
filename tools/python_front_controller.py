@@ -108,7 +108,9 @@ from python_memberships_index_route import (
 from python_queries_index_route import QueriesIndexRouteUnavailable, queries_index_json
 from python_users_detail_route import UsersDetailRouteUnavailable, users_detail_json
 from python_projects_index_route import ProjectsIndexRouteUnavailable, projects_index_json
-from python_wiki_index_route import WikiIndexRouteUnavailable, wiki_index_json
+from python_wiki_index_route import (
+    WikiIndexRouteUnavailable, wiki_index_json, wiki_private_index_json,
+)
 from python_wiki_detail_route import WikiDetailRouteUnavailable, wiki_detail_json
 from python_wiki_revision_route import WikiRevisionRouteUnavailable, wiki_revision_json
 from python_trackers_route import (
@@ -210,6 +212,13 @@ WIKI_INDEX_WIKI_ID_HEADER = b"x-redmine-python-wiki-index-wiki-id"
 WIKI_INDEX_IDS_HEADER = b"x-redmine-python-wiki-index-ids"
 WIKI_INDEX_COUNT_HEADER = b"x-redmine-python-wiki-index-count"
 WIKI_INDEX_DIGEST_HEADER = b"x-redmine-python-wiki-index-digest"
+WIKI_PRIVATE_INDEX_PREFLIGHT_HEADER = b"x-redmine-python-wiki-private-index-preflight"
+WIKI_PRIVATE_INDEX_ADMIN_ID_HEADER = b"x-redmine-python-wiki-private-index-admin-id"
+WIKI_PRIVATE_INDEX_PROJECT_ID_HEADER = b"x-redmine-python-wiki-private-index-project-id"
+WIKI_PRIVATE_INDEX_WIKI_ID_HEADER = b"x-redmine-python-wiki-private-index-wiki-id"
+WIKI_PRIVATE_INDEX_IDS_HEADER = b"x-redmine-python-wiki-private-index-ids"
+WIKI_PRIVATE_INDEX_COUNT_HEADER = b"x-redmine-python-wiki-private-index-count"
+WIKI_PRIVATE_INDEX_DIGEST_HEADER = b"x-redmine-python-wiki-private-index-digest"
 WIKI_DETAIL_JSON_PATH = re.compile(
     rb"\A/projects/((?![0-9]+/)[a-z0-9_-]{1,100})/wiki/([A-Z][A-Za-z0-9_-]{0,99})\.json\Z"
 )
@@ -327,6 +336,13 @@ OWNER_PREFLIGHT_HEADERS = {
     WIKI_INDEX_IDS_HEADER,
     WIKI_INDEX_COUNT_HEADER,
     WIKI_INDEX_DIGEST_HEADER,
+    WIKI_PRIVATE_INDEX_PREFLIGHT_HEADER,
+    WIKI_PRIVATE_INDEX_ADMIN_ID_HEADER,
+    WIKI_PRIVATE_INDEX_PROJECT_ID_HEADER,
+    WIKI_PRIVATE_INDEX_WIKI_ID_HEADER,
+    WIKI_PRIVATE_INDEX_IDS_HEADER,
+    WIKI_PRIVATE_INDEX_COUNT_HEADER,
+    WIKI_PRIVATE_INDEX_DIGEST_HEADER,
     WIKI_DETAIL_PREFLIGHT_HEADER,
     WIKI_DETAIL_PROJECT_ID_HEADER,
     WIKI_DETAIL_WIKI_ID_HEADER,
@@ -593,6 +609,9 @@ class PythonFrontController:
         wiki_index_database: Path | None = None,
         wiki_index_owner_mode: bool = False,
         wiki_index_owner_token: bytes | None = None,
+        wiki_private_index_database: Path | None = None,
+        wiki_private_index_owner_mode: bool = False,
+        wiki_private_index_owner_token: bytes | None = None,
         wiki_detail_database: Path | None = None,
         wiki_detail_owner_mode: bool = False,
         wiki_detail_owner_token: bytes | None = None,
@@ -858,6 +877,23 @@ class PythonFrontController:
                 time.tzset()
             if datetime.now().astimezone().utcoffset() != timedelta(0):
                 raise ValueError("Wiki index owner process timezone must be UTC")
+        if wiki_private_index_database is not None and not wiki_private_index_database.is_absolute():
+            raise ValueError("Private wiki index SQLite database path must be absolute")
+        if type(wiki_private_index_owner_mode) is not bool:
+            raise ValueError("Private wiki index owner mode is invalid")
+        if wiki_private_index_owner_mode and (
+            wiki_private_index_database is None
+            or not isinstance(wiki_private_index_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(wiki_private_index_owner_token)
+        ):
+            raise ValueError("Private wiki index owner configuration is invalid")
+        if wiki_private_index_owner_mode:
+            if os.environ.get("TZ") != "UTC":
+                raise ValueError("Private wiki index owner process timezone must be UTC")
+            if hasattr(time, "tzset"):
+                time.tzset()
+            if datetime.now().astimezone().utcoffset() != timedelta(0):
+                raise ValueError("Private wiki index owner process timezone must be UTC")
         if wiki_detail_database is not None and not wiki_detail_database.is_absolute():
             raise ValueError("Wiki detail SQLite database path must be absolute")
         if type(wiki_detail_owner_mode) is not bool:
@@ -995,6 +1031,7 @@ class PythonFrontController:
                 (project_owner_mode, project_owner_token),
                 (projects_index_owner_mode, projects_index_owner_token),
                 (wiki_index_owner_mode, wiki_index_owner_token),
+                (wiki_private_index_owner_mode, wiki_private_index_owner_token),
                 (wiki_detail_owner_mode, wiki_detail_owner_token),
                 (wiki_revision_owner_mode, wiki_revision_owner_token),
                 (issue_status_owner_mode, issue_status_owner_token),
@@ -1120,6 +1157,11 @@ class PythonFrontController:
                 _sqlite_file(wiki_index_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Wiki index owner database is invalid") from exc
+        if wiki_private_index_owner_mode:
+            try:
+                _sqlite_file(wiki_private_index_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Private wiki index owner database is invalid") from exc
         if wiki_detail_owner_mode:
             try:
                 _sqlite_file(wiki_detail_database)
@@ -1260,6 +1302,11 @@ class PythonFrontController:
         self.wiki_index_owner_token = (
             wiki_index_owner_token if wiki_index_owner_mode else None
         )
+        self.wiki_private_index_database = wiki_private_index_database
+        self.wiki_private_index_owner_mode = wiki_private_index_owner_mode
+        self.wiki_private_index_owner_token = (
+            wiki_private_index_owner_token if wiki_private_index_owner_mode else None
+        )
         self.wiki_detail_database = wiki_detail_database
         self.wiki_detail_owner_mode = wiki_detail_owner_mode
         self.wiki_detail_owner_token = (
@@ -1372,6 +1419,7 @@ class PythonFrontController:
         self.queries_index_owned_responses = 0
         self.users_detail_owned_responses = 0
         self.wiki_index_owned_responses = 0
+        self.wiki_private_index_owned_responses = 0
         self.wiki_detail_owned_responses = 0
         self.wiki_revision_owned_responses = 0
         self.groups_promotions = 0
@@ -1647,6 +1695,25 @@ class PythonFrontController:
                 self.projects_index_owner_token, self.projects_index_database,
                 projects_index_json,
             )
+        if self.wiki_private_index_owner_mode:
+            match = WIKI_INDEX_JSON_PATH.fullmatch(target)
+            if match is not None and any(name == b"x-redmine-api-key" for name, _ in headers):
+                api_keys = [value for name, value in headers if name == b"x-redmine-api-key"]
+                if len(api_keys) != 1 or not api_keys[0] or any(
+                    name in {
+                        b"authorization", b"proxy-authorization", b"cookie",
+                        b"x-redmine-switch-user", b"x-auth-request-user",
+                        b"x-remote-user", b"forwarded",
+                    } or name.startswith(b"x-forwarded-")
+                    for name, _ in headers
+                ):
+                    return None
+                return OwnedJSONRoute(
+                    "wiki_private_index", WIKI_PRIVATE_INDEX_PREFLIGHT_HEADER,
+                    self.wiki_private_index_owner_token, self.wiki_private_index_database,
+                    partial(wiki_private_index_json,
+                            project_identifier=match.group(1).decode("ascii")),
+                )
         if self.wiki_index_owner_mode:
             match = WIKI_INDEX_JSON_PATH.fullmatch(target)
             if match is not None:
@@ -2000,7 +2067,8 @@ class PythonFrontController:
             if owner_route is not None and owner_route.kind in {
                 "versions", "version_detail", "time_entry_detail", "membership_detail",
                 "memberships_index", "queries_index", "users_detail",
-                "projects_index", "wiki_index", "wiki_detail", "wiki_revision",
+                "projects_index", "wiki_index", "wiki_private_index",
+                "wiki_detail", "wiki_revision",
             }:
                 if scope.get("path") != target.decode("ascii"):
                     owner_route = None
@@ -2362,18 +2430,38 @@ class PythonFrontController:
                                             render = None
                                     else:
                                         render = None
-                                if owner_route.kind == "wiki_index":
+                                if owner_route.kind in {"wiki_index", "wiki_private_index"}:
                                     def wiki_values(header: bytes) -> list[bytes]:
                                         return [
                                             value for name, value in response.headers.raw
                                             if name.lower() == header
                                         ]
 
-                                    project_ids = wiki_values(WIKI_INDEX_PROJECT_ID_HEADER)
-                                    wiki_ids = wiki_values(WIKI_INDEX_WIKI_ID_HEADER)
-                                    id_headers = wiki_values(WIKI_INDEX_IDS_HEADER)
-                                    count_headers = wiki_values(WIKI_INDEX_COUNT_HEADER)
-                                    digests = wiki_values(WIKI_INDEX_DIGEST_HEADER)
+                                    private_index = owner_route.kind == "wiki_private_index"
+                                    project_ids = wiki_values(
+                                        WIKI_PRIVATE_INDEX_PROJECT_ID_HEADER if private_index
+                                        else WIKI_INDEX_PROJECT_ID_HEADER
+                                    )
+                                    wiki_ids = wiki_values(
+                                        WIKI_PRIVATE_INDEX_WIKI_ID_HEADER if private_index
+                                        else WIKI_INDEX_WIKI_ID_HEADER
+                                    )
+                                    id_headers = wiki_values(
+                                        WIKI_PRIVATE_INDEX_IDS_HEADER if private_index
+                                        else WIKI_INDEX_IDS_HEADER
+                                    )
+                                    count_headers = wiki_values(
+                                        WIKI_PRIVATE_INDEX_COUNT_HEADER if private_index
+                                        else WIKI_INDEX_COUNT_HEADER
+                                    )
+                                    digests = wiki_values(
+                                        WIKI_PRIVATE_INDEX_DIGEST_HEADER if private_index
+                                        else WIKI_INDEX_DIGEST_HEADER
+                                    )
+                                    admin_ids = (
+                                        wiki_values(WIKI_PRIVATE_INDEX_ADMIN_ID_HEADER)
+                                        if private_index else []
+                                    )
                                     cache_headers = wiki_values(b"cache-control")
                                     cache_validators = {
                                         b"etag", b"last-modified", b"expires", b"pragma",
@@ -2384,6 +2472,11 @@ class PythonFrontController:
                                         and OWNER_APPROVED_ID.fullmatch(wiki_ids[0])
                                         and int(project_ids[0]) <= 2**63 - 1
                                         and int(wiki_ids[0]) <= 2**63 - 1
+                                        and (not private_index or (
+                                            len(admin_ids) == 1
+                                            and OWNER_APPROVED_ID.fullmatch(admin_ids[0])
+                                            and int(admin_ids[0]) <= 2**63 - 1
+                                        ))
                                         and len(id_headers) == 1 and len(id_headers[0]) <= 499
                                         and re.fullmatch(
                                             rb"(?:0|[1-9][0-9]{0,18}(?:,[1-9][0-9]{0,18}){0,24})",
@@ -2415,6 +2508,8 @@ class PythonFrontController:
                                                 expected_wiki_id=int(wiki_ids[0]),
                                                 expected_ids=ids, expected_count=count,
                                                 expected_digest=digests[0].decode("ascii"),
+                                                **({"expected_admin_id": int(admin_ids[0])}
+                                                   if private_index else {}),
                                             )
                                         else:
                                             render = None
@@ -2776,11 +2871,11 @@ class PythonFrontController:
                                         response_headers, len(rendered),
                                         etag=(
                                             b'W/"' + hashlib.sha256(rendered).hexdigest()[:32].encode("ascii") + b'"'
-                                            if owner_route.kind in {"queries_index", "users_detail", "projects_index", "wiki_index", "wiki_detail", "wiki_revision"} else None
+                                            if owner_route.kind in {"queries_index", "users_detail", "projects_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else None
                                         ),
                                         cache_control=(
                                             b"max-age=0, private, must-revalidate"
-                                            if owner_route.kind in {"users_detail", "projects_index", "wiki_index", "wiki_detail", "wiki_revision"} else b"no-store"
+                                            if owner_route.kind in {"users_detail", "projects_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else b"no-store"
                                         ),
                                     )
                                     if rendered is not None
@@ -2836,6 +2931,8 @@ class PythonFrontController:
                                         self.projects_index_owned_responses += 1
                                     elif owner_route.kind == "wiki_index":
                                         self.wiki_index_owned_responses += 1
+                                    elif owner_route.kind == "wiki_private_index":
+                                        self.wiki_private_index_owned_responses += 1
                                     elif owner_route.kind == "wiki_detail":
                                         self.wiki_detail_owned_responses += 1
                                     elif owner_route.kind == "wiki_revision":
@@ -3495,6 +3592,14 @@ def main() -> None:
     wiki_index_owner_token = os.environ.get(
         "REDMINE_PYTHON_FRONT_WIKI_INDEX_OWNER_TOKEN"
     )
+    wiki_private_index_owner_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_WIKI_PRIVATE_INDEX_OWNER", "0"
+    )
+    if wiki_private_index_owner_mode not in {"0", "1"}:
+        raise ValueError("Private wiki index owner mode is invalid")
+    wiki_private_index_owner_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_WIKI_PRIVATE_INDEX_OWNER_TOKEN"
+    )
     wiki_detail_owner_mode = os.environ.get(
         "REDMINE_PYTHON_FRONT_WIKI_DETAIL_OWNER", "0"
     )
@@ -3774,6 +3879,17 @@ def main() -> None:
         wiki_index_owner_token=(
             wiki_index_owner_token.encode("ascii")
             if wiki_index_owner_mode == "1" and wiki_index_owner_token
+            else None
+        ),
+        wiki_private_index_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_WIKI_PRIVATE_INDEX_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_WIKI_PRIVATE_INDEX_SQLITE_DB")
+            else None
+        ),
+        wiki_private_index_owner_mode=wiki_private_index_owner_mode == "1",
+        wiki_private_index_owner_token=(
+            wiki_private_index_owner_token.encode("ascii")
+            if wiki_private_index_owner_mode == "1" and wiki_private_index_owner_token
             else None
         ),
         wiki_detail_database=(

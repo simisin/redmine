@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from python_wiki_index_route import (
     WikiIndexRouteUnavailable, _digest, wiki_index_json,
+    wiki_private_index_json,
 )
 
 
@@ -137,6 +138,50 @@ class WikiIndexRouteTest(unittest.TestCase):
         result = json.loads(self.render())
         self.assertIsNone(result["wiki_pages"][0]["created_on"])
         self.assertIsNone(result["wiki_pages"][0]["updated_on"])
+
+    def private_render(self):
+        return wiki_private_index_json(
+            self.path, project_identifier="ecookbook", expected_admin_id=1,
+            expected_project_id=1, expected_wiki_id=2, expected_ids=(10,),
+            expected_count=1, expected_digest=_digest(self.private_values),
+        )
+
+    def test_private_admin_snapshot_and_state_changes(self):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("ALTER TABLE users ADD COLUMN admin INTEGER DEFAULT 0")
+            db.execute("INSERT INTO users VALUES (1, 'User', 'Admin', 1, 1)")
+            db.execute("UPDATE projects SET is_public=0 WHERE id=1")
+        self.private_values = [
+            "wiki-private-index-v1", 1, "User", 1, 1, "rest_api_enabled=1",
+            "login_required=0", 1, "ecookbook", "A & < 海", 1, 0, 0,
+            2, "wiki_module=1", 1, 10, 10, 2, "Start", None, None,
+            20, 1, "2020-01-01T00:00:00Z", "2020-01-02T00:00:00Z",
+            "plugins=0",
+        ]
+        self.assertEqual("Start", json.loads(self.private_render())["wiki_pages"][0]["title"])
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE settings SET value='1' WHERE name='login_required'")
+        self.private_values[self.private_values.index("login_required=0")] = "login_required=1"
+        self.assertEqual("Start", json.loads(self.private_render())["wiki_pages"][0]["title"])
+        original = Path(self.directory.name) / "private-original.sqlite3"
+        shutil.copyfile(self.path, original)
+        for sql in (
+            "UPDATE users SET admin=0 WHERE id=1",
+            "UPDATE users SET status=2 WHERE id=1",
+            "UPDATE users SET type='AnonymousUser' WHERE id=1",
+            "UPDATE projects SET is_public=1 WHERE id=1",
+            "UPDATE projects SET status=5 WHERE id=1",
+            "DELETE FROM enabled_modules WHERE project_id=1",
+            "UPDATE wiki_pages SET title='Changed' WHERE id=10",
+            "INSERT INTO wiki_pages VALUES (11, 2, 'Extra', NULL, '2020-01-01 00:00:00')",
+            "UPDATE wiki_contents SET version=2 WHERE id=20",
+        ):
+            with self.subTest(sql=sql):
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    db.execute(sql)
+                with self.assertRaises(WikiIndexRouteUnavailable):
+                    self.private_render()
+                shutil.copyfile(original, self.path)
 
 
 if __name__ == "__main__":
