@@ -109,6 +109,7 @@ from python_queries_index_route import QueriesIndexRouteUnavailable, queries_ind
 from python_users_detail_route import UsersDetailRouteUnavailable, users_detail_json
 from python_projects_index_route import ProjectsIndexRouteUnavailable, projects_index_json
 from python_custom_fields_route import CustomFieldsRouteUnavailable, custom_fields_index_json
+from python_users_index_route import UsersIndexRouteUnavailable, users_index_json
 from python_wiki_index_route import (
     WikiIndexRouteUnavailable, wiki_index_json, wiki_private_index_json,
 )
@@ -138,6 +139,14 @@ CUSTOM_FIELDS_INDEX_ADMIN_ID_HEADER = b"x-redmine-python-custom-fields-index-adm
 CUSTOM_FIELDS_INDEX_IDS_HEADER = b"x-redmine-python-custom-fields-index-ids"
 CUSTOM_FIELDS_INDEX_COUNT_HEADER = b"x-redmine-python-custom-fields-index-count"
 CUSTOM_FIELDS_INDEX_DIGEST_HEADER = b"x-redmine-python-custom-fields-index-digest"
+USERS_INDEX_JSON_PATH = b"/users.json"
+USERS_INDEX_PREFLIGHT_HEADER = b"x-redmine-python-users-index-preflight"
+USERS_INDEX_ADMIN_ID_HEADER = b"x-redmine-python-users-index-admin-id"
+USERS_INDEX_IDS_HEADER = b"x-redmine-python-users-index-ids"
+USERS_INDEX_COUNT_HEADER = b"x-redmine-python-users-index-count"
+USERS_INDEX_OFFSET_HEADER = b"x-redmine-python-users-index-offset"
+USERS_INDEX_LIMIT_HEADER = b"x-redmine-python-users-index-limit"
+USERS_INDEX_DIGEST_HEADER = b"x-redmine-python-users-index-digest"
 ISSUE_JSON_PATH = re.compile(rb"\A/issues/([1-9][0-9]{0,18})\.json\Z")
 ISSUE_STATUSES_JSON_PATH = b"/issue_statuses.json"
 ISSUE_STATUS_PREFLIGHT_HEADER = b"x-redmine-python-issue-status-preflight"
@@ -297,6 +306,13 @@ OWNER_PREFLIGHT_HEADERS = {
     CUSTOM_FIELDS_INDEX_IDS_HEADER,
     CUSTOM_FIELDS_INDEX_COUNT_HEADER,
     CUSTOM_FIELDS_INDEX_DIGEST_HEADER,
+    USERS_INDEX_PREFLIGHT_HEADER,
+    USERS_INDEX_ADMIN_ID_HEADER,
+    USERS_INDEX_IDS_HEADER,
+    USERS_INDEX_COUNT_HEADER,
+    USERS_INDEX_OFFSET_HEADER,
+    USERS_INDEX_LIMIT_HEADER,
+    USERS_INDEX_DIGEST_HEADER,
     ISSUE_STATUS_PREFLIGHT_HEADER,
     TRACKERS_PREFLIGHT_HEADER,
     ISSUE_PRIORITIES_PREFLIGHT_HEADER,
@@ -572,6 +588,9 @@ class PythonFrontController:
         custom_fields_index_database: Path | None = None,
         custom_fields_index_owner_mode: bool = False,
         custom_fields_index_owner_token: bytes | None = None,
+        users_index_database: Path | None = None,
+        users_index_owner_mode: bool = False,
+        users_index_owner_token: bytes | None = None,
         issue_database: Path | None = None,
         issue_status_database: Path | None = None,
         issue_status_owner_mode: bool = False,
@@ -713,6 +732,23 @@ class PythonFrontController:
                 time.tzset()
             if datetime.now().astimezone().utcoffset() != timedelta(0):
                 raise ValueError("Custom fields index owner process timezone must be UTC")
+        if users_index_database is not None and not users_index_database.is_absolute():
+            raise ValueError("Users index SQLite database path must be absolute")
+        if type(users_index_owner_mode) is not bool:
+            raise ValueError("Users index owner mode is invalid")
+        if users_index_owner_mode and (
+            users_index_database is None
+            or not isinstance(users_index_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(users_index_owner_token)
+        ):
+            raise ValueError("Users index owner configuration is invalid")
+        if users_index_owner_mode:
+            if os.environ.get("TZ") != "UTC":
+                raise ValueError("Users index owner process timezone must be UTC")
+            if hasattr(time, "tzset"):
+                time.tzset()
+            if datetime.now().astimezone().utcoffset() != timedelta(0):
+                raise ValueError("Users index owner process timezone must be UTC")
         if issue_database is not None and not issue_database.is_absolute():
             raise ValueError("Issue SQLite database path must be absolute")
         if issue_status_database is not None and not issue_status_database.is_absolute():
@@ -1063,6 +1099,7 @@ class PythonFrontController:
                 (project_owner_mode, project_owner_token),
                 (projects_index_owner_mode, projects_index_owner_token),
                 (custom_fields_index_owner_mode, custom_fields_index_owner_token),
+                (users_index_owner_mode, users_index_owner_token),
                 (wiki_index_owner_mode, wiki_index_owner_token),
                 (wiki_private_index_owner_mode, wiki_private_index_owner_token),
                 (wiki_detail_owner_mode, wiki_detail_owner_token),
@@ -1110,6 +1147,11 @@ class PythonFrontController:
                 _sqlite_file(custom_fields_index_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Custom fields index owner database is invalid") from exc
+        if users_index_owner_mode:
+            try:
+                _sqlite_file(users_index_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Users index owner database is invalid") from exc
         if issue_status_owner_mode:
             try:
                 _sqlite_file(issue_status_database)
@@ -1266,6 +1308,11 @@ class PythonFrontController:
         self.custom_fields_index_owner_mode = custom_fields_index_owner_mode
         self.custom_fields_index_owner_token = (
             custom_fields_index_owner_token if custom_fields_index_owner_mode else None
+        )
+        self.users_index_database = users_index_database
+        self.users_index_owner_mode = users_index_owner_mode
+        self.users_index_owner_token = (
+            users_index_owner_token if users_index_owner_mode else None
         )
         self.issue_database = issue_database
         self.issue_status_database = issue_status_database
@@ -1440,6 +1487,7 @@ class PythonFrontController:
         self.project_owned_responses = 0
         self.projects_index_owned_responses = 0
         self.custom_fields_index_owned_responses = 0
+        self.users_index_owned_responses = 0
         self.issue_promotions = 0
         self.issue_status_promotions = 0
         self.issue_status_owned_responses = 0
@@ -1723,6 +1771,23 @@ class PythonFrontController:
                 "custom_fields_index", CUSTOM_FIELDS_INDEX_PREFLIGHT_HEADER,
                 self.custom_fields_index_owner_token, self.custom_fields_index_database,
                 custom_fields_index_json,
+            )
+        if self.users_index_owner_mode and target == USERS_INDEX_JSON_PATH:
+            api_keys = [value for name, value in headers if name == b"x-redmine-api-key"]
+            if len(api_keys) != 1 or not api_keys[0] or any(
+                name in {
+                    b"authorization", b"proxy-authorization", b"cookie",
+                    b"x-redmine-switch-user", b"x-auth-request-user",
+                    b"x-remote-user", b"remote-user", b"x-real-ip",
+                    b"x-original-url", b"x-rewrite-url", b"forwarded",
+                } or name.startswith(b"x-forwarded-")
+                for name, _ in headers
+            ):
+                return None
+            return OwnedJSONRoute(
+                "users_index", USERS_INDEX_PREFLIGHT_HEADER,
+                self.users_index_owner_token, self.users_index_database,
+                users_index_json,
             )
         if self.users_detail_owner_mode:
             match = USERS_DETAIL_JSON_PATH.fullmatch(target)
@@ -2128,7 +2193,7 @@ class PythonFrontController:
             if owner_route is not None and owner_route.kind in {
                 "versions", "version_detail", "time_entry_detail", "membership_detail",
                 "memberships_index", "queries_index", "users_detail",
-                "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index",
+                "projects_index", "custom_fields_index", "users_index", "wiki_index", "wiki_private_index",
                 "wiki_detail", "wiki_revision",
             }:
                 if scope.get("path") != target.decode("ascii"):
@@ -2486,6 +2551,59 @@ class PythonFrontController:
                                             render = partial(
                                                 render, expected_admin_id=int(admin_ids[0]),
                                                 expected_ids=ids, expected_count=count,
+                                                expected_digest=digests[0].decode("ascii"),
+                                            )
+                                        else:
+                                            render = None
+                                    else:
+                                        render = None
+                                if owner_route.kind == "users_index":
+                                    def users_index_values(header: bytes) -> list[bytes]:
+                                        return [
+                                            value for name, value in response.headers.raw
+                                            if name.lower() == header
+                                        ]
+
+                                    admin_ids = users_index_values(USERS_INDEX_ADMIN_ID_HEADER)
+                                    id_headers = users_index_values(USERS_INDEX_IDS_HEADER)
+                                    counts = users_index_values(USERS_INDEX_COUNT_HEADER)
+                                    offsets = users_index_values(USERS_INDEX_OFFSET_HEADER)
+                                    limits = users_index_values(USERS_INDEX_LIMIT_HEADER)
+                                    digests = users_index_values(USERS_INDEX_DIGEST_HEADER)
+                                    cache_headers = users_index_values(b"cache-control")
+                                    cache_validators = {
+                                        b"etag", b"last-modified", b"expires", b"pragma",
+                                    }
+                                    if (
+                                        len(admin_ids) == 1
+                                        and OWNER_APPROVED_ID.fullmatch(admin_ids[0])
+                                        and int(admin_ids[0]) <= 2**63 - 1
+                                        and len(id_headers) == 1 and len(id_headers[0]) <= 499
+                                        and re.fullmatch(
+                                            rb"[1-9][0-9]{0,18}(?:,[1-9][0-9]{0,18}){0,24}",
+                                            id_headers[0],
+                                        )
+                                        and len(counts) == 1
+                                        and re.fullmatch(rb"(?:[1-9]|1[0-9]|2[0-5])", counts[0])
+                                        and offsets == [b"0"] and limits == [b"25"]
+                                        and len(digests) == 1
+                                        and OWNER_APPROVED_DIGEST.fullmatch(digests[0])
+                                        and cache_headers == [b"no-cache"]
+                                        and not any(
+                                            name.lower() in cache_validators
+                                            for name, _ in response.headers.raw
+                                        )
+                                    ):
+                                        ids = tuple(int(value) for value in id_headers[0].split(b","))
+                                        count = int(counts[0])
+                                        if (
+                                            count == len(ids) and len(set(ids)) == len(ids)
+                                            and all(value <= 2**63 - 1 for value in ids)
+                                        ):
+                                            render = partial(
+                                                render, expected_admin_id=int(admin_ids[0]),
+                                                expected_ids=ids, expected_count=count,
+                                                expected_offset=0, expected_limit=25,
                                                 expected_digest=digests[0].decode("ascii"),
                                             )
                                         else:
@@ -2974,6 +3092,7 @@ class PythonFrontController:
                                         UsersDetailRouteUnavailable,
                                         ProjectsIndexRouteUnavailable,
                                         CustomFieldsRouteUnavailable,
+                                        UsersIndexRouteUnavailable,
                                         WikiIndexRouteUnavailable,
                                         WikiDetailRouteUnavailable,
                                         WikiRevisionRouteUnavailable,
@@ -2985,11 +3104,11 @@ class PythonFrontController:
                                         response_headers, len(rendered),
                                         etag=(
                                             b'W/"' + hashlib.sha256(rendered).hexdigest()[:32].encode("ascii") + b'"'
-                                            if owner_route.kind in {"queries_index", "users_detail", "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else None
+                                            if owner_route.kind in {"queries_index", "users_detail", "users_index", "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else None
                                         ),
                                         cache_control=(
                                             b"max-age=0, private, must-revalidate"
-                                            if owner_route.kind in {"users_detail", "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else b"no-store"
+                                            if owner_route.kind in {"users_detail", "users_index", "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else b"no-store"
                                         ),
                                     )
                                     if rendered is not None
@@ -3045,6 +3164,8 @@ class PythonFrontController:
                                         self.projects_index_owned_responses += 1
                                     elif owner_route.kind == "custom_fields_index":
                                         self.custom_fields_index_owned_responses += 1
+                                    elif owner_route.kind == "users_index":
+                                        self.users_index_owned_responses += 1
                                     elif owner_route.kind == "wiki_index":
                                         self.wiki_index_owned_responses += 1
                                     elif owner_route.kind == "wiki_private_index":
@@ -3608,6 +3729,10 @@ def main() -> None:
     custom_fields_index_owner_token = os.environ.get(
         "REDMINE_PYTHON_FRONT_CUSTOM_FIELDS_INDEX_OWNER_TOKEN"
     )
+    users_index_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_USERS_INDEX_OWNER", "0")
+    if users_index_owner_mode not in {"0", "1"}:
+        raise ValueError("Users index owner mode is invalid")
+    users_index_owner_token = os.environ.get("REDMINE_PYTHON_FRONT_USERS_INDEX_OWNER_TOKEN")
     trackers_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_TRACKERS_OWNER", "0")
     if trackers_owner_mode not in {"0", "1"}:
         raise ValueError("Trackers owner mode is invalid")
@@ -3824,6 +3949,17 @@ def main() -> None:
         custom_fields_index_owner_token=(
             custom_fields_index_owner_token.encode("ascii")
             if custom_fields_index_owner_mode == "1" and custom_fields_index_owner_token
+            else None
+        ),
+        users_index_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_USERS_INDEX_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_USERS_INDEX_SQLITE_DB")
+            else None
+        ),
+        users_index_owner_mode=users_index_owner_mode == "1",
+        users_index_owner_token=(
+            users_index_owner_token.encode("ascii")
+            if users_index_owner_mode == "1" and users_index_owner_token
             else None
         ),
         issue_database=(
