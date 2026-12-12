@@ -91,7 +91,7 @@ from python_project_route import (
     project_json_with_oracle,
 )
 from python_roles_route import RolesRouteUnavailable, role_detail_json, roles_json
-from python_versions_route import VersionsRouteUnavailable, versions_json
+from python_versions_route import VersionsRouteUnavailable, version_detail_json, versions_json
 from python_trackers_route import (
     MAX_TRACKERS_JSON_BYTES,
     TrackersRouteUnavailable,
@@ -142,6 +142,12 @@ VERSIONS_PREFLIGHT_HEADER = b"x-redmine-python-versions-preflight"
 VERSIONS_PROJECT_ID_HEADER = b"x-redmine-python-versions-project-id"
 VERSIONS_ADMIN_ID_HEADER = b"x-redmine-python-versions-admin-id"
 VERSIONS_DIGEST_HEADER = b"x-redmine-python-versions-digest"
+VERSION_DETAIL_JSON_PATH = re.compile(rb"\A/versions/([1-9][0-9]{0,18})\.json\Z")
+VERSION_DETAIL_PREFLIGHT_HEADER = b"x-redmine-python-version-detail-preflight"
+VERSION_DETAIL_VERSION_ID_HEADER = b"x-redmine-python-version-detail-version-id"
+VERSION_DETAIL_PROJECT_ID_HEADER = b"x-redmine-python-version-detail-project-id"
+VERSION_DETAIL_ADMIN_ID_HEADER = b"x-redmine-python-version-detail-admin-id"
+VERSION_DETAIL_DIGEST_HEADER = b"x-redmine-python-version-detail-digest"
 GROUPS_JSON_PATH = b"/groups.json"
 GROUPS_PREFLIGHT_HEADER = b"x-redmine-python-groups-preflight"
 GROUP_DETAIL_JSON_PATH = re.compile(rb"\A/groups/([1-9][0-9]{0,18})\.json\Z")
@@ -203,6 +209,11 @@ OWNER_PREFLIGHT_HEADERS = {
     VERSIONS_PROJECT_ID_HEADER,
     VERSIONS_ADMIN_ID_HEADER,
     VERSIONS_DIGEST_HEADER,
+    VERSION_DETAIL_PREFLIGHT_HEADER,
+    VERSION_DETAIL_VERSION_ID_HEADER,
+    VERSION_DETAIL_PROJECT_ID_HEADER,
+    VERSION_DETAIL_ADMIN_ID_HEADER,
+    VERSION_DETAIL_DIGEST_HEADER,
     GROUPS_PREFLIGHT_HEADER,
     GROUP_DETAIL_PREFLIGHT_HEADER,
     DOCUMENTS_PREFLIGHT_HEADER,
@@ -426,6 +437,9 @@ class PythonFrontController:
         versions_database: Path | None = None,
         versions_owner_mode: bool = False,
         versions_owner_token: bytes | None = None,
+        version_detail_database: Path | None = None,
+        version_detail_owner_mode: bool = False,
+        version_detail_owner_token: bytes | None = None,
         groups_database: Path | None = None,
         groups_owner_mode: bool = False,
         groups_owner_token: bytes | None = None,
@@ -588,6 +602,14 @@ class PythonFrontController:
             or not OWNER_TOKEN.fullmatch(versions_owner_token)
         ):
             raise ValueError("Versions owner configuration is invalid")
+        if type(version_detail_owner_mode) is not bool:
+            raise ValueError("Version detail owner mode is invalid")
+        if version_detail_owner_mode and (
+            version_detail_database is None
+            or not isinstance(version_detail_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(version_detail_owner_token)
+        ):
+            raise ValueError("Version detail owner configuration is invalid")
         if type(groups_owner_mode) is not bool:
             raise ValueError("Groups owner mode is invalid")
         if groups_owner_mode and (
@@ -686,6 +708,7 @@ class PythonFrontController:
                 (roles_owner_mode, roles_owner_token),
                 (role_detail_owner_mode, role_detail_owner_token),
                 (versions_owner_mode, versions_owner_token),
+                (version_detail_owner_mode, version_detail_owner_token),
                 (groups_owner_mode, groups_owner_token),
                 (group_detail_owner_mode, group_detail_owner_token),
                 (documents_owner_mode, documents_owner_token),
@@ -753,6 +776,11 @@ class PythonFrontController:
                 _sqlite_file(versions_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Versions owner database is invalid") from exc
+        if version_detail_owner_mode:
+            try:
+                _sqlite_file(version_detail_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Version detail owner database is invalid") from exc
         if groups_owner_mode:
             try:
                 _sqlite_file(groups_database)
@@ -843,6 +871,11 @@ class PythonFrontController:
         self.versions_database = versions_database
         self.versions_owner_mode = versions_owner_mode
         self.versions_owner_token = versions_owner_token if versions_owner_mode else None
+        self.version_detail_database = version_detail_database
+        self.version_detail_owner_mode = version_detail_owner_mode
+        self.version_detail_owner_token = (
+            version_detail_owner_token if version_detail_owner_mode else None
+        )
         self.groups_database = groups_database
         self.groups_owner_mode = groups_owner_mode
         self.groups_owner_token = groups_owner_token if groups_owner_mode else None
@@ -932,6 +965,7 @@ class PythonFrontController:
         self.roles_owned_responses = 0
         self.role_detail_owned_responses = 0
         self.versions_owned_responses = 0
+        self.version_detail_owned_responses = 0
         self.groups_promotions = 0
         self.groups_owned_responses = 0
         self.group_detail_owned_responses = 0
@@ -1208,6 +1242,17 @@ class PythonFrontController:
                     self.versions_owner_token, self.versions_database,
                     partial(versions_json, project_identifier=match.group(1).decode("ascii")),
                 )
+        if self.version_detail_owner_mode:
+            match = VERSION_DETAIL_JSON_PATH.fullmatch(target)
+            if match is not None:
+                version_id = int(match.group(1))
+                if version_id > 2**63 - 1:
+                    return None
+                return OwnedJSONRoute(
+                    "version_detail", VERSION_DETAIL_PREFLIGHT_HEADER,
+                    self.version_detail_owner_token, self.version_detail_database,
+                    partial(version_detail_json, version_id=version_id),
+                )
         if self.issue_categories_owner_mode:
             match = ISSUE_CATEGORIES_JSON_PATH.fullmatch(target)
             if match is not None:
@@ -1411,7 +1456,7 @@ class PythonFrontController:
             owner_route = self._owned_json_request(
                 method, target, first_chunk, more, headers
             )
-            if owner_route is not None and owner_route.kind == "versions":
+            if owner_route is not None and owner_route.kind in {"versions", "version_detail"}:
                 if scope.get("path") != target.decode("ascii"):
                     owner_route = None
             request_headers = forwarded
@@ -1510,6 +1555,40 @@ class PythonFrontController:
                                         render = partial(
                                             render, expected_project_id=bound_ids[0],
                                             expected_admin_id=bound_ids[1],
+                                            expected_digest=digests[0].decode("ascii"),
+                                        )
+                                    else:
+                                        render = None
+                                if owner_route.kind == "version_detail":
+                                    bound_ids = []
+                                    for header in (
+                                        VERSION_DETAIL_VERSION_ID_HEADER,
+                                        VERSION_DETAIL_PROJECT_ID_HEADER,
+                                        VERSION_DETAIL_ADMIN_ID_HEADER,
+                                    ):
+                                        values = [
+                                            value for name, value in response.headers.raw
+                                            if name.lower() == header
+                                        ]
+                                        if (
+                                            len(values) != 1
+                                            or OWNER_APPROVED_ID.fullmatch(values[0]) is None
+                                            or int(values[0]) > 2**63 - 1
+                                        ):
+                                            break
+                                        bound_ids.append(int(values[0]))
+                                    digests = [
+                                        value for name, value in response.headers.raw
+                                        if name.lower() == VERSION_DETAIL_DIGEST_HEADER
+                                    ]
+                                    if (
+                                        len(bound_ids) == 3 and len(digests) == 1
+                                        and OWNER_APPROVED_DIGEST.fullmatch(digests[0])
+                                        and bound_ids[0] == owner_route.render.keywords["version_id"]
+                                    ):
+                                        render = partial(
+                                            render, expected_project_id=bound_ids[1],
+                                            expected_admin_id=bound_ids[2],
                                             expected_digest=digests[0].decode("ascii"),
                                         )
                                     else:
@@ -1785,6 +1864,8 @@ class PythonFrontController:
                                         self.role_detail_owned_responses += 1
                                     elif owner_route.kind == "versions":
                                         self.versions_owned_responses += 1
+                                    elif owner_route.kind == "version_detail":
+                                        self.version_detail_owned_responses += 1
                                     elif owner_route.kind == "groups":
                                         self.groups_owned_responses += 1
                                     elif owner_route.kind == "group_detail":
@@ -2380,6 +2461,10 @@ def main() -> None:
     if versions_owner_mode not in {"0", "1"}:
         raise ValueError("Versions owner mode is invalid")
     versions_owner_token = os.environ.get("REDMINE_PYTHON_FRONT_VERSIONS_OWNER_TOKEN")
+    version_detail_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_VERSION_DETAIL_OWNER", "0")
+    if version_detail_owner_mode not in {"0", "1"}:
+        raise ValueError("Version detail owner mode is invalid")
+    version_detail_owner_token = os.environ.get("REDMINE_PYTHON_FRONT_VERSION_DETAIL_OWNER_TOKEN")
     groups_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_GROUPS_OWNER", "0")
     if groups_owner_mode not in {"0", "1"}:
         raise ValueError("Groups owner mode is invalid")
@@ -2555,6 +2640,17 @@ def main() -> None:
         versions_owner_token=(
             versions_owner_token.encode("ascii")
             if versions_owner_mode == "1" and versions_owner_token
+            else None
+        ),
+        version_detail_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_VERSION_DETAIL_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_VERSION_DETAIL_SQLITE_DB")
+            else None
+        ),
+        version_detail_owner_mode=version_detail_owner_mode == "1",
+        version_detail_owner_token=(
+            version_detail_owner_token.encode("ascii")
+            if version_detail_owner_mode == "1" and version_detail_owner_token
             else None
         ),
         groups_database=(
