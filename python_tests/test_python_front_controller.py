@@ -27,6 +27,10 @@ from python_front_controller import (
     MEMBERSHIPS_INDEX_PROJECT_ID_HEADER,
     MEMBERSHIPS_INDEX_ADMIN_ID_HEADER,
     MEMBERSHIPS_INDEX_DIGEST_HEADER,
+    QUERIES_INDEX_PREFLIGHT_HEADER,
+    QUERIES_INDEX_ANONYMOUS_ID_HEADER,
+    QUERIES_INDEX_COUNT_HEADER,
+    QUERIES_INDEX_DIGEST_HEADER,
     PROJECT_PREFLIGHT_HEADER,
     DOCUMENTS_PREFLIGHT_HEADER,
     DOCUMENT_DETAIL_PREFLIGHT_HEADER,
@@ -128,6 +132,7 @@ from python_memberships_index_route import (
     _digest as _memberships_index_digest,
     memberships_index_json,
 )
+from python_queries_index_route import _digest as _queries_index_digest, queries_index_json
 from python_trackers_route import CORE_FIELDS, trackers_json, trackers_json_with_oracle
 
 
@@ -4140,6 +4145,144 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     memberships_index_database=database, memberships_index_owner_mode=True,
                     memberships_index_owner_token=token,
                 )
+
+    def prepare_queries_index_owner(self):
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        database = Path(self.directory.name) / "queries-index.sqlite3"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.executescript("""
+                CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT);
+                CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER,
+                    lastname TEXT);
+                CREATE TABLE roles (id INTEGER PRIMARY KEY, builtin INTEGER);
+                CREATE TABLE queries (id INTEGER PRIMARY KEY, type TEXT, name TEXT,
+                    visibility INTEGER, project_id INTEGER);
+                INSERT INTO settings VALUES (1, 'rest_api_enabled', '1');
+                INSERT INTO users VALUES (7, 'AnonymousUser', 0, 'Anonymous');
+                INSERT INTO users VALUES (8, 'GroupAnonymous', 1, 'Anonymous users');
+                INSERT INTO roles VALUES (9, 2);
+                INSERT INTO queries VALUES (11, 'IssueQuery', 'A', 2, NULL);
+            """)
+        digest = _queries_index_digest((
+            "queries-index-v1", 7, "Anonymous", 0, 9, 8, 1, 0, 25,
+            "login_required=0", "rest_api_enabled=1", 11, "A", 2, "project:nil",
+        ))
+        token = b"synthetic-queries-index-owner-token-for-tests"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            queries_index_database=database, queries_index_owner_mode=True,
+            queries_index_owner_token=token,
+        )
+        approval = [
+            (QUERIES_INDEX_PREFLIGHT_HEADER, b"approved"),
+            (QUERIES_INDEX_ANONYMOUS_ID_HEADER, b"7"),
+            (QUERIES_INDEX_COUNT_HEADER, b"1"),
+            (QUERIES_INDEX_DIGEST_HEADER, digest.encode()),
+        ]
+        return database, token, front, approval
+
+    async def test_queries_index_owner_bytes_and_private_headers(self):
+        database, token, front, approval = self.prepare_queries_index_owner()
+        self.backend.response_status = 204
+        self.backend.response_headers = approval
+        self.backend.response_chunks = [b""]
+        output = await self.request(
+            front=front, method="GET", path=b"/queries.json", query=b"", chunks=[b""],
+            headers=[(b"host", b"redmine.example.test"),
+                     (QUERIES_INDEX_PREFLIGHT_HEADER, b"forged")],
+        )
+        expected = queries_index_json(
+            database, expected_anonymous_id=7, expected_count=1,
+            expected_digest=approval[-1][1].decode(),
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.queries_index_owned_responses)
+        self.assertIn((b"content-type", b"application/json; charset=utf-8"),
+                      output[0]["headers"])
+        expected_etag = b'W/"' + hashlib.sha256(expected).hexdigest()[:32].encode() + b'"'
+        self.assertIn((b"etag", expected_etag), output[0]["headers"])
+        self.assertIn((QUERIES_INDEX_PREFLIGHT_HEADER, token),
+                      self.backend.requests[0]["headers"])
+        for name, _ in approval:
+            self.assertNotIn(name, [header for header, _ in output[0]["headers"]])
+
+    async def test_queries_index_owner_fallbacks_and_validation(self):
+        database, token, front, approval = self.prepare_queries_index_owner()
+        fallback = (200, [(b"content-type", b"application/json; charset=utf-8")],
+                    [b'{"queries":[]}'])
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("UPDATE queries SET name = 'B' WHERE id = 11")
+        self.backend.scripted_responses = [(204, approval, [b""]), fallback]
+        output = await self.request(
+            front=front, method="GET", path=b"/queries.json", query=b"", chunks=[b""],
+        )
+        self.assertEqual(b'{"queries":[]}', b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("UPDATE queries SET name = 'A' WHERE id = 11")
+        for bad in (
+            [*approval, (QUERIES_INDEX_COUNT_HEADER, b"1")],
+            [(name, b"01" if name == QUERIES_INDEX_COUNT_HEADER else value)
+             for name, value in approval],
+            [(name, b"26" if name == QUERIES_INDEX_COUNT_HEADER else value)
+             for name, value in approval],
+            [(name, b"F" * 64 if name == QUERIES_INDEX_DIGEST_HEADER else value)
+             for name, value in approval],
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(204, bad, [b""]), fallback]
+            await self.request(
+                front=front, method="GET", path=b"/queries.json", query=b"", chunks=[b""],
+            )
+            self.assertEqual(2, len(self.backend.requests))
+        for method, path, decoded, query, chunks, headers in (
+            ("GET", b"/%71ueries.json", None, b"", [b""], []),
+            ("GET", b"/queries.json", "/other.json", b"", [b""], []),
+            ("GET", b"/queries.json", None, b"type=IssueQuery", [b""], []),
+            ("GET", b"/queries.json", None, b"page=2", [b""], []),
+            ("GET", b"/queries.json", None, b"limit=1", [b""], []),
+            ("GET", b"/queries.json", None, b"offset=1", [b""], []),
+            ("GET", b"/queries.json", None, b"nometa=1", [b""], []),
+            ("POST", b"/queries.json", None, b"", [b""], []),
+            ("GET", b"/queries.json", None, b"", [b"body"], []),
+            ("GET", b"/queries.json", None, b"", [b""], [(b"cookie", b"session=1")]),
+            ("GET", b"/queries.json", None, b"", [b""], [(b"authorization", b"Basic Zm9v")]),
+            ("GET", b"/queries.json", None, b"", [b""], [(b"x-redmine-api-key", b"key")]),
+            ("GET", b"/queries.json", None, b"", [b""], [(b"x-redmine-nometa", b"1")]),
+            ("GET", b"/queries.json", None, b"", [b""], [(b"if-none-match", b"old")]),
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [fallback]
+            output = await self.request(
+                front=front, method=method, path=path, decoded_path=decoded,
+                query=query, chunks=chunks,
+                headers=[(b"host", b"redmine.example.test"), *headers],
+            )
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertEqual(fallback[2][0],
+                             b"".join(item.get("body", b"") for item in output[1:]))
+            self.assertNotIn(QUERIES_INDEX_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[0]["headers"]])
+        with self.assertRaisesRegex(ValueError, "tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                queries_index_database=database, queries_index_owner_mode=True,
+                queries_index_owner_token=token,
+                memberships_index_database=database, memberships_index_owner_mode=True,
+                memberships_index_owner_token=token,
+            )
 
     def prepare_groups_route(self):
         database_path = Path(self.directory.name) / "groups.sqlite3"
