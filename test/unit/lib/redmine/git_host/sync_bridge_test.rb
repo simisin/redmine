@@ -170,6 +170,100 @@ class Redmine::GitHost::SyncBridgeTest < ActiveSupport::TestCase
     end
   end
 
+  def test_target_observes_exact_ready_delivery_without_writing
+    registry = mock('mirror registry')
+    registry.stubs(:validate_repository!).returns('/tmp/bridge-sync.git')
+    Redmine::GitHost::MirrorRegistry.stubs(:new).returns(registry)
+    second = @connection.deliveries.create!(
+      delivery_id: 'delivery-2', body_sha256: 'c' * 64, replay_key: 'body:' + 'c' * 64,
+      received_at: Time.current, sync_status: 'pending', ref: 'refs/heads/main', after_sha: 'd' * 40
+    )
+    before = [@repository.reload.attributes, @connection.reload.attributes,
+              @delivery.reload.attributes, second.reload.attributes, Changeset.count]
+
+    result = Redmine::GitHost::SyncBridge.dispatch(
+      ['target', @connection.id.to_s, @repository.id.to_s, @delivery.id.to_s]
+    )
+    assert_equal 'ready', result[:status]
+    assert_equal @connection.id, result[:connection_id]
+    assert_equal @repository.id, result[:repository_id]
+    assert_equal @delivery.id, result[:delivery_id]
+    assert_equal 'github', result[:provider]
+    assert_equal 'refs/heads/main', result[:ref]
+    assert_nil result[:before]
+    assert_equal 'b' * 40, result[:after]
+    assert_equal false, result[:authoritative]
+    assert_match(/\A[0-9a-f]{64}\z/, result[:identity])
+    assert_match(/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\z/, result[:observed_at])
+    assert_not_includes result.keys, :secret
+    assert_equal before, [@repository.reload.attributes, @connection.reload.attributes,
+                          @delivery.reload.attributes, second.reload.attributes, Changeset.count]
+  end
+
+  def test_target_rejects_wrong_binding_status_retry_and_checkpoint
+    registry = mock('mirror registry')
+    registry.stubs(:validate_repository!).returns('/tmp/bridge-sync.git')
+    Redmine::GitHost::MirrorRegistry.stubs(:new).returns(registry)
+    target = -> { Redmine::GitHost::SyncBridge.target(@connection.id, @repository.id, @delivery.id) }
+
+    assert_raises(ArgumentError) { Redmine::GitHost::SyncBridge.target(@connection.id + 1000, @repository.id, @delivery.id) }
+    assert_raises(ArgumentError) { Redmine::GitHost::SyncBridge.target(@connection.id, @repository.id + 1000, @delivery.id) }
+    assert_raises(ArgumentError) { Redmine::GitHost::SyncBridge.target(@connection.id, @repository.id, @delivery.id + 1000) }
+    @delivery.update!(next_retry_at: 1.hour.from_now)
+    assert_raises(ArgumentError, &target)
+    @delivery.update!(next_retry_at: nil, sync_status: 'failed')
+    assert_raises(ArgumentError, &target)
+    @delivery.update!(sync_status: 'completed')
+    assert_raises(ArgumentError, &target)
+    @delivery.update!(sync_status: 'pending')
+    @repository.update_column(:git_host_checkpoint_ref, 'refs/heads/main')
+    assert_raises(ArgumentError, &target)
+    @repository.update_columns(git_host_checkpoint_ref: nil, git_host_checkpoint_sha: nil)
+    @connection.update_column(:active, false)
+    assert_raises(ArgumentError, &target)
+    @connection.update_column(:active, true)
+    Changeset.create!(
+      repository: @repository, revision: 'c' * 40, scmid: 'c' * 40,
+      comments: 'Imported commit', committed_on: Time.current
+    )
+    @repository.update_columns(git_host_checkpoint_ref: 'refs/heads/other', git_host_checkpoint_sha: 'c' * 40)
+    assert_raises(ArgumentError, &target)
+  end
+
+  def test_target_accepts_ready_pushes_from_all_cloud_hosts
+    registry = mock('mirror registry')
+    registry.stubs(:validate_repository!).returns('/tmp/bridge-sync.git')
+    Redmine::GitHost::MirrorRegistry.stubs(:new).returns(registry)
+    cases = {
+      'gitlab' => ['gitlab.example.test', '45678', 'whsec_' + Base64.strict_encode64('synthetic-gitlab-key')],
+      'bitbucket' => ['bitbucket.org', '{a8d2eb16-f8d4-4c65-9008-602f5b12a422}', 'synthetic-secret-value'],
+      'azure_devops' => ['dev.azure.com/example', 'a8d2eb16-f8d4-4c65-9008-602f5b12a422', 'user:synthetic-password']
+    }
+    assert_equal 'github', Redmine::GitHost::SyncBridge.target(@connection.id, @repository.id, @delivery.id)[:provider]
+    cases.each do |provider, (instance, external_id, secret)|
+      repository = Repository::Git.create!(
+        project: @repository.project, identifier: "target-#{provider.tr('_', '-')}",
+        url: "/tmp/target-#{provider}.git"
+      )
+      connection = GitHostConnection.new(
+        project: @repository.project, repository: repository, provider: provider,
+        provider_instance: instance, external_repository_id: external_id, sync_enabled: true
+      )
+      connection.secret = secret
+      Redmine::GitHost::RepositoryLock.with_lock(repository.id) { connection.save! }
+      delivery = connection.deliveries.create!(
+        delivery_id: "target-#{provider}", body_sha256: 'e' * 64,
+        replay_key: 'body:' + 'e' * 64, received_at: Time.current,
+        sync_status: 'pending', ref: 'refs/heads/main', before_sha: 'a' * 40,
+        after_sha: 'b' * 40
+      )
+      result = Redmine::GitHost::SyncBridge.target(connection.id, repository.id, delivery.id)
+      assert_equal provider, result[:provider]
+      assert_equal delivery.id, result[:delivery_id]
+      assert_equal 'a' * 40, result[:before]
+    end
+  end
+
   def test_import_requires_expected_changeset_in_bound_repository
     registry = Object.new
     Redmine::GitHost::MirrorRegistry.stubs(:new).returns(registry)

@@ -5,6 +5,7 @@
 require 'redmine/git_host/mirror_registry'
 require 'redmine/git_host/repository_lock'
 require 'redmine/git_host/db_identity'
+require 'time'
 
 module Redmine
   module GitHost
@@ -28,6 +29,8 @@ module Redmine
           retry_delivery(parse_id(delivery_id))
         in ['inspect', connection_id, repository_id]
           inspect_mirror(parse_id(connection_id), parse_id(repository_id))
+        in ['target', connection_id, repository_id, delivery_id]
+          target(parse_id(connection_id), parse_id(repository_id), parse_id(delivery_id))
         else
           raise ArgumentError, 'Invalid Git host sync command'
         end
@@ -139,16 +142,7 @@ module Redmine
             raise ArgumentError, 'Invalid Git host sync binding' unless repository&.id == repository_id
 
             MirrorRegistry.new.validate_repository!(repository)
-            ref = repository.git_host_checkpoint_ref
-            sha = repository.git_host_checkpoint_sha
-            valid_pair = (ref.nil? && sha.nil?) ||
-              (ref.is_a?(String) && ref.bytesize <= 255 && ref.match?(/\Arefs\/heads\/[A-Za-z0-9][A-Za-z0-9._\/-]{0,200}\z/) &&
-               sha.is_a?(String) && valid_checkpoint_sha?(sha))
-            raise ArgumentError, 'Invalid Git host sync checkpoint' unless valid_pair
-
-            history = Changeset.where(repository_id: repository_id)
-            consistent = sha ? history.exists?(scmid: sha) : !history.exists?
-            raise ArgumentError, 'Invalid Git host sync checkpoint' unless consistent
+            ref, sha = checked_checkpoint(repository)
 
             cursor, work = GitHostDelivery.where(git_host_connection_id: connection_id).pick(
               Arel.sql('MAX(id)'),
@@ -163,6 +157,55 @@ module Redmine
           end
         end
       end
+
+      def self.target(connection_id, repository_id, delivery_id)
+        RepositoryLock.with_lock(repository_id, wait_timeout: 5) do
+          Repository.transaction do
+            repository = Repository.lock.find_by(id: repository_id)
+            connection = GitHostConnection.find_by(id: connection_id)
+            raise ArgumentError, 'Invalid Git host sync target' unless repository &&
+              bound_repository(connection)&.id == repository.id && connection.repository_id == repository.id
+
+            MirrorRegistry.new.validate_repository!(repository)
+            checkpoint_ref, checkpoint_sha = checked_checkpoint(repository)
+            delivery = GitHostDelivery.ready.find_by(id: delivery_id, git_host_connection_id: connection.id)
+            raise ArgumentError, 'Invalid Git host sync target' unless delivery &&
+              (checkpoint_ref.nil? || checkpoint_ref == delivery.ref) &&
+              %w[github gitlab bitbucket azure_devops].include?(connection.provider) &&
+              delivery.ref.is_a?(String) && delivery.ref.match?(/\Arefs\/heads\/[A-Za-z0-9][A-Za-z0-9._\/-]{0,200}\z/) &&
+              delivery.after_sha.is_a?(String) && delivery.after_sha.match?(/\A[0-9a-f]{40}\z/) &&
+              delivery.after_sha != '0' * 40 &&
+              ((connection.provider == 'github' && delivery.before_sha.nil?) ||
+               (connection.provider != 'github' && delivery.before_sha.is_a?(String) &&
+                delivery.before_sha.match?(/\A[0-9a-f]{40}\z/)))
+
+            {
+              status: 'ready', connection_id: connection.id, repository_id: repository.id,
+              delivery_id: delivery.id, provider: connection.provider, ref: delivery.ref,
+              before: delivery.before_sha, after: delivery.after_sha,
+              checkpoint_ref: checkpoint_ref, checkpoint_sha: checkpoint_sha,
+              identity: DbIdentity.sha256(connection),
+              observed_at: Time.current.utc.iso8601, authoritative: false
+            }
+          end
+        end
+      end
+
+      def self.checked_checkpoint(repository)
+        ref = repository.git_host_checkpoint_ref
+        sha = repository.git_host_checkpoint_sha
+        valid_pair = (ref.nil? && sha.nil?) ||
+          (ref.is_a?(String) && ref.bytesize <= 255 && ref.match?(/\Arefs\/heads\/[A-Za-z0-9][A-Za-z0-9._\/-]{0,200}\z/) &&
+           sha.is_a?(String) && valid_checkpoint_sha?(sha))
+        raise ArgumentError, 'Invalid Git host sync checkpoint' unless valid_pair
+
+        history = Changeset.where(repository_id: repository.id)
+        consistent = sha ? history.exists?(scmid: sha) : !history.exists?
+        raise ArgumentError, 'Invalid Git host sync checkpoint' unless consistent
+
+        [ref, sha]
+      end
+      private_class_method :checked_checkpoint
 
       def self.fail_delivery(delivery_id, code)
         raise ArgumentError, 'Invalid Git host sync error code' unless GitHostDelivery::ERROR_CODES.include?(code)
