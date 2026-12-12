@@ -15,6 +15,9 @@
 # along with this program; if not, write to the Free Software
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
+require 'digest'
+require 'securerandom'
+
 class Setup < ActiveRecord::Migration[4.2]
   class User < ActiveRecord::Base
   end
@@ -292,9 +295,9 @@ class Setup < ActiveRecord::Migration[4.2]
                     :mail_notification => true,
                     :status => 1
     user.login = 'admin'
-    user.hashed_password = "d033e22ae348aeb5660fc2140aec35850c4da997"
+    user.hashed_password = Digest::SHA1.hexdigest(SecureRandom.random_bytes(32))
     user.admin = true
-    user.save
+    user.save!
   end
 
   def self.down
