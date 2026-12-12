@@ -10,6 +10,19 @@ require 'redmine/git_host/recovery_apply'
 
 class Redmine::GitHost::RecoveryApplyTest < ActiveSupport::TestCase
   setup do
+    @previous_commit_settings = {
+      commit_ref_keywords: Setting.commit_ref_keywords,
+      commit_update_keywords: Setting.commit_update_keywords,
+      commit_logtime_enabled: Setting.commit_logtime_enabled
+    }
+    Setting.commit_ref_keywords = 'refs'
+    Setting.commit_update_keywords = [{'keywords' => 'fixes', 'status_id' => '5'}]
+    Setting.commit_logtime_enabled = '1'
+    project = Project.find('ecookbook')
+    @issue = Issue.generate!(project: project, status_id: 1)
+    @baseline_time_entries = TimeEntry.count
+    @baseline_status = @issue.status_id
+
     @directory = Dir.mktmpdir('git-host-recovery-', Rails.root.join('tmp'))
     @working = File.join(@directory, 'working')
     @mirror = File.join(@directory, 'mirror.git')
@@ -18,8 +31,9 @@ class Redmine::GitHost::RecoveryApplyTest < ActiveSupport::TestCase
     revisions = %w[first middle checkpoint between target].map do |label|
       File.write(File.join(@working, 'tracked.txt'), "#{label}\n")
       git!('-C', @working, 'add', 'tracked.txt')
+      message = label == 'target' ? "Fixes ##{@issue.id} @2h" : label.capitalize
       git!('-C', @working, '-c', 'user.name=Synthetic', '-c', 'user.email=synthetic@example.test',
-           'commit', '-m', label.capitalize)
+           'commit', '-m', message)
       git!('-C', @working, 'rev-parse', 'HEAD').strip
     end
     @first_sha, @middle_sha, @old_sha, @between_sha, @target_sha = revisions
@@ -27,7 +41,6 @@ class Redmine::GitHost::RecoveryApplyTest < ActiveSupport::TestCase
     git!('-C', @working, 'push', 'origin', 'main:main')
     git!('--git-dir=' + @mirror, 'symbolic-ref', 'HEAD', 'refs/heads/main')
 
-    project = Project.find('ecookbook')
     @repository = Repository::Git.create!(project: project, identifier: 'recovery-synthetic', url: @mirror)
     @connection = GitHostConnection.new(
       project: project, provider: 'github', repository: @repository,
@@ -70,6 +83,7 @@ class Redmine::GitHost::RecoveryApplyTest < ActiveSupport::TestCase
 
   teardown do
     FileUtils.remove_entry(@directory) if @directory && File.exist?(@directory)
+    @previous_commit_settings&.each { |name, value| Setting.public_send("#{name}=", value) }
   end
 
   def test_completed_recovery_is_audited_and_idempotent
@@ -79,12 +93,19 @@ class Redmine::GitHost::RecoveryApplyTest < ActiveSupport::TestCase
     assert_equal @target_sha, @repository.reload.git_host_checkpoint_sha
     assert Changeset.exists?(repository_id: @repository.id, scmid: @target_sha)
     assert_equal before + 2, Changeset.where(repository_id: @repository.id).count
+    assert_equal [@issue.id], Changeset.find_by!(repository_id: @repository.id, scmid: @target_sha).issue_ids
+    assert_equal @baseline_status, @issue.reload.status_id
+    assert_equal @baseline_time_entries, TimeEntry.count
     run = GitHostRecoveryRun.find_by!(grant_sha256: 'c' * 64)
     assert_equal 'completed', run.status
     assert_equal 2, run.changeset_count
     assert_equal 'completed', Redmine::GitHost::RecoveryApply.call('/synthetic/grant', 'c' * 64, 'd' * 64)[:status]
     assert_equal 1, GitHostRecoveryRun.where(grant_sha256: 'c' * 64).count
     assert_equal 0, @connection.deliveries.count
+    assert_equal [@issue.id], Changeset.find_by!(repository_id: @repository.id, scmid: @target_sha).issue_ids
+    assert_equal 1, Changeset.joins(:issues).where(repository_id: @repository.id).count
+    assert_equal @baseline_status, @issue.reload.status_id
+    assert_equal @baseline_time_entries, TimeEntry.count
     assert_raises(ActiveRecord::ReadOnlyRecord) { run.update!(changeset_count: 2) }
   end
 
@@ -201,6 +222,51 @@ class Redmine::GitHost::RecoveryApplyTest < ActiveSupport::TestCase
     assert_equal 0, Changeset.joins(:issues).where(repository_id: @repository.id).count
   end
 
+  def test_launch_swap_during_audit_insert_rolls_back_everything
+    changed = [@launch.first, ['e' * 64]]
+    Redmine::GitHost::RecoveryConfiguration.stubs(:read_launch!).returns(@launch, @launch, changed)
+    inserted = false
+    with_audit_insert_hook(->(_row) { inserted = true }) do
+      assert_raises(Redmine::GitHost::RecoveryApply::Refused) do
+        Redmine::GitHost::RecoveryApply.call('/synthetic/grant', 'c' * 64, 'd' * 64)
+      end
+    end
+    assert inserted
+    assert_recovery_rolled_back
+  end
+
+  def test_verifier_rotation_during_audit_insert_rolls_back_everything
+    inserted = false
+    grant = @grant
+    hook = lambda do |_row|
+      inserted = true
+      grant.stubs(:verifier_unchanged!).raises(Redmine::GitHost::RecoveryGrant::Invalid, 'Synthetic key rotation')
+    end
+    with_audit_insert_hook(hook) do
+      assert_raises(Redmine::GitHost::RecoveryGrant::Invalid) do
+        Redmine::GitHost::RecoveryApply.call('/synthetic/grant', 'c' * 64, 'd' * 64)
+      end
+    end
+    assert inserted
+    assert_recovery_rolled_back
+  end
+
+  def test_expiry_during_audit_insert_rolls_back_everything
+    inserted = false
+    payload = @payload
+    hook = lambda do |_row|
+      inserted = true
+      payload['expires_at'] = Time.now.to_i - 1
+    end
+    with_audit_insert_hook(hook) do
+      assert_raises(Redmine::GitHost::RecoveryApply::Refused) do
+        Redmine::GitHost::RecoveryApply.call('/synthetic/grant', 'c' * 64, 'd' * 64)
+      end
+    end
+    assert inserted
+    assert_recovery_rolled_back
+  end
+
   def test_plugin_runtime_blocks_recovery
     Redmine::GitHost::RecoveryApply.stubs(:plugin_free?).returns(false)
     assert_raises(Redmine::GitHost::RecoveryApply::Refused) do
@@ -235,6 +301,24 @@ class Redmine::GitHost::RecoveryApplyTest < ActiveSupport::TestCase
   end
 
   private
+
+  def with_audit_insert_hook(callback)
+    GitHostRecoveryRun.set_callback(:create, :after, callback)
+    yield
+  ensure
+    GitHostRecoveryRun.skip_callback(:create, :after, callback) if callback
+  end
+
+  def assert_recovery_rolled_back
+    assert_equal @old_sha, @repository.reload.git_host_checkpoint_sha
+    assert_not Changeset.exists?(repository_id: @repository.id, scmid: @between_sha)
+    assert_not Changeset.exists?(repository_id: @repository.id, scmid: @target_sha)
+    assert_equal 0, GitHostRecoveryRun.count
+    assert_equal 0, Changeset.joins(:issues).where(repository_id: @repository.id).count
+    assert_equal 0, @connection.deliveries.count
+    assert_equal @baseline_status, @issue.reload.status_id
+    assert_equal @baseline_time_entries, TimeEntry.count
+  end
 
   def append_commit(label)
     File.write(File.join(@working, 'tracked.txt'), "#{label}\n")

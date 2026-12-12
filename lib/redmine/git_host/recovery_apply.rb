@@ -96,6 +96,11 @@ module Redmine
                 status: 'completed', changeset_count: count, issue_link_count: links,
                 issued_at: Time.at(data['issued_at']).utc, completed_at: Time.current
               )
+              grant.verifier_unchanged!
+              raise Refused, 'Recovery grant expired' unless data['expires_at'] > Time.now.to_i
+              raise Refused, 'Rails launch changed' unless RecoveryConfiguration.read_launch!.last == launch_identity &&
+                RecoveryConfiguration::BOOT_KEYS.all? { |key| ENV[key] == launch.fetch('env')[key] }
+
               {status: 'completed'}
             end
           end
