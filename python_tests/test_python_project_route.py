@@ -2,6 +2,7 @@
 """Check the bounded read-only SQLite project response candidate."""
 
 import json
+import hashlib
 import os
 import sqlite3
 import subprocess
@@ -35,6 +36,9 @@ def create_project_database(path: Path) -> None:
         )
         database.execute(
             "CREATE TABLE custom_fields (id INTEGER PRIMARY KEY, type TEXT)"
+        )
+        database.execute(
+            "CREATE TABLE versions (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT)"
         )
         database.execute(
             "INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -233,7 +237,7 @@ class PythonProjectRouteTest(unittest.TestCase):
     def test_owned_project_rejects_nonpublic_related_and_customized_rows(self):
         for change in (
             "status = 2", "is_public = 0", "parent_id = 2",
-            "default_version_id = 3", "default_assigned_to_id = 4",
+            "default_assigned_to_id = 4",
         ):
             with self.subTest(change=change):
                 with closing(sqlite3.connect(self.database)) as database, database:
@@ -250,6 +254,33 @@ class PythonProjectRouteTest(unittest.TestCase):
             database.execute("INSERT INTO custom_fields VALUES (1, 'ProjectCustomField')")
         with self.assertRaises(ProjectRouteUnavailable):
             project_owned_json(self.database, 1)
+
+    def test_owned_project_default_version_is_bound_to_approved_value(self):
+        name = "Version & <日本語>"
+        values = ("project-version-v1", "1", "3", name)
+        digest = hashlib.sha256(b"".join(
+            str(len(value.encode("utf-8"))).encode("ascii") + b":" + value.encode("utf-8")
+            for value in values
+        )).hexdigest()
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("INSERT INTO versions VALUES (3, 1, ?)", (name,))
+            database.execute("UPDATE projects SET default_version_id = 3 WHERE id = 1")
+        before = self.database.read_bytes()
+        body = project_owned_json(self.database, 1, expected_version_digest=digest)
+        self.assertEqual(before, self.database.read_bytes())
+        self.assertEqual({"id": 3, "name": name}, json.loads(body)["project"]["default_version"])
+        self.assertIn(b"\\u0026 \\u003c", body)
+
+        with self.assertRaises(ProjectRouteUnavailable):
+            project_owned_json(self.database, 1)
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("UPDATE versions SET name = 'Changed' WHERE id = 3")
+        with self.assertRaises(ProjectRouteUnavailable):
+            project_owned_json(self.database, 1, expected_version_digest=digest)
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("UPDATE versions SET project_id = 2 WHERE id = 3")
+        with self.assertRaises(ProjectRouteUnavailable):
+            project_owned_json(self.database, 1, expected_version_digest=digest)
 
     def test_owned_project_uses_one_sqlite_snapshot_across_gate_and_row(self):
         keeper = sqlite3.connect(self.database)

@@ -21,6 +21,18 @@ require 'digest'
 
 class ProjectsController < ApplicationController
   PYTHON_PROJECTS_INDEX_ROLE_BYTES = 16_384
+  PYTHON_PROJECT_VERSION_VIEW_SHA256 = 'b9cff1f02825a4765cb2d338f7f024207ba25d75d467a47f24a77ab340ebaa03'
+  PYTHON_PROJECT_VERSION_AS_ENCODING_SHA256 = '429aa42e84467324d7bdef291fc6e1e695dceb2882a3826e43170a6a4fef765f'
+  PYTHON_PROJECT_VERSION_AS_OBJECT_JSON_SHA256 = 'fb318589f6f1c6fe97bbafaf0b2e93528f53aa518f359fc83ffeda01521cae1c'
+  PYTHON_PROJECT_VERSION_JSON_221_COMMON_SHA256 = '4517bbea2ec577573dae3b065171e9c2fb73c2b47952a0359c7ae13e8c9dafb1'
+  PYTHON_PROJECT_VERSION_JSON_221_STATE_SHA256 = '4eb20f9738d4be3df512b1e7adfef44e6dc72c47167c340b2eb27d1a79ff679f'
+  PYTHON_PROJECT_VERSION_JSON_330_COMMON_SHA256 = 'f8567b712f3bfada3c3a49c5795c98f515a0b0e39f10d46f2982b469526df0de'
+  PYTHON_PROJECT_VERSION_JSON_330_STATE_SHA256 = '103dae0b2e13aa9dd5e9985f83480c3db34522f4a6601b4ccc3b4108de0b4ec3'
+  PYTHON_PROJECT_VERSION_STRUCTURE_SHA256 = '33fd36e7993d53b0adff93b1c65790befeb625bfbe372a79adb75499bb88981b'
+  PYTHON_PROJECT_VERSION_BUILDER_JSON_SHA256 = '119d4369ff99807077bc78684be8270d61d88e10ae302405a5697f8a7dee5fd9'
+  PYTHON_PROJECT_VERSION_APPLICATION_HELPER_SHA256 = '46d0656476f8373d51f0fb5162a18790e7ae21fd8d9ce5b16fa14574e6a24947'
+  PYTHON_PROJECT_VERSION_CUSTOM_FIELDS_HELPER_SHA256 = '30d135fe40ed69d9a04373c2f40942b2db9537cdbd96fef65adc4d82ebe88a02'
+  PYTHON_PROJECT_VERSION_PROJECTS_HELPER_SHA256 = '1941fa6b9c2673152e28557c4c0297bd72cb82c572b8b68420a168711706a184'
 
   prepend_before_action :guard_python_projects_index_builtins
   prepend_around_action :track_python_projects_index_sql
@@ -531,7 +543,7 @@ class ProjectsController < ApplicationController
     return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
     return false unless Setting.rest_api_enabled? && ENV['TZ'] == 'UTC' && Time.now.getlocal.utc_offset.zero?
     return false unless @project.active? && @project.is_public?
-    return false unless @project.parent.nil? && @project.default_version.nil? && @project.default_assigned_to.nil?
+    return false unless @project.parent.nil? && @project.default_assigned_to.nil?
     return false if ProjectCustomField.exists?
     return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker
 
@@ -540,8 +552,161 @@ class ProjectsController < ApplicationController
     return false unless Redmine::Plugin.registered_plugins.empty?
     return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
 
-    head :no_content, 'X-Redmine-Python-Project-Preflight' => 'approved'
+    version = @project.default_version
+    return false unless version.nil? == @project.default_version_id.nil?
+
+    headers = {'X-Redmine-Python-Project-Preflight' => 'approved'}
+    if version
+      return false unless version.instance_of?(Version) && version.id.is_a?(Integer) &&
+                          version.id.positive? && version.id <= 2**63 - 1 &&
+                          version.id == @project.default_version_id && version.project_id == @project.id &&
+                          version.name.is_a?(String) && version.name.encoding == Encoding::UTF_8 &&
+                          version.name.valid_encoding? && !version.name.empty? &&
+                          version.name.bytesize <= 4096 && python_project_version_json_encoder? &&
+                          python_project_version_rendering_builtins? &&
+                          Digest::SHA256.file(Rails.root.join('app/views/projects/show.api.rsb')).hexdigest ==
+                            PYTHON_PROJECT_VERSION_VIEW_SHA256
+
+      values = ['project-version-v1', @project.id.to_s, version.id.to_s, version.name]
+      headers['X-Redmine-Python-Project-Version-Digest'] = Digest::SHA256.hexdigest(
+        values.map {|value| "#{value.bytesize}:#{value}"}.join
+      )
+    end
+
+    head :no_content, headers
     true
+  end
+
+  def python_project_version_json_encoder?
+    spec = Gem.loaded_specs['activesupport']
+    json_spec = Gem.loaded_specs['json']
+    return false unless spec&.version.to_s == '8.1.4.1' && json_spec &&
+                        ActiveSupport.escape_html_entities_in_json == true &&
+                        ActiveSupport.escape_js_separators_in_json == true
+
+    encoding_file = File.join(spec.full_gem_path, 'lib/active_support/json/encoding.rb')
+    object_file = File.join(spec.full_gem_path, 'lib/active_support/core_ext/object/json.rb')
+    return false unless Digest::SHA256.file(encoding_file).hexdigest == PYTHON_PROJECT_VERSION_AS_ENCODING_SHA256 &&
+                        Digest::SHA256.file(object_file).hexdigest == PYTHON_PROJECT_VERSION_AS_OBJECT_JSON_SHA256
+
+    encoding = ActiveSupport::JSON::Encoding
+    return false unless encoding.const_defined?(:JSONGemCoderEncoder, false)
+
+    expected = encoding.const_get(:JSONGemCoderEncoder, false)
+    return false unless ActiveSupport.json_encoder == expected
+
+    methods = [[Hash, :to_json, ActiveSupport::ToJsonWithActiveSupportEncoder, object_file],
+               [Hash, :as_json, Hash, object_file],
+               [Date, :as_json, Date, object_file],
+               [expected, :encode, expected, encoding_file]]
+    return false unless methods.all? do |owner, name, expected_owner, source_file|
+      method = owner.instance_method(name)
+      method.owner == expected_owner && method.source_location&.first == source_file
+    end
+
+    encode = ActiveSupport::JSON.method(:encode)
+    return false unless encode.owner == ActiveSupport::JSON.singleton_class &&
+                        encode.source_location&.first == encoding_file
+
+    cached = encoding.instance_variable_get(:@encoder_without_options)
+    return false unless cached.instance_of?(expected) && cached.instance_variable_get(:@options).instance_of?(Hash) &&
+                        cached.instance_variable_get(:@options).empty? &&
+                        cached.instance_variable_get(:@options).frozen? &&
+                        cached.instance_variable_get(:@escape) == true
+
+    cached_encode = cached.method(:encode)
+    return false unless cached_encode.owner == expected && cached_encode.source_location&.first == encoding_file
+
+    defaults = {indent: '', space: '', space_before: '', object_nl: '', array_nl: '',
+                allow_nan: false, ascii_only: false, max_nesting: 100, script_safe: false,
+                strict: true, depth: 0, buffer_initial_length: 1024, sort_keys: false}
+    case json_spec.version.to_s
+    when '2.21.2'
+      common_sha256 = PYTHON_PROJECT_VERSION_JSON_221_COMMON_SHA256
+      state_sha256 = PYTHON_PROJECT_VERSION_JSON_221_STATE_SHA256
+    when '3.3.0'
+      common_sha256 = PYTHON_PROJECT_VERSION_JSON_330_COMMON_SHA256
+      state_sha256 = PYTHON_PROJECT_VERSION_JSON_330_STATE_SHA256
+      defaults[:rfc8785] = false
+      defaults[:allow_duplicate_key] = false
+    else
+      return false
+    end
+
+    json_file = File.join(json_spec.full_gem_path, 'lib/json/common.rb')
+    state_file = File.join(json_spec.full_gem_path, 'lib/json/ext/generator/state.rb')
+    return false unless Digest::SHA256.file(json_file).hexdigest == common_sha256 &&
+                        Digest::SHA256.file(state_file).hexdigest == state_sha256
+
+    coder = expected.const_get(:CODER, false)
+    return false unless coder.instance_of?(::JSON::Coder)
+
+    dump = coder.method(:dump)
+    return false unless dump.owner == ::JSON::Coder && dump.source_location&.first == json_file
+
+    state = coder.instance_variable_get(:@state)
+    return false unless state.instance_of?(::JSON::Ext::Generator::State) && state.frozen?
+
+    generate = state.method(:generate)
+    return false unless generate.owner == ::JSON::Ext::Generator::State && generate.source_location.nil?
+
+    state_to_h = state.method(:to_h)
+    return false unless state_to_h.owner == ::JSON::Ext::Generator::State &&
+                        state_to_h.source_location&.first == state_file
+
+    options = state.to_h
+    callback = options[:as_json]
+    return false unless options.except(:as_json) == defaults && callback.instance_of?(Proc) &&
+                        callback.source_location == [encoding_file, 152] && callback.arity == 2 && !callback.lambda?
+
+    {project: {default_version: {name: "<&>\u2028\u2029"}}}.to_json ==
+      '{"project":{"default_version":{"name":"\\u003c\\u0026\\u003e\\u2028\\u2029"}}}'
+  rescue NameError, SystemCallError, IOError, TypeError
+    false
+  end
+
+  def python_project_version_rendering_builtins?
+    methods = [
+      [Redmine::Views::Builders::Structure, :initialize],
+      [Redmine::Views::Builders::Structure, :array],
+      [Redmine::Views::Builders::Structure, :method_missing],
+      [Redmine::Views::Builders::Structure, :encode_value],
+      [Redmine::Views::Builders::Json, :initialize],
+      [Redmine::Views::Builders::Json, :jsonp],
+      [Redmine::Views::Builders::Json, :output]
+    ]
+    return false unless methods.all? do |owner, name|
+      method = owner.instance_method(name)
+      source = if owner == Redmine::Views::Builders::Structure
+                 'lib/redmine/views/builders/structure.rb'
+               else
+                 'lib/redmine/views/builders/json.rb'
+               end
+      method.owner == owner && method.source_location&.first == Rails.root.join(source).to_s
+    end
+
+    helpers = [
+      [ApplicationHelper, :api_meta, 'app/helpers/application_helper.rb'],
+      [CustomFieldsHelper, :render_api_custom_values, 'app/helpers/custom_fields_helper.rb'],
+      [ProjectsHelper, :render_api_includes, 'app/helpers/projects_helper.rb']
+    ]
+    return false unless helpers.all? do |owner, name, source|
+      method = owner.instance_method(name)
+      method.owner == owner && method.source_location&.first == Rails.root.join(source).to_s
+    end
+
+    sources = {
+      'lib/redmine/views/builders/structure.rb' => PYTHON_PROJECT_VERSION_STRUCTURE_SHA256,
+      'lib/redmine/views/builders/json.rb' => PYTHON_PROJECT_VERSION_BUILDER_JSON_SHA256,
+      'app/helpers/application_helper.rb' => PYTHON_PROJECT_VERSION_APPLICATION_HELPER_SHA256,
+      'app/helpers/custom_fields_helper.rb' => PYTHON_PROJECT_VERSION_CUSTOM_FIELDS_HELPER_SHA256,
+      'app/helpers/projects_helper.rb' => PYTHON_PROJECT_VERSION_PROJECTS_HELPER_SHA256
+    }
+    sources.all? do |source, digest|
+      Digest::SHA256.file(Rails.root.join(source)).hexdigest == digest
+    end
+  rescue NameError, SystemCallError, IOError, TypeError
+    false
   end
 
   # Returns the ProjectEntry scope for index

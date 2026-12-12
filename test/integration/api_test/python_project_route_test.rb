@@ -10,6 +10,7 @@ class Redmine::ApiTest::PythonProjectRouteTest < Redmine::ApiTest::Base
   self.use_transactional_tests = false
   OWNER_HEADER = 'X-Redmine-Python-Project-Preflight'
   OWNER_TOKEN = 'synthetic-project-owner-token-for-tests-only'
+  VERSION_DIGEST_HEADER = 'X-Redmine-Python-Project-Version-Digest'
 
   def setup
     Setting.stubs(:rest_api_enabled=)
@@ -77,6 +78,127 @@ class Redmine::ApiTest::PythonProjectRouteTest < Redmine::ApiTest::Base
       ensure
         project.update_columns(previous)
       end
+    end
+  end
+
+  test 'project-local default version is rendered with exact Rails bytes' do
+    require_sqlite_candidate
+    project = Project.find(1)
+    version = Version.find(3)
+    old_version_id = project.default_version_id
+    old_name = version.name
+    begin
+      project.update_column(:default_version_id, version.id)
+      version.update_column(:name, 'Version & <日本語>')
+      with_no_project_custom_fields do
+        with_owner_utc do
+          get '/projects/1.json'
+          assert_response :success
+          rails_body = response.body
+          assert_equal({'id' => version.id, 'name' => version.name},
+                       response.parsed_body.fetch('project').fetch('default_version'))
+          with_owner_token do
+            with_empty_plugins do
+              get '/projects/1.json', :headers => {OWNER_HEADER => OWNER_TOKEN}
+              assert_response :no_content
+              digest = response.headers[VERSION_DIGEST_HEADER]
+              assert_match(/\A[0-9a-f]{64}\z/, digest)
+              assert_python_owned_matches(1, digest, expected_body: rails_body)
+
+              version.update_column(:project_id, 2)
+              get '/projects/1.json', :headers => {OWNER_HEADER => OWNER_TOKEN}
+              assert_response :success
+              assert_nil response.headers[OWNER_HEADER]
+            end
+          end
+        end
+      end
+    ensure
+      project.update_column(:default_version_id, old_version_id)
+      version.update_columns(:name => old_name, :project_id => 1)
+    end
+  end
+
+  test 'project version owner rejects an unknown JSON encoder profile' do
+    require_sqlite_candidate
+    project = Project.find(1)
+    old_version_id = project.default_version_id
+    begin
+      project.update_column(:default_version_id, Version.find(3).id)
+      with_no_project_custom_fields do
+        with_owner_utc do
+          with_owner_token do
+            with_empty_plugins do
+              get '/projects/1.json', :headers => {OWNER_HEADER => OWNER_TOKEN}
+              assert_response :no_content
+              assert_match(/\A[0-9a-f]{64}\z/, response.headers[VERSION_DIGEST_HEADER])
+
+              Gem.loaded_specs.fetch('json').stubs(:version).returns(Gem::Version.new('99.0.0'))
+              get '/projects/1.json', :headers => {OWNER_HEADER => OWNER_TOKEN}
+              assert_response :success
+              assert_nil response.headers[OWNER_HEADER]
+            end
+          end
+        end
+      end
+    ensure
+      project.update_column(:default_version_id, old_version_id)
+    end
+  end
+
+  test 'project version owner rejects changed JSON escaping settings' do
+    require_sqlite_candidate
+    project = Project.find(1)
+    old_version_id = project.default_version_id
+    begin
+      project.update_column(:default_version_id, Version.find(3).id)
+      with_no_project_custom_fields do
+        with_owner_utc do
+          with_owner_token do
+            with_empty_plugins do
+              ActiveSupport.stubs(:escape_html_entities_in_json).returns(false)
+              get '/projects/1.json', :headers => {OWNER_HEADER => OWNER_TOKEN}
+              assert_response :success
+              assert_nil response.headers[OWNER_HEADER]
+            end
+          end
+        end
+      end
+    ensure
+      project.update_column(:default_version_id, old_version_id)
+    end
+  end
+
+  test 'project version owner rejects changed builder and API metadata methods' do
+    require_sqlite_candidate
+    project = Project.find(1)
+    old_version_id = project.default_version_id
+    begin
+      project.update_column(:default_version_id, Version.find(3).id)
+      with_no_project_custom_fields do
+        with_owner_utc do
+          with_owner_token do
+            with_empty_plugins do
+              get '/projects/1.json', :headers => {OWNER_HEADER => OWNER_TOKEN}
+              assert_response :no_content
+
+              [[Redmine::Views::Builders::Json, :output],
+               [ApplicationHelper, :api_meta]].each do |owner, name|
+                with_wrapped_instance_method(owner, name) do
+                  get '/projects/1.json', :headers => {OWNER_HEADER => OWNER_TOKEN}
+                  assert_response :success
+                  assert_nil response.headers[OWNER_HEADER]
+                end
+              end
+
+              get '/projects/1.json', :headers => {OWNER_HEADER => OWNER_TOKEN}
+              assert_response :no_content
+            end
+          end
+        end
+      end
+    ensure
+      project.update_column(:default_version_id, old_version_id)
     end
   end
 
@@ -226,7 +348,17 @@ class Redmine::ApiTest::PythonProjectRouteTest < Redmine::ApiTest::Base
     yield
   end
 
-  def assert_python_owned_matches(project_id)
+  def with_wrapped_instance_method(owner, name)
+    original = owner.instance_method(name)
+    owner.send(:define_method, name) do |*args, **kwargs, &block|
+      original.bind_call(self, *args, **kwargs, &block)
+    end
+    yield
+  ensure
+    owner.send(:define_method, name, original) if original
+  end
+
+  def assert_python_owned_matches(project_id, version_digest = nil, expected_body: nil)
     database = Pathname.new(ActiveRecord::Base.connection_db_config.database)
     database = Rails.root.join(database) unless database.absolute?
     script = <<~PYTHON
@@ -234,7 +366,10 @@ class Redmine::ApiTest::PythonProjectRouteTest < Redmine::ApiTest::Base
       from pathlib import Path
       sys.path.insert(0, sys.argv[1])
       from python_project_route import project_owned_json
-      sys.stdout.buffer.write(project_owned_json(Path(sys.argv[2]), int(sys.argv[3])))
+      sys.stdout.buffer.write(project_owned_json(
+        Path(sys.argv[2]), int(sys.argv[3]),
+        expected_version_digest=sys.argv[4] or None,
+      ))
     PYTHON
     environment = {
       'PATH' => ENV.fetch('PATH', '/usr/bin:/bin'),
@@ -244,10 +379,10 @@ class Redmine::ApiTest::PythonProjectRouteTest < Redmine::ApiTest::Base
     }
     candidate, _error, status = Open3.capture3(
       environment, 'python3', '-c', script, Rails.root.join('tools').to_s,
-      database.to_s, project_id.to_s, :chdir => Rails.root.to_s,
+      database.to_s, project_id.to_s, version_digest.to_s, :chdir => Rails.root.to_s,
       :unsetenv_others => true
     )
     assert status.success?, "Python project owner failed (exit #{status.exitstatus})"
-    assert_equal response.body, candidate, 'Python project JSON differs from Rails bytes'
+    assert_equal expected_body || response.body, candidate, 'Python project JSON differs from Rails bytes'
   end
 end
