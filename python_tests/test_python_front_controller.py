@@ -45,6 +45,13 @@ from python_front_controller import (
     WIKI_INDEX_IDS_HEADER,
     WIKI_INDEX_COUNT_HEADER,
     WIKI_INDEX_DIGEST_HEADER,
+    WIKI_PRIVATE_INDEX_PREFLIGHT_HEADER,
+    WIKI_PRIVATE_INDEX_ADMIN_ID_HEADER,
+    WIKI_PRIVATE_INDEX_PROJECT_ID_HEADER,
+    WIKI_PRIVATE_INDEX_WIKI_ID_HEADER,
+    WIKI_PRIVATE_INDEX_IDS_HEADER,
+    WIKI_PRIVATE_INDEX_COUNT_HEADER,
+    WIKI_PRIVATE_INDEX_DIGEST_HEADER,
     WIKI_DETAIL_PREFLIGHT_HEADER,
     WIKI_DETAIL_PROJECT_ID_HEADER,
     WIKI_DETAIL_WIKI_ID_HEADER,
@@ -4811,6 +4818,118 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 wiki_index_owner_token=token,
                 users_detail_database=database, users_detail_owner_mode=True,
                 users_detail_owner_token=token,
+            )
+
+    async def test_private_wiki_index_owner_approval_fallback_and_mode_dispatch(self):
+        database = Path(self.directory.name) / "private-wiki-index.sqlite3"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        private_token = b"synthetic-private-wiki-index-token-for-tests"
+        public_token = b"synthetic-public-wiki-index-token-for-tests"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            wiki_index_database=database, wiki_index_owner_mode=True,
+            wiki_index_owner_token=public_token,
+            wiki_private_index_database=database, wiki_private_index_owner_mode=True,
+            wiki_private_index_owner_token=private_token,
+        )
+        digest = b"a" * 64
+        approval = [
+            (b"cache-control", b"no-cache"),
+            (WIKI_PRIVATE_INDEX_PREFLIGHT_HEADER, b"approved"),
+            (WIKI_PRIVATE_INDEX_ADMIN_ID_HEADER, b"1"),
+            (WIKI_PRIVATE_INDEX_PROJECT_ID_HEADER, b"2"),
+            (WIKI_PRIVATE_INDEX_WIKI_ID_HEADER, b"3"),
+            (WIKI_PRIVATE_INDEX_IDS_HEADER, b"4"),
+            (WIKI_PRIVATE_INDEX_COUNT_HEADER, b"1"),
+            (WIKI_PRIVATE_INDEX_DIGEST_HEADER, digest),
+        ]
+        fallback = (200, [(b"content-type", b"application/json; charset=utf-8")],
+                    [b'{"wiki_pages":[]}'])
+        path = b"/projects/onlinestore/wiki/index.json"
+        headers = [(b"host", b"redmine.example.test"),
+                   (b"x-redmine-api-key", b"synthetic-api-key"),
+                   (WIKI_PRIVATE_INDEX_PREFLIGHT_HEADER, b"forged")]
+        body = b'{"wiki_pages":[{"title":"Private"}]}'
+        self.backend.scripted_responses = [(204, approval, [b""])]
+        with patch("python_front_controller.wiki_private_index_json", return_value=body) as render:
+            output = await self.request(front=front, method="GET", path=path,
+                                        query=b"", chunks=[b""], headers=headers)
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.wiki_private_index_owned_responses)
+        self.assertIn((WIKI_PRIVATE_INDEX_PREFLIGHT_HEADER, private_token),
+                      self.backend.requests[0]["headers"])
+        self.assertIn((b"x-redmine-api-key", b"synthetic-api-key"),
+                      self.backend.requests[0]["headers"])
+        render.assert_called_once_with(
+            database, project_identifier="onlinestore", expected_admin_id=1,
+            expected_project_id=2, expected_wiki_id=3, expected_ids=(4,),
+            expected_count=1, expected_digest=digest.decode(),
+        )
+        self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"),
+                      output[0]["headers"])
+        self.assertIn((b"etag", b'W/"' + hashlib.sha256(body).hexdigest()[:32].encode() + b'"'),
+                      output[0]["headers"])
+        for name, _ in approval[1:]:
+            self.assertNotIn(name, [header for header, _ in output[0]["headers"]])
+
+        for changed in (
+            [*approval, (WIKI_PRIVATE_INDEX_ADMIN_ID_HEADER, b"1")],
+            [(name, b"0" if name == WIKI_PRIVATE_INDEX_ADMIN_ID_HEADER else value)
+             for name, value in approval],
+            [(name, b"private" if name == b"cache-control" else value)
+             for name, value in approval],
+            [*approval, (b"etag", b'W/"old"')],
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(204, changed, [b""]), fallback]
+            output = await self.request(front=front, method="GET", path=path,
+                                        query=b"", chunks=[b""], headers=headers)
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(fallback[2][0], b"".join(
+                item.get("body", b"") for item in output[1:]))
+            self.assertNotIn(WIKI_PRIVATE_INDEX_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[1]["headers"]])
+
+        for extra in ([(b"x-redmine-api-key", b"second")],
+                      [(b"forwarded", b"for=synthetic")],
+                      [(b"authorization", b"Bearer synthetic")],
+                      [(b"cookie", b"session=synthetic")],
+                      [(b"if-none-match", b'"old"')]):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [fallback]
+            await self.request(front=front, method="GET", path=path,
+                               query=b"", chunks=[b""], headers=[*headers, *extra])
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertNotIn(WIKI_PRIVATE_INDEX_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[0]["headers"]])
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [(204, fallback[1], [b""])]
+        await self.request(front=front, method="GET", path=path,
+                           query=b"", chunks=[b""],
+                           headers=[(b"host", b"redmine.example.test")])
+        self.assertIn((WIKI_INDEX_PREFLIGHT_HEADER, public_token),
+                      self.backend.requests[0]["headers"])
+        with self.assertRaisesRegex(ValueError, "tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                wiki_index_database=database, wiki_index_owner_mode=True,
+                wiki_index_owner_token=private_token,
+                wiki_private_index_database=database, wiki_private_index_owner_mode=True,
+                wiki_private_index_owner_token=private_token,
             )
 
     async def test_wiki_detail_owner_approval_and_fallback(self):
