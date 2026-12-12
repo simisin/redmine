@@ -765,6 +765,8 @@ class Redmine::ApiTest::PythonIssueDetailOwnerTest < Redmine::ApiTest::Base
   test 'role row drift after authorization retains Rails' do
     require_sqlite_candidate
     with_candidate do
+      get PATH
+      assert_response :ok
       connection = Role.connection
       original = connection.method(:select_one)
       altered = false
