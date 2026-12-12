@@ -302,7 +302,7 @@ def issue_detail_json(
                 or issue["is_private"] != 0
                 or issue["estimated_hours"] is not None
                 or any(issue[name] is not None for name in (
-                    "parent_id", "assigned_to_id", "category_id", "fixed_version_id",
+                    "parent_id", "assigned_to_id", "fixed_version_id",
                 ))
                 or issue["root_id"] != expected_issue_id
                 or type(issue["lft"]) is not int or type(issue["rgt"]) is not int
@@ -363,9 +363,23 @@ def issue_detail_json(
             firstname = _text(author["firstname"], required=True)
             lastname = _text(author["lastname"], required=True)
             author_name = f"{firstname} {lastname}"
+            category_id = issue["category_id"]
+            category_name = None
+            if category_id is not None:
+                category_id = _id(category_id)
+                _guard_row(
+                    db, "issue_categories", category_id,
+                    {"name": MAX_TEXT_BYTES}, ("project_id",),
+                )
+                category = _row(
+                    db, "issue_categories", ("id", "project_id", "name"), category_id,
+                )
+                if category["project_id"] != expected_project_id:
+                    raise IssueDetailRouteUnavailable("Issue category project changed")
+                category_name = _text(category["name"], required=True)
 
             values: list[object] = [
-                "issue-detail-v1", expected_anonymous_id, expected_role_id,
+                "issue-detail-v2", expected_anonymous_id, expected_role_id,
                 expected_project_id, expected_issue_id,
                 "rest_api_enabled=1", "login_required=0",
                 "user_format=firstname_lastname", project_name, 1, True, 2,
@@ -373,7 +387,8 @@ def issue_detail_json(
                 expected_issue_id, expected_project_id, project_name,
                 tracker_id, tracker_name, status_id, status_name, status_closed,
                 priority_id, priority_name, author_id, author_name,
-                firstname, lastname, subject, description, start_date, due_date,
+                firstname, lastname, category_id, category_name,
+                subject, description, start_date, due_date,
                 done_ratio, False, None, None, created_on, updated_on, closed_on,
             ]
             if _digest(values) != expected_digest:
@@ -388,6 +403,8 @@ def issue_detail_json(
                                "is_closed": status_closed},
                     "priority": {"id": priority_id, "name": priority_name},
                     "author": {"id": author_id, "name": author_name},
+                    **({"category": {"id": category_id, "name": category_name}}
+                       if category_id is not None else {}),
                     "subject": subject, "description": description,
                     "start_date": start_date, "due_date": due_date,
                     "done_ratio": done_ratio, "is_private": False,

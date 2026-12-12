@@ -51,6 +51,7 @@ class PythonIssueDetailRouteTest(unittest.TestCase):
             db.execute("INSERT INTO enabled_modules VALUES (3, 'issue_tracking')")
             db.execute("CREATE TABLE custom_fields (type TEXT)")
             db.execute("CREATE TABLE custom_values (customized_type TEXT, customized_id INTEGER)")
+            db.execute("CREATE TABLE issue_categories (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT)")
             db.execute("CREATE TABLE trackers (id INTEGER PRIMARY KEY, name TEXT)")
             db.execute("INSERT INTO trackers VALUES (2, 'Bug')")
             db.execute("CREATE TABLE issue_statuses (id INTEGER PRIMARY KEY, name TEXT, is_closed INTEGER)")
@@ -73,13 +74,14 @@ class PythonIssueDetailRouteTest(unittest.TestCase):
                 "'2026-01-03 04:05:06', NULL)"
             )
 
-    def digest(self, *, subject="Sea & <tag>", project="Sample project", author="Alice Example"):
+    def digest(self, *, subject="Sea & <tag>", project="Sample project", author="Alice Example",
+               category_id=None, category_name=None):
         return _digest([
-            "issue-detail-v1", 9, 5, 3, 7,
+            "issue-detail-v2", 9, 5, 3, 7,
             "rest_api_enabled=1", "login_required=0", "user_format=firstname_lastname",
             project, 1, True, 2, "--- :view_issues", None, True,
             7, 3, project, 2, "Bug", 1, "New", False,
-            6, "Normal", 4, author, "Alice", "Example",
+            6, "Normal", 4, author, "Alice", "Example", category_id, category_name,
             subject, None, "2026-01-02", None, 0, False, None, None,
             "2026-01-02T03:04:05Z", "2026-01-03T04:05:06Z", None,
         ])
@@ -115,6 +117,32 @@ class PythonIssueDetailRouteTest(unittest.TestCase):
              "closed_on"],
             list(issue),
         )
+
+    def test_project_category_matches_approved_json_and_rejects_drift(self):
+        self.update(
+            "INSERT INTO issue_categories VALUES (11, 3, '分類 & <tag>')"
+        )
+        self.update("UPDATE issues SET category_id = 11 WHERE id = 7")
+        digest = self.digest(category_id=11, category_name="分類 & <tag>")
+        before = self.database.read_bytes()
+        body = self.render(digest)
+        self.assertEqual(before, self.database.read_bytes())
+        self.assertEqual(
+            {"id": 11, "name": "分類 & <tag>"},
+            json.loads(body)["issue"]["category"],
+        )
+        self.assertIn(b'"category":{"id":11,"name":', body)
+        self.assertIn(b"\\u0026 \\u003ctag\\u003e", body)
+
+        self.update("UPDATE issue_categories SET name = 'Changed' WHERE id = 11")
+        with self.assertRaisesRegex(IssueDetailRouteUnavailable, "approval changed"):
+            self.render(digest)
+        self.update("UPDATE issue_categories SET name = '分類 & <tag>', project_id = 2 WHERE id = 11")
+        with self.assertRaisesRegex(IssueDetailRouteUnavailable, "category project changed"):
+            self.render(digest)
+        self.update("UPDATE issue_categories SET project_id = 3, name = X'ff' WHERE id = 11")
+        with self.assertRaises(IssueDetailRouteUnavailable):
+            self.render(digest)
 
     def test_stale_issue_or_association_is_rejected(self):
         self.update("UPDATE issues SET subject = 'Changed' WHERE id = 7")

@@ -802,7 +802,7 @@ class IssuesController < ApplicationController
                         issue.project_id == project.id && issue.project.id == project.id &&
                         issue.is_private? == false && issue.parent_id.nil? && issue.leaf? &&
                         !Issue.where(parent_id: issue.id).exists? &&
-                        [issue.assigned_to_id, issue.category_id, issue.fixed_version_id].all?(&:nil?) &&
+                        [issue.assigned_to_id, issue.fixed_version_id].all?(&:nil?) &&
                         issue.estimated_hours.nil? && issue.total_estimated_hours.nil? &&
                         !IssueCustomField.exists? &&
                         !CustomValue.where(customized_type: 'Issue', customized_id: issue.id).exists? &&
@@ -831,6 +831,16 @@ class IssuesController < ApplicationController
     author_name = author.name
     return false unless python_issue_detail_text?(author_name) &&
                         author_name == "#{author.firstname} #{author.lastname}"
+
+    category = issue.category
+    return false unless category.nil? == issue.category_id.nil?
+
+    if category
+      return false unless category.instance_of?(IssueCategory) &&
+                          python_issue_detail_id?(category.id) &&
+                          category.id == issue.category_id && category.project_id == project.id &&
+                          python_issue_detail_text?(category.name, required: true)
+    end
     return false unless python_issue_detail_text?(issue.subject, required: true) &&
                         (issue.description.nil? ||
                          python_issue_detail_text?(issue.description, PYTHON_ISSUE_DETAIL_MAX_DESCRIPTION_BYTES)) &&
@@ -843,14 +853,15 @@ class IssuesController < ApplicationController
     closed_on = python_issue_detail_time(issue.closed_on)
     return false if [start_date, due_date, created_on, updated_on, closed_on].any?(false)
 
-    values = ['issue-detail-v1', anonymous.id, role.id, project.id, issue.id,
+    values = ['issue-detail-v2', anonymous.id, role.id, project.id, issue.id,
               'rest_api_enabled=1', 'login_required=0', 'user_format=firstname_lastname',
               project.name, project.status, project.is_public?, role.builtin,
               role_row['permissions'], role_row['settings'], true,
               issue.id, project.id, project.name,
               tracker.id, tracker.name, status.id, status.name, status.is_closed,
               priority.id, priority.name, author.id, author_name,
-              author.firstname, author.lastname, issue.subject, issue.description,
+              author.firstname, author.lastname, category&.id, category&.name,
+              issue.subject, issue.description,
               start_date, due_date, issue.done_ratio, issue.is_private?,
               nil, nil, created_on, updated_on, closed_on]
     return false if @python_issue_detail_sql_wrote
