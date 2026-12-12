@@ -110,6 +110,7 @@ from python_users_detail_route import UsersDetailRouteUnavailable, users_detail_
 from python_projects_index_route import ProjectsIndexRouteUnavailable, projects_index_json
 from python_wiki_index_route import WikiIndexRouteUnavailable, wiki_index_json
 from python_wiki_detail_route import WikiDetailRouteUnavailable, wiki_detail_json
+from python_wiki_revision_route import WikiRevisionRouteUnavailable, wiki_revision_json
 from python_trackers_route import (
     MAX_TRACKERS_JSON_BYTES,
     TrackersRouteUnavailable,
@@ -219,6 +220,18 @@ WIKI_DETAIL_PAGE_ID_HEADER = b"x-redmine-python-wiki-detail-page-id"
 WIKI_DETAIL_CONTENT_ID_HEADER = b"x-redmine-python-wiki-detail-content-id"
 WIKI_DETAIL_AUTHOR_ID_HEADER = b"x-redmine-python-wiki-detail-author-id"
 WIKI_DETAIL_DIGEST_HEADER = b"x-redmine-python-wiki-detail-digest"
+WIKI_REVISION_JSON_PATH = re.compile(
+    rb"\A/projects/((?![0-9]+/)[a-z0-9_-]{1,100})/wiki/([A-Z][A-Za-z0-9_-]{0,99})/([1-9][0-9]{0,18})\.json\Z"
+)
+WIKI_REVISION_PREFLIGHT_HEADER = b"x-redmine-python-wiki-revision-preflight"
+WIKI_REVISION_PROJECT_ID_HEADER = b"x-redmine-python-wiki-revision-project-id"
+WIKI_REVISION_WIKI_ID_HEADER = b"x-redmine-python-wiki-revision-wiki-id"
+WIKI_REVISION_PAGE_ID_HEADER = b"x-redmine-python-wiki-revision-page-id"
+WIKI_REVISION_CONTENT_ID_HEADER = b"x-redmine-python-wiki-revision-content-id"
+WIKI_REVISION_ROW_ID_HEADER = b"x-redmine-python-wiki-revision-row-id"
+WIKI_REVISION_VERSION_HEADER = b"x-redmine-python-wiki-revision-version"
+WIKI_REVISION_AUTHOR_ID_HEADER = b"x-redmine-python-wiki-revision-author-id"
+WIKI_REVISION_DIGEST_HEADER = b"x-redmine-python-wiki-revision-digest"
 GROUPS_JSON_PATH = b"/groups.json"
 GROUPS_PREFLIGHT_HEADER = b"x-redmine-python-groups-preflight"
 GROUP_DETAIL_JSON_PATH = re.compile(rb"\A/groups/([1-9][0-9]{0,18})\.json\Z")
@@ -321,6 +334,15 @@ OWNER_PREFLIGHT_HEADERS = {
     WIKI_DETAIL_CONTENT_ID_HEADER,
     WIKI_DETAIL_AUTHOR_ID_HEADER,
     WIKI_DETAIL_DIGEST_HEADER,
+    WIKI_REVISION_PREFLIGHT_HEADER,
+    WIKI_REVISION_PROJECT_ID_HEADER,
+    WIKI_REVISION_WIKI_ID_HEADER,
+    WIKI_REVISION_PAGE_ID_HEADER,
+    WIKI_REVISION_CONTENT_ID_HEADER,
+    WIKI_REVISION_ROW_ID_HEADER,
+    WIKI_REVISION_VERSION_HEADER,
+    WIKI_REVISION_AUTHOR_ID_HEADER,
+    WIKI_REVISION_DIGEST_HEADER,
     USERS_DETAIL_USER_ID_HEADER,
     USERS_DETAIL_ANONYMOUS_ID_HEADER,
     USERS_DETAIL_DIGEST_HEADER,
@@ -574,6 +596,9 @@ class PythonFrontController:
         wiki_detail_database: Path | None = None,
         wiki_detail_owner_mode: bool = False,
         wiki_detail_owner_token: bytes | None = None,
+        wiki_revision_database: Path | None = None,
+        wiki_revision_owner_mode: bool = False,
+        wiki_revision_owner_token: bytes | None = None,
         groups_database: Path | None = None,
         groups_owner_mode: bool = False,
         groups_owner_token: bytes | None = None,
@@ -850,6 +875,23 @@ class PythonFrontController:
                 time.tzset()
             if datetime.now().astimezone().utcoffset() != timedelta(0):
                 raise ValueError("Wiki detail owner process timezone must be UTC")
+        if wiki_revision_database is not None and not wiki_revision_database.is_absolute():
+            raise ValueError("Wiki revision SQLite database path must be absolute")
+        if type(wiki_revision_owner_mode) is not bool:
+            raise ValueError("Wiki revision owner mode is invalid")
+        if wiki_revision_owner_mode and (
+            wiki_revision_database is None
+            or not isinstance(wiki_revision_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(wiki_revision_owner_token)
+        ):
+            raise ValueError("Wiki revision owner configuration is invalid")
+        if wiki_revision_owner_mode:
+            if os.environ.get("TZ") != "UTC":
+                raise ValueError("Wiki revision owner process timezone must be UTC")
+            if hasattr(time, "tzset"):
+                time.tzset()
+            if datetime.now().astimezone().utcoffset() != timedelta(0):
+                raise ValueError("Wiki revision owner process timezone must be UTC")
         if users_detail_owner_mode and (
             users_detail_database is None
             or not isinstance(users_detail_owner_token, bytes)
@@ -954,6 +996,7 @@ class PythonFrontController:
                 (projects_index_owner_mode, projects_index_owner_token),
                 (wiki_index_owner_mode, wiki_index_owner_token),
                 (wiki_detail_owner_mode, wiki_detail_owner_token),
+                (wiki_revision_owner_mode, wiki_revision_owner_token),
                 (issue_status_owner_mode, issue_status_owner_token),
                 (trackers_owner_mode, trackers_owner_token),
                 (issue_priorities_owner_mode, issue_priorities_owner_token),
@@ -1082,6 +1125,11 @@ class PythonFrontController:
                 _sqlite_file(wiki_detail_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Wiki detail owner database is invalid") from exc
+        if wiki_revision_owner_mode:
+            try:
+                _sqlite_file(wiki_revision_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Wiki revision owner database is invalid") from exc
         if groups_owner_mode:
             try:
                 _sqlite_file(groups_database)
@@ -1217,6 +1265,11 @@ class PythonFrontController:
         self.wiki_detail_owner_token = (
             wiki_detail_owner_token if wiki_detail_owner_mode else None
         )
+        self.wiki_revision_database = wiki_revision_database
+        self.wiki_revision_owner_mode = wiki_revision_owner_mode
+        self.wiki_revision_owner_token = (
+            wiki_revision_owner_token if wiki_revision_owner_mode else None
+        )
         self.groups_database = groups_database
         self.groups_owner_mode = groups_owner_mode
         self.groups_owner_token = groups_owner_token if groups_owner_mode else None
@@ -1320,6 +1373,7 @@ class PythonFrontController:
         self.users_detail_owned_responses = 0
         self.wiki_index_owned_responses = 0
         self.wiki_detail_owned_responses = 0
+        self.wiki_revision_owned_responses = 0
         self.groups_promotions = 0
         self.groups_owned_responses = 0
         self.group_detail_owned_responses = 0
@@ -1629,6 +1683,29 @@ class PythonFrontController:
                     partial(wiki_detail_json, project_identifier=match.group(1).decode("ascii"),
                             page_title=match.group(2).decode("ascii")),
                 )
+        if self.wiki_revision_owner_mode:
+            match = WIKI_REVISION_JSON_PATH.fullmatch(target)
+            if match is not None:
+                if any(
+                    name in {
+                        b"authorization", b"proxy-authorization", b"cookie",
+                        b"x-redmine-api-key", b"x-redmine-switch-user",
+                        b"x-auth-request-user", b"x-remote-user", b"forwarded",
+                    } or name.startswith(b"x-forwarded-")
+                    for name, _ in headers
+                ):
+                    return None
+                version = int(match.group(3))
+                if version > 2**63 - 1:
+                    return None
+                return OwnedJSONRoute(
+                    "wiki_revision", WIKI_REVISION_PREFLIGHT_HEADER,
+                    self.wiki_revision_owner_token, self.wiki_revision_database,
+                    partial(wiki_revision_json,
+                            project_identifier=match.group(1).decode("ascii"),
+                            page_title=match.group(2).decode("ascii"),
+                            version=version),
+                )
         if self.project_owner_mode:
             match = PROJECT_JSON_PATH.fullmatch(target)
             if match is not None:
@@ -1923,7 +2000,7 @@ class PythonFrontController:
             if owner_route is not None and owner_route.kind in {
                 "versions", "version_detail", "time_entry_detail", "membership_detail",
                 "memberships_index", "queries_index", "users_detail",
-                "projects_index", "wiki_index", "wiki_detail",
+                "projects_index", "wiki_index", "wiki_detail", "wiki_revision",
             }:
                 if scope.get("path") != target.decode("ascii"):
                     owner_route = None
@@ -2397,6 +2474,64 @@ class PythonFrontController:
                                         )
                                     else:
                                         render = None
+                                if owner_route.kind == "wiki_revision":
+                                    bound_ids = []
+                                    for header in (
+                                        WIKI_REVISION_PROJECT_ID_HEADER, WIKI_REVISION_WIKI_ID_HEADER,
+                                        WIKI_REVISION_PAGE_ID_HEADER, WIKI_REVISION_CONTENT_ID_HEADER,
+                                        WIKI_REVISION_ROW_ID_HEADER, WIKI_REVISION_VERSION_HEADER,
+                                    ):
+                                        values = [
+                                            value for name, value in response.headers.raw
+                                            if name.lower() == header
+                                        ]
+                                        if (
+                                            len(values) != 1
+                                            or OWNER_APPROVED_ID.fullmatch(values[0]) is None
+                                            or int(values[0]) > 2**63 - 1
+                                        ):
+                                            break
+                                        bound_ids.append(int(values[0]))
+                                    authors = [
+                                        value for name, value in response.headers.raw
+                                        if name.lower() == WIKI_REVISION_AUTHOR_ID_HEADER
+                                    ]
+                                    digests = [
+                                        value for name, value in response.headers.raw
+                                        if name.lower() == WIKI_REVISION_DIGEST_HEADER
+                                    ]
+                                    cache_headers = [
+                                        value for name, value in response.headers.raw
+                                        if name.lower() == b"cache-control"
+                                    ]
+                                    cache_validators = {
+                                        b"etag", b"last-modified", b"expires", b"pragma",
+                                    }
+                                    if (
+                                        len(bound_ids) == 6 and len(authors) == 1
+                                        and bound_ids[5] == owner_route.render.keywords["version"]
+                                        and re.fullmatch(rb"(?:0|[1-9][0-9]{0,18})", authors[0])
+                                        and int(authors[0]) <= 2**63 - 1
+                                        and len(digests) == 1
+                                        and OWNER_APPROVED_DIGEST.fullmatch(digests[0])
+                                        and cache_headers == [b"no-cache"]
+                                        and not any(
+                                            name.lower() in cache_validators
+                                            for name, _ in response.headers.raw
+                                        )
+                                    ):
+                                        render = partial(
+                                            render, expected_project_id=bound_ids[0],
+                                            expected_wiki_id=bound_ids[1],
+                                            expected_page_id=bound_ids[2],
+                                            expected_content_id=bound_ids[3],
+                                            expected_row_id=bound_ids[4],
+                                            expected_version=bound_ids[5],
+                                            expected_author_id=int(authors[0]),
+                                            expected_digest=digests[0].decode("ascii"),
+                                        )
+                                    else:
+                                        render = None
                                 if owner_route.kind == "document_detail":
                                     bound_ids = []
                                     for header in (
@@ -2632,6 +2767,7 @@ class PythonFrontController:
                                         ProjectsIndexRouteUnavailable,
                                         WikiIndexRouteUnavailable,
                                         WikiDetailRouteUnavailable,
+                                        WikiRevisionRouteUnavailable,
                                         TimeoutError,
                                     ):
                                         pass
@@ -2640,11 +2776,11 @@ class PythonFrontController:
                                         response_headers, len(rendered),
                                         etag=(
                                             b'W/"' + hashlib.sha256(rendered).hexdigest()[:32].encode("ascii") + b'"'
-                                            if owner_route.kind in {"queries_index", "users_detail", "projects_index", "wiki_index", "wiki_detail"} else None
+                                            if owner_route.kind in {"queries_index", "users_detail", "projects_index", "wiki_index", "wiki_detail", "wiki_revision"} else None
                                         ),
                                         cache_control=(
                                             b"max-age=0, private, must-revalidate"
-                                            if owner_route.kind in {"users_detail", "projects_index", "wiki_index", "wiki_detail"} else b"no-store"
+                                            if owner_route.kind in {"users_detail", "projects_index", "wiki_index", "wiki_detail", "wiki_revision"} else b"no-store"
                                         ),
                                     )
                                     if rendered is not None
@@ -2702,6 +2838,8 @@ class PythonFrontController:
                                         self.wiki_index_owned_responses += 1
                                     elif owner_route.kind == "wiki_detail":
                                         self.wiki_detail_owned_responses += 1
+                                    elif owner_route.kind == "wiki_revision":
+                                        self.wiki_revision_owned_responses += 1
                                     elif owner_route.kind == "groups":
                                         self.groups_owned_responses += 1
                                     elif owner_route.kind == "group_detail":
@@ -3365,6 +3503,14 @@ def main() -> None:
     wiki_detail_owner_token = os.environ.get(
         "REDMINE_PYTHON_FRONT_WIKI_DETAIL_OWNER_TOKEN"
     )
+    wiki_revision_owner_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_WIKI_REVISION_OWNER", "0"
+    )
+    if wiki_revision_owner_mode not in {"0", "1"}:
+        raise ValueError("Wiki revision owner mode is invalid")
+    wiki_revision_owner_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_WIKI_REVISION_OWNER_TOKEN"
+    )
     groups_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_GROUPS_OWNER", "0")
     if groups_owner_mode not in {"0", "1"}:
         raise ValueError("Groups owner mode is invalid")
@@ -3639,6 +3785,17 @@ def main() -> None:
         wiki_detail_owner_token=(
             wiki_detail_owner_token.encode("ascii")
             if wiki_detail_owner_mode == "1" and wiki_detail_owner_token
+            else None
+        ),
+        wiki_revision_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_WIKI_REVISION_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_WIKI_REVISION_SQLITE_DB")
+            else None
+        ),
+        wiki_revision_owner_mode=wiki_revision_owner_mode == "1",
+        wiki_revision_owner_token=(
+            wiki_revision_owner_token.encode("ascii")
+            if wiki_revision_owner_mode == "1" and wiki_revision_owner_token
             else None
         ),
         groups_database=(
