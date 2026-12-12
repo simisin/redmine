@@ -51,6 +51,12 @@ from python_front_controller import (
     USERS_INDEX_OFFSET_HEADER,
     USERS_INDEX_LIMIT_HEADER,
     USERS_INDEX_DIGEST_HEADER,
+    ISSUE_DETAIL_PREFLIGHT_HEADER,
+    ISSUE_DETAIL_ISSUE_ID_HEADER,
+    ISSUE_DETAIL_PROJECT_ID_HEADER,
+    ISSUE_DETAIL_ANONYMOUS_ID_HEADER,
+    ISSUE_DETAIL_ROLE_ID_HEADER,
+    ISSUE_DETAIL_DIGEST_HEADER,
     WIKI_INDEX_PREFLIGHT_HEADER,
     WIKI_INDEX_PROJECT_ID_HEADER,
     WIKI_INDEX_WIKI_ID_HEADER,
@@ -156,6 +162,7 @@ from python_news_route import news_detail_json
 from python_news_index_route import news_index_json
 from python_issue_relations_route import issue_relation_detail_json, issue_relations_json
 from python_issue_route import issue_json_with_oracle, issue_scalars
+from python_issue_detail_route import IssueDetailRouteUnavailable
 from python_issue_priorities_route import issue_priorities_json, issue_priorities_json_with_oracle
 from python_time_entry_activities_route import (
     time_entry_activities_json, time_entry_activities_json_with_oracle,
@@ -5252,6 +5259,189 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 custom_fields_index_database=database,
                 custom_fields_index_owner_mode=True,
                 custom_fields_index_owner_token=token,
+            )
+
+    async def test_issue_detail_owner_approval_and_fallback(self):
+        database = Path(self.directory.name) / "issue-detail.sqlite3"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        token = b"synthetic-issue-detail-owner-token-for-tests"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            issue_database=database,
+            issue_detail_database=database, issue_detail_owner_mode=True,
+            issue_detail_owner_token=token,
+        )
+        approval = [
+            (b"cache-control", b"no-cache"),
+            (ISSUE_DETAIL_PREFLIGHT_HEADER, b"approved"),
+            (ISSUE_DETAIL_ISSUE_ID_HEADER, b"7"),
+            (ISSUE_DETAIL_PROJECT_ID_HEADER, b"2"),
+            (ISSUE_DETAIL_ANONYMOUS_ID_HEADER, b"3"),
+            (ISSUE_DETAIL_ROLE_ID_HEADER, b"4"),
+            (ISSUE_DETAIL_DIGEST_HEADER, b"a" * 64),
+        ]
+        fallback = (
+            200, [(b"content-type", b"application/json; charset=utf-8")],
+            [b'{"issue":{"id":7,"subject":"Rails"}}'],
+        )
+        owned_body = b'{"issue":{"id":7,"subject":"Python"}}'
+        path = b"/issues/7.json"
+        self.backend.scripted_responses = [(204, approval, [b""])]
+        with patch("python_front_controller.issue_detail_json", return_value=owned_body) as render:
+            output = await self.request(
+                front=front, method="GET", path=path, query=b"", chunks=[b""],
+                headers=[(b"host", b"redmine.example.test"),
+                         (ISSUE_DETAIL_PREFLIGHT_HEADER, b"forged")],
+            )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(owned_body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.issue_detail_owned_responses)
+        self.assertEqual(0, front.issue_promotions)
+        self.assertIn((ISSUE_DETAIL_PREFLIGHT_HEADER, token),
+                      self.backend.requests[0]["headers"])
+        self.assertNotIn((ISSUE_DETAIL_PREFLIGHT_HEADER, b"forged"),
+                         self.backend.requests[0]["headers"])
+        render.assert_called_once_with(
+            database, expected_issue_id=7, expected_project_id=2,
+            expected_anonymous_id=3, expected_role_id=4,
+            expected_digest="a" * 64,
+        )
+        self.assertIn((b"content-type", b"application/json; charset=utf-8"),
+                      output[0]["headers"])
+        self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"),
+                      output[0]["headers"])
+        self.assertIn((b"etag", b'W/"' + hashlib.sha256(owned_body).hexdigest()[:32].encode() + b'"'),
+                      output[0]["headers"])
+        for name, _ in approval[1:]:
+            self.assertNotIn(name, [header for header, _ in output[0]["headers"]])
+
+        malformed = (
+            [*approval, (ISSUE_DETAIL_ISSUE_ID_HEADER, b"7")],
+            [(name, b"8" if name == ISSUE_DETAIL_ISSUE_ID_HEADER else value)
+             for name, value in approval],
+            [(name, b"0" if name == ISSUE_DETAIL_PROJECT_ID_HEADER else value)
+             for name, value in approval],
+            [(name, b"01" if name == ISSUE_DETAIL_ANONYMOUS_ID_HEADER else value)
+             for name, value in approval],
+            [(name, b"A" * 64 if name == ISSUE_DETAIL_DIGEST_HEADER else value)
+             for name, value in approval],
+            [(name, b"private" if name == b"cache-control" else value)
+             for name, value in approval],
+            [*approval, (b"etag", b'W/"old"')],
+        )
+        for changed in malformed:
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(204, changed, [b""]), fallback]
+            output = await self.request(
+                front=front, method="GET", path=path, query=b"", chunks=[b""],
+            )
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(fallback[2][0], b"".join(
+                item.get("body", b"") for item in output[1:]))
+            self.assertNotIn(ISSUE_DETAIL_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[1]["headers"]])
+        with patch("python_front_controller.issue_detail_json",
+                   side_effect=IssueDetailRouteUnavailable("changed")):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(204, approval, [b""]), fallback]
+            output = await self.request(
+                front=front, method="GET", path=path, query=b"", chunks=[b""],
+            )
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(fallback[2][0], b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.issue_detail_owned_responses)
+
+    async def test_issue_detail_owner_request_guards(self):
+        database = Path(self.directory.name) / "issue-detail-guards.sqlite3"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        token = b"synthetic-issue-detail-owner-token-for-tests"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            issue_detail_database=database, issue_detail_owner_mode=True,
+            issue_detail_owner_token=token,
+        )
+        fallback = (
+            200, [(b"content-type", b"application/json")],
+            [b'{"issue":{"id":7}}'],
+        )
+        path = b"/issues/7.json"
+        cases = []
+        for extra in (
+            [(b"authorization", b"Bearer synthetic")],
+            [(b"proxy-authorization", b"Basic synthetic")],
+            [(b"cookie", b"session=synthetic")],
+            [(b"x-redmine-api-key", b"synthetic")],
+            [(b"x-redmine-switch-user", b"2")],
+            [(b"x-auth-request-user", b"other")],
+            [(b"x-remote-user", b"other")],
+            [(b"remote-user", b"other")],
+            [(b"x-real-ip", b"203.0.113.10")],
+            [(b"x-original-url", b"/other.json")],
+            [(b"x-rewrite-url", b"/other.json")],
+            [(b"forwarded", b"for=synthetic")],
+            [(b"x-forwarded-user", b"other")],
+            [(b"if-none-match", b'"old"')],
+            [(b"range", b"bytes=0-1")],
+            [(b"x-redmine-nometa", b"1")],
+        ):
+            cases.append(("GET", path, b"", [b""],
+                          [(b"host", b"redmine.example.test"), *extra], None))
+        cases.extend((
+            ("POST", path, b"", [b""], [], None),
+            ("GET", path, b"include=relations", [b""], [], None),
+            ("GET", path, b"", [b"body"], [], None),
+            ("GET", b"/issues/07.json", b"", [b""], [], None),
+            ("GET", b"/issues/%37.json", b"", [b""], [], None),
+            ("GET", b"/issues/9223372036854775808.json", b"", [b""], [], None),
+            ("GET", path, b"", [b""], [], "/issues/alias.json"),
+        ))
+        for method, raw_path, query, chunks, headers, decoded_path in cases:
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [fallback]
+            request_headers = headers or [(b"host", b"redmine.example.test")]
+            await self.request(
+                front=front, method=method, path=raw_path, query=query,
+                chunks=chunks, headers=request_headers, decoded_path=decoded_path,
+            )
+            self.assertEqual(1, len(self.backend.requests),
+                             (method, raw_path, query, headers, decoded_path))
+            self.assertNotIn(ISSUE_DETAIL_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[0]["headers"]],
+                             (method, raw_path, query, headers, decoded_path))
+        self.assertEqual(0, front.issue_detail_owned_responses)
+
+        with self.assertRaisesRegex(ValueError, "tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                issue_detail_database=database, issue_detail_owner_mode=True,
+                issue_detail_owner_token=token, users_index_database=database,
+                users_index_owner_mode=True, users_index_owner_token=token,
             )
 
     async def test_private_wiki_index_owner_approval_fallback_and_mode_dispatch(self):

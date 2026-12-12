@@ -17,9 +17,26 @@
 # along with this program; if not, write to the Free Software
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
+require 'digest'
+require 'redmine/views/builders/json'
+
 class IssuesController < ApplicationController
+  PYTHON_ISSUE_DETAIL_VIEW_SHA256 = 'ed1c4c02a229916758a99cda1983fc7c92a466cf1ceea5519a645d9b686d52d2'
+  PYTHON_ISSUE_DETAIL_STRUCTURE_SHA256 = '33fd36e7993d53b0adff93b1c65790befeb625bfbe372a79adb75499bb88981b'
+  PYTHON_ISSUE_DETAIL_JSON_SHA256 = '119d4369ff99807077bc78684be8270d61d88e10ae302405a5697f8a7dee5fd9'
+  PYTHON_ISSUE_DETAIL_AS_ENCODING_SHA256 = '429aa42e84467324d7bdef291fc6e1e695dceb2882a3826e43170a6a4fef765f'
+  PYTHON_ISSUE_DETAIL_AS_OBJECT_JSON_SHA256 = 'fb318589f6f1c6fe97bbafaf0b2e93528f53aa518f359fc83ffeda01521cae1c'
+  PYTHON_ISSUE_DETAIL_JSON_221_COMMON_SHA256 = '4517bbea2ec577573dae3b065171e9c2fb73c2b47952a0359c7ae13e8c9dafb1'
+  PYTHON_ISSUE_DETAIL_JSON_221_STATE_SHA256 = '4eb20f9738d4be3df512b1e7adfef44e6dc72c47167c340b2eb27d1a79ff679f'
+  PYTHON_ISSUE_DETAIL_JSON_330_COMMON_SHA256 = 'f8567b712f3bfada3c3a49c5795c98f515a0b0e39f10d46f2982b469526df0de'
+  PYTHON_ISSUE_DETAIL_JSON_330_STATE_SHA256 = '103dae0b2e13aa9dd5e9985f83480c3db34522f4a6601b4ccc3b4108de0b4ec3'
+  PYTHON_ISSUE_DETAIL_MAX_TEXT_BYTES = 4096
+  PYTHON_ISSUE_DETAIL_MAX_DESCRIPTION_BYTES = 32768
+  PYTHON_ISSUE_DETAIL_MAX_ROLE_BYTES = 16384
+
   default_search_scope :issues
 
+  prepend_around_action :track_python_issue_detail_sql, :only => :show
   before_action :find_issue, :only => [:show, :edit, :update, :issue_tab]
   before_action :find_issues, :only => [:bulk_edit, :bulk_update, :destroy]
   before_action :authorize, :except => [:index, :new, :create]
@@ -129,6 +146,7 @@ class IssuesController < ApplicationController
           @changesets = @issue.changesets.visible.preload(:repository, :user).to_a
           @changesets.reverse! if User.current.wants_comments_in_reverse_order?
         end
+        return if python_issue_detail_preflight?
       end
       format.atom do
         render :template => 'journals/index', :layout => false,
@@ -491,6 +509,367 @@ class IssuesController < ApplicationController
   end
 
   private
+
+  def python_issue_detail_marked?
+    action_name == 'show' && request.get? &&
+      request.headers['X-Redmine-Python-Issue-Detail-Preflight'].present? &&
+      %r{\A/issues/[1-9][0-9]{0,18}\.json\z}.match?(request.path)
+  end
+
+  def track_python_issue_detail_sql
+    return yield unless python_issue_detail_marked?
+
+    @python_issue_detail_sql_wrote = false
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      @python_issue_detail_sql_wrote = true unless /\ASELECT\b/i.match?(payload[:sql].to_s.lstrip)
+    end
+    begin
+      yield
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+  end
+
+  def python_issue_detail_builtin_method?(owner, method_name, expected_owner, relative_file)
+    method = owner.instance_method(method_name)
+    method.owner == expected_owner && method.source_location&.first == Rails.root.join(relative_file).to_s
+  end
+
+  def python_issue_detail_json_encoder?
+    spec = Gem.loaded_specs['activesupport']
+    return false unless spec&.version.to_s == '8.1.4.1'
+
+    encoding_file = File.join(spec.full_gem_path, 'lib/active_support/json/encoding.rb')
+    object_file = File.join(spec.full_gem_path, 'lib/active_support/core_ext/object/json.rb')
+    return false unless Digest::SHA256.file(encoding_file).hexdigest == PYTHON_ISSUE_DETAIL_AS_ENCODING_SHA256 &&
+                        Digest::SHA256.file(object_file).hexdigest == PYTHON_ISSUE_DETAIL_AS_OBJECT_JSON_SHA256
+
+    encoding = ActiveSupport::JSON::Encoding
+    return false unless encoding.const_defined?(:JSONGemCoderEncoder, false)
+
+    expected = encoding.const_get(:JSONGemCoderEncoder, false)
+    return false unless ActiveSupport.json_encoder == expected
+
+    methods = [[Hash, :to_json, ActiveSupport::ToJsonWithActiveSupportEncoder, object_file],
+               [Hash, :as_json, Hash, object_file],
+               [Date, :as_json, Date, object_file],
+               [expected, :encode, expected, encoding_file]]
+    return false unless methods.all? do |owner, name, expected_owner, source_file|
+      method = owner.instance_method(name)
+      method.owner == expected_owner && method.source_location&.first == source_file
+    end
+
+    json_encode = ActiveSupport::JSON.method(:encode)
+    return false unless json_encode.owner == ActiveSupport::JSON.singleton_class &&
+                        json_encode.source_location&.first == encoding_file
+
+    cached = encoding.instance_variable_get(:@encoder_without_options)
+    return false unless cached.instance_of?(expected) && cached.instance_variable_get(:@options).instance_of?(Hash) &&
+                        cached.instance_variable_get(:@options).empty? &&
+                        cached.instance_variable_get(:@options).frozen? &&
+                        cached.instance_variable_get(:@escape) == true
+
+    cached_encode = cached.method(:encode)
+    return false unless cached_encode.owner == expected && cached_encode.source_location&.first == encoding_file
+
+    json_spec = Gem.loaded_specs['json']
+    return false unless json_spec
+
+    defaults = {indent: '', space: '', space_before: '', object_nl: '', array_nl: '',
+                allow_nan: false, ascii_only: false, max_nesting: 100, script_safe: false,
+                strict: true, depth: 0, buffer_initial_length: 1024, sort_keys: false}
+    case json_spec.version.to_s
+    when '2.21.2'
+      common_sha256 = PYTHON_ISSUE_DETAIL_JSON_221_COMMON_SHA256
+      state_sha256 = PYTHON_ISSUE_DETAIL_JSON_221_STATE_SHA256
+    when '3.3.0'
+      common_sha256 = PYTHON_ISSUE_DETAIL_JSON_330_COMMON_SHA256
+      state_sha256 = PYTHON_ISSUE_DETAIL_JSON_330_STATE_SHA256
+      defaults[:rfc8785] = false
+      defaults[:allow_duplicate_key] = false
+    else
+      return false
+    end
+
+    json_file = File.join(json_spec.full_gem_path, 'lib/json/common.rb')
+    state_file = File.join(json_spec.full_gem_path, 'lib/json/ext/generator/state.rb')
+    return false unless Digest::SHA256.file(json_file).hexdigest == common_sha256 &&
+                        Digest::SHA256.file(state_file).hexdigest == state_sha256
+
+    coder = expected.const_get(:CODER, false)
+    return false unless coder.instance_of?(::JSON::Coder)
+
+    dump = coder.method(:dump)
+    return false unless dump.owner == ::JSON::Coder && dump.source_location&.first == json_file
+
+    state = coder.instance_variable_get(:@state)
+    return false unless state.instance_of?(::JSON::Ext::Generator::State) && state.frozen?
+
+    generate = state.method(:generate)
+    return false unless generate.owner == ::JSON::Ext::Generator::State && generate.source_location.nil?
+
+    state_to_h = state.method(:to_h)
+    return false unless state_to_h.owner == ::JSON::Ext::Generator::State &&
+                        state_to_h.source_location&.first == state_file
+
+    options = state.to_h
+    callback = options[:as_json]
+    return false unless options.except(:as_json) == defaults && callback.instance_of?(Proc) &&
+                        callback.source_location == [encoding_file, 152] && callback.arity == 2 && !callback.lambda?
+
+    {issue: {subject: "<&>\u2028\u2029", start_date: Date.new(2026, 1, 2)}}.to_json ==
+      '{"issue":{"subject":"\\u003c\\u0026\\u003e\\u2028\\u2029","start_date":"2026-01-02"}}'
+  rescue NameError, SystemCallError, IOError, TypeError
+    false
+  end
+
+  def python_issue_detail_builtins?
+    methods = [
+      [IssuesController, :show, IssuesController, 'app/controllers/issues_controller.rb'],
+      [IssuesController, :find_issue, ApplicationController, 'app/controllers/application_controller.rb'],
+      [IssuesController, :authorize, ApplicationController, 'app/controllers/application_controller.rb'],
+      [IssuesController, :record_project_usage, ApplicationController, 'app/controllers/application_controller.rb'],
+      [Issue, :visible?, Issue, 'app/models/issue.rb'],
+      [Issue, :visible_custom_field_values, Issue, 'app/models/issue.rb'],
+      [Issue, :total_estimated_hours, Issue, 'app/models/issue.rb'],
+      [AnonymousUser, :logged?, AnonymousUser, 'app/models/anonymous_user.rb'],
+      [User, :name, User, 'app/models/user.rb'],
+      [User, :allowed_to?, User, 'app/models/user.rb'],
+      [Project, :module_enabled?, Project, 'app/models/project.rb'],
+      [Role, :permissions_all_trackers?, Role, 'app/models/role.rb'],
+      [CustomFieldsHelper, :render_api_custom_values, CustomFieldsHelper, 'app/helpers/custom_fields_helper.rb'],
+      [IssuesController, :include_in_api_response?, ApplicationHelper, 'app/helpers/application_helper.rb'],
+      [Redmine::Views::Builders::Structure, :initialize,
+       Redmine::Views::Builders::Structure, 'lib/redmine/views/builders/structure.rb'],
+      [Redmine::Views::Builders::Structure, :array,
+       Redmine::Views::Builders::Structure, 'lib/redmine/views/builders/structure.rb'],
+      [Redmine::Views::Builders::Structure, :method_missing,
+       Redmine::Views::Builders::Structure, 'lib/redmine/views/builders/structure.rb'],
+      [Redmine::Views::Builders::Structure, :encode_value,
+       Redmine::Views::Builders::Structure, 'lib/redmine/views/builders/structure.rb'],
+      [Redmine::Views::Builders::Json, :initialize,
+       Redmine::Views::Builders::Json, 'lib/redmine/views/builders/json.rb'],
+      [Redmine::Views::Builders::Json, :jsonp,
+       Redmine::Views::Builders::Json, 'lib/redmine/views/builders/json.rb'],
+      [Redmine::Views::Builders::Json, :output,
+       Redmine::Views::Builders::Json, 'lib/redmine/views/builders/json.rb']
+    ]
+    return false unless methods.all? do |owner, method_name, expected_owner, file|
+      python_issue_detail_builtin_method?(owner, method_name, expected_owner, file)
+    end
+    return false unless User.method(:name_formatter).source_location&.first ==
+                        Rails.root.join('app/models/user.rb').to_s
+
+    Digest::SHA256.file(Rails.root.join('app/views/issues/show.api.rsb')).hexdigest ==
+      PYTHON_ISSUE_DETAIL_VIEW_SHA256 &&
+      Digest::SHA256.file(Rails.root.join('lib/redmine/views/builders/structure.rb')).hexdigest ==
+        PYTHON_ISSUE_DETAIL_STRUCTURE_SHA256 &&
+      Digest::SHA256.file(Rails.root.join('lib/redmine/views/builders/json.rb')).hexdigest ==
+        PYTHON_ISSUE_DETAIL_JSON_SHA256
+  end
+
+  def python_issue_detail_text?(value, max_bytes = PYTHON_ISSUE_DETAIL_MAX_TEXT_BYTES, required: false)
+    value.is_a?(String) && value.valid_encoding? && value.bytesize <= max_bytes &&
+      (!required || !value.empty?)
+  end
+
+  def python_issue_detail_id?(value)
+    value.instance_of?(Integer) && value.between?(1, 2**63 - 1)
+  end
+
+  def python_issue_detail_time(value, required: false)
+    return nil if value.nil? && !required
+    return false unless value.is_a?(Time) && value.utc_offset.zero?
+
+    formatted = value.xmlschema(0)
+    python_issue_detail_text?(formatted, 64, required: true) ? formatted : false
+  end
+
+  def python_issue_detail_date(value)
+    return nil if value.nil?
+    return false unless value.is_a?(Date)
+
+    formatted = value.iso8601
+    python_issue_detail_text?(formatted, 32, required: true) ? formatted : false
+  end
+
+  def python_issue_detail_digest(values)
+    encoded = values.map do |value|
+      case value
+      when Integer then "I#{value}:".b
+      when String
+        text = value.encode(Encoding::UTF_8).b
+        "S#{text.bytesize}:".b + text
+      when NilClass then 'N:'.b
+      when TrueClass then 'T:'.b
+      when FalseClass then 'F:'.b
+      end
+    end
+    return nil if encoded.any?(&:nil?)
+
+    Digest::SHA256.hexdigest(encoded.join)
+  end
+
+  def python_issue_detail_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_ISSUE_DETAIL_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Issue-Detail-Preflight']
+    return false unless ENV['REDMINE_PYTHON_FRONT_ISSUE_DETAIL_OWNER'] == '1' &&
+                        token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker.is_a?(String)
+
+    match = %r{\A/issues/([1-9][0-9]{0,18})\.json\z}.match(request.path)
+    return false unless match && match[1].to_i <= 2**63 - 1 &&
+                        request.get? && request.format.json? && request.query_string.empty? &&
+                        request.content_length.to_i.zero?
+    return false unless request.headers['X-Redmine-API-Key'].nil? &&
+                        request.authorization.blank? && request.headers['Proxy-Authorization'].nil? &&
+                        request.headers['Cookie'].blank? && request.headers['X-Redmine-Switch-User'].nil? &&
+                        request.headers['X-Auth-Request-User'].nil? && request.headers['X-Remote-User'].nil? &&
+                        request.headers['Remote-User'].nil? && request.headers['X-Real-IP'].nil? &&
+                        request.headers['X-Original-URL'].nil? && request.headers['X-Rewrite-URL'].nil? &&
+                        request.headers['Forwarded'].nil?
+
+    forwarded_headers = request.headers.env.keys.grep(/\AHTTP_X_FORWARDED_/)
+    return false if (forwarded_headers - %w[HTTP_X_FORWARDED_FOR HTTP_X_FORWARDED_HOST
+                                            HTTP_X_FORWARDED_PORT HTTP_X_FORWARDED_PROTO]).any?
+
+    unsupported = %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since If-Range Range X-Redmine-Nometa]
+    return false if unsupported.any? {|name| !request.headers[name].nil?}
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
+
+      begin
+        position = body.pos
+        begin
+          body.rewind
+          has_body = !body.read(1).to_s.empty?
+        ensure
+          body.seek(position)
+        end
+      rescue SystemCallError, IOError
+        return false
+      end
+      return false if has_body
+    end
+    return false unless @python_issue_detail_sql_wrote == false &&
+                        ActiveSupport::SecurityUtils.secure_compare(token, marker) &&
+                        ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i) &&
+                        ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero? &&
+                        ActiveSupport.escape_html_entities_in_json == true &&
+                        ActiveSupport.escape_js_separators_in_json == true &&
+                        ActiveSupport.use_standard_json_time_format == true &&
+                        python_issue_detail_json_encoder? &&
+                        Setting.rest_api_enabled? && !Setting.login_required? &&
+                        Setting.user_format == :firstname_lastname &&
+                        Redmine::PluginLoader.directories.empty? &&
+                        Redmine::Plugin.registered_plugins.empty? &&
+                        python_issue_detail_builtins?
+
+    anonymous = User.current
+    return false unless anonymous.instance_of?(AnonymousUser) && anonymous.persisted? &&
+                        anonymous.logged? == false && python_issue_detail_id?(anonymous.id) &&
+                        anonymous.status == Principal::STATUS_ANONYMOUS &&
+                        anonymous.lastname == 'Anonymous' &&
+                        AnonymousUser.unscoped.limit(2).pluck(:id, :lastname) == [[anonymous.id, 'Anonymous']]
+
+    role = anonymous.builtin_role
+    return false unless role.instance_of?(Role) && python_issue_detail_id?(role.id) &&
+                        role.builtin == Role::BUILTIN_ANONYMOUS &&
+                        role.has_permission?(:view_issues) && role.permissions_all_trackers?(:view_issues) &&
+                        !role.has_permission?(:view_time_entries) &&
+                        Role.where(builtin: Role::BUILTIN_ANONYMOUS).limit(2).pluck(:id) == [role.id]
+
+    role_row = Role.connection.select_one(
+      "SELECT permissions, settings FROM roles WHERE id = #{role.id} LIMIT 1"
+    )
+    return false unless role_row &&
+                        role_row['permissions'] == role.read_attribute_before_type_cast(:permissions) &&
+                        role_row['settings'] == role.read_attribute_before_type_cast(:settings) &&
+                        python_issue_detail_text?(role_row['permissions'], PYTHON_ISSUE_DETAIL_MAX_ROLE_BYTES) &&
+                        (role_row['settings'].nil? ||
+                         python_issue_detail_text?(role_row['settings'], PYTHON_ISSUE_DETAIL_MAX_ROLE_BYTES))
+
+    project = @project
+    issue = @issue
+    return false unless project.instance_of?(Project) && python_issue_detail_id?(project.id) &&
+                        project.status == Project::STATUS_ACTIVE && project.is_public? &&
+                        project.module_enabled?(:issue_tracking) &&
+                        python_issue_detail_text?(project.name, required: true) &&
+                        issue.instance_of?(Issue) && issue.id == match[1].to_i &&
+                        issue.project_id == project.id && issue.project.id == project.id &&
+                        issue.is_private? == false && issue.parent_id.nil? && issue.leaf? &&
+                        !Issue.where(parent_id: issue.id).exists? &&
+                        [issue.assigned_to_id, issue.category_id, issue.fixed_version_id].all?(&:nil?) &&
+                        issue.estimated_hours.nil? && issue.total_estimated_hours.nil? &&
+                        !IssueCustomField.exists? &&
+                        !CustomValue.where(customized_type: 'Issue', customized_id: issue.id).exists? &&
+                        !Member.joins(:principal).where(project_id: project.id, users: {type: 'GroupAnonymous'}).exists? &&
+                        !anonymous.allowed_to?(:view_time_entries, project) && issue.visible?(anonymous)
+
+    custom_values = issue.visible_custom_field_values
+    return false unless custom_values.instance_of?(Array) && custom_values.empty?
+
+    tracker = issue.tracker
+    status = issue.status
+    priority = issue.priority
+    author = issue.author
+    return false unless tracker.instance_of?(Tracker) && status.instance_of?(IssueStatus) &&
+                        priority.instance_of?(IssuePriority) && author.instance_of?(User) &&
+                        [tracker.id, status.id, priority.id, author.id].all? do |id|
+                          python_issue_detail_id?(id)
+                        end &&
+                        [tracker.name, status.name, priority.name, author.firstname, author.lastname].all? do |value|
+                          python_issue_detail_text?(value)
+                        end &&
+                        tracker.id == issue.tracker_id && status.id == issue.status_id &&
+                        priority.id == issue.priority_id && author.id == issue.author_id &&
+                        [status.is_closed, issue.is_private].all? {|value| value == true || value == false}
+
+    author_name = author.name
+    return false unless python_issue_detail_text?(author_name) &&
+                        author_name == "#{author.firstname} #{author.lastname}"
+    return false unless python_issue_detail_text?(issue.subject, required: true) &&
+                        (issue.description.nil? ||
+                         python_issue_detail_text?(issue.description, PYTHON_ISSUE_DETAIL_MAX_DESCRIPTION_BYTES)) &&
+                        issue.done_ratio.instance_of?(Integer) && issue.done_ratio.between?(0, 100)
+
+    start_date = python_issue_detail_date(issue.start_date)
+    due_date = python_issue_detail_date(issue.due_date)
+    created_on = python_issue_detail_time(issue.created_on, required: true)
+    updated_on = python_issue_detail_time(issue.updated_on, required: true)
+    closed_on = python_issue_detail_time(issue.closed_on)
+    return false if [start_date, due_date, created_on, updated_on, closed_on].any?(false)
+
+    values = ['issue-detail-v1', anonymous.id, role.id, project.id, issue.id,
+              'rest_api_enabled=1', 'login_required=0', 'user_format=firstname_lastname',
+              project.name, project.status, project.is_public?, role.builtin,
+              role_row['permissions'], role_row['settings'], true,
+              issue.id, project.id, project.name,
+              tracker.id, tracker.name, status.id, status.name, status.is_closed,
+              priority.id, priority.name, author.id, author_name,
+              author.firstname, author.lastname, issue.subject, issue.description,
+              start_date, due_date, issue.done_ratio, issue.is_private?,
+              nil, nil, created_on, updated_on, closed_on]
+    return false if @python_issue_detail_sql_wrote
+
+    digest = python_issue_detail_digest(values)
+    return false unless digest
+
+    head :no_content,
+         'Cache-Control' => 'no-cache',
+         'X-Redmine-Python-Issue-Detail-Preflight' => 'approved',
+         'X-Redmine-Python-Issue-Detail-Issue-ID' => issue.id.to_s,
+         'X-Redmine-Python-Issue-Detail-Project-ID' => project.id.to_s,
+         'X-Redmine-Python-Issue-Detail-Anonymous-ID' => anonymous.id.to_s,
+         'X-Redmine-Python-Issue-Detail-Role-ID' => role.id.to_s,
+         'X-Redmine-Python-Issue-Detail-Digest' => digest
+    true
+  rescue ArgumentError, EncodingError, TypeError, IOError, SystemCallError, ActiveRecord::ActiveRecordError
+    false
+  end
 
   def query_error(exception)
     session.delete(:issue_query)
