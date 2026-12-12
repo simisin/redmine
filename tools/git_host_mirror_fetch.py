@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Fetch one public HTTPS branch into an operator mirror without remote writes."""
+"""Fetch one fixed-host HTTPS branch into an operator mirror without remote writes."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import stat
 import sys
 from pathlib import Path
@@ -22,6 +23,7 @@ from tools.git_host_mirror_update import (  # noqa: E402
     current_head_locked,
     require_empty_head_locked,
 )
+from tools import git_host_mirror_credential_helper as credentials  # noqa: E402
 from tools.git_host_sync_worker import (  # noqa: E402
     GIT,
     REF,
@@ -299,24 +301,47 @@ def _read_fetch_head(mirror: Path) -> str:
     return match.group(1).decode("ascii")
 
 
-def _fetch_objects(mirror: Path, remote: str, ref: str, host: str, address: str) -> str:
+def _fetch_objects(
+    mirror: Path, remote: str, ref: str, host: str, address: str,
+    credential: credentials.CredentialSnapshot | None = None,
+) -> str:
     _clear_fetch_head(mirror)
+    environment = _fetch_environment()
     argv = [
         str(GIT), "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
         "-c", "core.hooksPath=/dev/null",
         "-c", "http.followRedirects=false", "-c", "http.proxy=",
         "-c", "http.sslVerify=true", "-c", "credential.helper=",
+    ]
+    if credential is not None:
+        helper_path = Path(credentials.__file__).absolute()
+        try:
+            credentials.require_trusted_helper(helper_path)
+        except credentials.CredentialError as exc:
+            raise SyncError(str(exc)) from exc
+        helper_command = shlex.quote(str(helper_path))
+        if shlex.split(helper_command) != [str(helper_path)]:
+            raise SyncError("helper_unavailable")
+        helper_config = [
+            "-c", f"credential.helper={helper_command}",
+            "-c", "credential.useHttpPath=true",
+            "-c", "http.extraHeader=",
+            "-c", "http.cookieFile=",
+            "-c", "http.saveCookies=false",
+        ]
+        argv.extend(helper_config)
+        environment.update(credential.environment(mirror))
+    argv.extend([
         "-c", "fetch.fsckObjects=true",
         "-c", f"http.curloptResolve={host}:443:{address}",
         f"--git-dir={mirror}", "fetch", "--quiet", "--no-tags",
-        "--no-recurse-submodules",
-        "--no-auto-maintenance", remote, ref,
-    ]
+        "--no-recurse-submodules", "--no-auto-maintenance", remote, ref,
+    ])
     try:
         code, _ = run_bounded(
             argv, timeout=60, output_limit=64 * 1024,
             memory_limit=1024 * 1024**2, file_size_limit=MAX_FETCH_FILE_BYTES,
-            failure_code="fetch_failed", env=_fetch_environment(),
+            failure_code="fetch_failed", env=environment,
         )
         if code != 0:
             raise SyncError("fetch_failed")
@@ -340,12 +365,22 @@ def _require_expected_on_fetched_branch(
             raise SyncError("not_ancestor" if code == 1 else "git_failed")
 
 
-def fetch_and_advance(config_path: Path, expected_sha: str) -> bool:
-    """Fetch a configured public branch and advance only a safe local head."""
+def fetch_and_advance(
+    config_path: Path, expected_sha: str, *, credential_config: Path | None = None,
+) -> bool:
+    """Fetch a configured branch and advance only a safe local head."""
     if not isinstance(expected_sha, str) or not SHA.fullmatch(expected_sha):
         raise SyncError("commit_missing")
     mirror, provider, remote, ref = read_config(config_path)
     host = _valid_remote(provider, remote)
+    credential = None
+    if credential_config is not None:
+        try:
+            credentials.require_trusted_sources()
+            credentials.require_trusted_helper(Path(credentials.__file__).absolute())
+            credential, _, _ = credentials.read_credential(credential_config, provider, remote, mirror)
+        except credentials.CredentialError as exc:
+            raise SyncError(str(exc)) from exc
     _require_git_version()
     git = LocalGit()
     with mirror_import_lock(mirror):
@@ -361,8 +396,15 @@ def fetch_and_advance(config_path: Path, expected_sha: str) -> bool:
         if current == expected_sha:
             return False
         address = _public_ipv4(host)
-        fetched_tip = _fetch_objects(mirror, remote, ref, host, address)
+        fetched_tip = _fetch_objects(mirror, remote, ref, host, address, credential)
         _require_expected_on_fetched_branch(mirror, expected_sha, fetched_tip, git)
+        if credential is not None:
+            try:
+                fresh, _, _ = credentials.read_credential(credential.path, provider, remote, mirror)
+            except credentials.CredentialError as exc:
+                raise SyncError(str(exc)) from exc
+            if fresh != credential:
+                raise SyncError("credential_unavailable")
         if current is None:
             if fetched_tip != expected_sha:
                 raise SyncError("head_mismatch")
@@ -370,13 +412,16 @@ def fetch_and_advance(config_path: Path, expected_sha: str) -> bool:
         return advance_head_locked(mirror, ref, expected_sha, git)
 
 
-def main() -> int:
+def main(*, private_bootstrap: bool = False) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--expected-sha", required=True)
+    parser.add_argument("--credential-config", type=Path)
     args = parser.parse_args()
     try:
-        updated = fetch_and_advance(args.config, args.expected_sha)
+        if args.credential_config is not None and not private_bootstrap:
+            raise SyncError("helper_unavailable")
+        updated = fetch_and_advance(args.config, args.expected_sha, credential_config=args.credential_config)
     except (OSError, SyncError) as exc:
         code = exc.code if isinstance(exc, SyncError) else "mirror_unavailable"
         print(f"Mirror fetch refused: {code}", file=sys.stderr)

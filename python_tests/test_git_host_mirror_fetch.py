@@ -62,6 +62,17 @@ class GitHostMirrorFetchTest(unittest.TestCase):
         self.config_path.write_text(json.dumps(payload), encoding="utf-8")
         self.config_path.chmod(0o600)
 
+    def _write_credential(self, **changes):
+        self.credential_path = self.config_dir / "credential.json"
+        payload = {
+            "version": 1, "provider": "github",
+            "remote_url": "https://github.com/example/repo.git",
+            "username": "operator", "token": "synthetic-private-fetch-token",
+        }
+        payload.update(changes)
+        self.credential_path.write_text(json.dumps(payload), encoding="utf-8")
+        self.credential_path.chmod(0o600)
+
     def _use_empty_mirror(self, name="empty", branch="main"):
         self.mirror = self.root / f"{name}.git"
         self._git("init", "--bare", "-q", f"--initial-branch={branch}", str(self.mirror))
@@ -403,6 +414,71 @@ class GitHostMirrorFetchTest(unittest.TestCase):
         )
         self.assertNotEqual(0, code)
         self.assertLessEqual(output.stat().st_size, 65536)
+
+    def test_private_fetch_uses_one_fixed_helper_without_exposing_token(self):
+        self._write_credential()
+        run, calls = self._offline_runner()
+        with mock.patch.object(fetch.credentials, "require_trusted_sources"), mock.patch.object(
+            fetch.credentials, "require_trusted_helper"
+        ), mock.patch.object(
+            fetch, "run_bounded", side_effect=run,
+        ), mock.patch.dict(os.environ, {
+            "HTTPS_PROXY": "http://127.0.0.1:8080", "GIT_TRACE": "1",
+            "REDMINE_GIT_FETCH_CREDENTIAL_PATH": "/wrong/file",
+        }):
+            self.assertTrue(fetch.fetch_and_advance(
+                self.config_path, self.second, credential_config=self.credential_path,
+            ))
+        fetch_calls = [(argv, options) for argv, options in calls if "fetch" in argv]
+        self.assertEqual(1, len(fetch_calls))
+        argv, options = fetch_calls[0]
+        helper_option = [value for value in argv if value.startswith("credential.helper=")]
+        self.assertEqual(2, len(helper_option))
+        self.assertEqual("credential.helper=", helper_option[0])
+        self.assertEqual(
+            f"credential.helper={fetch.credentials.__file__}", helper_option[1],
+        )
+        self.assertIn("credential.useHttpPath=true", argv)
+        self.assertIn("http.extraHeader=", argv)
+        self.assertNotIn("synthetic-private-fetch-token", repr(argv) + repr(options["env"]))
+        self.assertEqual(str(self.credential_path), options["env"]["REDMINE_GIT_FETCH_CREDENTIAL_PATH"])
+        self.assertNotIn("GIT_TRACE", options["env"])
+        self.assertNotIn("HTTPS_PROXY", options["env"])
+        self.assertEqual(self.second, self._git(f"--git-dir={self.mirror}", "rev-parse", "refs/heads/main"))
+        with mock.patch.object(fetch.credentials, "require_trusted_sources"), mock.patch.object(
+            fetch.credentials, "require_trusted_helper"
+        ):
+            self.assertFalse(fetch.fetch_and_advance(
+                self.config_path, self.second, credential_config=self.credential_path,
+            ))
+
+    def test_private_fetch_rejects_credential_rotation_before_ref_update(self):
+        self._write_credential()
+        run, _ = self._offline_runner()
+
+        def changed_during_fetch(argv, **kwargs):
+            result = run(argv, **kwargs)
+            if "fetch" in argv:
+                self.credential_path.rename(self.config_dir / "old-credential.json")
+                self._write_credential(token="replacement-synthetic-token")
+            return result
+
+        with mock.patch.object(fetch.credentials, "require_trusted_sources"), mock.patch.object(
+            fetch.credentials, "require_trusted_helper"
+        ), mock.patch.object(
+            fetch, "run_bounded", side_effect=changed_during_fetch,
+        ):
+            with self.assertRaisesRegex(worker.SyncError, "credential_unavailable"):
+                fetch.fetch_and_advance(self.config_path, self.second, credential_config=self.credential_path)
+        self.assertEqual(self.first, self._git(f"--git-dir={self.mirror}", "rev-parse", "refs/heads/main"))
+
+    def test_private_fetch_refuses_untrusted_helper_before_network(self):
+        self._write_credential()
+        run, calls = self._offline_runner()
+        with mock.patch.object(fetch, "run_bounded", side_effect=run):
+            with self.assertRaisesRegex(worker.SyncError, "helper_unavailable"):
+                fetch.fetch_and_advance(self.config_path, self.second, credential_config=self.credential_path)
+        self.assertFalse(any("fetch" in argv for argv, _ in calls))
 
 
 if __name__ == "__main__":
