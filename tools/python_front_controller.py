@@ -111,6 +111,7 @@ from python_users_detail_route import UsersDetailRouteUnavailable, users_detail_
 from python_projects_index_route import ProjectsIndexRouteUnavailable, projects_index_json
 from python_custom_fields_route import CustomFieldsRouteUnavailable, custom_fields_index_json
 from python_users_index_route import UsersIndexRouteUnavailable, users_index_json
+from python_empty_search_route import empty_search_json
 from python_wiki_index_route import (
     WikiIndexRouteUnavailable, wiki_index_json, wiki_private_index_json,
 )
@@ -222,6 +223,8 @@ QUERIES_INDEX_PREFLIGHT_HEADER = b"x-redmine-python-queries-index-preflight"
 QUERIES_INDEX_ANONYMOUS_ID_HEADER = b"x-redmine-python-queries-index-anonymous-id"
 QUERIES_INDEX_COUNT_HEADER = b"x-redmine-python-queries-index-count"
 QUERIES_INDEX_DIGEST_HEADER = b"x-redmine-python-queries-index-digest"
+EMPTY_SEARCH_JSON_PATH = b"/search.json"
+EMPTY_SEARCH_PREFLIGHT_HEADER = b"x-redmine-python-empty-search-preflight"
 USERS_DETAIL_JSON_PATH = re.compile(rb"\A/users/([1-9][0-9]{0,18})\.json\Z")
 USERS_DETAIL_PREFLIGHT_HEADER = b"x-redmine-python-users-detail-preflight"
 USERS_DETAIL_USER_ID_HEADER = b"x-redmine-python-users-detail-user-id"
@@ -372,6 +375,7 @@ OWNER_PREFLIGHT_HEADERS = {
     QUERIES_INDEX_ANONYMOUS_ID_HEADER,
     QUERIES_INDEX_COUNT_HEADER,
     QUERIES_INDEX_DIGEST_HEADER,
+    EMPTY_SEARCH_PREFLIGHT_HEADER,
     USERS_DETAIL_PREFLIGHT_HEADER,
     WIKI_INDEX_PREFLIGHT_HEADER,
     WIKI_INDEX_PROJECT_ID_HEADER,
@@ -655,6 +659,9 @@ class PythonFrontController:
         queries_index_database: Path | None = None,
         queries_index_owner_mode: bool = False,
         queries_index_owner_token: bytes | None = None,
+        empty_search_database: Path | None = None,
+        empty_search_owner_mode: bool = False,
+        empty_search_owner_token: bytes | None = None,
         users_detail_database: Path | None = None,
         users_detail_owner_mode: bool = False,
         users_detail_owner_token: bytes | None = None,
@@ -961,6 +968,22 @@ class PythonFrontController:
                 time.tzset()
             if datetime.now().astimezone().utcoffset() != timedelta(0):
                 raise ValueError("Query index owner process timezone must be UTC")
+        if type(empty_search_owner_mode) is not bool:
+            raise ValueError("Empty search owner mode is invalid")
+        if empty_search_owner_mode and (
+            empty_search_database is None
+            or not empty_search_database.is_absolute()
+            or not isinstance(empty_search_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(empty_search_owner_token)
+        ):
+            raise ValueError("Empty search owner configuration is invalid")
+        if empty_search_owner_mode:
+            if os.environ.get("TZ") != "UTC":
+                raise ValueError("Empty search owner process timezone must be UTC")
+            if hasattr(time, "tzset"):
+                time.tzset()
+            if datetime.now().astimezone().utcoffset() != timedelta(0):
+                raise ValueError("Empty search owner process timezone must be UTC")
         if type(users_detail_owner_mode) is not bool:
             raise ValueError("User detail owner mode is invalid")
         if wiki_index_database is not None and not wiki_index_database.is_absolute():
@@ -1155,6 +1178,7 @@ class PythonFrontController:
                 (membership_detail_owner_mode, membership_detail_owner_token),
                 (memberships_index_owner_mode, memberships_index_owner_token),
                 (queries_index_owner_mode, queries_index_owner_token),
+                (empty_search_owner_mode, empty_search_owner_token),
                 (users_detail_owner_mode, users_detail_owner_token),
                 (groups_owner_mode, groups_owner_token),
                 (group_detail_owner_mode, group_detail_owner_token),
@@ -1268,6 +1292,11 @@ class PythonFrontController:
                 _sqlite_file(queries_index_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Query index owner database is invalid") from exc
+        if empty_search_owner_mode:
+            try:
+                _sqlite_file(empty_search_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Empty search owner database is invalid") from exc
         if users_detail_owner_mode:
             try:
                 _sqlite_file(users_detail_database)
@@ -1428,6 +1457,11 @@ class PythonFrontController:
         self.queries_index_owner_token = (
             queries_index_owner_token if queries_index_owner_mode else None
         )
+        self.empty_search_database = empty_search_database
+        self.empty_search_owner_mode = empty_search_owner_mode
+        self.empty_search_owner_token = (
+            empty_search_owner_token if empty_search_owner_mode else None
+        )
         self.users_detail_database = users_detail_database
         self.users_detail_owner_mode = users_detail_owner_mode
         self.users_detail_owner_token = (
@@ -1529,6 +1563,11 @@ class PythonFrontController:
                 "queries_index", QUERIES_INDEX_PREFLIGHT_HEADER,
                 queries_index_owner_token, queries_index_database, queries_index_json,
             )
+        if empty_search_owner_mode:
+            self._owned_json_routes[EMPTY_SEARCH_JSON_PATH] = OwnedJSONRoute(
+                "empty_search", EMPTY_SEARCH_PREFLIGHT_HEADER,
+                empty_search_owner_token, empty_search_database, empty_search_json,
+            )
         self.project_promotions = 0
         self.project_owned_responses = 0
         self.projects_index_owned_responses = 0
@@ -1556,6 +1595,7 @@ class PythonFrontController:
         self.membership_detail_owned_responses = 0
         self.memberships_index_owned_responses = 0
         self.queries_index_owned_responses = 0
+        self.empty_search_owned_responses = 0
         self.users_detail_owned_responses = 0
         self.wiki_index_owned_responses = 0
         self.wiki_private_index_owned_responses = 0
@@ -1793,6 +1833,16 @@ class PythonFrontController:
             return None
         route = self._owned_json_routes.get(target)
         if route is not None:
+            if route.kind == "empty_search" and any(
+                name in {
+                    b"authorization", b"proxy-authorization", b"x-redmine-api-key",
+                    b"x-redmine-switch-user", b"cookie", b"x-redmine-nometa",
+                    b"x-auth-request-user", b"x-remote-user", b"remote-user",
+                    b"x-real-ip", b"x-original-url", b"x-rewrite-url", b"forwarded",
+                } or name.startswith(b"x-forwarded-")
+                for name, _ in headers
+            ):
+                return None
             if route.kind == "queries_index" and any(
                 name in {b"authorization", b"x-redmine-api-key", b"x-redmine-switch-user",
                          b"cookie", b"x-redmine-nometa"}
@@ -2261,7 +2311,7 @@ class PythonFrontController:
             )
             if owner_route is not None and owner_route.kind in {
                 "versions", "version_detail", "time_entry_detail", "membership_detail",
-                "memberships_index", "queries_index", "users_detail",
+                "memberships_index", "queries_index", "empty_search", "users_detail",
                 "projects_index", "custom_fields_index", "users_index", "issue_detail", "wiki_index", "wiki_private_index",
                 "wiki_detail", "wiki_revision",
             }:
@@ -2639,6 +2689,19 @@ class PythonFrontController:
                                         else:
                                             render = None
                                     else:
+                                        render = None
+                                if owner_route.kind == "empty_search":
+                                    cache_headers = [
+                                        value for name, value in response.headers.raw
+                                        if name.lower() == b"cache-control"
+                                    ]
+                                    cache_validators = {
+                                        b"etag", b"last-modified", b"expires", b"pragma",
+                                    }
+                                    if cache_headers != [b"no-cache"] or any(
+                                        name.lower() in cache_validators
+                                        for name, _ in response.headers.raw
+                                    ):
                                         render = None
                                 if owner_route.kind == "users_index":
                                     def users_index_values(header: bytes) -> list[bytes]:
@@ -3236,11 +3299,11 @@ class PythonFrontController:
                                         response_headers, len(rendered),
                                         etag=(
                                             b'W/"' + hashlib.sha256(rendered).hexdigest()[:32].encode("ascii") + b'"'
-                                            if owner_route.kind in {"queries_index", "users_detail", "users_index", "issue_detail", "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else None
+                                            if owner_route.kind in {"queries_index", "empty_search", "users_detail", "users_index", "issue_detail", "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else None
                                         ),
                                         cache_control=(
                                             b"max-age=0, private, must-revalidate"
-                                            if owner_route.kind in {"users_detail", "users_index", "issue_detail", "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else b"no-store"
+                                            if owner_route.kind in {"empty_search", "users_detail", "users_index", "issue_detail", "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else b"no-store"
                                         ),
                                     )
                                     if rendered is not None
@@ -3290,6 +3353,8 @@ class PythonFrontController:
                                         self.memberships_index_owned_responses += 1
                                     elif owner_route.kind == "queries_index":
                                         self.queries_index_owned_responses += 1
+                                    elif owner_route.kind == "empty_search":
+                                        self.empty_search_owned_responses += 1
                                     elif owner_route.kind == "users_detail":
                                         self.users_detail_owned_responses += 1
                                     elif owner_route.kind == "projects_index":
@@ -3963,6 +4028,14 @@ def main() -> None:
     queries_index_owner_token = os.environ.get(
         "REDMINE_PYTHON_FRONT_QUERIES_INDEX_OWNER_TOKEN"
     )
+    empty_search_owner_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_EMPTY_SEARCH_OWNER", "0"
+    )
+    if empty_search_owner_mode not in {"0", "1"}:
+        raise ValueError("Empty search owner mode is invalid")
+    empty_search_owner_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_EMPTY_SEARCH_OWNER_TOKEN"
+    )
     users_detail_owner_mode = os.environ.get(
         "REDMINE_PYTHON_FRONT_USERS_DETAIL_OWNER", "0"
     )
@@ -4277,6 +4350,17 @@ def main() -> None:
         queries_index_owner_token=(
             queries_index_owner_token.encode("ascii")
             if queries_index_owner_mode == "1" and queries_index_owner_token
+            else None
+        ),
+        empty_search_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_EMPTY_SEARCH_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_EMPTY_SEARCH_SQLITE_DB")
+            else None
+        ),
+        empty_search_owner_mode=empty_search_owner_mode == "1",
+        empty_search_owner_token=(
+            empty_search_owner_token.encode("ascii")
+            if empty_search_owner_mode == "1" and empty_search_owner_token
             else None
         ),
         users_detail_database=(
