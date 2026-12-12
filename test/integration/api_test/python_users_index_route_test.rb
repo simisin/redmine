@@ -146,6 +146,118 @@ class Redmine::ApiTest::PythonUsersIndexRouteTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'changed JSON escaping settings keep actual Rails user bytes' do
+    require_sqlite_candidate
+    with_candidate_data(1) do
+      with_admin_token do |token|
+        admin = User.find(1)
+        firstname = admin.firstname
+        begin
+          admin.update_column(:firstname, "A & <tag> \u2028")
+          {'escape_html_entities_in_json' => '& <tag>',
+           'escape_js_separators_in_json' => "\u2028"}.each do |setting, unescaped|
+            original = ActiveSupport.public_send(setting)
+            begin
+              ActiveSupport.public_send("#{setting}=", false)
+              get PATH, headers: owner_headers(token)
+              assert_response :ok
+              assert_nil response.headers[OWNER_HEADER]
+              assert_includes response.body, unescaped
+            ensure
+              ActiveSupport.public_send("#{setting}=", original)
+            end
+          end
+        ensure
+          admin.update_column(:firstname, firstname)
+        end
+      end
+    end
+  end
+
+  test 'synthetic JSON encoder keeps users index on Rails' do
+    require_sqlite_candidate
+    with_candidate_data(1) do
+      with_admin_token do |token|
+        original = ActiveSupport.json_encoder
+        synthetic = Class.new do
+          def initialize(options = nil)
+            @options = options
+          end
+
+          def encode(value)
+            if value.is_a?(Hash) && (value.key?('users') || value.key?(:users))
+              '{"changed":"synthetic"}'
+            else
+              ActiveSupport::JSON::Encoding::JSONGemCoderEncoder.new.encode(value)
+            end
+          end
+        end
+        begin
+          ActiveSupport.json_encoder = synthetic
+          get PATH, headers: owner_headers(token)
+          assert_response :ok
+          assert_nil response.headers[OWNER_HEADER]
+          assert_equal '{"changed":"synthetic"}', response.body
+        ensure
+          ActiveSupport.json_encoder = original
+        end
+      end
+    end
+  end
+
+  test 'changed include helper retains rendered authentication source' do
+    require_sqlite_candidate
+    with_candidate_data(1) do
+      with_admin_token do |token|
+        admin = User.find(1)
+        old_source = admin.auth_source_id
+        helper = ApplicationHelper
+        original = helper.instance_method(:include_in_api_response?)
+        begin
+          admin.update_column(:auth_source_id, AuthSource.first.id)
+          helper.define_method(:include_in_api_response?) do |name|
+            name == 'auth_source' || original.bind_call(self, name)
+          end
+          get PATH, headers: owner_headers(token)
+          assert_response :ok
+          assert_nil response.headers[OWNER_HEADER]
+          assert_equal AuthSource.first.id,
+                       response.parsed_body.fetch('users').first.fetch('auth_source').fetch('id')
+        ensure
+          helper.define_method(:include_in_api_response?, original)
+          admin.update_column(:auth_source_id, old_source)
+        end
+      end
+    end
+  end
+
+  test 'route-specific selected encoder change keeps users index on Rails' do
+    require_sqlite_candidate
+    with_candidate_data(1) do
+      with_admin_token do |token|
+        encoder = ActiveSupport.json_encoder
+        original = encoder.instance_method(:encode)
+        begin
+          encoder.define_method(:encode) do |value|
+            if value.is_a?(Hash) && (value.key?('users') || value.key?(:users))
+              '{"changed":"encoder"}'
+            else
+              original.bind_call(self, value)
+            end
+          end
+          assert_equal '{"probe":"\u0026\u003c\u003e\u2028\u2029"}',
+                       {'probe' => "&<>\u2028\u2029"}.to_json
+          get PATH, headers: owner_headers(token)
+          assert_response :ok
+          assert_nil response.headers[OWNER_HEADER]
+          assert_equal '{"changed":"encoder"}', response.body
+        ensure
+          encoder.define_method(:encode, original)
+        end
+      end
+    end
+  end
+
   test 'overlong collection keeps Rails response' do
     require_sqlite_candidate
     with_candidate_data(26) do

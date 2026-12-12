@@ -22,6 +22,12 @@ require 'redmine/views/builders/json'
 
 class UsersController < ApplicationController
   PYTHON_USERS_INDEX_VIEW_SHA256 = '6ae7761d391770ab538265788509ac978a4f81dfd00aa58a63d600eacbeda4fc'
+  PYTHON_USERS_INDEX_STRUCTURE_SHA256 = '33fd36e7993d53b0adff93b1c65790befeb625bfbe372a79adb75499bb88981b'
+  PYTHON_USERS_INDEX_JSON_SHA256 = '119d4369ff99807077bc78684be8270d61d88e10ae302405a5697f8a7dee5fd9'
+  PYTHON_USERS_INDEX_AS_JSON_SHA256 = 'fb318589f6f1c6fe97bbafaf0b2e93528f53aa518f359fc83ffeda01521cae1c'
+  PYTHON_USERS_INDEX_ENCODING_SHA256 = '429aa42e84467324d7bdef291fc6e1e695dceb2882a3826e43170a6a4fef765f'
+  PYTHON_USERS_INDEX_JSON_CODER_SHA256 = '4517bbea2ec577573dae3b065171e9c2fb73c2b47952a0359c7ae13e8c9dafb1'
+  PYTHON_USERS_INDEX_JSON_STATE_SHA256 = '4eb20f9738d4be3df512b1e7adfef44e6dc72c47167c340b2eb27d1a79ff679f'
   PYTHON_USERS_INDEX_MAX_ROWS = 25
   PYTHON_USERS_INDEX_MAX_TEXT_BYTES = 4096
 
@@ -329,6 +335,8 @@ class UsersController < ApplicationController
     ) && python_users_index_builtin_method?(
       ApplicationHelper, :api_meta, ApplicationHelper, 'app/helpers/application_helper.rb'
     ) && python_users_index_builtin_method?(
+      ApplicationHelper, :include_in_api_response?, ApplicationHelper, 'app/helpers/application_helper.rb'
+    ) && python_users_index_builtin_method?(
       CustomFieldsHelper, :render_api_custom_values, CustomFieldsHelper,
       'app/helpers/custom_fields_helper.rb'
     ) && python_users_index_builtin_method?(
@@ -340,9 +348,90 @@ class UsersController < ApplicationController
     )
     return false unless User.instance_method(:visible_custom_field_values).source_location&.first ==
                         Rails.root.join('lib/plugins/acts_as_customizable/lib/acts_as_customizable.rb').to_s
+    return false unless python_users_index_json_builder?
 
     Digest::SHA256.file(Rails.root.join('app/views/users/index.api.rsb')).hexdigest ==
       PYTHON_USERS_INDEX_VIEW_SHA256
+  end
+
+  def python_users_index_json_builder?
+    structure = Redmine::Views::Builders::Structure
+    builder = Redmine::Views::Builders::Json
+    structure_file = Rails.root.join('lib/redmine/views/builders/structure.rb').to_s
+    builder_file = Rails.root.join('lib/redmine/views/builders/json.rb').to_s
+    {structure => [:initialize, :array, :method_missing, :encode_value],
+     builder => [:initialize, :jsonp, :output]}.all? do |klass, names|
+      file = klass == structure ? structure_file : builder_file
+      names.all? do |name|
+        method = klass.instance_method(name)
+        method.owner == klass && method.source_location&.first == file
+      end
+    end &&
+      Digest::SHA256.file(structure_file).hexdigest == PYTHON_USERS_INDEX_STRUCTURE_SHA256 &&
+      Digest::SHA256.file(builder_file).hexdigest == PYTHON_USERS_INDEX_JSON_SHA256 &&
+      python_users_index_json_encoder?
+  end
+
+  def python_users_index_json_encoder?
+    return false unless ActiveSupport.escape_html_entities_in_json == true &&
+                        ActiveSupport.escape_js_separators_in_json == true
+
+    encoding = ActiveSupport::JSON::Encoding
+    expected = if encoding.const_defined?(:JSONGemCoderEncoder, false)
+                 encoding.const_get(:JSONGemCoderEncoder, false)
+               else
+                 encoding.const_get(:JSONGemEncoder, false)
+               end
+    return false unless ActiveSupport.json_encoder == expected
+
+    spec = Gem.loaded_specs['activesupport']
+    json_spec = Gem.loaded_specs['json']
+    return false unless spec && spec.version.to_s == '8.1.4.1' &&
+                        json_spec && json_spec.version.to_s == '2.21.2'
+
+    json_file = File.join(spec.full_gem_path, 'lib/active_support/core_ext/object/json.rb')
+    encoding_file = File.join(spec.full_gem_path, 'lib/active_support/json/encoding.rb')
+    coder_file = File.join(json_spec.full_gem_path, 'lib/json/common.rb')
+    state_file = File.join(json_spec.full_gem_path, 'lib/json/ext/generator/state.rb')
+    hash_method = Hash.instance_method(:to_json)
+    encoder_method = expected.instance_method(:encode)
+    cached = encoding.instance_variable_get(:@encoder_without_options)
+    cached_method = cached.method(:encode)
+    coder = expected.const_get(:CODER, false)
+    coder_method = coder.method(:dump)
+    state = coder.instance_variable_get(:@state)
+    state_options = state.to_h
+    expected_state_options = {
+      indent: '', space: '', space_before: '', object_nl: '', array_nl: '',
+      allow_nan: false, ascii_only: false, max_nesting: 100,
+      script_safe: false, strict: true, depth: 0,
+      buffer_initial_length: 1024, sort_keys: false
+    }
+    return false unless hash_method.owner == ActiveSupport::ToJsonWithActiveSupportEncoder &&
+                        hash_method.source_location&.first == json_file &&
+                        ActiveSupport::JSON.method(:encode).source_location&.first == encoding_file &&
+                        encoding.method(:encode_without_options).source_location&.first == encoding_file &&
+                        encoder_method.owner == expected && encoder_method.source_location&.first == encoding_file &&
+                        cached_method.owner == expected && cached_method.source_location&.first == encoding_file &&
+                        coder_method.owner == JSON::Coder && coder_method.source_location&.first == coder_file &&
+                        state.instance_of?(JSON::Ext::Generator::State) && state.frozen? &&
+                        state.method(:generate).owner == JSON::Ext::Generator::State &&
+                        state.method(:generate).source_location.nil? &&
+                        state.method(:to_h).owner == JSON::Ext::Generator::State &&
+                        state.method(:to_h).source_location&.first == state_file &&
+                        state_options[:as_json].instance_of?(Proc) &&
+                        state_options[:as_json].source_location == [encoding_file, 152] &&
+                        state_options.except(:as_json) == expected_state_options &&
+                        cached.instance_of?(expected) && cached.instance_variable_get(:@options) == {} &&
+                        cached.instance_variable_get(:@escape) == true &&
+                        Digest::SHA256.file(json_file).hexdigest == PYTHON_USERS_INDEX_AS_JSON_SHA256 &&
+                        Digest::SHA256.file(encoding_file).hexdigest == PYTHON_USERS_INDEX_ENCODING_SHA256 &&
+                        Digest::SHA256.file(coder_file).hexdigest == PYTHON_USERS_INDEX_JSON_CODER_SHA256 &&
+                        Digest::SHA256.file(state_file).hexdigest == PYTHON_USERS_INDEX_JSON_STATE_SHA256
+
+    {'probe' => "&<>\u2028\u2029"}.to_json == '{"probe":"\u0026\u003c\u003e\u2028\u2029"}'
+  rescue NameError, TypeError, SystemCallError, IOError
+    false
   end
 
   def python_users_index_text?(value)
