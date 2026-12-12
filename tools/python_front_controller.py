@@ -129,6 +129,7 @@ HEADER_NAME = re.compile(rb"\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 PUBLIC_HOST = re.compile(r"\A[a-z0-9.-]+(?::[0-9]{1,5})?\Z", re.IGNORECASE)
 PROJECT_JSON_PATH = re.compile(rb"\A/projects/([1-9][0-9]{0,18})\.json\Z")
 PROJECT_PREFLIGHT_HEADER = b"x-redmine-python-project-preflight"
+PROJECT_VERSION_DIGEST_HEADER = b"x-redmine-python-project-version-digest"
 PROJECTS_INDEX_JSON_PATH = b"/projects.json"
 PROJECTS_INDEX_PREFLIGHT_HEADER = b"x-redmine-python-projects-index-preflight"
 PROJECTS_INDEX_IDS_HEADER = b"x-redmine-python-projects-index-ids"
@@ -304,6 +305,7 @@ ISSUE_RELATION_DETAIL_PROJECT_ID_HEADER = b"x-redmine-python-issue-relation-deta
 ISSUE_RELATION_DETAIL_ADMIN_ID_HEADER = b"x-redmine-python-issue-relation-detail-admin-id"
 OWNER_PREFLIGHT_HEADERS = {
     PROJECT_PREFLIGHT_HEADER,
+    PROJECT_VERSION_DIGEST_HEADER,
     PROJECTS_INDEX_PREFLIGHT_HEADER,
     PROJECTS_INDEX_IDS_HEADER,
     PROJECTS_INDEX_COUNT_HEADER,
@@ -2303,6 +2305,20 @@ class PythonFrontController:
                             if approved == [ISSUE_STATUS_PREFLIGHT_APPROVED]:
                                 rendered = None
                                 render = owner_route.render
+                                if owner_route.kind == "project":
+                                    version_digests = [
+                                        value for name, value in response.headers.raw
+                                        if name.lower() == PROJECT_VERSION_DIGEST_HEADER
+                                    ]
+                                    if len(version_digests) == 1 and OWNER_APPROVED_DIGEST.fullmatch(
+                                        version_digests[0]
+                                    ):
+                                        render = partial(
+                                            render,
+                                            expected_version_digest=version_digests[0].decode("ascii"),
+                                        )
+                                    elif version_digests:
+                                        render = None
                                 if owner_route.kind == "role_detail":
                                     bound_ids = []
                                     for header in (

@@ -87,6 +87,7 @@ from python_front_controller import (
     WIKI_REVISION_AUTHOR_ID_HEADER,
     WIKI_REVISION_DIGEST_HEADER,
     PROJECT_PREFLIGHT_HEADER,
+    PROJECT_VERSION_DIGEST_HEADER,
     DOCUMENTS_PREFLIGHT_HEADER,
     DOCUMENT_DETAIL_PREFLIGHT_HEADER,
     DOCUMENT_DETAIL_DOCUMENT_ID_HEADER,
@@ -1003,6 +1004,45 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn((b"set-cookie", b"session=rails; Secure; HttpOnly"), headers)
         for name in (PROJECT_PREFLIGHT_HEADER, b"etag"):
             self.assertNotIn(name, [header[0] for header in headers])
+
+    async def test_project_version_approval_is_single_and_bound_to_snapshot(self):
+        database_path, original, _, front = self.prepare_project_owner()
+        name = "Version & <日本語>"
+        values = ("project-version-v1", "1", "3", name)
+        digest = hashlib.sha256(b"".join(
+            str(len(value.encode("utf-8"))).encode("ascii") + b":" + value.encode("utf-8")
+            for value in values
+        )).hexdigest().encode("ascii")
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("CREATE TABLE versions (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT)")
+            database.execute("INSERT INTO versions VALUES (3, 1, ?)", (name,))
+            database.execute("UPDATE projects SET default_version_id = 3 WHERE id = 1")
+        self.backend.scripted_responses = [
+            (204, [(PROJECT_PREFLIGHT_HEADER, b"approved"),
+                   (PROJECT_VERSION_DIGEST_HEADER, digest)], [b""])
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/1.json", query=b"", chunks=[b""],
+        )
+        self.assertEqual(200, output[0]["status"])
+        body = b"".join(item.get("body", b"") for item in output[1:])
+        self.assertEqual({"id": 3, "name": name}, json.loads(body)["project"]["default_version"])
+        self.assertNotIn(PROJECT_VERSION_DIGEST_HEADER, [name for name, _ in output[0]["headers"]])
+        self.assertEqual(1, front.project_owned_responses)
+
+        for approval in ([], [(PROJECT_VERSION_DIGEST_HEADER, b"invalid")],
+                         [(PROJECT_VERSION_DIGEST_HEADER, digest)] * 2):
+            with self.subTest(approval=approval):
+                self.backend.scripted_responses = [
+                    (204, [(PROJECT_PREFLIGHT_HEADER, b"approved"), *approval], [b""]),
+                    (200, [(b"content-type", b"application/json")], [original]),
+                ]
+                output = await self.request(
+                    front=front, method="GET", path=b"/projects/1.json", query=b"",
+                    chunks=[b""],
+                )
+                self.assertEqual(original, b"".join(item.get("body", b"") for item in output[1:]))
+                self.assertEqual(1, front.project_owned_responses)
 
     async def test_project_owner_denial_and_failed_renderer_use_rails(self):
         database_path, original, _, front = self.prepare_project_owner()

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import sqlite3
 import stat
@@ -84,7 +85,10 @@ def _timestamp(value: object) -> str | None:
     return parsed.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def _project_json(database_path: Path, project_id: int, *, owned: bool) -> bytes:
+def _project_json(
+    database_path: Path, project_id: int, *, owned: bool,
+    expected_version_digest: str | None = None,
+) -> bytes:
     """Read one bounded project without making an authorization decision."""
     if type(project_id) is not int or not 0 < project_id <= 2**63 - 1:
         raise ProjectRouteUnavailable("Project ID is invalid")
@@ -129,6 +133,27 @@ def _project_json(database_path: Path, project_id: int, *, owned: bool) -> bytes
                 "FROM projects WHERE id = ?",
                 (MAX_FIELD_CHARACTERS,) * 4 + (project_id,),
             ).fetchone()
+            version = None
+            if owned and row is not None and row["default_version_id"] is not None:
+                version_id = row["default_version_id"]
+                if (
+                    type(version_id) is not int or not 0 < version_id <= 2**63 - 1
+                    or expected_version_digest is None
+                ):
+                    raise ProjectRouteUnavailable("Project version approval is missing")
+                shape = database.execute(
+                    "SELECT typeof(project_id), typeof(name), "
+                    "length(CAST(name AS BLOB)) FROM versions WHERE id = ?",
+                    (version_id,),
+                ).fetchone()
+                if shape is None or tuple(shape)[:2] != ("integer", "text") or (
+                    type(shape[2]) is not int or not 0 < shape[2] <= 4096
+                ):
+                    raise ProjectRouteUnavailable("Project version shape changed")
+                version = database.execute(
+                    "SELECT id, project_id, substr(name, 1, 4097) AS name "
+                    "FROM versions WHERE id = ?", (version_id,),
+                ).fetchone()
         if row is None:
             raise ProjectRouteUnavailable("Project is absent")
         if _sqlite_file(database_path) != identity:
@@ -147,11 +172,34 @@ def _project_json(database_path: Path, project_id: int, *, owned: bool) -> bytes
             or any(
                 row[column] is not None
                 for column in (
-                    "parent_id", "default_version_id", "default_assigned_to_id"
+                    "parent_id", "default_assigned_to_id"
                 )
             )
         ):
             raise ProjectRouteUnavailable("Project requires Rails rendering")
+        if owned and row["default_version_id"] is None and expected_version_digest is not None:
+            raise ProjectRouteUnavailable("Project version approval changed")
+        if version is not None:
+            version_name = version["name"]
+            if (
+                type(version["id"]) is not int
+                or version["id"] != row["default_version_id"]
+                or type(version["project_id"]) is not int
+                or version["project_id"] != project_id
+                or type(version_name) is not str
+                or not version_name
+                or len(version_name.encode("utf-8")) > 4096
+            ):
+                raise ProjectRouteUnavailable("Project version changed")
+            values = ("project-version-v1", str(project_id), str(version["id"]), version_name)
+            digest = hashlib.sha256(
+                b"".join(
+                    str(len(value.encode("utf-8"))).encode("ascii") + b":" + value.encode("utf-8")
+                    for value in values
+                )
+            ).hexdigest()
+            if digest != expected_version_digest:
+                raise ProjectRouteUnavailable("Project version approval changed")
         fields = {}
         for name in ("name", "identifier", "description", "homepage"):
             value = row[name]
@@ -174,6 +222,8 @@ def _project_json(database_path: Path, project_id: int, *, owned: bool) -> bytes
                 "status": row["status"],
                 "is_public": bool(row["is_public"]),
                 "inherit_members": bool(row["inherit_members"]),
+                **({"default_version": {"id": version["id"], "name": version["name"]}}
+                   if version is not None else {}),
                 "created_on": _timestamp(row["created_on"]),
                 "updated_on": _timestamp(row["updated_on"]),
             }
@@ -205,9 +255,14 @@ def project_json(database_path: Path, project_id: int) -> bytes:
     return _project_json(database_path, project_id, owned=False)
 
 
-def project_owned_json(database_path: Path, project_id: int) -> bytes:
+def project_owned_json(
+    database_path: Path, project_id: int, *, expected_version_digest: str | None = None
+) -> bytes:
     """Render an eligible public project after private Rails authorization."""
-    return _project_json(database_path, project_id, owned=True)
+    return _project_json(
+        database_path, project_id, owned=True,
+        expected_version_digest=expected_version_digest,
+    )
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
