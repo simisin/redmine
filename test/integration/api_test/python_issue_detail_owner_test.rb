@@ -101,6 +101,31 @@ class Redmine::ApiTest::PythonIssueDetailOwnerTest < Redmine::ApiTest::Base
     with_candidate {assert_owned_parity}
   end
 
+  test 'resolved JSON gem matches a reviewed source and state profile' do
+    spec = Gem.loaded_specs.fetch('json')
+    defaults = {indent: '', space: '', space_before: '', object_nl: '', array_nl: '',
+                allow_nan: false, ascii_only: false, max_nesting: 100, script_safe: false,
+                strict: true, depth: 0, buffer_initial_length: 1024, sort_keys: false}
+    case spec.version.to_s
+    when '2.21.2'
+      common_sha256 = '4517bbea2ec577573dae3b065171e9c2fb73c2b47952a0359c7ae13e8c9dafb1'
+      state_sha256 = '4eb20f9738d4be3df512b1e7adfef44e6dc72c47167c340b2eb27d1a79ff679f'
+    when '3.3.0'
+      common_sha256 = 'f8567b712f3bfada3c3a49c5795c98f515a0b0e39f10d46f2982b469526df0de'
+      state_sha256 = '103dae0b2e13aa9dd5e9985f83480c3db34522f4a6601b4ccc3b4108de0b4ec3'
+      defaults[:rfc8785] = false
+      defaults[:allow_duplicate_key] = false
+    else
+      flunk "Unreviewed JSON gem #{spec.version}"
+    end
+
+    assert_equal common_sha256, Digest::SHA256.file(File.join(spec.full_gem_path, 'lib/json/common.rb')).hexdigest
+    assert_equal state_sha256,
+                 Digest::SHA256.file(File.join(spec.full_gem_path, 'lib/json/ext/generator/state.rb')).hexdigest
+    state = ActiveSupport.json_encoder.const_get(:CODER, false).instance_variable_get(:@state)
+    assert_equal defaults, state.to_h.except(:as_json)
+  end
+
   test 'Unicode text and dates preserve Rails JSON' do
     require_sqlite_candidate
     with_candidate do
@@ -671,6 +696,28 @@ class Redmine::ApiTest::PythonIssueDetailOwnerTest < Redmine::ApiTest::Base
       ensure
         coder.instance_variable_set(:@state, old_state)
         issue.update_column(:subject, old_subject)
+      end
+    end
+  end
+
+  test 'RFC 8785 JSON coder state retains ordinary Rails bytes' do
+    skip 'RFC 8785 is available in JSON 3.3.0' unless Gem.loaded_specs['json']&.version.to_s == '3.3.0'
+
+    require_sqlite_candidate
+    with_candidate do
+      get PATH
+      assert_response :ok
+      ordinary_body = response.body.b
+      coder = ActiveSupport.json_encoder.const_get(:CODER, false)
+      old_state = coder.instance_variable_get(:@state)
+      begin
+        coder.instance_variable_set(:@state, JSON::Ext::Generator::State.new(old_state.to_h.merge(rfc8785: true)).freeze)
+        get PATH, headers: owner_headers
+        assert_response :ok
+        assert_nil response.headers[OWNER_HEADER]
+        assert_not_equal ordinary_body, response.body.b
+      ensure
+        coder.instance_variable_set(:@state, old_state)
       end
     end
   end

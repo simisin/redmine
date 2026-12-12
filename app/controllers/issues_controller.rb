@@ -26,8 +26,10 @@ class IssuesController < ApplicationController
   PYTHON_ISSUE_DETAIL_JSON_SHA256 = '119d4369ff99807077bc78684be8270d61d88e10ae302405a5697f8a7dee5fd9'
   PYTHON_ISSUE_DETAIL_AS_ENCODING_SHA256 = '429aa42e84467324d7bdef291fc6e1e695dceb2882a3826e43170a6a4fef765f'
   PYTHON_ISSUE_DETAIL_AS_OBJECT_JSON_SHA256 = 'fb318589f6f1c6fe97bbafaf0b2e93528f53aa518f359fc83ffeda01521cae1c'
-  PYTHON_ISSUE_DETAIL_JSON_COMMON_SHA256 = '4517bbea2ec577573dae3b065171e9c2fb73c2b47952a0359c7ae13e8c9dafb1'
-  PYTHON_ISSUE_DETAIL_JSON_STATE_SHA256 = '4eb20f9738d4be3df512b1e7adfef44e6dc72c47167c340b2eb27d1a79ff679f'
+  PYTHON_ISSUE_DETAIL_JSON_221_COMMON_SHA256 = '4517bbea2ec577573dae3b065171e9c2fb73c2b47952a0359c7ae13e8c9dafb1'
+  PYTHON_ISSUE_DETAIL_JSON_221_STATE_SHA256 = '4eb20f9738d4be3df512b1e7adfef44e6dc72c47167c340b2eb27d1a79ff679f'
+  PYTHON_ISSUE_DETAIL_JSON_330_COMMON_SHA256 = 'f8567b712f3bfada3c3a49c5795c98f515a0b0e39f10d46f2982b469526df0de'
+  PYTHON_ISSUE_DETAIL_JSON_330_STATE_SHA256 = '103dae0b2e13aa9dd5e9985f83480c3db34522f4a6601b4ccc3b4108de0b4ec3'
   PYTHON_ISSUE_DETAIL_MAX_TEXT_BYTES = 4096
   PYTHON_ISSUE_DETAIL_MAX_DESCRIPTION_BYTES = 32768
   PYTHON_ISSUE_DETAIL_MAX_ROLE_BYTES = 16384
@@ -574,12 +576,28 @@ class IssuesController < ApplicationController
     return false unless cached_encode.owner == expected && cached_encode.source_location&.first == encoding_file
 
     json_spec = Gem.loaded_specs['json']
-    return false unless json_spec&.version.to_s == '2.21.2'
+    return false unless json_spec
+
+    defaults = {indent: '', space: '', space_before: '', object_nl: '', array_nl: '',
+                allow_nan: false, ascii_only: false, max_nesting: 100, script_safe: false,
+                strict: true, depth: 0, buffer_initial_length: 1024, sort_keys: false}
+    case json_spec.version.to_s
+    when '2.21.2'
+      common_sha256 = PYTHON_ISSUE_DETAIL_JSON_221_COMMON_SHA256
+      state_sha256 = PYTHON_ISSUE_DETAIL_JSON_221_STATE_SHA256
+    when '3.3.0'
+      common_sha256 = PYTHON_ISSUE_DETAIL_JSON_330_COMMON_SHA256
+      state_sha256 = PYTHON_ISSUE_DETAIL_JSON_330_STATE_SHA256
+      defaults[:rfc8785] = false
+      defaults[:allow_duplicate_key] = false
+    else
+      return false
+    end
 
     json_file = File.join(json_spec.full_gem_path, 'lib/json/common.rb')
     state_file = File.join(json_spec.full_gem_path, 'lib/json/ext/generator/state.rb')
-    return false unless Digest::SHA256.file(json_file).hexdigest == PYTHON_ISSUE_DETAIL_JSON_COMMON_SHA256 &&
-                        Digest::SHA256.file(state_file).hexdigest == PYTHON_ISSUE_DETAIL_JSON_STATE_SHA256
+    return false unless Digest::SHA256.file(json_file).hexdigest == common_sha256 &&
+                        Digest::SHA256.file(state_file).hexdigest == state_sha256
 
     coder = expected.const_get(:CODER, false)
     return false unless coder.instance_of?(::JSON::Coder)
@@ -599,9 +617,6 @@ class IssuesController < ApplicationController
 
     options = state.to_h
     callback = options[:as_json]
-    defaults = {indent: '', space: '', space_before: '', object_nl: '', array_nl: '',
-                allow_nan: false, ascii_only: false, max_nesting: 100, script_safe: false,
-                strict: true, depth: 0, buffer_initial_length: 1024, sort_keys: false}
     return false unless options.except(:as_json) == defaults && callback.instance_of?(Proc) &&
                         callback.source_location == [encoding_file, 152] && callback.arity == 2 && !callback.lambda?
 
