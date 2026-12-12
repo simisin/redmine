@@ -1,0 +1,171 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Exercise the guarded anonymous project collection snapshot."""
+
+import os
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from python_projects_index_route import (  # noqa: E402
+    ProjectsIndexRouteUnavailable,
+    _digest,
+    projects_index_json,
+)
+
+
+class ProjectsIndexRouteTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.database = Path(self.directory.name) / "projects-index.sqlite3"
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+        self.addCleanup(self.restore_tz, old_tz)
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.executescript("""
+                CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT);
+                CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER,
+                    lastname TEXT);
+                CREATE TABLE roles (id INTEGER PRIMARY KEY, builtin INTEGER,
+                    permissions TEXT);
+                CREATE TABLE members (id INTEGER PRIMARY KEY, user_id INTEGER);
+                CREATE TABLE custom_fields (id INTEGER PRIMARY KEY, type TEXT);
+                CREATE TABLE custom_values (id INTEGER PRIMARY KEY,
+                    customized_type TEXT, customized_id INTEGER);
+                CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT,
+                    identifier TEXT, description TEXT, homepage TEXT,
+                    status INTEGER, is_public INTEGER, inherit_members INTEGER,
+                    created_on TEXT, updated_on TEXT, parent_id INTEGER, lft INTEGER);
+                INSERT INTO settings VALUES (1, 'rest_api_enabled', '1');
+                INSERT INTO users VALUES (7, 'AnonymousUser', 0, 'Anonymous');
+                INSERT INTO users VALUES (8, 'GroupAnonymous', 1, 'Anonymous users');
+                INSERT INTO roles VALUES (9, 2, '--- []');
+                INSERT INTO projects VALUES (11, 'A & <', 'a', NULL, '',
+                    1, 1, 0, '2020-01-01 00:00:00',
+                    '2020-02-02 00:00:00', NULL, 1);
+            """)
+
+    @staticmethod
+    def restore_tz(old_tz):
+        if old_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old_tz
+        time.tzset()
+
+    def approval(self, ids=(11,), project_name="A & <"):
+        values = [
+            "projects-index-v1", 7, 9, 8, "--- []", "rest_api_enabled=1",
+            "login_required=0", len(ids), 0, 25, *ids,
+        ]
+        for index, project_id in enumerate(ids):
+            values.extend((
+                project_id, index + 1, project_name if index == 0 else f"P{project_id}",
+                "a" if index == 0 else f"p{project_id}", None, "", 1, 1, 0,
+                "2020-01-01T00:00:00Z", "2020-02-02T00:00:00Z", None,
+            ))
+        values.extend((
+            "anonymous_memberships=0", "group_anonymous_memberships=0",
+            "project_custom_fields=0", "project_custom_values=0",
+        ))
+        return _digest(tuple(values))
+
+    def render(self, ids=(11,), digest=None):
+        return projects_index_json(
+            self.database, expected_ids=ids, expected_count=len(ids),
+            expected_digest=digest or self.approval(ids),
+        )
+
+    def test_exact_bytes_and_database_unchanged(self):
+        original = self.database.read_bytes()
+        self.assertEqual(
+            b'{"projects":[{"id":11,"name":"A \\u0026 \\u003c",'
+            b'"identifier":"a","description":null,"homepage":"",'
+            b'"status":1,"is_public":true,"inherit_members":false,'
+            b'"created_on":"2020-01-01T00:00:00Z",'
+            b'"updated_on":"2020-02-02T00:00:00Z"}],'
+            b'"total_count":1,"offset":0,"limit":25}',
+            self.render(),
+        )
+        self.assertEqual(original, self.database.read_bytes())
+
+    def test_zero_and_twenty_five_projects(self):
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("DELETE FROM projects")
+        self.assertEqual(
+            b'{"projects":[],"total_count":0,"offset":0,"limit":25}',
+            self.render(ids=()),
+        )
+        with closing(sqlite3.connect(self.database)) as db, db:
+            for index in range(25):
+                project_id = index + 1
+                db.execute(
+                    "INSERT INTO projects VALUES (?, ?, ?, NULL, '', 1, 1, 0, "
+                    "'2020-01-01 00:00:00', '2020-02-02 00:00:00', NULL, ?)",
+                    (project_id, "A & <" if index == 0 else f"P{project_id}",
+                     "a" if index == 0 else f"p{project_id}", project_id),
+                )
+        self.assertEqual(25, len(__import__("json").loads(self.render(tuple(range(1, 26))))["projects"]))
+
+    def test_authorization_and_snapshot_drifts_refuse(self):
+        mutations = (
+            "UPDATE settings SET value='0' WHERE name='rest_api_enabled'",
+            "INSERT INTO settings VALUES (2, 'login_required', '1')",
+            "UPDATE roles SET permissions='changed' WHERE id=9",
+            "UPDATE roles SET permissions=CAST(zeroblob(1048576) AS TEXT) WHERE id=9",
+            "INSERT INTO members VALUES (1, 8)",
+            "INSERT INTO custom_fields VALUES (1, 'ProjectCustomField')",
+            "INSERT INTO custom_values VALUES (1, 'Project', 11)",
+            "UPDATE projects SET is_public=0 WHERE id=11",
+            "UPDATE projects SET parent_id=3 WHERE id=11",
+            "UPDATE projects SET name='Changed' WHERE id=11",
+            "UPDATE projects SET lft=2 WHERE id=11",
+            "UPDATE projects SET name=CAST(x'80' AS BLOB) WHERE id=11",
+            "UPDATE projects SET identifier=NULL WHERE id=11",
+            "UPDATE projects SET description=zeroblob(1048576) WHERE id=11",
+            "UPDATE projects SET parent_id=CAST(zeroblob(1048576) AS TEXT) WHERE id=11",
+            "UPDATE projects SET created_on='invalid' WHERE id=11",
+            "UPDATE projects SET updated_on='2020-02-02 00:00:00.123456' WHERE id=11",
+            "DELETE FROM projects WHERE id=11",
+            "INSERT INTO users VALUES (10, 'AnonymousUser', 0, 'Anonymous')",
+            "INSERT INTO roles VALUES (10, 2, '--- []')",
+            "INSERT INTO settings VALUES (3, 'rest_api_enabled', '1')",
+            "INSERT INTO projects VALUES (12, 'Extra', 'extra', NULL, '', 1, 1, 0, "
+            "'2020-01-01 00:00:00', '2020-02-02 00:00:00', NULL, 2)",
+        )
+        for statement in mutations:
+            with self.subTest(statement=statement):
+                original = self.database.read_bytes()
+                with closing(sqlite3.connect(self.database)) as db, db:
+                    db.execute(statement)
+                try:
+                    with self.assertRaises(ProjectsIndexRouteUnavailable):
+                        self.render()
+                finally:
+                    self.database.write_bytes(original)
+
+    def test_bad_approval_and_path_refuse(self):
+        for ids in ((11, 11), (0,), (2**63,), [11]):
+            with self.subTest(ids=ids), self.assertRaises(ProjectsIndexRouteUnavailable):
+                self.render(ids=ids)
+        alias = self.database.with_name("alias.sqlite3")
+        alias.symlink_to(self.database)
+        with self.assertRaises(ProjectsIndexRouteUnavailable):
+            projects_index_json(alias, expected_ids=(11,), expected_count=1,
+                                expected_digest=self.approval())
+
+    def test_multibyte_text_is_bounded_by_utf8_bytes(self):
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE projects SET name = ? WHERE id = 11", ("海" * 1366,))
+        with self.assertRaises(ProjectsIndexRouteUnavailable):
+            self.render()
+
+
+if __name__ == "__main__":
+    unittest.main()

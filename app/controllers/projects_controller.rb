@@ -17,7 +17,13 @@
 # along with this program; if not, write to the Free Software
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
+require 'digest'
+
 class ProjectsController < ApplicationController
+  PYTHON_PROJECTS_INDEX_ROLE_BYTES = 16_384
+
+  prepend_before_action :guard_python_projects_index_builtins
+  prepend_around_action :track_python_projects_index_sql
   menu_item :overview
   menu_item :settings, :only => :settings
   menu_item :projects, :only => [:index, :new, :copy, :create]
@@ -69,6 +75,7 @@ class ProjectsController < ApplicationController
         @offset, @limit = api_offset_and_limit
         @project_count = @query.result_count
         @projects = project_scope(:offset => @offset, :limit => @limit)
+        return if python_projects_index_preflight?
       end
       format.atom do
         projects = project_scope(:order => {:created_on => :desc}, :limit => Setting.feeds_limit.to_i).to_a
@@ -334,6 +341,183 @@ class ProjectsController < ApplicationController
   end
 
   private
+
+  def python_projects_index_marked?
+    action_name == 'index' && request.get? && request.path == '/projects.json' &&
+      request.headers['X-Redmine-Python-Projects-Index-Preflight'].present?
+  end
+
+  def track_python_projects_index_sql
+    return yield unless python_projects_index_marked?
+
+    @python_projects_index_sql_wrote = false
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      @python_projects_index_sql_wrote = true unless /\ASELECT\b/i.match?(payload[:sql].to_s.lstrip)
+    end
+    begin
+      yield
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+  end
+
+  def guard_python_projects_index_builtins
+    return unless python_projects_index_marked?
+
+    anonymous = Principal.unscoped.where(type: 'AnonymousUser', lastname: 'Anonymous').
+      limit(2).pluck(:id, :status)
+    roles = Role.unscoped.where(builtin: Role::BUILTIN_ANONYMOUS).limit(2).pluck(:id)
+    groups = Principal.unscoped.where(type: 'GroupAnonymous').limit(2).pluck(:id)
+    return unless anonymous.length == 1 && anonymous.first.second == Principal::STATUS_ANONYMOUS &&
+                  roles.length == 1 && groups.length == 1
+
+    ids = [anonymous.first.first, roles.first, groups.first]
+    return unless ids.all? {|id| id.is_a?(Integer) && id.positive? && id <= 2**63 - 1}
+    return if Member.where(user_id: [ids.first, ids.third]).exists?
+
+    @python_projects_index_builtins = ids
+  end
+
+  def python_projects_index_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_PROJECTS_INDEX_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Projects-Index-Preflight']
+    return false unless ENV['REDMINE_PYTHON_FRONT_PROJECTS_INDEX_OWNER'] == '1'
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker.is_a?(String)
+    return false unless request.get? && request.format.json? && request.path == '/projects.json' &&
+                        request.query_string.empty? && request.content_length.to_i.zero?
+    return false if request.authorization.present? || request.headers['Proxy-Authorization'].present? ||
+                    request.headers['Cookie'].present? || request.headers['X-Redmine-API-Key'].present? ||
+                    request.headers['X-Redmine-Switch-User'].present? ||
+                    request.headers['X-Auth-Request-User'].present? || request.headers['X-Remote-User'].present? ||
+                    request.headers['Forwarded'].present?
+
+    forwarded_headers = request.headers.env.keys.grep(/\AHTTP_X_FORWARDED_/)
+    return false if (forwarded_headers - %w[HTTP_X_FORWARDED_FOR HTTP_X_FORWARDED_HOST
+                                            HTTP_X_FORWARDED_PORT HTTP_X_FORWARDED_PROTO]).any?
+
+    unsupported = %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since If-Range Range X-Redmine-Nometa]
+    return false if unsupported.any? {|name| !request.headers[name].nil?}
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
+
+      begin
+        position = body.pos
+        begin
+          body.rewind
+          has_body = !body.read(1).to_s.empty?
+        ensure
+          body.seek(position)
+        end
+      rescue SystemCallError, IOError
+        return false
+      end
+      return false if has_body
+    end
+    return false unless @python_projects_index_builtins.is_a?(Array) &&
+                        @python_projects_index_builtins.length == 3 && @python_projects_index_sql_wrote == false
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+    return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+    return false unless ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero?
+    return false unless Setting.rest_api_enabled? && !Setting.login_required?
+    return false unless Redmine::PluginLoader.directories.empty? && Redmine::Plugin.registered_plugins.empty?
+
+    anonymous = User.current
+    anonymous_id, role_id, group_id = @python_projects_index_builtins
+    return false unless anonymous.instance_of?(AnonymousUser) && anonymous.id == anonymous_id &&
+                        anonymous.status == Principal::STATUS_ANONYMOUS &&
+                        anonymous.builtin_role.id == role_id
+
+    role = Role.find_by(id: role_id, builtin: Role::BUILTIN_ANONYMOUS)
+    return false unless role&.allowed_to?(:view_project)
+    return false if Member.where(user_id: [anonymous_id, group_id]).exists?
+    return false unless @query.instance_of?(ProjectQuery) && @query.new_record? &&
+                        @query.filters == {'status' => {operator: '=', values: ['1']}} &&
+                        @query.sort_criteria.blank? && @query.group_by.blank?
+    return false unless @offset == 0 && @limit == 25 && @project_count.is_a?(Integer) &&
+                        @project_count.between?(0, 25)
+
+    @projects = @projects.to_a
+    return false unless @projects.length == @project_count
+    return false if ProjectCustomField.exists?
+
+    ids = @projects.map(&:id)
+    return false unless ids.uniq.length == ids.length &&
+                        ids.all? {|id| id.is_a?(Integer) && id.positive? && id <= 2**63 - 1}
+    return false unless Project.unscoped.where(status: Project::STATUS_ACTIVE, is_public: true).
+                        limit(26).pluck(:id).sort == ids.sort
+    return false if CustomValue.where(customized_type: 'Project', customized_id: ids).exists?
+
+    eligible_projects = @projects.all? do |project|
+      project.instance_of?(Project) && project.active? && project.is_public? &&
+        project.parent_id.nil? && project.lft.is_a?(Integer) && project.lft.positive?
+    end
+    return false unless eligible_projects
+
+    settings_rows = Setting.where(name: %w[rest_api_enabled login_required]).pluck(:name, :value)
+    return false unless settings_rows.group_by(&:first).values.all? {|rows| rows.length == 1}
+
+    settings = settings_rows.to_h
+    return false unless settings['rest_api_enabled'] == '1' && settings.fetch('login_required', '0') == '0'
+
+    size_sql = 'SELECT length(CAST(permissions AS BLOB)) FROM roles WHERE id = ?'
+    raw_permission_bytes = ActiveRecord::Base.connection.select_value(
+      ActiveRecord::Base.send(:sanitize_sql_array, [size_sql, role_id])
+    )
+    return false unless raw_permission_bytes.nil? ||
+                        raw_permission_bytes.is_a?(Integer) && raw_permission_bytes <= PYTHON_PROJECTS_INDEX_ROLE_BYTES
+
+    raw_permissions = ActiveRecord::Base.connection.select_value(
+      ActiveRecord::Base.send(:sanitize_sql_array, ['SELECT permissions FROM roles WHERE id = ?', role_id])
+    )
+    return false unless raw_permissions.nil? || raw_permissions.is_a?(String) &&
+                        raw_permissions.valid_encoding? && raw_permissions.bytesize <= PYTHON_PROJECTS_INDEX_ROLE_BYTES
+    return false unless role.permissions_before_type_cast == raw_permissions && role.allowed_to?(:view_project)
+
+    values = ['projects-index-v1', anonymous_id, role_id, group_id, raw_permissions,
+              'rest_api_enabled=1', 'login_required=0', @project_count, 0, 25, *ids]
+    @projects.each do |project|
+      fields = [project.name, project.identifier, project.description, project.homepage]
+      valid_fields = fields.all? do |value|
+        value.nil? || value.is_a?(String) && value.valid_encoding? && value.bytesize <= 4096
+      end
+      return false unless fields.first(2).all?(String) && valid_fields
+
+      dates = [project.created_on, project.updated_on]
+      return false unless dates.all? {|value| value.nil? || value.usec.zero?}
+
+      values.push(project.id, project.lft, *fields, project.status,
+                  project.is_public? ? 1 : 0, project.inherit_members? ? 1 : 0,
+                  *dates.map {|value| value&.utc&.iso8601}, nil)
+    end
+    values.push('anonymous_memberships=0', 'group_anonymous_memberships=0',
+                'project_custom_fields=0', 'project_custom_values=0')
+    return false if @python_projects_index_sql_wrote
+
+    digest_input = values.map do |value|
+      case value
+      when Integer then "I#{value}:".b
+      when String
+        encoded = value.encode(Encoding::UTF_8).b
+        "S#{encoded.bytesize}:".b + encoded
+      when NilClass then 'N:'.b
+      end
+    end.join
+    ids_header = ids.empty? ? '0' : ids.join(',')
+    return false if ids_header.bytesize > 499
+
+    head :no_content,
+         'X-Redmine-Python-Projects-Index-Preflight' => 'approved',
+         'X-Redmine-Python-Projects-Index-IDs' => ids_header,
+         'X-Redmine-Python-Projects-Index-Count' => @project_count.to_s,
+         'X-Redmine-Python-Projects-Index-Digest' => Digest::SHA256.hexdigest(digest_input)
+    true
+  rescue ArgumentError, EncodingError, TypeError, ActiveRecord::ActiveRecordError
+    false
+  end
 
   def python_project_detail_preflight?
     token = ENV['REDMINE_PYTHON_FRONT_PROJECT_OWNER_TOKEN']
