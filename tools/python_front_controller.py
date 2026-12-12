@@ -108,6 +108,7 @@ from python_memberships_index_route import (
 from python_queries_index_route import QueriesIndexRouteUnavailable, queries_index_json
 from python_users_detail_route import UsersDetailRouteUnavailable, users_detail_json
 from python_projects_index_route import ProjectsIndexRouteUnavailable, projects_index_json
+from python_wiki_index_route import WikiIndexRouteUnavailable, wiki_index_json
 from python_trackers_route import (
     MAX_TRACKERS_JSON_BYTES,
     TrackersRouteUnavailable,
@@ -198,6 +199,15 @@ USERS_DETAIL_PREFLIGHT_HEADER = b"x-redmine-python-users-detail-preflight"
 USERS_DETAIL_USER_ID_HEADER = b"x-redmine-python-users-detail-user-id"
 USERS_DETAIL_ANONYMOUS_ID_HEADER = b"x-redmine-python-users-detail-anonymous-id"
 USERS_DETAIL_DIGEST_HEADER = b"x-redmine-python-users-detail-digest"
+WIKI_INDEX_JSON_PATH = re.compile(
+    rb"\A/projects/((?![0-9]+/)[a-z0-9_-]{1,100})/wiki/index\.json\Z"
+)
+WIKI_INDEX_PREFLIGHT_HEADER = b"x-redmine-python-wiki-index-preflight"
+WIKI_INDEX_PROJECT_ID_HEADER = b"x-redmine-python-wiki-index-project-id"
+WIKI_INDEX_WIKI_ID_HEADER = b"x-redmine-python-wiki-index-wiki-id"
+WIKI_INDEX_IDS_HEADER = b"x-redmine-python-wiki-index-ids"
+WIKI_INDEX_COUNT_HEADER = b"x-redmine-python-wiki-index-count"
+WIKI_INDEX_DIGEST_HEADER = b"x-redmine-python-wiki-index-digest"
 GROUPS_JSON_PATH = b"/groups.json"
 GROUPS_PREFLIGHT_HEADER = b"x-redmine-python-groups-preflight"
 GROUP_DETAIL_JSON_PATH = re.compile(rb"\A/groups/([1-9][0-9]{0,18})\.json\Z")
@@ -287,6 +297,12 @@ OWNER_PREFLIGHT_HEADERS = {
     QUERIES_INDEX_COUNT_HEADER,
     QUERIES_INDEX_DIGEST_HEADER,
     USERS_DETAIL_PREFLIGHT_HEADER,
+    WIKI_INDEX_PREFLIGHT_HEADER,
+    WIKI_INDEX_PROJECT_ID_HEADER,
+    WIKI_INDEX_WIKI_ID_HEADER,
+    WIKI_INDEX_IDS_HEADER,
+    WIKI_INDEX_COUNT_HEADER,
+    WIKI_INDEX_DIGEST_HEADER,
     USERS_DETAIL_USER_ID_HEADER,
     USERS_DETAIL_ANONYMOUS_ID_HEADER,
     USERS_DETAIL_DIGEST_HEADER,
@@ -534,6 +550,9 @@ class PythonFrontController:
         users_detail_database: Path | None = None,
         users_detail_owner_mode: bool = False,
         users_detail_owner_token: bytes | None = None,
+        wiki_index_database: Path | None = None,
+        wiki_index_owner_mode: bool = False,
+        wiki_index_owner_token: bytes | None = None,
         groups_database: Path | None = None,
         groups_owner_mode: bool = False,
         groups_owner_token: bytes | None = None,
@@ -776,6 +795,23 @@ class PythonFrontController:
                 raise ValueError("Query index owner process timezone must be UTC")
         if type(users_detail_owner_mode) is not bool:
             raise ValueError("User detail owner mode is invalid")
+        if wiki_index_database is not None and not wiki_index_database.is_absolute():
+            raise ValueError("Wiki index SQLite database path must be absolute")
+        if type(wiki_index_owner_mode) is not bool:
+            raise ValueError("Wiki index owner mode is invalid")
+        if wiki_index_owner_mode and (
+            wiki_index_database is None
+            or not isinstance(wiki_index_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(wiki_index_owner_token)
+        ):
+            raise ValueError("Wiki index owner configuration is invalid")
+        if wiki_index_owner_mode:
+            if os.environ.get("TZ") != "UTC":
+                raise ValueError("Wiki index owner process timezone must be UTC")
+            if hasattr(time, "tzset"):
+                time.tzset()
+            if datetime.now().astimezone().utcoffset() != timedelta(0):
+                raise ValueError("Wiki index owner process timezone must be UTC")
         if users_detail_owner_mode and (
             users_detail_database is None
             or not isinstance(users_detail_owner_token, bytes)
@@ -878,6 +914,7 @@ class PythonFrontController:
             token for enabled, token in (
                 (project_owner_mode, project_owner_token),
                 (projects_index_owner_mode, projects_index_owner_token),
+                (wiki_index_owner_mode, wiki_index_owner_token),
                 (issue_status_owner_mode, issue_status_owner_token),
                 (trackers_owner_mode, trackers_owner_token),
                 (issue_priorities_owner_mode, issue_priorities_owner_token),
@@ -996,6 +1033,11 @@ class PythonFrontController:
                 _sqlite_file(users_detail_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("User detail owner database is invalid") from exc
+        if wiki_index_owner_mode:
+            try:
+                _sqlite_file(wiki_index_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Wiki index owner database is invalid") from exc
         if groups_owner_mode:
             try:
                 _sqlite_file(groups_database)
@@ -1121,6 +1163,11 @@ class PythonFrontController:
         self.users_detail_owner_token = (
             users_detail_owner_token if users_detail_owner_mode else None
         )
+        self.wiki_index_database = wiki_index_database
+        self.wiki_index_owner_mode = wiki_index_owner_mode
+        self.wiki_index_owner_token = (
+            wiki_index_owner_token if wiki_index_owner_mode else None
+        )
         self.groups_database = groups_database
         self.groups_owner_mode = groups_owner_mode
         self.groups_owner_token = groups_owner_token if groups_owner_mode else None
@@ -1222,6 +1269,7 @@ class PythonFrontController:
         self.memberships_index_owned_responses = 0
         self.queries_index_owned_responses = 0
         self.users_detail_owned_responses = 0
+        self.wiki_index_owned_responses = 0
         self.groups_promotions = 0
         self.groups_owned_responses = 0
         self.group_detail_owned_responses = 0
@@ -1495,6 +1543,24 @@ class PythonFrontController:
                 self.projects_index_owner_token, self.projects_index_database,
                 projects_index_json,
             )
+        if self.wiki_index_owner_mode:
+            match = WIKI_INDEX_JSON_PATH.fullmatch(target)
+            if match is not None:
+                if any(
+                    name in {
+                        b"authorization", b"proxy-authorization", b"cookie",
+                        b"x-redmine-api-key", b"x-redmine-switch-user",
+                        b"x-auth-request-user", b"x-remote-user", b"forwarded",
+                    } or name.startswith(b"x-forwarded-")
+                    for name, _ in headers
+                ):
+                    return None
+                identifier = match.group(1).decode("ascii")
+                return OwnedJSONRoute(
+                    "wiki_index", WIKI_INDEX_PREFLIGHT_HEADER,
+                    self.wiki_index_owner_token, self.wiki_index_database,
+                    partial(wiki_index_json, project_identifier=identifier),
+                )
         if self.project_owner_mode:
             match = PROJECT_JSON_PATH.fullmatch(target)
             if match is not None:
@@ -1788,7 +1854,8 @@ class PythonFrontController:
             )
             if owner_route is not None and owner_route.kind in {
                 "versions", "version_detail", "time_entry_detail", "membership_detail",
-                "memberships_index", "queries_index", "users_detail", "projects_index",
+                "memberships_index", "queries_index", "users_detail",
+                "projects_index", "wiki_index",
             }:
                 if scope.get("path") != target.decode("ascii"):
                     owner_route = None
@@ -2150,6 +2217,64 @@ class PythonFrontController:
                                             render = None
                                     else:
                                         render = None
+                                if owner_route.kind == "wiki_index":
+                                    def wiki_values(header: bytes) -> list[bytes]:
+                                        return [
+                                            value for name, value in response.headers.raw
+                                            if name.lower() == header
+                                        ]
+
+                                    project_ids = wiki_values(WIKI_INDEX_PROJECT_ID_HEADER)
+                                    wiki_ids = wiki_values(WIKI_INDEX_WIKI_ID_HEADER)
+                                    id_headers = wiki_values(WIKI_INDEX_IDS_HEADER)
+                                    count_headers = wiki_values(WIKI_INDEX_COUNT_HEADER)
+                                    digests = wiki_values(WIKI_INDEX_DIGEST_HEADER)
+                                    cache_headers = wiki_values(b"cache-control")
+                                    cache_validators = {
+                                        b"etag", b"last-modified", b"expires", b"pragma",
+                                    }
+                                    if (
+                                        len(project_ids) == len(wiki_ids) == 1
+                                        and OWNER_APPROVED_ID.fullmatch(project_ids[0])
+                                        and OWNER_APPROVED_ID.fullmatch(wiki_ids[0])
+                                        and int(project_ids[0]) <= 2**63 - 1
+                                        and int(wiki_ids[0]) <= 2**63 - 1
+                                        and len(id_headers) == 1 and len(id_headers[0]) <= 499
+                                        and re.fullmatch(
+                                            rb"(?:0|[1-9][0-9]{0,18}(?:,[1-9][0-9]{0,18}){0,24})",
+                                            id_headers[0],
+                                        )
+                                        and len(count_headers) == 1
+                                        and re.fullmatch(
+                                            rb"(?:0|[1-9]|1[0-9]|2[0-5])", count_headers[0]
+                                        )
+                                        and len(digests) == 1
+                                        and OWNER_APPROVED_DIGEST.fullmatch(digests[0])
+                                        and cache_headers == [b"no-cache"]
+                                        and not any(
+                                            name.lower() in cache_validators
+                                            for name, _ in response.headers.raw
+                                        )
+                                    ):
+                                        ids = (
+                                            () if id_headers[0] == b"0"
+                                            else tuple(int(value) for value in id_headers[0].split(b","))
+                                        )
+                                        count = int(count_headers[0])
+                                        if (
+                                            count == len(ids) and len(set(ids)) == len(ids)
+                                            and all(value <= 2**63 - 1 for value in ids)
+                                        ):
+                                            render = partial(
+                                                render, expected_project_id=int(project_ids[0]),
+                                                expected_wiki_id=int(wiki_ids[0]),
+                                                expected_ids=ids, expected_count=count,
+                                                expected_digest=digests[0].decode("ascii"),
+                                            )
+                                        else:
+                                            render = None
+                                    else:
+                                        render = None
                                 if owner_route.kind == "document_detail":
                                     bound_ids = []
                                     for header in (
@@ -2383,6 +2508,7 @@ class PythonFrontController:
                                         QueriesIndexRouteUnavailable,
                                         UsersDetailRouteUnavailable,
                                         ProjectsIndexRouteUnavailable,
+                                        WikiIndexRouteUnavailable,
                                         TimeoutError,
                                     ):
                                         pass
@@ -2391,11 +2517,11 @@ class PythonFrontController:
                                         response_headers, len(rendered),
                                         etag=(
                                             b'W/"' + hashlib.sha256(rendered).hexdigest()[:32].encode("ascii") + b'"'
-                                            if owner_route.kind in {"queries_index", "users_detail", "projects_index"} else None
+                                            if owner_route.kind in {"queries_index", "users_detail", "projects_index", "wiki_index"} else None
                                         ),
                                         cache_control=(
                                             b"max-age=0, private, must-revalidate"
-                                            if owner_route.kind in {"users_detail", "projects_index"} else b"no-store"
+                                            if owner_route.kind in {"users_detail", "projects_index", "wiki_index"} else b"no-store"
                                         ),
                                     )
                                     if rendered is not None
@@ -2449,6 +2575,8 @@ class PythonFrontController:
                                         self.users_detail_owned_responses += 1
                                     elif owner_route.kind == "projects_index":
                                         self.projects_index_owned_responses += 1
+                                    elif owner_route.kind == "wiki_index":
+                                        self.wiki_index_owned_responses += 1
                                     elif owner_route.kind == "groups":
                                         self.groups_owned_responses += 1
                                     elif owner_route.kind == "group_detail":
@@ -3096,6 +3224,14 @@ def main() -> None:
     users_detail_owner_token = os.environ.get(
         "REDMINE_PYTHON_FRONT_USERS_DETAIL_OWNER_TOKEN"
     )
+    wiki_index_owner_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_WIKI_INDEX_OWNER", "0"
+    )
+    if wiki_index_owner_mode not in {"0", "1"}:
+        raise ValueError("Wiki index owner mode is invalid")
+    wiki_index_owner_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_WIKI_INDEX_OWNER_TOKEN"
+    )
     groups_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_GROUPS_OWNER", "0")
     if groups_owner_mode not in {"0", "1"}:
         raise ValueError("Groups owner mode is invalid")
@@ -3348,6 +3484,17 @@ def main() -> None:
         users_detail_owner_token=(
             users_detail_owner_token.encode("ascii")
             if users_detail_owner_mode == "1" and users_detail_owner_token
+            else None
+        ),
+        wiki_index_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_WIKI_INDEX_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_WIKI_INDEX_SQLITE_DB")
+            else None
+        ),
+        wiki_index_owner_mode=wiki_index_owner_mode == "1",
+        wiki_index_owner_token=(
+            wiki_index_owner_token.encode("ascii")
+            if wiki_index_owner_mode == "1" and wiki_index_owner_token
             else None
         ),
         groups_database=(
