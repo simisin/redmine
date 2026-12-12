@@ -122,10 +122,17 @@ class IssueRelationsController < ApplicationController
     if (body = request.body)
       return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
 
-      position = body.pos
-      body.rewind
-      has_body = !body.read(1).to_s.empty?
-      body.seek(position)
+      begin
+        position = body.pos
+        begin
+          body.rewind
+          has_body = !body.read(1).to_s.empty?
+        ensure
+          body.seek(position)
+        end
+      rescue SystemCallError, IOError
+        return false
+      end
       return false if has_body
     end
     return false unless user.instance_of?(User) && user.active? && user.admin?

@@ -210,6 +210,17 @@ class Redmine::ApiTest::PythonRolesRouteTest < Redmine::ApiTest::Base
         assert_not_equal 204, response.status
         assert_equal position, body.pos
       end
+      reader, writer = IO.pipe
+      writer.close
+      begin
+        get '/roles/1.json', :headers => headers,
+            :env => {'rack.input' => reader, 'CONTENT_LENGTH' => '0'}
+        assert_response :success
+        assert_equal 1, response.parsed_body.fetch('role').fetch('id')
+        assert_nil response.headers[DETAIL_OWNER_HEADER]
+      ensure
+        reader.close
+      end
       Setting.stubs(:rest_api_enabled?).returns(false)
       get '/roles/1.json', :headers => headers
       assert_not_equal 204, response.status

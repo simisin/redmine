@@ -79,6 +79,17 @@ class Redmine::ApiTest::PythonVersionDetailRouteTest < Redmine::ApiTest::Base
               assert_nil response.headers[OWNER_HEADER]
               assert_equal position, body.pos
             end
+            reader, writer = IO.pipe
+            writer.close
+            begin
+              get "/versions/#{version.id}.json", :headers => headers,
+                  :env => {'rack.input' => reader, 'CONTENT_LENGTH' => '0'}
+              assert_response :success
+              assert_equal version.id, response.parsed_body.fetch('version').fetch('id')
+              assert_nil response.headers[OWNER_HEADER]
+            ensure
+              reader.close
+            end
 
             issue = nil
             begin
