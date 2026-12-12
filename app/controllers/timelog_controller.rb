@@ -91,7 +91,7 @@ class TimelogController < ApplicationController
     respond_to do |format|
       # TODO: Implement html response
       format.html {head :not_acceptable}
-      format.api
+      format.api {return if python_time_entry_detail_preflight?}
     end
   end
 
@@ -258,6 +258,128 @@ class TimelogController < ApplicationController
   end
 
   private
+
+  def python_time_entry_detail_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_TIME_ENTRY_DETAIL_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Time-Entry-Detail-Preflight']
+    return false unless ENV['REDMINE_PYTHON_FRONT_TIME_ENTRY_DETAIL_OWNER'] == '1'
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker.is_a?(String)
+    return false unless @time_entry.instance_of?(TimeEntry) && @project.instance_of?(Project)
+    return false unless request.get? && request.format.json? && request.query_string.empty?
+    return false unless @time_entry.id.is_a?(Integer) && @time_entry.id.positive? && @time_entry.id <= 2**63 - 1
+    return false unless params[:id].to_s == @time_entry.id.to_s &&
+                        request.path == "/time_entries/#{@time_entry.id}.json"
+    return false unless request.content_length.to_i.zero?
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
+
+      begin
+        position = body.pos
+        begin
+          body.rewind
+          has_body = !body.read(1).to_s.empty?
+        ensure
+          body.seek(position)
+        end
+      rescue SystemCallError, IOError
+        return false
+      end
+      return false if has_body
+    end
+
+    admin = User.current
+    return false unless admin.instance_of?(User) && admin.id.is_a?(Integer) && admin.id.positive? &&
+                        admin.active? && admin.admin?
+    return false unless request.headers['X-Redmine-API-Key'].present? ||
+                        /\A(?:Basic|Bearer) /i.match?(request.authorization.to_s)
+
+    unsupported_headers = %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since If-Range Range X-Redmine-Nometa]
+    return false if unsupported_headers.any? {|name| !request.headers[name].nil?}
+    return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+    return false unless ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero?
+    return false unless Setting.rest_api_enabled? && Setting.user_format == :firstname_lastname
+
+    project = @project
+    return false unless project.active? && project.is_public? && @time_entry.project_id == project.id
+
+    time_module = project.enabled_module('time_tracking')
+    issue_module = project.enabled_module('issue_tracking')
+    return false unless time_module && admin.allowed_to?(:view_time_entries, project)
+
+    issue = @time_entry.issue
+    issue_id = @time_entry.issue_id
+    if issue_id
+      return false unless issue.instance_of?(Issue) && issue.id == issue_id &&
+                          issue.project_id == project.id && issue_module
+    end
+    entry_user = @time_entry.user
+    return false unless entry_user.instance_of?(User) && entry_user.active?
+
+    activity = @time_entry.activity
+    return false unless activity.instance_of?(TimeEntryActivity) && activity.active? &&
+                        activity.project_id.nil?
+    return false if TimeEntryCustomField.exists?
+    return false if CustomValue.where(:customized_type => 'TimeEntry', :customized_id => @time_entry.id).exists?
+
+    plugin_directories = Redmine::PluginLoader.directories
+    return false unless plugin_directories.is_a?(Array) && plugin_directories.empty?
+    return false unless Redmine::Plugin.registered_plugins.empty?
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+
+    ids = [project.id, time_module.id, issue_module&.id, issue_id,
+           entry_user.id, activity.id, admin.id].compact
+    return false unless ids.all? {|id| id.is_a?(Integer) && id.positive? && id <= 2**63 - 1}
+
+    strings = [project.name, entry_user.firstname, entry_user.lastname, activity.name]
+    return false unless strings.all? do |value|
+      value.is_a?(String) && value.present? && value.valid_encoding? && value.bytesize <= 4096
+    end
+
+    comments = @time_entry.comments
+    return false unless comments.nil? || (comments.is_a?(String) && comments.valid_encoding? &&
+                                          comments.bytesize <= 4096)
+    return false unless @time_entry.spent_on.instance_of?(Date)
+
+    times = [@time_entry.created_on, @time_entry.updated_on]
+    return false unless times.all? {|value| value.respond_to?(:nsec) && value.nsec.zero?}
+
+    raw_hours = @time_entry.read_attribute(:hours)
+    return false unless raw_hours.instance_of?(Float) && raw_hours.finite? && raw_hours.between?(0, 1000)
+
+    minutes = (raw_hours * 60).round
+    return false unless (raw_hours * 60 - minutes).abs <= 1e-8
+
+    cents = ((minutes * 100).to_r / 60).round
+    return false unless @time_entry.hours.round(2) == Rational(cents, 100)
+
+    values = [@time_entry.id, project.id, project.name, 1, 1,
+              time_module.id, issue_module&.id, issue_id, entry_user.id,
+              entry_user.firstname, entry_user.lastname, activity.id,
+              activity.name, admin.id, minutes, cents, comments,
+              @time_entry.spent_on.iso8601, @time_entry.created_on.utc.iso8601,
+              @time_entry.updated_on.utc.iso8601, 'firstname_lastname']
+    digest_input = values.map do |value|
+      case value
+      when nil then 'N'.b
+      when Integer then "I#{value}:".b
+      when String
+        encoded = value.encode(Encoding::UTF_8).b
+        "S#{encoded.bytesize}:".b + encoded
+      end
+    end.join
+    digest = Digest::SHA256.hexdigest(digest_input)
+
+    head :no_content,
+         'X-Redmine-Python-Time-Entry-Detail-Preflight' => 'approved',
+         'X-Redmine-Python-Time-Entry-Detail-Entry-ID' => @time_entry.id.to_s,
+         'X-Redmine-Python-Time-Entry-Detail-Project-ID' => project.id.to_s,
+         'X-Redmine-Python-Time-Entry-Detail-Admin-ID' => admin.id.to_s,
+         'X-Redmine-Python-Time-Entry-Detail-Digest' => digest
+    true
+  rescue ArgumentError, EncodingError, TypeError, IOError, ActiveRecord::ActiveRecordError
+    false
+  end
 
   def find_time_entry
     @time_entry = TimeEntry.find(params[:id])
