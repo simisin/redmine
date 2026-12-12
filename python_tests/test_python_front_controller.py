@@ -45,6 +45,13 @@ from python_front_controller import (
     WIKI_INDEX_IDS_HEADER,
     WIKI_INDEX_COUNT_HEADER,
     WIKI_INDEX_DIGEST_HEADER,
+    WIKI_DETAIL_PREFLIGHT_HEADER,
+    WIKI_DETAIL_PROJECT_ID_HEADER,
+    WIKI_DETAIL_WIKI_ID_HEADER,
+    WIKI_DETAIL_PAGE_ID_HEADER,
+    WIKI_DETAIL_CONTENT_ID_HEADER,
+    WIKI_DETAIL_AUTHOR_ID_HEADER,
+    WIKI_DETAIL_DIGEST_HEADER,
     PROJECT_PREFLIGHT_HEADER,
     DOCUMENTS_PREFLIGHT_HEADER,
     DOCUMENT_DETAIL_PREFLIGHT_HEADER,
@@ -4535,9 +4542,9 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(PROJECTS_INDEX_PREFLIGHT_HEADER,
                              [name for name, _ in self.backend.requests[0]["headers"]])
 
-    async def test_user_detail_projects_index_and_wiki_index_share_front_safely(self):
+    async def test_user_detail_projects_index_and_wiki_owners_share_front_safely(self):
         databases = {}
-        for kind in ("users", "projects", "wiki"):
+        for kind in ("users", "projects", "wiki", "wiki-detail"):
             path = Path(self.directory.name) / f"combined-{kind}.sqlite3"
             with closing(sqlite3.connect(path)) as connection, connection:
                 connection.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
@@ -4557,6 +4564,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         user_token = b"synthetic-users-detail-owner-token-for-tests"
         project_token = b"synthetic-projects-index-owner-token-2026"
         wiki_token = b"synthetic-wiki-index-owner-token-for-tests"
+        wiki_detail_token = b"synthetic-wiki-detail-owner-token-for-tests"
         front = PythonFrontController(
             puma_socket=self.socket_path, public_host="redmine.example.test",
             users_detail_database=databases["users"], users_detail_owner_mode=True,
@@ -4565,6 +4573,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             projects_index_owner_mode=True, projects_index_owner_token=project_token,
             wiki_index_database=databases["wiki"],
             wiki_index_owner_mode=True, wiki_index_owner_token=wiki_token,
+            wiki_detail_database=databases["wiki-detail"],
+            wiki_detail_owner_mode=True, wiki_detail_owner_token=wiki_detail_token,
         )
         digest = b"a" * 64
         self.backend.scripted_responses = [
@@ -4585,10 +4595,19 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                    (WIKI_INDEX_IDS_HEADER, b"3"),
                    (WIKI_INDEX_COUNT_HEADER, b"1"),
                    (WIKI_INDEX_DIGEST_HEADER, digest)], [b""]),
+            (204, [(b"cache-control", b"no-cache"),
+                   (WIKI_DETAIL_PREFLIGHT_HEADER, b"approved"),
+                   (WIKI_DETAIL_PROJECT_ID_HEADER, b"1"),
+                   (WIKI_DETAIL_WIKI_ID_HEADER, b"2"),
+                   (WIKI_DETAIL_PAGE_ID_HEADER, b"3"),
+                   (WIKI_DETAIL_CONTENT_ID_HEADER, b"4"),
+                   (WIKI_DETAIL_AUTHOR_ID_HEADER, b"5"),
+                   (WIKI_DETAIL_DIGEST_HEADER, digest)], [b""]),
         ]
         with patch("python_front_controller.users_detail_json", return_value=b'{"user":{}}') as user_render, \
              patch("python_front_controller.projects_index_json", return_value=b'{"projects":[]}') as project_render, \
-             patch("python_front_controller.wiki_index_json", return_value=b'{"wiki_pages":[]}') as wiki_render:
+             patch("python_front_controller.wiki_index_json", return_value=b'{"wiki_pages":[]}') as wiki_render, \
+             patch("python_front_controller.wiki_detail_json", return_value=b'{"wiki_page":{}}') as wiki_detail_render:
             user_output = await self.request(
                 front=front, method="GET", path=b"/users/11.json", query=b"", chunks=[b""],
             )
@@ -4597,6 +4616,11 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             )
             wiki_output = await self.request(
                 front=front, method="GET", path=b"/projects/ecookbook/wiki/index.json",
+                query=b"", chunks=[b""],
+            )
+            wiki_detail_output = await self.request(
+                front=front, method="GET",
+                path=b"/projects/ecookbook/wiki/CookBook_documentation.json",
                 query=b"", chunks=[b""],
             )
         user_render.assert_called_once_with(
@@ -4612,16 +4636,26 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             expected_wiki_id=2, expected_ids=(3,), expected_count=1,
             expected_digest=digest.decode(),
         )
-        self.assertEqual((1, 1, 1), (front.users_detail_owned_responses,
-                                     front.projects_index_owned_responses,
-                                     front.wiki_index_owned_responses))
-        self.assertEqual(3, len(self.backend.requests))
+        wiki_detail_render.assert_called_once_with(
+            databases["wiki-detail"], project_identifier="ecookbook",
+            page_title="CookBook_documentation", expected_project_id=1,
+            expected_wiki_id=2, expected_page_id=3, expected_content_id=4,
+            expected_author_id=5, expected_digest=digest.decode(),
+        )
+        self.assertEqual((1, 1, 1, 1), (front.users_detail_owned_responses,
+                                        front.projects_index_owned_responses,
+                                        front.wiki_index_owned_responses,
+                                        front.wiki_detail_owned_responses))
+        self.assertEqual(4, len(self.backend.requests))
         self.assertIn((USERS_DETAIL_PREFLIGHT_HEADER, user_token), self.backend.requests[0]["headers"])
         self.assertIn((PROJECTS_INDEX_PREFLIGHT_HEADER, project_token), self.backend.requests[1]["headers"])
         self.assertIn((WIKI_INDEX_PREFLIGHT_HEADER, wiki_token), self.backend.requests[2]["headers"])
+        self.assertIn((WIKI_DETAIL_PREFLIGHT_HEADER, wiki_detail_token),
+                      self.backend.requests[3]["headers"])
         for output, body in ((user_output, b'{"user":{}}'),
                              (project_output, b'{"projects":[]}'),
-                             (wiki_output, b'{"wiki_pages":[]}')):
+                             (wiki_output, b'{"wiki_pages":[]}'),
+                             (wiki_detail_output, b'{"wiki_page":{}}')):
             self.assertEqual(200, output[0]["status"])
             self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
             self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"),
@@ -4629,8 +4663,9 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn((b"etag", b'W/"' + hashlib.sha256(body).hexdigest()[:32].encode() + b'"'),
                           output[0]["headers"])
             for name in (USERS_DETAIL_PREFLIGHT_HEADER, PROJECTS_INDEX_PREFLIGHT_HEADER,
-                         WIKI_INDEX_PREFLIGHT_HEADER, USERS_DETAIL_DIGEST_HEADER,
-                         PROJECTS_INDEX_DIGEST_HEADER, WIKI_INDEX_DIGEST_HEADER):
+                         WIKI_INDEX_PREFLIGHT_HEADER, WIKI_DETAIL_PREFLIGHT_HEADER,
+                         USERS_DETAIL_DIGEST_HEADER, PROJECTS_INDEX_DIGEST_HEADER,
+                         WIKI_INDEX_DIGEST_HEADER, WIKI_DETAIL_DIGEST_HEADER):
                 self.assertNotIn(name, [header for header, _ in output[0]["headers"]])
 
     async def test_wiki_index_owner_approval_and_fallback(self):
@@ -4733,6 +4768,115 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 puma_socket=self.socket_path, public_host="redmine.example.test",
                 wiki_index_database=database, wiki_index_owner_mode=True,
                 wiki_index_owner_token=token,
+                users_detail_database=database, users_detail_owner_mode=True,
+                users_detail_owner_token=token,
+            )
+
+    async def test_wiki_detail_owner_approval_and_fallback(self):
+        database = Path(self.directory.name) / "wiki-detail.sqlite3"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        token = b"synthetic-wiki-detail-owner-token-for-tests"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            wiki_detail_database=database, wiki_detail_owner_mode=True,
+            wiki_detail_owner_token=token,
+        )
+        digest = b"a" * 64
+        approval = [
+            (b"cache-control", b"no-cache"),
+            (WIKI_DETAIL_PREFLIGHT_HEADER, b"approved"),
+            (WIKI_DETAIL_PROJECT_ID_HEADER, b"1"),
+            (WIKI_DETAIL_WIKI_ID_HEADER, b"2"),
+            (WIKI_DETAIL_PAGE_ID_HEADER, b"3"),
+            (WIKI_DETAIL_CONTENT_ID_HEADER, b"4"),
+            (WIKI_DETAIL_AUTHOR_ID_HEADER, b"5"),
+            (WIKI_DETAIL_DIGEST_HEADER, digest),
+        ]
+        path = b"/projects/ecookbook/wiki/CookBook_documentation.json"
+        fallback = (200, [(b"content-type", b"application/json; charset=utf-8")],
+                    [b'{"wiki_page":{"title":"Rails"}}'])
+        owned_body = b'{"wiki_page":{"title":"Python"}}'
+        self.backend.scripted_responses = [(204, approval, [b""])]
+        with patch("python_front_controller.wiki_detail_json", return_value=owned_body) as render:
+            output = await self.request(
+                front=front, method="GET", path=path, query=b"", chunks=[b""],
+                headers=[(b"host", b"redmine.example.test"),
+                         (WIKI_DETAIL_PREFLIGHT_HEADER, b"forged")],
+            )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(owned_body, b"".join(
+            item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.wiki_detail_owned_responses)
+        self.assertIn((WIKI_DETAIL_PREFLIGHT_HEADER, token),
+                      self.backend.requests[0]["headers"])
+        render.assert_called_once_with(
+            database, project_identifier="ecookbook", page_title="CookBook_documentation",
+            expected_project_id=1, expected_wiki_id=2, expected_page_id=3,
+            expected_content_id=4, expected_author_id=5,
+            expected_digest=digest.decode(),
+        )
+        self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"),
+                      output[0]["headers"])
+        self.assertIn((b"etag", b'W/"' + hashlib.sha256(owned_body).hexdigest()[:32].encode() + b'"'),
+                      output[0]["headers"])
+        for name, _ in approval[1:]:
+            self.assertNotIn(name, [header for header, _ in output[0]["headers"]])
+
+        for changed in (
+            [*approval, (WIKI_DETAIL_PAGE_ID_HEADER, b"3")],
+            [(name, b"0" if name == WIKI_DETAIL_PAGE_ID_HEADER else value)
+             for name, value in approval],
+            [(name, b"05" if name == WIKI_DETAIL_AUTHOR_ID_HEADER else value)
+             for name, value in approval],
+            [(name, b"private" if name == b"cache-control" else value)
+             for name, value in approval],
+            [*approval, (b"etag", b'W/"old"')],
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(204, changed, [b""]), fallback]
+            output = await self.request(front=front, method="GET", path=path,
+                                        query=b"", chunks=[b""])
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(fallback[2][0], b"".join(
+                item.get("body", b"") for item in output[1:]))
+            self.assertNotIn(WIKI_DETAIL_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[1]["headers"]])
+        for bad_path, query, headers in (
+            (path, b"include=attachments", []),
+            (path, b"", [(b"forwarded", b"for=synthetic")]),
+            (path, b"", [(b"authorization", b"Bearer synthetic")]),
+            (path, b"", [(b"cookie", b"session=synthetic")]),
+            (path, b"", [(b"if-none-match", b"old")]),
+            (b"/projects/1/wiki/CookBook_documentation.json", b"", []),
+            (b"/projects/ecookbook/wiki/cookBook_documentation.json", b"", []),
+            (b"/projects/ecookbook/wiki/CookBook%5Fdocumentation.json", b"", []),
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [fallback]
+            await self.request(front=front, method="GET", path=bad_path,
+                               query=query, chunks=[b""],
+                               headers=[(b"host", b"redmine.example.test"), *headers])
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertNotIn(WIKI_DETAIL_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[0]["headers"]])
+        with self.assertRaisesRegex(ValueError, "tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                wiki_detail_database=database, wiki_detail_owner_mode=True,
+                wiki_detail_owner_token=token,
                 users_detail_database=database, users_detail_owner_mode=True,
                 users_detail_owner_token=token,
             )
