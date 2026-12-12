@@ -101,6 +101,40 @@ class Redmine::ApiTest::PythonIssueDetailOwnerTest < Redmine::ApiTest::Base
     with_candidate {assert_owned_parity}
   end
 
+  test 'project-local category has exact Python JSON and rejects stale approval' do
+    require_sqlite_candidate
+    with_candidate do
+      issue = Issue.find(8)
+      category = IssueCategory.create!(project: issue.project, name: '分類 & <tag>')
+      issue.update_column(:category_id, category.id)
+      begin
+        assert_owned_parity
+        get PATH, headers: owner_headers
+        assert_response :no_content
+        approval = %w[
+          X-Redmine-Python-Issue-Detail-Issue-ID X-Redmine-Python-Issue-Detail-Project-ID
+          X-Redmine-Python-Issue-Detail-Anonymous-ID X-Redmine-Python-Issue-Detail-Role-ID
+          X-Redmine-Python-Issue-Detail-Digest
+        ].index_with {|name| response.headers[name]}
+
+        category.update_column(:name, 'Changed')
+        rendered, errors, status = python_process_from_approval(approval)
+        assert_not status.success?
+        assert_empty rendered
+        assert_includes errors, 'Issue approval changed'
+
+        category.update_column(:name, '分類 & <tag>')
+        category.update_column(:project_id, 2)
+        get PATH, headers: owner_headers
+        assert_response :ok
+        assert_nil response.headers[OWNER_HEADER]
+      ensure
+        issue.update_column(:category_id, nil)
+        category.destroy!
+      end
+    end
+  end
+
   test 'resolved JSON gem matches a reviewed source and state profile' do
     spec = Gem.loaded_specs.fetch('json')
     defaults = {indent: '', space: '', space_before: '', object_nl: '', array_nl: '',
