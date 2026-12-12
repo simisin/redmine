@@ -288,6 +288,7 @@ class UsersController < ApplicationController
                     request.headers['X-Redmine-Switch-User'].present? ||
                     request.headers['X-Auth-Request-User'].present? ||
                     request.headers['X-Remote-User'].present?
+
     unsupported_headers = %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since If-Range Range X-Redmine-Nometa]
     return false if unsupported_headers.any? {|name| !request.headers[name].nil?}
 
@@ -329,19 +330,24 @@ class UsersController < ApplicationController
     return false unless preferences.length == 1 && preferences.first.hide_mail == true &&
                         @user.pref.persisted? && @user.pref.id == preferences.first.id &&
                         @user.pref.hide_mail == true
+
     addresses = EmailAddress.where(user_id: @user.id, is_default: true).limit(2).to_a
     return false unless addresses.length == 1 && @user.email_address&.id == addresses.first.id
+
     address = addresses.first
     return false unless address.address.is_a?(String) && address.address.valid_encoding? &&
                         address.address.bytesize <= 4096
 
     attributes = [@user.login, @user.firstname, @user.lastname]
     return false unless attributes.all? {|value| value.is_a?(String) && value.valid_encoding? && value.bytesize <= 4096}
+
     dates = [@user.created_on, @user.updated_on, @user.last_login_on, @user.passwd_changed_on]
     return false unless dates.first(2).all?(&:present?) &&
                         dates.compact.all? {|value| value.usec.zero?}
+
     setting_rows = Setting.where(name: %w[rest_api_enabled login_required gravatar_enabled]).pluck(:name, :value)
     return false unless setting_rows.group_by(&:first).values.all? {|rows| rows.length == 1}
+
     settings = setting_rows.to_h
     return false unless settings['rest_api_enabled'] == '1' &&
                         settings.fetch('login_required', '0') == '0' &&
