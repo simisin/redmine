@@ -47,11 +47,18 @@ def _check_binding(
         "provider": binding.provider, "provider_instance": binding.provider_instance,
         "external_repository_id": binding.external_repository_id,
     }
-    if not isinstance(details, dict) or set(details) != set(expected) | {"checkpoint_ref", "checkpoint_sha"}:
+    if not isinstance(details, dict) or set(details) != set(expected) | {
+        "checkpoint_ref", "checkpoint_sha", "binding_sha256", "work_present"
+    }:
         raise readback.ReadbackError("binding_mismatch")
     if any(type(details[key]) is not type(value) or details[key] != value for key, value in expected.items()):
         raise readback.ReadbackError("binding_mismatch")
     checkpoint_ref, checkpoint_sha = details["checkpoint_ref"], details["checkpoint_sha"]
+    digest = details["binding_sha256"]
+    if (not isinstance(digest, str) or len(digest) != 64
+            or any(character not in "0123456789abcdef" for character in digest)
+            or type(details["work_present"]) is not bool):
+        raise readback.ReadbackError("binding_mismatch")
     if checkpoint_ref is None and checkpoint_sha is None:
         return
     if (checkpoint_ref != ref or not isinstance(checkpoint_sha, str)

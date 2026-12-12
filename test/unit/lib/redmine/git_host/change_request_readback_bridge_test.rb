@@ -97,6 +97,8 @@ class Redmine::GitHost::ChangeRequestReadbackBridgeTest < ActiveSupport::TestCas
     assert_equal '12345', result[:external_repository_id]
     assert_nil result[:checkpoint_ref]
     assert_nil result[:checkpoint_sha]
+    assert_match(/\A[0-9a-f]{64}\z/, result[:binding_sha256])
+    assert_equal false, result[:work_present]
     assert_equal before, [connection.reload.attributes, repository.reload.attributes, Changeset.count]
     assert_not_includes JSON.generate(result), 'synthetic-secret-value'
 

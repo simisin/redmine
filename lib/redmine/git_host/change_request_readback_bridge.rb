@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 require 'redmine/git_host/change_request_observation'
+require 'redmine/git_host/db_identity'
 
 module Redmine
   module GitHost
@@ -54,7 +55,9 @@ module Redmine
         return {status: 'unavailable'} unless sha ? history.exists?(scmid: sha) : !history.exists?
 
         binding_metadata(connection).merge(
-          repository_id: repository_id, checkpoint_ref: ref, checkpoint_sha: sha
+          repository_id: repository_id, checkpoint_ref: ref, checkpoint_sha: sha,
+          binding_sha256: DbIdentity.sha256(connection),
+          work_present: connection.deliveries.where(sync_status: %w[pending failed]).exists?
         )
       end
 

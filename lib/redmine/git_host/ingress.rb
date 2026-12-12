@@ -200,6 +200,7 @@ module Redmine
 
       def record_delivery(connection, delivery_id, digest, replay_key, sync_attributes, change_request)
         GitHostDelivery.transaction do
+          connection.lock!
           delivery = connection.deliveries.create!(
             delivery_id: delivery_id,
             body_sha256: digest,
