@@ -28,6 +28,8 @@ class UsersController < ApplicationController
   PYTHON_USERS_INDEX_ENCODING_SHA256 = '429aa42e84467324d7bdef291fc6e1e695dceb2882a3826e43170a6a4fef765f'
   PYTHON_USERS_INDEX_JSON_CODER_SHA256 = '4517bbea2ec577573dae3b065171e9c2fb73c2b47952a0359c7ae13e8c9dafb1'
   PYTHON_USERS_INDEX_JSON_STATE_SHA256 = '4eb20f9738d4be3df512b1e7adfef44e6dc72c47167c340b2eb27d1a79ff679f'
+  PYTHON_USERS_INDEX_JSON_V3_CODER_SHA256 = 'f8567b712f3bfada3c3a49c5795c98f515a0b0e39f10d46f2982b469526df0de'
+  PYTHON_USERS_INDEX_JSON_V3_STATE_SHA256 = '103dae0b2e13aa9dd5e9985f83480c3db34522f4a6601b4ccc3b4108de0b4ec3'
   PYTHON_USERS_INDEX_MAX_ROWS = 25
   PYTHON_USERS_INDEX_MAX_TEXT_BYTES = 4096
 
@@ -386,8 +388,20 @@ class UsersController < ApplicationController
 
     spec = Gem.loaded_specs['activesupport']
     json_spec = Gem.loaded_specs['json']
-    return false unless spec && spec.version.to_s == '8.1.4.1' &&
-                        json_spec && json_spec.version.to_s == '2.21.2'
+    return false unless spec && spec.version.to_s == '8.1.4.1' && json_spec
+
+    case json_spec.version.to_s
+    when '2.21.2'
+      coder_sha = PYTHON_USERS_INDEX_JSON_CODER_SHA256
+      state_sha = PYTHON_USERS_INDEX_JSON_STATE_SHA256
+      extra_state_options = {}
+    when '3.3.0'
+      coder_sha = PYTHON_USERS_INDEX_JSON_V3_CODER_SHA256
+      state_sha = PYTHON_USERS_INDEX_JSON_V3_STATE_SHA256
+      extra_state_options = {rfc8785: false, allow_duplicate_key: false}
+    else
+      return false
+    end
 
     json_file = File.join(spec.full_gem_path, 'lib/active_support/core_ext/object/json.rb')
     encoding_file = File.join(spec.full_gem_path, 'lib/active_support/json/encoding.rb')
@@ -406,7 +420,7 @@ class UsersController < ApplicationController
       allow_nan: false, ascii_only: false, max_nesting: 100,
       script_safe: false, strict: true, depth: 0,
       buffer_initial_length: 1024, sort_keys: false
-    }
+    }.merge(extra_state_options)
     return false unless hash_method.owner == ActiveSupport::ToJsonWithActiveSupportEncoder &&
                         hash_method.source_location&.first == json_file &&
                         ActiveSupport::JSON.method(:encode).source_location&.first == encoding_file &&
@@ -426,8 +440,8 @@ class UsersController < ApplicationController
                         cached.instance_variable_get(:@escape) == true &&
                         Digest::SHA256.file(json_file).hexdigest == PYTHON_USERS_INDEX_AS_JSON_SHA256 &&
                         Digest::SHA256.file(encoding_file).hexdigest == PYTHON_USERS_INDEX_ENCODING_SHA256 &&
-                        Digest::SHA256.file(coder_file).hexdigest == PYTHON_USERS_INDEX_JSON_CODER_SHA256 &&
-                        Digest::SHA256.file(state_file).hexdigest == PYTHON_USERS_INDEX_JSON_STATE_SHA256
+                        Digest::SHA256.file(coder_file).hexdigest == coder_sha &&
+                        Digest::SHA256.file(state_file).hexdigest == state_sha
 
     {'probe' => "&<>\u2028\u2029"}.to_json == '{"probe":"\u0026\u003c\u003e\u2028\u2029"}'
   rescue NameError, TypeError, SystemCallError, IOError

@@ -624,4 +624,4 @@ The immediate changes touch `db/migrate`, `app/models/git_host_connection.rb`, `
 
 The Python runtime will later take over certified core routes and background domains in bounded increments. Each increment must update the gate evidence above. The complete migration remains open until all gates pass.
 
-Compatibility rule for Python JSON owners: approve ownership only while the reviewed Rails builder, view helper, ActiveSupport encoder, JSON coder state, and escaping settings remain unchanged. Any difference must use the ordinary Rails response; a generic JSON canary alone cannot certify route-specific rendering.
+Compatibility rule for Python JSON owners: approve ownership only while the reviewed Rails builder, view helper, ActiveSupport encoder, JSON coder state, and escaping settings remain unchanged. Pin the JSON gem's version-specific coder source and state options; 2.21.2 and 3.3.0 require separate parity checks, and any other version stays on Rails until recertified. Any difference must use the ordinary Rails response; a generic JSON canary alone cannot certify route-specific rendering.

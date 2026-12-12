@@ -247,6 +247,31 @@ class Redmine::ApiTest::PythonCustomFieldsIndexRouteTest < Redmine::ApiTest::Bas
     end
   end
 
+  test 'JSON 3 canonical generator option keeps changed bytes on Rails' do
+    require_sqlite_candidate
+    skip 'JSON 3.3.0 option is unavailable' unless Gem.loaded_specs['json'].version.to_s == '3.3.0'
+
+    with_simple_custom_fields(1) do
+      get PATH, headers: {'X-Redmine-API-Key' => @admin_token.value}
+      assert_response :ok
+      baseline = response.body
+      coder = ActiveSupport.json_encoder.const_get(:CODER, false)
+      original_state = coder.instance_variable_get(:@state)
+      begin
+        coder.instance_variable_set(
+          :@state,
+          JSON::Ext::Generator::State.new(original_state.to_h.merge(rfc8785: true)).freeze
+        )
+        get PATH, headers: owner_headers
+        assert_response :ok
+        assert_nil response.headers[OWNER_HEADER]
+        assert_not_equal baseline, response.body
+      ensure
+        coder.instance_variable_set(:@state, original_state)
+      end
+    end
+  end
+
   test 'twenty five simple fields preserve the complete ordered collection' do
     require_sqlite_candidate
     with_simple_custom_fields(25) { assert_owned_parity }
