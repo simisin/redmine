@@ -67,6 +67,8 @@ class ApplicationController < ActionController::Base
   after_action :record_project_usage
   prepend_before_action :guard_python_queries_index_builtins
   prepend_around_action :track_python_queries_index_sql
+  prepend_before_action :guard_python_users_detail_builtins
+  prepend_around_action :track_python_users_detail_sql
   prepend_before_action :guard_wiki_extensions_emoticon
 
   rescue_from ::Unauthorized, :with => :deny_access
@@ -119,6 +121,46 @@ class ApplicationController < ActionController::Base
     if anonymous_rows.length == 1 && anonymous_rows.first.second == Principal::STATUS_ANONYMOUS &&
        [role_ids, group_ids].all? {|ids| ids.length == 1 && ids.first.is_a?(Integer)}
       @python_queries_index_builtins = [anonymous_rows.first.first, role_ids.first, group_ids.first]
+    end
+  end
+
+  def python_users_detail_marked?
+    controller_name == 'users' && action_name == 'show' && request.get? &&
+      request.path.match?(/\A\/users\/[1-9][0-9]{0,18}\.json\z/) &&
+      request.headers['X-Redmine-Python-Users-Detail-Preflight'].present?
+  end
+
+  def track_python_users_detail_sql
+    return yield unless python_users_detail_marked?
+
+    @python_users_detail_sql_wrote = false
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      sql = payload[:sql].to_s.lstrip
+      @python_users_detail_sql_wrote = true unless /\ASELECT\b/i.match?(sql)
+    end
+    begin
+      yield
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+  end
+
+  def guard_python_users_detail_builtins
+    return unless python_users_detail_marked?
+
+    anonymous_rows = Principal.unscoped.where(type: 'AnonymousUser', lastname: 'Anonymous').
+      limit(2).pluck(:id, :status)
+    roles = Role.unscoped.where(builtin: Role::BUILTIN_ANONYMOUS).
+      limit(2).pluck(:id, :users_visibility)
+    group_ids = Principal.unscoped.where(type: 'GroupAnonymous').limit(2).pluck(:id)
+    if anonymous_rows.length == 1 && anonymous_rows.first.second == Principal::STATUS_ANONYMOUS &&
+       roles.length == 1 && roles.first.second == 'all' && group_ids.length == 1 &&
+       [anonymous_rows.first.first, roles.first.first, group_ids.first].all? {|id| id.is_a?(Integer) && id.positive?} &&
+       !Member.where(user_id: anonymous_rows.first.first).exists?
+      @python_users_detail_builtins = [anonymous_rows.first.first, roles.first.first, group_ids.first]
     end
   end
 

@@ -17,6 +17,8 @@
 # along with this program; if not, write to the Free Software
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
+require 'digest'
+
 class UsersController < ApplicationController
   layout 'admin'
   self.main_menu = false
@@ -92,6 +94,8 @@ class UsersController < ApplicationController
       render_404
       return
     end
+
+    return if python_users_detail_preflight?
 
     # show projects based on current user visibility
     @memberships = @user.memberships.visible.preload(:roles, :project).to_a
@@ -268,6 +272,112 @@ class UsersController < ApplicationController
   end
 
   private
+
+  def python_users_detail_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_USERS_DETAIL_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Users-Detail-Preflight']
+    return false unless ENV['REDMINE_PYTHON_FRONT_USERS_DETAIL_OWNER'] == '1'
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker.is_a?(String)
+    return false unless request.get? && request.format.json? &&
+                        request.path == "/users/#{@user.id}.json" &&
+                        params[:id].to_s == @user.id.to_s &&
+                        request.query_string.empty? && request.content_length.to_i.zero?
+    return false if request.authorization.present? || request.headers['Cookie'].present? ||
+                    request.headers['Proxy-Authorization'].present? ||
+                    request.headers['X-Redmine-API-Key'].present? ||
+                    request.headers['X-Redmine-Switch-User'].present? ||
+                    request.headers['X-Auth-Request-User'].present? ||
+                    request.headers['X-Remote-User'].present?
+
+    unsupported_headers = %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since If-Range Range X-Redmine-Nometa]
+    return false if unsupported_headers.any? {|name| !request.headers[name].nil?}
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
+
+      begin
+        position = body.pos
+        begin
+          body.rewind
+          has_body = !body.read(1).to_s.empty?
+        ensure
+          body.seek(position)
+        end
+      rescue SystemCallError, IOError
+        return false
+      end
+      return false if has_body
+    end
+    return false unless @python_users_detail_builtins.is_a?(Array) &&
+                        @python_users_detail_builtins.length == 3 &&
+                        @python_users_detail_sql_wrote == false
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+    return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+    return false unless ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero?
+    return false unless Setting.rest_api_enabled? && !Setting.login_required? && !Setting.gravatar_enabled?
+    return false unless Redmine::PluginLoader.directories.empty? && Redmine::Plugin.registered_plugins.empty?
+
+    anonymous = User.current
+    anonymous_id, role_id, group_id = @python_users_detail_builtins
+    return false unless anonymous.instance_of?(AnonymousUser) && anonymous.id == anonymous_id &&
+                        anonymous.status == Principal::STATUS_ANONYMOUS &&
+                        !Member.where(user_id: anonymous_id).exists?
+    return false unless @user.instance_of?(User) && @user.active? && @user.id.is_a?(Integer) &&
+                        @user.id.positive? && @user.id <= 2**63 - 1
+    return false unless !UserCustomField.exists? && @user.custom_values.empty?
+
+    preferences = UserPreference.where(user_id: @user.id).limit(2).to_a
+    return false unless preferences.length == 1 && preferences.first.hide_mail == true &&
+                        @user.pref.persisted? && @user.pref.id == preferences.first.id &&
+                        @user.pref.hide_mail == true
+
+    addresses = EmailAddress.where(user_id: @user.id, is_default: true).limit(2).to_a
+    return false unless addresses.length == 1 && @user.email_address&.id == addresses.first.id
+
+    address = addresses.first
+    return false unless address.address.is_a?(String) && address.address.valid_encoding? &&
+                        address.address.bytesize <= 4096
+
+    attributes = [@user.login, @user.firstname, @user.lastname]
+    return false unless attributes.all? {|value| value.is_a?(String) && value.valid_encoding? && value.bytesize <= 4096}
+
+    dates = [@user.created_on, @user.updated_on, @user.last_login_on, @user.passwd_changed_on]
+    return false unless dates.first(2).all?(&:present?) &&
+                        dates.compact.all? {|value| value.usec.zero?}
+
+    setting_rows = Setting.where(name: %w[rest_api_enabled login_required gravatar_enabled]).pluck(:name, :value)
+    return false unless setting_rows.group_by(&:first).values.all? {|rows| rows.length == 1}
+
+    settings = setting_rows.to_h
+    return false unless settings['rest_api_enabled'] == '1' &&
+                        settings.fetch('login_required', '0') == '0' &&
+                        settings.fetch('gravatar_enabled', '0') == '0'
+
+    values = ['users-detail-v1', anonymous_id, role_id, group_id, 'all',
+              'rest_api_enabled=1', 'login_required=0', 'gravatar_enabled=0',
+              @user.id, 'User', Principal::STATUS_ACTIVE, *attributes,
+              *dates.map {|value| value ? value.utc.iso8601 : 'nil'},
+              preferences.first.id, 1, address.id, address.address, 1,
+              'user_custom_fields=0', 'target_custom_values=0', 'anonymous_memberships=0']
+    digest_input = values.map do |value|
+      case value
+      when Integer then "I#{value}:".b
+      when String
+        encoded = value.encode(Encoding::UTF_8).b
+        "S#{encoded.bytesize}:".b + encoded
+      end
+    end.join
+    return false if @python_users_detail_sql_wrote
+
+    head :no_content,
+         'X-Redmine-Python-Users-Detail-Preflight' => 'approved',
+         'X-Redmine-Python-Users-Detail-User-ID' => @user.id.to_s,
+         'X-Redmine-Python-Users-Detail-Anonymous-ID' => anonymous_id.to_s,
+         'X-Redmine-Python-Users-Detail-Digest' => Digest::SHA256.hexdigest(digest_input)
+    true
+  rescue ArgumentError, EncodingError, TypeError, ActiveRecord::ActiveRecordError
+    false
+  end
 
   def find_user(logged = true)
     if params[:id] == 'current'
