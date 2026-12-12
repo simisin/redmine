@@ -40,6 +40,16 @@ class PrivateBootstrapTest(unittest.TestCase):
         self.assertEqual(2, result.returncode)
         self.assertIn(b"helper_unavailable", result.stderr)
 
+    def test_operator_service_refuses_untrusted_entrypoint_before_config_read(self):
+        result = subprocess.run(
+            ["/usr/bin/python3", str(ROOT / "tools" / "git_host_mirror_fetch.py"),
+             "--serve-config", "/nonexistent/private-service.json"],
+            capture_output=True, env={"PATH": "/usr/bin:/bin"}, timeout=5,
+        )
+        self.assertEqual(2, result.returncode)
+        self.assertIn(b"config_unavailable", result.stderr)
+        self.assertEqual(b"", result.stdout)
+
     def test_bytecode_cache_and_regular_tools_package_are_rejected(self):
         with tempfile.TemporaryDirectory() as base:
             tools = Path(base) / "tools"

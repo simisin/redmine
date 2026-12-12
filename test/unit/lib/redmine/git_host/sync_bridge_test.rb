@@ -200,6 +200,54 @@ class Redmine::GitHost::SyncBridgeTest < ActiveSupport::TestCase
                           @delivery.reload.attributes, second.reload.attributes, Changeset.count]
   end
 
+  def test_next_selects_only_the_oldest_retry_ready_bound_delivery
+    registry = mock('mirror registry')
+    registry.stubs(:validate_repository!).returns('/tmp/bridge-sync.git')
+    Redmine::GitHost::MirrorRegistry.stubs(:new).returns(registry)
+    second = @connection.deliveries.create!(
+      delivery_id: 'delivery-next', body_sha256: 'd' * 64, replay_key: 'body:' + 'd' * 64,
+      received_at: Time.current, sync_status: 'pending', ref: 'refs/heads/main', after_sha: 'e' * 40
+    )
+    before = [@repository.reload.attributes, @delivery.reload.attributes, second.reload.attributes, Changeset.count]
+    command = ['next', @connection.id.to_s, @repository.id.to_s]
+
+    selected = Redmine::GitHost::SyncBridge.dispatch(command)
+    assert_equal @delivery.id, selected[:delivery_id]
+    assert_equal false, selected[:already_imported]
+    assert_not_includes Redmine::GitHost::SyncBridge.target(@connection.id, @repository.id, @delivery.id).keys, :already_imported
+    @delivery.update_column(:next_retry_at, 1.hour.from_now)
+    assert_equal second.id, Redmine::GitHost::SyncBridge.dispatch(command)[:delivery_id]
+    second.update_column(:sync_status, 'completed')
+    assert_equal({status: 'empty'}, Redmine::GitHost::SyncBridge.dispatch(command))
+    assert_raises(ArgumentError) do
+      Redmine::GitHost::SyncBridge.dispatch(['next', (@connection.id + 1000).to_s, @repository.id.to_s])
+    end
+    assert_raises(ArgumentError) { Redmine::GitHost::SyncBridge.dispatch(['next', '01', @repository.id.to_s]) }
+    assert_raises(ArgumentError) { Redmine::GitHost::SyncBridge.dispatch(['next', @connection.id.to_s, '0']) }
+    assert_equal before.first, @repository.reload.attributes
+    assert_equal before.last, Changeset.count
+  end
+
+  def test_next_reports_only_repository_scoped_existing_changeset
+    registry = mock('mirror registry')
+    registry.stubs(:validate_repository!).returns('/tmp/bridge-sync.git')
+    Redmine::GitHost::MirrorRegistry.stubs(:new).returns(registry)
+    Changeset.create!(repository: @repository, revision: 'c' * 40, scmid: 'c' * 40,
+                      comments: 'Checkpoint', committed_on: Time.current)
+    @repository.update_columns(git_host_checkpoint_ref: 'refs/heads/main', git_host_checkpoint_sha: 'c' * 40)
+    other = Repository::Git.create!(project: @repository.project, identifier: 'unrelated-import', url: '/tmp/unrelated-import.git')
+    Changeset.create!(repository: other, revision: 'b' * 40, scmid: 'b' * 40,
+                      comments: 'Other repository', committed_on: Time.current)
+
+    command = ['next', @connection.id.to_s, @repository.id.to_s]
+    assert_equal false, Redmine::GitHost::SyncBridge.dispatch(command)[:already_imported]
+    Changeset.create!(repository: @repository, revision: 'b' * 40, scmid: 'b' * 40,
+                      comments: 'Already imported', committed_on: Time.current)
+    assert_equal true, Redmine::GitHost::SyncBridge.dispatch(command)[:already_imported]
+    assert_equal 'pending', @delivery.reload.sync_status
+    assert_equal 0, @delivery.attempt_count
+  end
+
   def test_target_rejects_wrong_binding_status_retry_and_checkpoint
     registry = mock('mirror registry')
     registry.stubs(:validate_repository!).returns('/tmp/bridge-sync.git')

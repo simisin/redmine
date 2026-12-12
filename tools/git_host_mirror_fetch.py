@@ -10,8 +10,13 @@ import json
 import os
 import re
 import shlex
+import signal
+import socket
 import stat
+import struct
 import sys
+import time
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -40,6 +45,9 @@ from tools.git_host_sync_worker import (  # noqa: E402
 MAX_CONFIG_BYTES = 8192
 MAX_FETCH_FILE_BYTES = 128 * 1024 * 1024
 MAX_FETCH_HEAD_BYTES = 4096
+MAX_AUTO_FRAME_BYTES = 512
+AUTO_FRAME_SECONDS = 2.0
+AUTO_FETCH_INTERVAL = 5.0
 HOSTS = {
     "github": "github.com",
     "gitlab": "gitlab.com",
@@ -183,6 +191,15 @@ def _validate_mirror(mirror: Path) -> None:
                 raise SyncError("mirror_unavailable")
     except OSError as exc:
         raise SyncError("mirror_unavailable") from exc
+
+
+def _mirror_binding(mirror: Path) -> tuple[Path, int, int]:
+    _validate_mirror(mirror)
+    try:
+        info = mirror.lstat()
+    except OSError as exc:
+        raise SyncError("mirror_unavailable") from exc
+    return mirror, info.st_dev, info.st_ino
 
 
 def _validate_local_git_config(mirror: Path, git: LocalGit) -> None:
@@ -367,11 +384,19 @@ def _require_expected_on_fetched_branch(
 
 def fetch_and_advance(
     config_path: Path, expected_sha: str, *, credential_config: Path | None = None,
+    existing_head_required: bool = False,
+    expected_mirror: tuple[Path, int, int] | None = None,
+    expected_fetch_binding: tuple[Path, str, str, str] | None = None,
 ) -> bool:
     """Fetch a configured branch and advance only a safe local head."""
     if not isinstance(expected_sha, str) or not SHA.fullmatch(expected_sha):
         raise SyncError("commit_missing")
-    mirror, provider, remote, ref = read_config(config_path)
+    binding = read_config(config_path)
+    if expected_fetch_binding is not None and binding != expected_fetch_binding:
+        raise SyncError("config_unavailable")
+    mirror, provider, remote, ref = binding
+    if expected_mirror is not None and mirror != expected_mirror[0]:
+        raise SyncError("mirror_unavailable")
     host = _valid_remote(provider, remote)
     credential = None
     if credential_config is not None:
@@ -384,12 +409,18 @@ def fetch_and_advance(
     _require_git_version()
     git = LocalGit()
     with mirror_import_lock(mirror):
-        _validate_mirror(mirror)
+        if expected_fetch_binding is not None and read_config(config_path) != expected_fetch_binding:
+            raise SyncError("config_unavailable")
+        mirror_identity = _mirror_binding(mirror)
+        if expected_mirror is not None and mirror_identity != expected_mirror:
+            raise SyncError("mirror_unavailable")
         _validate_local_git_config(mirror, git)
         try:
             current = current_head_locked(mirror, ref, git)
         except SyncError as exc:
             if exc.code != "ref_missing":
+                raise
+            if existing_head_required:
                 raise
             require_empty_head_locked(mirror, ref, git)
             current = None
@@ -405,6 +436,10 @@ def fetch_and_advance(
                 raise SyncError(str(exc)) from exc
             if fresh != credential:
                 raise SyncError("credential_unavailable")
+        if expected_mirror is not None and _mirror_binding(mirror) != expected_mirror:
+            raise SyncError("mirror_unavailable")
+        if expected_fetch_binding is not None and read_config(config_path) != expected_fetch_binding:
+            raise SyncError("config_unavailable")
         if current is None:
             if fetched_tip != expected_sha:
                 raise SyncError("head_mismatch")
@@ -412,13 +447,238 @@ def fetch_and_advance(
         return advance_head_locked(mirror, ref, expected_sha, git)
 
 
+@dataclass(frozen=True)
+class AutoServiceConfig:
+    fetch_config: Path
+    credential_config: Path
+    mirror_binding: tuple[Path, int, int]
+    socket_path: Path
+    peer_uid: int
+    socket_gid: int
+    connection_id: int
+    repository_id: int
+    provider: str
+    ref: str
+    remote_url: str
+    identity: str
+
+
+def read_auto_service_config(path: Path) -> AutoServiceConfig:
+    """Pin one operator fetch service to a private binding and one app UID."""
+    raw = _safe_owned_file(path, MAX_CONFIG_BYTES)
+    payload = _json_object(raw, "config_unavailable")
+    keys = {
+        "version", "fetch_config", "credential_config", "mirror_path", "socket_path",
+        "peer_uid", "socket_gid", "connection_id", "repository_id",
+        "provider", "ref", "remote_url", "identity",
+    }
+    if set(payload) != keys or type(payload["version"]) is not int or payload["version"] != 1:
+        raise SyncError("config_unavailable")
+    for key in ("peer_uid", "socket_gid", "connection_id", "repository_id"):
+        value = payload[key]
+        if type(value) is not int or not 0 < value <= 2**63 - 1:
+            raise SyncError("config_unavailable")
+    if payload["peer_uid"] == os.geteuid() or os.geteuid() == 0:
+        raise SyncError("config_unavailable")
+    for key in ("fetch_config", "credential_config", "socket_path"):
+        value = payload[key]
+        if not isinstance(value, str) or len(value) > 4096 or not value.startswith("/"):
+            raise SyncError("config_unavailable")
+    provider, ref, remote = payload["provider"], payload["ref"], payload["remote_url"]
+    identity = payload["identity"]
+    mirror_name = payload["mirror_path"]
+    if (not isinstance(provider, str) or not isinstance(ref, str) or not REF.fullmatch(ref)
+            or not isinstance(remote, str) or not isinstance(identity, str)
+            or not isinstance(mirror_name, str) or len(mirror_name) > 4096
+            or not re.fullmatch(r"[0-9a-f]{64}", identity)):
+        raise SyncError("config_unavailable")
+    _valid_remote(provider, remote)
+    fetch_config = Path(payload["fetch_config"])
+    credential_config = Path(payload["credential_config"])
+    socket_path = Path(payload["socket_path"])
+    for item in (fetch_config, credential_config):
+        try:
+            _safe_owned_file(item, MAX_CONFIG_BYTES)
+        except SyncError as exc:
+            raise SyncError("config_unavailable") from exc
+    mirror, fetch_provider, fetch_remote, fetch_ref = read_config(fetch_config)
+    if (str(mirror) != mirror_name or (fetch_provider, fetch_remote, fetch_ref) != (provider, remote, ref)):
+        raise SyncError("config_unavailable")
+    mirror_binding = _mirror_binding(mirror)
+    if socket_path.name in {"", ".", ".."} or ".." in socket_path.parts:
+        raise SyncError("config_unavailable")
+    _socket_parent(socket_path, payload["socket_gid"])
+    return AutoServiceConfig(
+        fetch_config, credential_config, mirror_binding, socket_path, payload["peer_uid"],
+        payload["socket_gid"], payload["connection_id"], payload["repository_id"],
+        provider, ref, remote, identity,
+    )
+
+
+def _socket_parent(path: Path, expected_gid: int) -> None:
+    parent = _absolute_unsymlinked(path.parent)
+    info = parent.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+        or info.st_gid != expected_gid or (info.st_mode & 0o777) not in {0o710, 0o750}
+        or expected_gid not in {os.getegid(), *os.getgroups()}
+    ):
+        raise SyncError("socket_unavailable")
+    for ancestor in parent.parents:
+        details = ancestor.lstat()
+        if details.st_mode & 0o022 or details.st_uid not in {0, os.geteuid()}:
+            raise SyncError("socket_unavailable")
+
+
+def _read_auto_frame(connection: socket.socket) -> dict[str, object]:
+    deadline = time.monotonic() + AUTO_FRAME_SECONDS
+
+    def exact(count: int) -> bytes:
+        result = bytearray()
+        while len(result) < count:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SyncError("request_invalid")
+            connection.settimeout(remaining)
+            try:
+                chunk = connection.recv(count - len(result))
+            except (OSError, TimeoutError) as exc:
+                raise SyncError("request_invalid") from exc
+            if not chunk:
+                raise SyncError("request_invalid")
+            result.extend(chunk)
+        return bytes(result)
+
+    size = struct.unpack("!I", exact(4))[0]
+    if not 0 < size <= MAX_AUTO_FRAME_BYTES:
+        raise SyncError("request_invalid")
+    payload = exact(size)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise SyncError("request_invalid")
+    connection.settimeout(remaining)
+    try:
+        if connection.recv(1) != b"":
+            raise SyncError("request_invalid")
+    except (OSError, TimeoutError) as exc:
+        raise SyncError("request_invalid") from exc
+    return _json_object(payload, "request_invalid")
+
+
+def handle_auto_connection(
+    connection: socket.socket, config: AutoServiceConfig,
+    *, fetcher=fetch_and_advance,
+) -> dict[str, object]:
+    """Accept one authenticated, EOF-terminated target and one fixed fetch."""
+    try:
+        peer = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        _, peer_uid, _ = struct.unpack("3i", peer)
+        if peer_uid != config.peer_uid:
+            raise SyncError("peer_invalid")
+        request = _read_auto_frame(connection)
+        keys = {
+            "version", "connection_id", "repository_id", "delivery_id",
+            "provider", "ref", "after", "identity",
+        }
+        if set(request) != keys or type(request["version"]) is not int or request["version"] != 1:
+            raise SyncError("request_invalid")
+        if (type(request["delivery_id"]) is not int or not 0 < request["delivery_id"] <= 2**63 - 1
+                or type(request["connection_id"]) is not int
+                or type(request["repository_id"]) is not int
+                or request["connection_id"] != config.connection_id
+                or request["repository_id"] != config.repository_id
+                or request["provider"] != config.provider or request["ref"] != config.ref
+                or request["identity"] != config.identity
+                or type(request["after"]) is not str or not SHA.fullmatch(request["after"])):
+            raise SyncError("request_invalid")
+        if read_config(config.fetch_config) != (
+            config.mirror_binding[0], config.provider, config.remote_url, config.ref
+        ) or _mirror_binding(config.mirror_binding[0]) != config.mirror_binding:
+            raise SyncError("config_unavailable")
+        updated = fetcher(
+            config.fetch_config, request["after"],
+            credential_config=config.credential_config, existing_head_required=True,
+            expected_mirror=config.mirror_binding,
+            expected_fetch_binding=(
+                config.mirror_binding[0], config.provider, config.remote_url, config.ref,
+            ),
+        )
+        return {"status": "ready", "updated": updated}
+    except (OSError, ValueError, SyncError) as exc:
+        code = exc.code if isinstance(exc, SyncError) else "request_invalid"
+        return {"status": "refused", "code": code}
+
+
+def serve_auto(config_path: Path) -> None:
+    """Serve bounded fixed-binding fetches under the operator UID."""
+    def terminate(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    config = read_auto_service_config(config_path)
+    signal.signal(signal.SIGTERM, terminate)
+    path = config.socket_path
+    if os.path.lexists(path):
+        raise SyncError("socket_unavailable")
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    identity: tuple[int, int] | None = None
+    try:
+        old_umask = os.umask(0o117)
+        try:
+            listener.bind(str(path))
+        finally:
+            os.umask(old_umask)
+        created = path.lstat()
+        identity = created.st_dev, created.st_ino
+        os.chown(path, -1, config.socket_gid)
+        os.chmod(path, 0o660)
+        details = path.lstat()
+        if (not stat.S_ISSOCK(details.st_mode) or details.st_uid != os.geteuid()
+                or details.st_gid != config.socket_gid or (details.st_mode & 0o777) != 0o660
+                or (details.st_dev, details.st_ino) != identity):
+            raise SyncError("socket_unavailable")
+        listener.listen(1)
+        last_fetch = 0.0
+        while True:
+            connection, _ = listener.accept()
+            with connection:
+                if time.monotonic() - last_fetch < AUTO_FETCH_INTERVAL:
+                    result = {"status": "refused", "code": "rate_limited"}
+                else:
+                    last_fetch = time.monotonic()
+                    result = handle_auto_connection(connection, config)
+                raw = json.dumps(result, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+                try:
+                    connection.sendall(struct.pack("!I", len(raw)) + raw)
+                except OSError:
+                    pass
+    finally:
+        listener.close()
+        if identity is not None:
+            try:
+                details = path.lstat()
+                if (details.st_dev, details.st_ino) == identity:
+                    path.unlink()
+            except OSError:
+                pass
+
+
 def main(*, private_bootstrap: bool = False) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", required=True, type=Path)
-    parser.add_argument("--expected-sha", required=True)
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--expected-sha")
     parser.add_argument("--credential-config", type=Path)
+    parser.add_argument("--serve-config", type=Path)
     args = parser.parse_args()
     try:
+        if args.serve_config is not None:
+            if not private_bootstrap or any(value is not None for value in (
+                args.config, args.expected_sha, args.credential_config,
+            )):
+                raise SyncError("config_unavailable")
+            serve_auto(args.serve_config)
+            return 0
+        if args.config is None or args.expected_sha is None:
+            raise SyncError("config_unavailable")
         if args.credential_config is not None and not private_bootstrap:
             raise SyncError("helper_unavailable")
         updated = fetch_and_advance(args.config, args.expected_sha, credential_config=args.credential_config)

@@ -31,6 +31,8 @@ module Redmine
           inspect_mirror(parse_id(connection_id), parse_id(repository_id))
         in ['target', connection_id, repository_id, delivery_id]
           target(parse_id(connection_id), parse_id(repository_id), parse_id(delivery_id))
+        in ['next', connection_id, repository_id]
+          next_target(parse_id(connection_id), parse_id(repository_id))
         else
           raise ArgumentError, 'Invalid Git host sync command'
         end
@@ -158,16 +160,10 @@ module Redmine
         end
       end
 
-      def self.target(connection_id, repository_id, delivery_id)
+      def self.target(connection_id, repository_id, delivery_id, include_imported: false)
         RepositoryLock.with_lock(repository_id, wait_timeout: 5) do
           Repository.transaction do
-            repository = Repository.lock.find_by(id: repository_id)
-            connection = GitHostConnection.find_by(id: connection_id)
-            raise ArgumentError, 'Invalid Git host sync target' unless repository &&
-              bound_repository(connection)&.id == repository.id && connection.repository_id == repository.id
-
-            MirrorRegistry.new.validate_repository!(repository)
-            checkpoint_ref, checkpoint_sha = checked_checkpoint(repository)
+            connection, repository, checkpoint_ref, checkpoint_sha = checked_target_binding(connection_id, repository_id)
             delivery = GitHostDelivery.ready.find_by(id: delivery_id, git_host_connection_id: connection.id)
             raise ArgumentError, 'Invalid Git host sync target' unless delivery &&
               (checkpoint_ref.nil? || checkpoint_ref == delivery.ref) &&
@@ -179,7 +175,7 @@ module Redmine
                (connection.provider != 'github' && delivery.before_sha.is_a?(String) &&
                 delivery.before_sha.match?(/\A[0-9a-f]{40}\z/)))
 
-            {
+            result = {
               status: 'ready', connection_id: connection.id, repository_id: repository.id,
               delivery_id: delivery.id, provider: connection.provider, ref: delivery.ref,
               before: delivery.before_sha, after: delivery.after_sha,
@@ -187,9 +183,36 @@ module Redmine
               identity: DbIdentity.sha256(connection),
               observed_at: Time.current.utc.iso8601, authoritative: false
             }
+            result[:already_imported] = Changeset.exists?(repository_id: repository.id, scmid: delivery.after_sha) if include_imported
+            result
           end
         end
       end
+
+      def self.next_target(connection_id, repository_id)
+        delivery_id = RepositoryLock.with_lock(repository_id, wait_timeout: 5) do
+          Repository.transaction do
+            checked_target_binding(connection_id, repository_id)
+            GitHostDelivery.ready.where(git_host_connection_id: connection_id).
+              order(:id).limit(1).pick(:id)
+          end
+        end
+        return {status: 'empty'} unless delivery_id
+
+        target(connection_id, repository_id, delivery_id, include_imported: true)
+      end
+
+      def self.checked_target_binding(connection_id, repository_id)
+        repository = Repository.lock.find_by(id: repository_id)
+        connection = GitHostConnection.find_by(id: connection_id)
+        raise ArgumentError, 'Invalid Git host sync target' unless repository &&
+          bound_repository(connection)&.id == repository.id && connection.repository_id == repository.id
+
+        MirrorRegistry.new.validate_repository!(repository)
+        checkpoint_ref, checkpoint_sha = checked_checkpoint(repository)
+        [connection, repository, checkpoint_ref, checkpoint_sha]
+      end
+      private_class_method :checked_target_binding
 
       def self.checked_checkpoint(repository)
         ref = repository.git_host_checkpoint_ref

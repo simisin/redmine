@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -77,6 +78,104 @@ class GitHostMirrorFetchTest(unittest.TestCase):
         self.mirror = self.root / f"{name}.git"
         self._git("init", "--bare", "-q", f"--initial-branch={branch}", str(self.mirror))
         self._write_config()
+
+    def test_automatic_fetch_refuses_unbootstrapped_mirror_before_dns(self):
+        self._use_empty_mirror()
+        with mock.patch.object(fetch, "_public_ipv4", side_effect=AssertionError("DNS called")):
+            with self.assertRaisesRegex(worker.SyncError, "ref_missing"):
+                fetch.fetch_and_advance(self.config_path, self.first, existing_head_required=True)
+
+    def test_automatic_fetch_refuses_changed_mirror_path_or_inode_before_dns(self):
+        pinned = fetch._mirror_binding(self.mirror)
+        other = self.root / "other.git"
+        self._git("init", "--bare", "-q", str(other))
+        self._write_config(mirror=str(other))
+        with mock.patch.object(fetch, "_public_ipv4", side_effect=AssertionError("DNS called")):
+            with self.assertRaisesRegex(worker.SyncError, "mirror_unavailable"):
+                fetch.fetch_and_advance(self.config_path, self.second, expected_mirror=pinned)
+
+        self._write_config()
+        old = self.root / "old.git"
+        self.mirror.rename(old)
+        self._git("init", "--bare", "-q", str(self.mirror))
+        with mock.patch.object(fetch, "_public_ipv4", side_effect=AssertionError("DNS called")):
+            with self.assertRaisesRegex(worker.SyncError, "mirror_unavailable"):
+                fetch.fetch_and_advance(self.config_path, self.second, expected_mirror=pinned)
+
+    def test_automatic_fetch_refuses_replaced_mirror_before_ref_update(self):
+        pinned = fetch._mirror_binding(self.mirror)
+        old = self.root / "old.git"
+
+        def swap(*_args, **_kwargs):
+            self.mirror.rename(old)
+            self._git("init", "--bare", "-q", str(self.mirror))
+            return self.second
+
+        with mock.patch.object(fetch, "_public_ipv4", return_value="8.8.8.8"), \
+                mock.patch.object(fetch, "_fetch_objects", side_effect=swap), \
+                mock.patch.object(fetch, "_require_expected_on_fetched_branch"):
+            with self.assertRaisesRegex(worker.SyncError, "mirror_unavailable"):
+                fetch.fetch_and_advance(self.config_path, self.second, expected_mirror=pinned)
+        self.assertEqual(self.first, self._git("rev-parse", "refs/heads/main", cwd=old))
+        self.assertEqual("", self._git("for-each-ref", "--format=%(refname)", cwd=self.mirror))
+
+    def test_auto_service_startup_pins_full_fetch_binding(self):
+        self._write_credential()
+        path = self.config_dir / "service.json"
+        payload = {
+            "version": 1, "fetch_config": str(self.config_path),
+            "credential_config": str(self.credential_path),
+            "mirror_path": str(self.mirror),
+            "socket_path": str(self.root / "socket" / "operator.sock"),
+            "peer_uid": os.geteuid() + 1, "socket_gid": os.getegid() or 1,
+            "connection_id": 3, "repository_id": 2, "provider": "github",
+            "ref": "refs/heads/main", "remote_url": "https://github.com/example/repo.git",
+            "identity": "a" * 64,
+        }
+        path.write_text(json.dumps(payload), encoding="ascii")
+        path.chmod(0o600)
+        with mock.patch.object(fetch, "_socket_parent"):
+            pinned = fetch.read_auto_service_config(path)
+            self.assertEqual(fetch._mirror_binding(self.mirror), pinned.mirror_binding)
+            payload["mirror_path"] = str(self.root / "other.git")
+            path.write_text(json.dumps(payload), encoding="ascii")
+            with self.assertRaisesRegex(worker.SyncError, "config_unavailable"):
+                fetch.read_auto_service_config(path)
+
+    def test_automatic_fetch_refuses_config_swap_inside_lock_and_before_ref_update(self):
+        expected = fetch.read_config(self.config_path)
+        mirror_identity = fetch._mirror_binding(self.mirror)
+        original_lock = fetch.mirror_import_lock
+
+        @contextmanager
+        def changed_under_lock(mirror):
+            with original_lock(mirror):
+                self._write_config(remote_url="https://github.com/other/repo.git")
+                yield
+
+        with mock.patch.object(fetch, "mirror_import_lock", side_effect=changed_under_lock), \
+                mock.patch.object(fetch, "_public_ipv4", side_effect=AssertionError("DNS called")):
+            with self.assertRaisesRegex(worker.SyncError, "config_unavailable"):
+                fetch.fetch_and_advance(
+                    self.config_path, self.second, expected_mirror=mirror_identity,
+                    expected_fetch_binding=expected,
+                )
+
+        self._write_config()
+
+        def change_during_fetch(*_args, **_kwargs):
+            self._write_config(remote_url="https://github.com/other/repo.git")
+            return self.second
+
+        with mock.patch.object(fetch, "_public_ipv4", return_value="8.8.8.8"), \
+                mock.patch.object(fetch, "_fetch_objects", side_effect=change_during_fetch), \
+                mock.patch.object(fetch, "_require_expected_on_fetched_branch"):
+            with self.assertRaisesRegex(worker.SyncError, "config_unavailable"):
+                fetch.fetch_and_advance(
+                    self.config_path, self.second, expected_mirror=mirror_identity,
+                    expected_fetch_binding=expected,
+                )
+        self.assertEqual(self.first, self._git("rev-parse", "refs/heads/main", cwd=self.mirror))
 
     def _offline_runner(self, *, host="github.com", dns=None, version=b"git version 2.53.0\n"):
         dns = dns or f"8.8.8.8 STREAM {host}\n"

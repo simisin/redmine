@@ -43,6 +43,11 @@ FAIL_CODES = frozenset({
 STATUSES = frozenset({"completed", "pending", "failed", "skipped"})
 PROVIDERS = frozenset({"github", "gitlab", "bitbucket", "azure_devops"})
 TARGET_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
+TARGET_FIELDS = frozenset({
+    "status", "connection_id", "repository_id", "delivery_id", "provider",
+    "ref", "before", "after", "checkpoint_ref", "checkpoint_sha",
+    "identity", "observed_at", "authoritative",
+})
 
 
 class SyncError(Exception):
@@ -384,7 +389,7 @@ class Bridge:
     def call(
         self, command: str, *args: int | str, deadline: float | None = None
     ) -> dict[str, object]:
-        if command not in {"list", "import", "satisfy", "reconcile", "fail", "inspect", "target"}:
+        if command not in {"list", "import", "satisfy", "reconcile", "fail", "inspect", "target", "next"}:
             raise SyncError("bridge_failed")
         if command == "list":
             if len(args) != 2 or any(type(arg) is not int or not 0 <= arg <= MAX_ID for arg in args):
@@ -414,6 +419,11 @@ class Bridge:
                 type(arg) is not int or not 0 < arg <= MAX_ID for arg in args
             ):
                 raise SyncError("bridge_failed")
+        elif command == "next":
+            if len(args) != 2 or any(
+                type(arg) is not int or not 0 < arg <= MAX_ID for arg in args
+            ):
+                raise SyncError("bridge_failed")
         elif len(args) != 1 or type(args[0]) is not int or not 0 < args[0] <= MAX_ID:
             raise SyncError("bridge_failed")
 
@@ -432,6 +442,9 @@ class Bridge:
             _validate_inspection(payload, args[0], args[1])
         elif command == "target":
             _validate_target(payload, args[0], args[1], args[2])
+        elif command == "next":
+            if payload != {"status": "empty"}:
+                _validate_next_target(payload, args[0], args[1])
         elif payload.get("status") not in STATUSES:
             raise SyncError("bridge_failed")
         return payload
@@ -473,11 +486,7 @@ def _validate_inspection(
 def _validate_target(
     payload: dict[str, object], connection_id: int, repository_id: int, delivery_id: int
 ) -> None:
-    if set(payload) != {
-        "status", "connection_id", "repository_id", "delivery_id", "provider",
-        "ref", "before", "after", "checkpoint_ref", "checkpoint_sha",
-        "identity", "observed_at", "authoritative",
-    }:
+    if set(payload) != TARGET_FIELDS:
         raise SyncError("bridge_failed")
     ref = payload["ref"]
     before = payload["before"]
@@ -506,6 +515,17 @@ def _validate_target(
         or payload["authoritative"] is not False
     ):
         raise SyncError("bridge_failed")
+
+
+def _validate_next_target(
+    payload: dict[str, object], connection_id: int, repository_id: int,
+) -> dict[str, object]:
+    if set(payload) != TARGET_FIELDS | {"already_imported"} or type(payload["already_imported"]) is not bool:
+        raise SyncError("bridge_failed")
+    delivery_id = _positive_id(payload["delivery_id"])
+    target = {name: payload[name] for name in TARGET_FIELDS}
+    _validate_target(target, connection_id, repository_id, delivery_id)
+    return target
 
 
 def _validate_page(payload: dict[str, object], pending_cursor: int, repository_cursor: int) -> None:
@@ -794,9 +814,22 @@ class Worker:
             "reconciled": self.reconciled, "errors": self.errors,
         }
 
-    def run_target(self, connection_id: int, repository_id: int, delivery_id: int) -> dict[str, int]:
+    def run_target(
+        self, connection_id: int, repository_id: int, delivery_id: int,
+        *, expected_target: dict[str, object] | None = None,
+    ) -> dict[str, int]:
         target = self.bridge.call("target", connection_id, repository_id, delivery_id)
         _validate_target(target, connection_id, repository_id, delivery_id)
+        if expected_target is not None:
+            fields = (
+                "status", "connection_id", "repository_id", "delivery_id", "provider",
+                "ref", "before", "after", "checkpoint_ref", "checkpoint_sha", "identity",
+            )
+            if not isinstance(expected_target, dict) or any(
+                name not in expected_target or target[name] != expected_target[name]
+                for name in fields
+            ):
+                raise SyncError("target_changed")
         self._pending({
             "id": delivery_id,
             "connection_id": connection_id,
