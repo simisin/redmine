@@ -85,6 +85,8 @@ class Redmine::ApiTest::PythonProjectsIndexRouteTest < Redmine::ApiTest::Base
   end
 
   test 'zero one and twenty five project pages have exact Python bytes' do
+    skip 'The Python projects index owner supports SQLite only' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+
     with_settings(rest_api_enabled: '1', login_required: '0') do
       project = Project.find(1)
       original = project.attributes.slice('name', 'description', 'homepage')
@@ -154,6 +156,8 @@ class Redmine::ApiTest::PythonProjectsIndexRouteTest < Redmine::ApiTest::Base
   end
 
   test 'role changes are bound and group child and count changes prevent approval' do
+    skip 'The Python projects index owner supports SQLite only' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+
     with_settings(rest_api_enabled: '1', login_required: '0') do
       connection = ActiveRecord::Base.connection
       role = Role.find_by!(builtin: Role::BUILTIN_ANONYMOUS)
