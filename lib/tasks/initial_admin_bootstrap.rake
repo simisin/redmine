@@ -8,15 +8,13 @@ namespace :redmine do
   namespace :admin do
     desc 'Set the local administrator password from a secure interactive terminal'
     task reset_bootstrap_password: :environment do
-      begin
-        password = Redmine::InitialAdminBootstrap.read_password
-        Redmine::InitialAdminBootstrap.reset!(password)
-        $stderr.puts 'Administrator password was reset; change it after the next sign-in.'
-      rescue Redmine::InitialAdminBootstrap::Error => e
-        abort e.message
-      ensure
-        password&.clear
-      end
+      password = Redmine::InitialAdminBootstrap.read_password
+      Redmine::InitialAdminBootstrap.reset!(password)
+      warn 'Administrator password was reset; change it after the next sign-in.'
+    rescue Redmine::InitialAdminBootstrap::Error => e
+      abort e.message
+    ensure
+      password&.clear
     end
   end
 end

@@ -400,7 +400,7 @@ module Redmine
           options[:session] = supplied_session.merge(tk: administrator.generate_session_token)
         end
       end
-      super(action, **options)
+      super
     end
 
     # Returns the issues that are displayed in the list in the same order

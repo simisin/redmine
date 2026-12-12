@@ -37,6 +37,7 @@ module Redmine
              !first.match?(/[\x00\r\n]/)
         raise Error, 'Password must be valid UTF-8 and between 20 and 4096 bytes without line breaks'
       end
+
       first
     rescue IOError, SystemCallError
       raise Error, 'Secure terminal input failed'

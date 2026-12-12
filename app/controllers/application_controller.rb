@@ -145,10 +145,12 @@ class ApplicationController < ActionController::Base
   end
 
   def session_expiration
-    verify_administrator_session = Rails.application.config.redmine_verify_sessions == false &&
-      session[:user_id] && User.active.where(
-      id: session[:user_id], login: 'admin', admin: true, auth_source_id: nil
-    ).exists?
+    verify_administrator_session = false
+    if session[:user_id] && Rails.application.config.redmine_verify_sessions == false
+      verify_administrator_session = User.active.exists?(
+        id: session[:user_id], login: 'admin', admin: true, auth_source_id: nil
+      )
+    end
     if session[:user_id] && (Rails.application.config.redmine_verify_sessions != false || verify_administrator_session)
       if session_expired? && !try_to_autologin
         set_localization(User.active.find_by_id(session[:user_id]))
