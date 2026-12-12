@@ -58,6 +58,220 @@ class Redmine::ApiTest::PythonCustomFieldsIndexRouteTest < Redmine::ApiTest::Bas
     end
   end
 
+  test 'changed JSON escaping settings use actual Rails bytes' do
+    require_sqlite_candidate
+    with_simple_custom_fields(1) do
+      CustomField.where(id: 5001).update_all(name: "A & <tag> \u2028")
+      {'escape_html_entities_in_json' => '& <tag>',
+       'escape_js_separators_in_json' => "\u2028"}.each do |setting, unescaped|
+        original = ActiveSupport.public_send(setting)
+        begin
+          ActiveSupport.public_send("#{setting}=", false)
+          get PATH, headers: owner_headers
+          assert_response :ok
+          assert_nil response.headers[OWNER_HEADER]
+          assert_includes response.body, unescaped
+        ensure
+          ActiveSupport.public_send("#{setting}=", original)
+        end
+      end
+    end
+  end
+
+  test 'changed builder and JSON dispatch use actual Rails rendering' do
+    require_sqlite_candidate
+    with_simple_custom_fields(1) do
+      structure = Redmine::Views::Builders::Structure
+      original_builder = structure.instance_method(:method_missing)
+      begin
+        structure.define_method(:method_missing) do |name, *args, &block|
+          args[0] = 'Changed by builder' if name == :name
+          original_builder.bind_call(self, name, *args, &block)
+        end
+        get PATH, headers: owner_headers
+        assert_response :ok
+        assert_nil response.headers[OWNER_HEADER]
+        assert_equal 'Changed by builder', response.parsed_body.fetch('custom_fields').first.fetch('name')
+      ensure
+        structure.define_method(:method_missing, original_builder)
+      end
+
+      original_json = Hash.instance_method(:to_json)
+      begin
+        Hash.define_method(:to_json) do |options = nil|
+          if key?('custom_fields') || key?(:custom_fields)
+            '{"changed":"hash"}'
+          else
+            original_json.bind_call(self, options)
+          end
+        end
+        get PATH, headers: owner_headers
+        assert_response :ok
+        assert_nil response.headers[OWNER_HEADER]
+        assert_equal '{"changed":"hash"}', response.body
+      ensure
+        Hash.remove_method(:to_json)
+      end
+    end
+  end
+
+  test 'changed array builder and JSONP reader use Rails rendering' do
+    require_sqlite_candidate
+    with_simple_custom_fields(1) do
+      structure = Redmine::Views::Builders::Structure
+      original_array = structure.instance_method(:array)
+      begin
+        structure.define_method(:array) do |tag, options = {}, &block|
+          original_array.bind_call(self, tag, options, &block)
+          @struct.last[:changed] = 'array'
+        end
+        get PATH, headers: owner_headers
+        assert_response :ok
+        assert_nil response.headers[OWNER_HEADER]
+        assert_equal 'array', response.parsed_body.fetch('changed')
+      ensure
+        structure.define_method(:array, original_array)
+      end
+
+      builder = Redmine::Views::Builders::Json
+      original_jsonp = builder.instance_method(:jsonp)
+      begin
+        builder.define_method(:jsonp) {'changed'}
+        get PATH, headers: owner_headers
+        assert_response :ok
+        assert_nil response.headers[OWNER_HEADER]
+        assert response.body.start_with?('changed(')
+        assert_equal 'application/javascript; charset=utf-8', response.headers['Content-Type']
+      ensure
+        builder.define_method(:jsonp, original_jsonp)
+      end
+    end
+  end
+
+  test 'route-specific selected encoder change stays on Rails' do
+    require_sqlite_candidate
+    with_simple_custom_fields(1) do
+      encoder = ActiveSupport.json_encoder
+      original = encoder.instance_method(:encode)
+      begin
+        encoder.define_method(:encode) do |value|
+          if value.is_a?(Hash) && (value.key?('custom_fields') || value.key?(:custom_fields))
+            '{"changed":"encoder"}'
+          else
+            original.bind_call(self, value)
+          end
+        end
+        assert_equal '{"probe":"\u0026\u003c\u003e\u2028\u2029"}',
+                     {'probe' => "&<>\u2028\u2029"}.to_json
+        get PATH, headers: owner_headers
+        assert_response :ok
+        assert_nil response.headers[OWNER_HEADER]
+        assert_equal '{"changed":"encoder"}', response.body
+      ensure
+        encoder.define_method(:encode, original)
+      end
+    end
+  end
+
+  test 'cached encoder instance change stays on Rails' do
+    require_sqlite_candidate
+    with_simple_custom_fields(1) do
+      cached = ActiveSupport::JSON::Encoding.instance_variable_get(:@encoder_without_options)
+      original = cached.method(:encode)
+      begin
+        cached.define_singleton_method(:encode) do |value|
+          if value.is_a?(Hash) && (value.key?('custom_fields') || value.key?(:custom_fields))
+            '{"changed":"cached"}'
+          else
+            original.call(value)
+          end
+        end
+        assert_equal '{"probe":"\u0026\u003c\u003e\u2028\u2029"}',
+                     {'probe' => "&<>\u2028\u2029"}.to_json
+        get PATH, headers: owner_headers
+        assert_response :ok
+        assert_nil response.headers[OWNER_HEADER]
+        assert_equal '{"changed":"cached"}', response.body
+      ensure
+        cached.singleton_class.remove_method(:encode)
+      end
+    end
+  end
+
+  test 'changed JSON coder state keeps Unicode output on Rails' do
+    require_sqlite_candidate
+    with_simple_custom_fields(1) do
+      CustomField.where(id: 5001).update_all(name: '海')
+      coder = ActiveSupport.json_encoder.const_get(:CODER, false)
+      original = coder.instance_variable_get(:@state)
+      begin
+        coder.instance_variable_set(
+          :@state, JSON::Ext::Generator::State.new(ascii_only: true, strict: true).freeze
+        )
+        get PATH, headers: owner_headers
+        assert_response :ok
+        assert_nil response.headers[OWNER_HEADER]
+        assert_includes response.body, '\\u6d77'
+      ensure
+        coder.instance_variable_set(:@state, original)
+      end
+    end
+  end
+
+  test 'changed frozen generator method keeps actual Rails output' do
+    require_sqlite_candidate
+    with_simple_custom_fields(1) do
+      coder = ActiveSupport.json_encoder.const_get(:CODER, false)
+      original_state = coder.instance_variable_get(:@state)
+      replacement = JSON::Ext::Generator::State.new(original_state.to_h)
+      original_generate = replacement.method(:generate)
+      replacement.define_singleton_method(:generate) do |value, output = nil|
+        json = original_generate.call(value, output)
+        if value.is_a?(Hash) && (value.key?('custom_fields') || value.key?(:custom_fields))
+          json.sub('"custom_fields":', '"changed":"generator","custom_fields":')
+        else
+          json
+        end
+      end
+      begin
+        coder.instance_variable_set(:@state, replacement.freeze)
+        assert_equal '{"probe":"\u0026\u003c\u003e\u2028\u2029"}',
+                     {'probe' => "&<>\u2028\u2029"}.to_json
+        get PATH, headers: owner_headers
+        assert_response :ok
+        assert_nil response.headers[OWNER_HEADER]
+        assert_includes response.body, '"changed":"generator"'
+      ensure
+        coder.instance_variable_set(:@state, original_state)
+      end
+    end
+  end
+
+  test 'JSON 3 canonical generator option keeps changed bytes on Rails' do
+    require_sqlite_candidate
+    skip 'JSON 3.3.0 option is unavailable' unless Gem.loaded_specs['json'].version.to_s == '3.3.0'
+
+    with_simple_custom_fields(1) do
+      get PATH, headers: {'X-Redmine-API-Key' => @admin_token.value}
+      assert_response :ok
+      baseline = response.body
+      coder = ActiveSupport.json_encoder.const_get(:CODER, false)
+      original_state = coder.instance_variable_get(:@state)
+      begin
+        coder.instance_variable_set(
+          :@state,
+          JSON::Ext::Generator::State.new(original_state.to_h.merge(rfc8785: true)).freeze
+        )
+        get PATH, headers: owner_headers
+        assert_response :ok
+        assert_nil response.headers[OWNER_HEADER]
+        assert_not_equal baseline, response.body
+      ensure
+        coder.instance_variable_set(:@state, original_state)
+      end
+    end
+  end
+
   test 'twenty five simple fields preserve the complete ordered collection' do
     require_sqlite_candidate
     with_simple_custom_fields(25) { assert_owned_parity }
