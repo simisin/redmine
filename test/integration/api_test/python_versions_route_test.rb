@@ -120,6 +120,17 @@ class Redmine::ApiTest::PythonVersionsRouteTest < Redmine::ApiTest::Base
             assert_not_equal 204, response.status
             assert_equal position, body.pos
           end
+          reader, writer = IO.pipe
+          writer.close
+          begin
+            get '/projects/ecookbook/versions.json', :headers => headers,
+                :env => {'rack.input' => reader, 'CONTENT_LENGTH' => '0'}
+            assert_response :success
+            assert_equal [1, 2, 3], response.parsed_body.fetch('versions').map {|version| version.fetch('id')}
+            assert_nil response.headers[OWNER_HEADER]
+          ensure
+            reader.close
+          end
           Project.any_instance.stubs(:shared_versions).returns(Version.where(:project_id => 1).order(:id => :desc))
           get '/projects/ecookbook/versions.json', :headers => headers
           assert_response :success

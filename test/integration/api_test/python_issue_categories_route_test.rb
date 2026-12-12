@@ -298,6 +298,17 @@ class Redmine::ApiTest::PythonIssueCategoriesRouteTest < Redmine::ApiTest::Base
         assert_not_equal 204, response.status
         assert_equal position, body.pos
       end
+      reader, writer = IO.pipe
+      writer.close
+      begin
+        get '/issue_categories/2.json', :headers => headers,
+            :env => {'rack.input' => reader, 'CONTENT_LENGTH' => '0'}
+        assert_response :success
+        assert_equal 2, response.parsed_body.fetch('issue_category').fetch('id')
+        assert_nil response.headers[DETAIL_OWNER_HEADER]
+      ensure
+        reader.close
+      end
     end
   end
 
