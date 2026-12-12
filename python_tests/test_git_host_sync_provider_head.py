@@ -54,6 +54,7 @@ def bridge_result(item: readback.Binding, checkpoint_ref: str | None = None, che
         "provider_instance": item.provider_instance,
         "external_repository_id": item.external_repository_id,
         "checkpoint_ref": checkpoint_ref, "checkpoint_sha": checkpoint_sha,
+        "binding_sha256": "a" * 64, "work_present": False,
     }
 
 

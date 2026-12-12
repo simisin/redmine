@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 require 'pathname'
+require 'redmine/git_host/recovery_configuration'
 
 module Redmine
   module GitHost
@@ -23,19 +24,24 @@ module Redmine
         held = Thread.current.thread_variable_get(THREAD_KEY) || {}
         return yield if held.key?(repository_id)
 
-        directory = ENV['REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR'] || Rails.root.join('tmp', 'git_host_sync_locks').to_s
+        pinned_directory = RecoveryConfiguration.lock_directory
+        directory = pinned_directory || ENV['REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR'] ||
+          Rails.root.join('tmp', 'git_host_sync_locks').to_s
         raise UnsafeLock, 'Repository lock directory is invalid' unless Pathname.new(directory).absolute? &&
           File.expand_path(directory) == directory
 
         parent = File.dirname(directory)
         parent_stat = File.lstat(parent)
         raise UnsafeLock, 'Repository lock parent is unsafe' unless File.realpath(parent) == File.expand_path(parent) &&
-          parent_stat.directory? && parent_stat.uid == Process.euid && (parent_stat.mode & 0o022).zero?
+          parent_stat.directory? && (pinned_directory ? parent_stat.uid != Process.euid : parent_stat.uid == Process.euid) &&
+          (parent_stat.mode & 0o022).zero?
 
-        begin
-          Dir.mkdir(directory, 0o700)
-        rescue Errno::EEXIST
-          nil
+        unless pinned_directory
+          begin
+            Dir.mkdir(directory, 0o700)
+          rescue Errno::EEXIST
+            nil
+          end
         end
         directory_stat = File.lstat(directory)
         raise UnsafeLock, 'Repository lock directory is unsafe' unless File.realpath(directory) == directory &&
@@ -80,7 +86,7 @@ module Redmine
             file.flock(File::LOCK_UN)
           end
         end
-      rescue SystemCallError, IOError
+      rescue SystemCallError, IOError, RecoveryConfiguration::Invalid
         raise UnsafeLock, 'Repository lock is unavailable'
       end
 

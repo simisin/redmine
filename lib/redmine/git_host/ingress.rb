@@ -22,6 +22,7 @@ module Redmine
         'gitlab' => 'webhook-id',
         'bitbucket' => 'x-request-uuid'
       }.freeze
+      AUTH_SNAPSHOT_EXCLUDED = %w[secret_ciphertext updated_at].freeze
 
       def call(env)
         body = env[BodyGate::BOUNDED_BODY_KEY]
@@ -30,6 +31,8 @@ module Redmine
 
         connection = find_connection(env['action_dispatch.request.path_parameters'])
         return response(404) unless connection
+
+        verified_connection = connection.attributes.except(*AUTH_SNAPSHOT_EXCLUDED).deep_dup.freeze
 
         headers = env[RAW_HEADERS_KEY]
         return response(401) unless WebhookVerification.verify(
@@ -57,7 +60,8 @@ module Redmine
         return response(400) if change_request == :invalid
         return response(403) if change_request == :wrong_repository
 
-        record_delivery(connection, delivery_id, digest, replay_key, sync_attributes || {}, change_request)
+        record_delivery(connection, body, headers, verified_connection, delivery_id, digest, replay_key,
+                        sync_attributes || {}, change_request)
       end
 
       private
@@ -198,8 +202,36 @@ module Redmine
           ref.split('/').none? { |part| part.end_with?('.lock') || part.start_with?('.') }
       end
 
-      def record_delivery(connection, delivery_id, digest, replay_key, sync_attributes, change_request)
+      def record_delivery(connection, body, headers, verified_connection, delivery_id, digest, replay_key,
+                          sync_attributes, change_request)
         GitHostDelivery.transaction do
+          connection.lock!
+          project = Project.find_by(id: connection.project_id)
+          return response(503) unless connection.attributes.except(*AUTH_SNAPSHOT_EXCLUDED) == verified_connection &&
+            connection.active? && project&.active? && project.module_enabled?('repository')
+
+          return response(401) unless WebhookVerification.verify(
+            provider: connection.provider.to_sym,
+            secret: connection.secret,
+            body: body,
+            headers: headers,
+            tls_verified: true
+          )
+
+          current_id = delivery_id_for(connection.provider, headers, body)
+          current_digest = Digest::SHA256.hexdigest(body)
+          current_replay_key = if connection.provider == 'gitlab'
+                                 "id:#{Digest::SHA256.hexdigest(current_id)}" if current_id
+                               else
+                                 "body:#{current_digest}"
+                               end
+          current_sync = sync_attributes_for(connection, headers, body)
+          current_change_request = Redmine::GitHost::ChangeRequest.normalize(connection, headers, body) unless current_sync
+          return response(503) unless current_id == delivery_id && current_digest == digest &&
+            current_replay_key == replay_key && current_sync != :invalid && current_sync != :wrong_repository &&
+            current_change_request != :invalid && current_change_request != :wrong_repository &&
+            (current_sync || {}) == sync_attributes && current_change_request == change_request
+
           delivery = connection.deliveries.create!(
             delivery_id: delivery_id,
             body_sha256: digest,
@@ -222,6 +254,8 @@ module Redmine
         return response(409) if prior_by_id && prior_by_id.body_sha256 != digest
 
         response(connection.deliveries.exists?(replay_key: replay_key) ? 200 : 409)
+      rescue ActiveRecord::RecordNotFound, ActiveRecord::StatementInvalid
+        response(503)
       end
     end
   end
