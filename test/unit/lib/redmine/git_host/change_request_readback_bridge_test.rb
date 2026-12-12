@@ -83,6 +83,57 @@ class Redmine::GitHost::ChangeRequestReadbackBridgeTest < ActiveSupport::TestCas
     assert_equal 'unavailable', bridge.observed_numbers(connection.id, [7])[:status]
   end
 
+  def test_sync_binding_returns_only_bound_identity_and_consistent_checkpoint
+    connection = sync_connection
+    repository = connection.repository
+    bridge = Redmine::GitHost::ChangeRequestReadbackBridge
+    before = [connection.reload.attributes, repository.reload.attributes, Changeset.count]
+
+    result = bridge.sync_binding(connection.id, repository.id)
+    assert_equal 'ready', result[:status]
+    assert_equal connection.id, result[:connection_id]
+    assert_equal repository.id, result[:repository_id]
+    assert_equal @project.id, result[:project_id]
+    assert_equal '12345', result[:external_repository_id]
+    assert_nil result[:checkpoint_ref]
+    assert_nil result[:checkpoint_sha]
+    assert_equal before, [connection.reload.attributes, repository.reload.attributes, Changeset.count]
+    assert_not_includes JSON.generate(result), 'synthetic-secret-value'
+
+    Changeset.create!(
+      repository: repository, revision: 'b' * 40, scmid: 'b' * 40,
+      comments: 'Imported commit', committed_on: Time.current
+    )
+    repository.update_columns(git_host_checkpoint_ref: 'refs/heads/main', git_host_checkpoint_sha: 'b' * 40)
+    result = bridge.sync_binding(connection.id, repository.id)
+    assert_equal 'refs/heads/main', result[:checkpoint_ref]
+    assert_equal 'b' * 40, result[:checkpoint_sha]
+  end
+
+  def test_sync_binding_rejects_wrong_unbound_duplicate_and_inconsistent_state
+    connection = sync_connection
+    repository = connection.repository
+    bridge = Redmine::GitHost::ChangeRequestReadbackBridge
+    assert_equal 'unavailable', bridge.sync_binding(connection.id, repository.id + 1)[:status]
+    assert_equal 'unavailable', bridge.sync_binding(connection.id, 0)[:status]
+    assert_equal 'unavailable', bridge.sync_binding(0, repository.id)[:status]
+    repository.update_column(:git_host_checkpoint_ref, 'refs/heads/main')
+    assert_equal 'unavailable', bridge.sync_binding(connection.id, repository.id)[:status]
+    repository.update_columns(git_host_checkpoint_ref: 'refs/heads/main', git_host_checkpoint_sha: 'b' * 40)
+    assert_equal 'unavailable', bridge.sync_binding(connection.id, repository.id)[:status]
+    repository.update_columns(git_host_checkpoint_ref: nil, git_host_checkpoint_sha: nil)
+
+    duplicate = GitHostConnection.new(project: @project, provider: 'github')
+    duplicate.secret = 'synthetic-secret-value'
+    duplicate.save!
+    assert_equal 'unavailable', bridge.sync_binding(duplicate.id, repository.id)[:status]
+    duplicate.update_columns(repository_id: repository.id, sync_enabled: true)
+    assert_equal 'unavailable', bridge.sync_binding(connection.id, repository.id)[:status]
+    duplicate.update_columns(repository_id: nil, sync_enabled: false)
+    connection.update_column(:active, false)
+    assert_equal 'unavailable', bridge.sync_binding(connection.id, repository.id)[:status]
+  end
+
   def test_known_page_is_bounded_distinct_and_projects_only_state
     connection = sync_connection
     1.upto(12) do |number|
