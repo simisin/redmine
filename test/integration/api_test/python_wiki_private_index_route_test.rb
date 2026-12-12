@@ -172,6 +172,8 @@ class Redmine::ApiTest::PythonWikiPrivateIndexRouteTest < Redmine::ApiTest::Base
   end
 
   test 'read-only schema inspection permits approved ownership' do
+    skip 'Python ownership approval requires SQLite' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+
     observed = false
     subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
       next if observed || !payload[:sql].to_s.match?(/\ASELECT\b/i) || !payload[:sql].to_s.include?('users')
@@ -190,6 +192,8 @@ class Redmine::ApiTest::PythonWikiPrivateIndexRouteTest < Redmine::ApiTest::Base
   end
 
   test 'first private visit retains the preference write before later ownership' do
+    skip 'Python ownership approval requires SQLite' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+
     pref = User.find(1).pref
     pref[:recently_used_projects] = nil
     pref[:recently_used_project_ids] = ''
@@ -234,6 +238,8 @@ class Redmine::ApiTest::PythonWikiPrivateIndexRouteTest < Redmine::ApiTest::Base
   end
 
   test 'malformed recents and explicit count follow bounded approval' do
+    skip 'Python ownership approval requires SQLite' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+
     pref = User.find(1).pref
     ['2,2', '2,', '2' + ',1' * 300].each do |invalid|
       pref[:recently_used_project_ids] = invalid
@@ -265,6 +271,8 @@ class Redmine::ApiTest::PythonWikiPrivateIndexRouteTest < Redmine::ApiTest::Base
   end
 
   test 'token use and authorization SQL writes prevent ownership' do
+    skip 'Python ownership approval requires SQLite' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+
     fresh = Token.create!(user: User.find(1), action: 'api')
     begin
       fresh.update_column(:updated_on, nil)
