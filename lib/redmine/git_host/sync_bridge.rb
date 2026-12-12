@@ -164,43 +164,54 @@ module Redmine
         RepositoryLock.with_lock(repository_id, wait_timeout: 5) do
           Repository.transaction do
             connection, repository, checkpoint_ref, checkpoint_sha = checked_target_binding(connection_id, repository_id)
-            delivery = GitHostDelivery.ready.find_by(id: delivery_id, git_host_connection_id: connection.id)
-            raise ArgumentError, 'Invalid Git host sync target' unless delivery &&
-              (checkpoint_ref.nil? || checkpoint_ref == delivery.ref) &&
-              %w[github gitlab bitbucket azure_devops].include?(connection.provider) &&
-              delivery.ref.is_a?(String) && delivery.ref.match?(/\Arefs\/heads\/[A-Za-z0-9][A-Za-z0-9._\/-]{0,200}\z/) &&
-              delivery.after_sha.is_a?(String) && delivery.after_sha.match?(/\A[0-9a-f]{40}\z/) &&
-              delivery.after_sha != '0' * 40 &&
-              ((connection.provider == 'github' && delivery.before_sha.nil?) ||
-               (connection.provider != 'github' && delivery.before_sha.is_a?(String) &&
-                delivery.before_sha.match?(/\A[0-9a-f]{40}\z/)))
-
-            result = {
-              status: 'ready', connection_id: connection.id, repository_id: repository.id,
-              delivery_id: delivery.id, provider: connection.provider, ref: delivery.ref,
-              before: delivery.before_sha, after: delivery.after_sha,
-              checkpoint_ref: checkpoint_ref, checkpoint_sha: checkpoint_sha,
-              identity: DbIdentity.sha256(connection),
-              observed_at: Time.current.utc.iso8601, authoritative: false
-            }
-            result[:already_imported] = Changeset.exists?(repository_id: repository.id, scmid: delivery.after_sha) if include_imported
-            result
+            delivery = GitHostDelivery.ready.lock.find_by(id: delivery_id, git_host_connection_id: connection.id)
+            build_target(connection, repository, checkpoint_ref, checkpoint_sha, delivery, include_imported: include_imported)
           end
         end
       end
 
       def self.next_target(connection_id, repository_id)
-        delivery_id = RepositoryLock.with_lock(repository_id, wait_timeout: 5) do
+        RepositoryLock.with_lock(repository_id, wait_timeout: 5) do
           Repository.transaction do
-            checked_target_binding(connection_id, repository_id)
-            GitHostDelivery.ready.where(git_host_connection_id: connection_id).
-              order(:id).limit(1).pick(:id)
+            connection, repository, checkpoint_ref, checkpoint_sha = checked_target_binding(connection_id, repository_id)
+            if checkpoint_ref.nil?
+              {status: 'empty'}
+            else
+              delivery = GitHostDelivery.ready.where(git_host_connection_id: connection.id, ref: checkpoint_ref).
+                order(:id).limit(1).lock.first
+              if delivery
+                build_target(connection, repository, checkpoint_ref, checkpoint_sha, delivery, include_imported: true)
+              else
+                {status: 'empty'}
+              end
+            end
           end
         end
-        return {status: 'empty'} unless delivery_id
-
-        target(connection_id, repository_id, delivery_id, include_imported: true)
       end
+
+      def self.build_target(connection, repository, checkpoint_ref, checkpoint_sha, delivery, include_imported:)
+        raise ArgumentError, 'Invalid Git host sync target' unless delivery &&
+          (checkpoint_ref.nil? || checkpoint_ref == delivery.ref) &&
+          %w[github gitlab bitbucket azure_devops].include?(connection.provider) &&
+          delivery.ref.is_a?(String) && delivery.ref.match?(/\Arefs\/heads\/[A-Za-z0-9][A-Za-z0-9._\/-]{0,200}\z/) &&
+          delivery.after_sha.is_a?(String) && delivery.after_sha.match?(/\A[0-9a-f]{40}\z/) &&
+          delivery.after_sha != '0' * 40 &&
+          ((connection.provider == 'github' && delivery.before_sha.nil?) ||
+           (connection.provider != 'github' && delivery.before_sha.is_a?(String) &&
+            delivery.before_sha.match?(/\A[0-9a-f]{40}\z/)))
+
+        result = {
+          status: 'ready', connection_id: connection.id, repository_id: repository.id,
+          delivery_id: delivery.id, provider: connection.provider, ref: delivery.ref,
+          before: delivery.before_sha, after: delivery.after_sha,
+          checkpoint_ref: checkpoint_ref, checkpoint_sha: checkpoint_sha,
+          identity: DbIdentity.sha256(connection),
+          observed_at: Time.current.utc.iso8601, authoritative: false
+        }
+        result[:already_imported] = Changeset.exists?(repository_id: repository.id, scmid: delivery.after_sha) if include_imported
+        result
+      end
+      private_class_method :build_target
 
       def self.checked_target_binding(connection_id, repository_id)
         repository = Repository.lock.find_by(id: repository_id)

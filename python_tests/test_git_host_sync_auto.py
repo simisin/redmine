@@ -76,6 +76,23 @@ class AutoSyncTest(unittest.TestCase):
         self.assertEqual([("next", 3, 2)], bridge.calls)
         self.assertEqual([], instance.calls)
 
+    def test_other_ref_empty_pass_waits_for_matching_ref_without_fetch(self):
+        bridge = BridgeStub({"status": "empty"})
+        instance = WorkerStub()
+        fetched = []
+        fetch = lambda config, item: fetched.append((config, item)) or True
+
+        self.assertEqual(1, auto.run_once(self.config, bridge, instance, fetch=fetch)["empty"])
+        self.assertEqual([], fetched)
+        self.assertEqual([], instance.calls)
+
+        bridge.first = next_target()
+        bridge.second = target()
+        self.assertEqual(1, auto.run_once(self.config, bridge, instance, fetch=fetch)["completed"])
+        self.assertEqual([(self.config, target())], fetched)
+        self.assertEqual([("next", 3, 2), ("next", 3, 2), ("target", 3, 2, 7)], bridge.calls)
+        self.assertEqual(1, len(instance.calls))
+
     def test_one_target_fetches_then_rechecks_before_worker_handoff(self):
         bridge = BridgeStub(next_target(), target(observed_at="2026-12-12T00:00:01Z"))
         instance = WorkerStub()
