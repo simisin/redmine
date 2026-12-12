@@ -107,6 +107,7 @@ from python_memberships_index_route import (
 )
 from python_queries_index_route import QueriesIndexRouteUnavailable, queries_index_json
 from python_users_detail_route import UsersDetailRouteUnavailable, users_detail_json
+from python_projects_index_route import ProjectsIndexRouteUnavailable, projects_index_json
 from python_trackers_route import (
     MAX_TRACKERS_JSON_BYTES,
     TrackersRouteUnavailable,
@@ -120,6 +121,11 @@ HEADER_NAME = re.compile(rb"\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 PUBLIC_HOST = re.compile(r"\A[a-z0-9.-]+(?::[0-9]{1,5})?\Z", re.IGNORECASE)
 PROJECT_JSON_PATH = re.compile(rb"\A/projects/([1-9][0-9]{0,18})\.json\Z")
 PROJECT_PREFLIGHT_HEADER = b"x-redmine-python-project-preflight"
+PROJECTS_INDEX_JSON_PATH = b"/projects.json"
+PROJECTS_INDEX_PREFLIGHT_HEADER = b"x-redmine-python-projects-index-preflight"
+PROJECTS_INDEX_IDS_HEADER = b"x-redmine-python-projects-index-ids"
+PROJECTS_INDEX_COUNT_HEADER = b"x-redmine-python-projects-index-count"
+PROJECTS_INDEX_DIGEST_HEADER = b"x-redmine-python-projects-index-digest"
 ISSUE_JSON_PATH = re.compile(rb"\A/issues/([1-9][0-9]{0,18})\.json\Z")
 ISSUE_STATUSES_JSON_PATH = b"/issue_statuses.json"
 ISSUE_STATUS_PREFLIGHT_HEADER = b"x-redmine-python-issue-status-preflight"
@@ -232,6 +238,10 @@ ISSUE_RELATION_DETAIL_PROJECT_ID_HEADER = b"x-redmine-python-issue-relation-deta
 ISSUE_RELATION_DETAIL_ADMIN_ID_HEADER = b"x-redmine-python-issue-relation-detail-admin-id"
 OWNER_PREFLIGHT_HEADERS = {
     PROJECT_PREFLIGHT_HEADER,
+    PROJECTS_INDEX_PREFLIGHT_HEADER,
+    PROJECTS_INDEX_IDS_HEADER,
+    PROJECTS_INDEX_COUNT_HEADER,
+    PROJECTS_INDEX_DIGEST_HEADER,
     ISSUE_STATUS_PREFLIGHT_HEADER,
     TRACKERS_PREFLIGHT_HEADER,
     ISSUE_PRIORITIES_PREFLIGHT_HEADER,
@@ -472,6 +482,9 @@ class PythonFrontController:
         project_database: Path | None = None,
         project_owner_mode: bool = False,
         project_owner_token: bytes | None = None,
+        projects_index_database: Path | None = None,
+        projects_index_owner_mode: bool = False,
+        projects_index_owner_token: bytes | None = None,
         issue_database: Path | None = None,
         issue_status_database: Path | None = None,
         issue_status_owner_mode: bool = False,
@@ -552,6 +565,8 @@ class PythonFrontController:
             raise ValueError("Public host is invalid")
         if project_database is not None and not project_database.is_absolute():
             raise ValueError("Project SQLite database path must be absolute")
+        if projects_index_database is not None and not projects_index_database.is_absolute():
+            raise ValueError("Projects index SQLite database path must be absolute")
         if type(project_owner_mode) is not bool:
             raise ValueError("Project owner mode is invalid")
         if project_owner_mode and (
@@ -567,6 +582,21 @@ class PythonFrontController:
                 time.tzset()
             if datetime.now().astimezone().utcoffset() != timedelta(0):
                 raise ValueError("Project owner process timezone must be UTC")
+        if type(projects_index_owner_mode) is not bool:
+            raise ValueError("Projects index owner mode is invalid")
+        if projects_index_owner_mode and (
+            projects_index_database is None
+            or not isinstance(projects_index_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(projects_index_owner_token)
+        ):
+            raise ValueError("Projects index owner configuration is invalid")
+        if projects_index_owner_mode:
+            if os.environ.get("TZ") != "UTC":
+                raise ValueError("Projects index owner process timezone must be UTC")
+            if hasattr(time, "tzset"):
+                time.tzset()
+            if datetime.now().astimezone().utcoffset() != timedelta(0):
+                raise ValueError("Projects index owner process timezone must be UTC")
         if issue_database is not None and not issue_database.is_absolute():
             raise ValueError("Issue SQLite database path must be absolute")
         if issue_status_database is not None and not issue_status_database.is_absolute():
@@ -847,6 +877,7 @@ class PythonFrontController:
         owner_tokens = [
             token for enabled, token in (
                 (project_owner_mode, project_owner_token),
+                (projects_index_owner_mode, projects_index_owner_token),
                 (issue_status_owner_mode, issue_status_owner_token),
                 (trackers_owner_mode, trackers_owner_token),
                 (issue_priorities_owner_mode, issue_priorities_owner_token),
@@ -880,6 +911,11 @@ class PythonFrontController:
                 _sqlite_file(project_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Project owner database is invalid") from exc
+        if projects_index_owner_mode:
+            try:
+                _sqlite_file(projects_index_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Projects index owner database is invalid") from exc
         if issue_status_owner_mode:
             try:
                 _sqlite_file(issue_status_database)
@@ -1007,6 +1043,11 @@ class PythonFrontController:
         self.project_database = project_database
         self.project_owner_mode = project_owner_mode
         self.project_owner_token = project_owner_token if project_owner_mode else None
+        self.projects_index_database = projects_index_database
+        self.projects_index_owner_mode = projects_index_owner_mode
+        self.projects_index_owner_token = (
+            projects_index_owner_token if projects_index_owner_mode else None
+        )
         self.issue_database = issue_database
         self.issue_status_database = issue_status_database
         self.issue_status_owner_mode = issue_status_owner_mode
@@ -1158,6 +1199,7 @@ class PythonFrontController:
             )
         self.project_promotions = 0
         self.project_owned_responses = 0
+        self.projects_index_owned_responses = 0
         self.issue_promotions = 0
         self.issue_status_promotions = 0
         self.issue_status_owned_responses = 0
@@ -1438,6 +1480,21 @@ class PythonFrontController:
                     self.users_detail_owner_token, self.users_detail_database,
                     partial(users_detail_json, user_id=user_id),
                 )
+        if self.projects_index_owner_mode and target == PROJECTS_INDEX_JSON_PATH:
+            if any(
+                name in {
+                    b"authorization", b"proxy-authorization", b"cookie",
+                    b"x-redmine-api-key", b"x-redmine-switch-user",
+                    b"x-auth-request-user", b"x-remote-user", b"forwarded",
+                } or name.startswith(b"x-forwarded-")
+                for name, _ in headers
+            ):
+                return None
+            return OwnedJSONRoute(
+                "projects_index", PROJECTS_INDEX_PREFLIGHT_HEADER,
+                self.projects_index_owner_token, self.projects_index_database,
+                projects_index_json,
+            )
         if self.project_owner_mode:
             match = PROJECT_JSON_PATH.fullmatch(target)
             if match is not None:
@@ -1731,8 +1788,7 @@ class PythonFrontController:
             )
             if owner_route is not None and owner_route.kind in {
                 "versions", "version_detail", "time_entry_detail", "membership_detail",
-                "memberships_index", "queries_index",
-                "users_detail",
+                "memberships_index", "queries_index", "users_detail", "projects_index",
             }:
                 if scope.get("path") != target.decode("ascii"):
                     owner_route = None
@@ -2043,6 +2099,57 @@ class PythonFrontController:
                                         )
                                     else:
                                         render = None
+                                if owner_route.kind == "projects_index":
+                                    def approval_values(header: bytes) -> list[bytes]:
+                                        return [
+                                            value for name, value in response.headers.raw
+                                            if name.lower() == header
+                                        ]
+
+                                    id_headers = approval_values(PROJECTS_INDEX_IDS_HEADER)
+                                    count_headers = approval_values(PROJECTS_INDEX_COUNT_HEADER)
+                                    digests = approval_values(PROJECTS_INDEX_DIGEST_HEADER)
+                                    cache_headers = approval_values(b"cache-control")
+                                    cache_validators = {
+                                        b"etag", b"last-modified", b"expires", b"pragma",
+                                    }
+                                    if (
+                                        len(id_headers) == 1 and len(id_headers[0]) <= 499
+                                        and re.fullmatch(
+                                            rb"(?:0|[1-9][0-9]{0,18}(?:,[1-9][0-9]{0,18}){0,24})",
+                                            id_headers[0],
+                                        )
+                                        and len(count_headers) == 1
+                                        and re.fullmatch(
+                                            rb"(?:0|[1-9]|1[0-9]|2[0-5])", count_headers[0]
+                                        )
+                                        and len(digests) == 1
+                                        and OWNER_APPROVED_DIGEST.fullmatch(digests[0])
+                                        and cache_headers == [b"no-cache"]
+                                        and not any(
+                                            name.lower() in cache_validators
+                                            for name, _ in response.headers.raw
+                                        )
+                                    ):
+                                        ids = (
+                                            () if id_headers[0] == b"0"
+                                            else tuple(int(value) for value in id_headers[0].split(b","))
+                                        )
+                                        count = int(count_headers[0])
+                                        if (
+                                            count == len(ids)
+                                            and len(set(ids)) == len(ids)
+                                            and all(value <= 2**63 - 1 for value in ids)
+                                        ):
+                                            render = partial(
+                                                render, expected_ids=ids,
+                                                expected_count=count,
+                                                expected_digest=digests[0].decode("ascii"),
+                                            )
+                                        else:
+                                            render = None
+                                    else:
+                                        render = None
                                 if owner_route.kind == "document_detail":
                                     bound_ids = []
                                     for header in (
@@ -2275,6 +2382,7 @@ class PythonFrontController:
                                         MembershipsIndexRouteUnavailable,
                                         QueriesIndexRouteUnavailable,
                                         UsersDetailRouteUnavailable,
+                                        ProjectsIndexRouteUnavailable,
                                         TimeoutError,
                                     ):
                                         pass
@@ -2283,11 +2391,11 @@ class PythonFrontController:
                                         response_headers, len(rendered),
                                         etag=(
                                             b'W/"' + hashlib.sha256(rendered).hexdigest()[:32].encode("ascii") + b'"'
-                                            if owner_route.kind in {"queries_index", "users_detail"} else None
+                                            if owner_route.kind in {"queries_index", "users_detail", "projects_index"} else None
                                         ),
                                         cache_control=(
                                             b"max-age=0, private, must-revalidate"
-                                            if owner_route.kind == "users_detail" else b"no-store"
+                                            if owner_route.kind in {"users_detail", "projects_index"} else b"no-store"
                                         ),
                                     )
                                     if rendered is not None
@@ -2339,6 +2447,8 @@ class PythonFrontController:
                                         self.queries_index_owned_responses += 1
                                     elif owner_route.kind == "users_detail":
                                         self.users_detail_owned_responses += 1
+                                    elif owner_route.kind == "projects_index":
+                                        self.projects_index_owned_responses += 1
                                     elif owner_route.kind == "groups":
                                         self.groups_owned_responses += 1
                                     elif owner_route.kind == "group_detail":
@@ -2878,6 +2988,14 @@ def main() -> None:
     if project_owner_mode not in {"0", "1"}:
         raise ValueError("Project owner mode is invalid")
     project_owner_token = os.environ.get("REDMINE_PYTHON_FRONT_PROJECT_OWNER_TOKEN")
+    projects_index_owner_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_PROJECTS_INDEX_OWNER", "0"
+    )
+    if projects_index_owner_mode not in {"0", "1"}:
+        raise ValueError("Projects index owner mode is invalid")
+    projects_index_owner_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_PROJECTS_INDEX_OWNER_TOKEN"
+    )
     trackers_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_TRACKERS_OWNER", "0")
     if trackers_owner_mode not in {"0", "1"}:
         raise ValueError("Trackers owner mode is invalid")
@@ -3040,6 +3158,17 @@ def main() -> None:
         project_owner_token=(
             project_owner_token.encode("ascii")
             if project_owner_mode == "1" and project_owner_token
+            else None
+        ),
+        projects_index_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_PROJECTS_INDEX_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_PROJECTS_INDEX_SQLITE_DB")
+            else None
+        ),
+        projects_index_owner_mode=projects_index_owner_mode == "1",
+        projects_index_owner_token=(
+            projects_index_owner_token.encode("ascii")
+            if projects_index_owner_mode == "1" and projects_index_owner_token
             else None
         ),
         issue_database=(

@@ -35,6 +35,10 @@ from python_front_controller import (
     USERS_DETAIL_USER_ID_HEADER,
     USERS_DETAIL_ANONYMOUS_ID_HEADER,
     USERS_DETAIL_DIGEST_HEADER,
+    PROJECTS_INDEX_PREFLIGHT_HEADER,
+    PROJECTS_INDEX_IDS_HEADER,
+    PROJECTS_INDEX_COUNT_HEADER,
+    PROJECTS_INDEX_DIGEST_HEADER,
     PROJECT_PREFLIGHT_HEADER,
     DOCUMENTS_PREFLIGHT_HEADER,
     DOCUMENT_DETAIL_PREFLIGHT_HEADER,
@@ -4394,6 +4398,210 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(1, len(self.backend.requests))
             self.assertNotIn(USERS_DETAIL_PREFLIGHT_HEADER,
                              [name for name, _ in self.backend.requests[0]["headers"]])
+
+    async def test_projects_index_owner_order_headers_and_fallbacks(self):
+        database = Path(self.directory.name) / "projects-index.sqlite3"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        token = b"synthetic-projects-index-owner-token-2026"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            projects_index_database=database, projects_index_owner_mode=True,
+            projects_index_owner_token=token,
+        )
+        digest = b"a" * 64
+        approval = [
+            (b"cache-control", b"no-cache"),
+            (PROJECTS_INDEX_PREFLIGHT_HEADER, b"approved"),
+            (PROJECTS_INDEX_IDS_HEADER, b"11,7"),
+            (PROJECTS_INDEX_COUNT_HEADER, b"2"),
+            (PROJECTS_INDEX_DIGEST_HEADER, digest),
+        ]
+        fallback = (200, [(b"content-type", b"application/json")],
+                    [b'{"projects":[]}'])
+        self.backend.scripted_responses = [(204, approval, [b""])]
+        owned_body = b'{"projects":[{"id":11},{"id":7}]}'
+        with patch("python_front_controller.projects_index_json", return_value=owned_body) as render:
+            output = await self.request(
+                front=front, method="GET", path=b"/projects.json", query=b"",
+                chunks=[b""], headers=[(b"host", b"redmine.example.test"),
+                                        (PROJECTS_INDEX_PREFLIGHT_HEADER, b"forged")],
+            )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(owned_body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"),
+                      output[0]["headers"])
+        self.assertIn((b"etag", b'W/"' + hashlib.sha256(owned_body).hexdigest()[:32].encode() + b'"'),
+                      output[0]["headers"])
+        self.assertEqual(1, front.projects_index_owned_responses)
+        self.assertIn((PROJECTS_INDEX_PREFLIGHT_HEADER, token),
+                      self.backend.requests[0]["headers"])
+        render.assert_called_once_with(
+            database, expected_ids=(11, 7), expected_count=2,
+            expected_digest=digest.decode(),
+        )
+        for header in (PROJECTS_INDEX_PREFLIGHT_HEADER, PROJECTS_INDEX_IDS_HEADER,
+                       PROJECTS_INDEX_COUNT_HEADER, PROJECTS_INDEX_DIGEST_HEADER):
+            self.assertNotIn(header, [name for name, _ in output[0]["headers"]])
+
+        bad_approvals = (
+            [(name, value) for name, value in approval
+             if name != PROJECTS_INDEX_IDS_HEADER],
+            [(name, value) for name, value in approval
+             if name != PROJECTS_INDEX_COUNT_HEADER],
+            [(name, b"" if name == PROJECTS_INDEX_IDS_HEADER else value)
+             for name, value in approval],
+            [(name, b"00" if name == PROJECTS_INDEX_IDS_HEADER else value)
+             for name, value in approval],
+            [(name, b"11, 7" if name == PROJECTS_INDEX_IDS_HEADER else value)
+             for name, value in approval],
+            [(name, b"11,11" if name == PROJECTS_INDEX_IDS_HEADER else value)
+             for name, value in approval],
+            [(name, b"011,7" if name == PROJECTS_INDEX_IDS_HEADER else value)
+             for name, value in approval],
+            [(name, b"0,7" if name == PROJECTS_INDEX_IDS_HEADER else value)
+             for name, value in approval],
+            [(name, b"9223372036854775808,7" if name == PROJECTS_INDEX_IDS_HEADER else value)
+             for name, value in approval],
+            [(name, b"1," * 250 if name == PROJECTS_INDEX_IDS_HEADER else value)
+             for name, value in approval],
+            [(name, b"1" if name == PROJECTS_INDEX_COUNT_HEADER else value)
+             for name, value in approval],
+            [(name, b"02" if name == PROJECTS_INDEX_COUNT_HEADER else value)
+             for name, value in approval],
+            [(name, b"26" if name == PROJECTS_INDEX_COUNT_HEADER else value)
+             for name, value in approval],
+            [(name, b"private" if name == b"cache-control" else value)
+             for name, value in approval],
+            [*approval, (PROJECTS_INDEX_IDS_HEADER, b"11,7")],
+            [*approval, (PROJECTS_INDEX_COUNT_HEADER, b"2")],
+            [*approval, (b"etag", b'W/"synthetic"')],
+            [*approval, (b"last-modified", b"Tue, 01 Jan 2030 00:00:00 GMT")],
+        )
+        for bad in bad_approvals:
+            with self.subTest(bad=bad):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [(204, bad, [b""]), fallback]
+                output = await self.request(
+                    front=front, method="GET", path=b"/projects.json", query=b"",
+                    chunks=[b""],
+                )
+                self.assertEqual(2, len(self.backend.requests))
+                self.assertEqual(fallback[2][0], b"".join(
+                    item.get("body", b"") for item in output[1:]))
+
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [fallback]
+        await self.request(
+            front=front, method="GET", path=b"/projects.json", query=b"",
+            chunks=[b""],
+        )
+        self.assertEqual(1, len(self.backend.requests))
+
+        for method, path, query, headers in (
+            ("POST", b"/projects.json", b"", []),
+            ("GET", b"/projects.json", b"limit=1", []),
+            ("GET", b"/projects.json", b"", [(b"authorization", b"Bearer synthetic")]),
+            ("GET", b"/projects.json", b"", [(b"cookie", b"session=synthetic")]),
+            ("GET", b"/projects.json", b"", [(b"x-forwarded-user", b"synthetic")]),
+            ("GET", b"/projects.json", b"", [(b"forwarded", b"for=192.0.2.1;user=synthetic")]),
+            ("GET", b"/projects.json", b"", [(b"if-none-match", b"old")]),
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [fallback]
+            await self.request(
+                front=front, method=method, path=path, query=query, chunks=[b""],
+                headers=[(b"host", b"redmine.example.test"), *headers],
+            )
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertNotIn(PROJECTS_INDEX_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[0]["headers"]])
+
+    async def test_user_detail_and_projects_index_owners_share_front_safely(self):
+        databases = {}
+        for kind in ("users", "projects"):
+            path = Path(self.directory.name) / f"combined-{kind}.sqlite3"
+            with closing(sqlite3.connect(path)) as connection, connection:
+                connection.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+            databases[kind] = path
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        user_token = b"synthetic-users-detail-owner-token-for-tests"
+        project_token = b"synthetic-projects-index-owner-token-2026"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            users_detail_database=databases["users"], users_detail_owner_mode=True,
+            users_detail_owner_token=user_token,
+            projects_index_database=databases["projects"],
+            projects_index_owner_mode=True, projects_index_owner_token=project_token,
+        )
+        digest = b"a" * 64
+        self.backend.scripted_responses = [
+            (204, [(b"cache-control", b"no-cache"),
+                   (USERS_DETAIL_PREFLIGHT_HEADER, b"approved"),
+                   (USERS_DETAIL_USER_ID_HEADER, b"11"),
+                   (USERS_DETAIL_ANONYMOUS_ID_HEADER, b"7"),
+                   (USERS_DETAIL_DIGEST_HEADER, digest)], [b""]),
+            (204, [(b"cache-control", b"no-cache"),
+                   (PROJECTS_INDEX_PREFLIGHT_HEADER, b"approved"),
+                   (PROJECTS_INDEX_IDS_HEADER, b"11"),
+                   (PROJECTS_INDEX_COUNT_HEADER, b"1"),
+                   (PROJECTS_INDEX_DIGEST_HEADER, digest)], [b""]),
+        ]
+        with patch("python_front_controller.users_detail_json", return_value=b'{"user":{}}') as user_render, \
+             patch("python_front_controller.projects_index_json", return_value=b'{"projects":[]}') as project_render:
+            user_output = await self.request(
+                front=front, method="GET", path=b"/users/11.json", query=b"", chunks=[b""],
+            )
+            project_output = await self.request(
+                front=front, method="GET", path=b"/projects.json", query=b"", chunks=[b""],
+            )
+        user_render.assert_called_once_with(
+            databases["users"], user_id=11, expected_anonymous_id=7,
+            expected_digest=digest.decode(),
+        )
+        project_render.assert_called_once_with(
+            databases["projects"], expected_ids=(11,), expected_count=1,
+            expected_digest=digest.decode(),
+        )
+        self.assertEqual((1, 1), (front.users_detail_owned_responses,
+                                  front.projects_index_owned_responses))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertIn((USERS_DETAIL_PREFLIGHT_HEADER, user_token), self.backend.requests[0]["headers"])
+        self.assertIn((PROJECTS_INDEX_PREFLIGHT_HEADER, project_token), self.backend.requests[1]["headers"])
+        for output, body in ((user_output, b'{"user":{}}'),
+                             (project_output, b'{"projects":[]}')):
+            self.assertEqual(200, output[0]["status"])
+            self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+            self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"),
+                          output[0]["headers"])
+            self.assertIn((b"etag", b'W/"' + hashlib.sha256(body).hexdigest()[:32].encode() + b'"'),
+                          output[0]["headers"])
+            for name in (USERS_DETAIL_PREFLIGHT_HEADER, PROJECTS_INDEX_PREFLIGHT_HEADER,
+                         USERS_DETAIL_DIGEST_HEADER, PROJECTS_INDEX_DIGEST_HEADER):
+                self.assertNotIn(name, [header for header, _ in output[0]["headers"]])
 
     def prepare_groups_route(self):
         database_path = Path(self.directory.name) / "groups.sqlite3"
