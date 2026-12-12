@@ -39,6 +39,11 @@ from python_front_controller import (
     PROJECTS_INDEX_IDS_HEADER,
     PROJECTS_INDEX_COUNT_HEADER,
     PROJECTS_INDEX_DIGEST_HEADER,
+    CUSTOM_FIELDS_INDEX_PREFLIGHT_HEADER,
+    CUSTOM_FIELDS_INDEX_ADMIN_ID_HEADER,
+    CUSTOM_FIELDS_INDEX_IDS_HEADER,
+    CUSTOM_FIELDS_INDEX_COUNT_HEADER,
+    CUSTOM_FIELDS_INDEX_DIGEST_HEADER,
     WIKI_INDEX_PREFLIGHT_HEADER,
     WIKI_INDEX_PROJECT_ID_HEADER,
     WIKI_INDEX_WIKI_ID_HEADER,
@@ -170,6 +175,7 @@ from python_memberships_index_route import (
     memberships_index_json,
 )
 from python_queries_index_route import _digest as _queries_index_digest, queries_index_json
+from python_custom_fields_route import CustomFieldsRouteUnavailable
 from python_trackers_route import CORE_FIELDS, trackers_json, trackers_json_with_oracle
 
 
@@ -4818,6 +4824,216 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 wiki_index_owner_token=token,
                 users_detail_database=database, users_detail_owner_mode=True,
                 users_detail_owner_token=token,
+            )
+
+    async def test_custom_fields_index_owner_approval_and_fallback(self):
+        database = Path(self.directory.name) / "custom-fields-index.sqlite3"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        token = b"synthetic-custom-fields-index-owner-token-for-tests"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            custom_fields_index_database=database,
+            custom_fields_index_owner_mode=True,
+            custom_fields_index_owner_token=token,
+        )
+        digest = b"a" * 64
+        approval = [
+            (b"cache-control", b"no-cache"),
+            (CUSTOM_FIELDS_INDEX_PREFLIGHT_HEADER, b"approved"),
+            (CUSTOM_FIELDS_INDEX_ADMIN_ID_HEADER, b"1"),
+            (CUSTOM_FIELDS_INDEX_IDS_HEADER, b"2,3"),
+            (CUSTOM_FIELDS_INDEX_COUNT_HEADER, b"2"),
+            (CUSTOM_FIELDS_INDEX_DIGEST_HEADER, digest),
+        ]
+        fallback = (200, [(b"content-type", b"application/json; charset=utf-8")],
+                    [b'{"custom_fields":[]}'])
+        owned_body = b'{"custom_fields":[{"id":2},{"id":3}]}'
+        headers = [(b"host", b"redmine.example.test"),
+                   (b"x-redmine-api-key", b"synthetic-api-key"),
+                   (CUSTOM_FIELDS_INDEX_PREFLIGHT_HEADER, b"forged")]
+        self.backend.scripted_responses = [(204, approval, [b""])]
+        with patch("python_front_controller.custom_fields_index_json", return_value=owned_body) as render:
+            output = await self.request(
+                front=front, method="GET", path=b"/custom_fields.json", query=b"",
+                chunks=[b""], headers=headers,
+            )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(owned_body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.custom_fields_index_owned_responses)
+        self.assertIn((CUSTOM_FIELDS_INDEX_PREFLIGHT_HEADER, token),
+                      self.backend.requests[0]["headers"])
+        self.assertIn((b"x-redmine-api-key", b"synthetic-api-key"),
+                      self.backend.requests[0]["headers"])
+        render.assert_called_once_with(
+            database, expected_admin_id=1, expected_ids=(2, 3),
+            expected_count=2, expected_digest=digest.decode(),
+        )
+        self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"),
+                      output[0]["headers"])
+        self.assertIn((b"etag", b'W/"' + hashlib.sha256(owned_body).hexdigest()[:32].encode() + b'"'),
+                      output[0]["headers"])
+        self.assertIn((b"content-length", str(len(owned_body)).encode()),
+                      output[0]["headers"])
+        self.assertIn((b"content-type", b"application/json; charset=utf-8"),
+                      output[0]["headers"])
+        for name, _ in approval[1:]:
+            self.assertNotIn(name, [header for header, _ in output[0]["headers"]])
+
+        for ids, count in ((b"", b"0"), (b",".join(str(i).encode() for i in range(1, 26)), b"25")):
+            self.backend.requests.clear()
+            changed = [(name, ids if name == CUSTOM_FIELDS_INDEX_IDS_HEADER else
+                        count if name == CUSTOM_FIELDS_INDEX_COUNT_HEADER else value)
+                       for name, value in approval]
+            self.backend.scripted_responses = [(204, changed, [b""])]
+            with patch("python_front_controller.custom_fields_index_json", return_value=owned_body) as render:
+                output = await self.request(
+                    front=front, method="GET", path=b"/custom_fields.json", query=b"",
+                    chunks=[b""], headers=headers,
+                )
+            self.assertEqual(200, output[0]["status"])
+            render.assert_called_once_with(
+                database, expected_admin_id=1,
+                expected_ids=tuple(int(value) for value in ids.split(b",")) if ids else (),
+                expected_count=int(count), expected_digest=digest.decode(),
+            )
+
+        malformed = (
+            [*approval, (CUSTOM_FIELDS_INDEX_ADMIN_ID_HEADER, b"1")],
+            [*approval, (CUSTOM_FIELDS_INDEX_IDS_HEADER, b"2,3")],
+            [(name, b"0" if name == CUSTOM_FIELDS_INDEX_ADMIN_ID_HEADER else value)
+             for name, value in approval],
+            [(name, b"02,3" if name == CUSTOM_FIELDS_INDEX_IDS_HEADER else value)
+             for name, value in approval],
+            [(name, b"2,2" if name == CUSTOM_FIELDS_INDEX_IDS_HEADER else value)
+             for name, value in approval],
+            [(name, b",".join(str(i).encode() for i in range(1, 27))
+              if name == CUSTOM_FIELDS_INDEX_IDS_HEADER else value)
+             for name, value in approval],
+            [(name, b"3" if name == CUSTOM_FIELDS_INDEX_COUNT_HEADER else value)
+             for name, value in approval],
+            [(name, b"A" * 64 if name == CUSTOM_FIELDS_INDEX_DIGEST_HEADER else value)
+             for name, value in approval],
+            [(name, b"private" if name == b"cache-control" else value)
+             for name, value in approval],
+            [*approval, (b"etag", b'W/"old"')],
+            [*approval, (b"last-modified", b"Mon, 01 Jan 2024 00:00:00 GMT")],
+        )
+        for changed in malformed:
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(204, changed, [b""]), fallback]
+            output = await self.request(
+                front=front, method="GET", path=b"/custom_fields.json", query=b"",
+                chunks=[b""], headers=headers,
+            )
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(fallback[2][0], b"".join(
+                item.get("body", b"") for item in output[1:]))
+            self.assertNotIn(CUSTOM_FIELDS_INDEX_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[1]["headers"]])
+
+        with patch("python_front_controller.custom_fields_index_json",
+                   side_effect=CustomFieldsRouteUnavailable("changed")):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(204, approval, [b""]), fallback]
+            output = await self.request(
+                front=front, method="GET", path=b"/custom_fields.json", query=b"",
+                chunks=[b""], headers=headers,
+            )
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(fallback[2][0], b"".join(
+            item.get("body", b"") for item in output[1:]))
+
+    async def test_custom_fields_index_owner_request_guards(self):
+        database = Path(self.directory.name) / "custom-fields-index.sqlite3"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        token = b"synthetic-custom-fields-index-owner-token-for-tests"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            custom_fields_index_database=database,
+            custom_fields_index_owner_mode=True,
+            custom_fields_index_owner_token=token,
+        )
+        base_headers = [(b"host", b"redmine.example.test"),
+                        (b"x-redmine-api-key", b"synthetic-api-key")]
+        fallback = (200, [(b"content-type", b"application/json")],
+                    [b'{"custom_fields":[]}'])
+        cases = [
+            ("GET", b"/custom_fields.json", b"", [b""], None, None),
+        ]
+        for extra in (
+            [(b"x-redmine-api-key", b"second")],
+            [(b"authorization", b"Bearer synthetic")],
+            [(b"proxy-authorization", b"Basic synthetic")],
+            [(b"cookie", b"session=synthetic")],
+            [(b"x-redmine-switch-user", b"2")],
+            [(b"x-auth-request-user", b"other")],
+            [(b"x-remote-user", b"other")],
+            [(b"remote-user", b"other")],
+            [(b"x-real-ip", b"203.0.113.10")],
+            [(b"x-original-url", b"/other.json")],
+            [(b"x-rewrite-url", b"/other.json")],
+            [(b"forwarded", b"for=synthetic")],
+            [(b"x-forwarded-user", b"other")],
+            [(b"if-none-match", b'"old"')],
+            [(b"range", b"bytes=0-1")],
+            [(b"x-redmine-nometa", b"1")],
+        ):
+            cases.append(("GET", b"/custom_fields.json", b"", [b""], extra, None))
+        cases.extend((
+            ("POST", b"/custom_fields.json", b"", [b""], [], None),
+            ("GET", b"/custom_fields.json", b"page=1", [b""], [], None),
+            ("GET", b"/custom_fields.json", b"", [b"body"], [], None),
+            ("GET", b"/custom_fields%2ejson", b"", [b""], [], None),
+            ("GET", b"/custom_fields.json", b"", [b""], [], "/custom_fields_alias.json"),
+        ))
+        for method, path, query, chunks, extra, decoded_path in cases:
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [fallback]
+            headers = base_headers if extra is None else [*base_headers, *extra]
+            if extra is None:
+                headers = [(b"host", b"redmine.example.test")]
+            await self.request(front=front, method=method, path=path, query=query,
+                               chunks=chunks, headers=headers, decoded_path=decoded_path)
+            self.assertEqual(1, len(self.backend.requests), (method, path, query, extra))
+            self.assertNotIn(CUSTOM_FIELDS_INDEX_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[0]["headers"]],
+                             (method, path, query, extra, decoded_path))
+        self.assertEqual(0, front.custom_fields_index_owned_responses)
+
+        with self.assertRaisesRegex(ValueError, "tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                projects_index_database=database, projects_index_owner_mode=True,
+                projects_index_owner_token=token,
+                custom_fields_index_database=database,
+                custom_fields_index_owner_mode=True,
+                custom_fields_index_owner_token=token,
             )
 
     async def test_private_wiki_index_owner_approval_fallback_and_mode_dispatch(self):
