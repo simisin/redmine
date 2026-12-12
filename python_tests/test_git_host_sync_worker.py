@@ -462,6 +462,55 @@ class GitHostSyncWorkerTest(unittest.TestCase):
                     with self.assertRaisesRegex(worker.SyncError, "bridge_failed"):
                         bridge.call("target", 3, 2, 7)
 
+    def test_next_bridge_requires_exact_empty_or_target_schema(self):
+        payload = {
+            "status": "ready", "connection_id": 3, "repository_id": 2,
+            "delivery_id": 7, "provider": "github", "ref": "refs/heads/main",
+            "before": None, "after": "b" * 40, "checkpoint_ref": "refs/heads/main",
+            "checkpoint_sha": "c" * 40, "identity": "a" * 64,
+            "observed_at": "2026-12-12T00:00:00Z", "authoritative": False,
+        }
+        bridge = worker.Bridge()
+        for response in ({"status": "empty"}, {**payload, "already_imported": False},
+                         {**payload, "already_imported": True}):
+            with self.subTest(response=response["status"]):
+                with mock.patch.object(worker, "run_bounded", return_value=(0, json.dumps(response).encode() + b"\n")) as run:
+                    self.assertEqual(response, bridge.call("next", 3, 2))
+                    self.assertEqual(["next", "3", "2"], run.call_args.args[0][-3:])
+        for response in ({"status": "empty", "extra": 1}, payload,
+                         {**payload, "already_imported": 1},
+                         {**payload, "already_imported": False, "extra": 1},
+                         {**payload, "already_imported": False, "delivery_id": True},
+                         {**payload, "already_imported": False, "repository_id": 4}):
+            with self.subTest(response=response):
+                with mock.patch.object(worker, "run_bounded", return_value=(0, json.dumps(response).encode() + b"\n")):
+                    with self.assertRaisesRegex(worker.SyncError, "bridge_failed"):
+                        bridge.call("next", 3, 2)
+        for bad in (0, True, "3", worker.MAX_ID + 1):
+            with self.subTest(bad=bad), self.assertRaisesRegex(worker.SyncError, "bridge_failed"):
+                bridge.call("next", bad, 2)
+
+    def test_targeted_worker_refuses_changed_expected_target_before_import(self):
+        payload = {
+            "status": "ready", "connection_id": 3, "repository_id": 2,
+            "delivery_id": 7, "provider": "github", "ref": "refs/heads/main",
+            "before": None, "after": "b" * 40, "checkpoint_ref": "refs/heads/main",
+            "checkpoint_sha": "c" * 40, "identity": "a" * 64,
+            "observed_at": "2026-12-12T00:00:00Z", "authoritative": False,
+        }
+
+        class BridgeStub:
+            def call(self, command, *ids):
+                self.test_case.assertEqual(("target", 3, 2, 7), (command, *ids))
+                return payload
+
+        bridge = BridgeStub()
+        bridge.test_case = self
+        instance = worker.Worker({}, object(), bridge, object())
+        with mock.patch.object(instance, "_pending", side_effect=AssertionError("import called")):
+            with self.assertRaisesRegex(worker.SyncError, "target_changed"):
+                instance.run_target(3, 2, 7, expected_target={**payload, "after": "d" * 40})
+
     def test_targeted_worker_processes_only_selected_delivery_for_each_provider(self):
         mirror, _, previous, current = self.make_mirror()
 
