@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import ipaddress
 import os
 import re
@@ -104,6 +105,7 @@ from python_memberships_index_route import (
     MembershipsIndexRouteUnavailable,
     memberships_index_json,
 )
+from python_queries_index_route import QueriesIndexRouteUnavailable, queries_index_json
 from python_trackers_route import (
     MAX_TRACKERS_JSON_BYTES,
     TrackersRouteUnavailable,
@@ -179,6 +181,11 @@ MEMBERSHIPS_INDEX_PREFLIGHT_HEADER = b"x-redmine-python-memberships-index-prefli
 MEMBERSHIPS_INDEX_PROJECT_ID_HEADER = b"x-redmine-python-memberships-index-project-id"
 MEMBERSHIPS_INDEX_ADMIN_ID_HEADER = b"x-redmine-python-memberships-index-admin-id"
 MEMBERSHIPS_INDEX_DIGEST_HEADER = b"x-redmine-python-memberships-index-digest"
+QUERIES_INDEX_JSON_PATH = b"/queries.json"
+QUERIES_INDEX_PREFLIGHT_HEADER = b"x-redmine-python-queries-index-preflight"
+QUERIES_INDEX_ANONYMOUS_ID_HEADER = b"x-redmine-python-queries-index-anonymous-id"
+QUERIES_INDEX_COUNT_HEADER = b"x-redmine-python-queries-index-count"
+QUERIES_INDEX_DIGEST_HEADER = b"x-redmine-python-queries-index-digest"
 GROUPS_JSON_PATH = b"/groups.json"
 GROUPS_PREFLIGHT_HEADER = b"x-redmine-python-groups-preflight"
 GROUP_DETAIL_JSON_PATH = re.compile(rb"\A/groups/([1-9][0-9]{0,18})\.json\Z")
@@ -259,6 +266,10 @@ OWNER_PREFLIGHT_HEADERS = {
     MEMBERSHIPS_INDEX_PROJECT_ID_HEADER,
     MEMBERSHIPS_INDEX_ADMIN_ID_HEADER,
     MEMBERSHIPS_INDEX_DIGEST_HEADER,
+    QUERIES_INDEX_PREFLIGHT_HEADER,
+    QUERIES_INDEX_ANONYMOUS_ID_HEADER,
+    QUERIES_INDEX_COUNT_HEADER,
+    QUERIES_INDEX_DIGEST_HEADER,
     GROUPS_PREFLIGHT_HEADER,
     GROUP_DETAIL_PREFLIGHT_HEADER,
     DOCUMENTS_PREFLIGHT_HEADER,
@@ -494,6 +505,9 @@ class PythonFrontController:
         memberships_index_database: Path | None = None,
         memberships_index_owner_mode: bool = False,
         memberships_index_owner_token: bytes | None = None,
+        queries_index_database: Path | None = None,
+        queries_index_owner_mode: bool = False,
+        queries_index_owner_token: bytes | None = None,
         groups_database: Path | None = None,
         groups_owner_mode: bool = False,
         groups_owner_token: bytes | None = None,
@@ -702,6 +716,21 @@ class PythonFrontController:
                 time.tzset()
             if datetime.now().astimezone().utcoffset() != timedelta(0):
                 raise ValueError("Membership index owner process timezone must be UTC")
+        if type(queries_index_owner_mode) is not bool:
+            raise ValueError("Query index owner mode is invalid")
+        if queries_index_owner_mode and (
+            queries_index_database is None
+            or not isinstance(queries_index_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(queries_index_owner_token)
+        ):
+            raise ValueError("Query index owner configuration is invalid")
+        if queries_index_owner_mode:
+            if os.environ.get("TZ") != "UTC":
+                raise ValueError("Query index owner process timezone must be UTC")
+            if hasattr(time, "tzset"):
+                time.tzset()
+            if datetime.now().astimezone().utcoffset() != timedelta(0):
+                raise ValueError("Query index owner process timezone must be UTC")
         if type(groups_owner_mode) is not bool:
             raise ValueError("Groups owner mode is invalid")
         if groups_owner_mode and (
@@ -804,6 +833,7 @@ class PythonFrontController:
                 (time_entry_detail_owner_mode, time_entry_detail_owner_token),
                 (membership_detail_owner_mode, membership_detail_owner_token),
                 (memberships_index_owner_mode, memberships_index_owner_token),
+                (queries_index_owner_mode, queries_index_owner_token),
                 (groups_owner_mode, groups_owner_token),
                 (group_detail_owner_mode, group_detail_owner_token),
                 (documents_owner_mode, documents_owner_token),
@@ -891,6 +921,11 @@ class PythonFrontController:
                 _sqlite_file(memberships_index_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Membership index owner database is invalid") from exc
+        if queries_index_owner_mode:
+            try:
+                _sqlite_file(queries_index_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Query index owner database is invalid") from exc
         if groups_owner_mode:
             try:
                 _sqlite_file(groups_database)
@@ -1001,6 +1036,11 @@ class PythonFrontController:
         self.memberships_index_owner_token = (
             memberships_index_owner_token if memberships_index_owner_mode else None
         )
+        self.queries_index_database = queries_index_database
+        self.queries_index_owner_mode = queries_index_owner_mode
+        self.queries_index_owner_token = (
+            queries_index_owner_token if queries_index_owner_mode else None
+        )
         self.groups_database = groups_database
         self.groups_owner_mode = groups_owner_mode
         self.groups_owner_token = groups_owner_token if groups_owner_mode else None
@@ -1072,6 +1112,11 @@ class PythonFrontController:
                 "groups", GROUPS_PREFLIGHT_HEADER,
                 groups_owner_token, groups_database, groups_json,
             )
+        if queries_index_owner_mode:
+            self._owned_json_routes[QUERIES_INDEX_JSON_PATH] = OwnedJSONRoute(
+                "queries_index", QUERIES_INDEX_PREFLIGHT_HEADER,
+                queries_index_owner_token, queries_index_database, queries_index_json,
+            )
         self.project_promotions = 0
         self.project_owned_responses = 0
         self.issue_promotions = 0
@@ -1094,6 +1139,7 @@ class PythonFrontController:
         self.time_entry_detail_owned_responses = 0
         self.membership_detail_owned_responses = 0
         self.memberships_index_owned_responses = 0
+        self.queries_index_owned_responses = 0
         self.groups_promotions = 0
         self.groups_owned_responses = 0
         self.group_detail_owned_responses = 0
@@ -1326,6 +1372,12 @@ class PythonFrontController:
             return None
         route = self._owned_json_routes.get(target)
         if route is not None:
+            if route.kind == "queries_index" and any(
+                name in {b"authorization", b"x-redmine-api-key", b"x-redmine-switch-user",
+                         b"cookie", b"x-redmine-nometa"}
+                for name, _ in headers
+            ):
+                return None
             return route
         if any(name == b"x-redmine-nometa" for name, _ in headers):
             return None
@@ -1505,7 +1557,8 @@ class PythonFrontController:
         return None
 
     def _owned_json_headers(
-        self, headers: list[tuple[bytes, bytes]], body_size: int
+        self, headers: list[tuple[bytes, bytes]], body_size: int,
+        *, etag: bytes | None = None,
     ) -> list[tuple[bytes, bytes]] | None:
         if body_size > self.limits.response_bytes:
             return None
@@ -1522,6 +1575,8 @@ class PythonFrontController:
                 (b"cache-control", b"no-store"),
             ]
         )
+        if etag is not None:
+            result.append((b"etag", etag))
         if (
             len(result) > self.limits.header_count
             or sum(len(name) + len(value) for name, value in result)
@@ -1619,7 +1674,7 @@ class PythonFrontController:
             )
             if owner_route is not None and owner_route.kind in {
                 "versions", "version_detail", "time_entry_detail", "membership_detail",
-                "memberships_index",
+                "memberships_index", "queries_index",
             }:
                 if scope.get("path") != target.decode("ascii"):
                     owner_route = None
@@ -1857,6 +1912,37 @@ class PythonFrontController:
                                         )
                                     else:
                                         render = None
+                                if owner_route.kind == "queries_index":
+                                    anonymous_ids = [
+                                        value for name, value in response.headers.raw
+                                        if name.lower() == QUERIES_INDEX_ANONYMOUS_ID_HEADER
+                                    ]
+                                    counts = [
+                                        value for name, value in response.headers.raw
+                                        if name.lower() == QUERIES_INDEX_COUNT_HEADER
+                                    ]
+                                    digests = [
+                                        value for name, value in response.headers.raw
+                                        if name.lower() == QUERIES_INDEX_DIGEST_HEADER
+                                    ]
+                                    if (
+                                        len(anonymous_ids) == 1
+                                        and OWNER_APPROVED_ID.fullmatch(anonymous_ids[0])
+                                        and int(anonymous_ids[0]) <= 2**63 - 1
+                                        and len(counts) == 1
+                                        and re.fullmatch(rb"(?:0|[1-9][0-9]?)", counts[0])
+                                        and int(counts[0]) <= 25
+                                        and len(digests) == 1
+                                        and OWNER_APPROVED_DIGEST.fullmatch(digests[0])
+                                    ):
+                                        render = partial(
+                                            render,
+                                            expected_anonymous_id=int(anonymous_ids[0]),
+                                            expected_count=int(counts[0]),
+                                            expected_digest=digests[0].decode("ascii"),
+                                        )
+                                    else:
+                                        render = None
                                 if owner_route.kind == "document_detail":
                                     bound_ids = []
                                     for header in (
@@ -2087,12 +2173,17 @@ class PythonFrontController:
                                         TimeEntryDetailRouteUnavailable,
                                         MembershipDetailRouteUnavailable,
                                         MembershipsIndexRouteUnavailable,
+                                        QueriesIndexRouteUnavailable,
                                         TimeoutError,
                                     ):
                                         pass
                                 owned_headers = (
                                     self._owned_json_headers(
-                                        response_headers, len(rendered)
+                                        response_headers, len(rendered),
+                                        etag=(
+                                            b'W/"' + hashlib.sha256(rendered).hexdigest()[:32].encode("ascii") + b'"'
+                                            if owner_route.kind == "queries_index" else None
+                                        ),
                                     )
                                     if rendered is not None
                                     else None
@@ -2139,6 +2230,8 @@ class PythonFrontController:
                                         self.membership_detail_owned_responses += 1
                                     elif owner_route.kind == "memberships_index":
                                         self.memberships_index_owned_responses += 1
+                                    elif owner_route.kind == "queries_index":
+                                        self.queries_index_owned_responses += 1
                                     elif owner_route.kind == "groups":
                                         self.groups_owned_responses += 1
                                     elif owner_route.kind == "group_detail":
@@ -2762,6 +2855,14 @@ def main() -> None:
     memberships_index_owner_token = os.environ.get(
         "REDMINE_PYTHON_FRONT_MEMBERSHIPS_INDEX_OWNER_TOKEN"
     )
+    queries_index_owner_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_QUERIES_INDEX_OWNER", "0"
+    )
+    if queries_index_owner_mode not in {"0", "1"}:
+        raise ValueError("Query index owner mode is invalid")
+    queries_index_owner_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_QUERIES_INDEX_OWNER_TOKEN"
+    )
     groups_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_GROUPS_OWNER", "0")
     if groups_owner_mode not in {"0", "1"}:
         raise ValueError("Groups owner mode is invalid")
@@ -2981,6 +3082,17 @@ def main() -> None:
         memberships_index_owner_token=(
             memberships_index_owner_token.encode("ascii")
             if memberships_index_owner_mode == "1" and memberships_index_owner_token
+            else None
+        ),
+        queries_index_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_QUERIES_INDEX_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_QUERIES_INDEX_SQLITE_DB")
+            else None
+        ),
+        queries_index_owner_mode=queries_index_owner_mode == "1",
+        queries_index_owner_token=(
+            queries_index_owner_token.encode("ascii")
+            if queries_index_owner_mode == "1" and queries_index_owner_token
             else None
         ),
         groups_database=(

@@ -63,9 +63,11 @@ class ApplicationController < ActionController::Base
     end
   end
 
-  prepend_before_action :guard_wiki_extensions_emoticon
   before_action :api_session, :session_expiration, :user_setup, :check_if_login_required, :set_localization, :check_password_change, :check_twofa_activation
   after_action :record_project_usage
+  prepend_before_action :guard_python_queries_index_builtins
+  prepend_around_action :track_python_queries_index_sql
+  prepend_before_action :guard_wiki_extensions_emoticon
 
   rescue_from ::Unauthorized, :with => :deny_access
   rescue_from ::ActionView::MissingTemplate, :with => :missing_template
@@ -83,6 +85,42 @@ class ApplicationController < ActionController::Base
     render_404
   end
   private :guard_wiki_extensions_emoticon
+
+  def python_queries_index_marked?
+    controller_name == 'queries' && action_name == 'index' && request.get? &&
+      request.path == '/queries.json' &&
+      request.headers['X-Redmine-Python-Queries-Index-Preflight'].present?
+  end
+
+  def track_python_queries_index_sql
+    return yield unless python_queries_index_marked?
+
+    @python_queries_index_sql_wrote = false
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      sql = payload[:sql].to_s.lstrip
+      @python_queries_index_sql_wrote = true unless /\ASELECT\b/i.match?(sql)
+    end
+    begin
+      yield
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+  end
+
+  def guard_python_queries_index_builtins
+    return unless python_queries_index_marked?
+
+    anonymous_rows = User.unscoped.where(:type => 'AnonymousUser', :lastname => 'Anonymous').limit(2).pluck(:id, :status)
+    role_ids = Role.unscoped.where(:builtin => Role::BUILTIN_ANONYMOUS).limit(2).pluck(:id)
+    group_ids = Group.unscoped.where(:type => 'GroupAnonymous').limit(2).pluck(:id)
+    if anonymous_rows.length == 1 && anonymous_rows.first.second == Principal::STATUS_ANONYMOUS &&
+       [role_ids, group_ids].all? {|ids| ids.length == 1 && ids.first.is_a?(Integer)}
+      @python_queries_index_builtins = [anonymous_rows.first.first, role_ids.first, group_ids.first]
+    end
+  end
 
   def safe_wiki_extensions_emoticon_name?(name, format)
     return false unless name.is_a?(String) && name.bytesize <= 128

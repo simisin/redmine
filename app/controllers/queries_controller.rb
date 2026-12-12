@@ -45,7 +45,7 @@ class QueriesController < ApplicationController
                     to_a
     respond_to do |format|
       format.html {render_error :status => 406}
-      format.api
+      format.api {return if python_queries_index_preflight?}
     end
   end
 
@@ -120,6 +120,102 @@ class QueriesController < ApplicationController
   end
 
   private
+
+  def python_queries_index_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_QUERIES_INDEX_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Queries-Index-Preflight']
+    return false unless ENV['REDMINE_PYTHON_FRONT_QUERIES_INDEX_OWNER'] == '1'
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker.is_a?(String)
+    return false unless request.get? && request.format.json? && request.path == '/queries.json' &&
+                        request.query_string.empty? && request.content_length.to_i.zero?
+
+    return false if request.authorization.present? ||
+                    request.headers['X-Redmine-API-Key'].present? ||
+                    request.headers['X-Redmine-Switch-User'].present?
+
+    unsupported_headers = %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since If-Range Range X-Redmine-Nometa]
+    return false if unsupported_headers.any? {|name| !request.headers[name].nil?}
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
+
+      begin
+        position = body.pos
+        begin
+          body.rewind
+          has_body = !body.read(1).to_s.empty?
+        ensure
+          body.seek(position)
+        end
+      rescue SystemCallError, IOError
+        return false
+      end
+      return false if has_body
+    end
+    return false unless @python_queries_index_builtins.is_a?(Array) &&
+                        @python_queries_index_builtins.length == 3 &&
+                        @python_queries_index_sql_wrote == false
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+    return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+    return false unless ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero?
+    return false unless Setting.rest_api_enabled? && !Setting.login_required?
+    return false unless Redmine::PluginLoader.directories.empty? && Redmine::Plugin.registered_plugins.empty?
+
+    anonymous = User.current
+    return false unless anonymous.instance_of?(AnonymousUser) &&
+                        anonymous.id == @python_queries_index_builtins.first &&
+                        anonymous.status == Principal::STATUS_ANONYMOUS
+    return false unless User.unscoped.where(:type => 'AnonymousUser', :lastname => 'Anonymous').
+                        limit(2).pluck(:id, :status) == [[anonymous.id, Principal::STATUS_ANONYMOUS]]
+    return false unless Role.unscoped.where(:builtin => Role::BUILTIN_ANONYMOUS).limit(2).pluck(:id) ==
+                        [@python_queries_index_builtins.second] &&
+                        Group.unscoped.where(:type => 'GroupAnonymous').limit(2).pluck(:id) ==
+                        [@python_queries_index_builtins.third]
+    return false unless @offset == 0 && @limit == 25 && @query_count.is_a?(Integer) &&
+                        @query_count.between?(0, 25) && @queries.is_a?(Array) &&
+                        @queries.length == @query_count
+
+    rows = Query.unscoped.where(:type => 'IssueQuery').order(:name).limit(26).to_a
+    return false unless rows.length == @query_count && rows.map(&:id) == @queries.map(&:id)
+
+    values = ['queries-index-v1', anonymous.id, 'Anonymous', Principal::STATUS_ANONYMOUS,
+              @python_queries_index_builtins.second,
+              @python_queries_index_builtins.third, @query_count, 0, 25,
+              'login_required=0', 'rest_api_enabled=1']
+    previous_name = nil
+    rows.each_with_index do |query, index|
+      return false unless query.instance_of?(IssueQuery) && query.project_id.nil? &&
+                          query.visibility == Query::VISIBILITY_PUBLIC &&
+                          query.id.is_a?(Integer) && query.id.positive? && query.id <= 2**63 - 1
+
+      name = query.name
+      return false unless name.is_a?(String) && name.present? && name.valid_encoding? &&
+                          name.bytesize <= 4096 && (previous_name.nil? || previous_name < name)
+      return false unless @queries[index].name == name && @queries[index].project_id.nil? &&
+                          @queries[index].visibility == query.visibility
+
+      previous_name = name
+      values.push(query.id, name, Query::VISIBILITY_PUBLIC, 'project:nil')
+    end
+    return false if @python_queries_index_sql_wrote
+
+    digest_input = values.map do |value|
+      case value
+      when Integer then "I#{value}:".b
+      when String
+        encoded = value.encode(Encoding::UTF_8).b
+        "S#{encoded.bytesize}:".b + encoded
+      end
+    end.join
+    head :no_content,
+         'X-Redmine-Python-Queries-Index-Preflight' => 'approved',
+         'X-Redmine-Python-Queries-Index-Anonymous-ID' => anonymous.id.to_s,
+         'X-Redmine-Python-Queries-Index-Count' => @query_count.to_s,
+         'X-Redmine-Python-Queries-Index-Digest' => Digest::SHA256.hexdigest(digest_input)
+    true
+  rescue ArgumentError, EncodingError, TypeError, ActiveRecord::ActiveRecordError
+    false
+  end
 
   def find_query
     @query = Query.find(params[:id])
