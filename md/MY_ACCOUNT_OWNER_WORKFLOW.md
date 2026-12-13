@@ -23,3 +23,29 @@ Iteration 5-1 found that method source locations alone did not pin the My contro
 ## Step 6 — Maintainer Rule
 
 The OAuth account owner rule in `md/MIGRATION.md` now records its eligibility, approvals, private header handling, fallback, cache policy, source pins, tests, and rollback. Recalculate the controller SHA in `lib/redmine/my_account_owner_guard.rb` only after reviewing any controller change and rerunning exact Ruby/Python parity. A changed callback inventory or JSON dependency must leave this route on Rails until recertified.
+
+## Dependent Theme Changer Guard Repair
+
+### Step 1 — Plan
+
+The account owner changes `MyController`, so its full-file SHA must also match the existing Theme Changer compatibility guard. Update only that reviewed pin, add a positive current-source guard test, and verify the unchanged plugin can boot and serve the account API. Preserve the plugin source pin and fail-closed behavior.
+
+### Step 2 — Plan Review
+
+Iteration 2-1 identified the stale `MyController` SHA in `ThemeChangerAccountGuard` and the lack of a positive current-source test. A search of tracked source pins found no other stale dependent `MyController` digest. The bounded repair plan had zero remaining findings.
+
+### Step 3 — Implementation
+
+Set `CORE_CONTROLLER_SHA256` to the SHA-256 of the reviewed `app/controllers/my_controller.rb` and add a test that invokes `verify_core!` against the actual current source. The existing changed-digest test continues to require `SourceMismatch`.
+
+### Step 4 — Verification
+
+Ruby 3.3.14/SQLite passed the Theme Changer guard and account API suites together: 24 tests, 86 assertions. The unchanged pinned Theme Changer checkout booted read-only with `verify_runtime!` and the expected account guard prepend; with the plugin loaded, the account API suite passed 11 tests and 43 assertions. RuboCop inspected the two changed Ruby files with zero offenses, and `git diff --check` passed.
+
+### Step 5 — Code Review
+
+Iteration 5-1 found that the controller change invalidated the Theme Changer full-file source pin. After the reviewed SHA update and positive regression test, independent re-review returned zero findings. The plugin source pin, runtime owner check, and changed-source denial remain active.
+
+### Step 6 — Maintainer Rule
+
+The cross-owner source-pin rule in `md/MIGRATION.md` now requires checking every account controller consumer, including plugin compatibility guards, before a controller edit is merged. Reverify the actual plugin boot and both positive and negative guard cases after a reviewed pin change.

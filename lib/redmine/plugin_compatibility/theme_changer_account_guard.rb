@@ -19,7 +19,7 @@ module Redmine
       SOURCE_FILES = 58
       SOURCE_BYTES = 70_868
       CORE_CONTROLLER = 'app/controllers/my_controller.rb'
-      CORE_CONTROLLER_SHA256 = '4b20221420e64a52c633cc18ac01b16c23a837132445d277e22cb7df337e5003'
+      CORE_CONTROLLER_SHA256 = '12f915c8f97d7209faa76e34ff196e5d47698f20808fae11348d09e31e6a879c'
       PREFERENCE_PATCH = 'lib/theme_changer_user_preference_patch.rb'
       SETTING_MODEL = 'app/models/theme_changer_user_setting.rb'
       PINNED_SYMLINK = 'redmine_theme_changer'

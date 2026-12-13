@@ -70,6 +70,10 @@ class ThemeChangerAccountGuardTest < ActiveSupport::TestCase
     assert_raises(Guard::SourceMismatch) { Guard.send(:verify_core!, guarded: false) }
   end
 
+  def test_current_core_account_action_matches_reviewed_source
+    assert_nil Guard.send(:verify_core!, guarded: false)
+  end
+
   def test_pinned_symlink_with_a_live_target_fails_closed
     Dir.mktmpdir('theme-changer-guard') do |root|
       File.symlink(root, File.join(root, Guard::PINNED_SYMLINK))
