@@ -206,6 +206,11 @@ from python_front_controller import (
     MEMBERSHIP_DETAIL_ADMIN_ID_HEADER,
     MEMBERSHIP_DETAIL_DIGEST_HEADER,
     TRACKERS_PREFLIGHT_HEADER,
+    TRACKER_JSON_PREFIX,
+    TRACKER_JSON_PREFLIGHT_HEADER,
+    TRACKER_JSON_ANONYMOUS_ID_HEADER,
+    TRACKER_JSON_COUNT_HEADER,
+    TRACKER_JSON_DIGEST_HEADER,
     ProxyLimits,
     ProxyUpstreamError,
     PythonFrontController,
@@ -256,7 +261,10 @@ from python_memberships_index_route import (
 from python_queries_index_route import _digest as _queries_index_digest, queries_index_json
 from python_custom_fields_route import CustomFieldsRouteUnavailable
 from python_users_index_route import UsersIndexRouteUnavailable
-from python_trackers_route import CORE_FIELDS, trackers_json, trackers_json_with_oracle
+from python_trackers_route import (
+    CORE_FIELDS, _approval_digest as tracker_json_digest,
+    tracker_approved_json, trackers_json, trackers_json_with_oracle,
+)
 
 
 class Backend:
@@ -2125,6 +2133,26 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
 
     def prepare_trackers_owner(self):
         database_path, original_body, _ = self.prepare_trackers_route()
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT)")
+            database.execute("INSERT INTO settings VALUES (1, 'login_required', '0')")
+            database.execute("INSERT INTO settings VALUES (2, 'rest_api_enabled', '1')")
+            database.execute(
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER, lastname TEXT)"
+            )
+            database.execute("INSERT INTO users VALUES (7, 'AnonymousUser', 0, 'Anonymous')")
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
         token = b"synthetic-trackers-token-with-no-production-use"
         front = PythonFrontController(
             puma_socket=self.socket_path,
@@ -2135,142 +2163,176 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         return database_path, original_body, token, front
 
-    async def test_trackers_owner_uses_rails_preflight_and_python_body(self):
+    @staticmethod
+    def tracker_json_approval_headers():
+        values = [
+            "tracker-json-v1", 7, "login_required=0", "rest_api_enabled=1", 1,
+            2, 1, "Bug", "Test", 0, 1, 1, "New",
+            len(CORE_FIELDS), *CORE_FIELDS,
+        ]
+        return [
+            (TRACKER_JSON_PREFLIGHT_HEADER, b"approved"),
+            (TRACKER_JSON_ANONYMOUS_ID_HEADER, b"7"),
+            (TRACKER_JSON_COUNT_HEADER, b"1"),
+            (TRACKER_JSON_DIGEST_HEADER, tracker_json_digest(values).encode()),
+            (b"cache-control", b"private, no-store"),
+            (b"content-length", b"0"),
+            (b"x-frame-options", b"SAMEORIGIN"),
+        ]
+
+    @staticmethod
+    def tracker_json_request_headers(extra=()):
+        return [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity"), *extra]
+
+    async def test_trackers_owner_uses_two_approvals_and_native_headers(self):
         database_path, _, token, front = self.prepare_trackers_owner()
         self.backend.response_status = 204
-        self.backend.response_headers = [
-            (TRACKERS_PREFLIGHT_HEADER, b"approved"),
-            (b"content-length", b"0"),
-            (b"content-type", b"text/plain"),
-            (b"content-encoding", b"gzip"),
-            (b"etag", b'"rails-preflight"'),
-            (b"cache-control", b"public, max-age=3600"),
-            (b"set-cookie", b"session=rails; Secure; HttpOnly"),
-        ]
+        self.backend.response_headers = self.tracker_json_approval_headers()
         self.backend.response_chunks = [b""]
         output = await self.request(
             front=front, method="GET", path=b"/trackers.json", query=b"", chunks=[b""],
-            headers=[
-                (b"host", b"redmine.example.test"),
-                (b"x-redmine-api-key", b"synthetic-api-key"),
-                (TRACKERS_PREFLIGHT_HEADER, b"forged"),
-            ],
+            headers=self.tracker_json_request_headers(),
         )
-        expected = trackers_json(database_path)
+        expected = tracker_approved_json(
+            database_path, expected_anonymous_id=7, expected_count=1,
+            expected_digest=self.tracker_json_approval_headers()[3][1].decode(),
+        )
         self.assertEqual(200, output[0]["status"])
         self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        for request in self.backend.requests:
+            self.assertEqual([(TRACKER_JSON_PREFLIGHT_HEADER, token)], [
+                (name, value) for name, value in request["headers"]
+                if name == TRACKER_JSON_PREFLIGHT_HEADER
+            ])
         self.assertEqual(1, front.trackers_owned_responses)
         self.assertEqual(0, front.trackers_promotions)
-        sent = self.backend.requests[-1]["headers"]
-        self.assertEqual(
-            [(TRACKERS_PREFLIGHT_HEADER, token)],
-            [(name, value) for name, value in sent if name == TRACKERS_PREFLIGHT_HEADER],
-        )
-        self.assertIn((b"x-redmine-api-key", b"synthetic-api-key"), sent)
         headers = output[0]["headers"]
         self.assertIn((b"content-type", b"application/json; charset=utf-8"), headers)
         self.assertIn((b"content-length", str(len(expected)).encode()), headers)
-        self.assertIn((b"cache-control", b"no-store"), headers)
-        self.assertIn((b"set-cookie", b"session=rails; Secure; HttpOnly"), headers)
-        for name in (TRACKERS_PREFLIGHT_HEADER, b"content-encoding", b"etag"):
-            self.assertNotIn(name, [header[0] for header in headers])
+        self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"), headers)
+        self.assertIn((b"etag", b'W/"' + hashlib.sha256(expected).hexdigest()[:32].encode() + b'"'), headers)
+        self.assertIn((b"x-frame-options", b"SAMEORIGIN"), headers)
+        self.assertFalse(any(name.startswith(TRACKER_JSON_PREFIX) for name, _ in headers))
 
-    async def test_trackers_owner_preserves_rails_denial_and_plugin_fallback(self):
+    async def test_trackers_owner_denial_and_plugin_fallback_do_not_promote(self):
         _, original_body, _, front = self.prepare_trackers_owner()
-        self.backend.response_status = 401
-        self.backend.response_headers = [(b"content-length", b"6")]
-        self.backend.response_chunks = [b"denied"]
-        output = await self.request(
-            front=front, method="GET", path=b"/trackers.json", query=b"", chunks=[b""],
-        )
-        self.assertEqual(401, output[0]["status"])
-        self.assertEqual(b"denied", b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertNotIn(b"/trackers.json", front._owned_json_routes)
         self.backend.response_status = 200
         self.backend.response_headers = [(b"content-type", b"application/json")]
         self.backend.response_chunks = [original_body]
-        output = await self.request(
-            front=front, method="GET", path=b"/trackers.json", query=b"", chunks=[b""],
-        )
-        self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
+        with patch("python_front_controller.trackers_json_with_oracle", wraps=trackers_json_with_oracle) as reader:
+            for extra in (
+                [], [(b"x-redmine-api-key", b"synthetic-key")],
+                [(b"cookie", b"session=synthetic")],
+                [(b"x-redmine-nometa", b"1")],
+            ):
+                output = await self.request(
+                    front=front, method="GET", path=b"/trackers.json",
+                    query=b"", chunks=[b""],
+                    headers=self.tracker_json_request_headers(extra),
+                )
+                self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
+            reader.assert_not_called()
+        self.assertEqual(0, front.trackers_promotions)
         self.assertEqual(0, front.trackers_owned_responses)
 
-    async def test_trackers_owner_retries_rails_on_database_or_marker_failure(self):
+    async def test_trackers_owner_retries_rails_on_database_or_approval_failure(self):
         database_path, original_body, _, front = self.prepare_trackers_owner()
-        for approved, remove_database in ((True, True), (False, False)):
+        for failure in ("database", "malformed"):
             self.backend.requests.clear()
-            if remove_database:
+            if failure == "database":
                 database_path.unlink()
+            first = self.tracker_json_approval_headers()
+            if failure == "malformed":
+                first += [(TRACKER_JSON_COUNT_HEADER, b"1")]
             self.backend.scripted_responses = [
-                (204, [(TRACKERS_PREFLIGHT_HEADER, b"approved")] if approved else [], [b""]),
+                (204, first, [b""]),
                 (200, [(b"content-type", b"application/json")], [original_body]),
             ]
             output = await self.request(
                 front=front, method="GET", path=b"/trackers.json", query=b"", chunks=[b""],
+                headers=self.tracker_json_request_headers(),
             )
             self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
             self.assertEqual(2, len(self.backend.requests))
-            self.assertNotIn(TRACKERS_PREFLIGHT_HEADER, [
+            self.assertNotIn(TRACKER_JSON_PREFLIGHT_HEADER, [
                 name for name, _ in self.backend.requests[1]["headers"]
             ])
         self.assertEqual(0, front.trackers_owned_responses)
 
-    async def test_trackers_owner_eligibility_and_client_marker_stripping(self):
+    async def test_trackers_owner_rejects_changed_second_approval(self):
         _, original_body, _, front = self.prepare_trackers_owner()
-        for headers, query, chunks in (
-            ([(b"host", b"redmine.example.test"), (b"range", b"bytes=0-1")], b"", [b""]),
-            ([(b"host", b"redmine.example.test"), (b"if-none-match", b'"test"')], b"", [b""]),
-            ([(b"host", b"redmine.example.test")], b"page=1", [b""]),
-            ([(b"host", b"redmine.example.test")], b"", [b"body"]),
+        second = [
+            (name, b"0" * 64 if name == TRACKER_JSON_DIGEST_HEADER else value)
+            for name, value in self.tracker_json_approval_headers()
+        ]
+        self.backend.scripted_responses = [
+            (204, self.tracker_json_approval_headers(), [b""]),
+            (204, second, [b""]),
+            (200, [(b"content-type", b"application/json")], [original_body]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/trackers.json", query=b"", chunks=[b""],
+            headers=self.tracker_json_request_headers(),
+        )
+        self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(3, len(self.backend.requests))
+        self.assertEqual(0, front.trackers_owned_responses)
+        self.assertEqual(0, front.trackers_promotions)
+
+    def test_trackers_owner_rejects_malformed_approval_framing(self):
+        _, _, _, front = self.prepare_trackers_owner()
+        approval = self.tracker_json_approval_headers()
+        for altered, body in (
+            (approval + [(TRACKER_JSON_COUNT_HEADER, b"1")], b""),
+            (approval + [(TRACKER_JSON_PREFIX + b"extra", b"x")], b""),
+            (approval + [(b"content-encoding", b"gzip")], b""),
+            (approval + [(b"transfer-encoding", b"chunked")], b""),
+            (approval + [(b"etag", b'"forged"')], b""),
+            (approval + [(b"set-cookie", b"session=x")], b""),
+            (approval, b"unexpected"),
         ):
+            with self.subTest(altered=altered, body=body):
+                self.assertIsNone(front._tracker_json_approval(204, altered, body))
+
+    async def test_trackers_owner_eligibility_and_marker_stripping(self):
+        _, original_body, _, front = self.prepare_trackers_owner()
+        for extra, query, chunks in (
+            ([(b"range", b"bytes=0-1")], b"", [b""]),
+            ([(b"if-none-match", b'"test"')], b"", [b""]),
+            ([(b"accept-encoding", b"gzip")], b"", [b""]),
+            ([(TRACKER_JSON_PREFLIGHT_HEADER, b"forged")], b"", [b""]),
+            ([(TRACKERS_PREFLIGHT_HEADER, b"forged")], b"", [b""]),
+            ([], b"page=1", [b""]),
+            ([], b"", [b"body"]),
+        ):
+            headers = self.tracker_json_request_headers(extra)
             output = await self.request(
                 front=front, method="GET", path=b"/trackers.json",
                 query=query, chunks=chunks, headers=headers,
             )
             self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-            self.assertNotIn(TRACKERS_PREFLIGHT_HEADER, [
+            self.assertNotIn(TRACKER_JSON_PREFLIGHT_HEADER, [
                 name for name, _ in self.backend.requests[-1]["headers"]
             ])
-        await self.request(
-            front=self.front, method="GET", path=b"/trackers.json", query=b"", chunks=[b""],
-            headers=[(b"host", b"redmine.example.test"),
-                     (TRACKERS_PREFLIGHT_HEADER, b"forged")],
-        )
-        self.assertNotIn(TRACKERS_PREFLIGHT_HEADER, [
-            name for name, _ in self.backend.requests[-1]["headers"]
-        ])
+        self.assertEqual(0, front.trackers_owned_responses)
 
     def test_trackers_owner_rejects_invalid_configuration(self):
         token = b"synthetic-trackers-token-with-no-production-use"
         for database_path, candidate_token in ((None, token), (Path("/tmp/trackers"), b"short")):
             with self.assertRaisesRegex(ValueError, "owner configuration"):
                 PythonFrontController(
-                    puma_socket=self.socket_path,
-                    public_host="redmine.example.test",
-                    trackers_database=database_path,
-                    trackers_owner_mode=True,
+                    puma_socket=self.socket_path, public_host="redmine.example.test",
+                    trackers_database=database_path, trackers_owner_mode=True,
                     trackers_owner_token=candidate_token,
                 )
         with self.assertRaisesRegex(ValueError, "owner database"):
             PythonFrontController(
-                puma_socket=self.socket_path,
-                public_host="redmine.example.test",
+                puma_socket=self.socket_path, public_host="redmine.example.test",
                 trackers_database=Path(self.directory.name) / "missing.sqlite3",
-                trackers_owner_mode=True,
-                trackers_owner_token=token,
+                trackers_owner_mode=True, trackers_owner_token=token,
             )
-        database_path, _, _, _ = self.prepare_trackers_owner()
-        with self.assertRaisesRegex(ValueError, "tokens must differ"):
-            PythonFrontController(
-                puma_socket=self.socket_path,
-                public_host="redmine.example.test",
-                issue_status_database=database_path,
-                issue_status_owner_mode=True,
-                issue_status_owner_token=token,
-                trackers_database=database_path,
-                trackers_owner_mode=True,
-                trackers_owner_token=token,
-            )
-
     def test_trackers_independent_serializer_order_escaping_and_bounds(self):
         database_path, _, _, _ = self.prepare_trackers_owner()
         with closing(sqlite3.connect(database_path)) as database, database:
