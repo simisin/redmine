@@ -2,9 +2,11 @@
 """Exercise the guarded tracker list candidate against live SQLite data."""
 
 import json
+import os
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -15,7 +17,10 @@ from python_trackers_route import (  # noqa: E402
     CORE_FIELDS,
     MAX_TRACKERS_JSON_BYTES,
     TrackersRouteUnavailable,
+    _approval_digest,
+    tracker_approved_json,
     tracker_scalars,
+    trackers_json,
     trackers_json_with_oracle,
 )
 
@@ -172,6 +177,112 @@ class PythonTrackersRouteTest(unittest.TestCase):
             database.execute("UPDATE trackers SET position = 'invalid' WHERE id = 2")
         with self.assertRaisesRegex(TrackersRouteUnavailable, "position is invalid"):
             tracker_scalars(self.database)
+
+    def approved_values(self):
+        first_fields = [field for index, field in enumerate(CORE_FIELDS) if index != 1]
+        return [
+            "tracker-json-v1", 7, "login_required=0", "rest_api_enabled=1", 2,
+            2, 1, "Feature", "Roadmap work", 2, None, None, None,
+            len(first_fields), *first_fields,
+            1, 2, "Bug", None, 0, 3, 3, "In progress",
+            len(CORE_FIELDS), *CORE_FIELDS,
+        ]
+
+    def approved_body(self):
+        return tracker_approved_json(
+            self.database, expected_anonymous_id=7, expected_count=2,
+            expected_digest=_approval_digest(self.approved_values()),
+        )
+
+    def prepare_approval(self):
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT)")
+            database.execute("INSERT INTO settings VALUES (1, 'login_required', '0')")
+            database.execute("INSERT INTO settings VALUES (2, 'rest_api_enabled', '1')")
+            database.execute(
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER, lastname TEXT)"
+            )
+            database.execute("INSERT INTO users VALUES (7, 'AnonymousUser', 0, 'Anonymous')")
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+
+    def test_approved_body_matches_ordered_rows_and_does_not_write(self):
+        self.prepare_approval()
+        before = self.database.read_bytes()
+        self.assertEqual(trackers_json(self.database), self.approved_body())
+        self.assertEqual(before, self.database.read_bytes())
+        self.assertFalse(Path(f"{self.database}-wal").exists())
+
+    def test_approved_empty_list_has_native_json_shape(self):
+        self.prepare_approval()
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("DELETE FROM trackers")
+        digest = _approval_digest([
+            "tracker-json-v1", 7, "login_required=0", "rest_api_enabled=1", 0,
+        ])
+        self.assertEqual(
+            b'{"trackers":[]}',
+            tracker_approved_json(
+                self.database, expected_anonymous_id=7,
+                expected_count=0, expected_digest=digest,
+            ),
+        )
+
+    def test_approval_rejects_status_settings_principal_and_text_drift(self):
+        self.prepare_approval()
+        for statement in (
+            "UPDATE trackers SET default_status_id = 99 WHERE id = 1",
+            "UPDATE settings SET value = '1' WHERE name = 'login_required'",
+            "UPDATE users SET status = 1 WHERE id = 7",
+            "UPDATE trackers SET name = 'Changed' WHERE id = 2",
+        ):
+            with closing(sqlite3.connect(self.database)) as database, database:
+                database.execute(statement)
+            with self.assertRaises(TrackersRouteUnavailable):
+                self.approved_body()
+            with closing(sqlite3.connect(self.database)) as database, database:
+                if "default_status_id" in statement:
+                    database.execute("UPDATE trackers SET default_status_id = 3 WHERE id = 1")
+                elif "login_required" in statement:
+                    database.execute("UPDATE settings SET value = '0' WHERE name = 'login_required'")
+                elif "users" in statement:
+                    database.execute("UPDATE users SET status = 0 WHERE id = 7")
+                else:
+                    database.execute("UPDATE trackers SET name = 'Feature' WHERE id = 2")
+
+    def test_approval_rejects_nul_truncation_and_ambiguous_position(self):
+        self.prepare_approval()
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("UPDATE trackers SET name = ? WHERE id = 2", ("A\x00B",))
+        with self.assertRaises(TrackersRouteUnavailable):
+            self.approved_body()
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("UPDATE trackers SET name = 'Feature', position = 2 WHERE id = 2")
+        with self.assertRaises(TrackersRouteUnavailable):
+            self.approved_body()
+
+    def test_approval_detects_wal_and_nullable_bitmask_changes(self):
+        self.prepare_approval()
+        with closing(sqlite3.connect(self.database)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("UPDATE trackers SET description = 'WAL change' WHERE id = 2")
+            writer.commit()
+            with self.assertRaises(TrackersRouteUnavailable):
+                self.approved_body()
+            writer.execute("UPDATE trackers SET description = 'Roadmap work', fields_bits = NULL WHERE id = 1")
+            writer.commit()
+            with self.assertRaises(TrackersRouteUnavailable):
+                self.approved_body()
 
 
 if __name__ == "__main__":

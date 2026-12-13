@@ -134,6 +134,7 @@ from python_trackers_route import (
     MAX_TRACKERS_JSON_BYTES,
     TrackersRouteUnavailable,
     trackers_json,
+    tracker_approved_json,
     trackers_json_with_oracle,
 )
 from websockets.asyncio.client import unix_connect
@@ -190,6 +191,11 @@ TRACKER_XML_COUNT_HEADER = TRACKER_XML_PREFIX + b"count"
 TRACKER_XML_DIGEST_HEADER = TRACKER_XML_PREFIX + b"digest"
 ISSUE_STATUS_PREFLIGHT_APPROVED = b"approved"
 TRACKERS_JSON_PATH = b"/trackers.json"
+TRACKER_JSON_PREFIX = b"x-redmine-python-trackers-json-"
+TRACKER_JSON_PREFLIGHT_HEADER = TRACKER_JSON_PREFIX + b"preflight"
+TRACKER_JSON_ANONYMOUS_ID_HEADER = TRACKER_JSON_PREFIX + b"anonymous-id"
+TRACKER_JSON_COUNT_HEADER = TRACKER_JSON_PREFIX + b"count"
+TRACKER_JSON_DIGEST_HEADER = TRACKER_JSON_PREFIX + b"digest"
 TRACKERS_PREFLIGHT_HEADER = b"x-redmine-python-trackers-preflight"
 ISSUE_PRIORITIES_JSON_PATH = b"/enumerations/issue_priorities.json"
 ISSUE_PRIORITIES_PREFLIGHT_HEADER = b"x-redmine-python-issue-priorities-preflight"
@@ -1970,11 +1976,6 @@ class PythonFrontController:
                 "my_account", MY_ACCOUNT_PREFLIGHT_HEADER,
                 my_account_owner_token, my_account_database, my_account_json,
             )
-        if trackers_owner_mode:
-            self._owned_json_routes[TRACKERS_JSON_PATH] = OwnedJSONRoute(
-                "trackers", TRACKERS_PREFLIGHT_HEADER,
-                trackers_owner_token, trackers_database, trackers_json,
-            )
         if issue_priorities_owner_mode:
             self._owned_json_routes[ISSUE_PRIORITIES_JSON_PATH] = OwnedJSONRoute(
                 "issue_priorities", ISSUE_PRIORITIES_PREFLIGHT_HEADER,
@@ -2224,6 +2225,8 @@ class PythonFrontController:
             and not name.startswith(ISSUE_STATUS_JSON_PREFIX)
             and not name.startswith(ISSUE_STATUS_XML_PREFIX)
             and not name.startswith(TRACKER_XML_PREFIX)
+            and not name.startswith(TRACKER_JSON_PREFIX)
+            and not name.startswith(b"x-redmine-python-")
             and name not in OWNER_PREFLIGHT_HEADERS
             and not name.startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
         ]
@@ -2727,6 +2730,160 @@ class PythonFrontController:
             return second_status, second_headers, second_body, False
         second = self._tracker_xml_approval(second_status, second_raw, second_body)
         headers = self._tracker_xml_headers(second_headers, body) if second == first else None
+        if headers is None:
+            return await ordinary()
+        return 200, headers, body, True
+
+    def _tracker_json_candidate(
+        self, method: str, target: bytes, path: object, body: bytes,
+        more: bool, headers: list[tuple[bytes, bytes]],
+    ) -> bool:
+        if not self.trackers_owner_mode or (
+            method != "GET" or target != TRACKERS_JSON_PATH
+            or path != "/trackers.json" or body or more
+        ):
+            return False
+        if [value for name, value in headers if name == b"accept-encoding"] != [b"identity"]:
+            return False
+        return not any(
+            name in OWNER_UNSUPPORTED_REQUEST_HEADERS or name in {
+                b"authorization", b"proxy-authorization", b"cookie",
+                b"x-redmine-api-key", b"x-redmine-switch-user",
+                b"x-auth-request-user", b"x-remote-user", b"remote-user",
+                b"forwarded", b"x-real-ip", b"x-original-url",
+                b"x-rewrite-url", b"x-redmine-nometa",
+            } or name.startswith(b"x-forwarded-")
+            or name.startswith(b"x-redmine-python-")
+            for name, _ in headers
+        )
+
+    @staticmethod
+    def _tracker_json_approval(
+        status: int, headers: list[tuple[bytes, bytes]], body: bytes,
+    ) -> tuple[int, int, str] | None:
+        private = [(name.lower(), value) for name, value in headers
+                   if name.lower().startswith(b"x-redmine-python-")]
+        expected = {
+            TRACKER_JSON_PREFLIGHT_HEADER,
+            TRACKER_JSON_ANONYMOUS_ID_HEADER,
+            TRACKER_JSON_COUNT_HEADER,
+            TRACKER_JSON_DIGEST_HEADER,
+        }
+        if (
+            status != 204 or body or len(private) != 4
+            or {name for name, _ in private} != expected
+            or [value for name, value in headers if name.lower() == b"cache-control"]
+            != [b"private, no-store"]
+            or [value for name, value in headers if name.lower() == b"content-length"]
+            not in ([], [b"0"])
+            or any(name.lower() in {
+                b"etag", b"last-modified", b"expires", b"set-cookie",
+                b"transfer-encoding", b"content-encoding", b"content-range",
+            } for name, _ in headers)
+        ):
+            return None
+        values = dict(private)
+        anonymous = values[TRACKER_JSON_ANONYMOUS_ID_HEADER]
+        count = values[TRACKER_JSON_COUNT_HEADER]
+        digest = values[TRACKER_JSON_DIGEST_HEADER]
+        if (
+            values[TRACKER_JSON_PREFLIGHT_HEADER] != b"approved"
+            or OWNER_APPROVED_ID.fullmatch(anonymous) is None
+            or int(anonymous) > 2**63 - 1
+            or re.fullmatch(rb"(0|[1-9][0-9]{0,2})", count) is None
+            or int(count) > 256
+            or OWNER_APPROVED_DIGEST.fullmatch(digest) is None
+        ):
+            return None
+        return int(anonymous), int(count), digest.decode("ascii")
+
+    def _tracker_json_headers(
+        self, headers: list[tuple[bytes, bytes]], body: bytes,
+    ) -> list[tuple[bytes, bytes]] | None:
+        if len(body) > self.limits.response_bytes:
+            return None
+        result = [
+            (name, value) for name, value in headers
+            if name not in OWNER_REPLACED_HEADERS
+            and not name.startswith(TRACKER_JSON_PREFIX)
+        ]
+        etag = hashlib.sha256(body).hexdigest()[:32].encode("ascii")
+        result.extend((
+            (b"content-type", b"application/json; charset=utf-8"),
+            (b"content-length", str(len(body)).encode("ascii")),
+            (b"cache-control", b"max-age=0, private, must-revalidate"),
+            (b"etag", b'W/"' + etag + b'"'),
+        ))
+        if len(result) > self.limits.header_count or sum(
+            len(name) + len(value) for name, value in result
+        ) > self.limits.header_total_bytes:
+            return None
+        return result
+
+    async def _tracker_json_reply(
+        self, client: httpx.AsyncClient, url: httpx.URL,
+        forwarded: list[tuple[bytes, bytes]], deadline: float,
+    ) -> tuple[int, list[tuple[bytes, bytes]], bytes, bool]:
+        async def fetch(private: bool):
+            headers = forwarded + (
+                [(TRACKER_JSON_PREFLIGHT_HEADER, self.trackers_owner_token)]
+                if private else []
+            )
+            response = await client.send(httpx.Request("GET", url, headers=headers), stream=True)
+            try:
+                raw = response.headers.raw
+                public = self._response_headers(raw)
+                length = next((value for name, value in public if name == b"content-length"), None)
+                if length is not None and (not length.isdigit() or int(length) > self.limits.response_bytes):
+                    raise ProxyUpstreamError
+                chunks = []
+                size = 0
+                async for chunk in response.aiter_raw(chunk_size=16 * 1024):
+                    size += len(chunk)
+                    if size > self.limits.response_bytes:
+                        raise ProxyUpstreamError
+                    chunks.append(chunk)
+                return response.status_code, raw, public, b"".join(chunks)
+            finally:
+                await response.aclose()
+
+        async def ordinary():
+            status, _, headers, body = await fetch(False)
+            return status, headers, body, False
+
+        try:
+            first_status, first_raw, first_headers, first_body = await fetch(True)
+        except ProxyUpstreamError:
+            return await ordinary()
+        if not any(name.lower().startswith(TRACKER_JSON_PREFIX) for name, _ in first_raw):
+            return first_status, first_headers, first_body, False
+        first = self._tracker_json_approval(first_status, first_raw, first_body)
+        if first is None:
+            return await ordinary()
+        read_budget = min(
+            SCALAR_READ_SECONDS,
+            deadline - asyncio.get_running_loop().time() - SCALAR_SEND_RESERVE_SECONDS,
+        )
+        if read_budget < SCALAR_MIN_READ_SECONDS:
+            return await ordinary()
+        try:
+            body = await asyncio.wait_for(
+                asyncio.to_thread(
+                    tracker_approved_json, self.trackers_database,
+                    expected_anonymous_id=first[0], expected_count=first[1],
+                    expected_digest=first[2],
+                ), timeout=read_budget,
+            )
+        except (TrackersRouteUnavailable, TimeoutError):
+            return await ordinary()
+        try:
+            second_status, second_raw, second_headers, second_body = await fetch(True)
+        except ProxyUpstreamError:
+            return await ordinary()
+        if not any(name.lower().startswith(TRACKER_JSON_PREFIX) for name, _ in second_raw):
+            return second_status, second_headers, second_body, False
+        second = self._tracker_json_approval(second_status, second_raw, second_body)
+        headers = self._tracker_json_headers(second_headers, body) if second == first else None
         if headers is None:
             return await ordinary()
         return 200, headers, body, True
@@ -3530,6 +3687,9 @@ class PythonFrontController:
             json_owner_candidate = self._issue_status_json_candidate(
                 method, target, scope.get("path"), first_chunk, more, headers,
             )
+            tracker_json_candidate = self._tracker_json_candidate(
+                method, target, scope.get("path"), first_chunk, more, headers,
+            )
             xml_owner_candidate = self._issue_status_xml_candidate(
                 method, target, scope.get("path"), first_chunk, more, headers,
             )
@@ -3592,6 +3752,21 @@ class PythonFrontController:
                         await send({"type": "http.response.body", "body": json_body})
                         if json_owned:
                             self.issue_status_owned_responses += 1
+                        return
+                    if tracker_json_candidate:
+                        tracker_json_status, tracker_json_headers, tracker_json_body, tracker_owned = (
+                            await self._tracker_json_reply(
+                                client, url, forwarded, response_deadline,
+                            )
+                        )
+                        await send({
+                            "type": "http.response.start", "status": tracker_json_status,
+                            "headers": tracker_json_headers,
+                        })
+                        started = True
+                        await send({"type": "http.response.body", "body": tracker_json_body})
+                        if tracker_owned:
+                            self.trackers_owned_responses += 1
                         return
                     if xml_owner_candidate:
                         xml_status, xml_headers, xml_body, xml_owned = (
@@ -5209,6 +5384,7 @@ class PythonFrontController:
         if (
             candidate is None
             and self.trackers_database is not None
+            and not self.trackers_owner_mode
             and target == TRACKERS_JSON_PATH
         ):
             candidate = JSONCandidate(
@@ -5328,6 +5504,8 @@ class PythonFrontController:
             and not name.lower().startswith(ISSUE_STATUS_JSON_PREFIX)
             and not name.lower().startswith(ISSUE_STATUS_XML_PREFIX)
             and not name.lower().startswith(TRACKER_XML_PREFIX)
+            and not name.lower().startswith(TRACKER_JSON_PREFIX)
+            and not name.lower().startswith(b"x-redmine-python-")
             and not name.lower().startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
         ]
 

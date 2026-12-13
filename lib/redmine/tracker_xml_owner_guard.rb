@@ -8,7 +8,7 @@ require 'redmine/views/builders'
 
 module Redmine
   module TrackerXmlOwnerGuard
-    CONTROLLER_SHA256 = 'e0b5efbeadf2c01311c86db5170901fd028a42ef7f8cdfd5df8ec7947428a1e5'
+    CONTROLLER_SHA256 = '5b1ae4554903acb34f9945540622c64da3d5bfef91333ebad98ea91bc87e20b2'
     SOURCE_SHA256 = {
       'app/controllers/application_controller.rb' => 'fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7',
       'app/models/tracker.rb' => '9fa3fcab4a71af532914f65af964a98d5129b85e703bc4730354db86ee6e104f',
@@ -58,6 +58,7 @@ module Redmine
       estimated_hours done_ratio description priority_id
     ].freeze
     EXPECTED_CALLBACKS = [
+      [:around, :track_python_tracker_json_sql],
       [:around, :track_python_tracker_xml_sql],
       [:before, :guard_wiki_extensions_emoticon],
       [:around, :track_python_users_detail_sql],
@@ -203,6 +204,8 @@ module Redmine
 
       methods = [
         [TrackersController, :index, TrackersController, controller_file],
+        [TrackersController, :python_tracker_json_preflight?, TrackersController, controller_file],
+        [TrackersController, :track_python_tracker_json_sql, TrackersController, controller_file],
         [TrackersController, :python_tracker_xml_preflight?, TrackersController, controller_file],
         [TrackersController, :track_python_tracker_xml_sql, TrackersController, controller_file],
         [ApplicationController, :find_current_user, ApplicationController, Rails.root.join('app/controllers/application_controller.rb').to_s],
