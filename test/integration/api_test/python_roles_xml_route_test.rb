@@ -181,6 +181,7 @@ class Redmine::ApiTest::PythonRolesXmlRouteTest < Redmine::ApiTest::Base
   end
 
   test 'guard rejects callback and source drift' do
+    require_sqlite
     controller = RolesController.new
     assert Redmine::RolesXmlOwnerGuard.current?(controller)
     callbacks = RolesController._process_action_callbacks.to_a
@@ -203,10 +204,19 @@ class Redmine::ApiTest::PythonRolesXmlRouteTest < Redmine::ApiTest::Base
   end
 
   test 'guard rejects changed givable scope method' do
+    require_sqlite
     controller = RolesController.new
     assert Redmine::RolesXmlOwnerGuard.current?(controller)
     Role.stubs(:givable).returns(Role.none)
     assert_not Redmine::RolesXmlOwnerGuard.current?(controller)
+  end
+
+  test 'non-SQLite adapter remains Rails owned' do
+    skip 'The roles XML owner supports SQLite only' if ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+
+    get '/roles.xml', headers: front_headers.merge(OWNER_HEADER => OWNER_TOKEN)
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
   end
 
   private
