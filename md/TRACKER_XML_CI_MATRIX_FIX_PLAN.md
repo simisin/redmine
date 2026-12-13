@@ -49,4 +49,18 @@ Repair only confirmed leaks at their source. Preserve the exact original registe
 ## CI rerun follow-up, Step 2: Plan review
 
 - Iteration 2-1: Independent review found that the plan omitted the specific `AdminControllerTest#test_plugins` and `SettingsControllerTest#test_post_plugin_settings`/`#test_post_empty_plugin_settings` registration leaks and exact hash-object preservation checks. The diagnostic cases and repair boundary now name them explicitly.
-- Independent re-review pending. Do not begin tracked implementation until zero findings are recorded.
+- Independent re-review of the corrected plan at `f9b5930` found zero findings before tracked implementation began.
+
+## CI rerun follow-up, Step 3: Implementation
+
+Ruby 3.4.13 same-process reproductions isolated three further leaks. `AdminControllerTest#test_plugins` left two registered plugins, and `SettingsControllerTest#test_post_plugin_settings` and `#test_post_empty_plugin_settings` each left one. In each case `PluginLoader.directories` remained empty and `Redmine::TrackerXmlOwnerGuard.current?` remained true, but the following tracker XML positive received ordinary Rails 200 because `Redmine::Plugin.registered_plugins.empty?` was false. `RoutingPluginsTest` and `PluginContractTest` left the registry empty and the XML positive passed, so they were not changed.
+
+Each confirmed leaking functional test now saves the original registered-plugin hash, switches to its duplicate for the fixture registration, and restores the untouched original object in `ensure`. This preserves prior keys and values even when `:foo` already exists and avoids stubbing the source-pinned accessor. The production XML guard, renderer, approval profile, and positive expectations remain unchanged.
+
+## CI rerun follow-up, Step 4: Verification
+
+After the fix, each of the three forced functional-test-to-XML sequences returned to zero registered plugins and passed XML approval on Ruby 3.4.13. A separate sentinel-value run confirmed exact original registry object identity and the exact prior `:foo` value after each functional test. With the original failing seeds, Ruby 3.3.14 (`16604`) and Ruby 3.4.13 (`32876`) each passed 109 runs and 511 assertions across Admin, Settings, Plugin, tracker XML/JSON, and issue-status XML/JSON suites, including the real-plugin fallback test. Focused RuboCop inspected the two changed Ruby files with zero offenses; changed-file Gitleaks found no leaks. The hosted PR full-suite rerun is still required as the authoritative matrix gate. Because only tests changed, the previously verified Puma/TLS runtime remains current.
+
+## CI rerun follow-up, Step 5: Code review
+
+Independent review pending. A finding requires another repair and re-review before Step 6.

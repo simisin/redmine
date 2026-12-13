@@ -139,6 +139,8 @@ class AdminControllerTest < Redmine::ControllerTest
   end
 
   def test_plugins
+    original_plugins = Redmine::Plugin.registered_plugins
+    Redmine::Plugin.instance_variable_set(:@registered_plugins, original_plugins.dup)
     # Register a few plugins
     Redmine::Plugin.register :foo do
       name 'Foo plugin'
@@ -167,6 +169,8 @@ class AdminControllerTest < Redmine::ControllerTest
       assert_select 'td span.name', :text => 'Other'
       assert_select 'td.configure a', 0
     end
+  ensure
+    Redmine::Plugin.instance_variable_set(:@registered_plugins, original_plugins) if original_plugins
   end
 
   def test_webhooks
