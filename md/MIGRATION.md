@@ -409,6 +409,16 @@ shared first-ten closed-list limit with `coverage_limit`. See
 [the coordinator contract](GIT_HOST_CHANGE_REQUEST_RECONCILE_ONCE_PLAN.md)
 for provisioning, invocation, coverage, and recovery.
 
+Maintainer rule for bounded reconciliation: stop the timer, hold the old
+per-connection lock, and verify direct and separately grouped descendants have
+ended before changing policy, state, child code, or dependencies. Keep the
+initial known cursor at zero, enforce exact integer cursors and phase-specific
+budget/gate invariants, and retain run IDs after uncertain failures. When the
+child process graph changes, repeat the disposable SQLite partial-commit and
+same-ID replay test; HTTP failures must pass through the bounded four-host
+transport fixture. Report only historical `authoritative:false` candidates,
+never a complete inventory or permission to repair a delivery.
+
 ### Event-driven refresh of signed-journal-known requests
 
 An accepted, repository-bound change-request event now creates one durable
