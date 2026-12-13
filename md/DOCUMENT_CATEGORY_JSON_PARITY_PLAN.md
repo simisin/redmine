@@ -24,4 +24,12 @@ On the final runtime, full Python discovery passed 769 tests. Separate Rails run
 
 An independent exact-runtime Ruby/Puma/SQLite and localhost TLS probe passed. Its first cold request conservatively returned ordinary Rails with owner count zero. Warmed empty (26 bytes), no-stored-default (198 bytes), and stored-default (197 bytes) responses were Python-owned with owner count one, shadow count zero, and exact ordinary Rails status, body, content type, length, cache, weak ETag, and stable security-header parity. The no-stored-default API values stayed false even though `DocumentCategory.default` selected the first row; after the inactive second row gained a stored default, its JSON flag and model default both selected that row. Ten mixed-private 204 injection cases across both approval positions used a fresh Rails GET, with owner/shadow zero and no private-header leak. Custom field, embedded NUL, duplicate position, oversized name, genuinely loaded synthetic Ruby plugin, query, Basic/API key, conditional, gzip, and client private-header spoof cases preserved Rails fallback. The priority owner remained eligible and the time-entry activity response retained pass-through parity. A client `X-Forwarded-Proto: http` received the front's existing HTTPS-policy 503 outside this parity profile. All disposable probe resources were removed.
 
-Step 4 passed on the frozen runtime. Production data, external plugins, and non-SQLite backends remain unverified. Formal Step 5 independent review, Step 6 maintainer-rule update, exact-head security scan, hosted checks, and PR/merge are separate delivery gates.
+Step 4 passed on the frozen runtime. Production data, external plugins, and non-SQLite backends remain unverified. Exact-head security scan, hosted checks, and PR/merge are separate delivery gates.
+
+## Step 5: Independent code review
+
+An independent review of the exact Step 4 evidence HEAD `0479e15b0d207388c13fa3b6add45ba10de160de` reported zero findings. No runtime change followed that review.
+
+## Step 6: Maintainer rule
+
+`md/MIGRATION.md` now records the category-specific approval, stored-default, private-header, adjacent priority owner, source-pin, live parity, plugin fallback, and rollback requirements. This rule preserves the tested boundary when the shared enumerations controller, serializer, middleware, or front controller changes. The owner remains opt-in until deployment-specific evidence is available.
