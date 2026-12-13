@@ -71,7 +71,8 @@ Post-correction gate at exact runtime head `4d1b2a83eb3a193dbefbacc7ff037d404dc4
 
 ## Step 5: Code review
 
-- Iteration 5-1: Independent review found that the JSON approval parser counted only its own four prefixed fields. A 204 carrying a valid JSON approval plus the legacy tracker marker or another owner's private header could still pass. The parser now treats every `X-Redmine-Python-*` field as private and accepts exactly the four JSON fields. Ingress eligibility rejects any client field in that reserved namespace, and forwarding and public responses strip the entire namespace. Focused negative tests mix a valid 204 with legacy, XML, issue-status, and unknown private fields and require a fresh ordinary Rails response, no shadow promotion, and no private leak. Runtime behavior changed; repeat Step 4 before independent re-review. Remaining findings are pending re-review.
+- Iteration 5-1: Independent review found that the JSON approval parser counted only its own four prefixed fields. A 204 carrying a valid JSON approval plus the legacy tracker marker or another owner's private header could still pass. The parser now treats every `X-Redmine-Python-*` field as private and accepts exactly the four JSON fields. Ingress eligibility rejects any client field in that reserved namespace, and forwarding and public responses strip the entire namespace. Focused negative tests mix a valid 204 with legacy, XML, issue-status, and unknown private fields and require a fresh ordinary Rails response, no shadow promotion, and no private leak. Runtime behavior changed, so Step 4 local and live gates were rerun at `4d1b2a8`.
+- Independent re-review of the complete ten-file diff at `a3820e696d6bbf6cecea906469c7a06b55564788` found zero remaining findings. The runtime pins, strict namespace, two approvals, and fallback were checked against the rerun evidence. Step 5 exit criteria are met.
 
 ## Step 6: Maintainer rule update
 
