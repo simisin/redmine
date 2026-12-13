@@ -77,3 +77,27 @@ Iteration 5-1: Reviewed both route registrations, their token uniqueness check, 
 ## Integration Step 6: Rule update
 
 Added an adjacent-owner integration rule to `md/MIGRATION.md`: preserve both owner branches and test callback-safe 204 handling for each after a merge. This records the conflict pattern encountered here for the next route addition.
+
+## CI follow-up Step 1: Plan
+
+The integrated project owner changes `IssuesController`, which is a full-file source pin in the existing global News certification. The three SQLite CI jobs fail only the same three News certification cases because the safe fallback returns 200 instead of the expected private 204. Refresh that one dependent pin to the verified SHA-256 of the integrated controller. Keep the News guard and every other approval condition unchanged. Re-run the News certification, syntax and diff checks, then the complete required CI gate.
+
+## CI follow-up Step 2: Plan review
+
+Iteration 2-1: The old pin is present only in `NewsController`; the `IssuesController` file digest matches the proposed replacement. The News method-body pins cover separate source slices that this constant-only change does not alter. The failed CI logs for Ruby 3.3, 3.4, and 4.0 report the same three News cases and no other failures. No unresolved plan findings.
+
+## CI follow-up Step 3: Implementation
+
+Updated `NewsController::PYTHON_GLOBAL_NEWS_INDEX_FILES` to the SHA-256 of the integrated `IssuesController`. The source check still fails closed for any later controller change.
+
+## CI follow-up Step 4: Verification
+
+The focused global News certification ran against the updated controller in an isolated Ruby 3.3.14 and SQLite environment: 11 tests, 144 assertions, 0 failures, 0 errors, and one expected non-SQLite-adapter skip. The integrated controller SHA-256 matches the new pin, Ruby syntax and `git diff --check` pass. The disposable Puma/TLS probe confirmed that both 0 and 25 project issues were Python-owned with Rails-equivalent status, body bytes, ETag, cache policy, and stable headers; an unsupported query returned through Rails, and private approval headers did not leak. The complete required CI gate remains the merge condition.
+
+## CI follow-up Step 5: Code review
+
+Iteration 5-1: Independently checked the updated controller digest against the file and project issue guard, searched for other whole-file source pins and the old digest, and confirmed that the News method-body pins and callback guards remain intact. No findings remain. A file-level secret scan still reports the same unchanged hash false positive at line 27 as the branch baseline; the changed Markdown files have no findings.
+
+## CI follow-up Step 6: Rule update
+
+Added the cross-owner source pin rule to `md/MIGRATION.md`. Future `IssuesController` changes must refresh a reviewed News full-file pin and rerun the dependent certification rather than weakening its fail-closed guard.

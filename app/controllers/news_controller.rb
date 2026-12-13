@@ -34,7 +34,7 @@ class NewsController < ApplicationController
     'lib/redmine/views/builders/structure.rb' => '33fd36e7993d53b0adff93b1c65790befeb625bfbe372a79adb75499bb88981b',
     'lib/redmine/views/builders/json.rb' => '119d4369ff99807077bc78684be8270d61d88e10ae302405a5697f8a7dee5fd9',
     'lib/redmine/sudo_mode.rb' => '67b387c23c01b5f9b38eb34a797c66334c4a068bd3c595a34bb4ad0da83a2b21',
-    'app/controllers/issues_controller.rb' => '66b4bb23440601c68dd1dca25f320f8a28053a1bc11731ad5565c5ebcd6324b3'
+    'app/controllers/issues_controller.rb' => 'cae8a0af21c1082b485c76d489ba4a99754c20badeae94d1bd9a1dda724db36b'
   }.freeze
   PYTHON_GLOBAL_NEWS_INDEX_SOURCE_SHA = '9b9b4d5e13cb7de7e60353e98763691d030fb19b421b713ae4cbed049848a1a9'
   PYTHON_GLOBAL_NEWS_CERT_SOURCE_SHA = '80d4e9a2b165a38b0bc801989d4a6904c0410ade4bdce806b2e7b91265a078b1'
