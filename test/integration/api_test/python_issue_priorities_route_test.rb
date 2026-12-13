@@ -203,10 +203,19 @@ class Redmine::ApiTest::PythonIssuePrioritiesRouteTest < Redmine::ApiTest::Base
   test 'changed controller source refuses marked approval' do
     require_sqlite_candidate
     approved_response
-    original_owner = Digest::SHA256.method(:file).owner
-    original_source = Digest::SHA256.method(:file).source_location
+    original = Digest::SHA256.method(:file)
+    original_owner = original.owner
+    original_source = original.source_location
+    target = Rails.root.join('app/controllers/enumerations_controller.rb').to_s
+    other = Rails.root.join('app/models/enumeration.rb').to_s
     changed = Struct.new(:hexdigest).new('0' * 64)
-    Digest::SHA256.stubs(:file).returns(changed)
+    stub = Digest::SHA256.stubs(:file)
+    stub.with do |path|
+      changed.hexdigest = path.to_s == target ? '0' * 64 : original.call(path).hexdigest
+      true
+    end
+    stub.returns(changed)
+    assert_equal original.call(other).hexdigest, Digest::SHA256.file(other).hexdigest
     assert_marked_rails_fallback
   ensure
     if original_owner
