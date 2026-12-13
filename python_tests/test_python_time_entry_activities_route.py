@@ -103,6 +103,48 @@ class PythonTimeEntryActivitiesRouteTest(unittest.TestCase):
         self.assertFalse(Path(f"{self.database}-wal").exists())
         self.assertFalse(Path(f"{self.database}-shm").exists())
 
+    def test_approved_snapshot_reads_wal_and_rejects_replaced_sidecar(self):
+        self.prepare_approval()
+        with closing(sqlite3.connect(self.database)) as writer:
+            self.assertEqual("wal", writer.execute("PRAGMA journal_mode=WAL").fetchone()[0])
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("UPDATE enumerations SET name = 'WAL activity' WHERE id = 1")
+            writer.commit()
+            wal = Path(f"{self.database}-wal")
+            shm = Path(f"{self.database}-shm")
+            self.assertTrue(wal.is_file())
+            self.assertTrue(shm.is_file())
+            values = self.approval_values()
+            values[18] = "WAL activity"
+            expected = self.oracle()
+            expected["time_entry_activities"][1]["name"] = "WAL activity"
+            with closing(sqlite3.connect(self.database)) as observer:
+                before = observer.execute("PRAGMA data_version").fetchone()[0]
+                self.assertEqual(self.body(expected), self.approved_body(values))
+                self.assertEqual(before, observer.execute("PRAGMA data_version").fetchone()[0])
+            saved = wal.with_name(f"{wal.name}.saved")
+            wal.rename(saved)
+            try:
+                wal.symlink_to(saved)
+                with self.assertRaises(TimeEntryActivitiesRouteUnavailable):
+                    self.approved_body(values)
+            finally:
+                wal.unlink(missing_ok=True)
+                saved.rename(wal)
+            saved_shm = shm.with_name(f"{shm.name}.saved")
+            shm.rename(saved_shm)
+            try:
+                with self.assertRaises(TimeEntryActivitiesRouteUnavailable):
+                    self.approved_body(values)
+            finally:
+                saved_shm.rename(shm)
+
+    def test_approved_snapshot_rejects_missing_database(self):
+        self.prepare_approval()
+        self.database.unlink()
+        with self.assertRaises(TimeEntryActivitiesRouteUnavailable):
+            self.approved_body()
+
     def test_approved_snapshot_escapes_controls_and_supplementary_unicode(self):
         self.prepare_approval()
         name = '日本語 & <high> "quote" \x01\n😀'

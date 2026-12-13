@@ -3055,6 +3055,45 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual(0, front.time_entry_activities_owned_responses)
 
+    async def test_time_entry_activities_owner_read_timeout_retries_ordinary_rails(self):
+        _, original_body, _, front = self.prepare_time_entry_activities_owner()
+        self.backend.scripted_responses = [
+            (204, self.time_entry_activities_json_approval_headers(), [b""]),
+            (200, [(b"content-type", b"application/json")], [original_body]),
+        ]
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocked_snapshot(*args, **kwargs):
+            started.set()
+            release.wait(1)
+            return b"unreachable"
+
+        try:
+            with patch(
+                "python_front_controller.time_entry_activities_approved_json",
+                side_effect=blocked_snapshot,
+            ), patch("python_front_controller.SCALAR_READ_SECONDS", 0.02):
+                output = await self.request(
+                    front=front, method="GET", path=TIME_ENTRY_ACTIVITIES_JSON_PATH,
+                    query=b"", chunks=[b""],
+                    headers=self.time_entry_activities_json_request_headers(),
+                )
+        finally:
+            release.set()
+        self.assertTrue(started.is_set())
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertNotIn(TIME_ENTRY_ACTIVITIES_JSON_PREFLIGHT_HEADER, [
+            name for name, _ in self.backend.requests[-1]["headers"]
+        ])
+        self.assertEqual(0, front.time_entry_activities_owned_responses)
+        self.assertEqual(0, front.time_entry_activities_promotions)
+        self.assertFalse(any(
+            name.startswith(b"x-redmine-python-") for name, _ in output[0]["headers"]
+        ))
+
     async def test_time_entry_activities_owner_rejects_ineligible_request_and_bad_token(self):
         _, original_body, _, front = self.prepare_time_entry_activities_owner()
         for extra, query, chunks in (
