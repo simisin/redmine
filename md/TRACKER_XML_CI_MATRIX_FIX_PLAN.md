@@ -32,4 +32,8 @@ Isolated tracker XML tests passed 12 runs and 61 assertions on Ruby 3.3.14 and R
 
 ## Step 5: Code review
 
-Pending independent code review of the scoped test-state restoration and evidence. Production runtime and the previously probed owner bytes are unchanged.
+Independent review of the scoped test-state restoration and evidence found zero findings. Production runtime and the previously probed owner bytes are unchanged. Step 5 exit criteria are met.
+
+## Step 6: Maintainer rule update
+
+Added the plugin fixture isolation rule to `md/MIGRATION.md`. It requires exact prior-object restoration for the plugin registry and loader state, keeps positive owner tests on the authentic pinned accessor methods, and directs maintainers to exercise PluginTest before XML approval in one process. The rule also records why a disposable local full suite needs hosted `ci:setup` fixtures and why the hosted Ruby/SQLite matrix remains the delivery gate. This prevents test-order state leaks from being mistaken for a Ruby-version incompatibility or from encouraging a weaker production guard.
