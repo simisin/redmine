@@ -134,6 +134,42 @@ class EnumerationsXmlRouteTest(unittest.TestCase):
                                         12, 3, "DocumentCategory", None, None, "Two", False, True, 0,
                                     ]))
 
+    def test_invalid_xml_text_and_257_rows_refuse_ownership(self):
+        values = ["document-category-xml-v1", 1, "login_required=0", "rest_api_enabled=1",
+                  "document_categories", "document_category", 1, 0,
+                  11, 3, "DocumentCategory", None, None, "Safe", False, True, 0]
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("INSERT INTO enumerations VALUES (11, 3, 'Safe', 'DocumentCategory', NULL, NULL, 0, 1)")
+        approval = dict(expected_anonymous_id=1, expected_count=1,
+                        expected_digest=enumeration_xml_digest(values))
+        for name in ("Bad\x00name", "Bad\x01name", "Bad\u0085name", "x" * 4097):
+            with self.subTest(name_length=len(name)):
+                with closing(sqlite3.connect(self.database)) as db, db:
+                    db.execute("UPDATE enumerations SET name=? WHERE id=11", (name,))
+                with self.assertRaises(EnumerationXmlUnavailable):
+                    document_categories_xml(self.database, **approval)
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("DELETE FROM enumerations")
+            db.executemany(
+                "INSERT INTO enumerations (id,position,name,type,project_id,parent_id,is_default,active) "
+                "VALUES (?,?,?,'DocumentCategory',NULL,NULL,0,1)",
+                [(i, i, f"Row {i}") for i in range(1, 258)],
+            )
+        with self.assertRaises(EnumerationXmlUnavailable):
+            document_categories_xml(self.database, expected_anonymous_id=1,
+                                    expected_count=257, expected_digest="a" * 64)
+
+    def test_unavailable_wal_sidecars_fail_closed(self):
+        empty = ["document-category-xml-v1", 1, "login_required=0", "rest_api_enabled=1",
+                 "document_categories", "document_category", 0, 0]
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual("wal", db.execute("PRAGMA journal_mode=WAL").fetchone()[0])
+        self.assertFalse(Path(f"{self.database}-wal").exists())
+        with self.assertRaises(EnumerationXmlUnavailable):
+            document_categories_xml(self.database, expected_anonymous_id=1,
+                                    expected_count=0,
+                                    expected_digest=enumeration_xml_digest(empty))
+
 
 if __name__ == "__main__":
     unittest.main()
