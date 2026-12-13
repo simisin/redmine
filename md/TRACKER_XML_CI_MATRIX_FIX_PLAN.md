@@ -64,4 +64,8 @@ After the fix, each of the three forced functional-test-to-XML sequences returne
 ## CI rerun follow-up, Step 5: Code review
 
 - Iteration 5-1: Independent review found that the focused suite was described as covering a real-plugin fallback. It uses a synthetic plugin registry stub; the actual loaded-plugin fallback was verified separately by the earlier Puma/TLS probe. The evidence wording now distinguishes them.
-- Independent re-review pending. A finding requires another repair and re-review before Step 6.
+- Independent re-review of the corrected evidence at `8308ea9` found zero remaining findings. Step 5 exit criteria are met.
+
+## CI rerun follow-up, Step 6: Maintainer rule update
+
+Added the synthetic plugin registration rule to `md/MIGRATION.md`. It explains that `Plugin.register` mutates the registered hash in place, requires a duplicate for synthetic changes and exact original object/entry restoration in `ensure`, and names the Admin/Settings-to-XML same-process gate. It also distinguishes focused synthetic registry fallback from the earlier live probe with an actually loaded plugin. The rule prevents future fixture registrations from silently defeating anonymous Python-owner positive tests while preserving legitimate plugin fallback. No production runtime code, public `docs/`, or `CLAUDE.md` was changed. The hosted full-suite CI rerun remains a delivery gate after this documentation step.
