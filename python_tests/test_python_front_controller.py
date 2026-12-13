@@ -23,6 +23,10 @@ from websockets.exceptions import ConnectionClosed
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from python_front_controller import (
+    ROLE_DETAIL_XML_PREFLIGHT_HEADER,
+    ROLE_DETAIL_XML_ANONYMOUS_ID_HEADER,
+    ROLE_DETAIL_XML_ROLE_ID_HEADER,
+    ROLE_DETAIL_XML_DIGEST_HEADER,
     MEMBERSHIPS_INDEX_PREFLIGHT_HEADER,
     MEMBERSHIPS_INDEX_PROJECT_ID_HEADER,
     MEMBERSHIPS_INDEX_ADMIN_ID_HEADER,
@@ -276,6 +280,7 @@ from python_issue_status_route import (
 from python_issue_status_xml_route import _digest as issue_status_xml_digest, issue_status_xml
 from python_tracker_xml_route import _digest as tracker_xml_digest, tracker_xml
 from python_roles_xml_route import _digest as roles_xml_digest, roles_xml
+from python_role_detail_xml_route import _typed_digest as role_detail_xml_digest, role_detail_xml
 from python_project_route import project_json, project_json_with_oracle, project_owned_json
 from python_roles_route import _role_detail_digest, role_detail_json, roles_json
 from python_versions_route import _digest as _versions_digest, version_detail_json, versions_json
@@ -399,6 +404,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             lifespan="off",
             log_config=None,
             access_log=False,
+            server_header=False,
+            date_header=False,
         )
         self.server = uvicorn.Server(config)
         self.server_task = asyncio.create_task(self.server.serve())
@@ -9560,6 +9567,205 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(ISSUE_STATUS_XML_PREFLIGHT_HEADER,
                          [name for name, _ in self.backend.requests[-1]["headers"]])
 
+
+    def prepare_role_detail_xml_owner(self):
+        database = Path(self.directory.name) / "role_detail_xml.sqlite3"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executescript("""
+                CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT);
+                CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER, lastname TEXT);
+                CREATE TABLE roles (id INTEGER PRIMARY KEY, builtin INTEGER, name TEXT,
+                    assignable INTEGER, issues_visibility TEXT, time_entries_visibility TEXT,
+                    users_visibility TEXT, permissions TEXT);
+                INSERT INTO settings VALUES (1, 'login_required', '0');
+                INSERT INTO settings VALUES (2, 'rest_api_enabled', '1');
+                INSERT INTO users VALUES (7, 'AnonymousUser', 0, 'Anonymous');
+                INSERT INTO roles VALUES (3, 0, 'A & <B>', 1, 'all', 'own',
+                    'members_of_visible_projects', '- :view_issues');
+            """)
+        digest = role_detail_xml_digest([
+            "role-detail-xml-v1", 7, 3, "login_required=0", "rest_api_enabled=1", 0,
+            "A & <B>", "A & <B>", True, "all", "own",
+            "members_of_visible_projects", "- :view_issues", 1, "view_issues",
+        ]).encode("ascii")
+        token = b"synthetic-role-detail-xml-token-for-tests"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            role_detail_xml_database=database, role_detail_xml_owner_mode=True,
+            role_detail_xml_owner_token=token,
+        )
+        approval = (
+            204,
+            [(ROLE_DETAIL_XML_PREFLIGHT_HEADER, b"approved"),
+             (ROLE_DETAIL_XML_ANONYMOUS_ID_HEADER, b"7"),
+             (ROLE_DETAIL_XML_ROLE_ID_HEADER, b"3"),
+             (ROLE_DETAIL_XML_DIGEST_HEADER, digest),
+             (b"cache-control", b"private, no-store"),
+             (b"x-frame-options", b"SAMEORIGIN")],
+            [b""],
+        )
+        return database, front, approval
+
+    async def test_role_detail_xml_owner_uses_two_approvals_and_native_headers(self):
+        database, front, approval = self.prepare_role_detail_xml_owner()
+        self.backend.scripted_responses = [approval, approval]
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            output = await self.request(
+                front=front, method="GET", path=b"/roles/3.xml", query=b"",
+                chunks=[b""], headers=self.roles_xml_headers(),
+            )
+            expected = role_detail_xml(
+                database, 3, expected_anonymous_id=7,
+                expected_role_id=3, expected_digest=approval[1][3][1].decode("ascii"),
+            )
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.role_detail_xml_owned_responses)
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertIn((b"content-type", b"application/xml; charset=utf-8"), output[0]["headers"])
+        self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"), output[0]["headers"])
+        self.assertIn((b"etag", b'W/"' + hashlib.sha256(expected).hexdigest()[:32].encode() + b'"'),
+                      output[0]["headers"])
+        self.assertFalse(any(name.startswith(b"x-redmine-python-") for name, _ in output[0]["headers"]))
+        for request in self.backend.requests:
+            self.assertIn((ROLE_DETAIL_XML_PREFLIGHT_HEADER, front.role_detail_xml_owner_token),
+                          request["headers"])
+
+    async def test_role_detail_xml_rejects_malformed_and_mixed_approvals(self):
+        _, front, approval = self.prepare_role_detail_xml_owner()
+        for headers in (
+            approval[1] + [(ROLE_DETAIL_XML_DIGEST_HEADER, approval[1][3][1])],
+            approval[1] + [(b"set-cookie", b"unexpected=1")],
+            approval[1] + [(b"content-encoding", b"gzip")],
+            approval[1] + [(b"transfer-encoding", b"chunked")],
+            approval[1] + [(b"etag", b'"unexpected"')],
+            approval[1] + [(b"x-redmine-python-other", b"approved")],
+        ):
+            with self.subTest(headers=headers):
+                self.assertIsNone(front._role_detail_xml_approval(204, headers, b""))
+        self.assertIsNone(front._role_detail_xml_approval(204, approval[1], b"body"))
+        self.backend.scripted_responses = [
+            (204, approval[1] + [(b"set-cookie", b"bad=1")], [b""]),
+            (200, [(b"content-type", b"application/xml")], [b"<rails/>"]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/roles/3.xml", query=b"",
+            chunks=[b""], headers=self.roles_xml_headers(),
+        )
+        self.assertEqual(b"<rails/>", output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertNotIn(ROLE_DETAIL_XML_PREFLIGHT_HEADER,
+                         [name for name, _ in self.backend.requests[-1]["headers"]])
+        self.assertEqual(0, front.role_detail_xml_owned_responses)
+
+    async def test_role_detail_xml_plugin_and_ineligible_requests_are_single_pass(self):
+        _, front, _ = self.prepare_role_detail_xml_owner()
+        for headers in (
+            [(b"host", b"redmine.example.test")],
+            self.roles_xml_headers() + [(b"cookie", b"session=1")],
+            self.roles_xml_headers() + [(b"if-none-match", b'"old"')],
+            self.roles_xml_headers() + [(b"x-redmine-python-other", b"forged")],
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(200, [], [b"<rails/>"])]
+            output = await self.request(
+                front=front, method="GET", path=b"/roles/3.xml", query=b"",
+                chunks=[b""], headers=headers,
+            )
+            self.assertEqual(b"<rails/>", output[1]["body"])
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertNotIn(ROLE_DETAIL_XML_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[0]["headers"]])
+        for status, body in ((200, b"<plugin/>"), (401, b"unauthorized"), (404, b"missing")):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(status, [(b"content-type", b"application/xml")], [body])]
+            output = await self.request(
+                front=front, method="GET", path=b"/roles/3.xml", query=b"",
+                chunks=[b""], headers=self.roles_xml_headers(),
+            )
+            self.assertEqual(status, output[0]["status"])
+            self.assertEqual(body, output[1]["body"])
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertEqual(0, front.role_detail_xml_owned_responses)
+
+    async def test_role_detail_xml_second_approval_preserves_ordinary_response_once(self):
+        _, front, approval = self.prepare_role_detail_xml_owner()
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+
+            self.backend.scripted_responses = [
+                approval,
+                (200, [(b"content-type", b"application/xml"),
+                       (b"set-cookie", b"plugin=1")], [b"<plugin/>"]),
+            ]
+            output = await self.request(
+                front=front, method="GET", path=b"/roles/3.xml", query=b"",
+                chunks=[b""], headers=self.roles_xml_headers(),
+            )
+            self.assertEqual(200, output[0]["status"])
+            self.assertEqual(b"<plugin/>", output[1]["body"])
+            self.assertIn((b"set-cookie", b"plugin=1"), output[0]["headers"])
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(0, front.role_detail_xml_owned_responses)
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [
+                approval,
+                (204, approval[1] + [(b"etag", b'"bad"')], [b""]),
+                (200, [(b"content-type", b"application/xml")], [b"<rails/>"]),
+            ]
+            output = await self.request(
+                front=front, method="GET", path=b"/roles/3.xml", query=b"",
+                chunks=[b""], headers=self.roles_xml_headers(),
+            )
+            self.assertEqual(b"<rails/>", output[1]["body"])
+            self.assertEqual(3, len(self.backend.requests))
+            self.assertNotIn(ROLE_DETAIL_XML_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[-1]["headers"]])
+            self.assertEqual(0, front.role_detail_xml_owned_responses)
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+
+    async def test_role_detail_xml_unmarked_no_content_never_replays(self):
+        _, front, approval = self.prepare_role_detail_xml_owner()
+        for scripted in (
+            [(204, [(b"cache-control", b"private")], [b""])],
+            [approval, (204, [(b"cache-control", b"private")], [b""])],
+        ):
+            with self.subTest(position=len(scripted)):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = scripted.copy()
+                previous_tz = os.environ.get("TZ")
+                try:
+                    os.environ["TZ"] = "UTC"
+                    time.tzset()
+                    output = await self.request(
+                        front=front, method="GET", path=b"/roles/3.xml", query=b"",
+                        chunks=[b""], headers=self.roles_xml_headers(),
+                    )
+                finally:
+                    if previous_tz is None:
+                        os.environ.pop("TZ", None)
+                    else:
+                        os.environ["TZ"] = previous_tz
+                    time.tzset()
+                self.assertEqual(502, output[0]["status"])
+                self.assertEqual(len(scripted), len(self.backend.requests))
+                self.assertEqual(0, front.role_detail_xml_owned_responses)
 
     def prepare_roles_xml_owner(self):
         database = Path(self.directory.name) / "roles_xml.sqlite3"

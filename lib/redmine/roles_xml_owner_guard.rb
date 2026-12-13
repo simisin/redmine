@@ -7,7 +7,7 @@ require 'redmine/tracker_xml_owner_guard'
 
 module Redmine
   module RolesXmlOwnerGuard
-    CONTROLLER_SHA256 = '35bbbbcb77a2e8ce82887267936f0c50bda24f50cfea1dc7fd8bd0c35e845907'
+    CONTROLLER_SHA256 = 'a28590284596ee7a17be656877e031f6aab71c4f821da2c074e7e792acfe5418'
     ACTIVERECORD_NAMED_SHA256 = '51e212ad2df59ce030e1e7611d01d349e13fe2c367b0b2c9dea518009a9471b2'
     SOURCE_SHA256 = {
       'app/controllers/application_controller.rb' => 'fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7',
@@ -22,6 +22,7 @@ module Redmine
       'lib/redmine/tracker_xml_owner_guard.rb' => 'aa4e434f38b5ddd605e97d34611150c4f0ec53c25a31f7dc49ea18c419c73169'
     }.freeze
     EXPECTED_CALLBACKS = [
+      [:around, :track_python_role_detail_xml_sql],
       [:around, :track_python_roles_xml_sql],
       [:before, :guard_wiki_extensions_emoticon],
       [:around, :track_python_users_detail_sql],
