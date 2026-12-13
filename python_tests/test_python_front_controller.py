@@ -76,6 +76,9 @@ from python_front_controller import (
     FILES_INDEX_PREFIX,
     FILES_INDEX_PREFLIGHT_HEADER,
     FilesIndexShadowUnavailable,
+    ATTACHMENT_METADATA_PREFIX,
+    ATTACHMENT_METADATA_PREFLIGHT_HEADER,
+    AttachmentMetadataShadowUnavailable,
     NEWS_GLOBAL_INDEX_JSON_PATH,
     NEWS_GLOBAL_INDEX_HEADER_PREFIX,
     NEWS_GLOBAL_INDEX_PREFLIGHT_HEADER,
@@ -5631,6 +5634,234 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn((b"set-cookie", b"plugin=1; Secure"), output[0]["headers"])
         render.assert_not_called()
         self.assertEqual(0, front.issue_index_owned_responses)
+
+    def prepare_attachment_metadata_owner(self):
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        database = Path(self.directory.name) / "attachment-metadata.sqlite3"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+        token = b"synthetic-attachment-metadata-token-for-tests"
+        with patch("python_front_controller.attachment_metadata_certified_json") as render:
+            front = PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                attachment_metadata_database=database,
+                attachment_metadata_owner_mode=True,
+                attachment_metadata_owner_token=token,
+            )
+        return database, token, front, render
+
+    @staticmethod
+    def attachment_metadata_approval(*, digest=b"a" * 64):
+        return [
+            (b"cache-control", b"private, no-store"),
+            (b"content-security-policy", b"default-src 'self'"),
+            (b"strict-transport-security", b"max-age=31536000"),
+            (ATTACHMENT_METADATA_PREFLIGHT_HEADER, b"approved"),
+            (ATTACHMENT_METADATA_PREFIX + b"attachment-id", b"7"),
+            (ATTACHMENT_METADATA_PREFIX + b"project-id", b"3"),
+            (ATTACHMENT_METADATA_PREFIX + b"anonymous-id", b"2"),
+            (ATTACHMENT_METADATA_PREFIX + b"role-id", b"5"),
+            (ATTACHMENT_METADATA_PREFIX + b"origin", b"https://redmine.example.test"),
+            (ATTACHMENT_METADATA_PREFIX + b"digest", digest),
+        ]
+
+    async def test_attachment_metadata_owner_uses_two_rails_approvals(self):
+        database, token, front, render = self.prepare_attachment_metadata_owner()
+        path = b"/attachments/7.json"
+        body = b'{"attachment":{"id":7}}'
+        render.return_value = body
+        approval = self.attachment_metadata_approval()
+        self.backend.scripted_responses = [(204, approval, [b""]), (204, approval, [b""])]
+        output = await self.request(
+            front=front, method="GET", path=path, query=b"", chunks=[b""],
+            headers=[
+                (b"host", b"redmine.example.test"),
+                (ATTACHMENT_METADATA_PREFLIGHT_HEADER, b"forged"),
+                (ATTACHMENT_METADATA_PREFIX + b"digest", b"0" * 64),
+                (ATTACHMENT_METADATA_PREFIX + b"unknown", b"forged"),
+            ],
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        for request in self.backend.requests:
+            self.assertIn((ATTACHMENT_METADATA_PREFLIGHT_HEADER, token), request["headers"])
+            self.assertFalse(any(
+                name.startswith(ATTACHMENT_METADATA_PREFIX) and
+                (name, value) != (ATTACHMENT_METADATA_PREFLIGHT_HEADER, token)
+                for name, value in request["headers"]
+            ))
+        render.assert_called_once_with(
+            database, attachment_id=7, trusted_origin="https://redmine.example.test",
+            approval={
+                "X-Redmine-Python-Attachment-Metadata-" + field: value
+                for field, value in (
+                    ("Preflight", "approved"), ("Attachment-ID", "7"),
+                    ("Project-ID", "3"), ("Anonymous-ID", "2"),
+                    ("Role-ID", "5"), ("Origin", "https://redmine.example.test"),
+                    ("Digest", "a" * 64),
+                )
+            },
+        )
+        self.assertIn((b"content-security-policy", b"default-src 'self'"), output[0]["headers"])
+        self.assertIn((b"strict-transport-security", b"max-age=31536000"), output[0]["headers"])
+        self.assertIn(
+            (b"cache-control", b"max-age=0, private, must-revalidate"),
+            output[0]["headers"],
+        )
+        self.assertFalse(any(name.startswith(ATTACHMENT_METADATA_PREFIX)
+                             for name, _ in output[0]["headers"]))
+        self.assertEqual(1, front.attachment_metadata_owned_responses)
+
+    async def test_attachment_metadata_owner_preserves_plugin_and_changed_approval_fallback(self):
+        _, _, front, render = self.prepare_attachment_metadata_owner()
+        path = b"/attachments/7.json"
+        plugin = (
+            200,
+            [(b"content-type", b"application/json"),
+             (b"set-cookie", b"plugin=one; Secure"),
+             (ATTACHMENT_METADATA_PREFIX + b"digest", b"private-value")],
+            [b'{"attachment":{"id":7,"plugin":true}}'],
+        )
+        self.backend.scripted_responses = [plugin]
+        output = await self.request(front=front, method="GET", path=path, query=b"", chunks=[b""])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertEqual(plugin[2][0], b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertIn((b"set-cookie", b"plugin=one; Secure"), output[0]["headers"])
+        self.assertFalse(any(name.startswith(ATTACHMENT_METADATA_PREFIX)
+                             for name, _ in output[0]["headers"]))
+        render.assert_not_called()
+
+        self.backend.requests.clear()
+        approval = self.attachment_metadata_approval()
+        changed = self.attachment_metadata_approval(digest=b"b" * 64)
+        render.return_value = b'{"attachment":{"id":7}}'
+        self.backend.scripted_responses = [
+            (204, approval, [b""]), (204, changed, [b""]), plugin,
+        ]
+        output = await self.request(front=front, method="GET", path=path, query=b"", chunks=[b""])
+        self.assertEqual(3, len(self.backend.requests))
+        self.assertNotIn(ATTACHMENT_METADATA_PREFLIGHT_HEADER,
+                         [name for name, _ in self.backend.requests[2]["headers"]])
+        self.assertEqual(plugin[2][0], b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(0, front.attachment_metadata_owned_responses)
+
+        self.backend.requests.clear()
+        render.side_effect = AttachmentMetadataShadowUnavailable("changed snapshot")
+        self.backend.scripted_responses = [(204, approval, [b""]), plugin]
+        output = await self.request(front=front, method="GET", path=path, query=b"", chunks=[b""])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(plugin[2][0], b"".join(item.get("body", b"") for item in output[1:]))
+
+    async def test_attachment_metadata_native_204_uses_one_callback_per_response(self):
+        _, _, front, render = self.prepare_attachment_metadata_owner()
+        path = b"/attachments/7.json"
+        native = (204, [(b"cache-control", b"no-store")], [b""])
+        self.backend.scripted_responses = [native]
+        output = await self.request(front=front, method="GET", path=path, query=b"", chunks=[b""])
+        self.assertEqual(204, output[0]["status"])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertEqual(0, front.attachment_metadata_owned_responses)
+        render.assert_not_called()
+
+        self.backend.requests.clear()
+        render.return_value = b'{"attachment":{"id":7}}'
+        self.backend.scripted_responses = [
+            (204, self.attachment_metadata_approval(), [b""]), native,
+        ]
+        output = await self.request(front=front, method="GET", path=path, query=b"", chunks=[b""])
+        self.assertEqual(204, output[0]["status"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(0, front.attachment_metadata_owned_responses)
+        self.assertFalse(any(name.startswith(ATTACHMENT_METADATA_PREFIX)
+                             for name, _ in output[0]["headers"]))
+
+    async def test_attachment_metadata_owner_rejects_unsupported_requests(self):
+        database, token, front, render = self.prepare_attachment_metadata_owner()
+        fallback = (200, [(b"content-type", b"application/json")], [b'{"attachment":{"id":7}}'])
+        cases = (
+            ("GET", b"/attachments/07.json", b"", [b""], []),
+            ("GET", b"/attachments/7.json", b"sort=desc", [b""], []),
+            ("POST", b"/attachments/7.json", b"", [b""], []),
+            ("GET", b"/attachments/7.json", b"", [b"body"], []),
+            ("GET", b"/attachments/7.json", b"", [b""], [(b"cookie", b"session=1")]),
+            ("GET", b"/attachments/7.json", b"", [b""], [(b"authorization", b"Basic Zm9v")]),
+            ("GET", b"/attachments/7.json", b"", [b""], [(b"x-redmine-api-key", b"key")]),
+            ("GET", b"/attachments/7.json", b"", [b""], [(b"if-none-match", b"old")]),
+        )
+        for method, path, query, chunks, extra in cases:
+            with self.subTest(method=method, path=path, extra=extra):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [fallback]
+                output = await self.request(
+                    front=front, method=method, path=path, query=query,
+                    chunks=chunks, headers=[(b"host", b"redmine.example.test"), *extra],
+                )
+                self.assertEqual(1, len(self.backend.requests))
+                self.assertNotIn(ATTACHMENT_METADATA_PREFLIGHT_HEADER,
+                                 [name for name, _ in self.backend.requests[0]["headers"]])
+                self.assertEqual(fallback[2][0], b"".join(item.get("body", b"") for item in output[1:]))
+        render.assert_not_called()
+        disabled = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            attachment_metadata_database=database, attachment_metadata_owner_mode=False,
+        )
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [fallback]
+        await self.request(front=disabled, method="GET", path=b"/attachments/7.json",
+                           query=b"", chunks=[b""])
+        self.assertNotIn(ATTACHMENT_METADATA_PREFLIGHT_HEADER,
+                         [name for name, _ in self.backend.requests[0]["headers"]])
+        with self.assertRaisesRegex(ValueError, "tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                files_index_database=database, files_index_owner_mode=True,
+                files_index_owner_token=token,
+                attachment_metadata_database=database, attachment_metadata_owner_mode=True,
+                attachment_metadata_owner_token=token,
+            )
+
+    async def test_attachment_metadata_owner_rejects_malformed_rails_approval(self):
+        _, _, front, render = self.prepare_attachment_metadata_owner()
+        approval = self.attachment_metadata_approval()
+        fallback = (200, [(b"content-type", b"application/json")],
+                    [b'{"attachment":{"id":7,"rails":true}}'])
+        cases = (
+            [*approval, (ATTACHMENT_METADATA_PREFIX + b"digest", b"a" * 64)],
+            [*approval, (ATTACHMENT_METADATA_PREFIX + b"unknown", b"value")],
+            [(name, b"https://other.example.test" if name == ATTACHMENT_METADATA_PREFIX + b"origin"
+              else value) for name, value in approval],
+            [(name, b"0" if name == ATTACHMENT_METADATA_PREFIX + b"project-id"
+              else value) for name, value in approval],
+            [(name, b"private" if name == b"cache-control" else value)
+             for name, value in approval],
+            [*approval, (b"set-cookie", b"unexpected=1")],
+            [*approval, (b"etag", b'W/"stale"')],
+        )
+        for bad in cases:
+            with self.subTest(bad=bad):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [(204, bad, [b""]), fallback]
+                output = await self.request(
+                    front=front, method="GET", path=b"/attachments/7.json",
+                    query=b"", chunks=[b""],
+                )
+                self.assertEqual(2, len(self.backend.requests))
+                self.assertEqual(fallback[2][0],
+                                 b"".join(item.get("body", b"") for item in output[1:]))
+        render.assert_not_called()
+        self.assertEqual(0, front.attachment_metadata_owned_responses)
 
     def prepare_files_index_owner(self):
         old_tz = os.environ.get("TZ")

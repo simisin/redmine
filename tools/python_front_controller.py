@@ -45,6 +45,9 @@ from python_issue_detail_route import IssueDetailRouteUnavailable, issue_detail_
 from python_issue_index_shadow import IssueIndexShadowUnavailable, issue_index_certified_json
 from python_time_entry_index_shadow import TimeEntryIndexShadowUnavailable, time_entry_index_certified_json
 from python_files_index_shadow import FilesIndexShadowUnavailable, files_index_certified_json
+from python_attachment_metadata_shadow import (
+    AttachmentMetadataShadowUnavailable, attachment_metadata_certified_json,
+)
 from python_news_global_index_shadow import NewsGlobalIndexShadowUnavailable, news_global_index_certified_json
 from python_issue_priorities_route import (
     MAX_ISSUE_PRIORITIES_JSON_BYTES,
@@ -248,6 +251,13 @@ FILES_INDEX_APPROVAL_FIELDS = (
     b"preflight", b"ids", b"count", b"project-id", b"anonymous-id",
     b"role-id", b"origin", b"digest",
 )
+ATTACHMENT_METADATA_JSON_PATH = re.compile(rb"\A/attachments/([1-9][0-9]{0,18})\.json\Z")
+ATTACHMENT_METADATA_PREFIX = b"x-redmine-python-attachment-metadata-"
+ATTACHMENT_METADATA_PREFLIGHT_HEADER = ATTACHMENT_METADATA_PREFIX + b"preflight"
+ATTACHMENT_METADATA_APPROVAL_FIELDS = (
+    b"preflight", b"attachment-id", b"project-id", b"anonymous-id",
+    b"role-id", b"origin", b"digest",
+)
 NEWS_GLOBAL_INDEX_JSON_PATH = b"/news.json"
 NEWS_GLOBAL_INDEX_HEADER_PREFIX = b"x-redmine-python-news-global-index-"
 NEWS_GLOBAL_INDEX_PREFLIGHT_HEADER = NEWS_GLOBAL_INDEX_HEADER_PREFIX + b"preflight"
@@ -424,6 +434,7 @@ OWNER_PREFLIGHT_HEADERS = {
     TIME_ENTRY_INDEX_ROLE_ID_HEADER,
     TIME_ENTRY_INDEX_DIGEST_HEADER,
     *(FILES_INDEX_PREFIX + field for field in FILES_INDEX_APPROVAL_FIELDS),
+    *(ATTACHMENT_METADATA_PREFIX + field for field in ATTACHMENT_METADATA_APPROVAL_FIELDS),
     NEWS_GLOBAL_INDEX_PREFLIGHT_HEADER,
     NEWS_GLOBAL_INDEX_IDS_HEADER,
     NEWS_GLOBAL_INDEX_COUNT_HEADER,
@@ -758,6 +769,9 @@ class PythonFrontController:
         files_index_database: Path | None = None,
         files_index_owner_mode: bool = False,
         files_index_owner_token: bytes | None = None,
+        attachment_metadata_database: Path | None = None,
+        attachment_metadata_owner_mode: bool = False,
+        attachment_metadata_owner_token: bytes | None = None,
         news_global_index_database: Path | None = None,
         news_global_index_owner_mode: bool = False,
         news_global_index_owner_token: bytes | None = None,
@@ -991,6 +1005,13 @@ class PythonFrontController:
                 time.tzset()
             if datetime.now().astimezone().utcoffset() != timedelta(0):
                 raise ValueError("Files index owner process timezone must be UTC")
+        if attachment_metadata_owner_mode:
+            if os.environ.get("TZ") != "UTC":
+                raise ValueError("Attachment metadata owner process timezone must be UTC")
+            if hasattr(time, "tzset"):
+                time.tzset()
+            if datetime.now().astimezone().utcoffset() != timedelta(0):
+                raise ValueError("Attachment metadata owner process timezone must be UTC")
         if news_global_index_database is not None and not news_global_index_database.is_absolute():
             raise ValueError("Global News index SQLite database path must be absolute")
         if type(news_global_index_owner_mode) is not bool:
@@ -1377,6 +1398,7 @@ class PythonFrontController:
                 (issue_index_owner_mode, issue_index_owner_token),
                 (time_entry_index_owner_mode, time_entry_index_owner_token),
                 (files_index_owner_mode, files_index_owner_token),
+                (attachment_metadata_owner_mode, attachment_metadata_owner_token),
                 (news_global_index_owner_mode, news_global_index_owner_token),
                 (wiki_index_owner_mode, wiki_index_owner_token),
                 (wiki_private_index_owner_mode, wiki_private_index_owner_token),
@@ -1451,6 +1473,21 @@ class PythonFrontController:
                 _sqlite_file(files_index_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Files index owner database is invalid") from exc
+        if attachment_metadata_database is not None and not attachment_metadata_database.is_absolute():
+            raise ValueError("Attachment metadata database must be absolute")
+        if type(attachment_metadata_owner_mode) is not bool:
+            raise ValueError("Attachment metadata owner mode is invalid")
+        if attachment_metadata_owner_mode and (
+            attachment_metadata_database is None
+            or not isinstance(attachment_metadata_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(attachment_metadata_owner_token)
+        ):
+            raise ValueError("Attachment metadata owner configuration is invalid")
+        if attachment_metadata_owner_mode:
+            try:
+                _sqlite_file(attachment_metadata_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Attachment metadata owner database is invalid") from exc
         if news_global_index_owner_mode:
             try:
                 _sqlite_file(news_global_index_database)
@@ -1643,6 +1680,12 @@ class PythonFrontController:
         self.files_index_owner_mode = files_index_owner_mode
         self.files_index_owner_token = files_index_owner_token if files_index_owner_mode else None
         self._files_index_renderer = files_index_certified_json
+        self.attachment_metadata_database = attachment_metadata_database
+        self.attachment_metadata_owner_mode = attachment_metadata_owner_mode
+        self.attachment_metadata_owner_token = (
+            attachment_metadata_owner_token if attachment_metadata_owner_mode else None
+        )
+        self._attachment_metadata_renderer = attachment_metadata_certified_json
         self.news_global_index_database = news_global_index_database
         self.news_global_index_owner_mode = news_global_index_owner_mode
         self.news_global_index_owner_token = (
@@ -1854,6 +1897,7 @@ class PythonFrontController:
         self.issue_index_owned_responses = 0
         self.time_entry_index_owned_responses = 0
         self.files_index_owned_responses = 0
+        self.attachment_metadata_owned_responses = 0
         self.news_global_index_owned_responses = 0
         self.issue_status_promotions = 0
         self.issue_status_owned_responses = 0
@@ -2026,6 +2070,7 @@ class PythonFrontController:
             and name not in {b"x-real-ip", b"x-original-url", b"x-rewrite-url"}
             and not name.startswith(b"x-redmine-git-host-")
             and not name.startswith(FILES_INDEX_PREFIX)
+            and not name.startswith(ATTACHMENT_METADATA_PREFIX)
             and name not in OWNER_PREFLIGHT_HEADERS
             and not name.startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
         ]
@@ -2155,6 +2200,31 @@ class PythonFrontController:
                     self.files_index_owner_token, self.files_index_database,
                     partial(
                         self._files_index_renderer, project_id=project_id,
+                        trusted_origin="https://" + self.public_host.decode("ascii"),
+                    ),
+                )
+        if self.attachment_metadata_owner_mode:
+            match = ATTACHMENT_METADATA_JSON_PATH.fullmatch(target)
+            if match is not None:
+                if any(
+                    name in {
+                        b"authorization", b"proxy-authorization", b"x-redmine-api-key",
+                        b"x-redmine-switch-user", b"cookie", b"x-auth-request-user",
+                        b"x-remote-user", b"remote-user", b"x-real-ip", b"x-original-url",
+                        b"x-rewrite-url", b"forwarded",
+                    } or name.startswith(b"x-forwarded-")
+                    for name, _ in headers
+                ):
+                    return None
+                attachment_id = int(match.group(1))
+                if attachment_id > 2**63 - 1:
+                    return None
+                return OwnedJSONRoute(
+                    "attachment_metadata", ATTACHMENT_METADATA_PREFLIGHT_HEADER,
+                    self.attachment_metadata_owner_token, self.attachment_metadata_database,
+                    partial(
+                        self._attachment_metadata_renderer,
+                        attachment_id=attachment_id,
                         trusted_origin="https://" + self.public_host.decode("ascii"),
                     ),
                 )
@@ -2574,6 +2644,59 @@ class PythonFrontController:
             return None
         return approval
 
+    def _attachment_metadata_approval(
+        self, response: httpx.Response, route: OwnedJSONRoute,
+    ) -> dict[str, str] | None:
+        if response.status_code != 204:
+            return None
+        raw = [(name.lower(), value) for name, value in response.headers.raw]
+        fields = (
+            "Preflight", "Attachment-ID", "Project-ID", "Anonymous-ID",
+            "Role-ID", "Origin", "Digest",
+        )
+        names = {ATTACHMENT_METADATA_PREFIX + field.lower().encode("ascii") for field in fields}
+        private = [(name, value) for name, value in raw if name.startswith(ATTACHMENT_METADATA_PREFIX)]
+        if len(private) != len(names) or {name for name, _ in private} != names:
+            return None
+        if [value for name, value in raw if name == b"cache-control"] != [b"private, no-store"]:
+            return None
+        if [value for name, value in raw if name == b"content-length"] not in ([], [b"0"]):
+            return None
+        if any(
+            name in {
+                b"etag", b"last-modified", b"expires", b"pragma", b"set-cookie",
+                b"transfer-encoding", b"content-encoding", b"content-range",
+            }
+            for name, _ in raw
+        ):
+            return None
+        try:
+            approval = {
+                "X-Redmine-Python-Attachment-Metadata-" + field: next(
+                    value for name, value in private
+                    if name == ATTACHMENT_METADATA_PREFIX + field.lower().encode("ascii")
+                ).decode("ascii")
+                for field in fields
+            }
+        except UnicodeDecodeError:
+            return None
+        for field in ("Attachment-ID", "Project-ID", "Anonymous-ID", "Role-ID"):
+            value = approval["X-Redmine-Python-Attachment-Metadata-" + field]
+            if not re.fullmatch(r"[1-9][0-9]{0,18}", value) or int(value) > 2**63 - 1:
+                return None
+        if (
+            approval["X-Redmine-Python-Attachment-Metadata-Preflight"] != "approved"
+            or approval["X-Redmine-Python-Attachment-Metadata-Attachment-ID"]
+            != str(route.render.keywords["attachment_id"])
+            or approval["X-Redmine-Python-Attachment-Metadata-Origin"]
+            != route.render.keywords["trusted_origin"]
+            or not re.fullmatch(
+                r"[0-9a-f]{64}", approval["X-Redmine-Python-Attachment-Metadata-Digest"]
+            )
+        ):
+            return None
+        return approval
+
     async def _http(self, scope: dict, receive: Any, send: Any) -> None:
         if scope.get("scheme") != "https" or scope.get("root_path") not in (None, ""):
             await self._respond(send, 503)
@@ -2670,6 +2793,7 @@ class PythonFrontController:
                 "versions", "version_detail", "time_entry_detail", "membership_detail",
                 "memberships_index", "queries_index", "issue_index",
                 "time_entry_index", "files_index", "news_global_index",
+                "attachment_metadata",
                 "empty_search", "users_detail",
                 "projects_index", "custom_fields_index", "users_index", "issue_detail", "wiki_index", "wiki_private_index",
                 "wiki_detail", "wiki_revision",
@@ -2711,9 +2835,19 @@ class PythonFrontController:
                             else []
                         )
                         files_approval = None
-                        files_second_passthrough = False
+                        attachment_approval = None
+                        private_second_passthrough = False
                         second_fallback = False
-                        if owner_route is not None and response.status_code == 204:
+                        if (
+                            owner_route is not None and response.status_code == 204
+                            and not (
+                                owner_route.kind == "attachment_metadata"
+                                and not any(
+                                    name.lower().startswith(ATTACHMENT_METADATA_PREFIX)
+                                    for name, _ in response.headers.raw
+                                )
+                            )
+                        ):
                             if approved == [ISSUE_STATUS_PREFLIGHT_APPROVED]:
                                 rendered = None
                                 render = owner_route.render
@@ -3084,6 +3218,12 @@ class PythonFrontController:
                                     files_approval = self._files_index_approval(response, owner_route)
                                     if files_approval is not None and await response.aread() == b"":
                                         render = partial(render, approval=files_approval)
+                                    else:
+                                        render = None
+                                if owner_route.kind == "attachment_metadata":
+                                    attachment_approval = self._attachment_metadata_approval(response, owner_route)
+                                    if attachment_approval is not None and await response.aread() == b"":
+                                        render = partial(render, approval=attachment_approval)
                                     else:
                                         render = None
                                 news_global_approval = None
@@ -3802,6 +3942,7 @@ class PythonFrontController:
                                         IssueIndexShadowUnavailable,
                                         TimeEntryIndexShadowUnavailable,
                                         FilesIndexShadowUnavailable,
+                                        AttachmentMetadataShadowUnavailable,
                                         NewsGlobalIndexShadowUnavailable,
                                         WikiIndexRouteUnavailable,
                                         WikiDetailRouteUnavailable,
@@ -3849,24 +3990,43 @@ class PythonFrontController:
                                     if rendered is not None
                                     else None
                                 )
-                                if owner_route.kind == "files_index" and owned_headers is not None:
+                                if owner_route.kind in {"files_index", "attachment_metadata"} and owned_headers is not None:
                                     await response.aclose()
                                     second = await client.send(
                                         httpx.Request(method, url, headers=request_headers),
                                         stream=True,
                                     )
                                     second_headers = self._response_headers(second.headers.raw)
-                                    if second.status_code == 204:
-                                        second_approval = self._files_index_approval(second, owner_route)
+                                    if second.status_code == 204 and not (
+                                        owner_route.kind == "attachment_metadata"
+                                        and not any(
+                                            name.lower().startswith(ATTACHMENT_METADATA_PREFIX)
+                                            for name, _ in second.headers.raw
+                                        )
+                                    ):
+                                        approval_parser = (
+                                            self._files_index_approval
+                                            if owner_route.kind == "files_index"
+                                            else self._attachment_metadata_approval
+                                        )
+                                        first_approval = (
+                                            files_approval if owner_route.kind == "files_index"
+                                            else attachment_approval
+                                        )
+                                        second_approval = approval_parser(second, owner_route)
                                         if (
-                                            second_approval == files_approval
+                                            second_approval == first_approval
                                             and await second.aread() == b""
                                         ):
                                             etag_digest = hashlib.sha256(rendered).hexdigest()[:32]
                                             owned_headers = self._owned_json_headers(
                                                 second_headers, len(rendered),
                                                 etag=b'W/"' + etag_digest.encode("ascii") + b'"',
-                                                cache_control=b"max-age=0, private, must-revalidate",
+                                                cache_control=(
+                                                    b"max-age=0, private, must-revalidate"
+                                                    if owner_route.kind in {"files_index", "attachment_metadata"}
+                                                    else b"no-store"
+                                                ),
                                             )
                                         else:
                                             owned_headers = None
@@ -3874,7 +4034,7 @@ class PythonFrontController:
                                     else:
                                         response = second
                                         response_headers = second_headers
-                                        files_second_passthrough = True
+                                        private_second_passthrough = True
                                         owned_headers = None
                                 if owned_headers is not None:
                                     await send(
@@ -3938,6 +4098,8 @@ class PythonFrontController:
                                         self.time_entry_index_owned_responses += 1
                                     elif owner_route.kind == "files_index":
                                         self.files_index_owned_responses += 1
+                                    elif owner_route.kind == "attachment_metadata":
+                                        self.attachment_metadata_owned_responses += 1
                                     elif owner_route.kind == "news_global_index":
                                         self.news_global_index_owned_responses += 1
                                     elif owner_route.kind == "wiki_index":
@@ -3965,7 +4127,7 @@ class PythonFrontController:
                                     elif owner_route.kind == "issue_relation_detail":
                                         self.issue_relation_detail_owned_responses += 1
                                     return
-                            if not (files_second_passthrough or second_fallback):
+                            if not (private_second_passthrough or second_fallback):
                                 await response.aclose()
                                 response = await client.send(
                                     httpx.Request(method, url, headers=forwarded), stream=True
@@ -3984,9 +4146,11 @@ class PythonFrontController:
                             or int(content_length) > self.limits.response_bytes
                         ):
                             raise ProxyUpstreamError
-                        skip_candidate = files_second_passthrough or second_fallback or (
+                        skip_candidate = private_second_passthrough or second_fallback or (
                             owner_route is not None
-                            and owner_route.kind in {"files_index", "news_global_index"}
+                            and owner_route.kind in {
+                                "files_index", "attachment_metadata", "news_global_index",
+                            }
                         )
                         candidate = None if skip_candidate else self._json_candidate(
                             method, target, first_chunk, more,
@@ -4268,6 +4432,7 @@ class PythonFrontController:
             if name.lower() not in excluded
             and name.lower() not in OWNER_PREFLIGHT_HEADERS
             and not name.lower().startswith(FILES_INDEX_PREFIX)
+            and not name.lower().startswith(ATTACHMENT_METADATA_PREFIX)
             and not name.lower().startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
         ]
 
@@ -4526,6 +4691,14 @@ def main() -> None:
     if files_index_owner_mode not in {"0", "1"}:
         raise ValueError("Files index owner mode is invalid")
     files_index_owner_token = os.environ.get("REDMINE_PYTHON_FRONT_FILES_INDEX_OWNER_TOKEN")
+    attachment_metadata_owner_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_ATTACHMENT_METADATA_OWNER", "0"
+    )
+    if attachment_metadata_owner_mode not in {"0", "1"}:
+        raise ValueError("Attachment metadata owner mode is invalid")
+    attachment_metadata_owner_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_ATTACHMENT_METADATA_OWNER_TOKEN"
+    )
     news_global_index_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_NEWS_GLOBAL_INDEX_OWNER", "0")
     if news_global_index_owner_mode not in {"0", "1"}:
         raise ValueError("Global News index owner mode is invalid")
@@ -4809,6 +4982,17 @@ def main() -> None:
         files_index_owner_token=(
             files_index_owner_token.encode("ascii")
             if files_index_owner_mode == "1" and files_index_owner_token
+            else None
+        ),
+        attachment_metadata_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_ATTACHMENT_METADATA_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_ATTACHMENT_METADATA_SQLITE_DB")
+            else None
+        ),
+        attachment_metadata_owner_mode=attachment_metadata_owner_mode == "1",
+        attachment_metadata_owner_token=(
+            attachment_metadata_owner_token.encode("ascii")
+            if attachment_metadata_owner_mode == "1" and attachment_metadata_owner_token
             else None
         ),
         news_global_index_database=(
