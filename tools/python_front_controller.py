@@ -53,6 +53,11 @@ from python_attachment_metadata_shadow import (
 )
 from python_news_global_index_shadow import NewsGlobalIndexShadowUnavailable, news_global_index_certified_json
 from python_issue_priorities_xml_route import IssuePrioritiesXmlUnavailable, issue_priorities_xml
+from python_enumerations_xml_route import (
+    EnumerationXmlUnavailable,
+    document_categories_xml,
+    time_entry_activities_xml,
+)
 from python_issue_priorities_route import (
     MAX_ISSUE_PRIORITIES_JSON_BYTES,
     IssuePrioritiesRouteUnavailable,
@@ -219,6 +224,18 @@ ISSUE_PRIORITIES_XML_PREFLIGHT_HEADER = ISSUE_PRIORITIES_XML_PREFIX + b"prefligh
 ISSUE_PRIORITIES_XML_ANONYMOUS_ID_HEADER = ISSUE_PRIORITIES_XML_PREFIX + b"anonymous-id"
 ISSUE_PRIORITIES_XML_COUNT_HEADER = ISSUE_PRIORITIES_XML_PREFIX + b"count"
 ISSUE_PRIORITIES_XML_DIGEST_HEADER = ISSUE_PRIORITIES_XML_PREFIX + b"digest"
+DOCUMENT_CATEGORIES_XML_PATH = b"/enumerations/document_categories.xml"
+DOCUMENT_CATEGORIES_XML_PREFIX = b"x-redmine-python-document-categories-xml-"
+DOCUMENT_CATEGORIES_XML_PREFLIGHT_HEADER = DOCUMENT_CATEGORIES_XML_PREFIX + b"preflight"
+DOCUMENT_CATEGORIES_XML_ANONYMOUS_ID_HEADER = DOCUMENT_CATEGORIES_XML_PREFIX + b"anonymous-id"
+DOCUMENT_CATEGORIES_XML_COUNT_HEADER = DOCUMENT_CATEGORIES_XML_PREFIX + b"count"
+DOCUMENT_CATEGORIES_XML_DIGEST_HEADER = DOCUMENT_CATEGORIES_XML_PREFIX + b"digest"
+TIME_ENTRY_ACTIVITIES_XML_PATH = b"/enumerations/time_entry_activities.xml"
+TIME_ENTRY_ACTIVITIES_XML_PREFIX = b"x-redmine-python-time-entry-activities-xml-"
+TIME_ENTRY_ACTIVITIES_XML_PREFLIGHT_HEADER = TIME_ENTRY_ACTIVITIES_XML_PREFIX + b"preflight"
+TIME_ENTRY_ACTIVITIES_XML_ANONYMOUS_ID_HEADER = TIME_ENTRY_ACTIVITIES_XML_PREFIX + b"anonymous-id"
+TIME_ENTRY_ACTIVITIES_XML_COUNT_HEADER = TIME_ENTRY_ACTIVITIES_XML_PREFIX + b"count"
+TIME_ENTRY_ACTIVITIES_XML_DIGEST_HEADER = TIME_ENTRY_ACTIVITIES_XML_PREFIX + b"digest"
 ISSUE_PRIORITIES_JSON_PATH = b"/enumerations/issue_priorities.json"
 ISSUE_PRIORITIES_JSON_PREFIX = b"x-redmine-python-issue-priorities-json-"
 ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER = ISSUE_PRIORITIES_JSON_PREFIX + b"preflight"
@@ -469,6 +486,14 @@ OWNER_PREFLIGHT_HEADERS = {
     DOCUMENT_CATEGORIES_JSON_ANONYMOUS_ID_HEADER,
     DOCUMENT_CATEGORIES_JSON_COUNT_HEADER,
     DOCUMENT_CATEGORIES_JSON_DIGEST_HEADER,
+    DOCUMENT_CATEGORIES_XML_PREFLIGHT_HEADER,
+    DOCUMENT_CATEGORIES_XML_ANONYMOUS_ID_HEADER,
+    DOCUMENT_CATEGORIES_XML_COUNT_HEADER,
+    DOCUMENT_CATEGORIES_XML_DIGEST_HEADER,
+    TIME_ENTRY_ACTIVITIES_XML_PREFLIGHT_HEADER,
+    TIME_ENTRY_ACTIVITIES_XML_ANONYMOUS_ID_HEADER,
+    TIME_ENTRY_ACTIVITIES_XML_COUNT_HEADER,
+    TIME_ENTRY_ACTIVITIES_XML_DIGEST_HEADER,
     ISSUE_CATEGORIES_PREFLIGHT_HEADER,
     ISSUE_CATEGORY_DETAIL_PREFLIGHT_HEADER,
     ISSUE_CATEGORY_DETAIL_CATEGORY_ID_HEADER,
@@ -893,6 +918,12 @@ class PythonFrontController:
         issue_priorities_xml_database: Path | None = None,
         issue_priorities_xml_owner_mode: bool = False,
         issue_priorities_xml_owner_token: bytes | None = None,
+        document_categories_xml_database: Path | None = None,
+        document_categories_xml_owner_mode: bool = False,
+        document_categories_xml_owner_token: bytes | None = None,
+        time_entry_activities_xml_database: Path | None = None,
+        time_entry_activities_xml_owner_mode: bool = False,
+        time_entry_activities_xml_owner_token: bytes | None = None,
         time_entry_activities_database: Path | None = None,
         time_entry_activities_owner_mode: bool = False,
         time_entry_activities_owner_token: bytes | None = None,
@@ -1253,6 +1284,18 @@ class PythonFrontController:
             or not OWNER_TOKEN.fullmatch(issue_priorities_xml_owner_token)
         ):
             raise ValueError("Issue priorities XML owner configuration is invalid")
+        for label, enabled, database, token in (
+            ("Document categories XML", document_categories_xml_owner_mode,
+             document_categories_xml_database, document_categories_xml_owner_token),
+            ("Time entry activities XML", time_entry_activities_xml_owner_mode,
+             time_entry_activities_xml_database, time_entry_activities_xml_owner_token),
+        ):
+            if type(enabled) is not bool or (enabled and (
+                database is None or not isinstance(database, Path)
+                or not database.is_absolute() or not isinstance(token, bytes)
+                or not OWNER_TOKEN.fullmatch(token)
+            )):
+                raise ValueError(f"{label} owner configuration is invalid")
         if type(issue_priorities_owner_mode) is not bool:
             raise ValueError("Issue priorities owner mode is invalid")
         if issue_priorities_owner_mode and (
@@ -1627,6 +1670,8 @@ class PythonFrontController:
                 (trackers_owner_mode, trackers_owner_token),
                 (issue_priorities_owner_mode, issue_priorities_owner_token),
                 (issue_priorities_xml_owner_mode, issue_priorities_xml_owner_token),
+                (document_categories_xml_owner_mode, document_categories_xml_owner_token),
+                (time_entry_activities_xml_owner_mode, time_entry_activities_xml_owner_token),
                 (time_entry_activities_owner_mode, time_entry_activities_owner_token),
                 (document_categories_owner_mode, document_categories_owner_token),
                 (issue_categories_owner_mode, issue_categories_owner_token),
@@ -1754,6 +1799,17 @@ class PythonFrontController:
                 _sqlite_file(issue_priorities_xml_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Issue priorities XML owner database is invalid") from exc
+        for label, enabled, database in (
+            ("Document categories XML", document_categories_xml_owner_mode,
+             document_categories_xml_database),
+            ("Time entry activities XML", time_entry_activities_xml_owner_mode,
+             time_entry_activities_xml_database),
+        ):
+            if enabled:
+                try:
+                    _sqlite_file(database)
+                except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                    raise ValueError(f"{label} owner database is invalid") from exc
         if issue_priorities_owner_mode:
             try:
                 _sqlite_file(issue_priorities_database)
@@ -1977,6 +2033,16 @@ class PythonFrontController:
         self.issue_priorities_xml_owner_token = (
             issue_priorities_xml_owner_token if issue_priorities_xml_owner_mode else None
         )
+        self.document_categories_xml_database = document_categories_xml_database
+        self.document_categories_xml_owner_mode = document_categories_xml_owner_mode
+        self.document_categories_xml_owner_token = (
+            document_categories_xml_owner_token if document_categories_xml_owner_mode else None
+        )
+        self.time_entry_activities_xml_database = time_entry_activities_xml_database
+        self.time_entry_activities_xml_owner_mode = time_entry_activities_xml_owner_mode
+        self.time_entry_activities_xml_owner_token = (
+            time_entry_activities_xml_owner_token if time_entry_activities_xml_owner_mode else None
+        )
         self.issue_priorities_owner_token = (
             issue_priorities_owner_token if issue_priorities_owner_mode else None
         )
@@ -2171,6 +2237,8 @@ class PythonFrontController:
         self.issue_priorities_promotions = 0
         self.issue_priorities_owned_responses = 0
         self.issue_priorities_xml_owned_responses = 0
+        self.document_categories_xml_owned_responses = 0
+        self.time_entry_activities_xml_owned_responses = 0
         self.time_entry_activities_promotions = 0
         self.time_entry_activities_owned_responses = 0
         self.document_categories_promotions = 0
@@ -3531,6 +3599,173 @@ class PythonFrontController:
             return await ordinary()
         return 200, headers, body, True
 
+    def _enumeration_xml_candidate(
+        self, method: str, target: bytes, path: object, body: bytes,
+        more: bool, headers: list[tuple[bytes, bytes]],
+    ) -> tuple[bytes, Path, bytes, Callable[..., bytes]] | None:
+        routes = (
+            (DOCUMENT_CATEGORIES_XML_PATH, self.document_categories_xml_owner_mode,
+             self.document_categories_xml_database, self.document_categories_xml_owner_token,
+             document_categories_xml, DOCUMENT_CATEGORIES_XML_PREFIX),
+            (TIME_ENTRY_ACTIVITIES_XML_PATH, self.time_entry_activities_xml_owner_mode,
+             self.time_entry_activities_xml_database, self.time_entry_activities_xml_owner_token,
+             time_entry_activities_xml, TIME_ENTRY_ACTIVITIES_XML_PREFIX),
+        )
+        selected = next((route for route in routes if route[0] == target), None)
+        if selected is None or not selected[1] or (
+            method != "GET" or path != target.decode("ascii") or body or more
+            or [value for name, value in headers if name == b"accept-encoding"] != [b"identity"]
+        ):
+            return None
+        if any(
+            name in OWNER_UNSUPPORTED_REQUEST_HEADERS or name in {
+                b"authorization", b"proxy-authorization", b"cookie",
+                b"x-redmine-api-key", b"x-redmine-switch-user",
+                b"x-auth-request-user", b"x-remote-user", b"remote-user",
+                b"forwarded", b"x-real-ip", b"x-original-url",
+                b"x-rewrite-url", b"x-redmine-nometa",
+            } or name.startswith(b"x-forwarded-")
+            or name.startswith(b"x-redmine-python-")
+            for name, _ in headers
+        ):
+            return None
+        return selected[5], selected[2], selected[3], selected[4]
+
+    @staticmethod
+    def _enumeration_xml_approval(
+        status: int, headers: list[tuple[bytes, bytes]], body: bytes, prefix: bytes,
+    ) -> tuple[int, int, str] | None:
+        private = [(name.lower(), value) for name, value in headers
+                   if name.lower().startswith(b"x-redmine-python-")]
+        expected = {prefix + name for name in (b"preflight", b"anonymous-id", b"count", b"digest")}
+        stable = {
+            b"x-frame-options": b"SAMEORIGIN",
+            b"x-xss-protection": b"1; mode=block",
+            b"x-content-type-options": b"nosniff",
+            b"x-download-options": b"noopen",
+            b"x-permitted-cross-domain-policies": b"none",
+            b"referrer-policy": b"strict-origin-when-cross-origin",
+        }
+        allowed = expected | set(stable) | {
+            b"cache-control", b"content-length", b"date", b"x-request-id", b"x-runtime",
+        }
+        names = [name.lower() for name, _ in headers]
+        normalized = {name.lower(): value for name, value in headers}
+        date = normalized.get(b"date", b"")
+        try:
+            canonical_date = datetime.strptime(
+                date.decode("ascii"), "%a, %d %b %Y %H:%M:%S GMT"
+            ).strftime("%a, %d %b %Y %H:%M:%S GMT").encode("ascii")
+        except (UnicodeError, ValueError):
+            return None
+        if (
+            status != 204 or body or len(private) != 4
+            or {name for name, _ in private} != expected
+            or len(names) != len(set(names))
+            or any(name not in allowed for name in names)
+            or canonical_date != date
+            or [value for name, value in headers if name.lower() == b"cache-control"]
+            != [b"private, no-store"]
+            or [value for name, value in headers if name.lower() == b"content-length"]
+            not in ([], [b"0"])
+            or any(normalized.get(name) != value for name, value in stable.items())
+        ):
+            return None
+        values = dict(private)
+        anonymous, count, digest = (
+            values[prefix + b"anonymous-id"], values[prefix + b"count"],
+            values[prefix + b"digest"],
+        )
+        if (
+            values[prefix + b"preflight"] != b"approved"
+            or OWNER_APPROVED_ID.fullmatch(anonymous) is None
+            or re.fullmatch(rb"(?:0|[1-9][0-9]{0,2})", count) is None
+            or int(anonymous) > 2**63 - 1 or int(count) > 256
+            or OWNER_APPROVED_DIGEST.fullmatch(digest) is None
+        ):
+            return None
+        return int(anonymous), int(count), digest.decode("ascii")
+
+    async def _enumeration_xml_reply(
+        self, client: httpx.AsyncClient, url: httpx.URL,
+        forwarded: list[tuple[bytes, bytes]], deadline: float,
+        route: tuple[bytes, Path, bytes, Callable[..., bytes]],
+    ) -> tuple[int, list[tuple[bytes, bytes]], bytes, bool]:
+        prefix, database, token, renderer = route
+
+        async def fetch(private: bool):
+            request_headers = forwarded + ([(prefix + b"preflight", token)] if private else [])
+            response = await client.send(httpx.Request("GET", url, headers=request_headers), stream=True)
+            try:
+                raw = response.headers.raw
+                try:
+                    public = self._response_headers(raw)
+                    length = next((value for name, value in public if name == b"content-length"), None)
+                    if length is not None and (not length.isdigit() or int(length) > self.limits.response_bytes):
+                        raise ProxyUpstreamError
+                    chunks = []
+                    size = 0
+                    async for chunk in response.aiter_raw(chunk_size=16 * 1024):
+                        size += len(chunk)
+                        if size > self.limits.response_bytes:
+                            raise ProxyUpstreamError
+                        chunks.append(chunk)
+                    return response.status_code, raw, public, b"".join(chunks), False
+                except ProxyUpstreamError:
+                    if not private:
+                        raise
+                    return response.status_code, raw, [], b"", True
+            finally:
+                await response.aclose()
+
+        async def ordinary():
+            status, _, headers, body, invalid = await fetch(False)
+            if invalid or status == 204:
+                raise ProxyUpstreamError
+            return status, headers, body, False
+
+        first_status, first_raw, first_headers, first_body, first_invalid = await fetch(True)
+        if first_invalid:
+            if any(name.lower().startswith(b"x-redmine-python-") for name, _ in first_raw):
+                return await ordinary()
+            raise ProxyUpstreamError
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in first_raw):
+            if first_status == 204:
+                raise ProxyUpstreamError
+            return first_status, first_headers, first_body, False
+        first = self._enumeration_xml_approval(first_status, first_raw, first_body, prefix)
+        if first is None:
+            return await ordinary()
+        read_budget = min(
+            SCALAR_READ_SECONDS,
+            deadline - asyncio.get_running_loop().time() - SCALAR_SEND_RESERVE_SECONDS,
+        )
+        if read_budget < SCALAR_MIN_READ_SECONDS:
+            return await ordinary()
+        try:
+            body = await asyncio.wait_for(
+                asyncio.to_thread(
+                    renderer, database, expected_anonymous_id=first[0],
+                    expected_count=first[1], expected_digest=first[2],
+                ), timeout=read_budget,
+            )
+        except (EnumerationXmlUnavailable, TimeoutError):
+            return await ordinary()
+        second_status, second_raw, second_headers, second_body, second_invalid = await fetch(True)
+        if second_invalid:
+            if any(name.lower().startswith(b"x-redmine-python-") for name, _ in second_raw):
+                return await ordinary()
+            raise ProxyUpstreamError
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in second_raw):
+            if second_status == 204:
+                raise ProxyUpstreamError
+            return second_status, second_headers, second_body, False
+        second = self._enumeration_xml_approval(second_status, second_raw, second_body, prefix)
+        headers = self._issue_priorities_xml_headers(second_raw, body) if second == first else None
+        if headers is None:
+            return await ordinary()
+        return 200, headers, body, True
+
     def _issue_priorities_json_candidate(
         self, method: str, target: bytes, path: object, body: bytes,
         more: bool, headers: list[tuple[bytes, bytes]],
@@ -4798,6 +5033,9 @@ class PythonFrontController:
             issue_priorities_xml_candidate = self._issue_priorities_xml_candidate(
                 method, target, scope.get("path"), first_chunk, more, headers,
             )
+            enumeration_xml_candidate = self._enumeration_xml_candidate(
+                method, target, scope.get("path"), first_chunk, more, headers,
+            )
             issue_priorities_json_candidate = self._issue_priorities_json_candidate(
                 method, target, scope.get("path"), first_chunk, more, headers,
             )
@@ -4905,6 +5143,25 @@ class PythonFrontController:
                         await send({"type": "http.response.body", "body": priority_xml_body})
                         if priority_xml_owned:
                             self.issue_priorities_xml_owned_responses += 1
+                        return
+                    if enumeration_xml_candidate:
+                        enum_status, enum_headers, enum_body, enum_owned = (
+                            await self._enumeration_xml_reply(
+                                client, url, forwarded, response_deadline,
+                                enumeration_xml_candidate,
+                            )
+                        )
+                        await send({
+                            "type": "http.response.start", "status": enum_status,
+                            "headers": enum_headers,
+                        })
+                        started = True
+                        await send({"type": "http.response.body", "body": enum_body})
+                        if enum_owned:
+                            if target == DOCUMENT_CATEGORIES_XML_PATH:
+                                self.document_categories_xml_owned_responses += 1
+                            else:
+                                self.time_entry_activities_xml_owned_responses += 1
                         return
                     if issue_priorities_json_candidate:
                         priority_status, priority_headers, priority_body, priority_owned = (
@@ -7022,6 +7279,22 @@ def main() -> None:
     if issue_priorities_xml_mode not in {"0", "1"}:
         raise ValueError("Issue priorities XML owner mode is invalid")
     issue_priorities_xml_token = os.environ.get("REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_XML_OWNER_TOKEN")
+    document_categories_xml_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_XML_OWNER", "0"
+    )
+    if document_categories_xml_mode not in {"0", "1"}:
+        raise ValueError("Document categories XML owner mode is invalid")
+    document_categories_xml_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_XML_OWNER_TOKEN"
+    )
+    time_entry_activities_xml_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_TIME_ENTRY_ACTIVITIES_XML_OWNER", "0"
+    )
+    if time_entry_activities_xml_mode not in {"0", "1"}:
+        raise ValueError("Time entry activities XML owner mode is invalid")
+    time_entry_activities_xml_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_TIME_ENTRY_ACTIVITIES_XML_OWNER_TOKEN"
+    )
     issue_priorities_owner_mode = os.environ.get(
         "REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_OWNER", "0"
     )
@@ -7418,6 +7691,26 @@ def main() -> None:
         issue_priorities_xml_owner_token=(
             issue_priorities_xml_token.encode("ascii")
             if issue_priorities_xml_mode == "1" and issue_priorities_xml_token else None
+        ),
+        document_categories_xml_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_XML_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_XML_SQLITE_DB")
+            else None
+        ),
+        document_categories_xml_owner_mode=document_categories_xml_mode == "1",
+        document_categories_xml_owner_token=(
+            document_categories_xml_token.encode("ascii")
+            if document_categories_xml_mode == "1" and document_categories_xml_token else None
+        ),
+        time_entry_activities_xml_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_TIME_ENTRY_ACTIVITIES_XML_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_TIME_ENTRY_ACTIVITIES_XML_SQLITE_DB")
+            else None
+        ),
+        time_entry_activities_xml_owner_mode=time_entry_activities_xml_mode == "1",
+        time_entry_activities_xml_owner_token=(
+            time_entry_activities_xml_token.encode("ascii")
+            if time_entry_activities_xml_mode == "1" and time_entry_activities_xml_token else None
         ),
         issue_priorities_owner_token=(
             issue_priorities_owner_token.encode("ascii")

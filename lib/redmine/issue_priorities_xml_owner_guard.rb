@@ -8,7 +8,7 @@ require 'redmine/role_detail_xml_owner_guard'
 
 module Redmine
   module IssuePrioritiesXmlOwnerGuard
-    CONTROLLER_SHA256 = '88bb2bc99a42eeb257e8ce85407249247a915df9e0e97c42d95cf051f23a227d'
+    CONTROLLER_SHA256 = '4fed910bb9944e710084910062241437df45c1cf4b0b8607c142cc4fe0f3cf3c'
     SOURCE_SHA256 = {
       'config/application.rb' => '6cdc7384c24f20230c56fd9333fb0b632dffda279939a788c8fb24cc0e403288',
       'config/initializers/inflections.rb' => 'a7355bed3b2b87186405c433cd1aa0c78b0d2746c570193bf65e2a0acf389366',
