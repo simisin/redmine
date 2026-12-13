@@ -7,17 +7,37 @@ require 'open3'
 require 'pathname'
 
 class Redmine::ApiTest::PythonDocumentCategoriesRouteTest < Redmine::ApiTest::Base
-  # The Python subprocess needs committed fixtures from the SQLite file.
   self.use_transactional_tests = false
-  OWNER_HEADER = 'X-Redmine-Python-Document-Categories-Preflight'
+  OWNER_HEADER = 'X-Redmine-Python-Document-Categories-Json-Preflight'
   OWNER_TOKEN = 'synthetic-categories-token-with-no-production-use'
+  PUBLIC_HOST = 'www.example.com'
 
   def setup
-    # Base toggles this setting in SQLite; keep this suite's settings process-local.
-    Setting.stubs(:rest_api_enabled=)
-    Setting.stubs(:rest_api_enabled?).returns(true)
     super
-    Setting.stubs(:login_required?).returns(false)
+    @saved_env = %w[
+      REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_OWNER
+      REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_OWNER_TOKEN
+      REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_PUBLIC_HOST TZ
+    ].index_with {|name| ENV[name]}
+    ENV['REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_OWNER'] = '1'
+    ENV['REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_OWNER_TOKEN'] = OWNER_TOKEN
+    ENV['REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_PUBLIC_HOST'] = PUBLIC_HOST
+    ENV['TZ'] = 'UTC'
+    @previous_login_required = Setting.login_required
+    @previous_rest_api_enabled = Setting.rest_api_enabled
+    Setting.login_required = '0'
+    Setting.rest_api_enabled = '1'
+    User.anonymous
+    DocumentCategory.shared.sorted.to_a
+    User.current = nil
+  end
+
+  def teardown
+    Setting.login_required = @previous_login_required
+    Setting.rest_api_enabled = @previous_rest_api_enabled
+    @saved_env&.each {|key, value| value.nil? ? ENV.delete(key) : ENV[key] = value}
+    User.current = nil
+    super
   end
 
   test 'anonymous document category JSON matches the Python read-only candidate' do
@@ -44,100 +64,274 @@ class Redmine::ApiTest::PythonDocumentCategoriesRouteTest < Redmine::ApiTest::Ba
     assert_python_document_categories_candidate_matches
   end
 
-  test 'shared inactive category ordering and stored default flags are preserved' do
+  test 'shared inactive category ordering and Rails custom fields are preserved' do
+    require_sqlite_candidate
+    inactive = DocumentCategory.find(16)
+    project_specific = DocumentCategory.find(1)
+    previous_position = inactive.position
+    previous_project = project_specific.project_id
+    inactive.update_columns(:position => 0)
+    project_specific.update_columns(:project_id => 1)
+    field = DocumentCategoryCustomField.generate!(:field_format => 'string')
+    inactive.custom_field_values = {field.id.to_s => 'Rails-owned value'}
+    inactive.save!
+
+    get '/enumerations/document_categories.json'
+    assert_response :success
+    categories = response.parsed_body.fetch('document_categories')
+    assert_equal 16, categories.first.fetch('id')
+    assert_equal false, categories.first.fetch('active')
+    assert_not categories.any? {|item| item.fetch('id') == 1}
+    assert_equal 'Rails-owned value', categories.first.fetch('custom_fields').first.fetch('value')
+    assert_python_document_categories_candidate_matches
+  ensure
+    inactive&.update_columns(:position => previous_position) if previous_position
+    project_specific&.update_columns(:project_id => previous_project) if project_specific
+    field&.destroy
+  end
+
+  test 'stored default flags do not inherit the DocumentCategory fallback' do
     require_sqlite_candidate
     get '/enumerations/document_categories.json'
     assert_response :success
     categories = response.parsed_body.fetch('document_categories')
     assert_equal [1, 2, 3, 16], categories.map {|category| category.fetch('id')}
-    assert_equal false, categories.last.fetch('active')
     assert_equal [false, false, false, false], categories.map {|category| category.fetch('is_default')}
     assert_equal 1, DocumentCategory.default.id
-    assert_python_document_categories_candidate_matches
-  end
-
-  test 'Python independently renders the core category JSON bytes' do
-    require_sqlite_candidate
-    get '/enumerations/document_categories.json'
-    assert_response :success
-    assert_python_document_categories_candidate_matches(:independent => true)
+    assert_equal false, categories.last.fetch('active')
+    ordinary_body = response.body.b
+    approved_response
+    assert_equal ordinary_body, python_body_from_approval
   end
 
   test 'login-required anonymous document category JSON is denied before comparison' do
-    Setting.stubs(:login_required?).returns(true)
+    Setting.login_required = '1'
     get '/enumerations/document_categories.json'
     assert_response :unauthorized
   end
 
   test 'invalid API key follows Rails denial when login is required' do
-    Setting.stubs(:login_required?).returns(true)
+    Setting.login_required = '1'
     get '/enumerations/document_categories.json', :headers => {'X-Redmine-API-Key' => 'invalid'}
     assert_response :unauthorized
   end
 
-  test 'private preflight follows Rails authentication and skips core rendering' do
-    with_owner_token do
-      Redmine::Plugin.stubs(:registered_plugins).returns({})
-      Redmine::PluginLoader.stubs(:directories).returns([])
-      get '/enumerations/document_categories.json', :headers => {OWNER_HEADER => OWNER_TOKEN}
-      assert_response :no_content
-      assert_equal 'approved', response.headers[OWNER_HEADER]
-      assert_empty response.body
+  test 'private approval binds Rails categories to exact Python JSON bytes' do
+    require_sqlite_candidate
+    get '/enumerations/document_categories.json', :headers => front_headers
+    assert_response :success
+    ordinary_body = response.body.b
+    assert_equal 'application/json; charset=utf-8', response.headers['Content-Type']
+    assert_equal 'max-age=0, private, must-revalidate', response.headers['Cache-Control']
+    assert_equal %(W/"#{Digest::SHA256.hexdigest(ordinary_body)[0, 32]}"), response.headers['ETag']
 
-      Setting.stubs(:login_required?).returns(true)
-      get '/enumerations/document_categories.json', :headers => {OWNER_HEADER => OWNER_TOKEN}
-      assert_response :unauthorized
-      token = Token.create!(:user => User.find(1), :action => 'api')
-      get '/enumerations/document_categories.json', :headers => {
-        OWNER_HEADER => OWNER_TOKEN, 'X-Redmine-API-Key' => token.value
-      }
-      assert_response :no_content
+    approved_response
+    assert_equal ordinary_body, python_body_from_approval
+  end
+
+  test 'successful approval completes callbacks without SQL or session writes' do
+    require_sqlite_candidate
+    approved_response
+    writes = []
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      writes << payload[:sql] unless /\ASELECT\b/i.match?(payload[:sql].to_s.lstrip)
+    end
+    begin
+      get '/enumerations/document_categories.json', :headers => front_headers.merge(OWNER_HEADER => OWNER_TOKEN)
     ensure
-      token&.destroy
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+    assert_response :no_content
+    assert_empty writes
+    assert_nil response.headers['Set-Cookie']
+    assert_equal false, Redmine::SudoMode.was_used?
+  end
+
+  test 'credentials, private fields, plugins, and custom fields stay on Rails' do
+    require_sqlite_candidate
+    base = front_headers.merge(OWNER_HEADER => OWNER_TOKEN)
+    get '/enumerations/document_categories.json', :headers => base.merge('Accept-Encoding' => 'gzip')
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
+    get '/enumerations/document_categories.json?unused=1', :headers => base
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
+    get '/enumerations/document_categories.json', :headers => base.merge(
+      'X-Redmine-Python-Future-Owner-Preflight' => 'forged'
+    )
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
+    get '/enumerations/document_categories.json', :headers => base.merge('Cookie' => 'synthetic=x')
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
+
+    field = DocumentCategoryCustomField.generate!(:field_format => 'string')
+    get '/enumerations/document_categories.json', :headers => base
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
+    field.destroy
+    field = nil
+
+    Redmine::Plugin.stubs(:registered_plugins).returns({:synthetic => Object.new})
+    get '/enumerations/document_categories.json', :headers => base
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
+  ensure
+    field&.destroy
+  end
+
+  test 'login requirement and API credentials remain Rails owned' do
+    base = front_headers.merge(OWNER_HEADER => OWNER_TOKEN)
+    Setting.login_required = '1'
+    get '/enumerations/document_categories.json', :headers => base
+    assert_response :unauthorized
+    Setting.login_required = '0'
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    get '/enumerations/document_categories.json', :headers => base.merge('X-Redmine-API-Key' => token.value)
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
+  ensure
+    token&.destroy
+  end
+
+  test 'plugin directories keep document category JSON on Rails' do
+    require_sqlite_candidate
+    approved_response
+    Redmine::PluginLoader.stubs(:directories).returns(['synthetic'])
+    assert_marked_rails_fallback
+  ensure
+    Redmine::PluginLoader.unstub(:directories)
+  end
+
+  test 'Python independently renders the core category JSON bytes' do
+    require_sqlite_candidate
+    category = DocumentCategory.find(2)
+    previous_name = category.name
+    category.update_columns(:name => "日本語 \"High\" & <level> \u0001\n😀 \u2028 \u2029")
+    get '/enumerations/document_categories.json', :headers => front_headers
+    assert_response :success
+    assert_python_document_categories_candidate_matches(:independent => true)
+    ordinary_body = response.body.b
+    assert_includes ordinary_body, '\\u0001\\n'.b
+    assert_includes ordinary_body, '😀'.b
+    approved_response
+    assert_equal ordinary_body, python_body_from_approval
+  ensure
+    category&.update_columns(:name => previous_name) if previous_name
+  end
+
+  test 'changed controller source refuses marked approval' do
+    require_sqlite_candidate
+    approved_response
+    original = Digest::SHA256.method(:file)
+    original_owner = original.owner
+    original_source = original.source_location
+    target = Rails.root.join('app/controllers/enumerations_controller.rb').to_s
+    other = Rails.root.join('app/models/enumeration.rb').to_s
+    changed = Struct.new(:hexdigest).new('0' * 64)
+    stub = Digest::SHA256.stubs(:file)
+    stub.with do |path|
+      changed.hexdigest = path.to_s == target ? '0' * 64 : original.call(path).hexdigest
+      true
+    end
+    stub.returns(changed)
+    assert_equal original.call(other).hexdigest, Digest::SHA256.file(other).hexdigest
+    assert_marked_rails_fallback
+  ensure
+    if original_owner
+      Digest::SHA256.unstub(:file)
+      assert_equal original_owner, Digest::SHA256.method(:file).owner
+      assert_equal original_source, Digest::SHA256.method(:file).source_location
     end
   end
 
-  test 'invalid token, plugins, and custom fields preserve Rails JSON' do
-    with_owner_token do
-      Redmine::Plugin.stubs(:registered_plugins).returns({})
-      Redmine::PluginLoader.stubs(:directories).returns([])
-      get '/enumerations/document_categories.json', :headers => {OWNER_HEADER => 'invalid'}
-      assert_response :success
-      get '/enumerations/document_categories.json?unused=1', :headers => {OWNER_HEADER => OWNER_TOKEN}
-      assert_response :success
-
-      DocumentCategoryCustomField.stubs(:exists?).returns(true)
-      get '/enumerations/document_categories.json', :headers => {OWNER_HEADER => OWNER_TOKEN}
-      assert_response :success
-      DocumentCategoryCustomField.stubs(:exists?).returns(false)
-      Redmine::Plugin.stubs(:registered_plugins).returns({:synthetic => Object.new})
-      get '/enumerations/document_categories.json', :headers => {OWNER_HEADER => OWNER_TOKEN}
-      assert_response :success
-    end
+  test 'changed callback inventory refuses marked approval' do
+    require_sqlite_candidate
+    approved_response
+    callbacks = EnumerationsController._process_action_callbacks.to_a
+    added = Object.new
+    added.define_singleton_method(:kind) {:after}
+    added.define_singleton_method(:filter) {:synthetic_write}
+    EnumerationsController.stubs(:_process_action_callbacks).returns(callbacks + [added])
+    assert_marked_rails_fallback
+  ensure
+    EnumerationsController.unstub(:_process_action_callbacks)
   end
 
-  test 'initialized plugin directories preserve Rails JSON' do
-    with_owner_token do
-      Redmine::Plugin.stubs(:registered_plugins).returns({})
-      Redmine::PluginLoader.stubs(:directories).returns(['synthetic'])
-      get '/enumerations/document_categories.json', :headers => {OWNER_HEADER => OWNER_TOKEN}
-      assert_response :success
-      assert response.parsed_body.fetch('document_categories').any?
-    end
+  test 'changed JSON serializer setting refuses marked approval' do
+    require_sqlite_candidate
+    approved_response
+    ActiveSupport::JSON::Encoding.stubs(:escape_html_entities_in_json).returns(false)
+    assert_marked_rails_fallback
+  ensure
+    ActiveSupport::JSON::Encoding.unstub(:escape_html_entities_in_json)
+  end
+
+  test 'changed Rack middleware inventory refuses marked approval' do
+    require_sqlite_candidate
+    approved_response
+    Rails.application.middleware.stubs(:to_a).returns([])
+    assert_marked_rails_fallback
+  ensure
+    Rails.application.middleware.unstub(:to_a)
   end
 
   private
 
-  def require_sqlite_candidate
-    skip 'The document category candidate supports SQLite only' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+  def assert_marked_rails_fallback
+    get '/enumerations/document_categories.json', :headers => front_headers.merge(OWNER_HEADER => OWNER_TOKEN)
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
+    assert_kind_of Array, response.parsed_body.fetch('document_categories')
   end
 
-  def with_owner_token
-    previous = ENV['REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_OWNER_TOKEN']
-    ENV['REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_OWNER_TOKEN'] = OWNER_TOKEN
-    yield
-  ensure
-    ENV['REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_OWNER_TOKEN'] = previous
+  def front_headers
+    {
+      'Host' => PUBLIC_HOST,
+      'Accept-Encoding' => 'identity',
+      'X-Forwarded-Proto' => 'https',
+      'X-Forwarded-Host' => PUBLIC_HOST,
+      'X-Forwarded-Port' => '443',
+      'X-Forwarded-For' => '127.0.0.1'
+    }
+  end
+
+  def approved_response
+    2.times {get '/enumerations/document_categories.json', :headers => front_headers.merge(OWNER_HEADER => OWNER_TOKEN)}
+    assert_response :no_content
+    assert_equal 'approved', response.headers[OWNER_HEADER]
+    assert_equal DocumentCategory.shared.count.to_s, response.headers['X-Redmine-Python-Document-Categories-Json-Count']
+    assert_equal 'private, no-store', response.headers['Cache-Control']
+    assert_empty response.body
+  end
+
+  def python_body_from_approval
+    database = File.expand_path(ActiveRecord::Base.connection_db_config.database, Rails.root)
+    script = <<~PYTHON
+      import sys
+      from pathlib import Path
+      sys.path.insert(0, sys.argv[1])
+      from python_document_categories_route import document_categories_approved_json
+      sys.stdout.buffer.write(document_categories_approved_json(
+          Path(sys.argv[2]), expected_anonymous_id=int(sys.argv[3]),
+          expected_count=int(sys.argv[4]), expected_digest=sys.argv[5]))
+    PYTHON
+    rendered, errors, status = Open3.capture3(
+      {'TZ' => 'UTC', 'PYTHONDONTWRITEBYTECODE' => '1'}, '/usr/bin/python3', '-I', '-S', '-c', script,
+      Rails.root.join('tools').to_s, database,
+      response.headers['X-Redmine-Python-Document-Categories-Json-Anonymous-ID'],
+      response.headers['X-Redmine-Python-Document-Categories-Json-Count'],
+      response.headers['X-Redmine-Python-Document-Categories-Json-Digest']
+    )
+    assert status.success?, errors
+    rendered.b
+  end
+
+  def require_sqlite_candidate
+    skip 'The document category candidate supports SQLite only' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
   end
 
   def assert_python_document_categories_candidate_matches(independent: false)
