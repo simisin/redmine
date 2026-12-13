@@ -5976,6 +5976,31 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rails_body, b"".join(item.get("body", b"") for item in output[1:]))
         self.assertEqual(0, front.project_issue_index_owned_responses)
 
+    async def test_project_issue_index_owner_does_not_repeat_normal_rails_204(self):
+        _, _, front, render = self.prepare_project_issue_index_owner()
+        path = b"/projects/onlinestore/issues.json"
+        normal = (204, [(b"cache-control", b"no-store"),
+                        (b"x-plugin-callback", b"once")], [b""])
+
+        self.backend.scripted_responses = [normal]
+        output = await self.request(front=front, method="GET", path=path,
+                                    query=b"", chunks=[b""])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertEqual(204, output[0]["status"])
+        self.assertIn((b"x-plugin-callback", b"once"), output[0]["headers"])
+        render.assert_not_called()
+
+        self.backend.requests.clear()
+        approval = self.project_issue_index_approval((7,))
+        render.return_value = b'{"issues":[{"id":7}]}'
+        self.backend.scripted_responses = [(204, approval, [b""]), normal]
+        output = await self.request(front=front, method="GET", path=path,
+                                    query=b"", chunks=[b""])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(204, output[0]["status"])
+        self.assertIn((b"x-plugin-callback", b"once"), output[0]["headers"])
+        self.assertEqual(0, front.project_issue_index_owned_responses)
+
     async def test_project_issue_index_owner_rejects_bad_approval_and_renderer_failure(self):
         _, _, front, render = self.prepare_project_issue_index_owner()
         path = b"/projects/onlinestore/issues.json"

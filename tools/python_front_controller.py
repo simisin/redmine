@@ -2980,6 +2980,15 @@ class PythonFrontController:
                             if owner_route is not None
                             else []
                         )
+                        project_issue_normal_204 = (
+                            owner_route is not None
+                            and owner_route.kind == "project_issue_index"
+                            and response.status_code == 204
+                            and not any(
+                                name.lower().startswith(PROJECT_ISSUE_INDEX_PREFIX)
+                                for name, _ in response.headers.raw
+                            )
+                        )
                         files_approval = None
                         attachment_approval = None
                         project_issue_approval = None
@@ -4216,9 +4225,18 @@ class PythonFrontController:
                                                 etag=b'W/"' + etag_digest.encode("ascii") + b'"',
                                                 cache_control=b"max-age=0, private, must-revalidate",
                                             )
+                                            await second.aclose()
+                                        elif not any(
+                                            name.lower().startswith(PROJECT_ISSUE_INDEX_PREFIX)
+                                            for name, _ in second.headers.raw
+                                        ):
+                                            response = second
+                                            response_headers = second_headers
+                                            second_fallback = True
+                                            owned_headers = None
                                         else:
                                             owned_headers = None
-                                        await second.aclose()
+                                            await second.aclose()
                                     else:
                                         response = second
                                         response_headers = second_headers
@@ -4317,7 +4335,7 @@ class PythonFrontController:
                                     elif owner_route.kind == "issue_relation_detail":
                                         self.issue_relation_detail_owned_responses += 1
                                     return
-                            if not (private_second_passthrough or second_fallback):
+                            if not (private_second_passthrough or second_fallback or project_issue_normal_204):
                                 await response.aclose()
                                 response = await client.send(
                                     httpx.Request(method, url, headers=forwarded), stream=True

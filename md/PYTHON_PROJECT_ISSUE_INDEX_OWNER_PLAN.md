@@ -37,3 +37,27 @@ Integrate the project issue index owner after the attachment metadata owner with
 ## Integration Step 2: Plan review
 
 Iteration 2-1: The overlapping functions and tests can be retained as separate blocks. Shared token lists, routing filters, and response paths must contain both owners. A conflict-marker search, source checksum check, and tests for both 204 paths will detect omissions. No unresolved findings; proceed to integration.
+
+## Follow-up Step 1: Plan
+
+A later review found that a normal Rails 204 without any private project issue approval headers is retried by the generic 204 fallback. Such a retry can repeat Rails callbacks. Keep the first normal 204 as the sole response. If the second preflight is a normal 204 without private approval headers, forward that second response without a third request. Preserve the existing retry for malformed private approvals and keep all other owner behavior unchanged. Add request-count regression tests for both stages, then rerun the front suite, lint, and route tests.
+
+## Follow-up Step 2: Plan review
+
+Iteration 2-1: The decision must distinguish a normal 204 with no private prefix from a malformed private approval. It must not accidentally serve a Python body after an unapproved 204. Passing through the response that actually executed the callbacks avoids duplication. No unresolved plan findings.
+
+## Follow-up Step 3: Implementation
+
+The front now recognizes a normal Rails 204 with no project issue private approval prefix. It forwards an initial normal 204 after one Rails request, or a normal second 204 after the two existing requests, without the generic unmarked retry. A malformed private 204 retains the existing fallback. The new regression test first failed with two requests for the initial case, then passed after the fix.
+
+## Follow-up Step 4: Verification
+
+The full Python suite passed 692 tests. The focused regression confirms one Rails request for an initial normal 204 and exactly two requests when the second approval returns a normal 204. The combined Rails issue index suites passed 15 tests and 136 assertions, with two expected adapter skips. Python compilation, RuboCop, and `git diff --check` passed.
+
+## Follow-up Step 5: Code review
+
+Iteration 5-1: Checked that the bypass applies only to this owner and only when the project issue approval prefix is wholly absent, that no Python body is served, that the forwarded second response remains open until streaming finishes, and that malformed private approvals still use the existing retry. No remaining findings.
+
+## Follow-up Step 6: Rule update
+
+Added the normal 204 callback rule to `md/MIGRATION.md` so future owner changes preserve the one-request initial pass-through and two-request second pass-through. This prevents a retry from repeating an already executed Rails callback.
