@@ -23,6 +23,10 @@ class Redmine::ApiTest::PythonTimeEntryIndexCertificationTest < Redmine::ApiTest
     User.current = nil
     Redmine::PluginLoader.stubs(:directories).returns([])
     Redmine::Plugin.stubs(:registered_plugins).returns({})
+    # Other test classes register synthetic listeners while the suite loads.
+    builtin_listeners = [Redmine::Hook::ViewListener.instance,
+                         Redmine::PluginCompatibility::MegaCalendarIssueGuard::HeadHook.instance]
+    Redmine::Hook.stubs(:listeners).returns(builtin_listeners)
   end
 
   def teardown
@@ -174,6 +178,18 @@ class Redmine::ApiTest::PythonTimeEntryIndexCertificationTest < Redmine::ApiTest
     end
   end
 
+  test 'anonymous role fields are restored when the settings block fails' do
+    role = Role.unscoped.find_by!(builtin: Role::BUILTIN_ANONYMOUS)
+    original = role_raw_fields(role.id)
+    assert_raises(RuntimeError) do
+      with_certification_settings do
+        role.reload.update_columns(permissions: [], time_entries_visibility: 'own')
+        raise 'synthetic test failure'
+      end
+    end
+    assert_equal original, role_raw_fields(role.id)
+  end
+
   private
 
   def create_simple_entry(day)
@@ -192,10 +208,31 @@ class Redmine::ApiTest::PythonTimeEntryIndexCertificationTest < Redmine::ApiTest
   end
 
   def with_certification_settings(&)
-    role = Role.anonymous
-    role.add_permission!(:view_time_entries) unless role.has_permission?(:view_time_entries)
-    role.update_column(:time_entries_visibility, 'all')
-    with_settings(rest_api_enabled: '1', login_required: '0', user_format: 'firstname_lastname', &)
+    original_role = Role.unscoped.find_by(builtin: Role::BUILTIN_ANONYMOUS)
+    role = original_role || Role.anonymous
+    original_permissions = role.read_attribute_before_type_cast(:permissions)
+    original_visibility = role.read_attribute_before_type_cast(:time_entries_visibility)
+    begin
+      role.add_permission!(:view_time_entries) unless role.has_permission?(:view_time_entries)
+      role.update_column(:time_entries_visibility, 'all')
+      with_settings(rest_api_enabled: '1', login_required: '0', user_format: 'firstname_lastname', &)
+    ensure
+      if original_role
+        connection = Role.connection
+        connection.exec_update(
+          "UPDATE roles SET permissions = #{connection.quote(original_permissions)}, " \
+          "time_entries_visibility = #{connection.quote(original_visibility)} WHERE id = #{role.id}"
+        )
+      elsif role&.persisted?
+        role.delete
+      end
+    end
+  end
+
+  def role_raw_fields(role_id)
+    Role.connection.select_one(
+      "SELECT permissions, time_entries_visibility FROM roles WHERE id = #{role_id}"
+    )
   end
 
   def approval_headers
