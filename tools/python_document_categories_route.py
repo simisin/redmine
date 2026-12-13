@@ -139,9 +139,9 @@ def _serialize_categories(categories: list[dict[str, object]]) -> bytes:
     except DocumentCategoriesRouteUnavailable:
         raise
     except (ValueError, UnicodeError, RecursionError, TypeError, OverflowError) as exc:
-        raise DocumentCategoriesRouteUnavailable("Python issue category JSON is unavailable") from exc
+        raise DocumentCategoriesRouteUnavailable("Python document category JSON is unavailable") from exc
     if len(body) > MAX_DOCUMENT_CATEGORIES_JSON_BYTES:
-        raise DocumentCategoriesRouteUnavailable("Python issue category JSON exceeds the limit")
+        raise DocumentCategoriesRouteUnavailable("Python document category JSON exceeds the limit")
     return body
 
 
@@ -274,19 +274,19 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         if key in result:
-            raise DocumentCategoriesRouteUnavailable("Rails issue category JSON has duplicate keys")
+            raise DocumentCategoriesRouteUnavailable("Rails document category JSON has duplicate keys")
         result[key] = value
     return result
 
 
 def _invalid_constant(_value: str) -> None:
-    raise DocumentCategoriesRouteUnavailable("Rails issue category JSON has a nonstandard value")
+    raise DocumentCategoriesRouteUnavailable("Rails document category JSON has a nonstandard value")
 
 
 def document_categories_json_with_oracle(database_path: Path, oracle_body: bytes) -> bytes:
     """Preserve Rails extensions while rebuilding verified category fields."""
     if len(oracle_body) > MAX_DOCUMENT_CATEGORIES_JSON_BYTES:
-        raise DocumentCategoriesRouteUnavailable("Rails issue category JSON exceeds the limit")
+        raise DocumentCategoriesRouteUnavailable("Rails document category JSON exceeds the limit")
     try:
         oracle = json.loads(
             oracle_body,
@@ -295,25 +295,25 @@ def document_categories_json_with_oracle(database_path: Path, oracle_body: bytes
         )
         scalars = document_category_scalars(database_path)
     except (ValueError, UnicodeError, RecursionError, TypeError) as exc:
-        raise DocumentCategoriesRouteUnavailable("Rails issue category JSON is unavailable") from exc
+        raise DocumentCategoriesRouteUnavailable("Rails document category JSON is unavailable") from exc
     if not isinstance(oracle, dict) or not isinstance(oracle.get("document_categories"), list):
-        raise DocumentCategoriesRouteUnavailable("Rails issue category list is unavailable")
+        raise DocumentCategoriesRouteUnavailable("Rails document category list is unavailable")
     categories = oracle["document_categories"]
     if len(categories) != len(scalars):
-        raise DocumentCategoriesRouteUnavailable("Rails issue category count differs")
+        raise DocumentCategoriesRouteUnavailable("Rails document category count differs")
     for actual, expected in zip(categories, scalars, strict=True):
         if not isinstance(actual, dict):
-            raise DocumentCategoriesRouteUnavailable("Rails issue category entry is invalid")
+            raise DocumentCategoriesRouteUnavailable("Rails document category entry is invalid")
         for key, value in expected.items():
             if key not in actual or type(actual[key]) is not type(value) or actual[key] != value:
-                raise DocumentCategoriesRouteUnavailable("Rails issue category values differ")
+                raise DocumentCategoriesRouteUnavailable("Rails document category values differ")
             actual[key] = value
     try:
         rebuilt = json.dumps(
             oracle, ensure_ascii=False, allow_nan=False, separators=(",", ":")
         ).encode("utf-8")
     except (ValueError, UnicodeError, RecursionError, TypeError, OverflowError) as exc:
-        raise DocumentCategoriesRouteUnavailable("Python issue category JSON is unavailable") from exc
+        raise DocumentCategoriesRouteUnavailable("Python document category JSON is unavailable") from exc
     if len(rebuilt) > MAX_DOCUMENT_CATEGORIES_JSON_BYTES:
-        raise DocumentCategoriesRouteUnavailable("Python issue category JSON exceeds the limit")
+        raise DocumentCategoriesRouteUnavailable("Python document category JSON exceeds the limit")
     return rebuilt
