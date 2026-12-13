@@ -48,18 +48,24 @@ Two Rails approvals repeat callbacks and add latency; the anonymous, nil-project
 
 ## Step 3: Implementation
 
-On the isolated PR #127 planning base, runtime commit `2a36b77` replaced the old single-approval tracker JSON owner with a dedicated anonymous-only path. Rails now binds its complete selected tracker, linked-status, bitmask, and ordered core-field data into a typed digest. The Python front requires two identical, strictly framed approvals around a single query-only SQLite snapshot before sending native JSON bytes, private cache policy, weak ETag, and stable security headers. Owner mode removes the legacy owner registration and suppresses the separate tracker shadow promotion. The JSON guard pins the Rails, JSON encoder, Rack, and middleware contract, and the XML guard's shared-controller pin and callback inventory were refreshed. Commit `0c85b96` added focused Python and Rails acceptance and fallback tests and updated the front-controller guide. The implementation is complete on this isolated base; it will be rebased and its shared source pins refreshed after PR #127 merges, before final verification and delivery.
+On the isolated PR #127 planning base, runtime commit `2a36b77` replaced the old single-approval tracker JSON owner with a dedicated anonymous-only path. Rails now binds its complete selected tracker, linked-status, bitmask, and ordered core-field data into a typed digest. The Python front requires two identical, strictly framed approvals around a single query-only SQLite snapshot before sending native JSON bytes, private cache policy, weak ETag, and stable security headers. Owner mode removes the legacy owner registration and suppresses the separate tracker shadow promotion. The JSON guard pins the Rails, JSON encoder, Rack, and middleware contract, and the XML guard's shared-controller pin and callback inventory were refreshed. Commit `0c85b96` added focused Python and Rails acceptance and fallback tests and updated the front-controller guide. After PR #127 merged as public `main` `37d08de06667b7acac5d5f35c1525c7da372c4e8`, the nine unpublished JSON commits were rebased onto it without conflicts. The merged XML tree matched its reviewed PR head; its controller and runtime sources were unchanged by the final XML CI fixture repairs. The rebased controller SHA-256 is `5b1ae4554903acb34f9945540622c64da3d5bfef91333ebad98ea91bc87e20b2`, matching the XML guard. The callback inventory and all repository source pins remain valid.
 
 ## Step 4: Verification
 
-On the isolated `0c85b96` runtime/test head derived from the PR #127 planning base:
+On the isolated branch before the PR #127 merge:
 
 - Full Python discovery passed 749 tests with `python3 -m unittest discover -s python_tests -p 'test_*.py' -q`.
 - Ruby 3.3.14, the locked issue-status JSON parity gem bundle, and an isolated SQLite test database passed the tracker JSON/XML and issue-status JSON/XML API suites: 60 runs, 289 assertions, zero failures, errors, or skips.
 - Focused RuboCop inspected the four changed Ruby files with zero offenses. Ruby syntax, Python compilation, and `git diff --check` passed.
 - The changed-file public-path check found no `docs/`, `CLAUDE.md`, or misplaced Markdown path. The changed-file Gitleaks directory scan found zero leaks.
 
-Final verification is pending rebase onto the merged PR #127 head, renewed shared-controller/source pins, independent Puma/TLS parity and fallback probe, and hosted CI. These local results do not certify production activation or unchanged Ruby plugins.
+Post-rebase gate on runtime head `75795e67143ced5fa2de563d00c3ca9c83afdb12`:
+
+- The public main tree exactly matched the reviewed PR #127 head `358683f`. Nine JSON commits replayed onto `37d08de` with no conflicts. The changed controller SHA-256 matches the refreshed XML guard; all 13 repository source pins in the XML guard and four repository source pins in the JSON guard match their files. The installed ActiveSupport, JSON, Rack, and middleware contracts passed the focused Rails owner guard tests.
+- Python full discovery passed 749 tests. Ruby 3.3.14 passed 113 runs and 554 assertions, including the three plugin fixture isolation suites before the four adjacent JSON/XML API suites, with no failures, errors, or skips.
+- Focused RuboCop inspected four changed Ruby files with zero offenses. Ruby syntax, Python compilation, `git diff --check`, forbidden public-path checks, and changed-file Gitleaks passed with zero findings.
+
+Independent Puma/TLS parity and fallback probing and hosted CI remain pending on the final candidate. These local results do not certify production activation or unchanged Ruby plugins.
 
 ## Step 5: Code review
 
