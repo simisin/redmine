@@ -59,6 +59,13 @@ from python_front_controller import (
     ISSUE_DETAIL_ANONYMOUS_ID_HEADER,
     ISSUE_DETAIL_ROLE_ID_HEADER,
     ISSUE_DETAIL_DIGEST_HEADER,
+    ISSUE_INDEX_JSON_PATH,
+    ISSUE_INDEX_PREFLIGHT_HEADER,
+    ISSUE_INDEX_IDS_HEADER,
+    ISSUE_INDEX_COUNT_HEADER,
+    ISSUE_INDEX_ANONYMOUS_ID_HEADER,
+    ISSUE_INDEX_ROLE_ID_HEADER,
+    ISSUE_INDEX_DIGEST_HEADER,
     WIKI_INDEX_PREFLIGHT_HEADER,
     WIKI_INDEX_PROJECT_ID_HEADER,
     WIKI_INDEX_WIKI_ID_HEADER,
@@ -166,6 +173,7 @@ from python_news_index_route import news_index_json
 from python_issue_relations_route import issue_relation_detail_json, issue_relations_json
 from python_issue_route import issue_json_with_oracle, issue_scalars
 from python_issue_detail_route import IssueDetailRouteUnavailable
+from python_issue_index_shadow import IssueIndexShadowUnavailable
 from python_issue_priorities_route import issue_priorities_json, issue_priorities_json_with_oracle
 from python_time_entry_activities_route import (
     time_entry_activities_json, time_entry_activities_json_with_oracle,
@@ -5396,6 +5404,210 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 custom_fields_index_owner_mode=True,
                 custom_fields_index_owner_token=token,
             )
+
+    def prepare_issue_index_owner(self):
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        database = Path(self.directory.name) / "issue-index.sqlite3"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+        token = b"synthetic-issue-index-owner-token-for-tests"
+        with patch("python_front_controller.issue_index_certified_json") as render:
+            front = PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                issue_index_database=database, issue_index_owner_mode=True,
+                issue_index_owner_token=token,
+            )
+        return database, token, front, render
+
+    @staticmethod
+    def issue_index_approval(ids):
+        return [
+            (b"cache-control", b"no-cache"),
+            (ISSUE_INDEX_PREFLIGHT_HEADER, b"approved"),
+            (ISSUE_INDEX_IDS_HEADER, b",".join(str(value).encode() for value in ids)),
+            (ISSUE_INDEX_COUNT_HEADER, str(len(ids)).encode()),
+            (ISSUE_INDEX_ANONYMOUS_ID_HEADER, b"3"),
+            (ISSUE_INDEX_ROLE_ID_HEADER, b"4"),
+            (ISSUE_INDEX_DIGEST_HEADER, b"a" * 64),
+        ]
+
+    async def test_issue_index_owner_binds_empty_one_and_full_pages(self):
+        database, token, front, render = self.prepare_issue_index_owner()
+        for ids in ((), (7,), tuple(range(25, 0, -1))):
+            with self.subTest(count=len(ids)):
+                body = json.dumps(
+                    {"issues": [{"id": value} for value in ids],
+                     "total_count": len(ids), "offset": 0, "limit": 25},
+                    separators=(",", ":"),
+                ).encode()
+                render.return_value = body
+                render.reset_mock()
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [
+                    (204, self.issue_index_approval(ids), [b""])
+                ]
+                output = await self.request(
+                    front=front, method="GET", path=ISSUE_INDEX_JSON_PATH,
+                    query=b"", chunks=[b""],
+                    headers=[(b"host", b"redmine.example.test"),
+                             (ISSUE_INDEX_PREFLIGHT_HEADER, b"forged")],
+                )
+                self.assertEqual(200, output[0]["status"])
+                self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+                self.assertEqual(1, len(self.backend.requests))
+                self.assertIn((ISSUE_INDEX_PREFLIGHT_HEADER, token),
+                              self.backend.requests[0]["headers"])
+                self.assertNotIn((ISSUE_INDEX_PREFLIGHT_HEADER, b"forged"),
+                                 self.backend.requests[0]["headers"])
+                render.assert_called_once_with(
+                    database, expected_ids=ids, expected_count=len(ids),
+                    expected_anonymous_id=3, expected_role_id=4,
+                    expected_digest="a" * 64,
+                )
+                headers = output[0]["headers"]
+                self.assertIn((b"content-type", b"application/json; charset=utf-8"), headers)
+                self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"), headers)
+                expected_etag = b'W/"' + hashlib.sha256(body).hexdigest()[:32].encode() + b'"'
+                self.assertIn((b"etag", expected_etag), headers)
+                self.assertNotIn(b"set-cookie", [name for name, _ in headers])
+                for name, _ in self.issue_index_approval(ids)[1:]:
+                    self.assertNotIn(name, [header for header, _ in headers])
+        self.assertEqual(3, front.issue_index_owned_responses)
+
+    async def test_issue_index_owner_retries_bad_approval_and_snapshot_drift(self):
+        _, token, front, render = self.prepare_issue_index_owner()
+        approval = self.issue_index_approval((7,))
+        rails_body = b'{"issues":[{"id":7,"subject":"Rails"}]}'
+        fallback = (
+            200, [(b"content-type", b"application/json; charset=utf-8"),
+                  (b"cache-control", b"max-age=0, private, must-revalidate"),
+                  (b"set-cookie", b"session=rails; Secure")], [rails_body],
+        )
+        changed = [
+            [*approval, (ISSUE_INDEX_COUNT_HEADER, b"1")],
+            [(name, b"01" if name == ISSUE_INDEX_COUNT_HEADER else value)
+             for name, value in approval],
+            [(name, b"2" if name == ISSUE_INDEX_COUNT_HEADER else value)
+             for name, value in approval],
+            [(name, b"7,7" if name == ISSUE_INDEX_IDS_HEADER else value)
+             for name, value in approval],
+            [(name, b"01" if name == ISSUE_INDEX_IDS_HEADER else value)
+             for name, value in approval],
+            [(name, b"0" if name == ISSUE_INDEX_ROLE_ID_HEADER else value)
+             for name, value in approval],
+            [(name, b"A" * 64 if name == ISSUE_INDEX_DIGEST_HEADER else value)
+             for name, value in approval],
+            [(name, b"private" if name == b"cache-control" else value)
+             for name, value in approval],
+            [*approval, (b"etag", b'W/"old"')],
+            [*approval, (b"set-cookie", b"session=unexpected")],
+            [*approval, (b"content-length", b"1")],
+        ]
+        for headers in changed:
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(204, headers, [b""]), fallback]
+            output = await self.request(
+                front=front, method="GET", path=ISSUE_INDEX_JSON_PATH,
+                query=b"", chunks=[b""],
+            )
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(rails_body, b"".join(item.get("body", b"") for item in output[1:]))
+            self.assertIn((b"set-cookie", b"session=rails; Secure"), output[0]["headers"])
+            self.assertIn((ISSUE_INDEX_PREFLIGHT_HEADER, token),
+                          self.backend.requests[0]["headers"])
+            self.assertNotIn(ISSUE_INDEX_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[1]["headers"]])
+        render.side_effect = IssueIndexShadowUnavailable("changed snapshot")
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [(204, approval, [b""]), fallback]
+        output = await self.request(
+            front=front, method="GET", path=ISSUE_INDEX_JSON_PATH,
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(rails_body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(0, front.issue_index_owned_responses)
+
+    async def test_issue_index_owner_excludes_unsupported_requests_and_can_roll_back(self):
+        database, token, front, _ = self.prepare_issue_index_owner()
+        fallback = (200, [(b"content-type", b"application/json")], [b'{"issues":[]}'])
+        cases = (
+            ("GET", b"/%69ssues.json", None, b"", [b""], []),
+            ("GET", ISSUE_INDEX_JSON_PATH, "/other.json", b"", [b""], []),
+            ("GET", ISSUE_INDEX_JSON_PATH, None, b"limit=1", [b""], []),
+            ("POST", ISSUE_INDEX_JSON_PATH, None, b"", [b""], []),
+            ("GET", ISSUE_INDEX_JSON_PATH, None, b"", [b"body"], []),
+            ("GET", ISSUE_INDEX_JSON_PATH, None, b"", [b""], [(b"cookie", b"session=1")]),
+            ("GET", ISSUE_INDEX_JSON_PATH, None, b"", [b""], [(b"authorization", b"Basic Zm9v")]),
+            ("GET", ISSUE_INDEX_JSON_PATH, None, b"", [b""], [(b"proxy-authorization", b"Basic Zm9v")]),
+            ("GET", ISSUE_INDEX_JSON_PATH, None, b"", [b""], [(b"x-redmine-api-key", b"key")]),
+            ("GET", ISSUE_INDEX_JSON_PATH, None, b"", [b""], [(b"x-redmine-nometa", b"1")]),
+            ("GET", ISSUE_INDEX_JSON_PATH, None, b"", [b""], [(b"x-forwarded-for", b"203.0.113.1")]),
+            ("GET", ISSUE_INDEX_JSON_PATH, None, b"", [b""], [(b"if-none-match", b"old")]),
+        )
+        for method, path, decoded, query, chunks, extra in cases:
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [fallback]
+            output = await self.request(
+                front=front, method=method, path=path, decoded_path=decoded,
+                query=query, chunks=chunks,
+                headers=[(b"host", b"redmine.example.test"), *extra],
+            )
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertEqual(fallback[2][0],
+                             b"".join(item.get("body", b"") for item in output[1:]))
+            self.assertNotIn(ISSUE_INDEX_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[0]["headers"]])
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [fallback]
+        rolled_back = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            issue_index_database=database, issue_index_owner_mode=False,
+        )
+        await self.request(
+            front=rolled_back, method="GET", path=ISSUE_INDEX_JSON_PATH,
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertNotIn(ISSUE_INDEX_PREFLIGHT_HEADER,
+                         [name for name, _ in self.backend.requests[0]["headers"]])
+        with self.assertRaisesRegex(ValueError, "tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                issue_index_database=database, issue_index_owner_mode=True,
+                issue_index_owner_token=token,
+                issue_detail_database=database, issue_detail_owner_mode=True,
+                issue_detail_owner_token=token,
+            )
+
+    async def test_issue_index_owner_preserves_ordinary_plugin_response_once(self):
+        _, _, front, render = self.prepare_issue_index_owner()
+        rails_body = b'{"issues":[{"id":7,"subject":"Plugin"}]}'
+        headers = [(b"content-type", b"application/json; charset=utf-8"),
+                   (b"cache-control", b"private"),
+                   (b"set-cookie", b"plugin=1; Secure")]
+        self.backend.scripted_responses = [(200, headers, [rails_body])]
+        output = await self.request(
+            front=front, method="GET", path=ISSUE_INDEX_JSON_PATH,
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(rails_body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertIn((b"set-cookie", b"plugin=1; Secure"), output[0]["headers"])
+        render.assert_not_called()
+        self.assertEqual(0, front.issue_index_owned_responses)
 
     async def test_issue_detail_owner_approval_and_fallback(self):
         database = Path(self.directory.name) / "issue-detail.sqlite3"
