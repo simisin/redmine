@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -16,6 +19,7 @@ MAX_PRIORITIES = 256
 MAX_NAME_BYTES = 4096
 MAX_NAME_CHARACTERS = MAX_NAME_BYTES + 1
 SQLITE_READ_SECONDS = 0.25
+APPROVAL_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 
 
 class IssuePrioritiesRouteUnavailable(ValueError):
@@ -110,10 +114,13 @@ def issue_priority_scalars(
 
 def issue_priorities_json(database_path: Path) -> bytes:
     """Render the core priority API body without a Rails JSON oracle."""
+    priorities = issue_priority_scalars(database_path, require_no_custom_fields=True)
+    return _serialize_priorities(priorities)
+
+
+def _serialize_priorities(priorities: list[dict[str, object]]) -> bytes:
+    """Apply the pinned ActiveSupport JSON escaping to priority objects."""
     try:
-        priorities = issue_priority_scalars(
-            database_path, require_no_custom_fields=True
-        )
         serialized = json.dumps(
             {"issue_priorities": priorities},
             ensure_ascii=False,
@@ -136,6 +143,131 @@ def issue_priorities_json(database_path: Path) -> bytes:
     if len(body) > MAX_ISSUE_PRIORITIES_JSON_BYTES:
         raise IssuePrioritiesRouteUnavailable("Python issue priority JSON exceeds the limit")
     return body
+
+
+def _approval_digest(values: list[object]) -> str:
+    framed = bytearray()
+    for value in values:
+        if value is None:
+            framed.extend(b"N")
+        elif type(value) is int and value >= 0:
+            framed.extend(f"I{value}:".encode("ascii"))
+        elif isinstance(value, str):
+            encoded = value.encode("utf-8")
+            framed.extend(f"S{len(encoded)}:".encode("ascii") + encoded)
+        else:
+            raise IssuePrioritiesRouteUnavailable("Invalid priority approval scalar")
+    return hashlib.sha256(framed).hexdigest()
+
+
+def issue_priorities_approved_json(
+    database_path: Path, *, expected_anonymous_id: int,
+    expected_count: int, expected_digest: str,
+) -> bytes:
+    """Render a Rails-approved priority list from one guarded SQLite snapshot."""
+    if type(expected_anonymous_id) is not int or not 0 < expected_anonymous_id <= 2**63 - 1:
+        raise IssuePrioritiesRouteUnavailable("Invalid anonymous identity")
+    if type(expected_count) is not int or not 0 <= expected_count <= MAX_PRIORITIES:
+        raise IssuePrioritiesRouteUnavailable("Invalid approved priority count")
+    if not isinstance(expected_digest, str) or APPROVAL_DIGEST.fullmatch(expected_digest) is None:
+        raise IssuePrioritiesRouteUnavailable("Invalid approval digest")
+    if os.environ.get("TZ") != "UTC" or time.timezone != 0:
+        raise IssuePrioritiesRouteUnavailable("UTC is required")
+    try:
+        identity = _sqlite_file(database_path)
+        deadline = time.monotonic() + SQLITE_READ_SECONDS
+        uri = database_path.as_uri() + "?mode=ro&cache=private"
+        with closing(sqlite3.connect(uri, uri=True, timeout=SQLITE_READ_SECONDS)) as database:
+            database.execute("PRAGMA query_only = ON")
+            database.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
+            database.row_factory = sqlite3.Row
+            if database.execute("PRAGMA journal_mode").fetchone()[0] not in {
+                "delete", "persist", "truncate", "wal",
+            }:
+                raise IssuePrioritiesRouteUnavailable("Unsupported SQLite journal mode")
+            database.execute("BEGIN")
+            settings = database.execute(
+                "SELECT name, value FROM settings WHERE name IN "
+                "('rest_api_enabled', 'login_required') ORDER BY name, id LIMIT 3"
+            ).fetchall()
+            if [(row["name"], row["value"]) for row in settings] != [
+                ("login_required", "0"), ("rest_api_enabled", "1"),
+            ]:
+                raise IssuePrioritiesRouteUnavailable("API or login setting changed")
+            anonymous = database.execute(
+                "SELECT id, type, status, lastname FROM users WHERE id = ?",
+                (expected_anonymous_id,),
+            ).fetchone()
+            if anonymous is None or (
+                anonymous["id"] != expected_anonymous_id
+                or anonymous["type"] != "AnonymousUser"
+                or anonymous["status"] != 0 or anonymous["lastname"] != "Anonymous"
+            ):
+                raise IssuePrioritiesRouteUnavailable("Anonymous identity changed")
+            if database.execute(
+                "SELECT 1 FROM custom_fields WHERE type = ? LIMIT 1",
+                ("IssuePriorityCustomField",),
+            ).fetchone():
+                raise IssuePrioritiesRouteUnavailable("Priority custom fields require Rails")
+            rows = database.execute(
+                "SELECT id, position, type, project_id, "
+                "length(CAST(name AS BLOB)) AS name_bytes, "
+                "substr(name, 1, ?) AS name, is_default, active "
+                "FROM enumerations WHERE type = ? AND project_id IS NULL "
+                "ORDER BY position LIMIT ?",
+                (MAX_NAME_CHARACTERS, "IssuePriority", MAX_PRIORITIES + 1),
+            ).fetchall()
+            if len(rows) != expected_count or len(rows) > MAX_PRIORITIES:
+                raise IssuePrioritiesRouteUnavailable("Approved priority count changed")
+            values: list[object] = [
+                "issue-priority-json-v1", expected_anonymous_id,
+                "login_required=0", "rest_api_enabled=1", len(rows),
+            ]
+            priorities: list[dict[str, object]] = []
+            previous_position = -1
+            for row in rows:
+                identifier, position = row["id"], row["position"]
+                if (
+                    type(identifier) is not int or not 0 < identifier <= 2**63 - 1
+                    or type(position) is not int or not 0 <= position <= 2**63 - 1
+                    or position <= previous_position
+                    or row["type"] != "IssuePriority" or row["project_id"] is not None
+                ):
+                    raise IssuePrioritiesRouteUnavailable("Invalid priority scalar")
+                previous_position = position
+                name, name_bytes = row["name"], row["name_bytes"]
+                if (
+                    not isinstance(name, str) or type(name_bytes) is not int
+                    or name_bytes > MAX_NAME_BYTES
+                    or len(name.encode("utf-8")) != name_bytes
+                    or "\x00" in name
+                ):
+                    raise IssuePrioritiesRouteUnavailable("Priority name is truncated or unsupported")
+                name = _name(name)
+                raw_default, raw_active = row["is_default"], row["active"]
+                default = _boolean(raw_default)
+                active = _boolean(raw_active)
+                values.extend((
+                    identifier, position, row["type"], row["project_id"],
+                    name, raw_default, raw_active,
+                ))
+                priorities.append({
+                    "id": identifier, "name": name,
+                    "is_default": default, "active": active,
+                })
+            if _approval_digest(values) != expected_digest:
+                raise IssuePrioritiesRouteUnavailable("Approved priorities changed")
+            body = _serialize_priorities(priorities)
+        if _sqlite_file(database_path) != identity:
+            raise IssuePrioritiesRouteUnavailable("SQLite file changed during read")
+        return body
+    except IssuePrioritiesRouteUnavailable:
+        raise
+    except (
+        ProjectRouteUnavailable, OSError, sqlite3.Error, UnicodeError,
+        OverflowError, RuntimeError, TypeError, ValueError,
+    ) as exc:
+        raise IssuePrioritiesRouteUnavailable("Priority snapshot unavailable") from exc
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
