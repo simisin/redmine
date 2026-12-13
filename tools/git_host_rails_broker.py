@@ -25,6 +25,10 @@ CURSOR = re.compile(r"(?:0|[1-9][0-9]{0,18})\Z")
 RUN_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 PROVIDERS = frozenset({"github", "gitlab", "bitbucket", "azure_devops"})
+STATES = frozenset({"open", "closed", "merged"})
+REFRESH_ERRORS = frozenset({"snapshot_failed", "timeout", "binding_mismatch",
+                            "lock_unavailable", "bridge_failed"})
+COUNT = re.compile(r"(?:0|10|[1-9])\Z")
 SCRIPTS = {
     "readback": ("git_host_change_request_readback_bridge.rb", 8192),
     "known_audit": ("git_host_change_request_readback_bridge.rb", 32 * 1024),
@@ -58,16 +62,35 @@ def valid_argv(script: str, argv: object) -> bool:
     if script == "known_audit":
         return len(argv) == 3 and first == "known_page" and _id(argv[1]) and _id(argv[2], zero=True)
     if script == "snapshot":
-        return (first == "lookup" and len(argv) == 10 or first == "persist" and len(argv) == 14) and (
-            _id(argv[1]) and RUN_ID.fullmatch(argv[2]) is not None and _id(argv[3])
-            and argv[4] in PROVIDERS and SHA256.fullmatch(argv[9] if first == "lookup" else argv[13]) is not None
-            and all(len(item.encode("utf-8")) <= 512 for item in argv))
+        if not ((first == "lookup" and len(argv) == 10)
+                or (first == "persist" and len(argv) == 14)):
+            return False
+        if (not _id(argv[1]) or RUN_ID.fullmatch(argv[2]) is None or not _id(argv[3])
+                or argv[4] not in PROVIDERS
+                or any(len(item.encode("utf-8")) > 512 for item in argv)):
+            return False
+        if first == "lookup":
+            return SHA256.fullmatch(argv[9]) is not None
+        return (_id(argv[9], zero=True) and argv[10] in {"0", "1"}
+                and SHA256.fullmatch(argv[11]) is not None
+                and SHA256.fullmatch(argv[13]) is not None)
     if script == "discovery_snapshot":
-        return (first == "lookup" and len(argv) in (12, 13) or first == "persist" and len(argv) in (16, 19)) and (
-            _id(argv[1]) and RUN_ID.fullmatch(argv[2]) is not None and _id(argv[3])
-            and argv[4] in PROVIDERS and argv[9].startswith("/")
-            and ".." not in Path(argv[9]).parts and argv[10] in {"open", "closed", "merged"}
-            and SHA256.fullmatch(argv[11] if first == "lookup" else argv[13]) is not None)
+        if not ((first == "lookup" and len(argv) in {12, 13})
+                or (first == "persist" and len(argv) in {16, 19})):
+            return False
+        if (not _id(argv[1]) or RUN_ID.fullmatch(argv[2]) is None or not _id(argv[3])
+                or argv[4] not in PROVIDERS or not argv[9].startswith("/")
+                or ".." in Path(argv[9]).parts or argv[10] not in STATES):
+            return False
+        if first == "lookup":
+            return (SHA256.fullmatch(argv[11]) is not None
+                    and (len(argv) == 12 or (argv[10] == "open" and argv[12] == "2")))
+        if (COUNT.fullmatch(argv[11]) is None or SHA256.fullmatch(argv[13]) is None
+                or SHA256.fullmatch(argv[15]) is None):
+            return False
+        return (len(argv) == 16 or (argv[10] == "open" and argv[16] == "2"
+                                    and COUNT.fullmatch(argv[17]) is not None
+                                    and SHA256.fullmatch(argv[18]) is not None))
     if script == "refresh":
         counts = {"next": 2, "complete": 4, "fail": 5, "retry_failed": 9, "inspect_failed": 7}
         if first not in counts or len(argv) != counts[first] or not _id(argv[1]):
@@ -77,18 +100,21 @@ def valid_argv(script: str, argv: object) -> bool:
         if not _id(argv[2]):
             return False
         if first in {"complete", "fail"}:
-            return RUN_ID.fullmatch(argv[3]) is not None
+            return (RUN_ID.fullmatch(argv[3]) is not None
+                    and (first != "fail" or argv[4] in REFRESH_ERRORS))
         if first == "retry_failed":
             return (RUN_ID.fullmatch(argv[3]) is not None and RUN_ID.fullmatch(argv[4]) is not None
                     and _id(argv[5]) and argv[6] in PROVIDERS)
         return _id(argv[3]) and argv[4] in PROVIDERS
     if script == "discovered_state":
-        return (first == "lookup" and len(argv) == 13 or first == "persist" and len(argv) == 16) and (
-            _id(argv[1]) and RUN_ID.fullmatch(argv[2]) is not None
+        return ((first == "lookup" and len(argv) == 13
+                 or first == "persist" and len(argv) == 16)
+                and _id(argv[1]) and RUN_ID.fullmatch(argv[2]) is not None
             and RUN_ID.fullmatch(argv[3]) is not None and argv[2] != argv[3]
             and _id(argv[4]) and _id(argv[5]) and argv[6] in PROVIDERS
             and argv[11].startswith("/") and ".." not in Path(argv[11]).parts
-            and SHA256.fullmatch(argv[12]) is not None)
+            and SHA256.fullmatch(argv[12]) is not None
+            and (first == "lookup" or (argv[13] in STATES and SHA256.fullmatch(argv[15]) is not None)))
     return False
 
 

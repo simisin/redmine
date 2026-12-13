@@ -38,17 +38,27 @@ class BrokerTest(unittest.TestCase):
             ("snapshot", ["lookup", "41", RUN_ID, "5", "github", "github.com",
                           "12345", "example/sync", "-", DIGEST]),
             ("snapshot", ["persist", "41", RUN_ID, "5", "github", "github.com",
-                          "12345", "example/sync", "-", "0", "1", "time", "[]", DIGEST]),
+                          "12345", "example/sync", "-", "0", "1", DIGEST, "[]", DIGEST]),
             ("discovery_snapshot", ["lookup", "41", RUN_ID, "5", "github", "github.com",
                                     "12345", "example/sync", "-", "/private/token", "open", DIGEST]),
             ("discovery_snapshot", ["persist", "41", RUN_ID, "5", "github", "github.com",
                                     "12345", "example/sync", "-", "/private/token", "open",
                                     "1", "time", DIGEST, "[]", DIGEST]),
+            ("discovery_snapshot", ["lookup", "41", RUN_ID, "5", "github", "github.com",
+                                    "12345", "example/sync", "-", "/private/token", "open", DIGEST, "2"]),
+            ("discovery_snapshot", ["persist", "41", RUN_ID, "5", "github", "github.com",
+                                    "12345", "example/sync", "-", "/private/token", "open",
+                                    "1", "time", DIGEST, "[]", DIGEST, "2", "1", DIGEST]),
             ("refresh", ["next", "41"]),
             ("refresh", ["complete", "41", "7", RUN_ID]),
+            ("refresh", ["fail", "41", "7", RUN_ID, "timeout"]),
             ("discovered_state", ["lookup", "41", RUN_ID, "87654321-1234-4234-8234-123456789abc",
                                   "7", "5", "github", "github.com", "12345", "example/sync", "-",
                                   "/private/token", DIGEST]),
+            ("discovered_state", ["persist", "41", RUN_ID,
+                                  "87654321-1234-4234-8234-123456789abc", "7", "5", "github",
+                                  "github.com", "12345", "example/sync", "-", "/private/token",
+                                  DIGEST, "open", "time", DIGEST]),
         )
         for script, argv in cases:
             with self.subTest(script=script, argv=argv):
@@ -61,15 +71,41 @@ class BrokerTest(unittest.TestCase):
             ("readback", ["../../other.rb", "41"]),
             ("readback", ["observed", "41", "7,"]),
             ("snapshot", ["persist", "41", RUN_ID, "5"]),
+            ("snapshot", ["persist", "41", RUN_ID, "5", "github", "github.com",
+                          "12345", "example/sync", "-", "cursor", "1", DIGEST, "[]", DIGEST]),
+            ("snapshot", ["persist", "41", RUN_ID, "5", "github", "github.com",
+                          "12345", "example/sync", "-", "0", "yes", DIGEST, "[]", DIGEST]),
+            ("discovery_snapshot", ["lookup", "41", RUN_ID, "5", "github", "github.com",
+                                    "12345", "example/sync", "-", "/private/token", "open", DIGEST, "3"]),
+            ("discovery_snapshot", ["lookup", "41", RUN_ID, "5", "github", "github.com",
+                                    "12345", "example/sync", "-", "/private/token", "closed", DIGEST, "2"]),
+            ("discovery_snapshot", ["persist", "41", RUN_ID, "5", "github", "github.com",
+                                    "12345", "example/sync", "-", "/private/token", "open",
+                                    "11", "time", DIGEST, "[]", DIGEST]),
+            ("discovery_snapshot", ["persist", "41", RUN_ID, "5", "github", "github.com",
+                                    "12345", "example/sync", "-", "/private/token", "open",
+                                    "1", "time", DIGEST, "[]", DIGEST, "3", "1", DIGEST]),
+            ("discovery_snapshot", ["persist", "41", RUN_ID, "5", "github", "github.com",
+                                    "12345", "example/sync", "-", "/private/token", "open",
+                                    "1", "time", DIGEST, "[]", DIGEST, "2", "11", DIGEST]),
+            ("refresh", ["fail", "41", "7", RUN_ID, "unknown"]),
+            ("discovered_state", ["persist", "41", RUN_ID,
+                                  "87654321-1234-4234-8234-123456789abc", "7", "5", "github",
+                                  "github.com", "12345", "example/sync", "-", "/private/token",
+                                  DIGEST, "unknown", "time", DIGEST]),
             ("refresh", ["delete", "41"]),
             ("unknown", ["sync_binding", "41", "72"]),
         )
+        runner = mock.Mock(return_value=(0, b'{"status":"ready"}\n'))
         for script, argv in invalid:
             with self.subTest(script=script, argv=argv):
                 self.assertFalse(server.valid_argv(script, argv))
+                request = {"script": script, "argv": argv, "timeout": 10,
+                           "output_limit": 8192 if script != "refresh" else 2048}
+                with self.assertRaises(client.BrokerError):
+                    server.dispatch(request, POLICY.fetch_uid, POLICY, runner, check_source=False)
         request = {"script": "readback", "argv": ["sync_binding", "41", "72"],
                    "timeout": 10, "output_limit": 8192}
-        runner = mock.Mock(return_value=(0, b'{"status":"ready"}\n'))
         with self.assertRaises(client.BrokerError):
             server.dispatch(request, 2000, POLICY, runner, check_source=False)
         with self.assertRaises(client.BrokerError):
