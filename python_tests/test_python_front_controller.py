@@ -176,6 +176,11 @@ from python_front_controller import (
     ISSUE_STATUS_XML_PREFLIGHT_HEADER,
     ISSUE_STATUS_XML_ANONYMOUS_ID_HEADER,
     ISSUE_STATUS_XML_DIGEST_HEADER,
+    TRACKER_XML_PREFIX,
+    TRACKER_XML_PREFLIGHT_HEADER,
+    TRACKER_XML_ANONYMOUS_ID_HEADER,
+    TRACKER_XML_COUNT_HEADER,
+    TRACKER_XML_DIGEST_HEADER,
     ROLES_PREFLIGHT_HEADER,
     ROLE_DETAIL_PREFLIGHT_HEADER,
     ROLE_DETAIL_ROLE_ID_HEADER,
@@ -232,6 +237,7 @@ from python_issue_status_route import (
     issue_status_json_with_oracle,
 )
 from python_issue_status_xml_route import _digest as issue_status_xml_digest, issue_status_xml
+from python_tracker_xml_route import _digest as tracker_xml_digest, tracker_xml
 from python_project_route import project_json, project_json_with_oracle, project_owned_json
 from python_roles_route import _role_detail_digest, role_detail_json, roles_json
 from python_versions_route import _digest as _versions_digest, version_detail_json, versions_json
@@ -8817,6 +8823,192 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b"<fallback/>", output[1]["body"])
         self.assertEqual(2, len(self.backend.requests))
         self.assertNotIn(ISSUE_STATUS_XML_PREFLIGHT_HEADER,
+                         [name for name, _ in self.backend.requests[-1]["headers"]])
+
+
+    def prepare_tracker_xml_owner(self):
+        database = Path(self.directory.name) / "tracker_xml.sqlite3"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executescript("""
+                CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT);
+                CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER, lastname TEXT);
+                CREATE TABLE issue_statuses (id INTEGER PRIMARY KEY, name TEXT);
+                CREATE TABLE trackers (id INTEGER PRIMARY KEY, position INTEGER, name TEXT,
+                    description TEXT, fields_bits INTEGER, default_status_id INTEGER);
+                INSERT INTO settings VALUES (1, 'login_required', '0');
+                INSERT INTO settings VALUES (2, 'rest_api_enabled', '1');
+                INSERT INTO users VALUES (7, 'AnonymousUser', 0, 'Anonymous');
+                INSERT INTO issue_statuses VALUES (5, 'New & <Ready>');
+                INSERT INTO trackers VALUES (3, 1, 'Bug', NULL, 1022, 5);
+            """)
+        digest = tracker_xml_digest((
+            "tracker-xml-v1", 7, "login_required=0", "rest_api_enabled=1", 1,
+            3, 1, "Bug", None, 1022, 5, 5, "New & <Ready>", 1, "assigned_to_id",
+        )).encode("ascii")
+        token = b"synthetic-tracker-xml-token-123456789"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            tracker_xml_database=database, tracker_xml_owner_mode=True,
+            tracker_xml_owner_token=token,
+        )
+        approval = (
+            204,
+            [(TRACKER_XML_PREFLIGHT_HEADER, b"approved"),
+             (TRACKER_XML_ANONYMOUS_ID_HEADER, b"7"),
+             (TRACKER_XML_COUNT_HEADER, b"1"),
+             (TRACKER_XML_DIGEST_HEADER, digest),
+             (b"cache-control", b"private, no-store"),
+             (b"content-length", b"0"),
+             (b"x-frame-options", b"SAMEORIGIN")],
+            [b""],
+        )
+        return database, front, approval
+
+    @staticmethod
+    def tracker_xml_headers():
+        return [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
+
+    async def test_tracker_xml_owner_uses_two_approvals_and_native_headers(self):
+        database, front, approval = self.prepare_tracker_xml_owner()
+        self.backend.scripted_responses = [approval, approval]
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            output = await self.request(
+                front=front, method="GET", path=b"/trackers.xml", query=b"", chunks=[b""],
+                headers=self.tracker_xml_headers(),
+            )
+            expected = tracker_xml(
+                database, expected_anonymous_id=7, expected_count=1,
+                expected_digest=approval[1][3][1].decode("ascii"),
+            )
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(message.get("body", b"") for message in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(1, front.tracker_xml_owned_responses)
+        self.assertIn((b"content-type", b"application/xml; charset=utf-8"), output[0]["headers"])
+        self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"), output[0]["headers"])
+        self.assertIn((b"x-frame-options", b"SAMEORIGIN"), output[0]["headers"])
+        self.assertIn((b"etag", b'W/"' + hashlib.sha256(expected).hexdigest()[:32].encode() + b'"'),
+                      output[0]["headers"])
+        self.assertFalse(any(name.startswith(TRACKER_XML_PREFIX) for name, _ in output[0]["headers"]))
+        for request in self.backend.requests:
+            self.assertIn((TRACKER_XML_PREFLIGHT_HEADER, front.tracker_xml_owner_token),
+                          request["headers"])
+            self.assertIn((b"accept-encoding", b"identity"), request["headers"])
+
+    async def test_tracker_xml_owner_passes_ordinary_responses_and_rejects_stale_rows(self):
+        database, front, approval = self.prepare_tracker_xml_owner()
+        ordinary_204 = (204, [(b"cache-control", b"no-store")], [b""])
+        for scripted, expected_status in (
+            ([ordinary_204], 204),
+            ([approval, ordinary_204], 204),
+            ([(200, [(b"content-type", b"application/xml")], [b"<plugin/>"])], 200),
+        ):
+            expected_requests = len(scripted)
+            self.backend.requests.clear()
+            self.backend.scripted_responses = scripted
+            output = await self.request(
+                front=front, method="GET", path=b"/trackers.xml", query=b"", chunks=[b""],
+                headers=self.tracker_xml_headers(),
+            )
+            self.assertEqual(expected_status, output[0]["status"])
+            self.assertEqual(expected_requests, len(self.backend.requests))
+            self.assertEqual(0, front.tracker_xml_owned_responses)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE trackers SET name = 'Changed' WHERE id = 3")
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [approval, (200, [], [b"<fallback/>"])]
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            output = await self.request(
+                front=front, method="GET", path=b"/trackers.xml", query=b"", chunks=[b""],
+                headers=self.tracker_xml_headers(),
+            )
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+        self.assertEqual(b"<fallback/>", output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertNotIn(TRACKER_XML_PREFLIGHT_HEADER,
+                         [name for name, _ in self.backend.requests[-1]["headers"]])
+
+    async def test_tracker_xml_owner_rejects_compression_spoof_and_malformed_approval(self):
+        _, front, approval = self.prepare_tracker_xml_owner()
+        for headers in (
+            [(b"host", b"redmine.example.test")],
+            self.tracker_xml_headers() + [(b"accept-encoding", b"gzip")],
+            [(b"host", b"redmine.example.test"), (b"accept-encoding", b"gzip")],
+            self.tracker_xml_headers() + [(b"x-forwarded-for", b"198.51.100.1")],
+            self.tracker_xml_headers() + [(TRACKER_XML_PREFLIGHT_HEADER, b"client")],
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(200, [], [b"<rails/>"])]
+            output = await self.request(
+                front=front, method="GET", path=b"/trackers.xml", query=b"", chunks=[b""],
+                headers=headers,
+            )
+            self.assertEqual(b"<rails/>", output[1]["body"])
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertNotIn(TRACKER_XML_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[0]["headers"]])
+        malformed = (
+            approval[1] + [(TRACKER_XML_COUNT_HEADER, b"1")],
+            [pair for pair in approval[1] if pair[0] != TRACKER_XML_COUNT_HEADER],
+            [(name, b"257" if name == TRACKER_XML_COUNT_HEADER else value)
+             for name, value in approval[1]],
+            approval[1] + [(b"content-encoding", b"gzip")],
+            approval[1] + [(b"set-cookie", b"session=x")],
+            approval[1] + [(b"content-range", b"bytes 0-1/2")],
+            approval[1] + [(b"transfer-encoding", b"chunked")],
+            [(name, b"1" if name == b"content-length" else value)
+             for name, value in approval[1]],
+        )
+        for headers in malformed:
+            self.assertIsNone(front._tracker_xml_approval(204, headers, b""))
+        self.assertIsNone(front._tracker_xml_approval(204, approval[1], b"x"))
+
+    async def test_tracker_xml_owner_requires_matching_second_approval(self):
+        _, front, approval = self.prepare_tracker_xml_owner()
+        second = (
+            204,
+            [(name, b"0" * 64 if name == TRACKER_XML_DIGEST_HEADER else value)
+             for name, value in approval[1]],
+            [b""],
+        )
+        self.backend.scripted_responses = [
+            approval, second, (200, [(b"content-type", b"application/xml")], [b"<rails/>"]),
+        ]
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            output = await self.request(
+                front=front, method="GET", path=b"/trackers.xml", query=b"", chunks=[b""],
+                headers=self.tracker_xml_headers(),
+            )
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+        self.assertEqual(b"<rails/>", output[1]["body"])
+        self.assertEqual(3, len(self.backend.requests))
+        self.assertEqual(0, front.tracker_xml_owned_responses)
+        self.assertNotIn(TRACKER_XML_PREFLIGHT_HEADER,
                          [name for name, _ in self.backend.requests[-1]["headers"]])
 
 

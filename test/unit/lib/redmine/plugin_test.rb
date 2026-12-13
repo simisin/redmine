@@ -22,6 +22,10 @@ require_relative '../../../test_helper'
 class Redmine::PluginTest < ActiveSupport::TestCase
   def setup
     @klass = Redmine::Plugin
+    @original_plugin_directory = @klass.directory
+    @original_registered_plugins = @klass.registered_plugins
+    @original_loader_directory = Redmine::PluginLoader.directory
+    @original_loader_directories = Redmine::PluginLoader.directories
     # Change plugin directory for testing to default
     # plugins/foo => test/fixtures/plugins/foo
     @klass.directory = Rails.root.join('test/fixtures/plugins')
@@ -35,6 +39,10 @@ class Redmine::PluginTest < ActiveSupport::TestCase
 
   def teardown
     @klass.clear
+    @klass.directory = @original_plugin_directory
+    @klass.instance_variable_set(:@registered_plugins, @original_registered_plugins)
+    Redmine::PluginLoader.directory = @original_loader_directory
+    Redmine::PluginLoader.instance_variable_set(:@plugin_directories, @original_loader_directories)
   end
 
   def test_register

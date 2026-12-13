@@ -254,6 +254,8 @@ class SettingsControllerTest < Redmine::ControllerTest
   end
 
   def test_post_plugin_settings
+    original_plugins = Redmine::Plugin.registered_plugins
+    Redmine::Plugin.instance_variable_set(:@registered_plugins, original_plugins.dup)
     Redmine::Plugin.register(:foo) do
       settings :partial => 'not blank', # so that configurable? is true
         :default => {'sample_setting' => 'Plugin setting value'}
@@ -267,9 +269,13 @@ class SettingsControllerTest < Redmine::ControllerTest
     assert_redirected_to '/settings/plugin/foo'
 
     assert_equal({'sample_setting' => 'Value'}, Setting.plugin_foo)
+  ensure
+    Redmine::Plugin.instance_variable_set(:@registered_plugins, original_plugins) if original_plugins
   end
 
   def test_post_empty_plugin_settings
+    original_plugins = Redmine::Plugin.registered_plugins
+    Redmine::Plugin.instance_variable_set(:@registered_plugins, original_plugins.dup)
     Redmine::Plugin.register(:foo) do
       settings :partial => 'not blank', # so that configurable? is true
         :default => {'sample_setting' => 'Plugin setting value'}
@@ -282,6 +288,8 @@ class SettingsControllerTest < Redmine::ControllerTest
     assert_redirected_to '/settings/plugin/foo'
 
     assert_equal({}, Setting.plugin_foo)
+  ensure
+    Redmine::Plugin.instance_variable_set(:@registered_plugins, original_plugins) if original_plugins
   end
 
   def test_post_non_configurable_plugin_settings
