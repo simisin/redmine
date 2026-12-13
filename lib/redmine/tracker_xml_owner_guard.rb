@@ -31,6 +31,11 @@ module Redmine
     RACK_VERSION = '3.2.9'
     RAILS_VERSION = '8.1.4.1'
     RACK_ETAG_SHA256 = '10c8723fc6ba62aa36de744528b327603ef8f329ed5acf87cd96b5a62bb00937'
+    RACK_RESPONSE_TRANSFORMS = [
+      [Rack::ContentLength, 'lib/rack/content_length.rb', '3c60e3d13da315acf2a2c575d4823c29278255fac9df97c738d7a8a741fff042'],
+      [Rack::ConditionalGet, 'lib/rack/conditional_get.rb', 'c6f275795b780a8f18c753b91722f4ed2876a359598b0d14ddc640dd4a1bf1a4'],
+      [Rack::Head, 'lib/rack/head.rb', 'de722968f132af7729e6ad5781cca21a54783d7b688cc874cce7549c6afc609f']
+    ].freeze
     EXPECTED_MIDDLEWARE_NAMES = %w[
       Redmine::GitHost::BodyGate Redmine::GitHost::TrustedIngress Rack::ContentLength
       Rack::Sendfile ActionDispatch::Static Propshaft::Server ActionDispatch::Executor
@@ -137,6 +142,13 @@ module Redmine
       return false unless [:initialize, :call, :etag_status?, :skip_caching?, :digest_body].all? do |name|
         method = Rack::ETag.instance_method(name)
         method.owner == Rack::ETag && method.source_location&.first == rack_etag
+      end
+      return false unless RACK_RESPONSE_TRANSFORMS.all? do |klass, relative, digest|
+        source = File.join(rack.full_gem_path, relative)
+        Digest::SHA256.file(source).hexdigest == digest && [:initialize, :call].all? do |name|
+          method = klass.instance_method(name)
+          method.owner == klass && method.source_location&.first == source
+        end
       end
 
       middleware_stack = Rails.application.middleware.to_a

@@ -180,11 +180,60 @@ class Redmine::ApiTest::PythonTrackerXmlRouteTest < Redmine::ApiTest::Base
     assert_not Redmine::TrackerXmlOwnerGuard.current?(controller)
   end
 
+  test 'changed Rack ContentLength source rejects the owner guard' do
+    source = File.join(Gem.loaded_specs.fetch('rack').full_gem_path, 'lib/rack/content_length.rb')
+    assert_guard_rejects_changed_source(source)
+  end
+
+  test 'changed Builder attribute escaping source rejects the owner guard' do
+    source = File.join(Gem.loaded_specs.fetch('builder').full_gem_path, 'lib/builder/xmlbase.rb')
+    assert_guard_rejects_changed_source(source)
+  end
+
+  test 'changed project usage callback source rejects the owner guard' do
+    source = Rails.root.join('app/controllers/application_controller.rb').to_s
+    assert_guard_rejects_changed_source(source)
+  end
+
+  test 'changed Rack ETag args and duplicate middleware reject the owner guard' do
+    controller = TrackersController.new
+    original = Rails.application.middleware.to_a
+    assert Redmine::TrackerXmlOwnerGuard.current?(controller)
+    etag = original.find {|middleware| middleware.klass == Rack::ETag}
+    changed = Struct.new(:klass, :args, :block).new(Rack::ETag, ['public'], nil)
+    Rails.application.middleware.stubs(:to_a).returns(original.map {|item| item == etag ? changed : item})
+    assert_not Redmine::TrackerXmlOwnerGuard.current?(controller)
+    Rails.application.middleware.stubs(:to_a).returns(original + [etag])
+    assert_not Redmine::TrackerXmlOwnerGuard.current?(controller)
+  end
+
   test 'callback drift rejects the owner guard' do
     controller = TrackersController.new
     assert Redmine::TrackerXmlOwnerGuard.current?(controller)
-    TrackersController.stubs(:_process_action_callbacks).returns([])
+    callbacks = TrackersController._process_action_callbacks.to_a
+    added = Object.new
+    added.define_singleton_method(:kind) {:after}
+    added.define_singleton_method(:filter) {:synthetic_write}
+    TrackersController.stubs(:_process_action_callbacks).returns(callbacks + [added])
     assert_not Redmine::TrackerXmlOwnerGuard.current?(controller)
+    reordered = callbacks.dup
+    after_index = reordered.index {|callback| callback.filter == :record_project_usage}
+    reordered.delete_at(after_index)
+    reordered.insert(0, callbacks[after_index])
+    TrackersController.stubs(:_process_action_callbacks).returns(reordered)
+    assert_not Redmine::TrackerXmlOwnerGuard.current?(controller)
+  end
+
+  test 'non-nil project refuses an otherwise eligible XML approval' do
+    require_sqlite
+    get '/trackers.xml', headers: front_headers.merge(OWNER_HEADER => OWNER_TOKEN)
+    assert_response :no_content
+    controller = @integration_session.controller
+    assert_instance_of TrackersController, controller
+    controller.stubs(:head).returns(nil)
+    assert controller.send(:python_tracker_xml_preflight?)
+    controller.instance_variable_set(:@project, Project.find(1))
+    assert_not controller.send(:python_tracker_xml_preflight?)
   end
 
   test 'changed controller source refuses approval' do
@@ -203,6 +252,19 @@ class Redmine::ApiTest::PythonTrackerXmlRouteTest < Redmine::ApiTest::Base
   end
 
   private
+
+  def assert_guard_rejects_changed_source(source)
+    controller = TrackersController.new
+    assert Redmine::TrackerXmlOwnerGuard.current?(controller)
+    original = Digest::SHA256.method(:file)
+    changed = Struct.new(:hexdigest).new('0' * 64)
+    Digest::SHA256.define_singleton_method(:file) do |path|
+      path.to_s == source ? changed : original.call(path)
+    end
+    assert_not Redmine::TrackerXmlOwnerGuard.current?(controller)
+  ensure
+    Digest::SHA256.define_singleton_method(:file, original) if original
+  end
 
   def require_sqlite
     skip 'The tracker XML owner supports SQLite only' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
