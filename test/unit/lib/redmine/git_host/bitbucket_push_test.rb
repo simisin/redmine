@@ -71,6 +71,10 @@ class Redmine::GitHost::BitbucketPushTest < ActiveSupport::TestCase
     missing_old['push']['changes'][0]['old']['target']['hash'] = nil
     assert_equal :invalid, normalize(missing_old)
 
+    zero_target = body
+    zero_target['push']['changes'][0]['new']['target']['hash'] = '0' * 40
+    assert_equal :invalid, normalize(zero_target)
+
     unsafe = body
     unsafe['push']['changes'][0]['new']['name'] = '../escape'
     assert_equal :invalid, normalize(unsafe)

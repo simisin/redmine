@@ -40,7 +40,7 @@ module Redmine
         branch = new_ref['name']
         ref = "refs/heads/#{branch}"
         after = new_ref.dig('target', 'hash')
-        return :invalid unless safe_ref.call(ref) && after.is_a?(String) && SHA.match?(after)
+        return :invalid unless safe_ref.call(ref) && after.is_a?(String) && SHA.match?(after) && after != ZERO_SHA
 
         before = before_sha(change, branch)
         return :invalid if before == :invalid
