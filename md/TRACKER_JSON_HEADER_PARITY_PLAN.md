@@ -44,3 +44,4 @@ Two Rails approvals repeat callbacks and add latency; the anonymous, nil-project
 
 - Iteration 2-1: A parent review found that "first 32 hex SHA-256 bytes" was ambiguous and incorrectly used a byte unit. The plan now says the first 32 hexadecimal characters of SHA-256(body). The locally installed Rack 3.2.9 `rack/etag.rb` has the same SHA-256 as the XML guard's pin (`10c8723f...`); its `digest_body` confirms the hexadecimal-character truncation. Independent review remains pending; Step 3 has not started.
 - Iteration 2-2: A review found that `X-Redmine-Nometa` was absent from the explicit JSON eligibility and fallback cases, despite its rejection by adjacent owners. The plan now rejects it and requires an ordinary Rails fallback test. Independent re-review remains pending; Step 3 has not started.
+- Independent review of plan commit `573a0112e7a4473b36bc5cafc076b994fc166c6d` found zero remaining findings. Step 2 exit criteria are met.
