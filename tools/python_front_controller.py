@@ -123,6 +123,7 @@ from python_my_account_route import MyAccountRouteUnavailable, my_account_json
 from python_issue_status_xml_route import IssueStatusXmlUnavailable, issue_status_xml
 from python_tracker_xml_route import TrackerXmlUnavailable, tracker_xml
 from python_roles_xml_route import RolesXmlUnavailable, roles_xml
+from python_role_detail_xml_route import RoleDetailXmlUnavailable, role_detail_xml
 from python_projects_index_route import ProjectsIndexRouteUnavailable, projects_index_json
 from python_custom_fields_route import CustomFieldsRouteUnavailable, custom_fields_index_json
 from python_users_index_route import UsersIndexRouteUnavailable, users_index_json
@@ -197,6 +198,12 @@ ROLES_XML_PREFLIGHT_HEADER = ROLES_XML_PREFIX + b"preflight"
 ROLES_XML_ANONYMOUS_ID_HEADER = ROLES_XML_PREFIX + b"anonymous-id"
 ROLES_XML_COUNT_HEADER = ROLES_XML_PREFIX + b"count"
 ROLES_XML_DIGEST_HEADER = ROLES_XML_PREFIX + b"digest"
+ROLE_DETAIL_XML_PATH = re.compile(rb"\A/roles/([1-9][0-9]{0,18})\.xml\Z")
+ROLE_DETAIL_XML_PREFIX = b"x-redmine-python-role-detail-xml-"
+ROLE_DETAIL_XML_PREFLIGHT_HEADER = ROLE_DETAIL_XML_PREFIX + b"preflight"
+ROLE_DETAIL_XML_ANONYMOUS_ID_HEADER = ROLE_DETAIL_XML_PREFIX + b"anonymous-id"
+ROLE_DETAIL_XML_ROLE_ID_HEADER = ROLE_DETAIL_XML_PREFIX + b"role-id"
+ROLE_DETAIL_XML_DIGEST_HEADER = ROLE_DETAIL_XML_PREFIX + b"digest"
 ISSUE_STATUS_PREFLIGHT_APPROVED = b"approved"
 TRACKERS_JSON_PATH = b"/trackers.json"
 TRACKER_JSON_PREFIX = b"x-redmine-python-trackers-json-"
@@ -867,6 +874,9 @@ class PythonFrontController:
         roles_xml_database: Path | None = None,
         roles_xml_owner_mode: bool = False,
         roles_xml_owner_token: bytes | None = None,
+        role_detail_xml_database: Path | None = None,
+        role_detail_xml_owner_mode: bool = False,
+        role_detail_xml_owner_token: bytes | None = None,
         trackers_database: Path | None = None,
         trackers_owner_mode: bool = False,
         trackers_owner_token: bytes | None = None,
@@ -1207,6 +1217,15 @@ class PythonFrontController:
             or not OWNER_TOKEN.fullmatch(roles_xml_owner_token)
         ):
             raise ValueError("Roles XML owner configuration is invalid")
+        if type(role_detail_xml_owner_mode) is not bool:
+            raise ValueError("Role detail XML owner mode is invalid")
+        if role_detail_xml_owner_mode and (
+            role_detail_xml_database is None
+            or not role_detail_xml_database.is_absolute()
+            or not isinstance(role_detail_xml_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(role_detail_xml_owner_token)
+        ):
+            raise ValueError("Role detail XML owner configuration is invalid")
         if type(trackers_owner_mode) is not bool:
             raise ValueError("Trackers owner mode is invalid")
         if trackers_owner_mode and (
@@ -1585,6 +1604,7 @@ class PythonFrontController:
                 (issue_status_xml_owner_mode, issue_status_xml_owner_token),
                 (tracker_xml_owner_mode, tracker_xml_owner_token),
                 (roles_xml_owner_mode, roles_xml_owner_token),
+                (role_detail_xml_owner_mode, role_detail_xml_owner_token),
                 (trackers_owner_mode, trackers_owner_token),
                 (issue_priorities_owner_mode, issue_priorities_owner_token),
                 (time_entry_activities_owner_mode, time_entry_activities_owner_token),
@@ -1699,6 +1719,11 @@ class PythonFrontController:
                 _sqlite_file(roles_xml_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Roles XML owner database is invalid") from exc
+        if role_detail_xml_owner_mode:
+            try:
+                _sqlite_file(role_detail_xml_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Role detail XML owner database is invalid") from exc
         if trackers_owner_mode:
             try:
                 _sqlite_file(trackers_database)
@@ -1912,6 +1937,11 @@ class PythonFrontController:
         self.roles_xml_database = roles_xml_database
         self.roles_xml_owner_mode = roles_xml_owner_mode
         self.roles_xml_owner_token = roles_xml_owner_token if roles_xml_owner_mode else None
+        self.role_detail_xml_database = role_detail_xml_database
+        self.role_detail_xml_owner_mode = role_detail_xml_owner_mode
+        self.role_detail_xml_owner_token = (
+            role_detail_xml_owner_token if role_detail_xml_owner_mode else None
+        )
         self.trackers_database = trackers_database
         self.trackers_owner_mode = trackers_owner_mode
         self.trackers_owner_token = trackers_owner_token if trackers_owner_mode else None
@@ -2105,6 +2135,7 @@ class PythonFrontController:
         self.issue_status_xml_owned_responses = 0
         self.tracker_xml_owned_responses = 0
         self.roles_xml_owned_responses = 0
+        self.role_detail_xml_owned_responses = 0
         self.trackers_promotions = 0
         self.trackers_owned_responses = 0
         self.issue_priorities_promotions = 0
@@ -2934,6 +2965,197 @@ class PythonFrontController:
             return second_status, second_headers, second_body, False
         second = self._roles_xml_approval(second_status, second_raw, second_body)
         headers = self._roles_xml_headers(second_headers, body) if second == first else None
+        if headers is None:
+            return await ordinary()
+        return 200, headers, body, True
+
+    def _role_detail_xml_candidate(
+        self, method: str, target: bytes, path: object, body: bytes,
+        more: bool, headers: list[tuple[bytes, bytes]],
+    ) -> int | None:
+        if not self.role_detail_xml_owner_mode or method != "GET" or body or more:
+            return None
+        match = ROLE_DETAIL_XML_PATH.fullmatch(target)
+        if match is None or path != target.decode("ascii"):
+            return None
+        identifier = int(match.group(1))
+        if identifier > 2**63 - 1:
+            return None
+        if [value for name, value in headers if name == b"accept-encoding"] != [b"identity"]:
+            return None
+        if any(
+            name in OWNER_UNSUPPORTED_REQUEST_HEADERS or name in {
+                b"authorization", b"proxy-authorization", b"cookie",
+                b"x-redmine-api-key", b"x-redmine-switch-user",
+                b"x-auth-request-user", b"x-remote-user", b"remote-user",
+                b"forwarded", b"x-real-ip", b"x-original-url",
+                b"x-rewrite-url", b"x-redmine-nometa",
+            } or name.startswith(b"x-forwarded-")
+            or name.startswith(b"x-redmine-python-")
+            for name, _ in headers
+        ):
+            return None
+        return identifier
+
+    @staticmethod
+    def _role_detail_xml_approval(
+        status: int, headers: list[tuple[bytes, bytes]], body: bytes,
+    ) -> tuple[int, int, str] | None:
+        private = [(name.lower(), value) for name, value in headers
+                   if name.lower().startswith(b"x-redmine-python-")]
+        expected = {
+            ROLE_DETAIL_XML_PREFLIGHT_HEADER,
+            ROLE_DETAIL_XML_ANONYMOUS_ID_HEADER,
+            ROLE_DETAIL_XML_ROLE_ID_HEADER,
+            ROLE_DETAIL_XML_DIGEST_HEADER,
+        }
+        stable = {
+            b"x-frame-options": b"SAMEORIGIN",
+            b"x-xss-protection": b"1; mode=block",
+            b"x-content-type-options": b"nosniff",
+            b"x-download-options": b"noopen",
+            b"x-permitted-cross-domain-policies": b"none",
+            b"referrer-policy": b"strict-origin-when-cross-origin",
+        }
+        allowed = expected | set(stable) | {
+            b"cache-control", b"content-length", b"date", b"x-request-id", b"x-runtime",
+        }
+        names = [name.lower() for name, _ in headers]
+        normalized = {name.lower(): value for name, value in headers}
+        date = normalized.get(b"date", b"")
+        try:
+            canonical_date = datetime.strptime(
+                date.decode("ascii"), "%a, %d %b %Y %H:%M:%S GMT"
+            ).strftime("%a, %d %b %Y %H:%M:%S GMT").encode("ascii")
+        except (UnicodeError, ValueError):
+            return None
+        if (
+            status != 204 or body or len(private) != 4
+            or {name for name, _ in private} != expected
+            or len(names) != len(set(names))
+            or any(name not in allowed for name in names)
+            or canonical_date != date
+            or [value for name, value in headers if name.lower() == b"cache-control"]
+            != [b"private, no-store"]
+            or [value for name, value in headers if name.lower() == b"content-length"]
+            not in ([], [b"0"])
+            or any(normalized.get(name) != value for name, value in stable.items())
+        ):
+            return None
+        values = dict(private)
+        anonymous = values[ROLE_DETAIL_XML_ANONYMOUS_ID_HEADER]
+        role_id = values[ROLE_DETAIL_XML_ROLE_ID_HEADER]
+        digest = values[ROLE_DETAIL_XML_DIGEST_HEADER]
+        if (
+            values[ROLE_DETAIL_XML_PREFLIGHT_HEADER] != b"approved"
+            or OWNER_APPROVED_ID.fullmatch(anonymous) is None
+            or OWNER_APPROVED_ID.fullmatch(role_id) is None
+            or int(anonymous) > 2**63 - 1 or int(role_id) > 2**63 - 1
+            or OWNER_APPROVED_DIGEST.fullmatch(digest) is None
+        ):
+            return None
+        return int(anonymous), int(role_id), digest.decode("ascii")
+
+    def _role_detail_xml_headers(
+        self, headers: list[tuple[bytes, bytes]], body: bytes,
+    ) -> list[tuple[bytes, bytes]] | None:
+        if len(body) > self.limits.response_bytes:
+            return None
+        result = [
+            (name.lower(), value) for name, value in headers
+            if name.lower() not in {b"cache-control", b"content-length"}
+            and not name.lower().startswith(b"x-redmine-python-")
+        ]
+        etag = hashlib.sha256(body).hexdigest()[:32].encode("ascii")
+        result.extend((
+            (b"content-type", b"application/xml; charset=utf-8"),
+            (b"content-length", str(len(body)).encode("ascii")),
+            (b"cache-control", b"max-age=0, private, must-revalidate"),
+            (b"etag", b'W/"' + etag + b'"'),
+        ))
+        if len(result) > self.limits.header_count or sum(
+            len(name) + len(value) for name, value in result
+        ) > self.limits.header_total_bytes:
+            return None
+        return result
+
+    async def _role_detail_xml_reply(
+        self, client: httpx.AsyncClient, url: httpx.URL,
+        forwarded: list[tuple[bytes, bytes]], deadline: float, role_id: int,
+    ) -> tuple[int, list[tuple[bytes, bytes]], bytes, bool]:
+        async def fetch(private: bool):
+            headers = forwarded + (
+                [(ROLE_DETAIL_XML_PREFLIGHT_HEADER, self.role_detail_xml_owner_token)]
+                if private else []
+            )
+            response = await client.send(httpx.Request("GET", url, headers=headers), stream=True)
+            try:
+                raw = response.headers.raw
+                try:
+                    public = self._response_headers(raw)
+                    length = next((value for name, value in public if name == b"content-length"), None)
+                    if length is not None and (not length.isdigit() or int(length) > self.limits.response_bytes):
+                        raise ProxyUpstreamError
+                    chunks = []
+                    size = 0
+                    async for chunk in response.aiter_raw(chunk_size=16 * 1024):
+                        size += len(chunk)
+                        if size > self.limits.response_bytes:
+                            raise ProxyUpstreamError
+                        chunks.append(chunk)
+                    return response.status_code, raw, public, b"".join(chunks), False
+                except ProxyUpstreamError:
+                    if not private:
+                        raise
+                    return response.status_code, raw, [], b"", True
+            finally:
+                await response.aclose()
+
+        async def ordinary():
+            status, _, headers, body, invalid = await fetch(False)
+            if invalid or status == 204:
+                raise ProxyUpstreamError
+            return status, headers, body, False
+
+        first_status, first_raw, first_headers, first_body, first_invalid = await fetch(True)
+        if first_invalid:
+            if any(name.lower().startswith(b"x-redmine-python-") for name, _ in first_raw):
+                return await ordinary()
+            raise ProxyUpstreamError
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in first_raw):
+            if first_status == 204:
+                raise ProxyUpstreamError
+            return first_status, first_headers, first_body, False
+        first = self._role_detail_xml_approval(first_status, first_raw, first_body)
+        if first is None or first[1] != role_id:
+            return await ordinary()
+        read_budget = min(
+            SCALAR_READ_SECONDS,
+            deadline - asyncio.get_running_loop().time() - SCALAR_SEND_RESERVE_SECONDS,
+        )
+        if read_budget < SCALAR_MIN_READ_SECONDS:
+            return await ordinary()
+        try:
+            body = await asyncio.wait_for(
+                asyncio.to_thread(
+                    role_detail_xml, self.role_detail_xml_database, role_id,
+                    expected_anonymous_id=first[0], expected_role_id=first[1],
+                    expected_digest=first[2],
+                ), timeout=read_budget,
+            )
+        except (RoleDetailXmlUnavailable, TimeoutError):
+            return await ordinary()
+        second_status, second_raw, second_headers, second_body, second_invalid = await fetch(True)
+        if second_invalid:
+            if any(name.lower().startswith(b"x-redmine-python-") for name, _ in second_raw):
+                return await ordinary()
+            raise ProxyUpstreamError
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in second_raw):
+            if second_status == 204:
+                raise ProxyUpstreamError
+            return second_status, second_headers, second_body, False
+        second = self._role_detail_xml_approval(second_status, second_raw, second_body)
+        headers = self._role_detail_xml_headers(second_raw, body) if second == first else None
         if headers is None:
             return await ordinary()
         return 200, headers, body, True
@@ -4374,6 +4596,9 @@ class PythonFrontController:
             roles_xml_candidate = self._roles_xml_candidate(
                 method, target, scope.get("path"), first_chunk, more, headers,
             )
+            role_detail_xml_candidate = self._role_detail_xml_candidate(
+                method, target, scope.get("path"), first_chunk, more, headers,
+            )
             owner_route = self._owned_json_request(
                 method, target, first_chunk, more, headers
             )
@@ -4535,6 +4760,22 @@ class PythonFrontController:
                         await send({"type": "http.response.body", "body": roles_xml_body})
                         if roles_owned:
                             self.roles_xml_owned_responses += 1
+                        return
+                    if role_detail_xml_candidate is not None:
+                        detail_status, detail_headers, detail_body, detail_owned = (
+                            await self._role_detail_xml_reply(
+                                client, url, forwarded, response_deadline,
+                                role_detail_xml_candidate,
+                            )
+                        )
+                        await send({
+                            "type": "http.response.start", "status": detail_status,
+                            "headers": detail_headers,
+                        })
+                        started = True
+                        await send({"type": "http.response.body", "body": detail_body})
+                        if detail_owned:
+                            self.role_detail_xml_owned_responses += 1
                         return
                     response = await client.send(request, stream=True)
                     try:
@@ -6474,6 +6715,10 @@ def main() -> None:
     if roles_xml_mode not in {"0", "1"}:
         raise ValueError("Roles XML owner mode must be 0 or 1")
     roles_xml_token = os.environ.get("REDMINE_PYTHON_FRONT_ROLES_XML_OWNER_TOKEN")
+    role_detail_xml_mode = os.environ.get("REDMINE_PYTHON_FRONT_ROLE_DETAIL_XML_OWNER", "0")
+    if role_detail_xml_mode not in {"0", "1"}:
+        raise ValueError("Role detail XML owner mode must be 0 or 1")
+    role_detail_xml_token = os.environ.get("REDMINE_PYTHON_FRONT_ROLE_DETAIL_XML_OWNER_TOKEN")
     project_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_PROJECT_OWNER", "0")
     if project_owner_mode not in {"0", "1"}:
         raise ValueError("Project owner mode is invalid")
@@ -6897,6 +7142,16 @@ def main() -> None:
         roles_xml_owner_token=(
             roles_xml_token.encode("ascii")
             if roles_xml_mode == "1" and roles_xml_token else None
+        ),
+        role_detail_xml_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_ROLE_DETAIL_XML_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_ROLE_DETAIL_XML_SQLITE_DB")
+            else None
+        ),
+        role_detail_xml_owner_mode=role_detail_xml_mode == "1",
+        role_detail_xml_owner_token=(
+            role_detail_xml_token.encode("ascii")
+            if role_detail_xml_mode == "1" and role_detail_xml_token else None
         ),
         trackers_database=(
             Path(os.environ["REDMINE_PYTHON_FRONT_TRACKERS_SQLITE_DB"])
