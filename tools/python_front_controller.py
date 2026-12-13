@@ -43,6 +43,9 @@ from python_issue_route import (
 )
 from python_issue_detail_route import IssueDetailRouteUnavailable, issue_detail_json
 from python_issue_index_shadow import IssueIndexShadowUnavailable, issue_index_certified_json
+from python_project_issue_index_owner import (
+    ProjectIssueIndexOwnerUnavailable, project_issue_index_certified_json,
+)
 from python_time_entry_index_shadow import TimeEntryIndexShadowUnavailable, time_entry_index_certified_json
 from python_files_index_shadow import FilesIndexShadowUnavailable, files_index_certified_json
 from python_attachment_metadata_shadow import (
@@ -237,6 +240,15 @@ ISSUE_INDEX_COUNT_HEADER = b"x-redmine-python-issue-index-count"
 ISSUE_INDEX_ANONYMOUS_ID_HEADER = b"x-redmine-python-issue-index-anonymous-id"
 ISSUE_INDEX_ROLE_ID_HEADER = b"x-redmine-python-issue-index-role-id"
 ISSUE_INDEX_DIGEST_HEADER = b"x-redmine-python-issue-index-digest"
+PROJECT_ISSUE_INDEX_JSON_PATH = re.compile(
+    rb"\A/projects/([a-z][a-z0-9_-]{0,49})/issues\.json\Z"
+)
+PROJECT_ISSUE_INDEX_PREFIX = b"x-redmine-python-project-issue-index-"
+PROJECT_ISSUE_INDEX_PREFLIGHT_HEADER = PROJECT_ISSUE_INDEX_PREFIX + b"preflight"
+PROJECT_ISSUE_INDEX_FIELDS = (
+    b"preflight", b"project-id", b"project-identifier", b"ids", b"count",
+    b"anonymous-id", b"role-id", b"digest",
+)
 TIME_ENTRY_INDEX_JSON_PATH = b"/time_entries.json"
 TIME_ENTRY_INDEX_PREFLIGHT_HEADER = b"x-redmine-python-time-entry-index-preflight"
 TIME_ENTRY_INDEX_IDS_HEADER = b"x-redmine-python-time-entry-index-ids"
@@ -427,6 +439,7 @@ OWNER_PREFLIGHT_HEADERS = {
     ISSUE_INDEX_ANONYMOUS_ID_HEADER,
     ISSUE_INDEX_ROLE_ID_HEADER,
     ISSUE_INDEX_DIGEST_HEADER,
+    *(PROJECT_ISSUE_INDEX_PREFIX + field for field in PROJECT_ISSUE_INDEX_FIELDS),
     TIME_ENTRY_INDEX_PREFLIGHT_HEADER,
     TIME_ENTRY_INDEX_IDS_HEADER,
     TIME_ENTRY_INDEX_COUNT_HEADER,
@@ -763,6 +776,9 @@ class PythonFrontController:
         issue_index_database: Path | None = None,
         issue_index_owner_mode: bool = False,
         issue_index_owner_token: bytes | None = None,
+        project_issue_index_database: Path | None = None,
+        project_issue_index_owner_mode: bool = False,
+        project_issue_index_owner_token: bytes | None = None,
         time_entry_index_database: Path | None = None,
         time_entry_index_owner_mode: bool = False,
         time_entry_index_owner_token: bytes | None = None,
@@ -971,6 +987,23 @@ class PythonFrontController:
                 time.tzset()
             if datetime.now().astimezone().utcoffset() != timedelta(0):
                 raise ValueError("Issue index owner process timezone must be UTC")
+        if project_issue_index_database is not None and not project_issue_index_database.is_absolute():
+            raise ValueError("Project issue index SQLite database path must be absolute")
+        if type(project_issue_index_owner_mode) is not bool:
+            raise ValueError("Project issue index owner mode is invalid")
+        if project_issue_index_owner_mode and (
+            project_issue_index_database is None
+            or not isinstance(project_issue_index_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(project_issue_index_owner_token)
+        ):
+            raise ValueError("Project issue index owner configuration is invalid")
+        if project_issue_index_owner_mode:
+            if os.environ.get("TZ") != "UTC":
+                raise ValueError("Project issue index owner process timezone must be UTC")
+            if hasattr(time, "tzset"):
+                time.tzset()
+            if datetime.now().astimezone().utcoffset() != timedelta(0):
+                raise ValueError("Project issue index owner process timezone must be UTC")
         if time_entry_index_database is not None and not time_entry_index_database.is_absolute():
             raise ValueError("Time entry index SQLite database path must be absolute")
         if type(time_entry_index_owner_mode) is not bool:
@@ -1396,6 +1429,7 @@ class PythonFrontController:
                 (users_index_owner_mode, users_index_owner_token),
                 (issue_detail_owner_mode, issue_detail_owner_token),
                 (issue_index_owner_mode, issue_index_owner_token),
+                (project_issue_index_owner_mode, project_issue_index_owner_token),
                 (time_entry_index_owner_mode, time_entry_index_owner_token),
                 (files_index_owner_mode, files_index_owner_token),
                 (attachment_metadata_owner_mode, attachment_metadata_owner_token),
@@ -1463,6 +1497,11 @@ class PythonFrontController:
                 _sqlite_file(issue_index_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Issue index owner database is invalid") from exc
+        if project_issue_index_owner_mode:
+            try:
+                _sqlite_file(project_issue_index_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Project issue index owner database is invalid") from exc
         if time_entry_index_owner_mode:
             try:
                 _sqlite_file(time_entry_index_database)
@@ -1671,6 +1710,12 @@ class PythonFrontController:
         self.issue_index_owner_token = (
             issue_index_owner_token if issue_index_owner_mode else None
         )
+        self.project_issue_index_database = project_issue_index_database
+        self.project_issue_index_owner_mode = project_issue_index_owner_mode
+        self.project_issue_index_owner_token = (
+            project_issue_index_owner_token if project_issue_index_owner_mode else None
+        )
+        self._project_issue_index_renderer = project_issue_index_certified_json
         self.time_entry_index_database = time_entry_index_database
         self.time_entry_index_owner_mode = time_entry_index_owner_mode
         self.time_entry_index_owner_token = (
@@ -1895,6 +1940,7 @@ class PythonFrontController:
         self.issue_promotions = 0
         self.issue_detail_owned_responses = 0
         self.issue_index_owned_responses = 0
+        self.project_issue_index_owned_responses = 0
         self.time_entry_index_owned_responses = 0
         self.files_index_owned_responses = 0
         self.attachment_metadata_owned_responses = 0
@@ -2071,6 +2117,7 @@ class PythonFrontController:
             and not name.startswith(b"x-redmine-git-host-")
             and not name.startswith(FILES_INDEX_PREFIX)
             and not name.startswith(ATTACHMENT_METADATA_PREFIX)
+            and not name.startswith(PROJECT_ISSUE_INDEX_PREFIX)
             and name not in OWNER_PREFLIGHT_HEADERS
             and not name.startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
         ]
@@ -2226,6 +2273,27 @@ class PythonFrontController:
                         self._attachment_metadata_renderer,
                         attachment_id=attachment_id,
                         trusted_origin="https://" + self.public_host.decode("ascii"),
+                    ),
+                )
+        if self.project_issue_index_owner_mode:
+            match = PROJECT_ISSUE_INDEX_JSON_PATH.fullmatch(target)
+            if match is not None:
+                if any(
+                    name in {
+                        b"authorization", b"proxy-authorization", b"x-redmine-api-key",
+                        b"x-redmine-switch-user", b"cookie", b"x-redmine-nometa",
+                        b"x-auth-request-user", b"x-remote-user", b"remote-user",
+                        b"x-real-ip", b"x-original-url", b"x-rewrite-url", b"forwarded",
+                    } or name.startswith(b"x-forwarded-")
+                    for name, _ in headers
+                ):
+                    return None
+                return OwnedJSONRoute(
+                    "project_issue_index", PROJECT_ISSUE_INDEX_PREFLIGHT_HEADER,
+                    self.project_issue_index_owner_token, self.project_issue_index_database,
+                    partial(
+                        self._project_issue_index_renderer,
+                        project_identifier=match.group(1).decode("ascii"),
                     ),
                 )
         if self.custom_fields_index_owner_mode and target == CUSTOM_FIELDS_INDEX_JSON_PATH:
@@ -2580,6 +2648,7 @@ class PythonFrontController:
             for name, value in headers
             if name not in OWNER_REPLACED_HEADERS
             and name not in OWNER_PREFLIGHT_HEADERS
+            and not name.startswith(PROJECT_ISSUE_INDEX_PREFIX)
         ]
         result.extend(
             [
@@ -2697,6 +2766,82 @@ class PythonFrontController:
             return None
         return approval
 
+    @staticmethod
+    def _project_issue_index_approval(
+        response: httpx.Response, route: OwnedJSONRoute,
+    ) -> dict[str, object] | None:
+        if response.status_code != 204:
+            return None
+        raw = [(name.lower(), value) for name, value in response.headers.raw]
+        private = [
+            (name, value) for name, value in raw
+            if name.startswith(PROJECT_ISSUE_INDEX_PREFIX)
+        ]
+        names = {
+            PROJECT_ISSUE_INDEX_PREFIX + field for field in PROJECT_ISSUE_INDEX_FIELDS
+        }
+        if len(private) != len(names) or {name for name, _ in private} != names:
+            return None
+        if [value for name, value in raw if name == b"cache-control"] != [b"no-cache"]:
+            return None
+        if [value for name, value in raw if name == b"content-length"] not in ([], [b"0"]):
+            return None
+        if any(
+            name in {
+                b"etag", b"last-modified", b"expires", b"pragma", b"set-cookie",
+                b"transfer-encoding", b"content-encoding", b"content-range",
+            }
+            for name, _ in raw
+        ):
+            return None
+        fields = {
+            field: next(
+                value for name, value in private
+                if name == PROJECT_ISSUE_INDEX_PREFIX + field
+            )
+            for field in PROJECT_ISSUE_INDEX_FIELDS
+        }
+        project_identifier = route.render.keywords["project_identifier"].encode("ascii")
+        if (
+            fields[b"preflight"] != b"approved"
+            or fields[b"project-identifier"] != project_identifier
+            or not OWNER_APPROVED_DIGEST.fullmatch(fields[b"digest"])
+        ):
+            return None
+        numeric_fields = (b"project-id", b"anonymous-id", b"role-id")
+        if any(
+            OWNER_APPROVED_ID.fullmatch(fields[field]) is None
+            or int(fields[field]) > 2**63 - 1
+            for field in numeric_fields
+        ):
+            return None
+        if (
+            re.fullmatch(rb"(?:0|[1-9]|1[0-9]|2[0-5])", fields[b"count"]) is None
+            or re.fullmatch(
+                rb"(?:[1-9][0-9]{0,18}(?:,[1-9][0-9]{0,18}){0,24})?",
+                fields[b"ids"],
+            ) is None
+        ):
+            return None
+        ids = (
+            () if not fields[b"ids"]
+            else tuple(int(value) for value in fields[b"ids"].split(b","))
+        )
+        if (
+            len(ids) != int(fields[b"count"])
+            or ids != tuple(sorted(set(ids), reverse=True))
+            or any(identifier > 2**63 - 1 for identifier in ids)
+        ):
+            return None
+        return {
+            "expected_project_id": int(fields[b"project-id"]),
+            "expected_ids": ids,
+            "expected_count": len(ids),
+            "expected_anonymous_id": int(fields[b"anonymous-id"]),
+            "expected_role_id": int(fields[b"role-id"]),
+            "expected_digest": fields[b"digest"].decode("ascii"),
+        }
+
     async def _http(self, scope: dict, receive: Any, send: Any) -> None:
         if scope.get("scheme") != "https" or scope.get("root_path") not in (None, ""):
             await self._respond(send, 503)
@@ -2792,6 +2937,7 @@ class PythonFrontController:
             if owner_route is not None and owner_route.kind in {
                 "versions", "version_detail", "time_entry_detail", "membership_detail",
                 "memberships_index", "queries_index", "issue_index",
+                "project_issue_index",
                 "time_entry_index", "files_index", "news_global_index",
                 "attachment_metadata",
                 "empty_search", "users_detail",
@@ -2836,6 +2982,7 @@ class PythonFrontController:
                         )
                         files_approval = None
                         attachment_approval = None
+                        project_issue_approval = None
                         private_second_passthrough = False
                         second_fallback = False
                         if (
@@ -3090,6 +3237,17 @@ class PythonFrontController:
                                             expected_count=int(counts[0]),
                                             expected_digest=digests[0].decode("ascii"),
                                         )
+                                    else:
+                                        render = None
+                                if owner_route.kind == "project_issue_index":
+                                    project_issue_approval = self._project_issue_index_approval(
+                                        response, owner_route,
+                                    )
+                                    if (
+                                        project_issue_approval is not None
+                                        and await response.aread() == b""
+                                    ):
+                                        render = partial(render, **project_issue_approval)
                                     else:
                                         render = None
                                 if owner_route.kind == "issue_index":
@@ -3940,6 +4098,7 @@ class PythonFrontController:
                                         UsersIndexRouteUnavailable,
                                         IssueDetailRouteUnavailable,
                                         IssueIndexShadowUnavailable,
+                                        ProjectIssueIndexOwnerUnavailable,
                                         TimeEntryIndexShadowUnavailable,
                                         FilesIndexShadowUnavailable,
                                         AttachmentMetadataShadowUnavailable,
@@ -3980,11 +4139,11 @@ class PythonFrontController:
                                         response_headers, len(rendered),
                                         etag=(
                                             b'W/"' + hashlib.sha256(rendered).hexdigest()[:32].encode("ascii") + b'"'
-                                            if owner_route.kind in {"queries_index", "issue_index", "time_entry_index", "news_global_index", "empty_search", "users_detail", "users_index", "issue_detail", "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else None
+                                            if owner_route.kind in {"queries_index", "issue_index", "project_issue_index", "time_entry_index", "news_global_index", "empty_search", "users_detail", "users_index", "issue_detail", "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else None
                                         ),
                                         cache_control=(
                                             b"max-age=0, private, must-revalidate"
-                                            if owner_route.kind in {"issue_index", "time_entry_index", "news_global_index", "empty_search", "users_detail", "users_index", "issue_detail", "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else b"no-store"
+                                            if owner_route.kind in {"issue_index", "project_issue_index", "time_entry_index", "news_global_index", "empty_search", "users_detail", "users_index", "issue_detail", "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else b"no-store"
                                         ),
                                     )
                                     if rendered is not None
@@ -4035,6 +4194,35 @@ class PythonFrontController:
                                         response = second
                                         response_headers = second_headers
                                         private_second_passthrough = True
+                                        owned_headers = None
+                                if owner_route.kind == "project_issue_index" and owned_headers is not None:
+                                    await response.aclose()
+                                    second = await client.send(
+                                        httpx.Request(method, url, headers=request_headers),
+                                        stream=True,
+                                    )
+                                    second_headers = self._response_headers(second.headers.raw)
+                                    if second.status_code == 204:
+                                        second_approval = self._project_issue_index_approval(
+                                            second, owner_route,
+                                        )
+                                        if (
+                                            second_approval == project_issue_approval
+                                            and await second.aread() == b""
+                                        ):
+                                            etag_digest = hashlib.sha256(rendered).hexdigest()[:32]
+                                            owned_headers = self._owned_json_headers(
+                                                second_headers, len(rendered),
+                                                etag=b'W/"' + etag_digest.encode("ascii") + b'"',
+                                                cache_control=b"max-age=0, private, must-revalidate",
+                                            )
+                                        else:
+                                            owned_headers = None
+                                        await second.aclose()
+                                    else:
+                                        response = second
+                                        response_headers = second_headers
+                                        second_fallback = True
                                         owned_headers = None
                                 if owned_headers is not None:
                                     await send(
@@ -4094,6 +4282,8 @@ class PythonFrontController:
                                         self.issue_detail_owned_responses += 1
                                     elif owner_route.kind == "issue_index":
                                         self.issue_index_owned_responses += 1
+                                    elif owner_route.kind == "project_issue_index":
+                                        self.project_issue_index_owned_responses += 1
                                     elif owner_route.kind == "time_entry_index":
                                         self.time_entry_index_owned_responses += 1
                                     elif owner_route.kind == "files_index":
@@ -4433,6 +4623,7 @@ class PythonFrontController:
             and name.lower() not in OWNER_PREFLIGHT_HEADERS
             and not name.lower().startswith(FILES_INDEX_PREFIX)
             and not name.lower().startswith(ATTACHMENT_METADATA_PREFIX)
+            and not name.lower().startswith(PROJECT_ISSUE_INDEX_PREFIX)
             and not name.lower().startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
         ]
 
@@ -4683,6 +4874,14 @@ def main() -> None:
     if issue_index_owner_mode not in {"0", "1"}:
         raise ValueError("Issue index owner mode is invalid")
     issue_index_owner_token = os.environ.get("REDMINE_PYTHON_FRONT_ISSUE_INDEX_OWNER_TOKEN")
+    project_issue_index_owner_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_PROJECT_ISSUE_INDEX_OWNER", "0"
+    )
+    if project_issue_index_owner_mode not in {"0", "1"}:
+        raise ValueError("Project issue index owner mode is invalid")
+    project_issue_index_owner_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_PROJECT_ISSUE_INDEX_OWNER_TOKEN"
+    )
     time_entry_index_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_TIME_ENTRY_INDEX_OWNER", "0")
     if time_entry_index_owner_mode not in {"0", "1"}:
         raise ValueError("Time entry index owner mode is invalid")
@@ -4960,6 +5159,17 @@ def main() -> None:
         issue_index_owner_token=(
             issue_index_owner_token.encode("ascii")
             if issue_index_owner_mode == "1" and issue_index_owner_token
+            else None
+        ),
+        project_issue_index_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_PROJECT_ISSUE_INDEX_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_PROJECT_ISSUE_INDEX_SQLITE_DB")
+            else None
+        ),
+        project_issue_index_owner_mode=project_issue_index_owner_mode == "1",
+        project_issue_index_owner_token=(
+            project_issue_index_owner_token.encode("ascii")
+            if project_issue_index_owner_mode == "1" and project_issue_index_owner_token
             else None
         ),
         time_entry_index_database=(

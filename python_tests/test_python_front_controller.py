@@ -66,6 +66,9 @@ from python_front_controller import (
     ISSUE_INDEX_ANONYMOUS_ID_HEADER,
     ISSUE_INDEX_ROLE_ID_HEADER,
     ISSUE_INDEX_DIGEST_HEADER,
+    PROJECT_ISSUE_INDEX_PREFIX,
+    PROJECT_ISSUE_INDEX_PREFLIGHT_HEADER,
+    ProjectIssueIndexOwnerUnavailable,
     TIME_ENTRY_INDEX_JSON_PATH,
     TIME_ENTRY_INDEX_PREFLIGHT_HEADER,
     TIME_ENTRY_INDEX_IDS_HEADER,
@@ -5862,6 +5865,185 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                                  b"".join(item.get("body", b"") for item in output[1:]))
         render.assert_not_called()
         self.assertEqual(0, front.attachment_metadata_owned_responses)
+
+    def prepare_project_issue_index_owner(self):
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        database = Path(self.directory.name) / "project-issue-index.sqlite3"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+        token = b"synthetic-project-issue-index-token-for-tests"
+        with patch("python_front_controller.project_issue_index_certified_json") as render:
+            front = PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                project_issue_index_database=database,
+                project_issue_index_owner_mode=True,
+                project_issue_index_owner_token=token,
+            )
+        return database, token, front, render
+
+    @staticmethod
+    def project_issue_index_approval(ids):
+        prefix = PROJECT_ISSUE_INDEX_PREFIX
+        return [
+            (b"cache-control", b"no-cache"),
+            (prefix + b"preflight", b"approved"),
+            (prefix + b"project-id", b"2"),
+            (prefix + b"project-identifier", b"onlinestore"),
+            (prefix + b"ids", b",".join(str(value).encode() for value in ids)),
+            (prefix + b"count", str(len(ids)).encode()),
+            (prefix + b"anonymous-id", b"3"),
+            (prefix + b"role-id", b"4"),
+            (prefix + b"digest", b"a" * 64),
+        ]
+
+    async def test_project_issue_index_owner_uses_two_approvals_and_owned_headers(self):
+        database, token, front, render = self.prepare_project_issue_index_owner()
+        path = b"/projects/onlinestore/issues.json"
+        for ids in ((), (7,), tuple(range(25, 0, -1))):
+            with self.subTest(count=len(ids)):
+                body = json.dumps(
+                    {"issues": [{"id": value} for value in ids],
+                     "total_count": len(ids), "offset": 0, "limit": 25},
+                    separators=(",", ":"),
+                ).encode()
+                render.return_value = body
+                render.reset_mock()
+                self.backend.requests.clear()
+                approval = self.project_issue_index_approval(ids)
+                self.backend.scripted_responses = [(204, approval, [b""]), (204, approval, [b""])]
+                output = await self.request(
+                    front=front, method="GET", path=path, query=b"", chunks=[b""],
+                    headers=[(b"host", b"redmine.example.test"),
+                             (PROJECT_ISSUE_INDEX_PREFLIGHT_HEADER, b"forged")],
+                )
+                self.assertEqual(200, output[0]["status"])
+                self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+                self.assertEqual(2, len(self.backend.requests))
+                for request in self.backend.requests:
+                    self.assertIn((PROJECT_ISSUE_INDEX_PREFLIGHT_HEADER, token), request["headers"])
+                    self.assertNotIn((PROJECT_ISSUE_INDEX_PREFLIGHT_HEADER, b"forged"),
+                                     request["headers"])
+                render.assert_called_once_with(
+                    database, project_identifier="onlinestore", expected_project_id=2,
+                    expected_ids=ids, expected_count=len(ids),
+                    expected_anonymous_id=3, expected_role_id=4,
+                    expected_digest="a" * 64,
+                )
+                headers = output[0]["headers"]
+                self.assertIn((b"content-type", b"application/json; charset=utf-8"), headers)
+                self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"), headers)
+                expected_etag = b'W/"' + hashlib.sha256(body).hexdigest()[:32].encode() + b'"'
+                self.assertIn((b"etag", expected_etag), headers)
+                self.assertFalse(any(name.startswith(PROJECT_ISSUE_INDEX_PREFIX)
+                                     for name, _ in headers))
+        self.assertEqual(3, front.project_issue_index_owned_responses)
+
+    async def test_project_issue_index_owner_falls_back_on_changed_approval_and_plugin(self):
+        _, _, front, render = self.prepare_project_issue_index_owner()
+        path = b"/projects/onlinestore/issues.json"
+        approval = self.project_issue_index_approval((7,))
+        changed = [(name, b"b" * 64 if name.endswith(b"digest") else value)
+                   for name, value in approval]
+        rails_body = b'{"issues":[{"id":7,"subject":"Rails"}]}'
+        fallback = (200, [(b"content-type", b"application/json; charset=utf-8"),
+                          (b"set-cookie", b"plugin=1; Secure")], [rails_body])
+        render.return_value = b'{"issues":[{"id":7,"subject":"Python"}]}'
+        self.backend.scripted_responses = [
+            (204, approval, [b""]), (204, changed, [b""]), fallback,
+        ]
+        output = await self.request(front=front, method="GET", path=path,
+                                    query=b"", chunks=[b""])
+        self.assertEqual(3, len(self.backend.requests))
+        self.assertEqual(rails_body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertIn((b"set-cookie", b"plugin=1; Secure"), output[0]["headers"])
+
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [fallback]
+        output = await self.request(front=front, method="GET", path=path,
+                                    query=b"", chunks=[b""])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertEqual(rails_body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(0, front.project_issue_index_owned_responses)
+
+    async def test_project_issue_index_owner_rejects_bad_approval_and_renderer_failure(self):
+        _, _, front, render = self.prepare_project_issue_index_owner()
+        path = b"/projects/onlinestore/issues.json"
+        approval = self.project_issue_index_approval((7,))
+        rails_body = b'{"issues":[{"id":7,"subject":"Rails"}]}'
+        fallback = (200, [(b"content-type", b"application/json")], [rails_body])
+        malformed = (
+            [*approval, (PROJECT_ISSUE_INDEX_PREFIX + b"count", b"1")],
+            [(name, b"other" if name.endswith(b"project-identifier") else value)
+             for name, value in approval],
+            [(name, b"26" if name.endswith(b"count") else value)
+             for name, value in approval],
+            [*approval, (b"etag", b'W/"stale"')],
+        )
+        for headers in malformed:
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(204, headers, [b""]), fallback]
+            output = await self.request(front=front, method="GET", path=path,
+                                        query=b"", chunks=[b""])
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(rails_body, b"".join(item.get("body", b"") for item in output[1:]))
+        render.assert_not_called()
+
+        render.side_effect = ProjectIssueIndexOwnerUnavailable("changed")
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [(204, approval, [b""]), fallback]
+        output = await self.request(front=front, method="GET", path=path,
+                                    query=b"", chunks=[b""])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(rails_body, b"".join(item.get("body", b"") for item in output[1:]))
+
+        render.side_effect = None
+        render.return_value = b'{"issues":[{"id":7,"subject":"Python"}]}'
+        denied = (403, [(b"content-type", b"application/json")], [b'{"error":"denied"}'])
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [(204, approval, [b""]), denied]
+        output = await self.request(front=front, method="GET", path=path,
+                                    query=b"", chunks=[b""])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(403, output[0]["status"])
+        self.assertEqual(denied[2][0], b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(0, front.project_issue_index_owned_responses)
+
+    async def test_project_issue_index_owner_rejects_unsupported_requests(self):
+        _, _, front, render = self.prepare_project_issue_index_owner()
+        path = b"/projects/onlinestore/issues.json"
+        fallback = (200, [(b"content-type", b"application/json")], [b'{"issues":[]}'])
+        cases = (
+            ("GET", path, b"limit=1", [b""], []),
+            ("POST", path, b"", [b""], []),
+            ("GET", path, b"", [b"body"], []),
+            ("GET", path, b"", [b""], [(b"cookie", b"session=1")]),
+            ("GET", path, b"", [b""], [(b"x-redmine-api-key", b"key")]),
+            ("GET", path, b"", [b""], [(b"if-none-match", b"old")]),
+            ("GET", b"/projects/%6fnlinestore/issues.json", b"", [b""], []),
+        )
+        for method, requested_path, query, chunks, extra in cases:
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [fallback]
+            await self.request(
+                front=front, method=method, path=requested_path,
+                query=query, chunks=chunks,
+                headers=[(b"host", b"redmine.example.test"), *extra],
+            )
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertNotIn(PROJECT_ISSUE_INDEX_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[0]["headers"]])
+        render.assert_not_called()
 
     def prepare_files_index_owner(self):
         old_tz = os.environ.get("TZ")
