@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 require_relative '../../test_helper'
+require 'builder'
 require 'open3'
 
 class Redmine::ApiTest::PythonIssueStatusXmlRouteTest < Redmine::ApiTest::Base

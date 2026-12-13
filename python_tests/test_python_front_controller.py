@@ -167,6 +167,11 @@ from python_front_controller import (
     GROUPS_PREFLIGHT_HEADER,
     GROUP_DETAIL_PREFLIGHT_HEADER,
     ISSUE_STATUS_PREFLIGHT_HEADER,
+    ISSUE_STATUS_JSON_PREFIX,
+    ISSUE_STATUS_JSON_PREFLIGHT_HEADER,
+    ISSUE_STATUS_JSON_ANONYMOUS_ID_HEADER,
+    ISSUE_STATUS_JSON_COUNT_HEADER,
+    ISSUE_STATUS_JSON_DIGEST_HEADER,
     ISSUE_STATUS_XML_PREFIX,
     ISSUE_STATUS_XML_PREFLIGHT_HEADER,
     ISSUE_STATUS_XML_ANONYMOUS_ID_HEADER,
@@ -220,7 +225,12 @@ from python_document_categories_route import (
 )
 from python_documents_route import _detail_digest, document_detail_json
 from python_groups_route import group_detail_json, groups_json, groups_json_with_oracle
-from python_issue_status_route import issue_status_json, issue_status_json_with_oracle
+from python_issue_status_route import (
+    _approval_digest as issue_status_json_digest,
+    issue_status_approved_json,
+    issue_status_json,
+    issue_status_json_with_oracle,
+)
 from python_issue_status_xml_route import _digest as issue_status_xml_digest, issue_status_xml
 from python_project_route import project_json, project_json_with_oracle, project_owned_json
 from python_roles_route import _role_detail_digest, role_detail_json, roles_json
@@ -1601,6 +1611,20 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         database_path = Path(self.directory.name) / "statuses.sqlite3"
         with closing(sqlite3.connect(database_path)) as database, database:
             database.execute(
+                "CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT)"
+            )
+            database.execute(
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, "
+                "status INTEGER, lastname TEXT)"
+            )
+            database.executemany(
+                "INSERT INTO settings VALUES (?, ?, ?)",
+                [(1, "login_required", "0"), (2, "rest_api_enabled", "1")],
+            )
+            database.execute(
+                "INSERT INTO users VALUES (7, 'AnonymousUser', 0, 'Anonymous')"
+            )
+            database.execute(
                 "CREATE TABLE issue_statuses (id INTEGER PRIMARY KEY, name TEXT, "
                 "is_closed INTEGER, description TEXT, position INTEGER)"
             )
@@ -1734,6 +1758,18 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
 
     def prepare_issue_status_owner(self):
         database_path, original_body, _ = self.prepare_issue_status_route()
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
         token = b"synthetic-test-token-with-no-production-use"
         front = PythonFrontController(
             puma_socket=self.socket_path,
@@ -1744,20 +1780,26 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         return database_path, original_body, token, front
 
+    @staticmethod
+    def issue_status_approval_headers():
+        values = [
+            "issue-status-json-v1", 7, "login_required=0", "rest_api_enabled=1", 2,
+            2, 1, "Resolved", 1, "Done", 1, 2, "New", 0, None,
+        ]
+        return [
+            (ISSUE_STATUS_JSON_PREFLIGHT_HEADER, b"approved"),
+            (ISSUE_STATUS_JSON_ANONYMOUS_ID_HEADER, b"7"),
+            (ISSUE_STATUS_JSON_COUNT_HEADER, b"2"),
+            (ISSUE_STATUS_JSON_DIGEST_HEADER, issue_status_json_digest(values).encode()),
+            (b"cache-control", b"private, no-store"),
+            (b"content-length", b"0"),
+            (b"x-frame-options", b"SAMEORIGIN"),
+        ]
+
     async def test_issue_status_owner_uses_rails_preflight_and_python_body(self):
         database_path, _, token, front = self.prepare_issue_status_owner()
         self.backend.response_status = 204
-        self.backend.response_headers = [
-            (ISSUE_STATUS_PREFLIGHT_HEADER, b"approved"),
-            (b"content-length", b"0"),
-            (b"content-type", b"text/plain"),
-            (b"content-encoding", b"gzip"),
-            (b"etag", b'"rails-preflight"'),
-            (b"last-modified", b"Wed, 01 Jan 2020 00:00:00 GMT"),
-            (b"cache-control", b"public, max-age=3600"),
-            (b"set-cookie", b"session=rails; Secure; HttpOnly"),
-            (b"x-frame-options", b"SAMEORIGIN"),
-        ]
+        self.backend.response_headers = self.issue_status_approval_headers()
         self.backend.response_chunks = [b""]
         output = await self.request(
             front=front,
@@ -1765,37 +1807,25 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             path=b"/issue_statuses.json",
             query=b"",
             chunks=[b""],
-            headers=[
-                (b"host", b"redmine.example.test"),
-                (b"x-redmine-api-key", b"synthetic-api-key"),
-                (b"cookie", b"session=synthetic"),
-                (ISSUE_STATUS_PREFLIGHT_HEADER, b"forged"),
-            ],
         )
         expected = issue_status_json(database_path)
         self.assertEqual(200, output[0]["status"])
         self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
         self.assertEqual(1, front.issue_status_owned_responses)
         self.assertEqual(0, front.issue_status_promotions)
-        sent = self.backend.requests[-1]["headers"]
-        self.assertEqual([(ISSUE_STATUS_PREFLIGHT_HEADER, token)], [
-            (name, value) for name, value in sent if name == ISSUE_STATUS_PREFLIGHT_HEADER
-        ])
-        self.assertIn((b"x-redmine-api-key", b"synthetic-api-key"), sent)
-        self.assertIn((b"cookie", b"session=synthetic"), sent)
+        self.assertEqual(2, len(self.backend.requests))
+        for request in self.backend.requests:
+            self.assertEqual([(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, token)], [
+                (name, value) for name, value in request["headers"]
+                if name == ISSUE_STATUS_JSON_PREFLIGHT_HEADER
+            ])
         headers = output[0]["headers"]
         self.assertIn((b"content-type", b"application/json; charset=utf-8"), headers)
         self.assertIn((b"content-length", str(len(expected)).encode()), headers)
-        self.assertIn((b"cache-control", b"no-store"), headers)
-        self.assertIn((b"set-cookie", b"session=rails; Secure; HttpOnly"), headers)
+        self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"), headers)
+        self.assertIn((b"etag", b'W/"' + hashlib.sha256(expected).hexdigest()[:32].encode() + b'"'), headers)
         self.assertIn((b"x-frame-options", b"SAMEORIGIN"), headers)
-        for name in (
-            ISSUE_STATUS_PREFLIGHT_HEADER,
-            b"content-encoding",
-            b"etag",
-            b"last-modified",
-        ):
-            self.assertNotIn(name, [header[0] for header in headers])
+        self.assertFalse(any(name.startswith(ISSUE_STATUS_JSON_PREFIX) for name, _ in headers))
 
     async def test_issue_status_owner_preserves_rails_denial_and_plugin_fallback(self):
         _, original_body, _, front = self.prepare_issue_status_owner()
@@ -1826,7 +1856,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         database_path, original_body, _, front = self.prepare_issue_status_owner()
         database_path.unlink()
         self.backend.scripted_responses = [
-            (204, [(ISSUE_STATUS_PREFLIGHT_HEADER, b"approved")], [b""]),
+            (204, self.issue_status_approval_headers(), [b""]),
             (200, [(b"content-type", b"application/json")], [original_body]),
         ]
         output = await self.request(
@@ -1836,13 +1866,14 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(200, output[0]["status"])
         self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
         self.assertEqual(2, len(self.backend.requests))
-        self.assertIn(ISSUE_STATUS_PREFLIGHT_HEADER, [
+        self.assertIn(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, [
             name for name, _ in self.backend.requests[0]["headers"]
         ])
-        self.assertNotIn(ISSUE_STATUS_PREFLIGHT_HEADER, [
+        self.assertNotIn(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, [
             name for name, _ in self.backend.requests[1]["headers"]
         ])
         self.assertEqual(0, front.issue_status_owned_responses)
+        self.assertEqual(0, front.issue_status_promotions)
 
     async def test_issue_status_owner_rejects_ineligible_request_and_client_marker(self):
         _, original_body, _, front = self.prepare_issue_status_owner()
@@ -1856,26 +1887,25 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 query=query, chunks=chunks, headers=headers,
             )
             self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-            self.assertNotIn(ISSUE_STATUS_PREFLIGHT_HEADER, [
+            self.assertNotIn(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, [
                 name for name, _ in self.backend.requests[-1]["headers"]
             ])
         await self.request(
             front=self.front, method="GET", path=b"/issue_statuses.json",
             query=b"", chunks=[b""],
             headers=[(b"host", b"redmine.example.test"),
-                     (ISSUE_STATUS_PREFLIGHT_HEADER, b"forged")],
+                     (ISSUE_STATUS_JSON_PREFLIGHT_HEADER, b"forged")],
         )
-        self.assertNotIn(ISSUE_STATUS_PREFLIGHT_HEADER, [
+        self.assertNotIn(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, [
             name for name, _ in self.backend.requests[-1]["headers"]
         ])
 
     async def test_issue_status_owner_retries_rails_without_approval_marker(self):
         _, original_body, _, front = self.prepare_issue_status_owner()
         for first_headers in (
-            [],
-            [(ISSUE_STATUS_PREFLIGHT_HEADER, b"invalid")],
-            [(ISSUE_STATUS_PREFLIGHT_HEADER, b"approved"),
-             (ISSUE_STATUS_PREFLIGHT_HEADER, b"approved")],
+            [(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, b"invalid")],
+            self.issue_status_approval_headers() +
+            [(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, b"approved")],
         ):
             self.backend.requests.clear()
             self.backend.scripted_responses = [
@@ -1889,9 +1919,61 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(200, output[0]["status"])
             self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
             self.assertEqual(2, len(self.backend.requests))
-            self.assertNotIn(ISSUE_STATUS_PREFLIGHT_HEADER, [
+            self.assertNotIn(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, [
                 name for name, _ in self.backend.requests[-1]["headers"]
             ])
+        self.assertEqual(0, front.issue_status_owned_responses)
+
+    async def test_issue_status_owner_rejects_changed_second_approval(self):
+        _, original_body, _, front = self.prepare_issue_status_owner()
+        second = [
+            (name, b"0" * 64 if name == ISSUE_STATUS_JSON_DIGEST_HEADER else value)
+            for name, value in self.issue_status_approval_headers()
+        ]
+        self.backend.scripted_responses = [
+            (204, self.issue_status_approval_headers(), [b""]),
+            (204, second, [b""]),
+            (200, [(b"content-type", b"application/json")], [original_body]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/issue_statuses.json",
+            query=b"", chunks=[b""],
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(3, len(self.backend.requests))
+        self.assertNotIn(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, [
+            name for name, _ in self.backend.requests[2]["headers"]
+        ])
+        self.assertEqual(0, front.issue_status_owned_responses)
+        self.assertEqual(0, front.issue_status_promotions)
+
+    async def test_issue_status_owner_fallback_never_repromotes_shadow(self):
+        _, original_body, _, front = self.prepare_issue_status_owner()
+        self.assertNotIn(b"/issue_statuses.json", front._owned_json_routes)
+        self.backend.response_status = 200
+        self.backend.response_headers = [(b"content-type", b"application/json")]
+        self.backend.response_chunks = [original_body]
+        with patch(
+            "python_front_controller.issue_status_json_with_oracle",
+            wraps=issue_status_json_with_oracle,
+        ) as reader:
+            for extra in (
+                [(b"x-redmine-api-key", b"synthetic-key")],
+                [(b"cookie", b"session=synthetic")],
+                [],
+            ):
+                with self.subTest(extra=extra):
+                    output = await self.request(
+                        front=front, method="GET", path=b"/issue_statuses.json",
+                        query=b"", chunks=[b""],
+                        headers=[(b"host", b"redmine.example.test"), *extra],
+                    )
+                    self.assertEqual(original_body, b"".join(
+                        item.get("body", b"") for item in output[1:]
+                    ))
+            reader.assert_not_called()
+        self.assertEqual(0, front.issue_status_promotions)
         self.assertEqual(0, front.issue_status_owned_responses)
 
     def test_issue_status_owner_rejects_incomplete_configuration(self):
