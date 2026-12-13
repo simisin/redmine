@@ -115,6 +115,27 @@ class Redmine::ApiTest::PythonIssuePrioritiesRouteTest < Redmine::ApiTest::Base
     assert_equal ordinary_body, python_body_from_approval
   end
 
+  test 'successful approval completes callbacks without SQL or session writes' do
+    require_sqlite_candidate
+    approved_response
+    writes = []
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      writes << payload[:sql] unless /\ASELECT\b/i.match?(payload[:sql].to_s.lstrip)
+    end
+    begin
+      get '/enumerations/issue_priorities.json', :headers => front_headers.merge(OWNER_HEADER => OWNER_TOKEN)
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+    assert_response :no_content
+    assert_empty writes
+    assert_nil response.headers['Set-Cookie']
+    assert_equal false, Redmine::SudoMode.was_used?
+  end
+
   test 'credentials, private fields, plugins, and custom fields stay on Rails' do
     require_sqlite_candidate
     base = front_headers.merge(OWNER_HEADER => OWNER_TOKEN)
