@@ -17,9 +17,15 @@
 # along with this program; if not, write to the Free Software
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
+require 'digest'
+require 'ipaddr'
+require 'redmine/roles_xml_owner_guard'
+
 class RolesController < ApplicationController
   layout 'admin'
   self.main_menu = false
+
+  prepend_around_action :track_python_roles_xml_sql, only: :index
 
   before_action :require_admin, :except => [:index, :show]
   before_action :require_admin_or_api_request, :only => [:index, :show]
@@ -37,9 +43,14 @@ class RolesController < ApplicationController
         render :layout => false if request.xhr?
       end
       format.api do
-        return if python_roles_preflight?
+        if request.format.xml?
+          @roles = Role.givable.to_a
+          return if python_roles_xml_preflight?
+        else
+          return if python_roles_preflight?
 
-        @roles = Role.givable.to_a
+          @roles = Role.givable.to_a
+        end
       end
     end
   end
@@ -140,6 +151,142 @@ class RolesController < ApplicationController
   end
 
   private
+
+  def track_python_roles_xml_sql
+    return yield unless request.get? && request.path == '/roles.xml' &&
+                        request.headers['X-Redmine-Python-Roles-Xml-Preflight']
+
+    @python_roles_xml_sql_wrote = false
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      sql = payload[:sql].to_s.lstrip
+      @python_roles_xml_sql_wrote = true unless /\ASELECT\b/i.match?(sql) ||
+                                                 /\APRAGMA table_xinfo\("(?:users|roles|settings)"\)\z/.match?(sql)
+    end
+    begin
+      yield
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+  end
+
+  def python_roles_xml_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_ROLES_XML_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Roles-Xml-Preflight']
+    return false unless ENV['REDMINE_PYTHON_FRONT_ROLES_XML_OWNER'] == '1' &&
+                        token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) &&
+                        marker.is_a?(String) &&
+                        ActiveSupport::SecurityUtils.secure_compare(token, marker)
+    return false unless request.get? && request.format.xml? &&
+                        request.path == '/roles.xml' && request.query_string.empty? &&
+                        request.content_length.to_i.zero? &&
+                        request.headers['Accept-Encoding'] == 'identity'
+    return false if request.env.keys.grep(/\AHTTP_X_REDMINE_PYTHON_/).sort !=
+                    ['HTTP_X_REDMINE_PYTHON_ROLES_XML_PREFLIGHT']
+    return false unless request.authorization.blank? &&
+                        request.headers['X-Redmine-API-Key'].blank? &&
+                        request.headers['Cookie'].blank? &&
+                        request.headers['Proxy-Authorization'].blank? &&
+                        request.headers['X-Redmine-Switch-User'].blank? &&
+                        request.headers['X-Auth-Request-User'].blank? &&
+                        request.headers['X-Remote-User'].blank? &&
+                        request.headers['Remote-User'].blank? &&
+                        request.headers['Forwarded'].blank? &&
+                        request.headers['X-Real-IP'].blank?
+    return false if %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since If-Range Range].any? do |name|
+      request.headers[name].present?
+    end
+
+    forwarded = request.env.keys.grep(/\AHTTP_X_FORWARDED_/).sort
+    return false unless forwarded == %w[
+      HTTP_X_FORWARDED_FOR HTTP_X_FORWARDED_HOST HTTP_X_FORWARDED_PORT HTTP_X_FORWARDED_PROTO
+    ]
+
+    host = request.get_header('HTTP_HOST').to_s
+    expected_host = ENV['REDMINE_PYTHON_FRONT_ROLES_XML_PUBLIC_HOST'].to_s
+    return false unless expected_host.match?(/\A[a-z0-9.-]+(?::[0-9]{1,5})?\z/i) &&
+                        host == expected_host &&
+                        request.get_header('HTTP_X_FORWARDED_HOST') == expected_host &&
+                        request.get_header('HTTP_X_FORWARDED_PROTO') == 'https' &&
+                        request.get_header('HTTP_X_FORWARDED_PORT') ==
+                          (expected_host.split(':', 2)[1] || '443')
+
+    peer = request.get_header('HTTP_X_FORWARDED_FOR').to_s
+    return false unless peer.bytesize.between?(3, 45) && !peer.match?(/[\s,]/) && IPAddr.new(peer).to_s
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
+
+      position = body.pos
+      begin
+        body.rewind
+        return false unless body.read(1).to_s.empty?
+      ensure
+        body.seek(position)
+      end
+    end
+
+    return false unless @python_roles_xml_sql_wrote == false &&
+                        ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i) &&
+                        ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero? &&
+                        Setting.rest_api_enabled? && !Setting.login_required? && @project.nil?
+
+    user = User.current
+    return false unless user.instance_of?(AnonymousUser) && user.persisted? && !user.logged? &&
+                        user.id.is_a?(Integer) && user.id.between?(1, 2**63 - 1) &&
+                        user.status == Principal::STATUS_ANONYMOUS && user.lastname == 'Anonymous'
+    return false unless Redmine::PluginLoader.directories == [] &&
+                        Redmine::Plugin.registered_plugins.empty? &&
+                        Redmine::RolesXmlOwnerGuard.current?(self)
+
+    settings = Setting.where(name: %w[login_required rest_api_enabled]).order(:name, :id).pluck(:name, :value)
+    return false unless settings == [['login_required', '0'], ['rest_api_enabled', '1']]
+    return false unless @roles.is_a?(Array) && @roles.length <= 256
+
+    values = ['roles-xml-v1', user.id, 'login_required=0', 'rest_api_enabled=1', @roles.length]
+    previous_position = -1
+    @roles.each do |role|
+      return false unless role.instance_of?(Role) && role.id.is_a?(Integer) &&
+                          role.id.between?(1, 2**63 - 1) && role.builtin == 0 &&
+                          role.position.is_a?(Integer) && role.position.between?(0, 2**63 - 1) &&
+                          role.position > previous_position
+
+      previous_position = role.position
+      raw_name = role.read_attribute(:name)
+      name = role.name
+      return false unless raw_name.is_a?(String) && name == raw_name &&
+                          name.present? && name.valid_encoding? && name.bytesize <= 4096 &&
+                          name.each_codepoint.all? do |codepoint|
+                            codepoint.between?(32, 0xd7ff) && !codepoint.between?(0x80, 0x9f) ||
+                              codepoint.between?(0xe000, 0xfffd) ||
+                              codepoint.between?(0x10000, 0x10ffff)
+                          end
+
+      values.push(role.id, role.position, role.builtin, raw_name, name)
+    end
+    digest_input = values.map do |value|
+      case value
+      when Integer then "I#{value}:".b
+      when String
+        encoded = value.encode(Encoding::UTF_8).b
+        "S#{encoded.bytesize}:".b + encoded
+      end
+    end.join
+    return false unless @python_roles_xml_sql_wrote == false && !Redmine::SudoMode.was_used?
+
+    head :no_content,
+         'Cache-Control' => 'private, no-store',
+         'X-Redmine-Python-Roles-Xml-Preflight' => 'approved',
+         'X-Redmine-Python-Roles-Xml-Anonymous-ID' => user.id.to_s,
+         'X-Redmine-Python-Roles-Xml-Count' => @roles.length.to_s,
+         'X-Redmine-Python-Roles-Xml-Digest' => Digest::SHA256.hexdigest(digest_input)
+    true
+  rescue ArgumentError, EncodingError, IOError, SystemCallError, TypeError,
+         ActiveRecord::ActiveRecordError
+    false
+  end
 
   def python_role_detail_preflight?
     token = ENV['REDMINE_PYTHON_FRONT_ROLE_DETAIL_OWNER_TOKEN']
