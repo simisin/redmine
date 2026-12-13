@@ -167,6 +167,10 @@ from python_front_controller import (
     GROUPS_PREFLIGHT_HEADER,
     GROUP_DETAIL_PREFLIGHT_HEADER,
     ISSUE_STATUS_PREFLIGHT_HEADER,
+    ISSUE_STATUS_XML_PREFIX,
+    ISSUE_STATUS_XML_PREFLIGHT_HEADER,
+    ISSUE_STATUS_XML_ANONYMOUS_ID_HEADER,
+    ISSUE_STATUS_XML_DIGEST_HEADER,
     ROLES_PREFLIGHT_HEADER,
     ROLE_DETAIL_PREFLIGHT_HEADER,
     ROLE_DETAIL_ROLE_ID_HEADER,
@@ -217,6 +221,7 @@ from python_document_categories_route import (
 from python_documents_route import _detail_digest, document_detail_json
 from python_groups_route import group_detail_json, groups_json, groups_json_with_oracle
 from python_issue_status_route import issue_status_json, issue_status_json_with_oracle
+from python_issue_status_xml_route import _digest as issue_status_xml_digest, issue_status_xml
 from python_project_route import project_json, project_json_with_oracle, project_owned_json
 from python_roles_route import _role_detail_digest, role_detail_json, roles_json
 from python_versions_route import _digest as _versions_digest, version_detail_json, versions_json
@@ -8593,6 +8598,144 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(200, output[0]["status"])
             self.assertNotIn(MY_ACCOUNT_PREFLIGHT_HEADER,
                              [name for name, _ in self.backend.requests[0]["headers"]])
+
+
+    def prepare_issue_status_xml_owner(self):
+        database = Path(self.directory.name) / "status_xml.sqlite3"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executescript("""
+                CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT);
+                CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER, lastname TEXT);
+                CREATE TABLE issue_statuses (id INTEGER PRIMARY KEY, position INTEGER,
+                    name TEXT, is_closed INTEGER, description TEXT);
+                INSERT INTO settings VALUES (1, 'login_required', '0');
+                INSERT INTO settings VALUES (2, 'rest_api_enabled', '1');
+                INSERT INTO users VALUES (7, 'AnonymousUser', 0, 'Anonymous');
+                INSERT INTO issue_statuses VALUES (3, 1, 'New & <', 0, NULL);
+            """)
+        digest = issue_status_xml_digest((
+            "issue-status-xml-v1", 7, "login_required=0", "rest_api_enabled=1",
+            1, 3, 1, "New & <", 0, None,
+        )).encode("ascii")
+        token = b"synthetic-issue-status-xml-token-12345"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            issue_status_xml_database=database,
+            issue_status_xml_owner_mode=True,
+            issue_status_xml_owner_token=token,
+        )
+        approval = (
+            204,
+            [(ISSUE_STATUS_XML_PREFLIGHT_HEADER, b"approved"),
+             (ISSUE_STATUS_XML_ANONYMOUS_ID_HEADER, b"7"),
+             (ISSUE_STATUS_XML_DIGEST_HEADER, digest),
+             (b"cache-control", b"private, no-store"),
+             (b"content-length", b"0"),
+             (b"x-frame-options", b"SAMEORIGIN")],
+            [b""],
+        )
+        return database, front, approval
+
+    async def test_issue_status_xml_owner_uses_two_approvals_and_native_headers(self):
+        database, front, approval = self.prepare_issue_status_xml_owner()
+        self.backend.scripted_responses = [approval, approval]
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            output = await self.request(
+                front=front, method="GET", path=b"/issue_statuses.xml",
+                query=b"", chunks=[b""],
+            )
+            expected = issue_status_xml(
+                database, expected_anonymous_id=7,
+                expected_digest=approval[1][2][1].decode("ascii"),
+            )
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(message.get("body", b"") for message in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(1, front.issue_status_xml_owned_responses)
+        self.assertIn((b"content-type", b"application/xml; charset=utf-8"), output[0]["headers"])
+        self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"), output[0]["headers"])
+        self.assertIn((b"x-frame-options", b"SAMEORIGIN"), output[0]["headers"])
+        self.assertIn((b"etag", b'W/"' + hashlib.sha256(expected).hexdigest()[:32].encode() + b'"'), output[0]["headers"])
+        self.assertFalse(any(name.startswith(ISSUE_STATUS_XML_PREFIX) for name, _ in output[0]["headers"]))
+        for request in self.backend.requests:
+            self.assertIn((ISSUE_STATUS_XML_PREFLIGHT_HEADER, front.issue_status_xml_owner_token), request["headers"])
+
+    async def test_issue_status_xml_owner_preserves_ordinary_204_and_plugin_fallback(self):
+        _, front, approval = self.prepare_issue_status_xml_owner()
+        ordinary_204 = (204, [(b"cache-control", b"no-store")], [b""])
+        self.backend.scripted_responses = [ordinary_204]
+        output = await self.request(
+            front=front, method="GET", path=b"/issue_statuses.xml", query=b"", chunks=[b""],
+        )
+        self.assertEqual(204, output[0]["status"])
+        self.assertEqual(1, len(self.backend.requests))
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [approval, ordinary_204]
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            output = await self.request(
+                front=front, method="GET", path=b"/issue_statuses.xml", query=b"", chunks=[b""],
+            )
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+        self.assertEqual(204, output[0]["status"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.backend.requests.clear()
+        plugin = (200, [(b"content-type", b"application/xml")], [b"<plugin/>"])
+        self.backend.scripted_responses = [plugin]
+        output = await self.request(
+            front=front, method="GET", path=b"/issue_statuses.xml", query=b"", chunks=[b""],
+        )
+        self.assertEqual(b"<plugin/>", output[1]["body"])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertEqual(0, front.issue_status_xml_owned_responses)
+
+    async def test_issue_status_xml_owner_rejects_forwarding_spoof_and_stale_snapshot(self):
+        database, front, approval = self.prepare_issue_status_xml_owner()
+        self.backend.scripted_responses = [(200, [], [b"<rails/>"])]
+        output = await self.request(
+            front=front, method="GET", path=b"/issue_statuses.xml", query=b"", chunks=[b""],
+            headers=[(b"host", b"redmine.example.test"), (b"x-forwarded-for", b"198.51.100.1")],
+        )
+        self.assertEqual(b"<rails/>", output[1]["body"])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertFalse(any(name == ISSUE_STATUS_XML_PREFLIGHT_HEADER for name, _ in self.backend.requests[0]["headers"]))
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE issue_statuses SET name = 'Changed' WHERE id = 3")
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [approval, (200, [], [b"<fallback/>"])]
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            output = await self.request(
+                front=front, method="GET", path=b"/issue_statuses.xml", query=b"", chunks=[b""],
+            )
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+        self.assertEqual(b"<fallback/>", output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertNotIn(ISSUE_STATUS_XML_PREFLIGHT_HEADER,
+                         [name for name, _ in self.backend.requests[-1]["headers"]])
 
 
 if __name__ == "__main__":

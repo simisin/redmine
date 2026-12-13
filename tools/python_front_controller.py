@@ -119,6 +119,7 @@ from python_memberships_index_route import (
 from python_queries_index_route import QueriesIndexRouteUnavailable, queries_index_json
 from python_users_detail_route import UsersDetailRouteUnavailable, users_detail_json
 from python_my_account_route import MyAccountRouteUnavailable, my_account_json
+from python_issue_status_xml_route import IssueStatusXmlUnavailable, issue_status_xml
 from python_projects_index_route import ProjectsIndexRouteUnavailable, projects_index_json
 from python_custom_fields_route import CustomFieldsRouteUnavailable, custom_fields_index_json
 from python_users_index_route import UsersIndexRouteUnavailable, users_index_json
@@ -170,6 +171,11 @@ ISSUE_DETAIL_ROLE_ID_HEADER = b"x-redmine-python-issue-detail-role-id"
 ISSUE_DETAIL_DIGEST_HEADER = b"x-redmine-python-issue-detail-digest"
 ISSUE_STATUSES_JSON_PATH = b"/issue_statuses.json"
 ISSUE_STATUS_PREFLIGHT_HEADER = b"x-redmine-python-issue-status-preflight"
+ISSUE_STATUS_XML_PATH = b"/issue_statuses.xml"
+ISSUE_STATUS_XML_PREFIX = b"x-redmine-python-issue-status-xml-"
+ISSUE_STATUS_XML_PREFLIGHT_HEADER = ISSUE_STATUS_XML_PREFIX + b"preflight"
+ISSUE_STATUS_XML_ANONYMOUS_ID_HEADER = ISSUE_STATUS_XML_PREFIX + b"anonymous-id"
+ISSUE_STATUS_XML_DIGEST_HEADER = ISSUE_STATUS_XML_PREFIX + b"digest"
 ISSUE_STATUS_PREFLIGHT_APPROVED = b"approved"
 TRACKERS_JSON_PATH = b"/trackers.json"
 TRACKERS_PREFLIGHT_HEADER = b"x-redmine-python-trackers-preflight"
@@ -803,6 +809,9 @@ class PythonFrontController:
         issue_status_database: Path | None = None,
         issue_status_owner_mode: bool = False,
         issue_status_owner_token: bytes | None = None,
+        issue_status_xml_database: Path | None = None,
+        issue_status_xml_owner_mode: bool = False,
+        issue_status_xml_owner_token: bytes | None = None,
         trackers_database: Path | None = None,
         trackers_owner_mode: bool = False,
         trackers_owner_token: bytes | None = None,
@@ -1116,6 +1125,15 @@ class PythonFrontController:
             or not OWNER_TOKEN.fullmatch(issue_status_owner_token)
         ):
             raise ValueError("Issue status owner configuration is invalid")
+        if type(issue_status_xml_owner_mode) is not bool:
+            raise ValueError("Issue status XML owner mode is invalid")
+        if issue_status_xml_owner_mode and (
+            issue_status_xml_database is None
+            or not issue_status_xml_database.is_absolute()
+            or not isinstance(issue_status_xml_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(issue_status_xml_owner_token)
+        ):
+            raise ValueError("Issue status XML owner configuration is invalid")
         if type(trackers_owner_mode) is not bool:
             raise ValueError("Trackers owner mode is invalid")
         if trackers_owner_mode and (
@@ -1470,6 +1488,7 @@ class PythonFrontController:
                 (wiki_detail_owner_mode, wiki_detail_owner_token),
                 (wiki_revision_owner_mode, wiki_revision_owner_token),
                 (issue_status_owner_mode, issue_status_owner_token),
+                (issue_status_xml_owner_mode, issue_status_xml_owner_token),
                 (trackers_owner_mode, trackers_owner_token),
                 (issue_priorities_owner_mode, issue_priorities_owner_token),
                 (time_entry_activities_owner_mode, time_entry_activities_owner_token),
@@ -1569,6 +1588,11 @@ class PythonFrontController:
                 _sqlite_file(issue_status_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Issue status owner database is invalid") from exc
+        if issue_status_xml_owner_mode:
+            try:
+                _sqlite_file(issue_status_xml_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Issue status XML owner database is invalid") from exc
         if trackers_owner_mode:
             try:
                 _sqlite_file(trackers_database)
@@ -1771,6 +1795,11 @@ class PythonFrontController:
         self.issue_status_database = issue_status_database
         self.issue_status_owner_mode = issue_status_owner_mode
         self.issue_status_owner_token = issue_status_owner_token if issue_status_owner_mode else None
+        self.issue_status_xml_database = issue_status_xml_database
+        self.issue_status_xml_owner_mode = issue_status_xml_owner_mode
+        self.issue_status_xml_owner_token = (
+            issue_status_xml_owner_token if issue_status_xml_owner_mode else None
+        )
         self.trackers_database = trackers_database
         self.trackers_owner_mode = trackers_owner_mode
         self.trackers_owner_token = trackers_owner_token if trackers_owner_mode else None
@@ -1989,6 +2018,7 @@ class PythonFrontController:
         self.news_global_index_owned_responses = 0
         self.issue_status_promotions = 0
         self.issue_status_owned_responses = 0
+        self.issue_status_xml_owned_responses = 0
         self.trackers_promotions = 0
         self.trackers_owned_responses = 0
         self.issue_priorities_promotions = 0
@@ -2162,6 +2192,7 @@ class PythonFrontController:
             and not name.startswith(ATTACHMENT_METADATA_PREFIX)
             and not name.startswith(PROJECT_ISSUE_INDEX_PREFIX)
             and not name.startswith(MY_ACCOUNT_PREFIX)
+            and not name.startswith(ISSUE_STATUS_XML_PREFIX)
             and name not in OWNER_PREFLIGHT_HEADERS
             and not name.startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
         ]
@@ -2233,6 +2264,147 @@ class PythonFrontController:
         if len(body) > self.limits.request_bytes:
             raise ProxyClientError(413)
         return body, more
+
+    def _issue_status_xml_candidate(
+        self, method: str, target: bytes, path: object, body: bytes,
+        more: bool, headers: list[tuple[bytes, bytes]],
+    ) -> bool:
+        if not self.issue_status_xml_owner_mode or (
+            method != "GET" or target != ISSUE_STATUS_XML_PATH
+            or path != "/issue_statuses.xml" or body or more
+        ):
+            return False
+        return not any(
+            name in OWNER_UNSUPPORTED_REQUEST_HEADERS or name in {
+                b"authorization", b"proxy-authorization", b"cookie",
+                b"x-redmine-api-key", b"x-redmine-switch-user",
+                b"x-auth-request-user", b"x-remote-user", b"remote-user",
+                b"forwarded", b"x-real-ip", b"x-original-url",
+                b"x-rewrite-url", b"x-redmine-nometa",
+            } or name.startswith(b"x-forwarded-")
+            or name.startswith(ISSUE_STATUS_XML_PREFIX)
+            for name, _ in headers
+        )
+
+    @staticmethod
+    def _issue_status_xml_approval(
+        status: int, headers: list[tuple[bytes, bytes]], body: bytes,
+    ) -> tuple[int, str] | None:
+        private = [(name.lower(), value) for name, value in headers
+                   if name.lower().startswith(ISSUE_STATUS_XML_PREFIX)]
+        expected = {
+            ISSUE_STATUS_XML_PREFLIGHT_HEADER,
+            ISSUE_STATUS_XML_ANONYMOUS_ID_HEADER,
+            ISSUE_STATUS_XML_DIGEST_HEADER,
+        }
+        if (
+            status != 204 or body or len(private) != 3
+            or {name for name, _ in private} != expected
+            or [value for name, value in headers if name.lower() == b"cache-control"]
+            != [b"private, no-store"]
+            or [value for name, value in headers if name.lower() == b"content-length"]
+            not in ([], [b"0"])
+            or any(name.lower() in {
+                b"etag", b"last-modified", b"expires", b"set-cookie",
+                b"transfer-encoding", b"content-encoding", b"content-range",
+            } for name, _ in headers)
+        ):
+            return None
+        values = dict(private)
+        anonymous = values[ISSUE_STATUS_XML_ANONYMOUS_ID_HEADER]
+        digest = values[ISSUE_STATUS_XML_DIGEST_HEADER]
+        if (
+            values[ISSUE_STATUS_XML_PREFLIGHT_HEADER] != b"approved"
+            or OWNER_APPROVED_ID.fullmatch(anonymous) is None
+            or int(anonymous) > 2**63 - 1
+            or OWNER_APPROVED_DIGEST.fullmatch(digest) is None
+        ):
+            return None
+        return int(anonymous), digest.decode("ascii")
+
+    def _issue_status_xml_headers(
+        self, headers: list[tuple[bytes, bytes]], body: bytes,
+    ) -> list[tuple[bytes, bytes]] | None:
+        if len(body) > self.limits.response_bytes:
+            return None
+        result = [
+            (name, value) for name, value in headers
+            if name not in OWNER_REPLACED_HEADERS
+            and not name.startswith(ISSUE_STATUS_XML_PREFIX)
+        ]
+        etag = hashlib.sha256(body).hexdigest()[:32].encode("ascii")
+        result.extend((
+            (b"content-type", b"application/xml; charset=utf-8"),
+            (b"content-length", str(len(body)).encode("ascii")),
+            (b"cache-control", b"max-age=0, private, must-revalidate"),
+            (b"etag", b'W/"' + etag + b'"'),
+        ))
+        if len(result) > self.limits.header_count or sum(
+            len(name) + len(value) for name, value in result
+        ) > self.limits.header_total_bytes:
+            return None
+        return result
+
+    async def _issue_status_xml_reply(
+        self, client: httpx.AsyncClient, url: httpx.URL,
+        forwarded: list[tuple[bytes, bytes]], deadline: float,
+    ) -> tuple[int, list[tuple[bytes, bytes]], bytes, bool]:
+        async def fetch(private: bool):
+            headers = forwarded + (
+                [(ISSUE_STATUS_XML_PREFLIGHT_HEADER, self.issue_status_xml_owner_token)]
+                if private else []
+            )
+            response = await client.send(httpx.Request("GET", url, headers=headers), stream=True)
+            try:
+                raw = response.headers.raw
+                public = self._response_headers(raw)
+                length = next((value for name, value in public if name == b"content-length"), None)
+                if length is not None and (not length.isdigit() or int(length) > self.limits.response_bytes):
+                    raise ProxyUpstreamError
+                chunks = []
+                size = 0
+                async for chunk in response.aiter_raw(chunk_size=16 * 1024):
+                    size += len(chunk)
+                    if size > self.limits.response_bytes:
+                        raise ProxyUpstreamError
+                    chunks.append(chunk)
+                return response.status_code, raw, public, b"".join(chunks)
+            finally:
+                await response.aclose()
+
+        async def ordinary():
+            status, _, headers, body = await fetch(False)
+            return status, headers, body, False
+
+        first_status, first_raw, first_headers, first_body = await fetch(True)
+        if not any(name.lower().startswith(ISSUE_STATUS_XML_PREFIX) for name, _ in first_raw):
+            return first_status, first_headers, first_body, False
+        first = self._issue_status_xml_approval(first_status, first_raw, first_body)
+        if first is None:
+            return await ordinary()
+        read_budget = min(
+            SCALAR_READ_SECONDS,
+            deadline - asyncio.get_running_loop().time() - SCALAR_SEND_RESERVE_SECONDS,
+        )
+        if read_budget < SCALAR_MIN_READ_SECONDS:
+            return await ordinary()
+        try:
+            body = await asyncio.wait_for(
+                asyncio.to_thread(
+                    issue_status_xml, self.issue_status_xml_database,
+                    expected_anonymous_id=first[0], expected_digest=first[1],
+                ), timeout=read_budget,
+            )
+        except (IssueStatusXmlUnavailable, TimeoutError):
+            return await ordinary()
+        second_status, second_raw, second_headers, second_body = await fetch(True)
+        if not any(name.lower().startswith(ISSUE_STATUS_XML_PREFIX) for name, _ in second_raw):
+            return second_status, second_headers, second_body, False
+        second = self._issue_status_xml_approval(second_status, second_raw, second_body)
+        headers = self._issue_status_xml_headers(second_headers, body) if second == first else None
+        if headers is None:
+            return await ordinary()
+        return 200, headers, body, True
 
     def _owned_json_request(
         self,
@@ -3030,6 +3202,9 @@ class PythonFrontController:
             url = httpx.URL("http://" + self.public_host.decode("ascii")).copy_with(
                 raw_path=target
             )
+            xml_owner_candidate = self._issue_status_xml_candidate(
+                method, target, scope.get("path"), first_chunk, more, headers,
+            )
             owner_route = self._owned_json_request(
                 method, target, first_chunk, more, headers
             )
@@ -3072,6 +3247,21 @@ class PythonFrontController:
                     asyncio.get_running_loop().time() + self.limits.response_seconds
                 )
                 async with asyncio.timeout_at(response_deadline):
+                    if xml_owner_candidate:
+                        xml_status, xml_headers, xml_body, xml_owned = (
+                            await self._issue_status_xml_reply(
+                                client, url, forwarded, response_deadline,
+                            )
+                        )
+                        await send({
+                            "type": "http.response.start", "status": xml_status,
+                            "headers": xml_headers,
+                        })
+                        started = True
+                        await send({"type": "http.response.body", "body": xml_body})
+                        if xml_owned:
+                            self.issue_status_xml_owned_responses += 1
+                        return
                     response = await client.send(request, stream=True)
                     try:
                         response_headers = self._response_headers(response.headers.raw)
@@ -4771,6 +4961,7 @@ class PythonFrontController:
             and not name.lower().startswith(ATTACHMENT_METADATA_PREFIX)
             and not name.lower().startswith(PROJECT_ISSUE_INDEX_PREFIX)
             and not name.lower().startswith(MY_ACCOUNT_PREFIX)
+            and not name.lower().startswith(ISSUE_STATUS_XML_PREFIX)
             and not name.lower().startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
         ]
 
@@ -4989,6 +5180,10 @@ def main() -> None:
     if owner_mode not in {"0", "1"}:
         raise ValueError("Issue status owner mode is invalid")
     owner_token = os.environ.get("REDMINE_PYTHON_FRONT_ISSUE_STATUS_OWNER_TOKEN")
+    issue_status_xml_mode = os.environ.get("REDMINE_PYTHON_FRONT_ISSUE_STATUS_XML_OWNER", "0")
+    if issue_status_xml_mode not in {"0", "1"}:
+        raise ValueError("Issue status XML owner mode is invalid")
+    issue_status_xml_token = os.environ.get("REDMINE_PYTHON_FRONT_ISSUE_STATUS_XML_OWNER_TOKEN")
     project_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_PROJECT_OWNER", "0")
     if project_owner_mode not in {"0", "1"}:
         raise ValueError("Project owner mode is invalid")
@@ -5382,6 +5577,16 @@ def main() -> None:
         issue_status_owner_mode=owner_mode == "1",
         issue_status_owner_token=(
             owner_token.encode("ascii") if owner_mode == "1" and owner_token else None
+        ),
+        issue_status_xml_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_ISSUE_STATUS_XML_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_ISSUE_STATUS_XML_SQLITE_DB")
+            else None
+        ),
+        issue_status_xml_owner_mode=issue_status_xml_mode == "1",
+        issue_status_xml_owner_token=(
+            issue_status_xml_token.encode("ascii")
+            if issue_status_xml_mode == "1" and issue_status_xml_token else None
         ),
         trackers_database=(
             Path(os.environ["REDMINE_PYTHON_FRONT_TRACKERS_SQLITE_DB"])
