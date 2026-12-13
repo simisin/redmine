@@ -5716,7 +5716,10 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn((b"content-security-policy", b"default-src 'self'"), output[0]["headers"])
         self.assertIn((b"strict-transport-security", b"max-age=31536000"), output[0]["headers"])
-        self.assertIn((b"cache-control", b"no-store"), output[0]["headers"])
+        self.assertIn(
+            (b"cache-control", b"max-age=0, private, must-revalidate"),
+            output[0]["headers"],
+        )
         self.assertFalse(any(name.startswith(ATTACHMENT_METADATA_PREFIX)
                              for name, _ in output[0]["headers"]))
         self.assertEqual(1, front.attachment_metadata_owned_responses)

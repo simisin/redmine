@@ -48,6 +48,7 @@ class Redmine::ApiTest::PythonAttachmentMetadataOwnerTest < Redmine::ApiTest::Ba
         get attachment_path
         assert_response :ok
         normal = response.body.b
+        assert_equal 'max-age=0, private, must-revalidate', response.headers['Cache-Control']
         reset!
         get attachment_path, headers: marker_headers
         assert_response :no_content

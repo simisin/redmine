@@ -4024,7 +4024,8 @@ class PythonFrontController:
                                                 etag=b'W/"' + etag_digest.encode("ascii") + b'"',
                                                 cache_control=(
                                                     b"max-age=0, private, must-revalidate"
-                                                    if owner_route.kind == "files_index" else b"no-store"
+                                                    if owner_route.kind in {"files_index", "attachment_metadata"}
+                                                    else b"no-store"
                                                 ),
                                             )
                                         else:
