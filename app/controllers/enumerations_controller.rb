@@ -20,12 +20,14 @@
 require 'digest'
 require 'ipaddr'
 require 'redmine/issue_priorities_json_owner_guard'
+require 'redmine/document_categories_json_owner_guard'
 
 class EnumerationsController < ApplicationController
   layout 'admin'
   self.main_menu = false
 
   prepend_around_action :track_python_issue_priorities_json_sql, only: :index
+  prepend_around_action :track_python_document_categories_json_sql, only: :index
 
   before_action :require_admin, :except => :index
   before_action :require_admin_or_api_request, :only => :index
@@ -41,7 +43,7 @@ class EnumerationsController < ApplicationController
       format.api do
         @klass = Enumeration.get_subclass(params[:type])
         if @klass
-          @enumerations = @klass.shared.sorted.to_a if @klass == IssuePriority
+          @enumerations = @klass.shared.sorted.to_a if @klass == IssuePriority || @klass == DocumentCategory
           return if python_issue_priorities_preflight?
           return if python_time_entry_activities_preflight?
           return if python_document_categories_preflight?
@@ -112,6 +114,24 @@ class EnumerationsController < ApplicationController
       next unless Thread.current == request_thread
 
       @python_issue_priorities_json_sql_wrote = true unless /\ASELECT\b/i.match?(payload[:sql].to_s.lstrip)
+    end
+    begin
+      yield
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+  end
+
+  def track_python_document_categories_json_sql
+    return yield unless request.get? && request.path == '/enumerations/document_categories.json' &&
+                        request.headers['X-Redmine-Python-Document-Categories-Json-Preflight']
+
+    @python_document_categories_json_sql_wrote = false
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      @python_document_categories_json_sql_wrote = true unless /\ASELECT\b/i.match?(payload[:sql].to_s.lstrip)
     end
     begin
       yield
@@ -258,19 +278,121 @@ class EnumerationsController < ApplicationController
 
   def python_document_categories_preflight?
     token = ENV['REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_OWNER_TOKEN']
-    marker = request.headers['X-Redmine-Python-Document-Categories-Preflight']
-    return false unless @klass == DocumentCategory
-    return false unless request.get? && request.path == '/enumerations/document_categories.json' && request.query_string.empty?
-    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker
+    marker = request.headers['X-Redmine-Python-Document-Categories-Json-Preflight']
+    return false unless ENV['REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_OWNER'] == '1' &&
+                        token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) &&
+                        marker.is_a?(String) &&
+                        ActiveSupport::SecurityUtils.secure_compare(token, marker)
+    return false unless @klass == DocumentCategory && request.get? && request.format.json? &&
+                        request.path == '/enumerations/document_categories.json' &&
+                        request.query_string.empty? && request.content_length.to_i.zero? &&
+                        request.headers['Accept-Encoding'] == 'identity'
+    return false unless request.authorization.blank? &&
+                        request.headers['X-Redmine-API-Key'].blank? &&
+                        request.headers['Cookie'].blank? &&
+                        request.headers['Proxy-Authorization'].blank? &&
+                        request.headers['X-Redmine-Switch-User'].blank? &&
+                        request.headers['X-Auth-Request-User'].blank? &&
+                        request.headers['X-Remote-User'].blank? &&
+                        request.headers['Remote-User'].blank? &&
+                        request.headers['Forwarded'].blank? &&
+                        request.headers['X-Real-IP'].blank? &&
+                        request.headers['X-Redmine-Nometa'].blank?
+    return false if %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since If-Range Range].any? do |name|
+      request.headers[name].present?
+    end
 
-    plugin_directories = Redmine::PluginLoader.directories
-    return false unless plugin_directories.is_a?(Array) && plugin_directories.empty?
-    return false unless Redmine::Plugin.registered_plugins.empty?
-    return false if DocumentCategoryCustomField.exists?
-    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+    private_headers = request.env.keys.grep(/\AHTTP_X_REDMINE_PYTHON_/)
+    return false unless private_headers == ['HTTP_X_REDMINE_PYTHON_DOCUMENT_CATEGORIES_JSON_PREFLIGHT']
 
-    head :no_content, 'X-Redmine-Python-Document-Categories-Preflight' => 'approved'
+    forwarded = request.env.keys.grep(/\AHTTP_X_FORWARDED_/).sort
+    return false unless forwarded == %w[
+      HTTP_X_FORWARDED_FOR HTTP_X_FORWARDED_HOST HTTP_X_FORWARDED_PORT HTTP_X_FORWARDED_PROTO
+    ]
+
+    host = request.get_header('HTTP_HOST').to_s
+    expected_host = ENV['REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_PUBLIC_HOST'].to_s
+    return false unless expected_host.match?(/\A[a-z0-9.-]+(?::[0-9]{1,5})?\z/i) &&
+                        host == expected_host &&
+                        request.get_header('HTTP_X_FORWARDED_HOST') == expected_host &&
+                        request.get_header('HTTP_X_FORWARDED_PROTO') == 'https' &&
+                        request.get_header('HTTP_X_FORWARDED_PORT') ==
+                          (expected_host.split(':', 2)[1] || '443')
+
+    peer = request.get_header('HTTP_X_FORWARDED_FOR').to_s
+    return false unless peer.bytesize.between?(3, 45) && !peer.match?(/[\s,]/) && IPAddr.new(peer).to_s
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
+
+      position = body.pos
+      begin
+        body.rewind
+        return false unless body.read(1).to_s.empty?
+      ensure
+        body.seek(position)
+      end
+    end
+
+    return false unless @python_document_categories_json_sql_wrote == false &&
+                        ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i) &&
+                        ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero? &&
+                        Setting.rest_api_enabled? && !Setting.login_required? && @project.nil?
+
+    user = User.current
+    return false unless user.instance_of?(AnonymousUser) && user.persisted? && !user.logged? &&
+                        user.id.is_a?(Integer) && user.id.between?(1, 2**63 - 1) &&
+                        user.status == Principal::STATUS_ANONYMOUS && user.lastname == 'Anonymous'
+    return false unless Redmine::PluginLoader.directories == [] &&
+                        Redmine::Plugin.registered_plugins.empty? &&
+                        !DocumentCategoryCustomField.exists? &&
+                        Redmine::DocumentCategoriesJsonOwnerGuard.current?(self)
+
+    settings = Setting.where(name: %w[login_required rest_api_enabled]).order(:name, :id).pluck(:name, :value)
+    return false unless settings == [['login_required', '0'], ['rest_api_enabled', '1']]
+    return false unless @enumerations.is_a?(Array) && @enumerations.length <= 256
+
+    values = ['document-category-json-v1', user.id, 'login_required=0', 'rest_api_enabled=1', @enumerations.length]
+    previous_position = -1
+    @enumerations.each do |category|
+      return false unless category.instance_of?(DocumentCategory) &&
+                          category.id.is_a?(Integer) && category.id.between?(1, 2**63 - 1) &&
+                          category.position.is_a?(Integer) && category.position.between?(0, 2**63 - 1) &&
+                          category.position > previous_position &&
+                          category.type == 'DocumentCategory' && category.project_id.nil?
+
+      previous_position = category.position
+      name = category.name
+      return false unless name.is_a?(String) && name.valid_encoding? &&
+                          name.bytesize.between?(1, 4096) && !name.include?("\x00") && !name.blank?
+      return false unless [true, false].include?(category.is_default) &&
+                          [true, false].include?(category.active)
+
+      values.push(category.id, category.position, category.type, category.project_id,
+                  name, category.is_default ? 1 : 0, category.active ? 1 : 0)
+    end
+    digest_input = values.map do |value|
+      case value
+      when nil then 'N'.b
+      when Integer then "I#{value}:".b
+      when String
+        encoded = value.encode(Encoding::UTF_8).b
+        "S#{encoded.bytesize}:".b + encoded
+      end
+    end.join
+    return false unless @python_document_categories_json_sql_wrote == false &&
+                        !Redmine::SudoMode.was_used?
+
+    head :no_content,
+         'Cache-Control' => 'private, no-store',
+         'X-Redmine-Python-Document-Categories-Json-Preflight' => 'approved',
+         'X-Redmine-Python-Document-Categories-Json-Anonymous-ID' => user.id.to_s,
+         'X-Redmine-Python-Document-Categories-Json-Count' => @enumerations.length.to_s,
+         'X-Redmine-Python-Document-Categories-Json-Digest' => Digest::SHA256.hexdigest(digest_input)
     true
+  rescue ArgumentError, EncodingError, IOError, SystemCallError, TypeError,
+         ActiveRecord::ActiveRecordError
+    false
   end
 
   def build_new_enumeration
