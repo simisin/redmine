@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -18,6 +19,7 @@ READ_SECONDS = 0.5
 MAX_ID = 2**63 - 1
 PROJECT_IDENTIFIER = re.compile(r"[a-z][a-z0-9_-]{0,49}\Z")
 PUBLIC_ID = re.compile(r"[0-9a-f]{48}\Z")
+DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 PROVIDERS = frozenset({"github", "gitlab", "bitbucket", "azure_devops"})
 FIELDS = frozenset({
     "id", "provider", "active", "sync_enabled", "repository_id",
@@ -167,17 +169,13 @@ def _render(payloads: list[dict[str, object]]) -> bytes:
     return body
 
 
-def git_host_connections_index_shadow_json(
-    database_path: Path, project_identifier: str, oracle_body: bytes,
-) -> bytes:
-    """Require exact Rails parity; this function does not authorize or serve traffic."""
+def _snapshot(database_path: Path, project_identifier: str) -> tuple[int, list[int], bytes]:
     try:
         if (
             type(project_identifier) is not str
             or not PROJECT_IDENTIFIER.fullmatch(project_identifier)
         ):
             raise GitHostConnectionsIndexShadowUnavailable("Project identifier is invalid")
-        expected_ids = _oracle_ids(oracle_body)
         identity = _sqlite_file(database_path)
         deadline = time.monotonic() + READ_SECONDS
         uri = database_path.as_uri() + "?mode=ro&cache=private"
@@ -193,17 +191,12 @@ def git_host_connections_index_shadow_json(
             db.execute("BEGIN")
             project_id = _project_id(db, project_identifier)
             ids, payloads = _connections(db, project_id, project_identifier)
-            if ids != expected_ids:
-                raise GitHostConnectionsIndexShadowUnavailable("Connection selection changed")
             db.rollback()
             if db.execute("PRAGMA data_version").fetchone()[0] != before_version:
                 raise GitHostConnectionsIndexShadowUnavailable("Connection database changed during read")
         if _sqlite_file(database_path) != identity:
             raise GitHostConnectionsIndexShadowUnavailable("Connection database changed during read")
-        candidate = _render(payloads)
-        if candidate != oracle_body:
-            raise GitHostConnectionsIndexShadowUnavailable("Python connections differ from Rails")
-        return candidate
+        return project_id, ids, _render(payloads)
     except GitHostConnectionsIndexShadowUnavailable:
         raise
     except (
@@ -212,3 +205,48 @@ def git_host_connections_index_shadow_json(
         AttributeError,
     ) as exc:
         raise GitHostConnectionsIndexShadowUnavailable("Connection shadow is unavailable") from exc
+
+
+def git_host_connections_index_shadow_json(
+    database_path: Path, project_identifier: str, oracle_body: bytes,
+) -> bytes:
+    """Require exact Rails parity; this function does not authorize or serve traffic."""
+    try:
+        expected_ids = _oracle_ids(oracle_body)
+        _, ids, candidate = _snapshot(database_path, project_identifier)
+        if ids != expected_ids:
+            raise GitHostConnectionsIndexShadowUnavailable("Connection selection changed")
+        if candidate != oracle_body:
+            raise GitHostConnectionsIndexShadowUnavailable("Python connections differ from Rails")
+        return candidate
+    except GitHostConnectionsIndexShadowUnavailable:
+        raise
+    except (json.JSONDecodeError, UnicodeError, RecursionError, ValueError) as exc:
+        raise GitHostConnectionsIndexShadowUnavailable("Oracle JSON is unavailable") from exc
+
+
+def git_host_connections_index_certified_json(
+    database_path: Path, project_identifier: str, *, expected_project_id: int,
+    expected_actor_id: int, expected_ids: list[int], expected_digest: str,
+) -> bytes:
+    """Bind a Python snapshot to Rails approval; the gateway still owns fallback."""
+    project_id = _id(expected_project_id)
+    actor_id = _id(expected_actor_id)
+    if (
+        type(expected_ids) is not list or len(expected_ids) > MAX_CONNECTIONS
+        or any(type(value) is not int for value in expected_ids)
+        or expected_ids != sorted(set(expected_ids))
+    ):
+        raise GitHostConnectionsIndexShadowUnavailable("Approved connection IDs are invalid")
+    if type(expected_digest) is not str or not DIGEST.fullmatch(expected_digest):
+        raise GitHostConnectionsIndexShadowUnavailable("Approved digest is invalid")
+    actual_project_id, ids, candidate = _snapshot(database_path, project_identifier)
+    if actual_project_id != project_id or ids != expected_ids:
+        raise GitHostConnectionsIndexShadowUnavailable("Approved connection selection changed")
+    binding = (
+        f"git-host-connections-index-v1\0{project_id}\0{actor_id}\0".encode("ascii")
+        + candidate
+    )
+    if hashlib.sha256(binding).hexdigest() != expected_digest:
+        raise GitHostConnectionsIndexShadowUnavailable("Approved connection digest changed")
+    return candidate

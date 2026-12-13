@@ -4,6 +4,7 @@
 
 require 'redmine/git_host/change_request_observation'
 require 'redmine/git_host/change_request_reconciliation_evidence'
+require 'digest'
 
 class GitHostConnectionsController < ApplicationController
   accept_api_auth :index, :create, :change_requests, :change_request_observation,
@@ -18,8 +19,11 @@ class GitHostConnectionsController < ApplicationController
   before_action :no_store
 
   def index
-    connections = GitHostConnection.where(project_id: @project.id).order(:id)
-    render json: connections.map { |connection| connection_payload(connection) }
+    connections = GitHostConnection.where(project_id: @project.id).order(:id).to_a
+    payload = connections.map { |connection| connection_payload(connection) }
+    return if python_connections_index_preflight?(connections, payload)
+
+    render json: payload
   end
 
   def change_requests
@@ -180,5 +184,64 @@ class GitHostConnectionsController < ApplicationController
       public_id: connection.public_id,
       delivery_path: project_git_host_delivery_path(project_id: @project.identifier, public_id: connection.public_id)
     }
+  end
+
+  def python_connections_index_preflight?(connections, payload)
+    return false unless ENV['REDMINE_GIT_HOST_CONNECTIONS_INDEX_OWNER'] == '1'
+
+    token = ENV['REDMINE_GIT_HOST_CONNECTIONS_INDEX_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Git-Connections-Index-Preflight']
+    return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker.is_a?(String)
+    return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
+    return false unless request.get? && request.format.json? && request.query_string.empty? &&
+                        request.content_length.to_i.zero? &&
+                        request.path == "/projects/#{@project.identifier}/git_host_connections" &&
+                        params[:project_id] == @project.identifier &&
+                        @project.identifier.match?(/\A[a-z][a-z0-9_-]{0,49}\z/)
+    return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i) &&
+                        @project.active? && @project.id.is_a?(Integer) &&
+                        @project.id.between?(1, 2**63 - 1) &&
+                        User.current.id.is_a?(Integer) && User.current.id.between?(1, 2**63 - 1) &&
+                        User.current.allowed_to?(:manage_repository, @project) &&
+                        Redmine::PluginLoader.directories.empty? &&
+                        Redmine::Plugin.registered_plugins.empty? &&
+                        connections.length <= 25 &&
+                        connections.map(&:class).all? {|klass| klass.eql?(GitHostConnection)}
+
+    body = request.body
+    if body
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
+
+      position = body.pos
+      begin
+        body.rewind
+        return false unless body.read(1).to_s.empty?
+      ensure
+        body.seek(position)
+      end
+    end
+
+    ids = connections.map(&:id)
+    return false unless ids.all? {|id| id.is_a?(Integer) && id.between?(1, 2**63 - 1)} &&
+                        ids == ids.uniq.sort &&
+                        payload.length == ids.length
+
+    rendered = ActiveSupport::JSON.encode(payload).b
+    return false if rendered.bytesize > 65_536
+
+    bound = "git-host-connections-index-v1\0#{@project.id}\0#{User.current.id}\0".b + rendered
+    digest = Digest::SHA256.hexdigest(bound)
+    head :no_content,
+         'Cache-Control' => 'private, no-store',
+         'X-Redmine-Python-Git-Connections-Index-Preflight' => 'approved',
+         'X-Redmine-Python-Git-Connections-Index-Project-ID' => @project.id.to_s,
+         'X-Redmine-Python-Git-Connections-Index-Actor-ID' => User.current.id.to_s,
+         'X-Redmine-Python-Git-Connections-Index-Count' => ids.length.to_s,
+         'X-Redmine-Python-Git-Connections-Index-IDs' => ids.join(','),
+         'X-Redmine-Python-Git-Connections-Index-Digest' => digest
+    true
+  rescue ArgumentError, EncodingError, IOError, SystemCallError,
+         ActiveRecord::ActiveRecordError
+    false
   end
 end

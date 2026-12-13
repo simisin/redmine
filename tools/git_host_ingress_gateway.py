@@ -21,9 +21,14 @@ from collections.abc import Callable
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from python_git_host_connections_index_shadow import (
+    GitHostConnectionsIndexShadowUnavailable,
+    git_host_connections_index_certified_json,
+)
 
 DELIVERY = re.compile(rb"\A/projects/[a-z0-9][a-z0-9_-]{0,99}/git_host_connections/[0-9a-f]{48}/deliveries\Z")
 COLLECTION = re.compile(rb"\A/projects/[a-z0-9][a-z0-9_-]{0,99}/git_host_connections\Z")
+OWNED_COLLECTION = re.compile(rb"\A/projects/([a-z][a-z0-9_-]{0,49})/git_host_connections\Z")
 CONNECTION = re.compile(rb"\A/projects/[a-z0-9][a-z0-9_-]{0,99}/git_host_connections/[0-9]{1,20}\Z")
 CHANGE_REQUESTS = re.compile(rb"\A/projects/[a-z0-9][a-z0-9_-]{0,99}/git_host_connections/[0-9]{1,20}/change_requests\Z")
 CHANGE_REQUEST_OBSERVATION = re.compile(rb"\A/projects/[a-z0-9][a-z0-9_-]{0,99}/git_host_connections/[0-9]{1,20}/change_requests/[1-9][0-9]{0,18}/observation\Z")
@@ -59,6 +64,11 @@ MAX_MANAGEMENT_BODY = 8 * 1024
 MAX_RESPONSE_BODY = 2 * 1024 * 1024
 BODY_TIMEOUT_SECONDS = 15
 RESERVED_HEADERS = {b"x-redmine-git-host-envelope", b"x-redmine-git-host-signature"}
+INDEX_PREFIX = b"x-redmine-python-git-connections-index-"
+INDEX_FIELDS = (b"preflight", b"project-id", b"actor-id", b"count", b"ids", b"digest")
+INDEX_TOKEN = re.compile(rb"[A-Za-z0-9_-]{32,128}\Z")
+INDEX_DIGEST = re.compile(rb"[0-9a-f]{64}\Z")
+INDEX_ID = re.compile(rb"[1-9][0-9]{0,18}\Z")
 
 
 def read_private_key(path: str) -> bytes:
@@ -108,17 +118,33 @@ class GitHostIngressGateway:
         puma_socket: Path,
         public_host: str,
         forwarder: Callable | None = None,
+        connections_index_database: Path | None = None,
+        connections_index_owner_mode: bool = False,
+        connections_index_owner_token: bytes | None = None,
     ) -> None:
         if not isinstance(key, bytes) or not 32 <= len(key) <= 4096:
             raise ValueError("Git host ingress key length is invalid")
         if not PUBLIC_HOST.fullmatch(public_host):
             raise ValueError("Git host public host is invalid")
+        if type(connections_index_owner_mode) is not bool:
+            raise ValueError("Git host connections index owner mode is invalid")
+        if connections_index_owner_mode and (
+            not isinstance(connections_index_database, Path)
+            or not connections_index_database.is_absolute()
+            or not isinstance(connections_index_owner_token, bytes)
+            or not INDEX_TOKEN.fullmatch(connections_index_owner_token)
+        ):
+            raise ValueError("Git host connections index owner configuration is invalid")
         self._key = key
         self._encryption_key = hashlib.sha256(b"redmine-git-host-envelope-v1\0" + key).digest()
         self._puma_socket = puma_socket
         self._public_host = public_host.encode("ascii").lower()
         self._forwarder = forwarder or self._forward_to_puma
         self._slots = asyncio.Semaphore(32)
+        self._connections_index_database = connections_index_database
+        self._connections_index_owner_mode = connections_index_owner_mode
+        self._connections_index_owner_token = connections_index_owner_token
+        self.connections_index_owned_responses = 0
 
     async def __call__(self, scope: dict, receive: Callable, send: Callable) -> None:
         if scope.get("type") != "http":
@@ -173,26 +199,78 @@ class GitHostIngressGateway:
             await self._respond(send, 400)
             return
 
-        envelope, signature = self._signed_envelope(
-            method, raw_path, query, body, headers if is_delivery else [], api_key
-        )
-        forwarded = {
-            "Host": self._public_host.decode("ascii"),
-            "Connection": "close",
-            "X-Redmine-Git-Host-Envelope": envelope,
-            "X-Redmine-Git-Host-Signature": signature,
-        }
-        if not is_delivery:
-            forwarded["X-Redmine-API-Key"] = api_key.decode("ascii")
-            forwarded["Accept"] = "application/json"
-        if b"content-type" in values and method == "POST":
-            forwarded["Content-Type"] = values[b"content-type"].decode("ascii")
-
         target = raw_path.decode("ascii")
+        owned_match = (
+            OWNED_COLLECTION.fullmatch(raw_path)
+            if self._connections_index_owner_mode and method == "GET" and not body
+            and set(values) <= {
+                b"host", b"x-redmine-api-key", b"accept", b"content-length",
+                b"user-agent",
+            }
+            else None
+        )
+
+        def signed_headers(*, preflight: bool = False) -> dict[str, str]:
+            envelope, signature = self._signed_envelope(
+                method, raw_path, query, body, headers if is_delivery else [], api_key
+            )
+            forwarded = {
+                "Host": self._public_host.decode("ascii"),
+                "Connection": "close",
+                "X-Redmine-Git-Host-Envelope": envelope,
+                "X-Redmine-Git-Host-Signature": signature,
+            }
+            if not is_delivery:
+                forwarded["X-Redmine-API-Key"] = api_key.decode("ascii")
+                forwarded["Accept"] = "application/json"
+            if b"content-type" in values and method == "POST":
+                forwarded["Content-Type"] = values[b"content-type"].decode("ascii")
+            if preflight:
+                forwarded["X-Redmine-Python-Git-Connections-Index-Preflight"] = (
+                    self._connections_index_owner_token.decode("ascii")
+                )
+            return forwarded
+
         async with self._slots:
             try:
+                if owned_match is not None:
+                    first = await asyncio.to_thread(
+                        self._forwarder, method, target, body, signed_headers(preflight=True)
+                    )
+                    approval = self._connections_index_approval(first)
+                    if approval is not None:
+                        try:
+                            rendered = await asyncio.to_thread(
+                                git_host_connections_index_certified_json,
+                                self._connections_index_database,
+                                owned_match.group(1).decode("ascii"),
+                                expected_project_id=approval["project_id"],
+                                expected_actor_id=approval["actor_id"],
+                                expected_ids=approval["ids"],
+                                expected_digest=approval["digest"],
+                            )
+                        except GitHostConnectionsIndexShadowUnavailable:
+                            rendered = None
+                        if rendered is not None:
+                            second = await asyncio.to_thread(
+                                self._forwarder, method, target, body,
+                                signed_headers(preflight=True),
+                            )
+                            if self._connections_index_approval(second) == approval:
+                                await self._respond(
+                                    send, 200, rendered,
+                                    [(b"content-type", b"application/json; charset=utf-8")],
+                                )
+                                self.connections_index_owned_responses += 1
+                                return
+                            if second[0] != 204:
+                                await self._respond(send, second[0], second[2], second[1])
+                                return
+                    elif first[0] != 204:
+                        await self._respond(send, first[0], first[2], first[1])
+                        return
                 status, response_headers, response_body = await asyncio.to_thread(
-                    self._forwarder, method, target, body, forwarded
+                    self._forwarder, method, target, body, signed_headers()
                 )
             except (OSError, TimeoutError, http.client.HTTPException, ValueError):
                 await self._respond(send, 502)
@@ -239,7 +317,7 @@ class GitHostIngressGateway:
             if not HEADER_NAME.fullmatch(name) or len(value) > MAX_HEADER_VALUE or b"\r" in value or b"\n" in value:
                 return None
             lower = name.lower()
-            if lower in seen or lower in RESERVED_HEADERS:
+            if lower in seen or lower in RESERVED_HEADERS or lower.startswith(INDEX_PREFIX):
                 return None
             seen.add(lower)
             total += len(name) + len(value)
@@ -276,6 +354,67 @@ class GitHostIngressGateway:
             body.extend(chunk)
             if not event.get("more_body", False):
                 return bytes(body), None
+
+    @staticmethod
+    def _connections_index_approval(reply: object) -> dict[str, object] | None:
+        if not isinstance(reply, tuple) or len(reply) != 3:
+            return None
+        status, headers, body = reply
+        if status != 204 or body != b"" or not isinstance(headers, list):
+            return None
+        private = {}
+        cache_controls = []
+        lengths = []
+        for pair in headers:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                return None
+            name, value = pair
+            if not isinstance(name, bytes) or not isinstance(value, bytes):
+                return None
+            lower = name.lower()
+            if lower.startswith(INDEX_PREFIX):
+                if lower in private or not value.isascii():
+                    return None
+                private[lower] = value
+            elif lower == b"cache-control":
+                cache_controls.append(value)
+            elif lower == b"content-length":
+                lengths.append(value)
+            elif lower in {
+                b"etag", b"last-modified", b"expires", b"pragma", b"set-cookie",
+                b"transfer-encoding", b"content-encoding", b"content-range",
+            }:
+                return None
+        if (
+            set(private) != {INDEX_PREFIX + field for field in INDEX_FIELDS}
+            or private[INDEX_PREFIX + b"preflight"] != b"approved"
+            or cache_controls != [b"private, no-store"]
+            or lengths not in ([], [b"0"])
+        ):
+            return None
+        project = private[INDEX_PREFIX + b"project-id"]
+        actor = private[INDEX_PREFIX + b"actor-id"]
+        count = private[INDEX_PREFIX + b"count"]
+        raw_ids = private[INDEX_PREFIX + b"ids"]
+        digest = private[INDEX_PREFIX + b"digest"]
+        if (
+            not INDEX_ID.fullmatch(project) or int(project) > MAX_CANONICAL_ID
+            or not INDEX_ID.fullmatch(actor) or int(actor) > MAX_CANONICAL_ID
+            or not re.fullmatch(rb"(?:0|[1-9]|1[0-9]|2[0-5])", count)
+            or not INDEX_DIGEST.fullmatch(digest)
+        ):
+            return None
+        ids = []
+        for raw in raw_ids.split(b",") if raw_ids else []:
+            if not INDEX_ID.fullmatch(raw) or int(raw) > MAX_CANONICAL_ID:
+                return None
+            ids.append(int(raw))
+        if len(ids) != int(count) or ids != sorted(set(ids)):
+            return None
+        return {
+            "project_id": int(project), "actor_id": int(actor),
+            "ids": ids, "digest": digest.decode("ascii"),
+        }
 
     def _signed_envelope(
         self,
@@ -315,7 +454,11 @@ class GitHostIngressGateway:
                 raise ValueError("Puma response exceeds the gateway limit")
             allowed = []
             for name, value in response.getheaders():
-                if name.lower() == "content-type":
+                if name.lower() in {
+                    "content-type", "cache-control", "content-length", "etag",
+                    "last-modified", "expires", "pragma", "set-cookie",
+                    "transfer-encoding", "content-encoding", "content-range",
+                } or name.lower().startswith(INDEX_PREFIX.decode("ascii")):
                     allowed.append((name.lower().encode("ascii"), value.encode("latin-1")))
             return response.status, allowed, content
         finally:
@@ -324,7 +467,10 @@ class GitHostIngressGateway:
     @staticmethod
     async def _respond(send: Callable, status: int, body: bytes = b"", headers: list | None = None) -> None:
         output = [(b"cache-control", b"no-store"), (b"content-length", str(len(body)).encode("ascii"))]
-        output.extend(headers or [])
+        output.extend(
+            (name, value) for name, value in (headers or [])
+            if name.lower() == b"content-type"
+        )
         await send({"type": "http.response.start", "status": status, "headers": output})
         await send({"type": "http.response.body", "body": body})
 
@@ -343,6 +489,9 @@ def main() -> None:
             "REDMINE_GIT_HOST_LISTEN_HOST defaults to 127.0.0.1 and REDMINE_GIT_HOST_LISTEN_PORT to 8443.\n"
             "This runner terminates TLS directly and forces proxy_headers=False. HTTP behind a TLS-terminating proxy\n"
             "does not satisfy the trust boundary and returns 503. Missing or invalid signed metadata also returns 503.\n"
+            "The optional connection index owner requires REDMINE_GIT_HOST_CONNECTIONS_INDEX_OWNER=1,\n"
+            "REDMINE_GIT_HOST_CONNECTIONS_INDEX_OWNER_TOKEN shared with Rails, and\n"
+            "REDMINE_GIT_HOST_CONNECTIONS_INDEX_SQLITE_DB set to a private absolute SQLite path.\n"
             "Restart Puma and the gateway after changing the shared key."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -358,11 +507,21 @@ def main() -> None:
     host = os.environ["REDMINE_GIT_HOST_PUBLIC_HOST"]
     listen_host = os.environ.get("REDMINE_GIT_HOST_LISTEN_HOST", "127.0.0.1")
     listen_port = int(os.environ.get("REDMINE_GIT_HOST_LISTEN_PORT", "8443"))
+    owner_mode = os.environ.get("REDMINE_GIT_HOST_CONNECTIONS_INDEX_OWNER", "0")
+    if owner_mode not in {"0", "1"}:
+        raise ValueError("Git host connections index owner mode is invalid")
+    owner_database = os.environ.get("REDMINE_GIT_HOST_CONNECTIONS_INDEX_SQLITE_DB")
+    owner_token = os.environ.get("REDMINE_GIT_HOST_CONNECTIONS_INDEX_OWNER_TOKEN")
     if not certificate.is_file() or not private_key.is_file() or not 1 <= listen_port <= 65535:
         raise ValueError("Git host gateway TLS or listener configuration is invalid")
     require_private_file(private_key)
 
-    application = GitHostIngressGateway(key=key, puma_socket=puma_socket, public_host=host)
+    application = GitHostIngressGateway(
+        key=key, puma_socket=puma_socket, public_host=host,
+        connections_index_database=Path(owner_database) if owner_database else None,
+        connections_index_owner_mode=owner_mode == "1",
+        connections_index_owner_token=owner_token.encode("ascii") if owner_token else None,
+    )
     uvicorn.run(
         application,
         host=listen_host,

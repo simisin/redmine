@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Verify bounded Git host connection projection and fail-closed behavior."""
 
+import hashlib
 import json
 import sqlite3
 import sys
@@ -12,6 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from python_git_host_connections_index_shadow import (
     GitHostConnectionsIndexShadowUnavailable,
+    git_host_connections_index_certified_json,
     git_host_connections_index_shadow_json,
 )
 
@@ -101,6 +103,8 @@ class GitHostConnectionsIndexShadowTest(unittest.TestCase):
         body = self.oracle(1)
         with self.assertRaisesRegex(GitHostConnectionsIndexShadowUnavailable, "duplicate keys"):
             self.compare(b'[{"id":1,"id":1}]')
+        with self.assertRaisesRegex(GitHostConnectionsIndexShadowUnavailable, "Oracle JSON is unavailable"):
+            self.compare(b"[")
         extended = json.loads(body)
         extended[0]["secret_ciphertext"] = "unexpected"
         with self.assertRaisesRegex(GitHostConnectionsIndexShadowUnavailable, "shape is unsupported"):
@@ -109,6 +113,21 @@ class GitHostConnectionsIndexShadowTest(unittest.TestCase):
             self.compare(body, "../ecookbook")
         with self.assertRaises(GitHostConnectionsIndexShadowUnavailable):
             git_host_connections_index_shadow_json(None, "ecookbook", body)
+
+    def test_certified_snapshot_is_bound_to_project_actor_ids_and_digest(self) -> None:
+        self.insert(1)
+        body = self.oracle(1)
+        binding = b"git-host-connections-index-v1\x003\x002\x00" + body
+        digest = hashlib.sha256(binding).hexdigest()
+        self.assertEqual(body, git_host_connections_index_certified_json(
+            self.database, "ecookbook", expected_project_id=3,
+            expected_actor_id=2, expected_ids=[1], expected_digest=digest,
+        ))
+        with self.assertRaisesRegex(GitHostConnectionsIndexShadowUnavailable, "digest changed"):
+            git_host_connections_index_certified_json(
+                self.database, "ecookbook", expected_project_id=3,
+                expected_actor_id=3, expected_ids=[1], expected_digest=digest,
+            )
 
 
 if __name__ == "__main__":
