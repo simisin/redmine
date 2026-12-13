@@ -246,6 +246,7 @@ module Redmine
       return false unless transformers == Redmine::TrackerXmlOwnerGuard::EXPECTED_RESPONSE_MIDDLEWARE
 
       return false unless TimeEntryActivity.new.visible_custom_field_values.empty?
+
       selected = controller.instance_variable_get(:@enumerations)
       return false unless selected.is_a?(Array) && selected.all? do |activity|
         activity.instance_of?(TimeEntryActivity) && activity.visible_custom_field_values.empty?
