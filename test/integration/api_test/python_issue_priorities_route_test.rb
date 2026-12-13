@@ -8,17 +8,35 @@ require 'pathname'
 
 class Redmine::ApiTest::PythonIssuePrioritiesRouteTest < Redmine::ApiTest::Base
   self.use_transactional_tests = false
-  OWNER_HEADER = 'X-Redmine-Python-Issue-Priorities-Preflight'
+  OWNER_HEADER = 'X-Redmine-Python-Issue-Priorities-Json-Preflight'
   OWNER_TOKEN = 'synthetic-priorities-token-with-no-production-use'
+  PUBLIC_HOST = 'www.example.com'
 
   def setup
     super
+    @saved_env = %w[
+      REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_OWNER
+      REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_OWNER_TOKEN
+      REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_PUBLIC_HOST TZ
+    ].index_with {|name| ENV[name]}
+    ENV['REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_OWNER'] = '1'
+    ENV['REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_OWNER_TOKEN'] = OWNER_TOKEN
+    ENV['REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_PUBLIC_HOST'] = PUBLIC_HOST
+    ENV['TZ'] = 'UTC'
     @previous_login_required = Setting.login_required
+    @previous_rest_api_enabled = Setting.rest_api_enabled
     Setting.login_required = '0'
+    Setting.rest_api_enabled = '1'
+    User.anonymous
+    IssuePriority.shared.sorted.to_a
+    User.current = nil
   end
 
   def teardown
     Setting.login_required = @previous_login_required
+    Setting.rest_api_enabled = @previous_rest_api_enabled
+    @saved_env&.each {|key, value| value.nil? ? ENV.delete(key) : ENV[key] = value}
+    User.current = nil
     super
   end
 
@@ -84,75 +102,129 @@ class Redmine::ApiTest::PythonIssuePrioritiesRouteTest < Redmine::ApiTest::Base
     assert_response :unauthorized
   end
 
-  test 'private preflight follows Rails authentication and skips core rendering' do
-    with_owner_token do
-      Redmine::Plugin.stubs(:registered_plugins).returns({})
-      Redmine::PluginLoader.stubs(:directories).returns([])
-      get '/enumerations/issue_priorities.json', :headers => {OWNER_HEADER => OWNER_TOKEN}
-      assert_response :no_content
-      assert_equal 'approved', response.headers[OWNER_HEADER]
-      assert_empty response.body
+  test 'private approval binds Rails priorities to exact Python JSON bytes' do
+    require_sqlite_candidate
+    get '/enumerations/issue_priorities.json', :headers => front_headers
+    assert_response :success
+    ordinary_body = response.body.b
+    assert_equal 'application/json; charset=utf-8', response.headers['Content-Type']
+    assert_equal 'max-age=0, private, must-revalidate', response.headers['Cache-Control']
+    assert_equal %(W/"#{Digest::SHA256.hexdigest(ordinary_body)[0, 32]}"), response.headers['ETag']
 
-      Setting.login_required = '1'
-      get '/enumerations/issue_priorities.json', :headers => {OWNER_HEADER => OWNER_TOKEN}
-      assert_response :unauthorized
-      token = Token.create!(:user => User.find(1), :action => 'api')
-      get '/enumerations/issue_priorities.json', :headers => {
-        OWNER_HEADER => OWNER_TOKEN, 'X-Redmine-API-Key' => token.value
-      }
-      assert_response :no_content
-    ensure
-      token&.destroy
-    end
+    approved_response
+    assert_equal ordinary_body, python_body_from_approval
   end
 
-  test 'invalid token, plugins, and custom fields preserve Rails JSON' do
-    with_owner_token do
-      Redmine::Plugin.stubs(:registered_plugins).returns({})
-      Redmine::PluginLoader.stubs(:directories).returns([])
-      get '/enumerations/issue_priorities.json', :headers => {OWNER_HEADER => 'invalid'}
-      assert_response :success
-      get '/enumerations/issue_priorities.json?unused=1', :headers => {OWNER_HEADER => OWNER_TOKEN}
-      assert_response :success
+  test 'credentials, private fields, plugins, and custom fields stay on Rails' do
+    require_sqlite_candidate
+    base = front_headers.merge(OWNER_HEADER => OWNER_TOKEN)
+    get '/enumerations/issue_priorities.json', :headers => base.merge('Accept-Encoding' => 'gzip')
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
+    get '/enumerations/issue_priorities.json?unused=1', :headers => base
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
+    get '/enumerations/issue_priorities.json', :headers => base.merge(
+      'X-Redmine-Python-Future-Owner-Preflight' => 'forged'
+    )
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
+    get '/enumerations/issue_priorities.json', :headers => base.merge('Cookie' => 'synthetic=x')
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
 
-      field = IssuePriorityCustomField.generate!(:field_format => 'string')
-      get '/enumerations/issue_priorities.json', :headers => {OWNER_HEADER => OWNER_TOKEN}
-      assert_response :success
-      field.destroy
-      field = nil
+    field = IssuePriorityCustomField.generate!(:field_format => 'string')
+    get '/enumerations/issue_priorities.json', :headers => base
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
+    field.destroy
+    field = nil
 
-      Redmine::Plugin.stubs(:registered_plugins).returns({:synthetic => Object.new})
-      get '/enumerations/issue_priorities.json', :headers => {OWNER_HEADER => OWNER_TOKEN}
-      assert_response :success
-    ensure
-      field&.destroy
-    end
+    Redmine::Plugin.stubs(:registered_plugins).returns({:synthetic => Object.new})
+    get '/enumerations/issue_priorities.json', :headers => base
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
+  ensure
+    field&.destroy
+  end
+
+  test 'login requirement and API credentials remain Rails owned' do
+    base = front_headers.merge(OWNER_HEADER => OWNER_TOKEN)
+    Setting.login_required = '1'
+    get '/enumerations/issue_priorities.json', :headers => base
+    assert_response :unauthorized
+    Setting.login_required = '0'
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    get '/enumerations/issue_priorities.json', :headers => base.merge('X-Redmine-API-Key' => token.value)
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
+  ensure
+    token&.destroy
   end
 
   test 'Python independently renders the core priority JSON bytes' do
     require_sqlite_candidate
     priority = IssuePriority.find(6)
     previous_name = priority.name
-    priority.update_columns(:name => "日本語 \"High\" & <level> \u2028 \u2029")
-    get '/enumerations/issue_priorities.json'
+    priority.update_columns(:name => "日本語 \"High\" & <level> \u0001\n😀 \u2028 \u2029")
+    get '/enumerations/issue_priorities.json', :headers => front_headers
     assert_response :success
     assert_python_issue_priorities_candidate_matches(:independent => true)
+    ordinary_body = response.body.b
+    assert_includes ordinary_body, '\\u0001\\n'.b
+    assert_includes ordinary_body, '😀'.b
+    approved_response
+    assert_equal ordinary_body, python_body_from_approval
   ensure
     priority&.update_columns(:name => previous_name) if previous_name
   end
 
   private
 
-  def require_sqlite_candidate
-    skip 'The issue priority candidate supports SQLite only' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+  def front_headers
+    {
+      'Host' => PUBLIC_HOST,
+      'Accept-Encoding' => 'identity',
+      'X-Forwarded-Proto' => 'https',
+      'X-Forwarded-Host' => PUBLIC_HOST,
+      'X-Forwarded-Port' => '443',
+      'X-Forwarded-For' => '127.0.0.1'
+    }
   end
 
-  def with_owner_token
-    previous = ENV['REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_OWNER_TOKEN']
-    ENV['REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_OWNER_TOKEN'] = OWNER_TOKEN
-    yield
-  ensure
-    ENV['REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_OWNER_TOKEN'] = previous
+  def approved_response
+    2.times {get '/enumerations/issue_priorities.json', :headers => front_headers.merge(OWNER_HEADER => OWNER_TOKEN)}
+    assert_response :no_content
+    assert_equal 'approved', response.headers[OWNER_HEADER]
+    assert_equal IssuePriority.shared.count.to_s, response.headers['X-Redmine-Python-Issue-Priorities-Json-Count']
+    assert_equal 'private, no-store', response.headers['Cache-Control']
+    assert_empty response.body
+  end
+
+  def python_body_from_approval
+    database = File.expand_path(ActiveRecord::Base.connection_db_config.database, Rails.root)
+    script = <<~PYTHON
+      import sys
+      from pathlib import Path
+      sys.path.insert(0, sys.argv[1])
+      from python_issue_priorities_route import issue_priorities_approved_json
+      sys.stdout.buffer.write(issue_priorities_approved_json(
+          Path(sys.argv[2]), expected_anonymous_id=int(sys.argv[3]),
+          expected_count=int(sys.argv[4]), expected_digest=sys.argv[5]))
+    PYTHON
+    rendered, errors, status = Open3.capture3(
+      {'TZ' => 'UTC', 'PYTHONDONTWRITEBYTECODE' => '1'}, '/usr/bin/python3', '-I', '-S', '-c', script,
+      Rails.root.join('tools').to_s, database,
+      response.headers['X-Redmine-Python-Issue-Priorities-Json-Anonymous-ID'],
+      response.headers['X-Redmine-Python-Issue-Priorities-Json-Count'],
+      response.headers['X-Redmine-Python-Issue-Priorities-Json-Digest']
+    )
+    assert status.success?, errors
+    rendered.b
+  end
+
+  def require_sqlite_candidate
+    skip 'The issue priority candidate supports SQLite only' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
   end
 
   def assert_python_issue_priorities_candidate_matches(independent: false)

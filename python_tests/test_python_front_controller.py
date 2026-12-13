@@ -162,6 +162,11 @@ from python_front_controller import (
     ISSUE_CATEGORY_DETAIL_CATEGORY_DIGEST_HEADER,
     ISSUE_CATEGORY_DETAIL_PROJECT_DIGEST_HEADER,
     ISSUE_PRIORITIES_PREFLIGHT_HEADER,
+    ISSUE_PRIORITIES_JSON_PREFIX,
+    ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER,
+    ISSUE_PRIORITIES_JSON_ANONYMOUS_ID_HEADER,
+    ISSUE_PRIORITIES_JSON_COUNT_HEADER,
+    ISSUE_PRIORITIES_JSON_DIGEST_HEADER,
     TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER,
     DOCUMENT_CATEGORIES_PREFLIGHT_HEADER,
     GROUPS_PREFLIGHT_HEADER,
@@ -226,7 +231,11 @@ from python_issue_detail_route import IssueDetailRouteUnavailable
 from python_issue_index_shadow import IssueIndexShadowUnavailable
 from python_news_global_index_shadow import NewsGlobalIndexShadowUnavailable
 from python_time_entry_index_shadow import TimeEntryIndexShadowUnavailable
-from python_issue_priorities_route import issue_priorities_json, issue_priorities_json_with_oracle
+from python_issue_priorities_route import (
+    _approval_digest as issue_priority_json_digest,
+    issue_priorities_approved_json,
+    issue_priorities_json_with_oracle,
+)
 from python_time_entry_activities_route import (
     time_entry_activities_json, time_entry_activities_json_with_oracle,
 )
@@ -2530,6 +2539,26 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
 
     def prepare_issue_priorities_owner(self):
         database_path, original_body, _ = self.prepare_issue_priorities_route()
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT)")
+            database.execute("INSERT INTO settings VALUES (1, 'login_required', '0')")
+            database.execute("INSERT INTO settings VALUES (2, 'rest_api_enabled', '1')")
+            database.execute(
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER, lastname TEXT)"
+            )
+            database.execute("INSERT INTO users VALUES (7, 'AnonymousUser', 0, 'Anonymous')")
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
         token = b"synthetic-priorities-token-with-no-production-use"
         front = PythonFrontController(
             puma_socket=self.socket_path,
@@ -2540,45 +2569,57 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         return database_path, original_body, token, front
 
-    async def test_issue_priorities_owner_uses_rails_preflight_and_python_body(self):
+    @staticmethod
+    def issue_priorities_json_approval_headers():
+        values = [
+            "issue-priority-json-v1", 7, "login_required=0", "rest_api_enabled=1",
+            1, 2, 1, "IssuePriority", None, "Inactive", 0, 0,
+        ]
+        return [
+            (ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER, b"approved"),
+            (ISSUE_PRIORITIES_JSON_ANONYMOUS_ID_HEADER, b"7"),
+            (ISSUE_PRIORITIES_JSON_COUNT_HEADER, b"1"),
+            (ISSUE_PRIORITIES_JSON_DIGEST_HEADER, issue_priority_json_digest(values).encode()),
+            (b"cache-control", b"private, no-store"),
+            (b"content-length", b"0"),
+            (b"x-frame-options", b"SAMEORIGIN"),
+        ]
+
+    @staticmethod
+    def issue_priorities_json_request_headers(extra=()):
+        return [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity"), *extra]
+
+    async def test_issue_priorities_owner_uses_two_approvals_and_native_headers(self):
         database_path, _, token, front = self.prepare_issue_priorities_owner()
         self.backend.response_status = 204
-        self.backend.response_headers = [
-            (ISSUE_PRIORITIES_PREFLIGHT_HEADER, b"approved"),
-            (b"content-length", b"0"),
-            (b"content-type", b"text/plain"),
-            (b"etag", b'"rails-preflight"'),
-            (b"cache-control", b"public, max-age=3600"),
-            (b"set-cookie", b"session=rails; Secure; HttpOnly"),
-        ]
+        self.backend.response_headers = self.issue_priorities_json_approval_headers()
         self.backend.response_chunks = [b""]
         output = await self.request(
             front=front, method="GET", path=b"/enumerations/issue_priorities.json",
             query=b"", chunks=[b""],
-            headers=[
-                (b"host", b"redmine.example.test"),
-                (b"x-redmine-api-key", b"synthetic-api-key"),
-                (ISSUE_PRIORITIES_PREFLIGHT_HEADER, b"forged"),
-            ],
+            headers=self.issue_priorities_json_request_headers(),
         )
-        expected = issue_priorities_json(database_path)
+        expected = issue_priorities_approved_json(
+            database_path, expected_anonymous_id=7, expected_count=1,
+            expected_digest=self.issue_priorities_json_approval_headers()[3][1].decode(),
+        )
         self.assertEqual(200, output[0]["status"])
         self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        for request in self.backend.requests:
+            self.assertEqual([(ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER, token)], [
+                (name, value) for name, value in request["headers"]
+                if name == ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER
+            ])
         self.assertEqual(1, front.issue_priorities_owned_responses)
         self.assertEqual(0, front.issue_priorities_promotions)
-        sent = self.backend.requests[-1]["headers"]
-        self.assertEqual(
-            [(ISSUE_PRIORITIES_PREFLIGHT_HEADER, token)],
-            [(name, value) for name, value in sent if name == ISSUE_PRIORITIES_PREFLIGHT_HEADER],
-        )
-        self.assertIn((b"x-redmine-api-key", b"synthetic-api-key"), sent)
         headers = output[0]["headers"]
         self.assertIn((b"content-type", b"application/json; charset=utf-8"), headers)
         self.assertIn((b"content-length", str(len(expected)).encode()), headers)
-        self.assertIn((b"cache-control", b"no-store"), headers)
-        self.assertIn((b"set-cookie", b"session=rails; Secure; HttpOnly"), headers)
-        for name in (ISSUE_PRIORITIES_PREFLIGHT_HEADER, b"etag"):
-            self.assertNotIn(name, [header[0] for header in headers])
+        self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"), headers)
+        self.assertIn((b"etag", b'W/"' + hashlib.sha256(expected).hexdigest()[:32].encode() + b'"'), headers)
+        self.assertIn((b"x-frame-options", b"SAMEORIGIN"), headers)
+        self.assertFalse(any(name.startswith(b"x-redmine-python-") for name, _ in headers))
 
     async def test_issue_priorities_owner_preserves_denial_and_retries_on_custom_fields(self):
         database_path, original_body, _, front = self.prepare_issue_priorities_owner()
@@ -2598,33 +2639,41 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             )
         self.backend.requests.clear()
         self.backend.scripted_responses = [
-            (204, [(ISSUE_PRIORITIES_PREFLIGHT_HEADER, b"approved")], [b""]),
+            (204, self.issue_priorities_json_approval_headers(), [b""]),
             (200, [(b"content-type", b"application/json")], [original_body]),
         ]
         output = await self.request(
             front=front, method="GET", path=b"/enumerations/issue_priorities.json",
-            query=b"", chunks=[b""],
+            query=b"", chunks=[b""], headers=self.issue_priorities_json_request_headers(),
         )
         self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
         self.assertEqual(2, len(self.backend.requests))
-        self.assertNotIn(ISSUE_PRIORITIES_PREFLIGHT_HEADER, [
+        self.assertNotIn(ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER, [
             name for name, _ in self.backend.requests[-1]["headers"]
         ])
         self.assertEqual(0, front.issue_priorities_owned_responses)
 
     async def test_issue_priorities_owner_rejects_ineligible_request_and_bad_token(self):
         _, original_body, _, front = self.prepare_issue_priorities_owner()
-        for headers, query, chunks in (
-            ([(b"host", b"redmine.example.test"), (b"range", b"bytes=0-1")], b"", [b""]),
-            ([(b"host", b"redmine.example.test")], b"key=invalid", [b""]),
-            ([(b"host", b"redmine.example.test")], b"", [b"body"]),
+        for extra, query, chunks in (
+            ([(b"range", b"bytes=0-1")], b"", [b""]),
+            ([(b"x-redmine-api-key", b"synthetic-key")], b"", [b""]),
+            ([(b"cookie", b"synthetic=x")], b"", [b""]),
+            ([(ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER, b"forged")], b"", [b""]),
+            ([(ISSUE_PRIORITIES_PREFLIGHT_HEADER, b"forged")], b"", [b""]),
+            ([(b"x-redmine-python-future-owner-preflight", b"forged")], b"", [b""]),
+            ([(b"x-forwarded-for", b"192.0.2.1")], b"", [b""]),
+            ([(b"accept-encoding", b"gzip")], b"", [b""]),
+            ([], b"key=invalid", [b""]),
+            ([], b"", [b"body"]),
         ):
             output = await self.request(
                 front=front, method="GET", path=b"/enumerations/issue_priorities.json",
-                query=query, chunks=chunks, headers=headers,
+                query=query, chunks=chunks,
+                headers=self.issue_priorities_json_request_headers(extra),
             )
             self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-            self.assertNotIn(ISSUE_PRIORITIES_PREFLIGHT_HEADER, [
+            self.assertNotIn(ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER, [
                 name for name, _ in self.backend.requests[-1]["headers"]
             ])
         with self.assertRaisesRegex(ValueError, "owner configuration"):
@@ -2635,6 +2684,78 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 issue_priorities_owner_mode=True,
                 issue_priorities_owner_token=b"short",
             )
+
+    def test_issue_priorities_owner_rejects_malformed_approval_framing(self):
+        _, _, _, front = self.prepare_issue_priorities_owner()
+        approval = self.issue_priorities_json_approval_headers()
+        for altered, body in (
+            (approval + [(ISSUE_PRIORITIES_JSON_COUNT_HEADER, b"1")], b""),
+            (approval + [(ISSUE_PRIORITIES_JSON_PREFIX + b"extra", b"x")], b""),
+            (approval + [(ISSUE_PRIORITIES_PREFLIGHT_HEADER, b"approved")], b""),
+            (approval + [(b"x-redmine-python-future-owner-preflight", b"approved")], b""),
+            (approval + [(b"content-encoding", b"gzip")], b""),
+            (approval + [(b"transfer-encoding", b"chunked")], b""),
+            (approval + [(b"content-range", b"bytes 0-0/1")], b""),
+            (approval + [(b"etag", b'"forged"')], b""),
+            (approval + [(b"set-cookie", b"session=x")], b""),
+            (approval + [(b"last-modified", b"now")], b""),
+            (approval + [(b"content-length", b"1")], b""),
+            (approval + [(b"cache-control", b"public")], b""),
+            (approval, b"unexpected"),
+        ):
+            with self.subTest(altered=altered, body=body):
+                self.assertIsNone(front._issue_priorities_json_approval(204, altered, body))
+
+    async def test_issue_priorities_owner_retries_ordinary_rails_on_changed_approval(self):
+        _, original_body, _, front = self.prepare_issue_priorities_owner()
+        second = [
+            (name, b"0" * 64 if name == ISSUE_PRIORITIES_JSON_DIGEST_HEADER else value)
+            for name, value in self.issue_priorities_json_approval_headers()
+        ]
+        self.backend.scripted_responses = [
+            (204, self.issue_priorities_json_approval_headers(), [b""]),
+            (204, second, [b""]),
+            (200, [(b"content-type", b"application/json")], [original_body]),
+        ]
+        with patch(
+            "python_front_controller.issue_priorities_json_with_oracle",
+            wraps=issue_priorities_json_with_oracle,
+        ) as shadow:
+            output = await self.request(
+                front=front, method="GET", path=b"/enumerations/issue_priorities.json",
+                query=b"", chunks=[b""],
+                headers=self.issue_priorities_json_request_headers(),
+            )
+            shadow.assert_not_called()
+        self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(3, len(self.backend.requests))
+        self.assertEqual(0, front.issue_priorities_owned_responses)
+        self.assertEqual(0, front.issue_priorities_promotions)
+
+    async def test_issue_priorities_owner_retries_on_unrelated_private_fields(self):
+        _, original_body, _, front = self.prepare_issue_priorities_owner()
+        for extra in (
+            (ISSUE_PRIORITIES_PREFLIGHT_HEADER, b"approved"),
+            (b"x-redmine-python-tracker-json-digest", b"0" * 64),
+            (b"x-redmine-python-future-owner-preflight", b"approved"),
+        ):
+            with self.subTest(extra=extra):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [
+                    (204, self.issue_priorities_json_approval_headers() + [extra], [b""]),
+                    (200, [(b"content-type", b"application/json"), extra], [original_body]),
+                ]
+                output = await self.request(
+                    front=front, method="GET", path=b"/enumerations/issue_priorities.json",
+                    query=b"", chunks=[b""],
+                    headers=self.issue_priorities_json_request_headers(),
+                )
+                self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
+                self.assertFalse(any(
+                    name.startswith(b"x-redmine-python-") for name, _ in output[0]["headers"]
+                ))
+                self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(0, front.issue_priorities_owned_responses)
 
     def prepare_time_entry_activities_route(self):
         database_path = Path(self.directory.name) / "activities.sqlite3"
@@ -2870,17 +2991,19 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 time_entry_activities_owner_mode=True,
                 time_entry_activities_owner_token=token,
             )
-        with self.assertRaisesRegex(ValueError, "tokens must differ"):
-            PythonFrontController(
-                puma_socket=self.socket_path,
-                public_host="redmine.example.test",
-                issue_priorities_database=database_path,
-                issue_priorities_owner_mode=True,
-                issue_priorities_owner_token=token,
-                time_entry_activities_database=database_path,
-                time_entry_activities_owner_mode=True,
-                time_entry_activities_owner_token=token,
-            )
+        self.addCleanup(time.tzset)
+        with patch.dict(os.environ, {"TZ": "UTC"}):
+            with self.assertRaisesRegex(ValueError, "tokens must differ"):
+                PythonFrontController(
+                    puma_socket=self.socket_path,
+                    public_host="redmine.example.test",
+                    issue_priorities_database=database_path,
+                    issue_priorities_owner_mode=True,
+                    issue_priorities_owner_token=token,
+                    time_entry_activities_database=database_path,
+                    time_entry_activities_owner_mode=True,
+                    time_entry_activities_owner_token=token,
+                )
 
     def prepare_document_categories_route(self):
         database_path = Path(self.directory.name) / "categories.sqlite3"
@@ -3116,17 +3239,19 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 document_categories_owner_mode=True,
                 document_categories_owner_token=token,
             )
-        with self.assertRaisesRegex(ValueError, "tokens must differ"):
-            PythonFrontController(
-                puma_socket=self.socket_path,
-                public_host="redmine.example.test",
-                issue_priorities_database=database_path,
-                issue_priorities_owner_mode=True,
-                issue_priorities_owner_token=token,
-                document_categories_database=database_path,
-                document_categories_owner_mode=True,
-                document_categories_owner_token=token,
-            )
+        self.addCleanup(time.tzset)
+        with patch.dict(os.environ, {"TZ": "UTC"}):
+            with self.assertRaisesRegex(ValueError, "tokens must differ"):
+                PythonFrontController(
+                    puma_socket=self.socket_path,
+                    public_host="redmine.example.test",
+                    issue_priorities_database=database_path,
+                    issue_priorities_owner_mode=True,
+                    issue_priorities_owner_token=token,
+                    document_categories_database=database_path,
+                    document_categories_owner_mode=True,
+                    document_categories_owner_token=token,
+                )
 
     def prepare_issue_categories_owner(self):
         database_path = Path(self.directory.name) / "issue-categories.sqlite3"
