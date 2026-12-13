@@ -94,7 +94,9 @@ Focused Python tests cover the bound snapshot, settings/principal/custom-field/d
 
 ## Step 4: Verification
 
-Pending implementation.
+Local verification on the Step 3 runtime source at `e5c1930f61b9206319ab0e04e55e79100bd629a5` passed Python discovery (757 tests), the priority Rails integration suite (10 tests, 70 assertions), sibling time-entry and document-category integration (9 tests, 39 assertions), Ruby syntax, Python compilation, focused RuboCop (three files), and `git diff --check`. The controller SHA-256 is `23eb6e64bf9c1c091e98b60c0d8bd5f4a27791dddb3f4823032563de712d7ebc`, matching the source guard; an independent check verified all 21 `SOURCE_SHA256` entries against the current repository files. Two further front tests explicitly check malformed second approvals and an unmarked second Rails response; both pass. The full discovery result predates those test-only additions; runtime source has not changed.
+
+Per-file Gitleaks inspection found no detections in eight changed files. The new source guard produced two `generic-api-key` detections at `lib/redmine/issue_priorities_json_owner_guard.rb:24` and `:30`. The redacted report and source inspection identify both as literal 64-hex SHA-256 source pins in `SOURCE_SHA256`, not credentials. Record these as reviewed false positives; do not report changed-file Gitleaks as a clean zero. The repository tracks neither `docs/` nor `CLAUDE.md`, and both paths remain ignored. An independent exact-runtime-head Puma/TLS live probe, final security scan, hosted CI, and Step 5 review remain pending.
 
 ## Step 5: Code review
 
