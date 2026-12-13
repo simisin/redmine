@@ -167,6 +167,49 @@ class Redmine::ApiTest::PythonTimeEntryIndexCertificationTest < Redmine::ApiTest
     end
   end
 
+  test 'the front forwarded envelope can certify but extra forwarded headers stay on Rails' do
+    require_sqlite_certification
+    with_certification_settings do
+      TimeEntry.delete_all
+      TimeEntryCustomField.delete_all
+      headers = {
+        CERTIFY_HEADER => CERTIFY_TOKEN,
+        'Host' => 'redmine.example.test:39473',
+        'X-Forwarded-For' => '203.0.113.9',
+        'X-Forwarded-Host' => 'redmine.example.test:39473',
+        'X-Forwarded-Port' => '39473',
+        'X-Forwarded-Proto' => 'https'
+      }
+      get '/time_entries.json', headers: headers
+      assert_response :no_content
+      assert_equal 'approved', response.headers[CERTIFY_HEADER]
+
+      get '/time_entries.json', headers: headers.merge('X-Forwarded-Prefix' => '/synthetic')
+      assert_response :ok
+      assert_nil response.headers[CERTIFY_HEADER]
+
+      get '/time_entries.json', headers: headers.merge('Authorization' => 'Bearer synthetic')
+      assert_not_equal 'approved', response.headers[CERTIFY_HEADER]
+    end
+  end
+
+  test 'real non SQLite adapters keep marked time entries on Rails' do
+    skip 'SQLite certification is tested separately' if ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+
+    with_settings(rest_api_enabled: '1', login_required: '0', user_format: 'firstname_lastname') do
+      get '/time_entries.json'
+      assert_response :ok
+      get '/time_entries.json'
+      assert_response :ok
+      expected = response_fingerprint
+
+      get '/time_entries.json', headers: {CERTIFY_HEADER => CERTIFY_TOKEN}
+      assert_response :ok
+      assert_equal expected, response_fingerprint
+      assert_nil response.headers[CERTIFY_HEADER]
+    end
+  end
+
   test 'duplicate time tracking module prevents an unverifiable approval' do
     require_sqlite_certification
     with_certification_settings do
