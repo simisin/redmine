@@ -62,6 +62,7 @@ from python_document_categories_route import (
     MAX_DOCUMENT_CATEGORIES_JSON_BYTES,
     DocumentCategoriesRouteUnavailable,
     document_categories_json,
+    document_categories_approved_json,
     document_categories_json_with_oracle,
 )
 from python_groups_route import (
@@ -209,6 +210,11 @@ TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER = (
     b"x-redmine-python-time-entry-activities-preflight"
 )
 DOCUMENT_CATEGORIES_JSON_PATH = b"/enumerations/document_categories.json"
+DOCUMENT_CATEGORIES_JSON_PREFIX = b"x-redmine-python-document-categories-json-"
+DOCUMENT_CATEGORIES_JSON_PREFLIGHT_HEADER = DOCUMENT_CATEGORIES_JSON_PREFIX + b"preflight"
+DOCUMENT_CATEGORIES_JSON_ANONYMOUS_ID_HEADER = DOCUMENT_CATEGORIES_JSON_PREFIX + b"anonymous-id"
+DOCUMENT_CATEGORIES_JSON_COUNT_HEADER = DOCUMENT_CATEGORIES_JSON_PREFIX + b"count"
+DOCUMENT_CATEGORIES_JSON_DIGEST_HEADER = DOCUMENT_CATEGORIES_JSON_PREFIX + b"digest"
 DOCUMENT_CATEGORIES_PREFLIGHT_HEADER = b"x-redmine-python-document-categories-preflight"
 ISSUE_CATEGORIES_JSON_PATH = re.compile(
     rb"\A/projects/([1-9][0-9]{0,18})/issue_categories\.json\Z"
@@ -429,6 +435,10 @@ OWNER_PREFLIGHT_HEADERS = {
     ISSUE_PRIORITIES_PREFLIGHT_HEADER,
     TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER,
     DOCUMENT_CATEGORIES_PREFLIGHT_HEADER,
+    DOCUMENT_CATEGORIES_JSON_PREFLIGHT_HEADER,
+    DOCUMENT_CATEGORIES_JSON_ANONYMOUS_ID_HEADER,
+    DOCUMENT_CATEGORIES_JSON_COUNT_HEADER,
+    DOCUMENT_CATEGORIES_JSON_DIGEST_HEADER,
     ISSUE_CATEGORIES_PREFLIGHT_HEADER,
     ISSUE_CATEGORY_DETAIL_PREFLIGHT_HEADER,
     ISSUE_CATEGORY_DETAIL_CATEGORY_ID_HEADER,
@@ -1208,6 +1218,13 @@ class PythonFrontController:
             or not OWNER_TOKEN.fullmatch(document_categories_owner_token)
         ):
             raise ValueError("Document categories owner configuration is invalid")
+        if document_categories_owner_mode:
+            if os.environ.get("TZ") != "UTC":
+                raise ValueError("Document categories owner process timezone must be UTC")
+            if hasattr(time, "tzset"):
+                time.tzset()
+            if datetime.now().astimezone().utcoffset() != timedelta(0):
+                raise ValueError("Document categories owner process timezone must be UTC")
         if type(issue_categories_owner_mode) is not bool:
             raise ValueError("Issue categories owner mode is invalid")
         if issue_categories_owner_mode and (
@@ -1993,12 +2010,6 @@ class PythonFrontController:
                 "time_entry_activities", TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER,
                 time_entry_activities_owner_token, time_entry_activities_database,
                 time_entry_activities_json,
-            )
-        if document_categories_owner_mode:
-            self._owned_json_routes[DOCUMENT_CATEGORIES_JSON_PATH] = OwnedJSONRoute(
-                "document_categories", DOCUMENT_CATEGORIES_PREFLIGHT_HEADER,
-                document_categories_owner_token, document_categories_database,
-                document_categories_json,
             )
         if roles_owner_mode:
             self._owned_json_routes[ROLES_JSON_PATH] = OwnedJSONRoute(
@@ -3048,6 +3059,160 @@ class PythonFrontController:
             return await ordinary()
         return 200, headers, body, True
 
+    def _document_categories_json_candidate(
+        self, method: str, target: bytes, path: object, body: bytes,
+        more: bool, headers: list[tuple[bytes, bytes]],
+    ) -> bool:
+        if not self.document_categories_owner_mode or (
+            method != "GET" or target != DOCUMENT_CATEGORIES_JSON_PATH
+            or path != "/enumerations/document_categories.json" or body or more
+        ):
+            return False
+        if [value for name, value in headers if name == b"accept-encoding"] != [b"identity"]:
+            return False
+        return not any(
+            name in OWNER_UNSUPPORTED_REQUEST_HEADERS or name in {
+                b"authorization", b"proxy-authorization", b"cookie",
+                b"x-redmine-api-key", b"x-redmine-switch-user",
+                b"x-auth-request-user", b"x-remote-user", b"remote-user",
+                b"forwarded", b"x-real-ip", b"x-original-url",
+                b"x-rewrite-url", b"x-redmine-nometa",
+            } or name.startswith(b"x-forwarded-")
+            or name.startswith(b"x-redmine-python-")
+            for name, _ in headers
+        )
+
+    @staticmethod
+    def _document_categories_json_approval(
+        status: int, headers: list[tuple[bytes, bytes]], body: bytes,
+    ) -> tuple[int, int, str] | None:
+        private = [(name.lower(), value) for name, value in headers
+                   if name.lower().startswith(b"x-redmine-python-")]
+        expected = {
+            DOCUMENT_CATEGORIES_JSON_PREFLIGHT_HEADER,
+            DOCUMENT_CATEGORIES_JSON_ANONYMOUS_ID_HEADER,
+            DOCUMENT_CATEGORIES_JSON_COUNT_HEADER,
+            DOCUMENT_CATEGORIES_JSON_DIGEST_HEADER,
+        }
+        if (
+            status != 204 or body or len(private) != 4
+            or {name for name, _ in private} != expected
+            or [value for name, value in headers if name.lower() == b"cache-control"]
+            != [b"private, no-store"]
+            or [value for name, value in headers if name.lower() == b"content-length"]
+            not in ([], [b"0"])
+            or any(name.lower() in {
+                b"etag", b"last-modified", b"expires", b"set-cookie",
+                b"transfer-encoding", b"content-encoding", b"content-range",
+            } for name, _ in headers)
+        ):
+            return None
+        values = dict(private)
+        anonymous = values[DOCUMENT_CATEGORIES_JSON_ANONYMOUS_ID_HEADER]
+        count = values[DOCUMENT_CATEGORIES_JSON_COUNT_HEADER]
+        digest = values[DOCUMENT_CATEGORIES_JSON_DIGEST_HEADER]
+        if (
+            values[DOCUMENT_CATEGORIES_JSON_PREFLIGHT_HEADER] != b"approved"
+            or OWNER_APPROVED_ID.fullmatch(anonymous) is None
+            or int(anonymous) > 2**63 - 1
+            or re.fullmatch(rb"(0|[1-9][0-9]{0,2})", count) is None
+            or int(count) > 256
+            or OWNER_APPROVED_DIGEST.fullmatch(digest) is None
+        ):
+            return None
+        return int(anonymous), int(count), digest.decode("ascii")
+
+    def _document_categories_json_headers(
+        self, headers: list[tuple[bytes, bytes]], body: bytes,
+    ) -> list[tuple[bytes, bytes]] | None:
+        if len(body) > self.limits.response_bytes:
+            return None
+        result = [
+            (name, value) for name, value in headers
+            if name not in OWNER_REPLACED_HEADERS
+            and not name.startswith(b"x-redmine-python-")
+        ]
+        etag = hashlib.sha256(body).hexdigest()[:32].encode("ascii")
+        result.extend((
+            (b"content-type", b"application/json; charset=utf-8"),
+            (b"content-length", str(len(body)).encode("ascii")),
+            (b"cache-control", b"max-age=0, private, must-revalidate"),
+            (b"etag", b'W/"' + etag + b'"'),
+        ))
+        if len(result) > self.limits.header_count or sum(
+            len(name) + len(value) for name, value in result
+        ) > self.limits.header_total_bytes:
+            return None
+        return result
+
+    async def _document_categories_json_reply(
+        self, client: httpx.AsyncClient, url: httpx.URL,
+        forwarded: list[tuple[bytes, bytes]], deadline: float,
+    ) -> tuple[int, list[tuple[bytes, bytes]], bytes, bool]:
+        async def fetch(private: bool):
+            headers = forwarded + (
+                [(DOCUMENT_CATEGORIES_JSON_PREFLIGHT_HEADER, self.document_categories_owner_token)]
+                if private else []
+            )
+            response = await client.send(httpx.Request("GET", url, headers=headers), stream=True)
+            try:
+                raw = response.headers.raw
+                public = self._response_headers(raw)
+                length = next((value for name, value in public if name == b"content-length"), None)
+                if length is not None and (not length.isdigit() or int(length) > self.limits.response_bytes):
+                    raise ProxyUpstreamError
+                chunks = []
+                size = 0
+                async for chunk in response.aiter_raw(chunk_size=16 * 1024):
+                    size += len(chunk)
+                    if size > self.limits.response_bytes:
+                        raise ProxyUpstreamError
+                    chunks.append(chunk)
+                return response.status_code, raw, public, b"".join(chunks)
+            finally:
+                await response.aclose()
+
+        async def ordinary():
+            status, _, headers, body = await fetch(False)
+            return status, headers, body, False
+
+        try:
+            first_status, first_raw, first_headers, first_body = await fetch(True)
+        except ProxyUpstreamError:
+            return await ordinary()
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in first_raw):
+            return first_status, first_headers, first_body, False
+        first = self._document_categories_json_approval(first_status, first_raw, first_body)
+        if first is None:
+            return await ordinary()
+        read_budget = min(
+            SCALAR_READ_SECONDS,
+            deadline - asyncio.get_running_loop().time() - SCALAR_SEND_RESERVE_SECONDS,
+        )
+        if read_budget < SCALAR_MIN_READ_SECONDS:
+            return await ordinary()
+        try:
+            body = await asyncio.wait_for(
+                asyncio.to_thread(
+                    document_categories_approved_json, self.document_categories_database,
+                    expected_anonymous_id=first[0], expected_count=first[1],
+                    expected_digest=first[2],
+                ), timeout=read_budget,
+            )
+        except (DocumentCategoriesRouteUnavailable, TimeoutError):
+            return await ordinary()
+        try:
+            second_status, second_raw, second_headers, second_body = await fetch(True)
+        except ProxyUpstreamError:
+            return await ordinary()
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in second_raw):
+            return second_status, second_headers, second_body, False
+        second = self._document_categories_json_approval(second_status, second_raw, second_body)
+        headers = self._document_categories_json_headers(second_headers, body) if second == first else None
+        if headers is None:
+            return await ordinary()
+        return 200, headers, body, True
+
     def _owned_json_request(
         self,
         method: str,
@@ -3853,6 +4018,9 @@ class PythonFrontController:
             issue_priorities_json_candidate = self._issue_priorities_json_candidate(
                 method, target, scope.get("path"), first_chunk, more, headers,
             )
+            document_categories_json_candidate = self._document_categories_json_candidate(
+                method, target, scope.get("path"), first_chunk, more, headers,
+            )
             xml_owner_candidate = self._issue_status_xml_candidate(
                 method, target, scope.get("path"), first_chunk, more, headers,
             )
@@ -3945,6 +4113,21 @@ class PythonFrontController:
                         await send({"type": "http.response.body", "body": priority_body})
                         if priority_owned:
                             self.issue_priorities_owned_responses += 1
+                        return
+                    if document_categories_json_candidate:
+                        category_status, category_headers, category_body, category_owned = (
+                            await self._document_categories_json_reply(
+                                client, url, forwarded, response_deadline,
+                            )
+                        )
+                        await send({
+                            "type": "http.response.start", "status": category_status,
+                            "headers": category_headers,
+                        })
+                        started = True
+                        await send({"type": "http.response.body", "body": category_body})
+                        if category_owned:
+                            self.document_categories_owned_responses += 1
                         return
                     if xml_owner_candidate:
                         xml_status, xml_headers, xml_body, xml_owned = (
@@ -5595,6 +5778,7 @@ class PythonFrontController:
         if (
             candidate is None
             and self.document_categories_database is not None
+            and not self.document_categories_owner_mode
             and target == DOCUMENT_CATEGORIES_JSON_PATH
         ):
             candidate = JSONCandidate(

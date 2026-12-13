@@ -9,7 +9,7 @@ require 'redmine/views/builders'
 
 module Redmine
   module IssuePrioritiesJsonOwnerGuard
-    CONTROLLER_SHA256 = '23eb6e64bf9c1c091e98b60c0d8bd5f4a27791dddb3f4823032563de712d7ebc'
+    CONTROLLER_SHA256 = 'ba7b5e2ed3db022d2a1edaa0d5db08055f702d3ed317aa8ad7e4106bf64d1d27'
     SOURCE_SHA256 = {
       'app/controllers/application_controller.rb' => 'fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7',
       'app/models/enumeration.rb' => '26138dc52c40e76fe1852e91c30a654790bd2b95238b01fe8e2cd3ce6390b6ce',
@@ -42,6 +42,7 @@ module Redmine
     ACTIVE_RECORD_QUERYING_SHA256 = '1b04b14115fd59910be8bd3ac817535eb232dcb75c64b649591c49f089d1a604'
     REQUEST_FORGERY_SHA256 = '01af4e9a30bc81f78ead041c27f8571c9f01a68f94d6c9450abd2e594209d051'
     EXPECTED_CALLBACKS = [
+      [:around, :track_python_document_categories_json_sql],
       [:around, :track_python_issue_priorities_json_sql],
       [:before, :guard_wiki_extensions_emoticon],
       [:around, :track_python_users_detail_sql],
