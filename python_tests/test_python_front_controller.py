@@ -76,6 +76,17 @@ from python_front_controller import (
     FILES_INDEX_PREFIX,
     FILES_INDEX_PREFLIGHT_HEADER,
     FilesIndexShadowUnavailable,
+    NEWS_GLOBAL_INDEX_JSON_PATH,
+    NEWS_GLOBAL_INDEX_HEADER_PREFIX,
+    NEWS_GLOBAL_INDEX_PREFLIGHT_HEADER,
+    NEWS_GLOBAL_INDEX_IDS_HEADER,
+    NEWS_GLOBAL_INDEX_COUNT_HEADER,
+    NEWS_GLOBAL_INDEX_PROJECT_ID_HEADER,
+    NEWS_GLOBAL_INDEX_ANONYMOUS_ID_HEADER,
+    NEWS_GLOBAL_INDEX_GROUP_ID_HEADER,
+    NEWS_GLOBAL_INDEX_ROLE_ID_HEADER,
+    NEWS_GLOBAL_INDEX_ROLE_DIGEST_HEADER,
+    NEWS_GLOBAL_INDEX_DIGEST_HEADER,
     WIKI_INDEX_PREFLIGHT_HEADER,
     WIKI_INDEX_PROJECT_ID_HEADER,
     WIKI_INDEX_WIKI_ID_HEADER,
@@ -184,6 +195,7 @@ from python_issue_relations_route import issue_relation_detail_json, issue_relat
 from python_issue_route import issue_json_with_oracle, issue_scalars
 from python_issue_detail_route import IssueDetailRouteUnavailable
 from python_issue_index_shadow import IssueIndexShadowUnavailable
+from python_news_global_index_shadow import NewsGlobalIndexShadowUnavailable
 from python_time_entry_index_shadow import TimeEntryIndexShadowUnavailable
 from python_issue_priorities_route import issue_priorities_json, issue_priorities_json_with_oracle
 from python_time_entry_activities_route import (
@@ -5853,6 +5865,205 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 issue_index_database=database, issue_index_owner_mode=True,
                 issue_index_owner_token=token,
             )
+
+    def prepare_news_global_index_owner(self):
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        database = Path(self.directory.name) / "news-global-index.sqlite3"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+        token = b"synthetic-news-global-index-owner-token-for-tests"
+        with patch("python_front_controller.news_global_index_certified_json") as render:
+            front = PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                news_global_index_database=database,
+                news_global_index_owner_mode=True,
+                news_global_index_owner_token=token,
+            )
+        return database, token, front, render
+
+    @staticmethod
+    def news_global_index_approval(ids):
+        return [
+            (b"cache-control", b"private, no-store"),
+            (NEWS_GLOBAL_INDEX_PREFLIGHT_HEADER, b"approved"),
+            (NEWS_GLOBAL_INDEX_IDS_HEADER, b",".join(str(value).encode() for value in ids)),
+            (NEWS_GLOBAL_INDEX_COUNT_HEADER, str(len(ids)).encode()),
+            (NEWS_GLOBAL_INDEX_PROJECT_ID_HEADER, b"1" if ids else b"0"),
+            (NEWS_GLOBAL_INDEX_ANONYMOUS_ID_HEADER, b"3"),
+            (NEWS_GLOBAL_INDEX_GROUP_ID_HEADER, b"5"),
+            (NEWS_GLOBAL_INDEX_ROLE_ID_HEADER, b"4"),
+            (NEWS_GLOBAL_INDEX_ROLE_DIGEST_HEADER, b"b" * 64),
+            (NEWS_GLOBAL_INDEX_DIGEST_HEADER, b"a" * 64),
+        ]
+
+    async def test_news_global_index_owner_requires_two_identical_preflights(self):
+        database, token, front, render = self.prepare_news_global_index_owner()
+        for ids in ((), (7,), tuple(range(25, 0, -1))):
+            with self.subTest(count=len(ids)):
+                body = json.dumps({"news": [{"id": value} for value in ids]}, separators=(",", ":")).encode()
+                approval = self.news_global_index_approval(ids)
+                render.return_value = body
+                render.reset_mock()
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [
+                    (204, [*approval, (b"content-security-policy", b"default-src 'none'")], [b""]),
+                    (204, [*approval, (b"content-security-policy", b"default-src 'self'")], [b""]),
+                ]
+                output = await self.request(
+                    front=front, method="GET", path=NEWS_GLOBAL_INDEX_JSON_PATH,
+                    query=b"", chunks=[b""],
+                )
+                self.assertEqual(200, output[0]["status"])
+                self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+                self.assertEqual(2, len(self.backend.requests))
+                for request in self.backend.requests:
+                    self.assertIn((NEWS_GLOBAL_INDEX_PREFLIGHT_HEADER, token), request["headers"])
+                render.assert_called_once_with(
+                    database, expected_ids=ids, expected_count=len(ids),
+                    expected_project_id=1 if ids else 0,
+                    expected_anonymous_id=3, expected_group_id=5,
+                    expected_role_id=4, expected_role_digest="b" * 64,
+                    expected_digest="a" * 64,
+                )
+                headers = output[0]["headers"]
+                expected_etag = b'W/"' + hashlib.sha256(body).hexdigest()[:32].encode() + b'"'
+                self.assertIn((b"etag", expected_etag), headers)
+                self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"), headers)
+                self.assertIn((b"content-security-policy", b"default-src 'self'"), headers)
+                self.assertNotIn((b"content-security-policy", b"default-src 'none'"), headers)
+                self.assertFalse(any(name.startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX) for name, _ in headers))
+        self.assertEqual(3, front.news_global_index_owned_responses)
+
+    async def test_news_global_index_owner_falls_back_on_drift_and_plugin_response(self):
+        _, token, front, render = self.prepare_news_global_index_owner()
+        approval = self.news_global_index_approval((7,))
+        rails_body = b'{"news":[{"id":7,"title":"Plugin"}]}'
+        fallback = (200, [(b"content-type", b"application/json"),
+                          (b"set-cookie", b"plugin=1; Secure")], [rails_body])
+        for second in (
+            (204, [(name, b"c" * 64 if name == NEWS_GLOBAL_INDEX_DIGEST_HEADER else value)
+                   for name, value in approval], [b""]),
+            (204, [*approval, (NEWS_GLOBAL_INDEX_DIGEST_HEADER, b"a" * 64)], [b""]),
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(204, approval, [b""]), second, fallback]
+            output = await self.request(front=front, method="GET", path=NEWS_GLOBAL_INDEX_JSON_PATH,
+                                        query=b"", chunks=[b""])
+            self.assertEqual(3, len(self.backend.requests))
+            self.assertEqual(rails_body, b"".join(item.get("body", b"") for item in output[1:]))
+            self.assertNotIn(NEWS_GLOBAL_INDEX_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[-1]["headers"]])
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [(204, approval, [b""]), fallback]
+        with patch.object(front, "_json_candidate", side_effect=AssertionError("fallback was promoted")):
+            output = await self.request(front=front, method="GET", path=NEWS_GLOBAL_INDEX_JSON_PATH,
+                                        query=b"", chunks=[b""])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(rails_body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertIn((b"set-cookie", b"plugin=1; Secure"), output[0]["headers"])
+        self.assertIn((NEWS_GLOBAL_INDEX_PREFLIGHT_HEADER, token), self.backend.requests[-1]["headers"])
+        self.assertEqual(0, front.news_global_index_owned_responses)
+        self.assertEqual(3, render.call_count)
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [fallback]
+        with patch.object(front, "_json_candidate", side_effect=AssertionError("fallback was promoted")):
+            output = await self.request(front=front, method="GET", path=NEWS_GLOBAL_INDEX_JSON_PATH,
+                                        query=b"", chunks=[b""])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertEqual(rails_body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertIn((b"set-cookie", b"plugin=1; Secure"), output[0]["headers"])
+        self.assertEqual(3, render.call_count)
+
+    async def test_news_global_index_owner_rejects_client_prefix_and_bad_approval(self):
+        database, _, front, render = self.prepare_news_global_index_owner()
+        rails_body = b'{"news":[]}'
+        fallback = (200, [(b"content-type", b"application/json"),
+                          (NEWS_GLOBAL_INDEX_HEADER_PREFIX + b"unknown", b"secret")], [rails_body])
+        cases = (
+            (NEWS_GLOBAL_INDEX_JSON_PATH, b"", [(NEWS_GLOBAL_INDEX_HEADER_PREFIX + b"unknown", b"forged")]),
+            (NEWS_GLOBAL_INDEX_JSON_PATH, b"", [(NEWS_GLOBAL_INDEX_IDS_HEADER, b"7")]),
+            (NEWS_GLOBAL_INDEX_JSON_PATH, b"limit=1", []),
+            (NEWS_GLOBAL_INDEX_JSON_PATH, b"", [(b"authorization", b"Bearer synthetic")]),
+            (NEWS_GLOBAL_INDEX_JSON_PATH, b"", [(b"x-forwarded-for", b"203.0.113.1")]),
+            (b"/projects/1/news.json", b"", []),
+        )
+        for path, query, extra in cases:
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [fallback]
+            output = await self.request(front=front, method="GET", path=path,
+                                        query=query, chunks=[b""],
+                                        headers=[(b"host", b"redmine.example.test"), *extra])
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertEqual(rails_body, b"".join(item.get("body", b"") for item in output[1:]))
+            self.assertFalse(any(name.startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
+                                 for name, _ in self.backend.requests[0]["headers"]))
+            self.assertFalse(any(name.startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
+                                 for name, _ in output[0]["headers"]))
+        for changed in (
+            [*self.news_global_index_approval((7,)),
+             (NEWS_GLOBAL_INDEX_HEADER_PREFIX + b"unknown", b"unexpected")],
+            [*self.news_global_index_approval((7,)),
+             (NEWS_GLOBAL_INDEX_IDS_HEADER, b"7")],
+            [(name, b"26" if name == NEWS_GLOBAL_INDEX_COUNT_HEADER else value)
+             for name, value in self.news_global_index_approval((7,))],
+            [(name, b"7,7" if name == NEWS_GLOBAL_INDEX_IDS_HEADER else value)
+             for name, value in self.news_global_index_approval((7,))],
+            [(name, b"6" if name == NEWS_GLOBAL_INDEX_ROLE_ID_HEADER else value)
+             for name, value in self.news_global_index_approval((7,))],
+            [(name, b"private" if name == b"cache-control" else value)
+             for name, value in self.news_global_index_approval((7,))],
+            [*self.news_global_index_approval((7,)), (b"content-length", b"1")],
+            [*self.news_global_index_approval((7,)), (b"set-cookie", b"unexpected=1")],
+            [*self.news_global_index_approval((7,)), (b"etag", b'W/"unexpected"')],
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(204, changed, [b""]), fallback]
+            output = await self.request(front=front, method="GET", path=NEWS_GLOBAL_INDEX_JSON_PATH,
+                                        query=b"", chunks=[b""])
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(rails_body, b"".join(item.get("body", b"") for item in output[1:]))
+        render.side_effect = NewsGlobalIndexShadowUnavailable("changed snapshot")
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [(204, self.news_global_index_approval((7,)), [b""]), fallback]
+        output = await self.request(front=front, method="GET", path=NEWS_GLOBAL_INDEX_JSON_PATH,
+                                    query=b"", chunks=[b""])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(rails_body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(0, front.news_global_index_owned_responses)
+        rolled_back = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            news_global_index_database=database, news_global_index_owner_mode=False,
+        )
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [fallback]
+        await self.request(front=rolled_back, method="GET", path=NEWS_GLOBAL_INDEX_JSON_PATH,
+                           query=b"", chunks=[b""])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertNotIn(NEWS_GLOBAL_INDEX_PREFLIGHT_HEADER,
+                         [name for name, _ in self.backend.requests[0]["headers"]])
+        combined = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            news_global_index_database=database, news_global_index_owner_mode=True,
+            news_global_index_owner_token=b"distinct-global-news-token-for-tests-123",
+            news_index_database=database, news_index_owner_mode=True,
+            news_index_owner_token=b"distinct-project-news-token-for-tests-123",
+        )
+        headers = [(b"host", b"redmine.example.test")]
+        self.assertEqual("news_global_index", combined._owned_json_request(
+            "GET", NEWS_GLOBAL_INDEX_JSON_PATH, b"", False, headers).kind)
+        self.assertEqual("news_index", combined._owned_json_request(
+            "GET", b"/projects/1/news.json", b"", False, headers).kind)
 
     def prepare_time_entry_index_owner(self):
         old_tz = os.environ.get("TZ")

@@ -45,6 +45,7 @@ from python_issue_detail_route import IssueDetailRouteUnavailable, issue_detail_
 from python_issue_index_shadow import IssueIndexShadowUnavailable, issue_index_certified_json
 from python_time_entry_index_shadow import TimeEntryIndexShadowUnavailable, time_entry_index_certified_json
 from python_files_index_shadow import FilesIndexShadowUnavailable, files_index_certified_json
+from python_news_global_index_shadow import NewsGlobalIndexShadowUnavailable, news_global_index_certified_json
 from python_issue_priorities_route import (
     MAX_ISSUE_PRIORITIES_JSON_BYTES,
     IssuePrioritiesRouteUnavailable,
@@ -247,6 +248,17 @@ FILES_INDEX_APPROVAL_FIELDS = (
     b"preflight", b"ids", b"count", b"project-id", b"anonymous-id",
     b"role-id", b"origin", b"digest",
 )
+NEWS_GLOBAL_INDEX_JSON_PATH = b"/news.json"
+NEWS_GLOBAL_INDEX_HEADER_PREFIX = b"x-redmine-python-news-global-index-"
+NEWS_GLOBAL_INDEX_PREFLIGHT_HEADER = NEWS_GLOBAL_INDEX_HEADER_PREFIX + b"preflight"
+NEWS_GLOBAL_INDEX_IDS_HEADER = NEWS_GLOBAL_INDEX_HEADER_PREFIX + b"ids"
+NEWS_GLOBAL_INDEX_COUNT_HEADER = NEWS_GLOBAL_INDEX_HEADER_PREFIX + b"count"
+NEWS_GLOBAL_INDEX_PROJECT_ID_HEADER = NEWS_GLOBAL_INDEX_HEADER_PREFIX + b"project-id"
+NEWS_GLOBAL_INDEX_ANONYMOUS_ID_HEADER = NEWS_GLOBAL_INDEX_HEADER_PREFIX + b"anonymous-id"
+NEWS_GLOBAL_INDEX_GROUP_ID_HEADER = NEWS_GLOBAL_INDEX_HEADER_PREFIX + b"group-id"
+NEWS_GLOBAL_INDEX_ROLE_ID_HEADER = NEWS_GLOBAL_INDEX_HEADER_PREFIX + b"role-id"
+NEWS_GLOBAL_INDEX_ROLE_DIGEST_HEADER = NEWS_GLOBAL_INDEX_HEADER_PREFIX + b"role-digest"
+NEWS_GLOBAL_INDEX_DIGEST_HEADER = NEWS_GLOBAL_INDEX_HEADER_PREFIX + b"digest"
 EMPTY_SEARCH_JSON_PATH = b"/search.json"
 EMPTY_SEARCH_PREFLIGHT_HEADER = b"x-redmine-python-empty-search-preflight"
 USERS_DETAIL_JSON_PATH = re.compile(rb"\A/users/([1-9][0-9]{0,18})\.json\Z")
@@ -412,6 +424,15 @@ OWNER_PREFLIGHT_HEADERS = {
     TIME_ENTRY_INDEX_ROLE_ID_HEADER,
     TIME_ENTRY_INDEX_DIGEST_HEADER,
     *(FILES_INDEX_PREFIX + field for field in FILES_INDEX_APPROVAL_FIELDS),
+    NEWS_GLOBAL_INDEX_PREFLIGHT_HEADER,
+    NEWS_GLOBAL_INDEX_IDS_HEADER,
+    NEWS_GLOBAL_INDEX_COUNT_HEADER,
+    NEWS_GLOBAL_INDEX_PROJECT_ID_HEADER,
+    NEWS_GLOBAL_INDEX_ANONYMOUS_ID_HEADER,
+    NEWS_GLOBAL_INDEX_GROUP_ID_HEADER,
+    NEWS_GLOBAL_INDEX_ROLE_ID_HEADER,
+    NEWS_GLOBAL_INDEX_ROLE_DIGEST_HEADER,
+    NEWS_GLOBAL_INDEX_DIGEST_HEADER,
     EMPTY_SEARCH_PREFLIGHT_HEADER,
     USERS_DETAIL_PREFLIGHT_HEADER,
     WIKI_INDEX_PREFLIGHT_HEADER,
@@ -575,6 +596,83 @@ class OwnedJSONRoute:
 
 
 @dataclass(frozen=True)
+class NewsGlobalIndexApproval:
+    ids: tuple[int, ...]
+    count: int
+    project_id: int
+    anonymous_id: int
+    group_id: int
+    role_id: int
+    role_digest: str
+    digest: str
+
+
+def _news_global_index_approval(response: httpx.Response) -> NewsGlobalIndexApproval | None:
+    if response.status_code != 204:
+        return None
+    headers = [(name.lower(), value) for name, value in response.headers.raw]
+    expected = {
+        NEWS_GLOBAL_INDEX_PREFLIGHT_HEADER, NEWS_GLOBAL_INDEX_IDS_HEADER,
+        NEWS_GLOBAL_INDEX_COUNT_HEADER, NEWS_GLOBAL_INDEX_PROJECT_ID_HEADER,
+        NEWS_GLOBAL_INDEX_ANONYMOUS_ID_HEADER, NEWS_GLOBAL_INDEX_GROUP_ID_HEADER,
+        NEWS_GLOBAL_INDEX_ROLE_ID_HEADER, NEWS_GLOBAL_INDEX_ROLE_DIGEST_HEADER,
+        NEWS_GLOBAL_INDEX_DIGEST_HEADER,
+    }
+    if any(name.startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX) and name not in expected
+           for name, _ in headers):
+        return None
+
+    def one(name: bytes) -> bytes | None:
+        values = [value for header, value in headers if header == name]
+        return values[0] if len(values) == 1 else None
+
+    if (
+        one(NEWS_GLOBAL_INDEX_PREFLIGHT_HEADER) != b"approved"
+        or one(b"cache-control") != b"private, no-store"
+        or [value for name, value in headers if name == b"content-length"] not in ([], [b"0"])
+        or any(name in {
+            b"etag", b"last-modified", b"expires", b"pragma", b"set-cookie",
+            b"transfer-encoding", b"content-range", b"content-encoding",
+            b"content-type", b"content-disposition", b"content-md5", b"digest",
+            b"age", b"surrogate-control", b"surrogate-key",
+        } for name, _ in headers)
+    ):
+        return None
+    ids_value = one(NEWS_GLOBAL_INDEX_IDS_HEADER)
+    count_value = one(NEWS_GLOBAL_INDEX_COUNT_HEADER)
+    project_value = one(NEWS_GLOBAL_INDEX_PROJECT_ID_HEADER)
+    id_values = [one(name) for name in (
+        NEWS_GLOBAL_INDEX_ANONYMOUS_ID_HEADER, NEWS_GLOBAL_INDEX_GROUP_ID_HEADER,
+        NEWS_GLOBAL_INDEX_ROLE_ID_HEADER,
+    )]
+    role_digest = one(NEWS_GLOBAL_INDEX_ROLE_DIGEST_HEADER)
+    digest = one(NEWS_GLOBAL_INDEX_DIGEST_HEADER)
+    if (
+        ids_value is None or len(ids_value) > 499
+        or re.fullmatch(rb"(?:[1-9][0-9]{0,18}(?:,[1-9][0-9]{0,18}){0,24})?", ids_value) is None
+        or count_value is None or re.fullmatch(rb"(?:0|[1-9]|1[0-9]|2[0-5])", count_value) is None
+        or project_value is None or re.fullmatch(rb"(?:0|[1-9][0-9]{0,18})", project_value) is None
+        or any(value is None or OWNER_APPROVED_ID.fullmatch(value) is None for value in id_values)
+        or role_digest is None or OWNER_APPROVED_DIGEST.fullmatch(role_digest) is None
+        or digest is None or OWNER_APPROVED_DIGEST.fullmatch(digest) is None
+    ):
+        return None
+    ids = tuple(int(value) for value in ids_value.split(b",") if value)
+    count = int(count_value)
+    project_id = int(project_value)
+    if (
+        count != len(ids) or len(set(ids)) != len(ids)
+        or any(value > 2**63 - 1 for value in (*ids, project_id, *(int(value) for value in id_values)))
+        or (count == 0) != (project_id == 0)
+    ):
+        return None
+    return NewsGlobalIndexApproval(
+        ids, count, project_id, *(int(value) for value in id_values),
+        role_digest.decode("ascii"), digest.decode("ascii"),
+    )
+
+
+@dataclass(frozen=True)
 class ProxyLimits:
     header_count: int = MAX_HEADERS
     header_value_bytes: int = MAX_HEADER_VALUE
@@ -660,6 +758,9 @@ class PythonFrontController:
         files_index_database: Path | None = None,
         files_index_owner_mode: bool = False,
         files_index_owner_token: bytes | None = None,
+        news_global_index_database: Path | None = None,
+        news_global_index_owner_mode: bool = False,
+        news_global_index_owner_token: bytes | None = None,
         issue_status_database: Path | None = None,
         issue_status_owner_mode: bool = False,
         issue_status_owner_token: bytes | None = None,
@@ -890,6 +991,23 @@ class PythonFrontController:
                 time.tzset()
             if datetime.now().astimezone().utcoffset() != timedelta(0):
                 raise ValueError("Files index owner process timezone must be UTC")
+        if news_global_index_database is not None and not news_global_index_database.is_absolute():
+            raise ValueError("Global News index SQLite database path must be absolute")
+        if type(news_global_index_owner_mode) is not bool:
+            raise ValueError("Global News index owner mode is invalid")
+        if news_global_index_owner_mode and (
+            news_global_index_database is None
+            or not isinstance(news_global_index_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(news_global_index_owner_token)
+        ):
+            raise ValueError("Global News index owner configuration is invalid")
+        if news_global_index_owner_mode:
+            if os.environ.get("TZ") != "UTC":
+                raise ValueError("Global News index owner process timezone must be UTC")
+            if hasattr(time, "tzset"):
+                time.tzset()
+            if datetime.now().astimezone().utcoffset() != timedelta(0):
+                raise ValueError("Global News index owner process timezone must be UTC")
         if issue_status_database is not None and not issue_status_database.is_absolute():
             raise ValueError("Issue status SQLite database path must be absolute")
         if trackers_database is not None and not trackers_database.is_absolute():
@@ -1259,6 +1377,7 @@ class PythonFrontController:
                 (issue_index_owner_mode, issue_index_owner_token),
                 (time_entry_index_owner_mode, time_entry_index_owner_token),
                 (files_index_owner_mode, files_index_owner_token),
+                (news_global_index_owner_mode, news_global_index_owner_token),
                 (wiki_index_owner_mode, wiki_index_owner_token),
                 (wiki_private_index_owner_mode, wiki_private_index_owner_token),
                 (wiki_detail_owner_mode, wiki_detail_owner_token),
@@ -1332,6 +1451,11 @@ class PythonFrontController:
                 _sqlite_file(files_index_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Files index owner database is invalid") from exc
+        if news_global_index_owner_mode:
+            try:
+                _sqlite_file(news_global_index_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Global News index owner database is invalid") from exc
         if issue_status_owner_mode:
             try:
                 _sqlite_file(issue_status_database)
@@ -1519,6 +1643,11 @@ class PythonFrontController:
         self.files_index_owner_mode = files_index_owner_mode
         self.files_index_owner_token = files_index_owner_token if files_index_owner_mode else None
         self._files_index_renderer = files_index_certified_json
+        self.news_global_index_database = news_global_index_database
+        self.news_global_index_owner_mode = news_global_index_owner_mode
+        self.news_global_index_owner_token = (
+            news_global_index_owner_token if news_global_index_owner_mode else None
+        )
         self.issue_status_database = issue_status_database
         self.issue_status_owner_mode = issue_status_owner_mode
         self.issue_status_owner_token = issue_status_owner_token if issue_status_owner_mode else None
@@ -1704,6 +1833,12 @@ class PythonFrontController:
                 time_entry_index_owner_token, time_entry_index_database,
                 time_entry_index_certified_json,
             )
+        if news_global_index_owner_mode:
+            self._owned_json_routes[NEWS_GLOBAL_INDEX_JSON_PATH] = OwnedJSONRoute(
+                "news_global_index", NEWS_GLOBAL_INDEX_PREFLIGHT_HEADER,
+                news_global_index_owner_token, news_global_index_database,
+                news_global_index_certified_json,
+            )
         if empty_search_owner_mode:
             self._owned_json_routes[EMPTY_SEARCH_JSON_PATH] = OwnedJSONRoute(
                 "empty_search", EMPTY_SEARCH_PREFLIGHT_HEADER,
@@ -1719,6 +1854,7 @@ class PythonFrontController:
         self.issue_index_owned_responses = 0
         self.time_entry_index_owned_responses = 0
         self.files_index_owned_responses = 0
+        self.news_global_index_owned_responses = 0
         self.issue_status_promotions = 0
         self.issue_status_owned_responses = 0
         self.trackers_promotions = 0
@@ -1891,6 +2027,7 @@ class PythonFrontController:
             and not name.startswith(b"x-redmine-git-host-")
             and not name.startswith(FILES_INDEX_PREFIX)
             and name not in OWNER_PREFLIGHT_HEADERS
+            and not name.startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
         ]
         port = (
             self.public_host.rsplit(b":", 1)[1] if b":" in self.public_host else b"443"
@@ -1978,7 +2115,7 @@ class PythonFrontController:
             return None
         route = self._owned_json_routes.get(target)
         if route is not None:
-            if route.kind in {"empty_search", "issue_index", "time_entry_index"} and any(
+            if route.kind in {"empty_search", "issue_index", "time_entry_index", "news_global_index"} and any(
                 name in {
                     b"authorization", b"proxy-authorization", b"x-redmine-api-key",
                     b"x-redmine-switch-user", b"cookie", b"x-redmine-nometa",
@@ -2524,10 +2661,16 @@ class PythonFrontController:
             owner_route = self._owned_json_request(
                 method, target, first_chunk, more, headers
             )
+            if owner_route is not None and owner_route.kind == "news_global_index" and any(
+                name.lower().startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
+                for name, _ in scope.get("headers", ())
+            ):
+                owner_route = None
             if owner_route is not None and owner_route.kind in {
                 "versions", "version_detail", "time_entry_detail", "membership_detail",
                 "memberships_index", "queries_index", "issue_index",
-                "time_entry_index", "files_index", "empty_search", "users_detail",
+                "time_entry_index", "files_index", "news_global_index",
+                "empty_search", "users_detail",
                 "projects_index", "custom_fields_index", "users_index", "issue_detail", "wiki_index", "wiki_private_index",
                 "wiki_detail", "wiki_revision",
             }:
@@ -2569,6 +2712,7 @@ class PythonFrontController:
                         )
                         files_approval = None
                         files_second_passthrough = False
+                        second_fallback = False
                         if owner_route is not None and response.status_code == 204:
                             if approved == [ISSUE_STATUS_PREFLIGHT_APPROVED]:
                                 rendered = None
@@ -2942,6 +3086,27 @@ class PythonFrontController:
                                         render = partial(render, approval=files_approval)
                                     else:
                                         render = None
+                                news_global_approval = None
+                                if owner_route.kind == "news_global_index":
+                                    news_global_approval = _news_global_index_approval(response)
+                                    if news_global_approval is None:
+                                        render = None
+                                    else:
+                                        render = partial(
+                                            render,
+                                            expected_ids=news_global_approval.ids,
+                                            expected_count=news_global_approval.count,
+                                            expected_project_id=news_global_approval.project_id,
+                                            expected_anonymous_id=news_global_approval.anonymous_id,
+                                            expected_group_id=news_global_approval.group_id,
+                                            expected_role_id=news_global_approval.role_id,
+                                            expected_role_digest=news_global_approval.role_digest,
+                                            expected_digest=news_global_approval.digest,
+                                        )
+                                        async for chunk in response.aiter_raw(chunk_size=1):
+                                            if chunk:
+                                                render = None
+                                                break
                                 if owner_route.kind == "users_detail":
                                     cache_headers = [
                                         value for name, value in response.headers.raw
@@ -3637,22 +3802,48 @@ class PythonFrontController:
                                         IssueIndexShadowUnavailable,
                                         TimeEntryIndexShadowUnavailable,
                                         FilesIndexShadowUnavailable,
+                                        NewsGlobalIndexShadowUnavailable,
                                         WikiIndexRouteUnavailable,
                                         WikiDetailRouteUnavailable,
                                         WikiRevisionRouteUnavailable,
                                         TimeoutError,
                                     ):
                                         pass
+                                if owner_route.kind == "news_global_index" and rendered is not None:
+                                    second = await client.send(
+                                        httpx.Request(method, url, headers=request_headers),
+                                        stream=True,
+                                    )
+                                    try:
+                                        second_headers = self._response_headers(second.headers.raw)
+                                        second_approval = _news_global_index_approval(second)
+                                        if second_approval == news_global_approval:
+                                            async for chunk in second.aiter_raw(chunk_size=1):
+                                                if chunk:
+                                                    rendered = None
+                                                    break
+                                            if rendered is not None:
+                                                response_headers = second_headers
+                                        else:
+                                            rendered = None
+                                            if second.status_code != 204:
+                                                await response.aclose()
+                                                response = second
+                                                response_headers = second_headers
+                                                second_fallback = True
+                                    finally:
+                                        if not second_fallback:
+                                            await second.aclose()
                                 owned_headers = (
                                     self._owned_json_headers(
                                         response_headers, len(rendered),
                                         etag=(
                                             b'W/"' + hashlib.sha256(rendered).hexdigest()[:32].encode("ascii") + b'"'
-                                            if owner_route.kind in {"queries_index", "issue_index", "time_entry_index", "empty_search", "users_detail", "users_index", "issue_detail", "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else None
+                                            if owner_route.kind in {"queries_index", "issue_index", "time_entry_index", "news_global_index", "empty_search", "users_detail", "users_index", "issue_detail", "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else None
                                         ),
                                         cache_control=(
                                             b"max-age=0, private, must-revalidate"
-                                            if owner_route.kind in {"issue_index", "time_entry_index", "empty_search", "users_detail", "users_index", "issue_detail", "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else b"no-store"
+                                            if owner_route.kind in {"issue_index", "time_entry_index", "news_global_index", "empty_search", "users_detail", "users_index", "issue_detail", "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else b"no-store"
                                         ),
                                     )
                                     if rendered is not None
@@ -3747,6 +3938,8 @@ class PythonFrontController:
                                         self.time_entry_index_owned_responses += 1
                                     elif owner_route.kind == "files_index":
                                         self.files_index_owned_responses += 1
+                                    elif owner_route.kind == "news_global_index":
+                                        self.news_global_index_owned_responses += 1
                                     elif owner_route.kind == "wiki_index":
                                         self.wiki_index_owned_responses += 1
                                     elif owner_route.kind == "wiki_private_index":
@@ -3772,7 +3965,7 @@ class PythonFrontController:
                                     elif owner_route.kind == "issue_relation_detail":
                                         self.issue_relation_detail_owned_responses += 1
                                     return
-                            if not files_second_passthrough:
+                            if not (files_second_passthrough or second_fallback):
                                 await response.aclose()
                                 response = await client.send(
                                     httpx.Request(method, url, headers=forwarded), stream=True
@@ -3791,13 +3984,13 @@ class PythonFrontController:
                             or int(content_length) > self.limits.response_bytes
                         ):
                             raise ProxyUpstreamError
-                        candidate = (
-                            None
-                            if owner_route is not None and owner_route.kind == "files_index"
-                            else self._json_candidate(
-                                method, target, first_chunk, more,
-                                response.status_code, response_headers,
-                            )
+                        skip_candidate = files_second_passthrough or second_fallback or (
+                            owner_route is not None
+                            and owner_route.kind in {"files_index", "news_global_index"}
+                        )
+                        candidate = None if skip_candidate else self._json_candidate(
+                            method, target, first_chunk, more,
+                            response.status_code, response_headers,
                         )
                         candidate_chunks: list[bytes] = []
                         promoted_kind = None
@@ -4075,6 +4268,7 @@ class PythonFrontController:
             if name.lower() not in excluded
             and name.lower() not in OWNER_PREFLIGHT_HEADERS
             and not name.lower().startswith(FILES_INDEX_PREFIX)
+            and not name.lower().startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
         ]
 
     async def _websocket(self, scope: dict, receive: Any, send: Any) -> None:
@@ -4332,6 +4526,10 @@ def main() -> None:
     if files_index_owner_mode not in {"0", "1"}:
         raise ValueError("Files index owner mode is invalid")
     files_index_owner_token = os.environ.get("REDMINE_PYTHON_FRONT_FILES_INDEX_OWNER_TOKEN")
+    news_global_index_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_NEWS_GLOBAL_INDEX_OWNER", "0")
+    if news_global_index_owner_mode not in {"0", "1"}:
+        raise ValueError("Global News index owner mode is invalid")
+    news_global_index_owner_token = os.environ.get("REDMINE_PYTHON_FRONT_NEWS_GLOBAL_INDEX_OWNER_TOKEN")
     trackers_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_TRACKERS_OWNER", "0")
     if trackers_owner_mode not in {"0", "1"}:
         raise ValueError("Trackers owner mode is invalid")
@@ -4611,6 +4809,17 @@ def main() -> None:
         files_index_owner_token=(
             files_index_owner_token.encode("ascii")
             if files_index_owner_mode == "1" and files_index_owner_token
+            else None
+        ),
+        news_global_index_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_NEWS_GLOBAL_INDEX_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_NEWS_GLOBAL_INDEX_SQLITE_DB")
+            else None
+        ),
+        news_global_index_owner_mode=news_global_index_owner_mode == "1",
+        news_global_index_owner_token=(
+            news_global_index_owner_token.encode("ascii")
+            if news_global_index_owner_mode == "1" and news_global_index_owner_token
             else None
         ),
         issue_database=(

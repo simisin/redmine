@@ -127,6 +127,29 @@ class Redmine::ApiTest::PythonNewsGlobalIndexCertificationTest < Redmine::ApiTes
     end
   end
 
+  test 'only the reviewed front forwarding fields can approve' do
+    require_sqlite_certification
+    with_simple_news_fixture do
+      with_certification_settings do
+        forwarded = {
+          'Host' => 'redmine.example.test:8443',
+          'X-Forwarded-For' => '203.0.113.9',
+          'X-Forwarded-Host' => 'redmine.example.test:8443',
+          'X-Forwarded-Port' => '8443',
+          'X-Forwarded-Proto' => 'https'
+        }
+        get '/news.json', headers: forwarded.merge(CERTIFY_HEADER => CERTIFY_TOKEN)
+        assert_approved_count(0)
+        assert_fallback_parity(forwarded.except('X-Forwarded-Port').merge(CERTIFY_HEADER => CERTIFY_TOKEN))
+        assert_fallback_parity(forwarded.merge('X-Forwarded-Prefix' => '/other', CERTIFY_HEADER => CERTIFY_TOKEN))
+        assert_fallback_parity(forwarded.merge('X-Forwarded-For' => '203.0.113.9, 198.51.100.1',
+                                              CERTIFY_HEADER => CERTIFY_TOKEN))
+        assert_fallback_parity(forwarded.merge('X-Forwarded-Host' => 'other.example.test',
+                                              CERTIFY_HEADER => CERTIFY_TOKEN))
+      end
+    end
+  end
+
   test 'a post-yield after or around callback prevents approval' do
     require_sqlite_certification
     with_simple_news_fixture do
@@ -234,6 +257,15 @@ class Redmine::ApiTest::PythonNewsGlobalIndexCertificationTest < Redmine::ApiTes
     get '/news.json', headers: {CERTIFY_HEADER => CERTIFY_TOKEN}
     assert_equal expected, response_fingerprint
     assert_nil response.headers[CERTIFY_HEADER]
+
+    forwarded = {
+      'Host' => 'redmine.example.test:8443',
+      'X-Forwarded-For' => '203.0.113.9',
+      'X-Forwarded-Host' => 'redmine.example.test:8443',
+      'X-Forwarded-Port' => '8443',
+      'X-Forwarded-Proto' => 'https'
+    }
+    assert_fallback_parity(forwarded.merge(CERTIFY_HEADER => CERTIFY_TOKEN))
   end
 
   test 'snapshot failure preserves existing News fixtures' do
