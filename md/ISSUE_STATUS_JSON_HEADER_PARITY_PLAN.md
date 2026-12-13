@@ -4,7 +4,7 @@
 
 ### Baseline and goal
 
-Base this slice on `d46a1f713655766856f183ed12f3c6b31012c617`, the reviewed issue-status XML owner commit. Rebase onto the merged XML owner and current public `main` before implementation. The existing JSON owner can return the same status and body as ordinary Rails, but its deliberate `Cache-Control: no-store` and absent ETag differ from the native response. A disposable Puma/TLS probe measured native `Cache-Control: max-age=0, private, must-revalidate` and a weak 32-hex-character body ETag. The current single Rails 204 preflight runs before `IssueStatus.sorted` and binds no data. Changing only the two headers would allow a Python representation that Rails has not certified to enter a private browser cache.
+This plan began on `d46a1f713655766856f183ed12f3c6b31012c617`, the reviewed issue-status XML owner commit. Implementation was rebased onto the merged XML owner on public `main` at `8e728f8960e9fb4ec036ebe8862504576c399782`. The earlier JSON owner could return the same status and body as ordinary Rails, but its deliberate `Cache-Control: no-store` and absent ETag differed from the native response. A disposable Puma/TLS probe measured native `Cache-Control: max-age=0, private, must-revalidate` and a weak 32-hex-character body ETag. The earlier single Rails 204 preflight ran before `IssueStatus.sorted` and bound no data. Changing only the two headers would have allowed a Python representation that Rails had not certified to enter a private browser cache.
 
 The goal is exact native status, body, content type, cache policy, weak ETag, and stable security-header parity for an opt-in, bounded `GET /issue_statuses.json` owner. Rails remains the authority for authentication, authorization, plugin state, callbacks, and the current ordered data. Conditional requests continue through ordinary Rails so its 304 and denial decisions remain authoritative. Any request or runtime state outside the certified owner profile receives the ordinary Rails response. Do not expand ownership to XML, writes, other databases, or unchanged Ruby plugins in this slice.
 
@@ -39,7 +39,7 @@ Verify exact Rails/Python bytes for empty and multiple statuses, order, nil and 
 
 ### Risk and delivery boundary
 
-The current one-approval JSON owner has no data binding. Browser storage is safe to enable only for a body proven to match the same authorized Rails state at the second approval. Two approvals add a request and can repeat Rails callbacks; the certified anonymous profile and no-write guard bound that cost and side-effect risk. A read-only SQLite snapshot protects internal consistency, while approval digests detect changes across the Rails/Python boundary. A native Rails response remains the fallback for every uncertainty. Implement, review to zero findings, and validate only after the XML owner lands; then submit a separate English PR and merge after its required checks. This plan branch remains local until coordination.
+The former one-approval JSON owner had no data binding. Browser storage is safe to enable only for a body proven to match the same authorized Rails state at the second approval. Two approvals add a request and can repeat Rails callbacks; the certified anonymous profile and no-write guard bound that cost and side-effect risk. A read-only SQLite snapshot protects internal consistency, while approval digests detect changes across the Rails/Python boundary. A native Rails response remains the fallback for every uncertainty. Submit a separate English PR and merge after its required checks. Production activation needs its own deployment gate.
 
 ## Step 2: Plan review
 
@@ -49,4 +49,29 @@ The current one-approval JSON owner has no data binding. Browser storage is safe
 - Iteration 2-4 found that the old single JSON marker strip is insufficient for the new count, digest, and principal fields. The plan now uses a dedicated JSON prefix and strips it on both request forwarding and response emission.
 - Iteration 2-5 reviewed the bounded snapshot, two equal data approvals, native validator policy, fallback, credentialed scope, plugin gate, source closure, and disposable probe. No remaining plan findings at that review.
 - Iteration 2-6: Independent review found a second issue-status path in `_json_candidate`: the Rails-first `issue_status_json_with_oracle` shadow can still promote a fallback after the legacy owner registration is removed. The plan now suppresses that candidate whenever JSON owner mode is enabled and tests its counter and reader call on credential, plugin, denial, and other fallback requests. The owner-off shadow retains its existing complete byte-equality gate.
-- Iteration 2-7: Rechecked both dispatch paths, owner and fallback eligibility, the owner-off shadow boundary, and XML isolation. No remaining plan findings. Step 3 waits for the XML PR to merge and for coordination.
+- Iteration 2-7: Rechecked both dispatch paths, owner and fallback eligibility, the owner-off shadow boundary, and XML isolation. No remaining plan findings. Step 3 was held until the XML PR merged and implementation was coordinated.
+
+## Step 3: Implementation
+
+After the XML owner merged as public `main` commit `8e728f8960e9fb4ec036ebe8862504576c399782`, the JSON owner was implemented on that base. The final runtime revision reviewed and probed for this slice is `a27d2526586776a8af5e5128e30441554eb583c8`. Rails now approves only a canonical anonymous request after materializing the ordered statuses, checking its plugin, callback, source, SQL-write, and serializer contract, and binding all rendered fields in a typed digest. The Python front requires two equal bodyless approvals around one query-only SQLite snapshot, emits the native private cache policy and weak ETag from the exact rendered bytes, and sends every refusal through Rails. Owner mode disables both the old single-approval dispatch and the separate Rails-first issue-status shadow promotion. The XML guard's shared-controller pin and callback inventory were refreshed.
+
+The runtime JSON guard also pins ActiveSupport, the JSON gem coder and generator, Rack ETag source and method owners, and the active Rails Rack ETag middleware configuration. It certifies empty, nil-description, empty-description, HTML-sensitive, control-character, and supplementary Unicode canaries. NUL-bearing database text is deliberately ineligible because SQLite text `substr` can truncate it before Python reads the value.
+
+## Step 4: Verification
+
+- Ruby 3.3.14 isolated Docker integration: JSON and XML owner suites, 31 runs, 130 assertions, zero failures, errors, or skips. The suite includes a positive single Rack ETag middleware with `['no-cache']` and negative changed-options and duplicate-middleware cases.
+- Full Python unit suite: 731 tests passed. It includes approval and snapshot drift, WAL, header parsing, fallback promotion suppression, and body serialization cases.
+- Full Ruby RuboCop: 1,277 files inspected, zero offenses. `git diff --check` and the shared-controller source SHA check passed.
+- A redacted Gitleaks scan of commits after `8e728f8` found zero new findings. A whole-tree scan still reported 20 inherited generic API-key matches, mainly in fixtures and existing source; this slice does not classify those historical matches as new findings.
+- An independent disposable Puma/TLS probe at `a27d252` observed owner=1 for empty and three-status JSON lists (21 and 293 bytes) and exact Rails status, body, content length, content type, cache policy, weak ETag, and stable security headers. Query, Basic auth, API key, conditional request, fake marker, NUL text, and synthetic loaded plugin cases returned native Rails with owner=0 and no private marker leakage. The XML owner retained native parity. The disposable test configuration emitted neither CSP nor HSTS on either path; deployment-specific header policy remains outside this probe. The independent probe's container, volume, worktree, database, token, TLS material, socket, logs, and listener were removed after validation.
+
+## Step 5: Code review
+
+- Review iteration 5-1 identified that version and one JSON canary did not close the ActiveSupport JSON, JSON gem generator, and Rack ETag runtime call chains. Source and method-owner pins plus empty, nil/empty-description, control-character, and supplementary Unicode canaries were added; generator and source drift tests were added.
+- Review iteration 5-2 identified missing independent Python drift negatives and second-approval mismatch coverage. Count, digest, settings, principal, row, WAL, and second-approval mismatch tests were added. Both legacy and shadow fallback promotion paths were checked.
+- Review iteration 5-3 identified the active Rack ETag middleware configuration as a separate runtime dependency. A single `['no-cache']` middleware check and positive, changed-options, and duplicate-middleware tests were added.
+- Independent review of the final runtime revision `a27d252` found zero remaining code findings. The documentation-only Step 6 record receives a final review before delivery.
+
+## Step 6: Rule update
+
+`md/MIGRATION.md` now records that a Python owner using a native weak ETag must pin both the generator and active Rack ETag middleware configuration, compare real Puma/TLS body and stable headers, and fall back to Rails on drift. `md/PYTHON_FRONT_CONTROLLER.md` records this owner's anonymous two-approval boundary, cache policy, plugin and credential fallback, and rollback switch. This rule prevents a source-compatible middleware configuration change from silently changing the native cache contract.
