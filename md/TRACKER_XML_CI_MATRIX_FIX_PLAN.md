@@ -37,3 +37,15 @@ Independent review of the scoped test-state restoration and evidence found zero 
 ## Step 6: Maintainer rule update
 
 Added the plugin fixture isolation rule to `md/MIGRATION.md`. It requires exact prior-object restoration for the plugin registry and loader state, keeps positive owner tests on the authentic pinned accessor methods, and directs maintainers to exercise PluginTest before XML approval in one process. The rule also records why a disposable local full suite needs hosted `ci:setup` fixtures and why the hosted Ruby/SQLite matrix remains the delivery gate. This prevents test-order state leaks from being mistaken for a Ruby-version incompatibility or from encouraging a weaker production guard.
+
+## CI rerun follow-up, Step 1: Plan
+
+The first repair did not close the hosted gate. PR #127 run `49113743692`, SQLite Ruby 3.4.13 seed `32876`, still has the same three tracker XML positive requests returning ordinary Rails 200. The previously proven `PluginTest` loader leak was real and its restoration remains useful, but there is at least one further full-suite condition. Do not infer a Ruby-version incompatibility or skip the positive assertions.
+
+Diagnose the exact false preflight predicate before modifying the tracked XML tests. In disposable SQLite worktrees, run other plugin fixture suites such as `RoutingPluginsTest` and `PluginContractTest` immediately before one XML positive, recording only boolean plugin loader/registry state, current source-guard status, SQL-write state, principal/project state, and tracker eligibility. If order pairs do not reproduce, run the hosted failing seed with sanitized diagnostic assertions that identify which preflight condition denies approval. Never print tokens, credentials, names, paths, or row data. Compare with a clean isolated XML positive and the existing plugin-denial test.
+
+Repair the confirmed state leak at its source where possible. If the XML test must establish a synthetic no-plugin fixture, save and restore exact prior plugin registry, plugin directory, loader directory, and loader-directory-list objects; use the real accessor methods because the owner guard pins their source locations. Do not hide a real loaded plugin, weaken the production guard, alter the XML serializer, or convert positives into skips. Keep the approved anonymous XML bytes and native headers as a required positive on Ruby 3.3.14. Expected files are the confirmed leaking test suite and/or `test/integration/api_test/python_tracker_xml_route_test.rb`, this plan, and `md/MIGRATION.md` for the rule update. Test exact-state restoration, a same-process preceding-suite→XML positive, XML plugin fallback, both Ruby 3.3.14/3.4.13 focused cross-owner suites, RuboCop, changed-file Gitleaks, and the hosted full SQLite matrix. Production runtime is unchanged, so the prior Puma/TLS probe remains valid. Roll back the scoped test-state fix if it causes unrelated order effects.
+
+## CI rerun follow-up, Step 2: Plan review
+
+Pending independent review with zero findings before tracked implementation.
