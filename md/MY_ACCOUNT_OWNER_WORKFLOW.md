@@ -49,3 +49,29 @@ Iteration 5-1 found that the controller change invalidated the Theme Changer ful
 ### Step 6 — Maintainer Rule
 
 The cross-owner source-pin rule in `md/MIGRATION.md` now requires checking every account controller consumer, including plugin compatibility guards, before a controller edit is merged. Reverify the actual plugin boot and both positive and negative guard cases after a reviewed pin change.
+
+## CI Isolation Follow-up
+
+### Step 1 — Plan
+
+The nontransactional account API tests created OAuth applications, access tokens, and an API token that could survive into later tests. Their separate Python SQLite backup opened the shared Rails test database and could disturb WAL sidecars. Restore only test-created credentials and compare Python directly against the Rails-approved live database. Keep production guards and every response assertion unchanged.
+
+### Step 2 — Plan Review
+
+Iteration 2-1 required ID-scoped cleanup of the exact test-created rows in reverse foreign-key order, including when an assertion fails or token creation stops partway through. Iteration 2-2 rejected deleting every user 2 API token created after setup because an unrelated token might be removed. The plan now records only the token created by this test's `User#api_key` association. No unresolved plan findings.
+
+### Step 3 — Implementation
+
+The test records each created OAuth application and access token ID, then deletes those rows in dependency order during teardown. A helper records the exact API token created by its `User#api_key` call, including the partial-failure path, and teardown deletes only that ID. The parity helper invokes the read-only Python renderer against the approved SQLite database directly; it no longer runs a separate `sqlite3.backup` process against the live Rails database.
+
+### Step 4 — Verification
+
+On isolated Ruby 3.3.14/SQLite, the account suite passed 5 tests and 33 assertions. On the same database, created OAuth applications, access tokens, and API tokens numbered zero after the suite; the `User.delete_all` QueryTest passed 1 test and 1 assertion, followed by News and issue shadow suites with 11 tests, 132 assertions, and one expected adapter skip. A fixed-seed combined run passed 17 tests and 166 assertions with one expected skip. Temporary failure probes confirmed that an assertion failure removed only newly created OAuth and API credentials, preserved a preexisting API token, and removed a newly created OAuth application after an access-token creation error. The complete GitHub matrix remains the final merge gate.
+
+### Step 5 — Code Review
+
+Iteration 5-1 found that deleting all post-setup user 2 API tokens could remove an unrelated token. The helper now records only its own created association ID, and the failure probes verify exact-row cleanup. No other code finding remained after this correction.
+
+### Step 6 — Maintainer Rule
+
+Added the nontransactional parity-test isolation rule to `md/MIGRATION.md`. Future tests must delete only the rows they create and must not use a separate Python SQLite backup connection against the shared live Rails test database, because a WAL-mode file can temporarily lose its `-wal` and `-shm` sidecars when the last connection closes. Use a direct read-only parity check or construct an independent database fixture before the test begins.

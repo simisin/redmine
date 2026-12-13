@@ -5,7 +5,6 @@
 require_relative '../../test_helper'
 require 'digest'
 require 'open3'
-require 'tmpdir'
 
 class Redmine::ApiTest::PythonMyAccountRouteTest < Redmine::ApiTest::Base
   self.use_transactional_tests = false
@@ -23,12 +22,18 @@ class Redmine::ApiTest::PythonMyAccountRouteTest < Redmine::ApiTest::Base
     Redmine::Plugin.stubs(:registered_plugins).returns({})
     @saved_fields = UserCustomField.all.map(&:attributes)
     @saved_values = CustomValue.where(customized_type: 'Principal', customized_id: 2).map(&:attributes)
+    @oauth_application_ids = []
+    @oauth_access_token_ids = []
+    @created_api_token_ids = []
     UserCustomField.delete_all
     CustomValue.where(customized_type: 'Principal', customized_id: 2).delete_all
     User.current = nil
   end
 
   def teardown
+    Doorkeeper::AccessToken.where(id: @oauth_access_token_ids).delete_all
+    Doorkeeper::Application.where(id: @oauth_application_ids).delete_all
+    Token.where(id: @created_api_token_ids).delete_all
     CustomValue.insert_all!(@saved_values) if @saved_values.present?
     CustomField.insert_all!(@saved_fields) if @saved_fields.present?
     @saved_env&.each {|key, value| value.nil? ? ENV.delete(key) : ENV[key] = value}
@@ -41,11 +46,24 @@ class Redmine::ApiTest::PythonMyAccountRouteTest < Redmine::ApiTest::Base
       name: 'Python Account Test', redirect_uri: 'http://localhost/callback',
       scopes: 'view_issues'
     )
+    @oauth_application_ids << application.id
     token = Doorkeeper::AccessToken.create!(
       application_id: application.id, resource_owner_id: 2,
       scopes: 'view_issues', expires_in: 7200
     )
+    @oauth_access_token_ids << token.id
     {'Authorization' => "Bearer #{token.plaintext_token}"}
+  end
+
+  def api_key_for_test_user
+    user = User.find(2)
+    previous_token = user.api_token
+    user.api_key
+  ensure
+    created_token = user&.api_token
+    if previous_token.nil? && created_token&.persisted?
+      @created_api_token_ids << created_token.id
+    end
   end
 
   def python_body_from_approval
@@ -59,27 +77,14 @@ class Redmine::ApiTest::PythonMyAccountRouteTest < Redmine::ApiTest::Base
           Path(sys.argv[2]), expected_user_id=int(sys.argv[3]),
           expected_digest=sys.argv[4]))
     PYTHON
-    Dir.mktmpdir('redmine-my-account-snapshot-') do |directory|
-      File.chmod(0o700, directory)
-      snapshot = File.join(directory, 'account.sqlite3')
-      backup = <<~PYTHON
-        import sqlite3, sys
-        with sqlite3.connect(sys.argv[1]) as source, sqlite3.connect(sys.argv[2]) as target:
-            source.backup(target)
-            target.execute('PRAGMA journal_mode=DELETE')
-      PYTHON
-      _, backup_errors, backup_status = Open3.capture3('/usr/bin/python3', '-c', backup, database, snapshot)
-      assert backup_status.success?, backup_errors
-      File.chmod(0o600, snapshot)
-      rendered, errors, status = Open3.capture3(
-        {'TZ' => 'UTC'}, '/usr/bin/python3', '-c', script,
-        Rails.root.join('tools').to_s, snapshot,
-        response.headers['X-Redmine-Python-My-Account-User-ID'],
-        response.headers['X-Redmine-Python-My-Account-Digest']
-      )
-      assert status.success?, errors
-      rendered.b
-    end
+    rendered, errors, status = Open3.capture3(
+      {'TZ' => 'UTC'}, '/usr/bin/python3', '-c', script,
+      Rails.root.join('tools').to_s, database,
+      response.headers['X-Redmine-Python-My-Account-User-ID'],
+      response.headers['X-Redmine-Python-My-Account-Digest']
+    )
+    assert status.success?, errors
+    rendered.b
   end
 
   def with_changed_source_digest(relative_path)
@@ -141,7 +146,7 @@ class Redmine::ApiTest::PythonMyAccountRouteTest < Redmine::ApiTest::Base
   test 'API key, unsupported requests and plugins stay on Rails' do
     with_settings(rest_api_enabled: '1') do
       headers = oauth_headers
-      key = User.find(2).api_key
+      key = api_key_for_test_user
       get '/my/account.json', headers: {'X-Redmine-API-Key' => key, OWNER_HEADER => OWNER_TOKEN}
       assert_response :ok
       assert_nil response.headers[OWNER_HEADER]
