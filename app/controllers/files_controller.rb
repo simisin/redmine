@@ -18,6 +18,7 @@
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
 require 'digest'
+require 'ipaddr'
 require 'redmine/views/builders/json'
 
 class FilesController < ApplicationController
@@ -129,7 +130,7 @@ class FilesController < ApplicationController
     return false unless request.headers['Authorization'].nil? &&
                         forbidden.all? {|name| request.headers[name].nil?} &&
                         request.headers['Cookie'].blank? &&
-                        request.headers.env.keys.grep(/\AHTTP_X_FORWARDED_/).empty?
+                        python_files_index_forwarded_headers?
 
     if (body = request.body)
       return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
@@ -144,6 +145,27 @@ class FilesController < ApplicationController
     end
     true
   rescue IOError, SystemCallError
+    false
+  end
+
+  def python_files_index_forwarded_headers?
+    env = request.headers.env
+    names = env.keys.grep(/\AHTTP_X_FORWARDED_/).sort
+    return true if names.empty?
+
+    expected = %w[HTTP_X_FORWARDED_FOR HTTP_X_FORWARDED_HOST
+                  HTTP_X_FORWARDED_PORT HTTP_X_FORWARDED_PROTO]
+    origin = ENV['REDMINE_PYTHON_FRONT_FILES_INDEX_CERTIFY_ORIGIN']
+    return false unless names == expected && origin&.start_with?('https://')
+
+    host = origin.delete_prefix('https://')
+    port = host.include?(':') ? host.split(':', 2).last : '443'
+    peer = env['HTTP_X_FORWARDED_FOR']
+    names == expected && env['HTTP_X_FORWARDED_PROTO'] == 'https' &&
+      env['HTTP_X_FORWARDED_HOST'] == host && env['HTTP_X_FORWARDED_PORT'] == port &&
+      env['HTTP_HOST'] == host && peer.is_a?(String) && peer.bytesize <= 45 &&
+      IPAddr.new(peer).to_s == peer
+  rescue IPAddr::InvalidAddressError, IPAddr::AddressFamilyError
     false
   end
 
@@ -179,6 +201,7 @@ class FilesController < ApplicationController
       [FilesController, :index, FilesController, 'app/controllers/files_controller.rb'],
       [FilesController, :track_python_files_index_sql, FilesController, 'app/controllers/files_controller.rb'],
       [FilesController, :python_files_index_candidate_request?, FilesController, 'app/controllers/files_controller.rb'],
+      [FilesController, :python_files_index_forwarded_headers?, FilesController, 'app/controllers/files_controller.rb'],
       [FilesController, :python_files_index_restore_session, FilesController, 'app/controllers/files_controller.rb'],
       [FilesController, :sort_init, SortHelper, 'app/helpers/sort_helper.rb'],
       [FilesController, :sort_update, SortHelper, 'app/helpers/sort_helper.rb'],

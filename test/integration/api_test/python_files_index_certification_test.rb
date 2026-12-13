@@ -178,6 +178,62 @@ class Redmine::ApiTest::PythonFilesIndexCertificationTest < Redmine::ApiTest::Ba
     end
   end
 
+  test 'canonical TLS front forwarding approves and altered forwarding falls back' do
+    require_sqlite_certification
+    with_certification_settings do
+      with_project(file_count: 1) do
+        ENV['REDMINE_PYTHON_FRONT_FILES_INDEX_CERTIFY_ORIGIN'] = 'https://www.example.com'
+        forwarded = {
+          'Host' => 'www.example.com', 'X-Forwarded-Proto' => 'https',
+          'X-Forwarded-Host' => 'www.example.com', 'X-Forwarded-Port' => '443',
+          'X-Forwarded-For' => '192.0.2.2'
+        }
+        reset!
+        get files_path, headers: marker_headers.merge(forwarded)
+        assert_response :no_content
+        assert_equal 'https://www.example.com', response.headers["#{PREFIX}Origin"]
+        assert_fallback_parity(marker_headers.merge(forwarded, 'X-Forwarded-Prefix' => '/wrong'))
+        assert_fallback_parity(marker_headers.merge(forwarded, 'X-Forwarded-For' => '192.0.2.2, 192.0.2.3'))
+      end
+    end
+  end
+
+  test 'other adapters keep the ordinary Rails response for a marked request' do
+    skip 'SQLite has a separate positive certification test' if
+      ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+
+    @project_id = 1
+    reset!
+    get files_path
+    ordinary = response_fingerprint
+    reset!
+    get files_path, headers: marker_headers
+    assert_equal ordinary, response_fingerprint
+  end
+
+  test 'a loaded plugin callback runs once on ordinary and marked Rails fallback' do
+    require_sqlite_certification
+    with_certification_settings do
+      with_project(file_count: 1) do
+        calls = 0
+        callback = proc {calls += 1}
+        FilesController.set_callback(:process_action, :before, callback)
+        Redmine::PluginLoader.stubs(:directories).returns([Pathname.new('/tmp/redmine-test-plugin')])
+        reset!
+        get files_path
+        ordinary = response_fingerprint
+        assert_equal 1, calls
+        calls = 0
+        reset!
+        get files_path, headers: marker_headers
+        assert_equal ordinary, response_fingerprint
+        assert_equal 1, calls
+      ensure
+        FilesController.skip_callback(:process_action, :before, callback) if callback
+      end
+    end
+  end
+
   test 'overridden project usage after action keeps the Rails response' do
     require_sqlite_certification
     with_certification_settings do
