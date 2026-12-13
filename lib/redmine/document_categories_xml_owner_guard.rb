@@ -8,14 +8,14 @@ require 'redmine/document_categories_json_owner_guard'
 
 module Redmine
   module DocumentCategoriesXmlOwnerGuard
-    CONTROLLER_SHA256 = 'e52cd0bcc1a49049b7115f5653669ecde75731518256bcfd2964a28283a86188'
+    CONTROLLER_SHA256 = '4fed910bb9944e710084910062241437df45c1cf4b0b8607c142cc4fe0f3cf3c'
     SOURCE_SHA256 = {
       'config/application.rb' => '6cdc7384c24f20230c56fd9333fb0b632dffda279939a788c8fb24cc0e403288',
       'config/initializers/inflections.rb' => 'a7355bed3b2b87186405c433cd1aa0c78b0d2746c570193bf65e2a0acf389366',
       'app/views/enumerations/index.api.rsb' => 'd4070c8a3a4ea9702e73a12dc991a4c8a7aac96278b33265134031d1fbdc24ba',
       'lib/redmine/views/builders/xml.rb' => 'a8d09c813a45635fe6730f96f2884107ba14a1c10d07beee4baae70368463273',
-      'lib/redmine/issue_priorities_xml_owner_guard.rb' => '9c62c3ea69138a1ca34dd38bc77c510ac540dc5fbeed595434902468bd5086e1',
-      'lib/redmine/document_categories_json_owner_guard.rb' => 'b204da66e7c1410deef5cd6574cca4f39c48bcaf914b4ed00fb2c42f0f46f524'
+      'lib/redmine/issue_priorities_xml_owner_guard.rb' => 'eaaa1207887af8a0c8e338983d529c6662687e67785d6875fbf34e6e757b1668',
+      'lib/redmine/document_categories_json_owner_guard.rb' => 'cfba5ae3d44f3523bb7e9380aba73232af3d550e6898ebf1a1539b230e4c0d21'
     }.freeze
 
     def self.current?(controller)
@@ -30,9 +30,8 @@ module Redmine
                           DocumentCategory.name.underscore == 'document_category' &&
                           DocumentCategory.name.underscore.pluralize == 'document_categories'
 
-      methods = %i[
-        index track_python_document_categories_xml_sql python_document_categories_xml_preflight?
-        python_enumeration_xml_preflight? python_enumeration_xml_digest
+      methods = [
+        :index, :track_python_document_categories_xml_sql, :python_document_categories_xml_preflight?, :python_enumeration_xml_preflight?, :python_enumeration_xml_digest
       ]
       return false unless methods.all? do |name|
         method = EnumerationsController.instance_method(name)

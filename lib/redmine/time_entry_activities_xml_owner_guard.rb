@@ -8,14 +8,14 @@ require 'redmine/time_entry_activities_json_owner_guard'
 
 module Redmine
   module TimeEntryActivitiesXmlOwnerGuard
-    CONTROLLER_SHA256 = 'e52cd0bcc1a49049b7115f5653669ecde75731518256bcfd2964a28283a86188'
+    CONTROLLER_SHA256 = '4fed910bb9944e710084910062241437df45c1cf4b0b8607c142cc4fe0f3cf3c'
     SOURCE_SHA256 = {
       'config/application.rb' => '6cdc7384c24f20230c56fd9333fb0b632dffda279939a788c8fb24cc0e403288',
       'config/initializers/inflections.rb' => 'a7355bed3b2b87186405c433cd1aa0c78b0d2746c570193bf65e2a0acf389366',
       'app/views/enumerations/index.api.rsb' => 'd4070c8a3a4ea9702e73a12dc991a4c8a7aac96278b33265134031d1fbdc24ba',
       'lib/redmine/views/builders/xml.rb' => 'a8d09c813a45635fe6730f96f2884107ba14a1c10d07beee4baae70368463273',
-      'lib/redmine/document_categories_xml_owner_guard.rb' => '56d92ad68fd16be080982ef48d53f6b6964fab6e9e36f68150f219b75bb3fd05',
-      'lib/redmine/time_entry_activities_json_owner_guard.rb' => 'e4cbe451b0ce01e075e9be9878de6d2f3582bf1f1dd746b692112b034ebc677a'
+      'lib/redmine/document_categories_xml_owner_guard.rb' => '0753bd3970c7027ff710f1be7d176ea035335e28e02a39ed6d120787458bca92',
+      'lib/redmine/time_entry_activities_json_owner_guard.rb' => '33c07f1aaa29c1e80f0b4f546015284a76d40db2675f556fbff18086ccd6092a'
     }.freeze
 
     def self.current?(controller)
@@ -30,9 +30,8 @@ module Redmine
                           TimeEntryActivity.name.underscore == 'time_entry_activity' &&
                           TimeEntryActivity.name.underscore.pluralize == 'time_entry_activities'
 
-      methods = %i[
-        index track_python_time_entry_activities_xml_sql python_time_entry_activities_xml_preflight?
-        python_enumeration_xml_preflight? python_enumeration_xml_digest
+      methods = [
+        :index, :track_python_time_entry_activities_xml_sql, :python_time_entry_activities_xml_preflight?, :python_enumeration_xml_preflight?, :python_enumeration_xml_digest
       ]
       return false unless methods.all? do |name|
         method = EnumerationsController.instance_method(name)

@@ -9,7 +9,7 @@ require 'redmine/views/builders'
 
 module Redmine
   module IssuePrioritiesJsonOwnerGuard
-    CONTROLLER_SHA256 = 'e52cd0bcc1a49049b7115f5653669ecde75731518256bcfd2964a28283a86188'
+    CONTROLLER_SHA256 = '4fed910bb9944e710084910062241437df45c1cf4b0b8607c142cc4fe0f3cf3c'
     SOURCE_SHA256 = {
       'app/controllers/application_controller.rb' => 'fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7',
       'app/models/enumeration.rb' => '26138dc52c40e76fe1852e91c30a654790bd2b95238b01fe8e2cd3ce6390b6ce',

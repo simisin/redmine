@@ -515,8 +515,8 @@ class EnumerationsController < ApplicationController
   end
 
   def python_enumeration_xml_preflight?(klass:, custom_field_class:, guard:, path:, token_env:,
-                                      owner_env:, host_env:, prefix:, private_header:,
-                                      sql_field:, domain:, root:, child:)
+                                        owner_env:, host_env:, prefix:, private_header:,
+                                        sql_field:, domain:, root:, child:)
     token = ENV[token_env]
     marker = request.headers["#{prefix}-Preflight"]
     return false unless ENV[owner_env] == '1' && token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) &&
@@ -544,6 +544,7 @@ class EnumerationsController < ApplicationController
     return false unless forwarded == %w[
       HTTP_X_FORWARDED_FOR HTTP_X_FORWARDED_HOST HTTP_X_FORWARDED_PORT HTTP_X_FORWARDED_PROTO
     ]
+
     host = request.get_header('HTTP_HOST').to_s
     expected_host = ENV[host_env].to_s
     return false unless expected_host.match?(/\A[a-z0-9.-]+(?::[0-9]{1,5})?\z/i) &&
@@ -552,6 +553,7 @@ class EnumerationsController < ApplicationController
                         request.get_header('HTTP_X_FORWARDED_PROTO') == 'https' &&
                         request.get_header('HTTP_X_FORWARDED_PORT') ==
                           (expected_host.split(':', 2)[1] || '443')
+
     peer = request.get_header('HTTP_X_FORWARDED_FOR').to_s
     return false unless peer.bytesize.between?(3, 45) && !peer.match?(/[\s,]/) && IPAddr.new(peer).to_s
 
@@ -599,6 +601,7 @@ class EnumerationsController < ApplicationController
                           enumeration.position > previous_position &&
                           enumeration.type == klass.name && enumeration.project_id.nil? &&
                           enumeration.parent_id.nil?
+
       previous_position = enumeration.position
       name = enumeration.name
       return false unless name.is_a?(String) && name.valid_encoding? &&
@@ -611,11 +614,13 @@ class EnumerationsController < ApplicationController
       return false unless enumeration.visible_custom_field_values.empty? &&
                           [true, false].include?(enumeration.is_default) &&
                           [true, false].include?(enumeration.active)
+
       values.push(enumeration.id, enumeration.position, enumeration.type,
                   enumeration.project_id, enumeration.parent_id, name,
                   enumeration.is_default, enumeration.active, 0)
     end
     return false unless instance_variable_get(sql_field) == false && !Redmine::SudoMode.was_used?
+
     digest = python_enumeration_xml_digest(values)
     return false unless digest
 
