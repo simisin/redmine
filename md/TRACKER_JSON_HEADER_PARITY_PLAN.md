@@ -65,7 +65,7 @@ Post-rebase gate on runtime head `75795e67143ced5fa2de563d00c3ca9c83afdb12`:
 - Python full discovery passed 749 tests. Ruby 3.3.14 passed 113 runs and 554 assertions, including the three plugin fixture isolation suites before the four adjacent JSON/XML API suites, with no failures, errors, or skips.
 - Focused RuboCop inspected four changed Ruby files with zero offenses. Ruby syntax, Python compilation, `git diff --check`, forbidden public-path checks, and changed-file Gitleaks passed with zero findings.
 
-Independent Puma/TLS parity and fallback probing and hosted CI remain pending on the final candidate. These local results do not certify production activation or unchanged Ruby plugins.
+An independent Ruby 3.3.14/Puma and localhost TLS probe at exact head `6e95ce9fdcd245ede72c2f975bde22e2d2f4d1b7` confirmed Python ownership for empty and three-tracker JSON lists. The owned responses matched native Rails status, exact body bytes, Content-Type, Content-Length, private Cache-Control, weak ETag, and stable security headers. Query, credential, conditional, gzip, spoofed marker, NUL and C1 text, and an actually loaded plugin all returned ordinary Rails responses. Adjacent tracker XML and issue-status owners retained parity, and no private approval header reached a public response. The isolated Puma process, TLS front, database, token, certificate, socket, logs, worktree, and ports were removed after the probe; no tracked files changed. Step 4 local and live exit criteria are met. Hosted CI will be checked on the delivery PR. Production activation and unchanged Ruby-plugin compatibility remain unverified.
 
 ## Step 5: Code review
 
