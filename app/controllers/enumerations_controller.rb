@@ -21,6 +21,8 @@ require 'digest'
 require 'ipaddr'
 require 'redmine/issue_priorities_json_owner_guard'
 require 'redmine/issue_priorities_xml_owner_guard'
+require 'redmine/document_categories_xml_owner_guard'
+require 'redmine/time_entry_activities_xml_owner_guard'
 require 'redmine/document_categories_json_owner_guard'
 require 'redmine/time_entry_activities_json_owner_guard'
 
@@ -29,6 +31,8 @@ class EnumerationsController < ApplicationController
   self.main_menu = false
 
   prepend_around_action :track_python_issue_priorities_xml_sql, only: :index
+  prepend_around_action :track_python_document_categories_xml_sql, only: :index
+  prepend_around_action :track_python_time_entry_activities_xml_sql, only: :index
   prepend_around_action :track_python_issue_priorities_json_sql, only: :index
   prepend_around_action :track_python_document_categories_json_sql, only: :index
   prepend_around_action :track_python_time_entry_activities_json_sql, only: :index
@@ -50,6 +54,8 @@ class EnumerationsController < ApplicationController
           @enumerations = @klass.shared.sorted.to_a if [IssuePriority, DocumentCategory, TimeEntryActivity].include?(@klass)
           return if python_issue_priorities_preflight?
           return if python_issue_priorities_xml_preflight?
+          return if python_document_categories_xml_preflight?
+          return if python_time_entry_activities_xml_preflight?
           return if python_time_entry_activities_preflight?
           return if python_document_categories_preflight?
 
@@ -120,6 +126,46 @@ class EnumerationsController < ApplicationController
 
       sql = payload[:sql].to_s.lstrip
       @python_issue_priorities_xml_sql_wrote = true unless /\ASELECT\b/i.match?(sql) ||
+        /\APRAGMA table_xinfo\("(?:users|settings|enumerations|custom_fields)"\)\z/.match?(sql)
+    end
+    begin
+      yield
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+  end
+
+  def track_python_document_categories_xml_sql
+    return yield unless request.get? && request.path == '/enumerations/document_categories.xml' &&
+                        request.headers['X-Redmine-Python-Document-Categories-Xml-Preflight']
+
+    @python_document_categories_xml_sql_wrote = false
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      sql = payload[:sql].to_s.lstrip
+      @python_document_categories_xml_sql_wrote = true unless /\ASELECT\b/i.match?(sql) ||
+        /\APRAGMA table_xinfo\("(?:users|settings|enumerations|custom_fields)"\)\z/.match?(sql)
+    end
+    begin
+      yield
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+  end
+
+  def track_python_time_entry_activities_xml_sql
+    return yield unless request.get? && request.path == '/enumerations/time_entry_activities.xml' &&
+                        request.headers['X-Redmine-Python-Time-Entry-Activities-Xml-Preflight']
+
+    @python_time_entry_activities_xml_sql_wrote = false
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      sql = payload[:sql].to_s.lstrip
+      @python_time_entry_activities_xml_sql_wrote = true unless /\ASELECT\b/i.match?(sql) ||
         /\APRAGMA table_xinfo\("(?:users|settings|enumerations|custom_fields)"\)\z/.match?(sql)
     end
     begin
@@ -434,6 +480,175 @@ class EnumerationsController < ApplicationController
   rescue ArgumentError, EncodingError, IOError, SystemCallError, TypeError,
          ActiveRecord::ActiveRecordError
     false
+  end
+
+  def python_document_categories_xml_preflight?
+    python_enumeration_xml_preflight?(
+      klass: DocumentCategory,
+      custom_field_class: DocumentCategoryCustomField,
+      guard: Redmine::DocumentCategoriesXmlOwnerGuard,
+      path: '/enumerations/document_categories.xml',
+      token_env: 'REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_XML_OWNER_TOKEN',
+      owner_env: 'REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_XML_OWNER',
+      host_env: 'REDMINE_PYTHON_FRONT_DOCUMENT_CATEGORIES_XML_PUBLIC_HOST',
+      prefix: 'X-Redmine-Python-Document-Categories-Xml',
+      private_header: 'HTTP_X_REDMINE_PYTHON_DOCUMENT_CATEGORIES_XML_PREFLIGHT',
+      sql_field: :@python_document_categories_xml_sql_wrote,
+      domain: 'document-category-xml-v1', root: 'document_categories', child: 'document_category'
+    )
+  end
+
+  def python_time_entry_activities_xml_preflight?
+    python_enumeration_xml_preflight?(
+      klass: TimeEntryActivity,
+      custom_field_class: TimeEntryActivityCustomField,
+      guard: Redmine::TimeEntryActivitiesXmlOwnerGuard,
+      path: '/enumerations/time_entry_activities.xml',
+      token_env: 'REDMINE_PYTHON_FRONT_TIME_ENTRY_ACTIVITIES_XML_OWNER_TOKEN',
+      owner_env: 'REDMINE_PYTHON_FRONT_TIME_ENTRY_ACTIVITIES_XML_OWNER',
+      host_env: 'REDMINE_PYTHON_FRONT_TIME_ENTRY_ACTIVITIES_XML_PUBLIC_HOST',
+      prefix: 'X-Redmine-Python-Time-Entry-Activities-Xml',
+      private_header: 'HTTP_X_REDMINE_PYTHON_TIME_ENTRY_ACTIVITIES_XML_PREFLIGHT',
+      sql_field: :@python_time_entry_activities_xml_sql_wrote,
+      domain: 'time-entry-activity-xml-v1', root: 'time_entry_activities', child: 'time_entry_activity'
+    )
+  end
+
+  def python_enumeration_xml_preflight?(klass:, custom_field_class:, guard:, path:, token_env:,
+                                      owner_env:, host_env:, prefix:, private_header:,
+                                      sql_field:, domain:, root:, child:)
+    token = ENV[token_env]
+    marker = request.headers["#{prefix}-Preflight"]
+    return false unless ENV[owner_env] == '1' && token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) &&
+                        marker.is_a?(String) && ActiveSupport::SecurityUtils.secure_compare(token, marker)
+    return false unless @klass.equal?(klass) && request.get? && request.format.xml? &&
+                        request.path == path && request.query_string.empty? &&
+                        request.content_length.to_i.zero? && request.headers['Accept-Encoding'] == 'identity'
+    return false unless request.authorization.blank? &&
+                        request.headers['X-Redmine-API-Key'].blank? &&
+                        request.headers['Cookie'].blank? &&
+                        request.headers['Proxy-Authorization'].blank? &&
+                        request.headers['X-Redmine-Switch-User'].blank? &&
+                        request.headers['X-Auth-Request-User'].blank? &&
+                        request.headers['X-Remote-User'].blank? &&
+                        request.headers['Remote-User'].blank? &&
+                        request.headers['Forwarded'].blank? &&
+                        request.headers['X-Real-IP'].blank? &&
+                        request.headers['X-Redmine-Nometa'].blank?
+    return false if %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since If-Range Range].any? do |name|
+      request.headers[name].present?
+    end
+    return false unless request.env.keys.grep(/\AHTTP_X_REDMINE_PYTHON_/) == [private_header]
+
+    forwarded = request.env.keys.grep(/\AHTTP_X_FORWARDED_/).sort
+    return false unless forwarded == %w[
+      HTTP_X_FORWARDED_FOR HTTP_X_FORWARDED_HOST HTTP_X_FORWARDED_PORT HTTP_X_FORWARDED_PROTO
+    ]
+    host = request.get_header('HTTP_HOST').to_s
+    expected_host = ENV[host_env].to_s
+    return false unless expected_host.match?(/\A[a-z0-9.-]+(?::[0-9]{1,5})?\z/i) &&
+                        host == expected_host &&
+                        request.get_header('HTTP_X_FORWARDED_HOST') == expected_host &&
+                        request.get_header('HTTP_X_FORWARDED_PROTO') == 'https' &&
+                        request.get_header('HTTP_X_FORWARDED_PORT') ==
+                          (expected_host.split(':', 2)[1] || '443')
+    peer = request.get_header('HTTP_X_FORWARDED_FOR').to_s
+    return false unless peer.bytesize.between?(3, 45) && !peer.match?(/[\s,]/) && IPAddr.new(peer).to_s
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
+
+      position = body.pos
+      begin
+        body.rewind
+        return false unless body.read(1).to_s.empty?
+      ensure
+        body.seek(position)
+      end
+    end
+
+    return false unless klass.name.underscore == child && klass.name.underscore.pluralize == root &&
+                        request.session.enabled? == false && request.session_options[:skip] == true &&
+                        request.session.to_hash.empty? &&
+                        request.get_header('action_dispatch.request.flash_hash').nil? &&
+                        response.headers['Set-Cookie'].nil?
+    return false unless instance_variable_get(sql_field) == false &&
+                        ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i) &&
+                        ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero? &&
+                        Setting.rest_api_enabled? && !Setting.login_required? && @project.nil?
+
+    user = User.current
+    return false unless user.instance_of?(AnonymousUser) && user.persisted? && !user.logged? &&
+                        user.id.is_a?(Integer) && user.id.between?(1, 2**63 - 1) &&
+                        user.status == Principal::STATUS_ANONYMOUS && user.lastname == 'Anonymous'
+    return false unless Redmine::PluginLoader.directories == [] &&
+                        Redmine::Plugin.registered_plugins.empty? &&
+                        !custom_field_class.exists? && guard.current?(self)
+
+    settings = Setting.where(name: %w[login_required rest_api_enabled]).order(:name, :id).pluck(:name, :value)
+    return false unless settings == [['login_required', '0'], ['rest_api_enabled', '1']]
+    return false unless @enumerations.is_a?(Array) && @enumerations.length <= 256
+
+    values = [domain, user.id, 'login_required=0', 'rest_api_enabled=1', root, child,
+              @enumerations.length, 0]
+    previous_position = -1
+    @enumerations.each do |enumeration|
+      return false unless enumeration.instance_of?(klass) &&
+                          enumeration.id.is_a?(Integer) && enumeration.id.between?(1, 2**63 - 1) &&
+                          enumeration.position.is_a?(Integer) && enumeration.position.between?(0, 2**63 - 1) &&
+                          enumeration.position > previous_position &&
+                          enumeration.type == klass.name && enumeration.project_id.nil? &&
+                          enumeration.parent_id.nil?
+      previous_position = enumeration.position
+      name = enumeration.name
+      return false unless name.is_a?(String) && name.valid_encoding? &&
+                          name.bytesize.between?(1, 4096) && !name.include?("\x00") && !name.blank?
+      return false unless name.each_codepoint.all? do |point|
+        point == 9 || point == 10 || point == 13 ||
+          point.between?(32, 0xd7ff) && !point.between?(0x80, 0x9f) ||
+          point.between?(0xe000, 0xfffd) || point.between?(0x10000, 0x10ffff)
+      end
+      return false unless enumeration.visible_custom_field_values.empty? &&
+                          [true, false].include?(enumeration.is_default) &&
+                          [true, false].include?(enumeration.active)
+      values.push(enumeration.id, enumeration.position, enumeration.type,
+                  enumeration.project_id, enumeration.parent_id, name,
+                  enumeration.is_default, enumeration.active, 0)
+    end
+    return false unless instance_variable_get(sql_field) == false && !Redmine::SudoMode.was_used?
+    digest = python_enumeration_xml_digest(values)
+    return false unless digest
+
+    head :no_content,
+         'Cache-Control' => 'private, no-store',
+         "#{prefix}-Preflight" => 'approved',
+         "#{prefix}-Anonymous-ID" => user.id.to_s,
+         "#{prefix}-Count" => @enumerations.length.to_s,
+         "#{prefix}-Digest" => digest
+    true
+  rescue ArgumentError, EncodingError, IOError, NameError, SystemCallError, TypeError,
+         ActiveRecord::ActiveRecordError
+    false
+  end
+
+  def python_enumeration_xml_digest(values)
+    return nil unless values.length.between?(8, 2312)
+
+    framed = "redmine.enumeration.xml.approval.v1\x00".b + [values.length].pack('n')
+    values.each do |value|
+      type, payload = case value
+                      when nil then ['N', ''.b]
+                      when Integer then ['I', value.to_s.b]
+                      when String then ['S', value.encode(Encoding::UTF_8).b]
+                      when TrueClass then ['B', "\x01".b]
+                      when FalseClass then ['B', "\x00".b]
+                      end
+      return nil unless type && payload.bytesize <= 0xffff_ffff &&
+                        (type != 'I' || value >= 0)
+
+      framed << type << [payload.bytesize].pack('N') << payload
+    end
+    Digest::SHA256.hexdigest(framed)
   end
 
   def python_time_entry_activities_preflight?

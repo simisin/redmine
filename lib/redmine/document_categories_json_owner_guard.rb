@@ -9,7 +9,7 @@ require 'redmine/views/builders'
 
 module Redmine
   module DocumentCategoriesJsonOwnerGuard
-    CONTROLLER_SHA256 = '88bb2bc99a42eeb257e8ce85407249247a915df9e0e97c42d95cf051f23a227d'
+    CONTROLLER_SHA256 = 'e52cd0bcc1a49049b7115f5653669ecde75731518256bcfd2964a28283a86188'
     SOURCE_SHA256 = {
       'app/controllers/application_controller.rb' => 'fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7',
       'app/models/enumeration.rb' => '26138dc52c40e76fe1852e91c30a654790bd2b95238b01fe8e2cd3ce6390b6ce',
@@ -31,7 +31,7 @@ module Redmine
       'lib/redmine/views/builders.rb' => '7df3dd257f0c5ecdb2af6edcd14e9dff56945bb4e84bc8a1edb266786d53fe97',
       'lib/redmine/views/builders/json.rb' => '119d4369ff99807077bc78684be8270d61d88e10ae302405a5697f8a7dee5fd9',
       'lib/redmine/views/builders/structure.rb' => '33fd36e7993d53b0adff93b1c65790befeb625bfbe372a79adb75499bb88981b',
-      'lib/redmine/issue_priorities_json_owner_guard.rb' => 'd6cc1fa5ebc14e4f1ea4fbb6073543857dbd4533e9f01cd9fe218652669ffa3b',
+      'lib/redmine/issue_priorities_json_owner_guard.rb' => 'a4e483f2b8506262d3ad13af69f26855767509f8242350e7d1b1fa767e00e7ad',
       'lib/redmine/tracker_xml_owner_guard.rb' => 'aa4e434f38b5ddd605e97d34611150c4f0ec53c25a31f7dc49ea18c419c73169'
     }.freeze
     ACTIVE_SUPPORT_JSON_SHA256 = {
@@ -46,6 +46,8 @@ module Redmine
       [:around, :track_python_time_entry_activities_json_sql],
       [:around, :track_python_document_categories_json_sql],
       [:around, :track_python_issue_priorities_json_sql],
+      [:around, :track_python_time_entry_activities_xml_sql],
+      [:around, :track_python_document_categories_xml_sql],
       [:around, :track_python_issue_priorities_xml_sql],
       [:before, :guard_wiki_extensions_emoticon],
       [:around, :track_python_users_detail_sql],
