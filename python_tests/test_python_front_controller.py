@@ -2291,10 +2291,53 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             (approval + [(b"transfer-encoding", b"chunked")], b""),
             (approval + [(b"etag", b'"forged"')], b""),
             (approval + [(b"set-cookie", b"session=x")], b""),
+            (approval + [(TRACKERS_PREFLIGHT_HEADER, b"approved")], b""),
+            (approval + [(TRACKER_XML_DIGEST_HEADER, b"0" * 64)], b""),
+            (approval + [(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, b"approved")], b""),
+            (approval + [(b"x-redmine-python-future-owner-preflight", b"approved")], b""),
             (approval, b"unexpected"),
         ):
             with self.subTest(altered=altered, body=body):
                 self.assertIsNone(front._tracker_json_approval(204, altered, body))
+
+    async def test_trackers_owner_retries_rails_on_mixed_private_approval(self):
+        _, original_body, _, front = self.prepare_trackers_owner()
+        for extra in (
+            (TRACKERS_PREFLIGHT_HEADER, b"approved"),
+            (TRACKER_XML_DIGEST_HEADER, b"0" * 64),
+            (ISSUE_STATUS_JSON_PREFLIGHT_HEADER, b"approved"),
+            (b"x-redmine-python-future-owner-preflight", b"approved"),
+        ):
+            with self.subTest(extra=extra):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [
+                    (204, self.tracker_json_approval_headers() + [extra], [b""]),
+                    (200, [(b"content-type", b"application/json"), extra], [original_body]),
+                ]
+                with patch(
+                    "python_front_controller.trackers_json_with_oracle",
+                    wraps=trackers_json_with_oracle,
+                ) as reader:
+                    output = await self.request(
+                        front=front, method="GET", path=b"/trackers.json",
+                        query=b"", chunks=[b""],
+                        headers=self.tracker_json_request_headers(),
+                    )
+                    reader.assert_not_called()
+                self.assertEqual(200, output[0]["status"])
+                self.assertEqual(original_body, b"".join(
+                    item.get("body", b"") for item in output[1:]
+                ))
+                self.assertFalse(any(
+                    name.startswith(b"x-redmine-python-")
+                    for name, _ in output[0]["headers"]
+                ))
+                self.assertEqual(2, len(self.backend.requests))
+                self.assertNotIn(TRACKER_JSON_PREFLIGHT_HEADER, [
+                    name for name, _ in self.backend.requests[1]["headers"]
+                ])
+        self.assertEqual(0, front.trackers_owned_responses)
+        self.assertEqual(0, front.trackers_promotions)
 
     async def test_trackers_owner_eligibility_and_marker_stripping(self):
         _, original_body, _, front = self.prepare_trackers_owner()
@@ -2306,6 +2349,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             ([(b"x-forwarded-for", b"192.0.2.1")], b"", [b""]),
             ([(TRACKER_JSON_PREFLIGHT_HEADER, b"forged")], b"", [b""]),
             ([(TRACKERS_PREFLIGHT_HEADER, b"forged")], b"", [b""]),
+            ([(TRACKER_XML_DIGEST_HEADER, b"0" * 64)], b"", [b""]),
+            ([(b"x-redmine-python-future-owner-preflight", b"forged")], b"", [b""]),
             ([], b"page=1", [b""]),
             ([], b"", [b"body"]),
         ):

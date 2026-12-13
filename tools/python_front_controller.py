@@ -2226,6 +2226,7 @@ class PythonFrontController:
             and not name.startswith(ISSUE_STATUS_XML_PREFIX)
             and not name.startswith(TRACKER_XML_PREFIX)
             and not name.startswith(TRACKER_JSON_PREFIX)
+            and not name.startswith(b"x-redmine-python-")
             and name not in OWNER_PREFLIGHT_HEADERS
             and not name.startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
         ]
@@ -2752,8 +2753,7 @@ class PythonFrontController:
                 b"forwarded", b"x-real-ip", b"x-original-url",
                 b"x-rewrite-url", b"x-redmine-nometa",
             } or name.startswith(b"x-forwarded-")
-            or name.startswith(TRACKER_JSON_PREFIX)
-            or name == TRACKERS_PREFLIGHT_HEADER
+            or name.startswith(b"x-redmine-python-")
             for name, _ in headers
         )
 
@@ -2762,7 +2762,7 @@ class PythonFrontController:
         status: int, headers: list[tuple[bytes, bytes]], body: bytes,
     ) -> tuple[int, int, str] | None:
         private = [(name.lower(), value) for name, value in headers
-                   if name.lower().startswith(TRACKER_JSON_PREFIX)]
+                   if name.lower().startswith(b"x-redmine-python-")]
         expected = {
             TRACKER_JSON_PREFLIGHT_HEADER,
             TRACKER_JSON_ANONYMOUS_ID_HEADER,
@@ -5505,6 +5505,7 @@ class PythonFrontController:
             and not name.lower().startswith(ISSUE_STATUS_XML_PREFIX)
             and not name.lower().startswith(TRACKER_XML_PREFIX)
             and not name.lower().startswith(TRACKER_JSON_PREFIX)
+            and not name.lower().startswith(b"x-redmine-python-")
             and not name.lower().startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
         ]
 
