@@ -21,6 +21,13 @@ require 'digest'
 require 'redmine/views/builders/json'
 
 class IssuesController < ApplicationController
+  PYTHON_ISSUE_INDEX_VIEW_SHA256 = 'd41b890aacbf7cee50359c520004a267783048a96798a80e91f49981e3678718'
+  PYTHON_ISSUE_INDEX_QUERY_SHA256 = 'dfe95265424d7a30fdae6ed36444358029107f5d75dba9868b0ae0ccaeca9112'
+  PYTHON_ISSUE_INDEX_BASE_QUERY_SHA256 = 'bba4df3816545de860d925aaf7b171797f6db64656807a8ec07d98888ad0b41a'
+  PYTHON_ISSUE_INDEX_QUERY_HELPER_SHA256 = '7b9f975b8f4ce8fdc0cf3a143f34cae09ffb25d7d469a1c3026df452118151a7'
+  PYTHON_ISSUE_INDEX_ISSUE_SHA256 = '50f3ba9711f1fe084bacefe8731837d07ce51adcd4cc31fd3ba474a98136eee8'
+  PYTHON_ISSUE_INDEX_VIEW_HOOK_SHA256 = 'ab6edc6ebe80e3b377bb5c7688fa494d7bdc70bbd931a7bd01d9404c16409a1a'
+  PYTHON_ISSUE_INDEX_MEGA_CALENDAR_SHA256 = 'a0a6d4e8cd26fe4df2844045dc7c70227967153f0e7a0cdae74b30803815f0e5'
   PYTHON_ISSUE_DETAIL_VIEW_SHA256 = 'ed1c4c02a229916758a99cda1983fc7c92a466cf1ceea5519a645d9b686d52d2'
   PYTHON_ISSUE_DETAIL_STRUCTURE_SHA256 = '33fd36e7993d53b0adff93b1c65790befeb625bfbe372a79adb75499bb88981b'
   PYTHON_ISSUE_DETAIL_JSON_SHA256 = '119d4369ff99807077bc78684be8270d61d88e10ae302405a5697f8a7dee5fd9'
@@ -37,6 +44,7 @@ class IssuesController < ApplicationController
   default_search_scope :issues
 
   prepend_around_action :track_python_issue_detail_sql, :only => :show
+  prepend_around_action :track_python_issue_index_sql, :only => :index
   before_action :find_issue, :only => [:show, :edit, :update, :issue_tab]
   before_action :find_issues, :only => [:bulk_edit, :bulk_update, :destroy]
   before_action :authorize, :except => [:index, :new, :create]
@@ -60,6 +68,7 @@ class IssuesController < ApplicationController
   helper :timelog
 
   def index
+    python_candidate = python_issue_index_candidate_request?
     use_session = !request.format.csv?
     retrieve_default_query(use_session)
     retrieve_query(IssueQuery, use_session)
@@ -73,15 +82,8 @@ class IssuesController < ApplicationController
           render :layout => !request.xhr?
         end
         format.api do
-          @offset, @limit = api_offset_and_limit
-          @query.column_names = %w(author)
-          @issue_count = @query.issue_count
-          @issues = @query.issues(:offset => @offset, :limit => @limit)
-          Issue.load_visible_relations(@issues) if include_in_api_response?('relations')
-          if User.current.allowed_to?(:view_time_entries, nil, :global => true)
-            Issue.load_visible_spent_hours(@issues)
-            Issue.load_visible_total_spent_hours(@issues)
-          end
+          python_issue_index_select_api
+          return if python_candidate && python_issue_index_preflight?
         end
         format.atom do
           issues = @query.issues(:limit => Setting.feeds_limit.to_i)
@@ -509,6 +511,252 @@ class IssuesController < ApplicationController
   end
 
   private
+
+  def python_issue_index_select_api
+    @offset, @limit = api_offset_and_limit
+    @query.column_names = %w(author)
+    @issue_count = @query.issue_count
+    @issues = @query.issues(:offset => @offset, :limit => @limit)
+    Issue.load_visible_relations(@issues) if include_in_api_response?('relations')
+    if User.current.allowed_to?(:view_time_entries, nil, :global => true)
+      Issue.load_visible_spent_hours(@issues)
+      Issue.load_visible_total_spent_hours(@issues)
+    end
+  end
+
+  def track_python_issue_index_sql
+    return yield unless python_issue_index_candidate_request?
+
+    @python_issue_index_sql_wrote = false
+    @python_issue_index_session_before = request.session.to_hash.deep_dup
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      @python_issue_index_sql_wrote = true unless /\ASELECT\b/i.match?(payload[:sql].to_s.lstrip)
+    end
+    begin
+      yield
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+  end
+
+  def python_issue_index_builtins?
+    files = {
+      'app/views/issues/index.api.rsb' => PYTHON_ISSUE_INDEX_VIEW_SHA256,
+      'app/models/issue_query.rb' => PYTHON_ISSUE_INDEX_QUERY_SHA256,
+      'app/models/query.rb' => PYTHON_ISSUE_INDEX_BASE_QUERY_SHA256,
+      'app/helpers/queries_helper.rb' => PYTHON_ISSUE_INDEX_QUERY_HELPER_SHA256,
+      'app/models/issue.rb' => PYTHON_ISSUE_INDEX_ISSUE_SHA256,
+      'lib/redmine/hook/view_listener.rb' => PYTHON_ISSUE_INDEX_VIEW_HOOK_SHA256,
+      'lib/redmine/plugin_compatibility/mega_calendar_issue_guard.rb' => PYTHON_ISSUE_INDEX_MEGA_CALENDAR_SHA256
+    }
+    return false unless files.all? do |file, expected|
+      Digest::SHA256.file(Rails.root.join(file)).hexdigest == expected
+    end
+
+    methods = [
+      [IssuesController, :index, IssuesController, 'app/controllers/issues_controller.rb'],
+      [IssuesController, :python_issue_index_select_api, IssuesController, 'app/controllers/issues_controller.rb'],
+      [IssuesController, :find_optional_project, ApplicationController, 'app/controllers/application_controller.rb'],
+      [IssuesController, :authorize_global, ApplicationController, 'app/controllers/application_controller.rb'],
+      [IssuesController, :api_offset_and_limit, ApplicationController, 'app/controllers/application_controller.rb'],
+      [IssuesController, :api_meta, ApplicationHelper, 'app/helpers/application_helper.rb'],
+      [IssuesController, :retrieve_query, QueriesHelper, 'app/helpers/queries_helper.rb'],
+      [IssueQuery, :issue_count, IssueQuery, 'app/models/issue_query.rb'],
+      [IssueQuery, :issues, IssueQuery, 'app/models/issue_query.rb'],
+      [IssueQuery, :issue_ids, IssueQuery, 'app/models/issue_query.rb'],
+      [IssueQuery, :base_scope, IssueQuery, 'app/models/issue_query.rb']
+    ]
+    methods.all? do |owner, name, expected_owner, file|
+      python_issue_detail_builtin_method?(owner, name, expected_owner, file)
+    end && python_issue_detail_builtins?
+  end
+
+  def python_issue_index_candidate_request?
+    token = ENV['REDMINE_PYTHON_FRONT_ISSUE_INDEX_CERTIFY_TOKEN']
+    marker = request.headers['X-Redmine-Python-Issue-Index-Preflight']
+    return false unless ENV['REDMINE_PYTHON_FRONT_ISSUE_INDEX_CERTIFY'] == '1' &&
+                        token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker.is_a?(String) &&
+                        ActiveSupport::SecurityUtils.secure_compare(token, marker) &&
+                        request.get? && request.path == '/issues.json' && request.format.json? &&
+                        request.query_string.empty? && request.content_length.to_i.zero?
+
+    forbidden = %w[X-Redmine-API-Key Proxy-Authorization X-Redmine-Switch-User
+                   X-Auth-Request-User X-Remote-User Remote-User X-Real-IP X-Original-URL
+                   X-Rewrite-URL Forwarded If-Match If-None-Match If-Modified-Since
+                   If-Unmodified-Since If-Range Range X-Redmine-Nometa]
+    return false unless request.headers['Authorization'].nil? &&
+                        forbidden.all? {|name| request.headers[name].nil?} &&
+                        request.headers['Cookie'].blank? &&
+                        request.headers.env.keys.grep(/\AHTTP_X_FORWARDED_/).empty?
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
+
+      position = body.pos
+      begin
+        body.rewind
+        return false unless body.read(1).to_s.empty?
+      ensure
+        body.seek(position)
+      end
+    end
+    true
+  rescue IOError, SystemCallError
+    false
+  end
+
+  def python_issue_index_builtin_hooks?
+    expected = [Redmine::Hook::ViewListener,
+                Redmine::PluginCompatibility::MegaCalendarIssueGuard::HeadHook]
+    listeners = Redmine::Hook.listeners
+    listeners.instance_of?(Array) && [[], expected].include?(listeners.map(&:class)) &&
+      python_issue_detail_builtin_method?(
+        expected.last, :view_layouts_base_html_head, expected.last,
+        'lib/redmine/plugin_compatibility/mega_calendar_issue_guard.rb'
+      )
+  end
+
+  def python_issue_index_session_restorable?
+    baseline = @python_issue_index_session_before
+    current = request.session.to_hash
+    baseline.instance_of?(Hash) && current.except('issue_query', :issue_query) ==
+      baseline.except('issue_query', :issue_query)
+  end
+
+  def python_issue_index_restore_session
+    return false unless python_issue_index_session_restorable?
+
+    baseline = @python_issue_index_session_before
+    if baseline.key?('issue_query') || baseline.key?(:issue_query)
+      request.session[:issue_query] = baseline.fetch('issue_query') {baseline[:issue_query]}
+    else
+      request.session.delete(:issue_query)
+    end
+    request.session.to_hash == baseline
+  end
+
+  def python_issue_index_preflight?
+    return false unless python_issue_index_candidate_request?
+
+    return false unless @python_issue_index_sql_wrote == false &&
+                        python_issue_index_session_restorable? &&
+                        Rails.application.config.session_store == ActionDispatch::Session::CookieStore &&
+                        ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i) &&
+                        ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero? &&
+                        ActiveSupport.escape_html_entities_in_json == true &&
+                        ActiveSupport.escape_js_separators_in_json == true &&
+                        ActiveSupport.use_standard_json_time_format == true &&
+                        python_issue_detail_json_encoder? && python_issue_index_builtins? &&
+                        Setting.rest_api_enabled? && !Setting.login_required? &&
+                        Setting.user_format == :firstname_lastname &&
+                        Redmine::PluginLoader.directories.empty? &&
+                        Redmine::Plugin.registered_plugins.empty? &&
+                        python_issue_index_builtin_hooks?
+
+    anonymous = User.current
+    return false unless anonymous.instance_of?(AnonymousUser) && anonymous.persisted? &&
+                        anonymous.logged? == false && python_issue_detail_id?(anonymous.id) &&
+                        anonymous.status == Principal::STATUS_ANONYMOUS &&
+                        anonymous.lastname == 'Anonymous' &&
+                        AnonymousUser.unscoped.limit(2).pluck(:id, :lastname) == [[anonymous.id, 'Anonymous']]
+
+    role = anonymous.builtin_role
+    return false unless role.instance_of?(Role) && python_issue_detail_id?(role.id) &&
+                        role.builtin == Role::BUILTIN_ANONYMOUS &&
+                        role.has_permission?(:view_issues) && role.permissions_all_trackers?(:view_issues) &&
+                        !role.has_permission?(:view_time_entries) &&
+                        Role.where(builtin: Role::BUILTIN_ANONYMOUS).limit(2).pluck(:id) == [role.id] &&
+                        !Member.joins(:principal).where(users: {type: 'GroupAnonymous'}).exists?
+
+    role_row = Role.connection.select_one("SELECT permissions, settings FROM roles WHERE id = #{role.id} LIMIT 1")
+    return false unless role_row &&
+                        role_row['permissions'] == role.read_attribute_before_type_cast(:permissions) &&
+                        role_row['settings'] == role.read_attribute_before_type_cast(:settings) &&
+                        python_issue_detail_text?(role_row['permissions'], PYTHON_ISSUE_DETAIL_MAX_ROLE_BYTES) &&
+                        (role_row['settings'].nil? ||
+                         python_issue_detail_text?(role_row['settings'], PYTHON_ISSUE_DETAIL_MAX_ROLE_BYTES))
+
+    query = @query
+    return false unless query.instance_of?(IssueQuery) && query.new_record? && query.project.nil? &&
+                        query.filters == {'status_id' => {:operator => 'o', :values => ['']}} &&
+                        query.sort_criteria.to_a == [['id', 'desc']] &&
+                        query.group_by.blank? && query.column_names == [:author] &&
+                        query.totalable_names.empty? && @offset == 0 && @limit == 25 &&
+                        @issue_count.instance_of?(Integer) && @issue_count.between?(0, 25) &&
+                        @issues.instance_of?(Array) && @issues.length == @issue_count &&
+                        !IssueCustomField.exists?
+
+    ids = @issues.map(&:id)
+    return false unless ids.all? {|id| python_issue_detail_id?(id)} &&
+                        ids == ids.uniq.sort.reverse &&
+                        @query.issue_ids(:offset => 0, :limit => 26) == ids
+
+    values = ['issue-index-v1', anonymous.id, role.id, role_row['permissions'],
+              role_row['settings'], @issue_count, @offset, @limit]
+    @issues.each do |issue|
+      return false unless issue.instance_of?(Issue) && issue.is_private? == false &&
+                          issue.parent_id.nil? && issue.leaf? &&
+                          !Issue.where(parent_id: issue.id).exists? &&
+                          [issue.assigned_to_id, issue.category_id, issue.fixed_version_id].all?(&:nil?) &&
+                          issue.estimated_hours.nil? && issue.total_estimated_hours.nil? &&
+                          !CustomValue.where(customized_type: 'Issue', customized_id: issue.id).exists? &&
+                          !Attachment.where(container_type: 'Issue', container_id: issue.id).exists? &&
+                          !IssueRelation.where(issue_from_id: issue.id).or(IssueRelation.where(issue_to_id: issue.id)).exists? &&
+                          !TimeEntry.where(issue_id: issue.id).exists?
+
+      project, tracker, status, priority, author =
+        issue.project, issue.tracker, issue.status, issue.priority, issue.author
+      return false unless project.instance_of?(Project) && project.status == Project::STATUS_ACTIVE &&
+                          project.is_public? && project.parent_id.nil? &&
+                          project.module_enabled?(:issue_tracking) && issue.visible?(anonymous) &&
+                          tracker.instance_of?(Tracker) && status.instance_of?(IssueStatus) &&
+                          status.is_closed == false && priority.instance_of?(IssuePriority) &&
+                          author.instance_of?(User) && author.status == Principal::STATUS_ACTIVE &&
+                          author.name == "#{author.firstname} #{author.lastname}"
+      return false unless [issue.id, project.id, tracker.id, status.id, priority.id, author.id].all? do |id|
+        python_issue_detail_id?(id)
+      end
+
+      texts = [project.name, tracker.name, status.name, priority.name,
+               author.firstname, author.lastname, author.name, issue.subject]
+      return false unless texts.all? {|value| python_issue_detail_text?(value, 4096, required: true)} &&
+                          (issue.description.nil? || python_issue_detail_text?(issue.description, 8192)) &&
+                          issue.done_ratio.instance_of?(Integer) && issue.done_ratio.between?(0, 100)
+
+      dates = [python_issue_detail_date(issue.start_date), python_issue_detail_date(issue.due_date)]
+      times = [python_issue_detail_time(issue.created_on, required: true),
+               python_issue_detail_time(issue.updated_on, required: true),
+               python_issue_detail_time(issue.closed_on)]
+      return false if (dates + times).any?(false)
+
+      values.push(issue.id, project.id, project.name, tracker.id, tracker.name,
+                  status.id, status.name, false, priority.id, priority.name,
+                  author.id, author.name, issue.subject, issue.description,
+                  *dates, issue.done_ratio, false, nil, nil, *times)
+    end
+    return false if @python_issue_index_sql_wrote ||
+                    !python_issue_index_session_restorable?
+
+    digest = python_issue_detail_digest(values)
+    return false unless digest
+    return false unless python_issue_index_restore_session
+    return false if @python_issue_index_sql_wrote
+
+    head :no_content,
+         'Cache-Control' => 'no-cache',
+         'X-Redmine-Python-Issue-Index-Preflight' => 'approved',
+         'X-Redmine-Python-Issue-Index-IDs' => ids.join(','),
+         'X-Redmine-Python-Issue-Index-Count' => @issue_count.to_s,
+         'X-Redmine-Python-Issue-Index-Anonymous-ID' => anonymous.id.to_s,
+         'X-Redmine-Python-Issue-Index-Role-ID' => role.id.to_s,
+         'X-Redmine-Python-Issue-Index-Digest' => digest
+    true
+  rescue ArgumentError, EncodingError, TypeError, IOError, SystemCallError, ActiveRecord::ActiveRecordError
+    false
+  end
 
   def python_issue_detail_marked?
     action_name == 'show' && request.get? &&
