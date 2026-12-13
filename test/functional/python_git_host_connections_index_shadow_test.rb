@@ -18,6 +18,8 @@ class PythonGitHostConnectionsIndexShadowTest < Redmine::ControllerTest
     @saved_owner_mode = ENV['REDMINE_GIT_HOST_CONNECTIONS_INDEX_OWNER']
     @saved_owner_token = ENV['REDMINE_GIT_HOST_CONNECTIONS_INDEX_OWNER_TOKEN']
     Setting.rest_api_enabled = '1'
+    Redmine::PluginLoader.stubs(:directories).returns([])
+    Redmine::Plugin.stubs(:registered_plugins).returns({})
     @request.env[Redmine::GitHost::Ingress::TLS_VERIFIED_KEY] = true
     @request.headers['X-Redmine-API-Key'] = manager.api_key
     User.current = nil
