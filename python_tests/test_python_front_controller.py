@@ -73,6 +73,9 @@ from python_front_controller import (
     TIME_ENTRY_INDEX_ANONYMOUS_ID_HEADER,
     TIME_ENTRY_INDEX_ROLE_ID_HEADER,
     TIME_ENTRY_INDEX_DIGEST_HEADER,
+    FILES_INDEX_PREFIX,
+    FILES_INDEX_PREFLIGHT_HEADER,
+    FilesIndexShadowUnavailable,
     WIKI_INDEX_PREFLIGHT_HEADER,
     WIKI_INDEX_PROJECT_ID_HEADER,
     WIKI_INDEX_WIKI_ID_HEADER,
@@ -5616,6 +5619,240 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn((b"set-cookie", b"plugin=1; Secure"), output[0]["headers"])
         render.assert_not_called()
         self.assertEqual(0, front.issue_index_owned_responses)
+
+    def prepare_files_index_owner(self):
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        database = Path(self.directory.name) / "files-index.sqlite3"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+        token = b"synthetic-files-index-owner-token-for-tests"
+        with patch("python_front_controller.files_index_certified_json") as render:
+            front = PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                files_index_database=database, files_index_owner_mode=True,
+                files_index_owner_token=token,
+            )
+        return database, token, front, render
+
+    @staticmethod
+    def files_index_approval(ids, *, digest=b"a" * 64):
+        return [
+            (b"cache-control", b"private, no-store"),
+            (FILES_INDEX_PREFLIGHT_HEADER, b"approved"),
+            (FILES_INDEX_PREFIX + b"ids", b",".join(str(value).encode() for value in ids)),
+            (FILES_INDEX_PREFIX + b"count", str(len(ids)).encode()),
+            (FILES_INDEX_PREFIX + b"project-id", b"7"),
+            (FILES_INDEX_PREFIX + b"anonymous-id", b"3"),
+            (FILES_INDEX_PREFIX + b"role-id", b"4"),
+            (FILES_INDEX_PREFIX + b"origin", b"https://redmine.example.test"),
+            (FILES_INDEX_PREFIX + b"digest", digest),
+        ]
+
+    async def test_files_index_owner_binds_zero_one_and_full_sets(self):
+        database, token, front, render = self.prepare_files_index_owner()
+        path = b"/projects/7/files.json"
+        for ids in ((), (11,), tuple(range(11, 36))):
+            with self.subTest(count=len(ids)):
+                body = json.dumps(
+                    {"files": [{"id": value} for value in ids]},
+                    separators=(",", ":"),
+                ).encode()
+                render.return_value = body
+                render.reset_mock()
+                self.backend.requests.clear()
+                approval = self.files_index_approval(ids)
+                self.backend.scripted_responses = [
+                    (204, approval, [b""]), (204, approval, [b""])
+                ]
+                output = await self.request(
+                    front=front, method="GET", path=path, query=b"", chunks=[b""],
+                    headers=[
+                        (b"host", b"redmine.example.test"),
+                        (FILES_INDEX_PREFLIGHT_HEADER, b"forged"),
+                        (FILES_INDEX_PREFIX + b"ids", b"999"),
+                        (FILES_INDEX_PREFIX + b"digest", b"0" * 64),
+                        (FILES_INDEX_PREFIX + b"origin", b"https://wrong.example.test"),
+                        (FILES_INDEX_PREFIX + b"unknown", b"forged"),
+                    ],
+                )
+                self.assertEqual(200, output[0]["status"])
+                self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+                self.assertEqual(2, len(self.backend.requests))
+                for request in self.backend.requests:
+                    self.assertIn((FILES_INDEX_PREFLIGHT_HEADER, token), request["headers"])
+                    self.assertEqual(
+                        {b"x-forwarded-proto", b"x-forwarded-host",
+                         b"x-forwarded-port", b"x-forwarded-for"},
+                        {name for name, _ in request["headers"] if name.startswith(b"x-forwarded-")},
+                    )
+                    self.assertFalse(any(
+                        name.startswith(FILES_INDEX_PREFIX) and
+                        (name, value) != (FILES_INDEX_PREFLIGHT_HEADER, token)
+                        for name, value in request["headers"]
+                    ))
+                render.assert_called_once_with(
+                    database, project_id=7, trusted_origin="https://redmine.example.test",
+                    approval={
+                        "X-Redmine-Python-Files-Index-" + field: value.decode()
+                        for field, value in (
+                            ("Preflight", b"approved"),
+                            ("IDs", b",".join(str(value).encode() for value in ids)),
+                            ("Count", str(len(ids)).encode()),
+                            ("Project-ID", b"7"), ("Anonymous-ID", b"3"),
+                            ("Role-ID", b"4"),
+                            ("Origin", b"https://redmine.example.test"),
+                            ("Digest", b"a" * 64),
+                        )
+                    },
+                )
+                expected_etag = b'W/"' + hashlib.sha256(body).hexdigest()[:32].encode() + b'"'
+                self.assertIn((b"etag", expected_etag), output[0]["headers"])
+                self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"), output[0]["headers"])
+                self.assertNotIn(b"set-cookie", [name for name, _ in output[0]["headers"]])
+                self.assertFalse(any(name.startswith(FILES_INDEX_PREFIX) for name, _ in output[0]["headers"]))
+        self.assertEqual(3, front.files_index_owned_responses)
+
+    async def test_files_index_owner_falls_back_once_or_passes_plugin_response(self):
+        _, token, front, render = self.prepare_files_index_owner()
+        path = b"/projects/7/files.json"
+        approval = self.files_index_approval((11,))
+        plugin = (
+            200,
+            [(b"content-type", b"application/json"),
+             (b"set-cookie", b"plugin=one; Secure"),
+             (FILES_INDEX_PREFIX + b"digest", b"private-value")],
+            [b'{"files":[{"id":11,"plugin":true}]}'],
+        )
+        self.backend.scripted_responses = [plugin]
+        with patch.object(front, "_json_candidate", side_effect=AssertionError("Rails fallback was transformed")):
+            output = await self.request(front=front, method="GET", path=path, query=b"", chunks=[b""])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertEqual(plugin[2][0], b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertIn((b"set-cookie", b"plugin=one; Secure"), output[0]["headers"])
+        self.assertFalse(any(name.startswith(FILES_INDEX_PREFIX) for name, _ in output[0]["headers"]))
+        render.assert_not_called()
+
+        render.return_value = b'{"files":[{"id":11}]}'
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [(204, approval, [b""]), plugin]
+        with patch.object(front, "_json_candidate", side_effect=AssertionError("Rails fallback was transformed")):
+            output = await self.request(front=front, method="GET", path=path, query=b"", chunks=[b""])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(plugin[2][0], b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertFalse(any(name.startswith(FILES_INDEX_PREFIX) for name, _ in output[0]["headers"]))
+        self.assertIn((FILES_INDEX_PREFLIGHT_HEADER, token), self.backend.requests[1]["headers"])
+
+    async def test_files_index_owner_retries_changed_approval_and_snapshot(self):
+        _, _, front, render = self.prepare_files_index_owner()
+        path = b"/projects/7/files.json"
+        approval = self.files_index_approval((11,))
+        fallback = (200, [(b"content-type", b"application/json")], [b'{"files":[]}'])
+        render.return_value = b'{"files":[{"id":11}]}'
+        changed = [
+            [*approval, (FILES_INDEX_PREFIX + b"ids", b"11")],
+            [*approval, (FILES_INDEX_PREFIX + b"unknown", b"value")],
+            [(name, b"https://wrong.example.test" if name == FILES_INDEX_PREFIX + b"origin" else value)
+             for name, value in approval],
+            [(name, b"8" if name == FILES_INDEX_PREFIX + b"project-id" else value)
+             for name, value in approval],
+            [(name, b"private" if name == b"cache-control" else value)
+             for name, value in approval],
+            [*approval, (b"set-cookie", b"unexpected=1")],
+            [*approval, (b"etag", b'W/"stale"')],
+        ]
+        for bad in changed:
+            with self.subTest(bad=bad):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [(204, bad, [b""]), fallback]
+                output = await self.request(front=front, method="GET", path=path, query=b"", chunks=[b""])
+                self.assertEqual(2, len(self.backend.requests))
+                self.assertEqual(fallback[2][0], b"".join(item.get("body", b"") for item in output[1:]))
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [
+            (204, approval, [b""]), (204, self.files_index_approval((11,), digest=b"b" * 64), [b""]), fallback
+        ]
+        output = await self.request(front=front, method="GET", path=path, query=b"", chunks=[b""])
+        self.assertEqual(3, len(self.backend.requests))
+        self.assertIn(FILES_INDEX_PREFLIGHT_HEADER,
+                      [name for name, _ in self.backend.requests[1]["headers"]])
+        self.assertNotIn(FILES_INDEX_PREFLIGHT_HEADER,
+                         [name for name, _ in self.backend.requests[2]["headers"]])
+        self.assertEqual(fallback[2][0], b"".join(item.get("body", b"") for item in output[1:]))
+        render.side_effect = FilesIndexShadowUnavailable("changed snapshot")
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [(204, approval, [b""]), fallback]
+        output = await self.request(front=front, method="GET", path=path, query=b"", chunks=[b""])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(fallback[2][0], b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(0, front.files_index_owned_responses)
+
+    async def test_files_index_owner_keeps_26_and_unsupported_requests_on_rails(self):
+        database, token, front, render = self.prepare_files_index_owner()
+        fallback = (200, [(b"content-type", b"application/json"),
+                          (b"etag", b'W/"rails"')], [b'{"files":[]}'])
+        cases = (
+            ("GET", b"/projects/7/files.json", None, b"", [b""], []),
+            ("GET", b"/projects/07/files.json", None, b"", [b""], []),
+            ("GET", b"/projects/7/files.json", "/other.json", b"", [b""], []),
+            ("GET", b"/projects/7/files.json", None, b"sort=filename", [b""], []),
+            ("POST", b"/projects/7/files.json", None, b"", [b""], []),
+            ("GET", b"/projects/7/files.json", None, b"", [b"payload"], []),
+            ("GET", b"/projects/7/files.json", None, b"", [b""], [(b"cookie", b"session=1")]),
+            ("GET", b"/projects/7/files.json", None, b"", [b""], [(b"authorization", b"Basic Zm9v")]),
+            ("GET", b"/projects/7/files.json", None, b"", [b""], [(b"x-redmine-api-key", b"key")]),
+            ("GET", b"/projects/7/files.json", None, b"", [b""], [(b"x-forwarded-host", b"attacker.test")]),
+            ("GET", b"/projects/7/files.json", None, b"", [b""], [(b"if-none-match", b"old")]),
+        )
+        for position, (method, path, decoded, query, chunks, extra) in enumerate(cases):
+            with self.subTest(position=position):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [fallback]
+                output = await self.request(
+                    front=front, method=method, path=path, decoded_path=decoded,
+                    query=query, chunks=chunks,
+                    headers=[(b"host", b"redmine.example.test"), *extra],
+                )
+                self.assertEqual(1, len(self.backend.requests))
+                self.assertEqual(fallback[2][0], b"".join(item.get("body", b"") for item in output[1:]))
+                if position == 0:
+                    self.assertIn((FILES_INDEX_PREFLIGHT_HEADER, token),
+                                  self.backend.requests[0]["headers"])
+                else:
+                    self.assertNotIn(FILES_INDEX_PREFLIGHT_HEADER,
+                                     [name for name, _ in self.backend.requests[0]["headers"]])
+        render.assert_not_called()
+        self.assertEqual(0, front.files_index_owned_responses)
+
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [fallback]
+        disabled = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            files_index_database=database, files_index_owner_mode=False,
+        )
+        await self.request(front=disabled, method="GET", path=b"/projects/7/files.json",
+                           query=b"", chunks=[b""])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertNotIn(FILES_INDEX_PREFLIGHT_HEADER,
+                         [name for name, _ in self.backend.requests[0]["headers"]])
+        with self.assertRaisesRegex(ValueError, "tokens must differ"):
+            PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                files_index_database=database, files_index_owner_mode=True,
+                files_index_owner_token=token,
+                issue_index_database=database, issue_index_owner_mode=True,
+                issue_index_owner_token=token,
+            )
 
     def prepare_time_entry_index_owner(self):
         old_tz = os.environ.get("TZ")
