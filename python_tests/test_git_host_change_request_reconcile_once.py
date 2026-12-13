@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import json
 import os
+import signal
 import sys
 import tempfile
 import unittest
@@ -141,13 +142,31 @@ class Fixture:
     def load(self) -> dict:
         return json.loads(self.path.read_text(encoding="ascii"))
 
+    def policy_file(self) -> Path:
+        row = self.policy.connections[self.item.connection_id]
+        payload = {
+            "version": 1, "deployment_id": self.policy.deployment_id,
+            "generation": self.policy.generation, "source_root": str(self.policy.source_root),
+            "state_root": str(self.policy.state_root), "state_dev": self.policy.state_dev,
+            "state_ino": self.policy.state_ino,
+            "connections": {str(self.item.connection_id): {
+                "config_path": str(row.config_path), "lock_dev": row.lock_dev,
+                "lock_ino": row.lock_ino, "state_ids": row.state_ids,
+            }},
+        }
+        path = self.root / "policy.json"
+        path.write_text(json.dumps(payload), encoding="ascii")
+        path.chmod(0o644)
+        return path
+
     def clock(self) -> int:
         self.now += 1_000_000_000
         return self.now
 
-    def run(self, runner):
+    def run(self, runner, *, policy_check=lambda: None):
         return reconcile.run_once(
-            self.policy, self.item, self.key, runner=runner, clock=self.clock,
+            self.policy, self.item, self.key, policy_check=policy_check,
+            runner=runner, clock=self.clock,
             operator_uid=os.geteuid(), admin_uid=os.geteuid(), trust_stop=reconcile.ROOT.parent,
         )
 
@@ -228,6 +247,17 @@ class ReconcileOnceTest(unittest.TestCase):
         self.assertEqual(10, result["listed_terminal"])
         self.assertEqual([], result["possible_missing_event_numbers"])
         self.assertFalse(result["authoritative"])
+        fixture = Fixture("github", "closed")
+        try:
+            def runner(command, _timeout, _limit):
+                receipt = discovery_receipt(fixture.item, command[command.index("--run-id") + 1],
+                                            "closed", [], listed=10)
+                return 0, (json.dumps(receipt) + "\n").encode()
+            output = fixture.run(runner)
+            self.assertEqual([], output["candidate_numbers"])
+            self.assertEqual("github_shared_closed_list_first_ten", output["coverage_limit"])
+        finally:
+            fixture.close()
 
     def test_four_provider_fake_errors_and_identity_mismatch_fail_before_receipt(self):
         for provider in PROVIDERS:
@@ -311,6 +341,61 @@ class ReconcileOnceTest(unittest.TestCase):
             finally:
                 fixture.close()
 
+    def test_known_top_level_continuation_requires_exact_integer_or_null(self):
+        fixture = Fixture("github", "known")
+        try:
+            first_id, second_id = str(uuid.uuid4()), str(uuid.uuid4())
+            value = known_receipt(fixture.item, first_id, second_id)
+            value["receipts"][1] = sweep_receipt(fixture.item, second_id, 10,
+                                                   list(range(11, 21)), True)
+            value["has_more"] = True
+            value["next_after_number"] = 20
+            self.assertEqual(20, reconcile._checked_known(value, fixture.item, 0,
+                                                            [first_id, second_id])[2])
+            for bad in (20.0, True, -1, None, readback.MAX_ID + 1):
+                with self.subTest(bad=bad):
+                    value["next_after_number"] = bad
+                    with self.assertRaisesRegex(reconcile.ReconcileError, "receipt_invalid"):
+                        reconcile._checked_known(value, fixture.item, 0, [first_id, second_id])
+            value["has_more"] = False
+            value["next_after_number"] = 20
+            with self.assertRaisesRegex(reconcile.ReconcileError, "receipt_invalid"):
+                reconcile._checked_known(value, fixture.item, 0, [first_id, second_id])
+        finally:
+            fixture.close()
+
+    def test_phase_invariants_reject_zero_budget_and_early_gates(self):
+        fixture = Fixture("github", "open")
+        try:
+            initial = fixture.load()
+            variants = []
+            variants.append({**initial, "version": True})
+            variants.append({**initial, "generation": True})
+            variants.append({**initial, "budget_gets": 11})
+            variants.append({**initial, "last_wall_ns": START})
+            inflight = {**initial, "phase": "inflight", "run_ids": [str(uuid.uuid4())],
+                        "started_ns": START, "last_wall_ns": START, "budget_gets": 11,
+                        "next_eligible_ns": START + reconcile.DISCOVERY_ENVELOPE_NS + reconcile.DAY_NS}
+            reconcile._validate_state(inflight, fixture.policy, fixture.item.connection_id, "open", fixture.item)
+            variants.append({**inflight, "next_eligible_ns": START + reconcile.DAY_NS})
+            variants.append({**inflight, "budget_gets": 0})
+            retry = {**inflight, "phase": "retry_ready",
+                     "last_wall_ns": START + reconcile.DISCOVERY_ENVELOPE_NS}
+            reconcile._validate_state(retry, fixture.policy, fixture.item.connection_id, "open", fixture.item)
+            variants.append({**retry, "last_wall_ns": START + 1})
+            variants.append({**retry, "next_eligible_ns": START + reconcile.DAY_NS})
+            complete = {**inflight, "phase": "complete", "receipt_sha256": "a" * 64,
+                        "last_wall_ns": START + 100, "next_eligible_ns": START + 100 + reconcile.DAY_NS}
+            reconcile._validate_state(complete, fixture.policy, fixture.item.connection_id, "open", fixture.item)
+            variants.append({**complete, "budget_gets": 0})
+            variants.append({**complete, "next_eligible_ns": START + reconcile.DAY_NS})
+            for value in variants:
+                with self.subTest(phase=value["phase"], field=value):
+                    with self.assertRaisesRegex(reconcile.ReconcileError, "state_invalid"):
+                        reconcile._validate_state(value, fixture.policy, fixture.item.connection_id, "open", fixture.item)
+        finally:
+            fixture.close()
+
     def test_budget_boundary_and_failure_reuse_original_run_id(self):
         fixture = Fixture("github", "open")
         try:
@@ -334,7 +419,7 @@ class ReconcileOnceTest(unittest.TestCase):
             )
             saved["phase"] = "retry_ready"
             saved["next_eligible_ns"] = gate
-            saved["last_wall_ns"] = gate - 1
+            saved["last_wall_ns"] = saved["started_ns"] + reconcile.DISCOVERY_ENVELOPE_NS
             fixture.save(saved)
             fixture.now = gate - 1_000_000_000
             fixture.run(runner)
@@ -414,6 +499,11 @@ class ReconcileOnceTest(unittest.TestCase):
             path.chmod(0o644)
             parsed = reconcile.read_policy(path, admin_uid=os.geteuid(), stop=reconcile.ROOT.parent)
             self.assertEqual(fixture.policy, parsed)
+            payload["version"] = True
+            path.write_text(json.dumps(payload), encoding="ascii")
+            with self.assertRaisesRegex(reconcile.ReconcileError, "policy_invalid"):
+                reconcile.read_policy(path, admin_uid=os.geteuid(), stop=reconcile.ROOT.parent)
+            payload["version"] = 1
             payload["state_root"] = str(fixture.state_root / "..")
             path.write_text(json.dumps(payload), encoding="ascii")
             with self.assertRaisesRegex(reconcile.ReconcileError, "policy_invalid"):
@@ -425,11 +515,17 @@ class ReconcileOnceTest(unittest.TestCase):
         fixture = Fixture("github", "open")
         try:
             row = fixture.load()
-            row["last_wall_ns"] = START + 10_000_000_000
+            row.update({
+                "phase": "complete", "run_ids": [str(uuid.uuid4())],
+                "started_ns": START + 1_000_000_000,
+                "last_wall_ns": START + 10_000_000_000,
+                "next_eligible_ns": START + 10_000_000_000 + reconcile.DAY_NS,
+                "receipt_sha256": "a" * 64, "budget_gets": 11,
+            })
             fixture.save(row)
             with self.assertRaisesRegex(reconcile.ReconcileError, "clock_invalid"):
                 fixture.run(lambda *_: self.fail("child invoked"))
-            row["last_wall_ns"] = 0
+            row["last_wall_ns"] = START + 1_000_000_000
             fixture.save(row)
             fixture.item = replace(fixture.item, token_file=Path("/other/token"))
             with self.assertRaisesRegex(reconcile.ReconcileError, "state_invalid"):
@@ -486,6 +582,231 @@ class ReconcileOnceTest(unittest.TestCase):
             self.assertEqual("inflight", record["phase"])
             self.assertEqual(1, len(record["run_ids"]))
             self.assertEqual([], record["candidate_numbers"])
+        finally:
+            fixture.close()
+
+    def test_held_policy_refuses_replacement_before_child_and_after_receipt(self):
+        for stage in ("after_reservation", "after_child", "after_complete"):
+            with self.subTest(stage=stage):
+                fixture = Fixture("github", "open")
+                try:
+                    path = fixture.policy_file()
+                    original_write = reconcile._write_state
+                    def replace_policy():
+                        replacement = fixture.root / "replacement-policy.json"
+                        replacement.write_bytes(path.read_bytes())
+                        replacement.chmod(0o644)
+                        replacement.replace(path)
+                    def save(*args, **kwargs):
+                        original_write(*args, **kwargs)
+                        if ((stage == "after_reservation" and args[3]["phase"] == "inflight")
+                                or (stage == "after_complete" and args[3]["phase"] == "complete")):
+                            replace_policy()
+                    def runner(command, _timeout, _limit):
+                        if stage == "after_child":
+                            replace_policy()
+                        receipt = discovery_receipt(fixture.item, command[command.index("--run-id") + 1],
+                                                    "open", [7])
+                        return 0, (json.dumps(receipt) + "\n").encode()
+                    with reconcile.held_policy(path, admin_uid=os.geteuid(), stop=reconcile.ROOT.parent) as guard:
+                        with mock.patch.object(reconcile, "_write_state", side_effect=save):
+                            with self.assertRaisesRegex(reconcile.ReconcileError, "policy_changed"):
+                                fixture.run(runner, policy_check=guard.check)
+                    record = fixture.load()
+                    self.assertEqual("complete" if stage == "after_complete" else "inflight", record["phase"])
+                    self.assertEqual(1, len(record["run_ids"]))
+                    self.assertGreaterEqual(record["next_eligible_ns"],
+                                            record["started_ns"] + reconcile.DAY_NS)
+                finally:
+                    fixture.close()
+
+    def test_held_policy_refuses_in_place_content_change(self):
+        fixture = Fixture("github", "open")
+        try:
+            path = fixture.policy_file()
+            def runner(command, _timeout, _limit):
+                path.write_text(path.read_text(encoding="ascii") + " ", encoding="ascii")
+                receipt = discovery_receipt(fixture.item, command[command.index("--run-id") + 1],
+                                            "open", [7])
+                return 0, (json.dumps(receipt) + "\n").encode()
+            with reconcile.held_policy(path, admin_uid=os.geteuid(), stop=reconcile.ROOT.parent) as guard:
+                with self.assertRaisesRegex(reconcile.ReconcileError, "policy_changed"):
+                    fixture.run(runner, policy_check=guard.check)
+            self.assertEqual("inflight", fixture.load()["phase"])
+        finally:
+            fixture.close()
+
+    def test_state_root_swap_keeps_relative_reservation_out_of_new_directory(self):
+        fixture = Fixture("github", "open")
+        original_replace = os.replace
+        changed = False
+        try:
+            def swap_then_replace(src, dst, **kwargs):
+                nonlocal changed
+                if not changed:
+                    changed = True
+                    fixture.state_root.rename(fixture.root / "old-state")
+                    fixture.state_root.mkdir(mode=0o700)
+                self.assertEqual(kwargs["src_dir_fd"], kwargs["dst_dir_fd"])
+                return original_replace(src, dst, **kwargs)
+            with mock.patch.object(reconcile.os, "replace", side_effect=swap_then_replace):
+                with self.assertRaisesRegex(reconcile.ReconcileError, "state_unsafe"):
+                    fixture.run(lambda *_: self.fail("child invoked"))
+            self.assertTrue(changed)
+            self.assertEqual([], list(fixture.state_root.iterdir()))
+            old_record = json.loads((fixture.root / "old-state" / fixture.path.name).read_text(encoding="ascii"))
+            self.assertEqual("inflight", old_record["phase"])
+            self.assertEqual(11, old_record["budget_gets"])
+        finally:
+            fixture.close()
+
+    def test_state_root_swap_after_child_refuses_without_complete_write(self):
+        fixture = Fixture("github", "open")
+        try:
+            def runner(command, _timeout, _limit):
+                fixture.state_root.rename(fixture.root / "old-state")
+                fixture.state_root.mkdir(mode=0o700)
+                receipt = discovery_receipt(fixture.item, command[command.index("--run-id") + 1],
+                                            "open", [7])
+                return 0, (json.dumps(receipt) + "\n").encode()
+            with self.assertRaisesRegex(reconcile.ReconcileError, "state_unsafe"):
+                fixture.run(runner)
+            self.assertEqual([], list(fixture.state_root.iterdir()))
+            old_record = json.loads((fixture.root / "old-state" / fixture.path.name).read_text(encoding="ascii"))
+            self.assertEqual("inflight", old_record["phase"])
+        finally:
+            fixture.close()
+
+    def test_four_provider_http_failures_leave_original_inflight_budget(self):
+        for provider in PROVIDERS:
+            for status in (401, 403, 429, 500):
+                with self.subTest(provider=provider, status=status):
+                    fixture = Fixture(provider, "open")
+                    calls = []
+                    try:
+                        def fetch_list(host, path, _headers):
+                            calls.append(("GET", host, path, status))
+                            raise readback.ReadbackError(f"http_{status}")
+                        def runner(_command, _timeout, _limit):
+                            with self.assertRaises(readback.ReadbackError):
+                                discover.discover(
+                                    fixture.item, binding_bridge=lambda _id: metadata(fixture.item),
+                                    observed_bridge=lambda _id, numbers: metadata(fixture.item, []),
+                                    fetch_list=fetch_list, token_reader=lambda _path: "fake-read-token",
+                                )
+                            return 1, b""
+                        with self.assertRaisesRegex(reconcile.ReconcileError, "child_uncertain"):
+                            fixture.run(runner)
+                        saved = fixture.load()
+                        self.assertEqual("inflight", saved["phase"])
+                        self.assertEqual(11, saved["budget_gets"])
+                        self.assertEqual(1, len(saved["run_ids"]))
+                        self.assertEqual(["GET"], [entry[0] for entry in calls])
+                        fixture.now = saved["next_eligible_ns"] + 1
+                        with self.assertRaisesRegex(reconcile.ReconcileError, "recovery_required"):
+                            fixture.run(lambda *_: self.fail("unexpected retry"))
+                    finally:
+                        fixture.close()
+
+    def test_real_local_child_orphan_partial_commit_and_same_id_replay(self):
+        fixture = Fixture("github", "known")
+        orphan_pid = None
+        try:
+            script = fixture.root / "fake-sweep.py"
+            pid_file = fixture.root / "orphan.pid"
+            marker = fixture.root / "first-page-receipt.txt"
+            script.write_text(
+                "import subprocess, sys\n"
+                "from pathlib import Path\n"
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+                "start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
+                "stderr=subprocess.DEVNULL)\n"
+                "Path(sys.argv[1]).write_text(str(child.pid))\n"
+                "Path(sys.argv[2]).write_text(sys.argv[3])\n"
+                "sys.exit(17)\n",
+                encoding="ascii",
+            )
+            def fake_command(_item, _key, _cursor, ids, _config):
+                return [sys.executable, str(script), str(pid_file), str(marker), ids[0]], 5, 256
+            with mock.patch.object(reconcile, "_child_command", side_effect=fake_command):
+                with self.assertRaisesRegex(reconcile.ReconcileError, "child_uncertain"):
+                    fixture.run(reconcile._run_child)
+            orphan_pid = int(pid_file.read_text(encoding="ascii"))
+            self.assertEqual(orphan_pid, os.getpgid(orphan_pid))
+            saved = fixture.load()
+            self.assertEqual("inflight", saved["phase"])
+            self.assertEqual(marker.read_text(encoding="ascii"), saved["run_ids"][0])
+            with self.assertRaisesRegex(reconcile.ReconcileError, "recovery_required"):
+                reconcile.recovery_gate(saved, now_ns=saved["next_eligible_ns"] + 1,
+                                        quiescent_at_ns=None, descendants_absent=False,
+                                        audit_preserved=True)
+            os.killpg(orphan_pid, signal.SIGTERM)
+            orphan_pid = None
+            gate = reconcile.recovery_gate(
+                saved, now_ns=saved["next_eligible_ns"] + 1,
+                quiescent_at_ns=saved["started_ns"] + reconcile.KNOWN_ENVELOPE_NS,
+                descendants_absent=True, audit_preserved=True,
+            )
+            saved["phase"] = "retry_ready"
+            saved["last_wall_ns"] = saved["started_ns"] + reconcile.KNOWN_ENVELOPE_NS
+            saved["next_eligible_ns"] = gate
+            fixture.save(saved)
+            fixture.now = gate - 1_000_000_000
+            def replay(command, _timeout, _limit):
+                self.assertEqual(saved["run_ids"][0], command[command.index("--first-run-id") + 1])
+                self.assertEqual(saved["run_ids"][1], command[command.index("--second-run-id") + 1])
+                value = known_receipt(fixture.item, saved["run_ids"][0], saved["run_ids"][1])
+                value["receipts"][0]["replayed"] = True
+                return 0, (json.dumps(value) + "\n").encode()
+            result = fixture.run(replay)
+            self.assertFalse(result["authoritative"])
+            self.assertEqual("complete", fixture.load()["phase"])
+            self.assertEqual(marker.read_text(encoding="ascii"), saved["run_ids"][0])
+        finally:
+            if orphan_pid is not None:
+                try:
+                    os.killpg(orphan_pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            fixture.close()
+
+    def test_new_policy_generation_preserves_old_audit_and_24_hour_gate(self):
+        fixture = Fixture("github", "open")
+        try:
+            with self.assertRaisesRegex(reconcile.ReconcileError, "child_uncertain"):
+                fixture.run(lambda *_: (1, b""))
+            old = fixture.load()
+            audit = fixture.root / "retired-state.json"
+            audit.write_bytes(fixture.path.read_bytes())
+            gate = reconcile.recovery_gate(
+                old, now_ns=old["next_eligible_ns"] + 1,
+                quiescent_at_ns=old["started_ns"] + reconcile.DISCOVERY_ENVELOPE_NS,
+                descendants_absent=True, audit_preserved=True,
+            )
+            next_id = uuid.uuid4().hex + uuid.uuid4().hex
+            row = fixture.policy.connections[fixture.item.connection_id]
+            ids = dict(row.state_ids)
+            ids["open"] = hashlib.sha256(next_id.encode("ascii")).hexdigest()
+            fixture.policy = replace(
+                fixture.policy, generation=2, deployment_id=str(uuid.uuid4()),
+                connections={fixture.item.connection_id: replace(row, state_ids=ids)},
+            )
+            fresh = dict(fixture.record)
+            fresh.update({"state_id": next_id, "generation": 2,
+                          "deployment_id": fixture.policy.deployment_id,
+                          "next_eligible_ns": gate})
+            fixture.save(fresh)
+            fixture.now = gate - 2_000_000_000
+            with self.assertRaisesRegex(reconcile.ReconcileError, "budget_exhausted"):
+                fixture.run(lambda *_: self.fail("early provider GET"))
+            fixture.now = gate - 1_000_000_000
+            def runner(command, _timeout, _limit):
+                receipt = discovery_receipt(fixture.item, command[command.index("--run-id") + 1],
+                                            "open", [7])
+                return 0, (json.dumps(receipt) + "\n").encode()
+            fixture.run(runner)
+            self.assertNotEqual(old["run_ids"], fixture.load()["run_ids"])
+            self.assertEqual(old, json.loads(audit.read_text(encoding="ascii")))
         finally:
             fixture.close()
 

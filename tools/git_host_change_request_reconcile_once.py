@@ -104,7 +104,7 @@ def _positive(value: object) -> int:
 def _parse_policy(raw: bytes) -> Policy:
     try:
         payload = _json_object(raw, "policy_invalid")
-        if set(payload) != POLICY_KEYS or payload["version"] != 1:
+        if set(payload) != POLICY_KEYS or type(payload["version"]) is not int or payload["version"] != 1:
             raise ReconcileError("policy_invalid")
         deployment = payload["deployment_id"]
         if not isinstance(deployment, str) or not snapshot.RUN_ID.fullmatch(deployment):
@@ -155,13 +155,14 @@ def _check_ancestors(path: Path, *, admin_uid: int, stop: Path = Path("/")) -> N
     raise ReconcileError("path_unsafe")
 
 
-def _read_regular(path: Path, limit: int, owner: int, *, max_mode: int,
-                  exact_mode: int | None = None) -> bytes:
+def _read_regular(path: Path | str, limit: int, owner: int, *, max_mode: int,
+                  exact_mode: int | None = None, directory_fd: int | None = None) -> bytes:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory_fd)
         try:
             opened = os.fstat(fd)
-            current = path.lstat()
+            current = (Path(path).lstat() if directory_fd is None else
+                       os.stat(path, dir_fd=directory_fd, follow_symlinks=False))
             if (not stat.S_ISREG(opened.st_mode) or opened.st_uid != owner
                     or opened.st_nlink != 1 or opened.st_mode & 0o777 & ~max_mode
                     or (exact_mode is not None and opened.st_mode & 0o777 != exact_mode)
@@ -186,16 +187,93 @@ def read_policy(path: Path = POLICY_PATH, *, admin_uid: int = 0, stop: Path = Pa
     return policy
 
 
-def _state_root(policy: Policy, *, operator_uid: int, admin_uid: int = 0, stop: Path = Path("/")) -> None:
+@dataclass
+class HeldPolicy:
+    policy: Policy
+    path: Path
+    fd: int
+    owner: int
+    stop: Path
+    dev: int
+    ino: int
+    digest: str
+
+    def check(self) -> None:
+        """Refuse a replaced or modified administrator policy during a pass."""
+        _check_ancestors(self.path.parent, admin_uid=self.owner, stop=self.stop)
+        try:
+            opened = os.fstat(self.fd)
+            current = self.path.lstat()
+            if (not stat.S_ISREG(opened.st_mode) or opened.st_uid != self.owner
+                    or opened.st_nlink != 1 or opened.st_mode & 0o777 & ~0o644
+                    or (opened.st_dev, opened.st_ino) != (self.dev, self.ino)
+                    or (current.st_dev, current.st_ino) != (self.dev, self.ino)
+                    or hashlib.sha256(os.pread(self.fd, MAX_POLICY_BYTES + 1, 0)).hexdigest() != self.digest):
+                raise ReconcileError("policy_changed")
+        except OSError as exc:
+            raise ReconcileError("policy_changed") from exc
+
+
+@contextmanager
+def held_policy(path: Path = POLICY_PATH, *, admin_uid: int = 0,
+                stop: Path = Path("/")) -> Iterator[HeldPolicy]:
+    _check_ancestors(path.parent, admin_uid=admin_uid, stop=stop)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise ReconcileError("policy_invalid") from exc
+    try:
+        opened = os.fstat(fd)
+        current = path.lstat()
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_uid != admin_uid
+                or opened.st_nlink != 1 or opened.st_mode & 0o777 & ~0o644
+                or (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino)
+                or opened.st_size > MAX_POLICY_BYTES):
+            raise ReconcileError("policy_invalid")
+        raw = os.pread(fd, MAX_POLICY_BYTES + 1, 0)
+        if len(raw) > MAX_POLICY_BYTES:
+            raise ReconcileError("policy_invalid")
+        policy = _parse_policy(raw)
+        guard = HeldPolicy(policy, path, fd, admin_uid, stop,
+                           opened.st_dev, opened.st_ino, hashlib.sha256(raw).hexdigest())
+        guard.check()
+        yield guard
+    except OSError as exc:
+        raise ReconcileError("policy_invalid") from exc
+    finally:
+        os.close(fd)
+
+
+def _state_root(policy: Policy, *, directory_fd: int | None = None,
+                operator_uid: int, admin_uid: int = 0, stop: Path = Path("/")) -> None:
     _check_ancestors(policy.state_root.parent, admin_uid=admin_uid, stop=stop)
     try:
         info = policy.state_root.lstat()
+        held = os.fstat(directory_fd) if directory_fd is not None else info
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != operator_uid
                 or info.st_mode & 0o777 != 0o700
-                or (info.st_dev, info.st_ino) != (policy.state_dev, policy.state_ino)):
+                or (info.st_dev, info.st_ino) != (policy.state_dev, policy.state_ino)
+                or not stat.S_ISDIR(held.st_mode) or held.st_uid != operator_uid
+                or held.st_mode & 0o777 != 0o700
+                or (held.st_dev, held.st_ino) != (policy.state_dev, policy.state_ino)):
             raise ReconcileError("state_unsafe")
     except OSError as exc:
         raise ReconcileError("state_unsafe") from exc
+
+
+@contextmanager
+def held_state_root(policy: Policy, *, operator_uid: int, admin_uid: int = 0,
+                    stop: Path = Path("/")) -> Iterator[int]:
+    _state_root(policy, operator_uid=operator_uid, admin_uid=admin_uid, stop=stop)
+    try:
+        fd = os.open(policy.state_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise ReconcileError("state_unsafe") from exc
+    try:
+        _state_root(policy, directory_fd=fd, operator_uid=operator_uid, admin_uid=admin_uid, stop=stop)
+        yield fd
+    finally:
+        os.close(fd)
 
 
 def _state_path(policy: Policy, connection_id: int, key: str) -> Path:
@@ -207,13 +285,14 @@ def _lock_path(policy: Policy, connection_id: int) -> Path:
 
 
 @contextmanager
-def _connection_lock(policy: Policy, connection_id: int, *, operator_uid: int) -> Iterator[None]:
+def _connection_lock(policy: Policy, connection_id: int, *, directory_fd: int,
+                     operator_uid: int) -> Iterator[None]:
     row = policy.connections[connection_id]
-    path = _lock_path(policy, connection_id)
+    name = _lock_path(policy, connection_id).name
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory_fd)
         opened = os.fstat(fd)
-        current = path.lstat()
+        current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
         if (not stat.S_ISREG(opened.st_mode) or opened.st_uid != operator_uid
                 or opened.st_mode & 0o777 != 0o600 or opened.st_nlink != 1
                 or (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino)
@@ -238,12 +317,13 @@ def _state_id_digest(value: str) -> str:
 def _validate_state(data: dict[str, object], policy: Policy, connection_id: int, key: str,
                     binding: readback.Binding) -> dict[str, object]:
     row = policy.connections[connection_id]
-    if set(data) != STATE_FIELDS or data["version"] != 1:
+    if set(data) != STATE_FIELDS or type(data["version"]) is not int or data["version"] != 1:
         raise ReconcileError("state_invalid")
     state_id = data["state_id"]
     if not isinstance(state_id, str) or not HEX64.fullmatch(state_id) or _state_id_digest(state_id) != row.state_ids[key]:
         raise ReconcileError("state_invalid")
-    if (data["deployment_id"] != policy.deployment_id or data["generation"] != policy.generation
+    if (data["deployment_id"] != policy.deployment_id
+            or type(data["generation"]) is not int or data["generation"] != policy.generation
             or type(data["connection_id"]) is not int or data["connection_id"] != connection_id
             or data["key"] != key or data["config_path"] != str(row.config_path)
             or data["binding_sha256"] != discovery.binding_sha256(binding)):
@@ -256,8 +336,22 @@ def _validate_state(data: dict[str, object], policy: Policy, connection_id: int,
         if type(value) is not int or not 0 <= value <= MAX_CLOCK_NS:
             raise ReconcileError("state_invalid")
     if (data["cursor"] > readback.MAX_ID or data["last_wall_ns"] < data["started_ns"]
-            or data["next_eligible_ns"] < data["started_ns"]
-            or data["budget_gets"] not in {0, 11, 20}):
+            or data["next_eligible_ns"] < data["started_ns"]):
+        raise ReconcileError("state_invalid")
+    expected_budget = 20 if key == "known" else 11
+    envelope = KNOWN_ENVELOPE_NS if key == "known" else DISCOVERY_ENVELOPE_NS
+    started = data["started_ns"]
+    finished = data["last_wall_ns"]
+    gate = data["next_eligible_ns"]
+    if phase == "ready":
+        if started != 0 or finished != 0 or data["budget_gets"] != 0:
+            raise ReconcileError("state_invalid")
+    elif (started == 0 or data["budget_gets"] != expected_budget
+          or (phase == "inflight" and (finished != started or gate < started + envelope + DAY_NS))
+          or (phase == "retry_ready" and
+              (finished < started + envelope or gate < max(started + envelope + DAY_NS,
+                                                            finished + DAY_NS)))
+          or (phase == "complete" and gate < finished + DAY_NS)):
         raise ReconcileError("state_invalid")
     run_ids = data["run_ids"]
     if (not isinstance(run_ids, list) or len(run_ids) > 2
@@ -282,29 +376,33 @@ def _validate_state(data: dict[str, object], policy: Policy, connection_id: int,
 
 
 def _read_state(policy: Policy, connection_id: int, key: str, binding: readback.Binding,
-                *, operator_uid: int) -> dict[str, object]:
-    path = _state_path(policy, connection_id, key)
+                *, directory_fd: int, operator_uid: int) -> dict[str, object]:
+    name = _state_path(policy, connection_id, key).name
     try:
-        data = _json_object(_read_regular(path, MAX_STATE_BYTES, operator_uid,
-                                          max_mode=0o600, exact_mode=0o600), "state_invalid")
+        data = _json_object(_read_regular(name, MAX_STATE_BYTES, operator_uid,
+                                          max_mode=0o600, exact_mode=0o600,
+                                          directory_fd=directory_fd), "state_invalid")
         return _validate_state(data, policy, connection_id, key, binding)
     except SyncError as exc:
         raise ReconcileError("state_invalid") from exc
 
 
 def _write_state(policy: Policy, connection_id: int, key: str, data: dict[str, object],
-                 binding: readback.Binding, *, operator_uid: int,
+                 binding: readback.Binding, *, directory_fd: int, operator_uid: int,
                  admin_uid: int = 0, trust_stop: Path = Path("/")) -> None:
     _validate_state(data, policy, connection_id, key, binding)
-    _state_root(policy, operator_uid=operator_uid, admin_uid=admin_uid, stop=trust_stop)
-    path = _state_path(policy, connection_id, key)
-    _read_regular(path, MAX_STATE_BYTES, operator_uid, max_mode=0o600, exact_mode=0o600)
+    _state_root(policy, directory_fd=directory_fd, operator_uid=operator_uid,
+                admin_uid=admin_uid, stop=trust_stop)
+    name = _state_path(policy, connection_id, key).name
+    _read_regular(name, MAX_STATE_BYTES, operator_uid, max_mode=0o600,
+                  exact_mode=0o600, directory_fd=directory_fd)
     raw = json.dumps(data, separators=(",", ":"), ensure_ascii=True).encode("ascii")
     if len(raw) > MAX_STATE_BYTES:
         raise ReconcileError("state_invalid")
-    temporary = policy.state_root / f".connection-{connection_id}-{key}-{uuid.uuid4().hex}.tmp"
+    temporary = f".connection-{connection_id}-{key}-{uuid.uuid4().hex}.tmp"
     try:
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=directory_fd)
         try:
             view = memoryview(raw)
             while view:
@@ -315,18 +413,15 @@ def _write_state(policy: Policy, connection_id: int, key: str, data: dict[str, o
             os.fsync(fd)
         finally:
             os.close(fd)
-        _state_root(policy, operator_uid=operator_uid, admin_uid=admin_uid, stop=trust_stop)
-        os.replace(temporary, path)
-        directory = os.open(policy.state_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        _state_root(policy, directory_fd=directory_fd, operator_uid=operator_uid,
+                    admin_uid=admin_uid, stop=trust_stop)
+        os.replace(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        os.fsync(directory_fd)
     except OSError as exc:
         raise ReconcileError("state_write_failed") from exc
     finally:
         try:
-            temporary.unlink()
+            os.unlink(temporary, dir_fd=directory_fd)
         except FileNotFoundError:
             pass
 
@@ -389,7 +484,13 @@ def _checked_known(payload: dict[str, object], binding: readback.Binding, cursor
         if len(checked) == 1 and checked[0]["has_more"]:
             raise ReconcileError("receipt_invalid")
         last = checked[-1]
-        if payload["has_more"] != last["has_more"] or payload["next_after_number"] != last["next_after_number"]:
+        top_next = payload["next_after_number"]
+        if ((payload["has_more"] and
+             (type(top_next) is not int or not cursor < top_next <= readback.MAX_ID))
+                or (not payload["has_more"] and top_next is not None)
+                or payload["has_more"] != last["has_more"]
+                or type(top_next) is not type(last["next_after_number"])
+                or top_next != last["next_after_number"]):
             raise ReconcileError("receipt_invalid")
         candidates = [number for row in checked for number in row["possible_missed_state_transition_numbers"]]
         return "at_most_two_journal_known_pages", candidates, last["next_after_number"] or 0
@@ -445,6 +546,7 @@ def recovery_gate(state: dict[str, object], *, now_ns: int, quiescent_at_ns: int
 
 def run_once(
     policy: Policy, binding: readback.Binding, key: str, *,
+    policy_check: Callable[[], None],
     runner: Callable[[list[str], int, int], tuple[int, bytes]] = _run_child,
     clock: Callable[[], int] = time.time_ns,
     operator_uid: int | None = None,
@@ -463,61 +565,85 @@ def run_once(
         readback._validate_binding(binding)
     except readback.ReadbackError as exc:
         raise ReconcileError("binding_invalid") from exc
-    _state_root(policy, operator_uid=operator_uid, admin_uid=admin_uid, stop=trust_stop)
-    with _connection_lock(policy, binding.connection_id, operator_uid=operator_uid):
-        _state_root(policy, operator_uid=operator_uid, admin_uid=admin_uid, stop=trust_stop)
-        state = _read_state(policy, binding.connection_id, key, binding, operator_uid=operator_uid)
-        now = _clock(clock())
-        if now < state["last_wall_ns"]:
-            raise ReconcileError("clock_invalid")
-        if state["phase"] == "inflight":
-            raise ReconcileError("recovery_required")
-        if now < state["next_eligible_ns"]:
-            raise ReconcileError("budget_exhausted")
-        budget = 20 if key == "known" else 11
-        cursor = state["cursor"]
-        run_ids = (state["run_ids"] if state["phase"] == "retry_ready" else
-                   [str(uuid.uuid4()) for _ in range(2 if key == "known" else 1)])
-        reserved = dict(state)
-        reserved.update({
-            "phase": "inflight", "run_ids": run_ids, "started_ns": now,
-            "last_wall_ns": now, "budget_gets": budget,
-            "next_eligible_ns": now + DAY_NS + (KNOWN_ENVELOPE_NS if key == "known" else DISCOVERY_ENVELOPE_NS),
-            "receipt_sha256": None, "candidate_numbers": [],
-        })
-        _write_state(policy, binding.connection_id, key, reserved, binding, operator_uid=operator_uid,
-                     admin_uid=admin_uid, trust_stop=trust_stop)
-        command, timeout, limit = _child_command(binding, key, cursor, run_ids, row.config_path)
-        try:
-            code, raw = runner(command, timeout, limit)
-        except Exception as exc:
-            raise ReconcileError("child_uncertain") from exc
-        finished = _clock(clock())
-        if finished < now:
-            raise ReconcileError("clock_invalid")
-        outcome = dict(reserved)
-        outcome["last_wall_ns"] = finished
-        outcome["next_eligible_ns"] = finished + DAY_NS
-        if code != 0:
-            raise ReconcileError("child_uncertain")
-        payload = _candidate_receipt(raw, limit)
-        if key == "known":
-            coverage, candidates, next_cursor = _checked_known(payload, binding, cursor, run_ids)
-        else:
-            coverage, candidates, next_cursor = _checked_discovery(payload, binding, key, run_ids[0])
-        outcome.update({
-            "phase": "complete", "cursor": next_cursor,
-            "receipt_sha256": hashlib.sha256(raw).hexdigest(),
-            "candidate_numbers": candidates,
-        })
-        _write_state(policy, binding.connection_id, key, outcome, binding, operator_uid=operator_uid,
-                     admin_uid=admin_uid, trust_stop=trust_stop)
-        return {
-            "connection_id": binding.connection_id, "mode": "known" if key == "known" else "discovery",
-            "state": None if key == "known" else key, "coverage": coverage,
-            "candidate_numbers": candidates, "next_after_number": next_cursor if key == "known" else None,
-            "budget_gets": budget, "authoritative": False, "persisted": True,
-        }
+    with held_state_root(policy, operator_uid=operator_uid, admin_uid=admin_uid, stop=trust_stop) as directory_fd:
+        with _connection_lock(policy, binding.connection_id, directory_fd=directory_fd,
+                              operator_uid=operator_uid):
+            policy_check()
+            _state_root(policy, directory_fd=directory_fd, operator_uid=operator_uid,
+                        admin_uid=admin_uid, stop=trust_stop)
+            state = _read_state(policy, binding.connection_id, key, binding,
+                                directory_fd=directory_fd, operator_uid=operator_uid)
+            now = _clock(clock())
+            if now < state["last_wall_ns"]:
+                raise ReconcileError("clock_invalid")
+            if state["phase"] == "inflight":
+                raise ReconcileError("recovery_required")
+            if now < state["next_eligible_ns"]:
+                raise ReconcileError("budget_exhausted")
+            budget = 20 if key == "known" else 11
+            cursor = state["cursor"]
+            run_ids = (state["run_ids"] if state["phase"] == "retry_ready" else
+                       [str(uuid.uuid4()) for _ in range(2 if key == "known" else 1)])
+            reserved = dict(state)
+            reserved.update({
+                "phase": "inflight", "run_ids": run_ids, "started_ns": now,
+                "last_wall_ns": now, "budget_gets": budget,
+                "next_eligible_ns": now + DAY_NS + (KNOWN_ENVELOPE_NS if key == "known" else DISCOVERY_ENVELOPE_NS),
+                "receipt_sha256": None, "candidate_numbers": [],
+            })
+            policy_check()
+            _write_state(policy, binding.connection_id, key, reserved, binding,
+                         directory_fd=directory_fd, operator_uid=operator_uid,
+                         admin_uid=admin_uid, trust_stop=trust_stop)
+            command, timeout, limit = _child_command(binding, key, cursor, run_ids, row.config_path)
+            policy_check()
+            _state_root(policy, directory_fd=directory_fd, operator_uid=operator_uid,
+                        admin_uid=admin_uid, stop=trust_stop)
+            try:
+                code, raw = runner(command, timeout, limit)
+            except Exception as exc:
+                policy_check()
+                _state_root(policy, directory_fd=directory_fd, operator_uid=operator_uid,
+                            admin_uid=admin_uid, stop=trust_stop)
+                raise ReconcileError("child_uncertain") from exc
+            policy_check()
+            _state_root(policy, directory_fd=directory_fd, operator_uid=operator_uid,
+                        admin_uid=admin_uid, stop=trust_stop)
+            finished = _clock(clock())
+            if finished < now:
+                raise ReconcileError("clock_invalid")
+            if code != 0:
+                raise ReconcileError("child_uncertain")
+            payload = _candidate_receipt(raw, limit)
+            if key == "known":
+                coverage, candidates, next_cursor = _checked_known(payload, binding, cursor, run_ids)
+            else:
+                coverage, candidates, next_cursor = _checked_discovery(payload, binding, key, run_ids[0])
+            outcome = dict(reserved)
+            outcome.update({
+                "phase": "complete", "cursor": next_cursor,
+                "last_wall_ns": finished, "next_eligible_ns": finished + DAY_NS,
+                "receipt_sha256": hashlib.sha256(raw).hexdigest(),
+                "candidate_numbers": candidates,
+            })
+            policy_check()
+            _write_state(policy, binding.connection_id, key, outcome, binding,
+                         directory_fd=directory_fd, operator_uid=operator_uid,
+                         admin_uid=admin_uid, trust_stop=trust_stop)
+            policy_check()
+            _state_root(policy, directory_fd=directory_fd, operator_uid=operator_uid,
+                        admin_uid=admin_uid, stop=trust_stop)
+            return {
+                "connection_id": binding.connection_id, "mode": "known" if key == "known" else "discovery",
+                "state": None if key == "known" else key, "coverage": coverage,
+                "candidate_numbers": candidates, "next_after_number": next_cursor if key == "known" else None,
+                "coverage_limit": (
+                    "journal_known_at_most_two_pages" if key == "known" else
+                    "github_shared_closed_list_first_ten" if binding.provider == "github" and key in {"closed", "merged"}
+                    else "first_provider_page_only"
+                ),
+                "budget_gets": budget, "authoritative": False, "persisted": True,
+            }
 
 
 def main() -> int:
@@ -536,16 +662,19 @@ def main() -> int:
                 or (args.mode == "discovery") != (args.state is not None)):
             raise ReconcileError("argument_invalid")
         identifier = int(args.connection_id)
-        policy = read_policy()
-        if identifier not in policy.connections or policy.connections[identifier].config_path != args.config:
-            raise ReconcileError("binding_invalid")
-        binding = readback.read_config(args.config)
-        if binding.connection_id != identifier:
-            raise ReconcileError("binding_invalid")
-        result = run_once(policy, binding, args.state if args.mode == "discovery" else "known")
-        output = json.dumps(result, separators=(",", ":"), ensure_ascii=True)
-        if len(output.encode("ascii")) > MAX_OUTPUT_BYTES:
-            raise ReconcileError("output_exceeded")
+        with held_policy() as guard:
+            policy = guard.policy
+            if identifier not in policy.connections or policy.connections[identifier].config_path != args.config:
+                raise ReconcileError("binding_invalid")
+            binding = readback.read_config(args.config)
+            if binding.connection_id != identifier:
+                raise ReconcileError("binding_invalid")
+            result = run_once(policy, binding, args.state if args.mode == "discovery" else "known",
+                              policy_check=guard.check)
+            output = json.dumps(result, separators=(",", ":"), ensure_ascii=True)
+            if len(output.encode("ascii")) > MAX_OUTPUT_BYTES:
+                raise ReconcileError("output_exceeded")
+            guard.check()
     except (ReconcileError, readback.ReadbackError, OSError, ValueError, TypeError) as exc:
         code = exc.code if isinstance(exc, ReconcileError) else "reconcile_failed"
         print(json.dumps({"status": "refused", "code": code}, separators=(",", ":")), file=sys.stderr)
