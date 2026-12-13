@@ -82,13 +82,24 @@ class Redmine::GitHost::IngressTest < ActiveSupport::TestCase
     assert_equal 202, deliver(github, deleted, signed_github_headers(deleted, 'deleted')).first
     assert_equal 'ignored', github.deliveries.last.sync_status
 
+    deleted_zero = JSON.parse(deleted)
+    deleted_zero['after'] = '0' * 40
+    deleted_zero = JSON.generate(deleted_zero)
+    assert_equal 202, deliver(github, deleted_zero, signed_github_headers(deleted_zero, 'deleted-zero')).first
+    assert_equal 'ignored', github.deliveries.last.sync_status
+
     forced = github_push_body(forced: true)
     assert_equal 202, deliver(github, forced, signed_github_headers(forced, 'forced')).first
     assert_equal 'ignored', github.deliveries.last.sync_status
 
     invalid = github_push_body(ref: 'refs/heads/../unsafe')
     assert_equal 400, deliver(github, invalid, signed_github_headers(invalid, 'invalid-ref')).first
-    assert_equal 2, github.deliveries.count
+
+    zero_target = JSON.parse(github_push_body)
+    zero_target['after'] = '0' * 40
+    zero_target = JSON.generate(zero_target)
+    assert_equal 400, deliver(github, zero_target, signed_github_headers(zero_target, 'zero-target')).first
+    assert_equal 3, github.deliveries.count
   end
 
   def test_verified_gitlab_push_creates_one_durable_pending_delivery

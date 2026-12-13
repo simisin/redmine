@@ -144,7 +144,8 @@ module Redmine
 
         ref = payload['ref']
         after = payload['after']
-        return :invalid unless safe_branch_ref?(ref) && after.is_a?(String) && after.match?(/\A[0-9a-f]{40}\z/)
+        return :invalid unless safe_branch_ref?(ref) && after.is_a?(String) &&
+                               after.match?(/\A[0-9a-f]{40}\z/) && after != '0' * 40
 
         {sync_status: 'pending', ref: ref, after_sha: after}
       rescue JSON::ParserError, URI::InvalidURIError
