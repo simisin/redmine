@@ -5,15 +5,19 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
 
 from python_files_index_shadow import (
+    DIGEST,
     FILENAME,
     FilesIndexShadowUnavailable,
     _author,
+    _certified_digest,
+    _certified_policy,
     _nonnegative_int,
     _origin,
     _positive_id,
@@ -162,3 +166,111 @@ def attachment_metadata_shadow_json(
         ValueError, RecursionError, AttributeError,
     ) as exc:
         raise AttachmentMetadataShadowUnavailable("Attachment shadow is unavailable") from exc
+
+
+def attachment_metadata_certified_json(
+    database_path: Path, attachment_id: int, trusted_origin: str,
+    approval: dict[str, str],
+) -> bytes:
+    """Verify a private Rails approval against one read-only SQLite snapshot."""
+    prefix = "X-Redmine-Python-Attachment-Metadata-"
+    expected = {
+        prefix + field for field in (
+            "Preflight", "Attachment-ID", "Project-ID", "Anonymous-ID",
+            "Role-ID", "Origin", "Digest",
+        )
+    }
+    if type(approval) is not dict or set(approval) != expected:
+        raise AttachmentMetadataShadowUnavailable("Rails approval fields are unsupported")
+    fields = {
+        key.removeprefix(prefix): value for key, value in approval.items()
+    }
+    if set(fields) != {
+        "Preflight", "Attachment-ID", "Project-ID", "Anonymous-ID",
+        "Role-ID", "Origin", "Digest",
+    } or fields["Preflight"] != "approved":
+        raise AttachmentMetadataShadowUnavailable("Rails approval shape is unsupported")
+    try:
+        attachment_id = _positive_id(attachment_id)
+        principals = []
+        for name in ("Attachment-ID", "Project-ID", "Anonymous-ID", "Role-ID"):
+            value = fields[name]
+            if not re.fullmatch(r"[1-9][0-9]{0,18}", value):
+                raise AttachmentMetadataShadowUnavailable("Rails approval ID is invalid")
+            parsed = _positive_id(int(value))
+            if str(parsed) != value:
+                raise AttachmentMetadataShadowUnavailable("Rails approval ID is not canonical")
+            principals.append(parsed)
+        approved_id, project_id, anonymous_id, role_id = principals
+        if approved_id != attachment_id:
+            raise AttachmentMetadataShadowUnavailable("Rails approval attachment differs")
+        origin = _origin(trusted_origin)
+        if fields["Origin"] != origin or not re.fullmatch(r"[0-9a-f]{64}", fields["Digest"]):
+            raise AttachmentMetadataShadowUnavailable("Rails approval origin or digest is invalid")
+        if os.environ.get("TZ") != "UTC" or time.timezone != 0:
+            raise AttachmentMetadataShadowUnavailable("Attachment certification requires UTC")
+        identity = _sqlite_file(database_path)
+        deadline = time.monotonic() + READ_SECONDS
+        uri = database_path.as_uri() + "?mode=ro&cache=private"
+        with closing(sqlite3.connect(uri, uri=True, timeout=READ_SECONDS)) as db:
+            db.execute("PRAGMA query_only = ON")
+            db.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
+            db.row_factory = sqlite3.Row
+            if db.execute("PRAGMA journal_mode").fetchone()[0] not in {
+                "delete", "persist", "truncate", "wal",
+            }:
+                raise AttachmentMetadataShadowUnavailable("SQLite journal mode is unsupported")
+            before_version = db.execute("PRAGMA data_version").fetchone()[0]
+            db.execute("BEGIN")
+            policy = _certified_policy(db, project_id, anonymous_id, role_id)
+            attachment = _attachment(db, attachment_id, origin)
+            rows = db.execute(
+                "SELECT container_type, container_id, digest, downloads, "
+                "typeof(container_type) AS container_type_type, "
+                "length(CAST(container_type AS BLOB)) AS container_type_bytes, "
+                "typeof(container_id) AS container_id_type, "
+                "typeof(digest) AS digest_type, length(CAST(digest AS BLOB)) AS digest_bytes, "
+                "typeof(downloads) AS downloads_type FROM attachments WHERE id = ? LIMIT 2",
+                (attachment_id,),
+            ).fetchall()
+            if len(rows) != 1:
+                raise AttachmentMetadataShadowUnavailable("Attachment selection changed")
+            row = rows[0]
+            if (
+                row["container_type_type"] != "text" or row["container_type_bytes"] != 7
+                or row["container_type"] != "Project"
+                or row["container_id_type"] != "integer"
+                or row["container_id"] != project_id
+                or row["digest_type"] != "text"
+                or row["downloads_type"] != "integer"
+            ):
+                raise AttachmentMetadataShadowUnavailable("Attachment container changed")
+            digest = _text(row, "digest", 64, required=True)
+            if not DIGEST.fullmatch(digest):
+                raise AttachmentMetadataShadowUnavailable("Attachment digest is unsupported")
+            downloads = _nonnegative_int(row["downloads"])
+            author = attachment["author"]
+            values = [
+                "attachment-metadata-v1", *policy, origin, attachment_id,
+                "Project", project_id, attachment["filename"], attachment["filesize"],
+                attachment["content_type"], attachment["description"],
+                attachment["content_url"], author["id"], author["name"],
+                attachment["created_on"], digest, downloads,
+            ]
+            if _certified_digest(values) != fields["Digest"]:
+                raise AttachmentMetadataShadowUnavailable("Approved attachment changed")
+            body = _render(attachment)
+            db.rollback()
+            if db.execute("PRAGMA data_version").fetchone()[0] != before_version:
+                raise AttachmentMetadataShadowUnavailable("Attachment database changed during read")
+        if _sqlite_file(database_path) != identity:
+            raise AttachmentMetadataShadowUnavailable("Attachment database changed during read")
+        return body
+    except AttachmentMetadataShadowUnavailable:
+        raise
+    except (
+        FilesIndexShadowUnavailable, ProjectRouteUnavailable, OSError, sqlite3.Error,
+        UnicodeError, OverflowError, RuntimeError, TypeError, ValueError,
+        RecursionError, AttributeError,
+    ) as exc:
+        raise AttachmentMetadataShadowUnavailable("Attachment certification is unavailable") from exc
