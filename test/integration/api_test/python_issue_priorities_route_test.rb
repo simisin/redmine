@@ -200,7 +200,59 @@ class Redmine::ApiTest::PythonIssuePrioritiesRouteTest < Redmine::ApiTest::Base
     priority&.update_columns(:name => previous_name) if previous_name
   end
 
+  test 'changed controller source refuses marked approval' do
+    require_sqlite_candidate
+    approved_response
+    original = Digest::SHA256.method(:file)
+    target = Rails.root.join('app/controllers/enumerations_controller.rb').to_s
+    changed = Struct.new(:hexdigest).new('0' * 64)
+    Digest::SHA256.define_singleton_method(:file) do |path|
+      path.to_s == target ? changed : original.call(path)
+    end
+    assert_marked_rails_fallback
+  ensure
+    Digest::SHA256.define_singleton_method(:file, original) if original
+  end
+
+  test 'changed callback inventory refuses marked approval' do
+    require_sqlite_candidate
+    approved_response
+    callbacks = EnumerationsController._process_action_callbacks.to_a
+    added = Object.new
+    added.define_singleton_method(:kind) {:after}
+    added.define_singleton_method(:filter) {:synthetic_write}
+    EnumerationsController.stubs(:_process_action_callbacks).returns(callbacks + [added])
+    assert_marked_rails_fallback
+  ensure
+    EnumerationsController.unstub(:_process_action_callbacks)
+  end
+
+  test 'changed JSON serializer setting refuses marked approval' do
+    require_sqlite_candidate
+    approved_response
+    ActiveSupport::JSON::Encoding.stubs(:escape_html_entities_in_json).returns(false)
+    assert_marked_rails_fallback
+  ensure
+    ActiveSupport::JSON::Encoding.unstub(:escape_html_entities_in_json)
+  end
+
+  test 'changed Rack middleware inventory refuses marked approval' do
+    require_sqlite_candidate
+    approved_response
+    Rails.application.middleware.stubs(:to_a).returns([])
+    assert_marked_rails_fallback
+  ensure
+    Rails.application.middleware.unstub(:to_a)
+  end
+
   private
+
+  def assert_marked_rails_fallback
+    get '/enumerations/issue_priorities.json', :headers => front_headers.merge(OWNER_HEADER => OWNER_TOKEN)
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
+    assert_kind_of Array, response.parsed_body.fetch('issue_priorities')
+  end
 
   def front_headers
     {
