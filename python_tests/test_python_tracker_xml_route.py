@@ -115,6 +115,7 @@ class TrackerXmlRouteTest(unittest.TestCase):
     def test_unsupported_xml_bits_order_and_broken_link_are_rejected(self):
         for change in (
             "UPDATE trackers SET name = 'A' || char(0) || 'B' WHERE id = 3",
+            "UPDATE trackers SET name = CAST(x'80' AS TEXT) WHERE id = 3",
             "UPDATE trackers SET description = char(128) WHERE id = 3",
             "UPDATE trackers SET fields_bits = -1 WHERE id = 3",
             "UPDATE trackers SET fields_bits = 1024 WHERE id = 3",
@@ -155,6 +156,29 @@ class TrackerXmlRouteTest(unittest.TestCase):
             self.assertIn(b"<trackers type=", self.render())
         with self.assertRaises(TrackerXmlUnavailable):
             self.render()
+
+    def test_too_many_rows_and_oversized_body_are_rejected(self):
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("DELETE FROM trackers")
+            db.executemany(
+                "INSERT INTO trackers VALUES (?, ?, 'A', NULL, 1023, NULL)",
+                ((identifier, identifier) for identifier in range(1, 258)),
+            )
+        with self.assertRaises(TrackerXmlUnavailable):
+            self.render(count=256)
+
+        values = ["tracker-xml-v1", 7, "login_required=0", "rest_api_enabled=1", 20]
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("DELETE FROM trackers")
+            db.executemany(
+                "INSERT INTO trackers VALUES (?, ?, 'A', ?, 1023, NULL)",
+                ((identifier, identifier, "B" * 4096) for identifier in range(1, 21)),
+            )
+        for identifier in range(1, 21):
+            values.extend((identifier, identifier, "A", "B" * 4096, 1023,
+                           None, None, None, 0))
+        with self.assertRaises(TrackerXmlUnavailable):
+            self.render(count=20, digest=_digest(tuple(values)))
 
 
 if __name__ == "__main__":

@@ -46,4 +46,20 @@ Nested Builder XML, `fields_bits` ordering, nullable default status, and plugin 
 - Iteration 2-3: Independent review found that a private 204 parser could accept malformed entity framing or an unverified encoded response. The plan now requires exactly four private fields, absent/zero Content-Length, an empty body, and absence of encoding, range, cookie, transfer, and validator headers, with rejection tests.
 - Iteration 2-4: Independent review found that Rack ETag alone does not protect against response compression. The plan now requires one explicit `Accept-Encoding: identity` request value and a pinned response-transforming middleware inventory/order, with compression and drift fallback tests.
 - Iteration 2-5: Independent review found that a default-status attribute needs separate escaping coverage from tracker text. The plan now includes quoted and XML-special status-name attribute canaries and parity tests.
-- Independent review pending. Do not begin implementation until this section records zero remaining findings.
+- Independent re-review of the corrected plan recorded zero remaining findings before Step 3 began.
+
+## Step 3: Implementation
+
+Implemented the guarded XML preflight after `Tracker.sorted.preload(:default_status).to_a`, preserving the existing JSON preflight before that query. A dedicated around callback records SQL writes, while the XML guard pins the final controller SHA-256 (`e0b5efbeadf2c01311c86db5170901fd028a42ef7f8cdfd5df8ec7947428a1e5`), the complete callback inventory, reviewed application and Builder sources, the Rack ETag behavior, and the observed Rails 8.1.4.1/Rack 3.2.9 middleware order. The Python route reads one query-only SQLite snapshot and produces the reviewed Builder XML shape. The front uses a distinct token, strict identity encoding request profile, two identical private approvals, and an ordinary Rails fallback for uncertainty. Exact-body and fallback tests cover linked status attributes, absent and empty descriptions, core-field ordering, malformed approval framing, source and middleware drift, and cross-owner regression. Implementation commits are `35252b3`, `0afe320`, and `b46be6d`, rebased onto Public main `6a757cb69ed8c83d091d611ffba0c243d44b73e7`.
+
+## Step 4: Verification
+
+Local gate on `b46be6d953a82c041268397810fd454b7357354b`:
+
+- Python full discovery: 742 tests passed with `python3 -m unittest discover -s python_tests -p 'test_*.py' -q`.
+- Ruby 3.3.14, dedicated SQLite test volume, four combined API owner suites: 51 runs, 232 assertions, zero failures, errors, or skips. The suites were tracker XML, tracker JSON, issue-status XML, and issue-status JSON.
+- Focused RuboCop: three changed Ruby files inspected with zero offenses.
+- Controller SHA-256 matches the guard. A tracked search found no other full-file `TrackersController` SHA consumer requiring refresh. The existing tracker JSON owner regression passed in the combined Ruby suite.
+- A changed-file Gitleaks directory scan found no leaks. Two public source SHA-256 values in the guard initially matched a generic API key heuristic; their exact lines now have documented `gitleaks:allow` annotations. No credential was involved.
+
+An independent isolated Ruby 3.3.14/Puma and localhost TLS probe of the exact frozen head is in progress. Step 4 remains open until its response-byte and fallback results and cleanup are recorded. Hosted CI and production activation remain unverified.
