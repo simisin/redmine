@@ -47,7 +47,7 @@ class PythonNewsGlobalIndexShadowTest(unittest.TestCase):
                 CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT, status INTEGER, is_public INTEGER, parent_id INTEGER);
                 CREATE TABLE enabled_modules (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT);
                 CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER, firstname TEXT, lastname TEXT);
-                CREATE TABLE roles (id INTEGER PRIMARY KEY, builtin INTEGER, permissions TEXT);
+                CREATE TABLE roles (id INTEGER PRIMARY KEY, builtin INTEGER, permissions TEXT, settings TEXT);
                 CREATE TABLE members (id INTEGER PRIMARY KEY, project_id INTEGER, user_id INTEGER);
                 CREATE TABLE news (id INTEGER PRIMARY KEY, project_id INTEGER, author_id INTEGER, comments_count INTEGER,
                                    title TEXT, summary TEXT, description TEXT, created_on TEXT);
@@ -62,7 +62,7 @@ class PythonNewsGlobalIndexShadowTest(unittest.TestCase):
             db.execute("INSERT INTO users VALUES (3, 'User', 1, 'Hanako', 'Smith')")
             db.execute("INSERT INTO users VALUES (6, 'AnonymousUser', 0, '', 'Anonymous')")
             db.execute("INSERT INTO users VALUES (13, 'GroupAnonymous', 0, '', 'Anonymous users')")
-            db.execute("INSERT INTO roles VALUES (?, 2, ?)", (5, self.permissions))
+            db.execute("INSERT INTO roles VALUES (?, 2, ?, NULL)", (5, self.permissions))
             db.execute("INSERT INTO news VALUES (7, 2, 3, 0, 'First', NULL, 'Body', '2026-12-12 00:00:00')")
         self.first = {
             "id": 7,
@@ -205,6 +205,41 @@ class PythonNewsGlobalIndexShadowTest(unittest.TestCase):
                 canonical_request=True, plugins_empty=True,
                 rails_view_news=True,
             )
+
+    def test_certified_snapshot_binds_order_project_role_and_rendered_values(self):
+        from python_news_global_index_shadow import _digest, news_global_index_certified_json
+
+        values = [
+            "global-news-index-v1", 6, 13, 5, self.permissions, None,
+            1, 0, 25, 2, "Project", 1,
+            7, 2, 3, "Hanako Smith", "First", None, "Body",
+            "2026-12-12T00:00:00Z", 0,
+        ]
+        approval = {
+            "expected_ids": (7,), "expected_count": 1,
+            "expected_project_id": 2, "expected_anonymous_id": 6,
+            "expected_group_id": 13, "expected_role_id": 5,
+            "expected_role_digest": self.digest,
+            "expected_digest": _digest(values),
+        }
+        before = self.database.read_bytes()
+        self.assertEqual(
+            self.oracle([self.first]),
+            news_global_index_certified_json(self.database, **approval),
+        )
+        self.assertEqual(before, self.database.read_bytes())
+        for change in (
+            {"expected_ids": (8,)}, {"expected_count": 2},
+            {"expected_ids": ([],)},
+            {"expected_ids": (7, 7), "expected_count": 2},
+            {"expected_project_id": 3}, {"expected_role_digest": "0" * 64},
+            {"expected_digest": "0" * 64},
+        ):
+            with self.subTest(change=change), self.assertRaises(NewsGlobalIndexShadowUnavailable):
+                news_global_index_certified_json(self.database, **{**approval, **change})
+        self.update("UPDATE news SET title = 'After approval'")
+        with self.assertRaisesRegex(NewsGlobalIndexShadowUnavailable, "approval changed"):
+            news_global_index_certified_json(self.database, **approval)
 
 
 if __name__ == "__main__":

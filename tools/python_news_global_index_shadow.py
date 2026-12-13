@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -25,6 +26,7 @@ from python_project_route import ProjectRouteUnavailable, _sqlite_file, _timesta
 MAX_NEWS = 25
 MAX_ORACLE_BYTES = 256 * 1024
 READ_SECONDS = 0.5
+DIGEST = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 
 
 class NewsGlobalIndexShadowUnavailable(ValueError):
@@ -101,7 +103,10 @@ def _setting(db: sqlite3.Connection, name: str, allowed: set[str | None], *, req
         raise NewsGlobalIndexShadowUnavailable("News API setting changed")
 
 
-def _identity(db: sqlite3.Connection, anonymous_id: int, group_id: int, role_id: int, role_digest: str) -> None:
+def _identity(
+    db: sqlite3.Connection, anonymous_id: int, group_id: int,
+    role_id: int, role_digest: str,
+) -> tuple[str, str | None]:
     anonymous = db.execute(
         "SELECT id, substr(type, 1, 33) AS type, status, "
         "typeof(status) AS status_kind, typeof(type) AS type_kind, "
@@ -115,7 +120,9 @@ def _identity(db: sqlite3.Connection, anonymous_id: int, group_id: int, role_id:
         "SELECT id, builtin, typeof(builtin) AS builtin_kind, "
         "substr(permissions, 1, 16385) AS permissions, "
         "typeof(permissions) AS permission_kind, "
-        "length(CAST(permissions AS BLOB)) AS permission_size "
+        "length(CAST(permissions AS BLOB)) AS permission_size, "
+        "substr(settings, 1, 16385) AS settings, typeof(settings) AS settings_kind, "
+        "length(CAST(settings AS BLOB)) AS settings_size "
         "FROM roles WHERE builtin = 2 LIMIT 2"
     ).fetchall()
     if len(anonymous) != 1 or len(groups) != 1 or len(roles) != 1:
@@ -135,6 +142,25 @@ def _identity(db: sqlite3.Connection, anonymous_id: int, group_id: int, role_id:
     )
     if hashlib.sha256(permissions.encode("utf-8")).hexdigest() != role_digest:
         raise NewsGlobalIndexShadowUnavailable("Anonymous permissions changed")
+    settings = _bounded_text(
+        role["settings"], role["settings_kind"], role["settings_size"], 16_384,
+    )
+    return permissions, settings
+
+
+def _digest(values: list[object]) -> str:
+    encoded = bytearray()
+    for value in values:
+        if value is None:
+            encoded.extend(b"N:")
+        elif type(value) is int and value >= 0:
+            encoded.extend(f"I{value}:".encode("ascii"))
+        elif type(value) is str:
+            part = value.encode("utf-8")
+            encoded.extend(f"S{len(part)}:".encode("ascii") + part)
+        else:
+            raise NewsGlobalIndexShadowUnavailable("Approval field is invalid")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _render(items: list[dict[str, object]]) -> bytes:
@@ -156,6 +182,7 @@ def _render(items: list[dict[str, object]]) -> bytes:
 def _read_page(
     database_path: Path, oracle_ids: list[int], anonymous_id: int,
     group_id: int, role_id: int, role_digest: str,
+    certify: tuple[int, str] | None = None,
 ) -> bytes:
     if os.environ.get("TZ") != "UTC" or time.timezone != 0:
         raise NewsGlobalIndexShadowUnavailable("News shadow requires UTC")
@@ -175,7 +202,14 @@ def _read_page(
         _setting(db, "rest_api_enabled", {"1"}, required=True)
         _setting(db, "login_required", {None, "0"})
         _setting(db, "user_format", {None, "firstname_lastname"})
-        _identity(db, anonymous_id, group_id, role_id, role_digest)
+        permissions, role_settings = _identity(
+            db, anonymous_id, group_id, role_id, role_digest,
+        )
+        if certify is not None and db.execute(
+            "SELECT 1 FROM members WHERE user_id IN (?, ?) LIMIT 1",
+            (anonymous_id, group_id),
+        ).fetchone():
+            raise NewsGlobalIndexShadowUnavailable("Anonymous membership changed")
 
         count = db.execute("SELECT COUNT(*) FROM news").fetchone()[0]
         if type(count) is not int or count < 0 or count > MAX_NEWS:
@@ -205,6 +239,8 @@ def _read_page(
             raise NewsGlobalIndexShadowUnavailable("News attachments or comments require Rails")
 
         project_id = None
+        project_name = None
+        module_id = 0
         if rows:
             project_ids = {_id(row["project_id"]) for row in rows if row["project_kind"] == "integer"}
             if len(project_ids) != 1 or any(row["project_kind"] != "integer" for row in rows):
@@ -235,8 +271,9 @@ def _read_page(
                 "SELECT id FROM enabled_modules WHERE project_id = ? AND name = 'news' LIMIT 2",
                 (project_id,),
             ).fetchall()
-            if len(modules) != 1 or _id(modules[0]["id"]) <= 0:
+            if len(modules) != 1:
                 raise NewsGlobalIndexShadowUnavailable("News module is unsupported")
+            module_id = _id(modules[0]["id"])
             if db.execute(
                 "SELECT 1 FROM members WHERE project_id = ? AND user_id IN (?, ?) LIMIT 1",
                 (project_id, anonymous_id, group_id),
@@ -297,6 +334,25 @@ def _read_page(
             })
         if timestamps != sorted(set(timestamps), reverse=True):
             raise NewsGlobalIndexShadowUnavailable("News order is ambiguous")
+        if certify is not None:
+            expected_project_id, expected_digest = certify
+            if (project_id or 0) != expected_project_id:
+                raise NewsGlobalIndexShadowUnavailable("Approved News project changed")
+            values: list[object] = [
+                "global-news-index-v1", anonymous_id, group_id, role_id,
+                permissions, role_settings, count, 0, MAX_NEWS,
+                project_id or 0, project_name, module_id,
+            ]
+            for item in items:
+                project = item["project"]
+                author = item["author"]
+                values.extend((
+                    item["id"], project["id"], author["id"], author["name"],
+                    item["title"], item["summary"], item["description"],
+                    item["created_on"], 0,
+                ))
+            if _digest(values) != expected_digest:
+                raise NewsGlobalIndexShadowUnavailable("News approval changed")
         db.rollback()
         if db.execute("PRAGMA data_version").fetchone()[0] != before_version:
             raise NewsGlobalIndexShadowUnavailable("News database changed during read")
@@ -340,3 +396,39 @@ def news_global_index_shadow_json(
         TypeError, ValueError, RecursionError,
     ) as exc:
         raise NewsGlobalIndexShadowUnavailable("News shadow is unavailable") from exc
+
+
+def news_global_index_certified_json(
+    database_path: Path, *, expected_ids: tuple[int, ...], expected_count: int,
+    expected_project_id: int, expected_anonymous_id: int,
+    expected_group_id: int, expected_role_id: int,
+    expected_role_digest: str, expected_digest: str,
+) -> bytes:
+    """Recheck a Rails-approved page without authorizing or serving its request."""
+    if (
+        type(expected_ids) is not tuple or len(expected_ids) > MAX_NEWS
+        or type(expected_count) is not int or expected_count != len(expected_ids)
+        or type(expected_project_id) is not int or expected_project_id < 0
+        or type(expected_role_digest) is not str or DIGEST.fullmatch(expected_role_digest) is None
+        or type(expected_digest) is not str or DIGEST.fullmatch(expected_digest) is None
+    ):
+        raise NewsGlobalIndexShadowUnavailable("News approval is invalid")
+    try:
+        for identifier in (*expected_ids, expected_anonymous_id, expected_group_id, expected_role_id):
+            _id(identifier)
+        if len(set(expected_ids)) != len(expected_ids):
+            raise NewsGlobalIndexShadowUnavailable("Approved News IDs are duplicated")
+        if expected_project_id:
+            _id(expected_project_id)
+        return _read_page(
+            database_path, list(expected_ids), expected_anonymous_id,
+            expected_group_id, expected_role_id, expected_role_digest,
+            (expected_project_id, expected_digest),
+        )
+    except NewsGlobalIndexShadowUnavailable:
+        raise
+    except (
+        NewsRouteUnavailable, ProjectRouteUnavailable, OSError, sqlite3.Error,
+        RuntimeError, UnicodeError, OverflowError, TypeError, ValueError,
+    ) as exc:
+        raise NewsGlobalIndexShadowUnavailable("News certification is unavailable") from exc
