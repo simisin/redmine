@@ -23,6 +23,11 @@ from websockets.exceptions import ConnectionClosed
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from python_front_controller import (
+    ISSUE_PRIORITIES_XML_PREFIX,
+    ISSUE_PRIORITIES_XML_PREFLIGHT_HEADER,
+    ISSUE_PRIORITIES_XML_ANONYMOUS_ID_HEADER,
+    ISSUE_PRIORITIES_XML_COUNT_HEADER,
+    ISSUE_PRIORITIES_XML_DIGEST_HEADER,
     ROLE_DETAIL_XML_PREFLIGHT_HEADER,
     ROLE_DETAIL_XML_ANONYMOUS_ID_HEADER,
     ROLE_DETAIL_XML_ROLE_ID_HEADER,
@@ -256,6 +261,10 @@ from python_issue_priorities_route import (
     _approval_digest as issue_priority_json_digest,
     issue_priorities_approved_json,
     issue_priorities_json_with_oracle,
+)
+from python_issue_priorities_xml_route import (
+    _digest as issue_priority_xml_digest,
+    issue_priorities_xml,
 )
 from python_time_entry_activities_route import (
     _approval_digest as time_entry_activity_json_digest,
@@ -2602,6 +2611,129 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             issue_priorities_owner_token=token,
         )
         return database_path, original_body, token, front
+
+    def prepare_issue_priorities_xml_owner(self):
+        database_path, _, _, _ = self.prepare_issue_priorities_owner()
+        token = b"synthetic-priorities-xml-token-only"
+        front = PythonFrontController(
+            puma_socket=self.socket_path,
+            public_host="redmine.example.test",
+            issue_priorities_xml_database=database_path,
+            issue_priorities_xml_owner_mode=True,
+            issue_priorities_xml_owner_token=token,
+        )
+        return database_path, token, front
+
+    @staticmethod
+    def issue_priorities_xml_approval_headers():
+        values = [
+            "issue-priority-xml-v1", 7, "login_required=0", "rest_api_enabled=1",
+            "issue_priorities", "issue_priority", 1, 0,
+            2, 1, "IssuePriority", None, "Inactive", 0, 0, 0,
+        ]
+        return [
+            (ISSUE_PRIORITIES_XML_PREFLIGHT_HEADER, b"approved"),
+            (ISSUE_PRIORITIES_XML_ANONYMOUS_ID_HEADER, b"7"),
+            (ISSUE_PRIORITIES_XML_COUNT_HEADER, b"1"),
+            (ISSUE_PRIORITIES_XML_DIGEST_HEADER, issue_priority_xml_digest(values).encode()),
+            (b"cache-control", b"private, no-store"),
+            (b"content-length", b"0"),
+            (b"date", b"Mon, 01 Jan 2024 00:00:00 GMT"),
+            (b"x-frame-options", b"SAMEORIGIN"),
+            (b"x-xss-protection", b"1; mode=block"),
+            (b"x-content-type-options", b"nosniff"),
+            (b"x-download-options", b"noopen"),
+            (b"x-permitted-cross-domain-policies", b"none"),
+            (b"referrer-policy", b"strict-origin-when-cross-origin"),
+        ]
+
+    async def test_issue_priorities_xml_owner_uses_two_strict_approvals(self):
+        database, token, front = self.prepare_issue_priorities_xml_owner()
+        approval = self.issue_priorities_xml_approval_headers()
+        self.backend.response_status = 204
+        self.backend.response_headers = approval
+        self.backend.response_chunks = [b""]
+        output = await self.request(
+            front=front, method="GET", path=b"/enumerations/issue_priorities.xml",
+            query=b"", chunks=[b""],
+            headers=[(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")],
+        )
+        body = issue_priorities_xml(
+            database, expected_anonymous_id=7, expected_count=1,
+            expected_digest=approval[3][1].decode(),
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(1, front.issue_priorities_xml_owned_responses)
+        for request in self.backend.requests:
+            self.assertIn((ISSUE_PRIORITIES_XML_PREFLIGHT_HEADER, token), request["headers"])
+        headers = output[0]["headers"]
+        self.assertIn((b"content-type", b"application/xml; charset=utf-8"), headers)
+        self.assertIn((b"content-length", str(len(body)).encode()), headers)
+        self.assertIn((b"etag", b'W/"' + hashlib.sha256(body).hexdigest()[:32].encode() + b'"'), headers)
+        self.assertFalse(any(name.startswith(b"x-redmine-python-") for name, _ in headers))
+
+    def test_issue_priorities_xml_approval_rejects_all_header_side_effects(self):
+        _, _, front = self.prepare_issue_priorities_xml_owner()
+        approval = self.issue_priorities_xml_approval_headers()
+        self.assertIsNotNone(front._issue_priorities_xml_approval(204, approval, b""))
+        for name in (b"date", b"x-frame-options", b"x-xss-protection",
+                     b"x-content-type-options", b"x-download-options",
+                     b"x-permitted-cross-domain-policies", b"referrer-policy"):
+            with self.subTest(name=name):
+                removed = [(key, value) for key, value in approval if key != name]
+                self.assertIsNone(front._issue_priorities_xml_approval(204, removed, b""))
+        for extra in ((b"set-cookie", b"session=x"), (b"location", b"/other"),
+                      (b"content-encoding", b"gzip"), (b"unknown", b"value"),
+                      (ISSUE_PRIORITIES_XML_PREFIX + b"unexpected", b"value"),
+                      (b"date", b"Mon, 01 Jan 2024 00:00:00 GMT")):
+            with self.subTest(extra=extra):
+                self.assertIsNone(front._issue_priorities_xml_approval(204, approval + [extra], b""))
+        self.assertIsNone(front._issue_priorities_xml_approval(204, approval, b"effect"))
+
+    async def test_issue_priorities_xml_bad_second_approval_fetches_ordinary_rails(self):
+        _, _, front = self.prepare_issue_priorities_xml_owner()
+        approval = self.issue_priorities_xml_approval_headers()
+        ordinary = b"rails-fallback"
+        self.backend.scripted_responses = [
+            (204, approval, [b""]),
+            (204, approval + [(b"set-cookie", b"bad=1")], [b""]),
+            (200, [(b"content-type", b"application/xml"),
+                   (b"content-length", str(len(ordinary)).encode())], [ordinary]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/enumerations/issue_priorities.xml",
+            query=b"", chunks=[b""],
+            headers=[(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")],
+        )
+        self.assertEqual(ordinary, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(3, len(self.backend.requests))
+        self.assertNotIn(ISSUE_PRIORITIES_XML_PREFLIGHT_HEADER,
+                         [name for name, _ in self.backend.requests[-1]["headers"]])
+        self.assertEqual(0, front.issue_priorities_xml_owned_responses)
+
+    async def test_issue_priorities_xml_snapshot_unavailable_fetches_ordinary_rails(self):
+        database, _, front = self.prepare_issue_priorities_xml_owner()
+        with sqlite3.connect(database) as connection:
+            connection.execute("UPDATE settings SET value = '0' WHERE name = 'rest_api_enabled'")
+        ordinary = b"rails-snapshot-fallback"
+        self.backend.scripted_responses = [
+            (204, self.issue_priorities_xml_approval_headers(), [b""]),
+            (200, [(b"content-type", b"application/xml"),
+                   (b"content-length", str(len(ordinary)).encode())], [ordinary]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/enumerations/issue_priorities.xml",
+            query=b"", chunks=[b""],
+            headers=[(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")],
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(ordinary, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertNotIn(ISSUE_PRIORITIES_XML_PREFLIGHT_HEADER,
+                         [name for name, _ in self.backend.requests[-1]["headers"]])
+        self.assertEqual(0, front.issue_priorities_xml_owned_responses)
 
     @staticmethod
     def issue_priorities_json_approval_headers():
