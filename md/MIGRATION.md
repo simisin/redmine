@@ -395,6 +395,30 @@ Changeset, or write to a Git host. Every receipt and the combined result are
 provider state. Stop invoking this wrapper to roll it back. Keep any saved
 snapshot rows for historical continuity.
 
+The optional `git_host_change_request_reconcile_once.py` coordinator can
+schedule one persistent historical audit pass for one connection and one
+`open`, `closed`, `merged`, or journal-known mode. It uses the first provider
+page for each discovery state (at most 11 GETs) or two known pages (at most
+20 GETs). A fixed administrator policy, owner-only state, immutable child run
+IDs, and a per-connection lock enforce a conservative rolling 24-hour gate.
+Unexpected child exit or malformed output keeps the pass `inflight` until
+manual recovery checks nested processes and committed receipts. Its candidates
+are nonauthoritative audit leads; it cannot establish complete Git-host sync
+or repair a missed webhook. GitHub terminal results explicitly identify the
+shared first-ten closed-list limit with `coverage_limit`. See
+[the coordinator contract](GIT_HOST_CHANGE_REQUEST_RECONCILE_ONCE_PLAN.md)
+for provisioning, invocation, coverage, and recovery.
+
+Maintainer rule for bounded reconciliation: stop the timer, hold the old
+per-connection lock, and verify direct and separately grouped descendants have
+ended before changing policy, state, child code, or dependencies. Keep the
+initial known cursor at zero, enforce exact integer cursors and phase-specific
+budget/gate invariants, and retain run IDs after uncertain failures. When the
+child process graph changes, repeat the disposable SQLite partial-commit and
+same-ID replay test; HTTP failures must pass through the bounded four-host
+transport fixture. Report only historical `authoritative:false` candidates,
+never a complete inventory or permission to repair a delivery.
+
 ### Event-driven refresh of signed-journal-known requests
 
 An accepted, repository-bound change-request event now creates one durable
