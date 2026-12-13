@@ -14,6 +14,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from python_time_entry_index_shadow import (
     TimeEntryIndexShadowUnavailable,
+    _digest,
+    _entry_values,
+    time_entry_index_certified_json,
     time_entry_index_shadow_json,
 )
 
@@ -46,6 +49,14 @@ class TimeEntryIndexShadowTest(unittest.TestCase):
                 CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT,
                     status INTEGER, firstname TEXT, lastname TEXT);
                 INSERT INTO users VALUES (4, 'User', 1, 'Alice', 'Example');
+                INSERT INTO users VALUES (1, 'AnonymousUser', 0, '', 'Anonymous');
+                CREATE TABLE roles (id INTEGER PRIMARY KEY, builtin INTEGER,
+                    permissions TEXT, settings TEXT, time_entries_visibility TEXT);
+                INSERT INTO roles VALUES (2, 2, '--- :view_time_entries', NULL, 'all');
+                CREATE TABLE members (id INTEGER PRIMARY KEY, user_id INTEGER,
+                    project_id INTEGER);
+                CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT);
+                INSERT INTO settings VALUES (1, 'rest_api_enabled', '1');
                 CREATE TABLE enumerations (id INTEGER PRIMARY KEY, type TEXT,
                     name TEXT, active INTEGER, project_id INTEGER);
                 INSERT INTO enumerations VALUES (2, 'TimeEntryActivity', 'Design', 1, NULL);
@@ -61,14 +72,18 @@ class TimeEntryIndexShadowTest(unittest.TestCase):
     def insert_entries(self, count: int) -> list[int]:
         with closing(sqlite3.connect(self.database)) as db, db:
             for identifier in range(1, count + 1):
-                db.execute(
-                    "INSERT INTO time_entries VALUES (?, 3, NULL, 4, 2, 1.5, ?, ?, ?, ?)",
-                    (identifier, "Sea & <tag> 日本語" if identifier == 1 else "Work",
-                     f"2026-12-{identifier:02d}",
-                     f"2026-12-{identifier:02d} 00:00:00",
-                     f"2026-12-{identifier:02d} 01:00:00"),
-                )
+                self.insert_entry(db, identifier)
         return list(range(count, 0, -1))
+
+    @staticmethod
+    def insert_entry(db: sqlite3.Connection, identifier: int) -> None:
+        db.execute(
+            "INSERT INTO time_entries VALUES (?, 3, NULL, 4, 2, 1.5, ?, ?, ?, ?)",
+            (identifier, "Sea & <tag> 日本語" if identifier == 1 else "Work",
+             f"2026-12-{identifier:02d}",
+             f"2026-12-{identifier:02d} 00:00:00",
+             f"2026-12-{identifier:02d} 01:00:00"),
+        )
 
     def oracle(self, ids: list[int]) -> bytes:
         entries = []
@@ -112,6 +127,11 @@ class TimeEntryIndexShadowTest(unittest.TestCase):
         with closing(sqlite3.connect(self.database)) as db, db:
             db.execute("UPDATE time_entries SET comments = 'Changed' WHERE id = 1")
         with self.assertRaisesRegex(TimeEntryIndexShadowUnavailable, "differs from Rails"):
+            time_entry_index_shadow_json(self.database, body)
+
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE time_entries SET comments = ? WHERE id = 1", ("x" * 4097,))
+        with self.assertRaises(TimeEntryIndexShadowUnavailable):
             time_entry_index_shadow_json(self.database, body)
 
         for statement in (
@@ -158,6 +178,74 @@ class TimeEntryIndexShadowTest(unittest.TestCase):
         ids = self.insert_entries(26)
         with self.assertRaisesRegex(TimeEntryIndexShadowUnavailable, "Oracle page is unsupported"):
             time_entry_index_shadow_json(self.database, self.oracle(ids))
+
+    def certification_digest(self, ids: list[int]) -> str:
+        values: list[object] = [
+            "time-entry-index-v1", 1, 2, "--- :view_time_entries", None,
+            "all", len(ids), 0, 25,
+        ]
+        for entry in json.loads(self.oracle(ids))["time_entries"]:
+            values.extend(_entry_values(entry, 1))
+        return _digest(values)
+
+    def test_certified_snapshot_checks_selection_and_typed_values(self) -> None:
+        self.insert_entries(1)
+        proof = self.certification_digest([1])
+        before = self.database.read_bytes()
+        self.assertEqual(
+            self.oracle([1]),
+            time_entry_index_certified_json(self.database, (1,), 1, 1, 2, proof),
+        )
+        self.assertEqual(before, self.database.read_bytes())
+
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE time_entries SET comments = 'Changed' WHERE id = 1")
+        with self.assertRaisesRegex(TimeEntryIndexShadowUnavailable, "approval changed"):
+            time_entry_index_certified_json(self.database, (1,), 1, 1, 2, proof)
+
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE time_entries SET comments = 'Sea & <tag> 日本語' WHERE id = 1")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            self.insert_entry(db, 2)
+        with self.assertRaisesRegex(TimeEntryIndexShadowUnavailable, "selection changed"):
+            time_entry_index_certified_json(self.database, (1,), 1, 1, 2, proof)
+
+    def test_certified_policy_and_malformed_approvals_fail_closed(self) -> None:
+        proof = self.certification_digest([])
+        for ids, count, anonymous_id, role_id, digest in (
+            ((1, 1), 2, 1, 2, proof),
+            ((1,), 0, 1, 2, proof),
+            ((), 0, 0, 2, proof),
+            ((), 0, 1, 2, "bad"),
+        ):
+            with self.assertRaisesRegex(TimeEntryIndexShadowUnavailable, "approval is invalid"):
+                time_entry_index_certified_json(
+                    self.database, ids, count, anonymous_id, role_id, digest,
+                )
+
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE roles SET time_entries_visibility = 'own' WHERE id = 2")
+        with self.assertRaisesRegex(TimeEntryIndexShadowUnavailable, "Anonymous role changed"):
+            time_entry_index_certified_json(self.database, (), 0, 1, 2, proof)
+
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE roles SET time_entries_visibility = 'all', permissions = ? "
+                       "WHERE id = 2", ("x" * 16385,))
+        with self.assertRaises(TimeEntryIndexShadowUnavailable):
+            time_entry_index_certified_json(self.database, (), 0, 1, 2, proof)
+
+    def test_certified_page_rejects_a_new_twenty_sixth_row(self) -> None:
+        self.insert_entries(25)
+        ids = tuple(range(25, 0, -1))
+        proof = self.certification_digest(list(ids))
+        self.assertEqual(
+            self.oracle(list(ids)),
+            time_entry_index_certified_json(self.database, ids, 25, 1, 2, proof),
+        )
+        with closing(sqlite3.connect(self.database)) as db, db:
+            self.insert_entry(db, 26)
+        with self.assertRaisesRegex(TimeEntryIndexShadowUnavailable, "selection changed"):
+            time_entry_index_certified_json(self.database, ids, 25, 1, 2, proof)
 
 
 if __name__ == "__main__":
