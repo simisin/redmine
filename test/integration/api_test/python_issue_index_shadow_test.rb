@@ -192,6 +192,31 @@ class Redmine::ApiTest::PythonIssueIndexShadowTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'the front forwarded envelope can certify but extra forwarded headers stay on Rails' do
+    require_sqlite_shadow
+    with_shadow_settings do
+      Issue.delete_all
+      headers = {
+        CERTIFY_HEADER => CERTIFY_TOKEN,
+        'Host' => 'redmine.example.test:39473',
+        'X-Forwarded-For' => '203.0.113.9',
+        'X-Forwarded-Host' => 'redmine.example.test:39473',
+        'X-Forwarded-Port' => '39473',
+        'X-Forwarded-Proto' => 'https'
+      }
+      get '/issues.json', headers: headers
+      assert_response :no_content
+      assert_equal 'approved', response.headers[CERTIFY_HEADER]
+
+      get '/issues.json', headers: headers.merge('X-Forwarded-Prefix' => '/synthetic')
+      assert_response :ok
+      assert_nil response.headers[CERTIFY_HEADER]
+
+      get '/issues.json', headers: headers.merge('Authorization' => 'Bearer synthetic')
+      assert_not_equal 'approved', response.headers[CERTIFY_HEADER]
+    end
+  end
+
   test 'an additional hook listener prevents certification' do
     require_sqlite_shadow
     with_shadow_settings do
@@ -208,6 +233,23 @@ class Redmine::ApiTest::PythonIssueIndexShadowTest < Redmine::ApiTest::Base
 
       IssuesController.any_instance.stubs(:python_issue_index_preflight?).returns(false)
       assert_fallback_parity({CERTIFY_HEADER => CERTIFY_TOKEN})
+    end
+  end
+
+  test 'non SQLite adapters keep the marked issue index on Rails' do
+    skip 'SQLite certification is tested separately' if ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+
+    with_settings(rest_api_enabled: '1', login_required: '0', user_format: 'firstname_lastname') do
+      get '/issues.json'
+      assert_response :ok
+      get '/issues.json'
+      assert_response :ok
+      expected = response_fingerprint
+
+      get '/issues.json', headers: {CERTIFY_HEADER => CERTIFY_TOKEN}
+      assert_response :ok
+      assert_equal expected, response_fingerprint
+      assert_nil response.headers[CERTIFY_HEADER]
     end
   end
 

@@ -589,8 +589,11 @@ class IssuesController < ApplicationController
                    If-Unmodified-Since If-Range Range X-Redmine-Nometa]
     return false unless request.headers['Authorization'].nil? &&
                         forbidden.all? {|name| request.headers[name].nil?} &&
-                        request.headers['Cookie'].blank? &&
-                        request.headers.env.keys.grep(/\AHTTP_X_FORWARDED_/).empty?
+                        request.headers['Cookie'].blank?
+
+    forwarded_headers = request.headers.env.keys.grep(/\AHTTP_X_FORWARDED_/)
+    return false if (forwarded_headers - %w[HTTP_X_FORWARDED_FOR HTTP_X_FORWARDED_HOST
+                                            HTTP_X_FORWARDED_PORT HTTP_X_FORWARDED_PROTO]).any?
 
     if (body = request.body)
       return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
