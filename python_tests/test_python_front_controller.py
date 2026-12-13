@@ -37,6 +37,10 @@ from python_front_controller import (
     USERS_DETAIL_USER_ID_HEADER,
     USERS_DETAIL_ANONYMOUS_ID_HEADER,
     USERS_DETAIL_DIGEST_HEADER,
+    MY_ACCOUNT_PREFIX,
+    MY_ACCOUNT_PREFLIGHT_HEADER,
+    MY_ACCOUNT_USER_ID_HEADER,
+    MY_ACCOUNT_DIGEST_HEADER,
     PROJECTS_INDEX_PREFLIGHT_HEADER,
     PROJECTS_INDEX_IDS_HEADER,
     PROJECTS_INDEX_COUNT_HEADER,
@@ -8473,6 +8477,122 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 news_detail_database=database_path, news_detail_owner_mode=True,
                 news_detail_owner_token=token,
             )
+
+
+    async def test_my_account_oauth_owner_and_callback_safe_fallback(self):
+        database = Path(self.directory.name) / "my-account.sqlite3"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        token = b"synthetic-my-account-owner-token-for-tests"
+        body = b'{"user":{"id":11,"admin":false}}'
+        approval = [
+            (b"cache-control", b"private, no-store"),
+            (MY_ACCOUNT_PREFLIGHT_HEADER, b"approved"),
+            (MY_ACCOUNT_USER_ID_HEADER, b"11"),
+            (MY_ACCOUNT_DIGEST_HEADER, b"a" * 64),
+        ]
+        request_headers = [
+            (b"host", b"redmine.example.test"),
+            (b"authorization", b"Bearer " + b"x" * 40),
+        ]
+        with patch("python_front_controller.my_account_json", return_value=body) as render:
+            front = PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                my_account_database=database, my_account_owner_mode=True,
+                my_account_owner_token=token,
+            )
+            self.backend.scripted_responses = [
+                (204, [*approval, (b"content-security-policy", b"first")], [b""]),
+                (204, [*approval, (b"content-security-policy", b"second")], [b""]),
+            ]
+            output = await self.request(
+                front=front, method="GET", path=b"/my/account.json", query=b"",
+                chunks=[b""], headers=request_headers,
+            )
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.my_account_owned_responses)
+        self.assertIn((b"content-security-policy", b"second"), output[0]["headers"])
+        self.assertNotIn((b"content-security-policy", b"first"), output[0]["headers"])
+        self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"),
+                      output[0]["headers"])
+        self.assertIn((b"etag", b'W/"' + hashlib.sha256(body).hexdigest()[:32].encode() + b'"'),
+                      output[0]["headers"])
+        self.assertFalse(any(name.startswith(MY_ACCOUNT_PREFIX)
+                             for name, _ in output[0]["headers"]))
+        self.assertEqual(2, len([req for req in self.backend.requests
+                                 if (MY_ACCOUNT_PREFLIGHT_HEADER, token) in req["headers"]]))
+        render.assert_called_once_with(
+            database, expected_user_id=11, expected_digest="a" * 64,
+        )
+
+        ordinary_204 = (204, [(b"cache-control", b"private")], [b""])
+        for responses, expected_count in (
+            ([ordinary_204], 1),
+            ([(204, approval, [b""]), ordinary_204], 2),
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = responses
+            with patch("python_front_controller.my_account_json", return_value=body):
+                output = await self.request(
+                    front=front, method="GET", path=b"/my/account.json",
+                    query=b"", chunks=[b""], headers=request_headers,
+                )
+            self.assertEqual(204, output[0]["status"])
+            self.assertEqual(expected_count, len(self.backend.requests))
+
+        fallback = (200, [(b"content-type", b"application/json")], [b'{"rails":true}'])
+        for responses, expected_count, marker_free_last in (
+            ([(204, [*approval, (MY_ACCOUNT_DIGEST_HEADER, b"b" * 64)], [b""]), fallback], 2, True),
+            ([(204, approval, [b""]), (204, [*approval, (b"set-cookie", b"x=y")], [b""]), fallback], 3, True),
+            ([(204, approval, [b""]), fallback], 2, False),
+            ([fallback], 1, False),
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = responses
+            with patch("python_front_controller.my_account_json", return_value=body):
+                output = await self.request(
+                    front=front, method="GET", path=b"/my/account.json",
+                    query=b"", chunks=[b""], headers=request_headers,
+                )
+            self.assertEqual(expected_count, len(self.backend.requests))
+            self.assertEqual(fallback[2][0], b"".join(item.get("body", b"") for item in output[1:]))
+            if marker_free_last:
+                self.assertNotIn(MY_ACCOUNT_PREFLIGHT_HEADER,
+                                 [name for name, _ in self.backend.requests[-1]["headers"]])
+
+        for extra_headers in (
+            [], [(b"x-redmine-api-key", b"key")], [(b"cookie", b"session=x")],
+            [(MY_ACCOUNT_PREFLIGHT_HEADER, b"forged")],
+            [(b"authorization", b"Bearer " + b"x" * 40),
+             (b"authorization", b"Bearer " + b"y" * 40)],
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [fallback]
+            headers = [(b"host", b"redmine.example.test"), *extra_headers]
+            if extra_headers and extra_headers[0][0] != b"authorization":
+                headers.append((b"authorization", b"Bearer " + b"x" * 40))
+            output = await self.request(
+                front=front, method="GET", path=b"/my/account.json",
+                query=b"", chunks=[b""], headers=headers,
+            )
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertEqual(200, output[0]["status"])
+            self.assertNotIn(MY_ACCOUNT_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[0]["headers"]])
 
 
 if __name__ == "__main__":
