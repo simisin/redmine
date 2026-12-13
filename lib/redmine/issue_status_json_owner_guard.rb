@@ -117,6 +117,11 @@ module Redmine
         method.owner == Rack::ETag && method.source_location&.first == rack_etag
       end
 
+      etag_middlewares = Rails.application.middleware.select {|middleware| middleware.klass == Rack::ETag}
+      return false unless etag_middlewares.length == 1 &&
+                          etag_middlewares.first.args == ['no-cache'] &&
+                          etag_middlewares.first.block.nil?
+
       empty = Redmine::Views::Builders::Json.new(controller.request, controller.response)
       empty.array(:issue_statuses) {nil}
       return false unless empty.output == '{"issue_statuses":[]}'

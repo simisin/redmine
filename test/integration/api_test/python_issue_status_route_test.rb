@@ -61,6 +61,10 @@ class Redmine::ApiTest::PythonIssueStatusRouteTest < Redmine::ApiTest::Base
 
   test 'valid private preflight binds the complete JSON status list' do
     require_sqlite_candidate
+    etag_middlewares = Rails.application.middleware.select {|middleware| middleware.klass == Rack::ETag}
+    assert_equal 1, etag_middlewares.length
+    assert_equal ['no-cache'], etag_middlewares.first.args
+    assert_nil etag_middlewares.first.block
     with_owner_token do
       Redmine::Plugin.stubs(:registered_plugins).returns({})
       Redmine::PluginLoader.stubs(:directories).returns([])
@@ -265,6 +269,32 @@ class Redmine::ApiTest::PythonIssueStatusRouteTest < Redmine::ApiTest::Base
       Redmine::Plugin.stubs(:registered_plugins).returns({})
       Redmine::PluginLoader.stubs(:directories).returns([])
       Rack::ETag.any_instance.stubs(:digest_body).returns('changed')
+      get '/issue_statuses.json', headers: front_headers.merge(OWNER_HEADER => OWNER_TOKEN)
+      assert_response :success
+      assert_nil response.headers[OWNER_HEADER]
+    end
+  end
+
+  test 'changed Rack ETag middleware options refuse owner approval' do
+    require_sqlite_candidate
+    with_owner_token do
+      Redmine::Plugin.stubs(:registered_plugins).returns({})
+      Redmine::PluginLoader.stubs(:directories).returns([])
+      middleware = Rails.application.middleware.find {|item| item.klass == Rack::ETag}
+      middleware.stubs(:args).returns(['public, max-age=3600'])
+      get '/issue_statuses.json', headers: front_headers.merge(OWNER_HEADER => OWNER_TOKEN)
+      assert_response :success
+      assert_nil response.headers[OWNER_HEADER]
+    end
+  end
+
+  test 'duplicate Rack ETag middleware refuses owner approval' do
+    require_sqlite_candidate
+    with_owner_token do
+      Redmine::Plugin.stubs(:registered_plugins).returns({})
+      Redmine::PluginLoader.stubs(:directories).returns([])
+      middleware = Rails.application.middleware.find {|item| item.klass == Rack::ETag}
+      Rails.application.middleware.stubs(:select).returns([middleware, middleware])
       get '/issue_statuses.json', headers: front_headers.merge(OWNER_HEADER => OWNER_TOKEN)
       assert_response :success
       assert_nil response.headers[OWNER_HEADER]
