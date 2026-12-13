@@ -344,7 +344,7 @@ def _validate_state(data: dict[str, object], policy: Policy, connection_id: int,
     finished = data["last_wall_ns"]
     gate = data["next_eligible_ns"]
     if phase == "ready":
-        if started != 0 or finished != 0 or data["budget_gets"] != 0:
+        if started != 0 or finished != 0 or data["budget_gets"] != 0 or data["cursor"] != 0:
             raise ReconcileError("state_invalid")
     elif (started == 0 or data["budget_gets"] != expected_budget
           or (phase == "inflight" and (finished != started or gate < started + envelope + DAY_NS))
@@ -475,9 +475,15 @@ def _checked_known(payload: dict[str, object], binding: readback.Binding, cursor
                 {"status": "ready", "binding_sha256": snapshot.binding_sha256(binding), "receipt": row},
                 binding, run_ids[index], expected_cursor, row.get("replayed"),
             )
+            next_number = valid["next_after_number"]
+            if (type(valid["after_number"]) is not int or valid["after_number"] != expected_cursor
+                    or (valid["has_more"] and
+                        (type(next_number) is not int or not expected_cursor < next_number <= readback.MAX_ID))
+                    or (not valid["has_more"] and next_number is not None)):
+                raise ReconcileError("receipt_invalid")
             checked.append(valid)
             if index == 0 and valid["has_more"]:
-                expected_cursor = valid["next_after_number"]
+                expected_cursor = next_number
         if (len(checked) == 2 and (not checked[0]["has_more"] or checked[1]["count"] == 0
                                    or checked[1]["after_number"] != checked[0]["next_after_number"])):
             raise ReconcileError("receipt_invalid")
