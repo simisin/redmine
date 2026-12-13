@@ -45,3 +45,19 @@ Two Rails approvals repeat callbacks and add latency; the anonymous, nil-project
 - Iteration 2-1: A parent review found that "first 32 hex SHA-256 bytes" was ambiguous and incorrectly used a byte unit. The plan now says the first 32 hexadecimal characters of SHA-256(body). The locally installed Rack 3.2.9 `rack/etag.rb` has the same SHA-256 as the XML guard's pin (`10c8723f...`); its `digest_body` confirms the hexadecimal-character truncation. Independent review remains pending; Step 3 has not started.
 - Iteration 2-2: A review found that `X-Redmine-Nometa` was absent from the explicit JSON eligibility and fallback cases, despite its rejection by adjacent owners. The plan now rejects it and requires an ordinary Rails fallback test. Independent re-review remains pending; Step 3 has not started.
 - Independent review of plan commit `573a0112e7a4473b36bc5cafc076b994fc166c6d` found zero remaining findings. Step 2 exit criteria are met.
+
+## Step 3: Implementation
+
+On the isolated PR #127 planning base, runtime commit `2a36b77` replaced the old single-approval tracker JSON owner with a dedicated anonymous-only path. Rails now binds its complete selected tracker, linked-status, bitmask, and ordered core-field data into a typed digest. The Python front requires two identical, strictly framed approvals around a single query-only SQLite snapshot before sending native JSON bytes, private cache policy, weak ETag, and stable security headers. Owner mode removes the legacy owner registration and suppresses the separate tracker shadow promotion. The JSON guard pins the Rails, JSON encoder, Rack, and middleware contract, and the XML guard's shared-controller pin and callback inventory were refreshed. Commit `0c85b96` added focused Python and Rails acceptance and fallback tests and updated the front-controller guide. The implementation is complete on this isolated base; it will be rebased and its shared source pins refreshed after PR #127 merges, before final verification and delivery.
+
+## Step 4: Verification
+
+Pending frozen-head verification and independent Puma/TLS probe after the PR #127 merge.
+
+## Step 5: Code review
+
+Pending Step 4 completion.
+
+## Step 6: Maintainer rule update
+
+Pending Step 5 zero-finding review.
