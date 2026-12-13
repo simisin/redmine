@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -25,6 +26,11 @@ HOST = re.compile(
     r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
     r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\Z"
 )
+APPROVAL_PREFIX = "X-Redmine-Python-Files-Index-"
+APPROVAL_FIELDS = {
+    "Preflight", "IDs", "Count", "Project-ID", "Anonymous-ID", "Role-ID",
+    "Origin", "Digest",
+}
 
 
 class FilesIndexShadowUnavailable(ValueError):
@@ -295,3 +301,197 @@ def files_index_shadow_json(
         RuntimeError, json.JSONDecodeError, TypeError, ValueError, RecursionError,
     ) as exc:
         raise FilesIndexShadowUnavailable("Files shadow is unavailable") from exc
+
+
+def _approval(approval: dict[str, str], project_id: int, trusted_origin: str) -> tuple[list[int], int, int, str]:
+    if type(approval) is not dict or set(approval) != {
+        APPROVAL_PREFIX + field for field in APPROVAL_FIELDS
+    } or any(type(value) is not str or not value.isascii() for value in approval.values()):
+        raise FilesIndexShadowUnavailable("Files approval headers are invalid")
+    fields = {field: approval[APPROVAL_PREFIX + field] for field in APPROVAL_FIELDS}
+    if fields["Preflight"] != "approved" or fields["Origin"] != trusted_origin:
+        raise FilesIndexShadowUnavailable("Files approval origin is invalid")
+    if fields["Project-ID"] != str(project_id) or not re.fullmatch(r"[0-9]{1,2}", fields["Count"]):
+        raise FilesIndexShadowUnavailable("Files approval project or count is invalid")
+    count = int(fields["Count"])
+    if count > MAX_FILES or fields["Count"] != str(count):
+        raise FilesIndexShadowUnavailable("Files approval count is invalid")
+    ids_raw = fields["IDs"].split(",") if fields["IDs"] else []
+    if len(ids_raw) != count or any(
+        not re.fullmatch(r"[1-9][0-9]{0,18}", value) for value in ids_raw
+    ):
+        raise FilesIndexShadowUnavailable("Files approval IDs are invalid")
+    ids = [_positive_id(int(value)) for value in ids_raw]
+    if ids != list(dict.fromkeys(ids)) or fields["IDs"] != ",".join(map(str, ids)):
+        raise FilesIndexShadowUnavailable("Files approval IDs are duplicated")
+    principals: list[int] = []
+    for field in ("Anonymous-ID", "Role-ID"):
+        value = fields[field]
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", value):
+            raise FilesIndexShadowUnavailable("Files approval principal is invalid")
+        principals.append(_positive_id(int(value)))
+        if value != str(principals[-1]):
+            raise FilesIndexShadowUnavailable("Files approval principal is not canonical")
+    digest = fields["Digest"]
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise FilesIndexShadowUnavailable("Files approval digest is invalid")
+    return ids, principals[0], principals[1], digest
+
+
+def _certified_policy(db: sqlite3.Connection, project_id: int, anonymous_id: int, role_id: int) -> list[object]:
+    _project_is_supported(db, project_id)
+    if db.execute(
+        "SELECT 1 FROM versions WHERE project_id = ? LIMIT 1", (project_id,),
+    ).fetchone() is not None:
+        raise FilesIndexShadowUnavailable("Files project has versions")
+    modules = db.execute(
+        "SELECT id, typeof(id) AS id_type FROM enabled_modules "
+        "WHERE project_id = ? AND name = 'files' LIMIT 2", (project_id,),
+    ).fetchall()
+    if len(modules) != 1 or modules[0]["id_type"] != "integer":
+        raise FilesIndexShadowUnavailable("Files module is ambiguous")
+    module_id = _positive_id(modules[0]["id"])
+
+    anonymous = db.execute(
+        "SELECT id, substr(type, 1, 33) AS type, status, "
+        "substr(lastname, 1, 33) AS lastname, typeof(type) AS type_type, "
+        "length(CAST(type AS BLOB)) AS type_bytes, "
+        "typeof(status) AS status_type, typeof(lastname) AS lastname_type, "
+        "length(CAST(lastname AS BLOB)) AS lastname_bytes "
+        "FROM users WHERE id = ? LIMIT 2", (anonymous_id,),
+    ).fetchall()
+    if len(anonymous) != 1 or tuple(anonymous[0][name] for name in (
+        "id", "type", "status", "lastname", "type_type", "type_bytes",
+        "status_type", "lastname_type", "lastname_bytes",
+    )) != (anonymous_id, "AnonymousUser", 0, "Anonymous", "text", 13, "integer", "text", 9):
+        raise FilesIndexShadowUnavailable("Anonymous principal changed")
+    unique_anonymous = db.execute(
+        "SELECT id, substr(lastname, 1, 33) AS lastname, "
+        "length(CAST(lastname AS BLOB)) AS lastname_bytes "
+        "FROM users WHERE type = 'AnonymousUser' LIMIT 2",
+    ).fetchall()
+    if [tuple(row) for row in unique_anonymous] != [(anonymous_id, "Anonymous", 9)]:
+        raise FilesIndexShadowUnavailable("Anonymous principal is ambiguous")
+
+    roles = db.execute(
+        "SELECT id, builtin, substr(permissions, 1, 16385) AS permissions, "
+        "substr(settings, 1, 16385) AS settings, "
+        "substr(issues_visibility, 1, 33) AS issues_visibility, "
+        "substr(time_entries_visibility, 1, 33) AS time_entries_visibility, "
+        "typeof(builtin) AS builtin_type, "
+        "typeof(permissions) AS permissions_type, "
+        "length(CAST(permissions AS BLOB)) AS permissions_bytes, "
+        "typeof(settings) AS settings_type, length(CAST(settings AS BLOB)) AS settings_bytes, "
+        "typeof(issues_visibility) AS issues_visibility_type, "
+        "length(CAST(issues_visibility AS BLOB)) AS issues_visibility_bytes, "
+        "typeof(time_entries_visibility) AS time_entries_visibility_type, "
+        "length(CAST(time_entries_visibility AS BLOB)) AS time_entries_visibility_bytes "
+        "FROM roles WHERE id = ? LIMIT 2", (role_id,),
+    ).fetchall()
+    if len(roles) != 1 or roles[0]["id"] != role_id or roles[0]["builtin_type"] != "integer" or roles[0]["builtin"] != 2:
+        raise FilesIndexShadowUnavailable("Anonymous role changed")
+    role = roles[0]
+    permissions = _text(role, "permissions", 16_384, required=True)
+    settings = _text(role, "settings", 16_384)
+    issue_visibility = _text(role, "issues_visibility", 32)
+    time_visibility = _text(role, "time_entries_visibility", 32)
+    if [row[0] for row in db.execute("SELECT id FROM roles WHERE builtin = 2 LIMIT 2")] != [role_id]:
+        raise FilesIndexShadowUnavailable("Anonymous role is ambiguous")
+    if db.execute(
+        "SELECT 1 FROM members JOIN users ON users.id = members.user_id "
+        "WHERE users.type IN ('AnonymousUser', 'GroupAnonymous') LIMIT 1",
+    ).fetchone() is not None:
+        raise FilesIndexShadowUnavailable("Anonymous membership changed")
+
+    settings_rows = db.execute(
+        "SELECT name, substr(value, 1, 4097) AS value, typeof(value) AS value_type, "
+        "length(CAST(value AS BLOB)) AS value_bytes FROM settings "
+        "WHERE name IN ('login_required', 'rest_api_enabled', 'user_format') "
+        "ORDER BY name LIMIT 4",
+    ).fetchall()
+    if len(settings_rows) > 3 or len({row["name"] for row in settings_rows}) != len(settings_rows):
+        raise FilesIndexShadowUnavailable("Files settings are ambiguous")
+    setting_values = {
+        row["name"]: _text(row, "value", 4096) for row in settings_rows
+    }
+    if (
+        setting_values.get("login_required") not in {None, "0"}
+        or setting_values.get("rest_api_enabled") != "1"
+        or setting_values.get("user_format") not in {None, "firstname_lastname"}
+    ):
+        raise FilesIndexShadowUnavailable("Files settings changed")
+    return [
+        anonymous_id, 0, "Anonymous", role_id, permissions, settings,
+        issue_visibility, time_visibility,
+        setting_values.get("login_required"), setting_values.get("rest_api_enabled"),
+        setting_values.get("user_format"), project_id, 1, 1, module_id,
+    ]
+
+
+def _certified_digest(values: list[object]) -> str:
+    encoded = bytearray()
+    for value in values:
+        if value is None:
+            encoded.extend(b"N:")
+        elif type(value) is int and value >= 0:
+            encoded.extend(f"I{value}:".encode("ascii"))
+        elif type(value) is str:
+            part = value.encode("utf-8")
+            encoded.extend(f"S{len(part)}:".encode("ascii") + part)
+        else:
+            raise FilesIndexShadowUnavailable("Files approval field is invalid")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def files_index_certified_json(
+    database_path: Path, project_id: int, trusted_origin: str, approval: dict[str, str],
+) -> bytes:
+    """Verify a private Rails approval against one read-only snapshot; never authorize serving."""
+    try:
+        project_id = _positive_id(project_id)
+        origin = _origin(trusted_origin)
+        ids, anonymous_id, role_id, expected_digest = _approval(approval, project_id, origin)
+        if os.environ.get("TZ") != "UTC" or time.timezone != 0:
+            raise FilesIndexShadowUnavailable("Files certification requires UTC")
+        identity = _sqlite_file(database_path)
+        deadline = time.monotonic() + READ_SECONDS
+        uri = database_path.as_uri() + "?mode=ro&cache=private"
+        with closing(sqlite3.connect(uri, uri=True, timeout=READ_SECONDS)) as db:
+            db.execute("PRAGMA query_only = ON")
+            db.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
+            db.row_factory = sqlite3.Row
+            if db.execute("PRAGMA journal_mode").fetchone()[0] not in {
+                "delete", "persist", "truncate", "wal",
+            }:
+                raise FilesIndexShadowUnavailable("SQLite journal mode is unsupported")
+            before_version = db.execute("PRAGMA data_version").fetchone()[0]
+            db.execute("BEGIN")
+            policy_values = _certified_policy(db, project_id, anonymous_id, role_id)
+            actual_ids, files = _files(db, project_id, origin)
+            if actual_ids != ids:
+                raise FilesIndexShadowUnavailable("Approved file selection changed")
+            values: list[object] = ["files-index-v1", *policy_values, origin, len(files)]
+            for file in files:
+                author = file["author"]
+                values.extend([
+                    file["id"], file["filename"], file["filesize"],
+                    file["content_type"], file["description"], file["content_url"],
+                    author["id"], author["name"], file["created_on"],
+                    file["digest"], file["downloads"],
+                ])
+            if _certified_digest(values) != expected_digest:
+                raise FilesIndexShadowUnavailable("Approved files changed")
+            body = _json_bytes(files)
+            db.rollback()
+            if db.execute("PRAGMA data_version").fetchone()[0] != before_version:
+                raise FilesIndexShadowUnavailable("Files database changed during certification")
+        if _sqlite_file(database_path) != identity:
+            raise FilesIndexShadowUnavailable("Files database changed during certification")
+        return body
+    except FilesIndexShadowUnavailable:
+        raise
+    except (
+        ProjectRouteUnavailable, OSError, sqlite3.Error, UnicodeError, OverflowError,
+        RuntimeError, TypeError, ValueError, RecursionError,
+    ) as exc:
+        raise FilesIndexShadowUnavailable("Files certification is unavailable") from exc
