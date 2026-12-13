@@ -2838,7 +2838,16 @@ class PythonFrontController:
                         attachment_approval = None
                         private_second_passthrough = False
                         second_fallback = False
-                        if owner_route is not None and response.status_code == 204:
+                        if (
+                            owner_route is not None and response.status_code == 204
+                            and not (
+                                owner_route.kind == "attachment_metadata"
+                                and not any(
+                                    name.lower().startswith(ATTACHMENT_METADATA_PREFIX)
+                                    for name, _ in response.headers.raw
+                                )
+                            )
+                        ):
                             if approved == [ISSUE_STATUS_PREFLIGHT_APPROVED]:
                                 rendered = None
                                 render = owner_route.render
@@ -3988,7 +3997,13 @@ class PythonFrontController:
                                         stream=True,
                                     )
                                     second_headers = self._response_headers(second.headers.raw)
-                                    if second.status_code == 204:
+                                    if second.status_code == 204 and not (
+                                        owner_route.kind == "attachment_metadata"
+                                        and not any(
+                                            name.lower().startswith(ATTACHMENT_METADATA_PREFIX)
+                                            for name, _ in second.headers.raw
+                                        )
+                                    ):
                                         approval_parser = (
                                             self._files_index_approval
                                             if owner_route.kind == "files_index"

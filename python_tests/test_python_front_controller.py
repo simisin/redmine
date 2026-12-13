@@ -5761,6 +5761,29 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, len(self.backend.requests))
         self.assertEqual(plugin[2][0], b"".join(item.get("body", b"") for item in output[1:]))
 
+    async def test_attachment_metadata_native_204_uses_one_callback_per_response(self):
+        _, _, front, render = self.prepare_attachment_metadata_owner()
+        path = b"/attachments/7.json"
+        native = (204, [(b"cache-control", b"no-store")], [b""])
+        self.backend.scripted_responses = [native]
+        output = await self.request(front=front, method="GET", path=path, query=b"", chunks=[b""])
+        self.assertEqual(204, output[0]["status"])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertEqual(0, front.attachment_metadata_owned_responses)
+        render.assert_not_called()
+
+        self.backend.requests.clear()
+        render.return_value = b'{"attachment":{"id":7}}'
+        self.backend.scripted_responses = [
+            (204, self.attachment_metadata_approval(), [b""]), native,
+        ]
+        output = await self.request(front=front, method="GET", path=path, query=b"", chunks=[b""])
+        self.assertEqual(204, output[0]["status"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(0, front.attachment_metadata_owned_responses)
+        self.assertFalse(any(name.startswith(ATTACHMENT_METADATA_PREFIX)
+                             for name, _ in output[0]["headers"]))
+
     async def test_attachment_metadata_owner_rejects_unsupported_requests(self):
         database, token, front, render = self.prepare_attachment_metadata_owner()
         fallback = (200, [(b"content-type", b"application/json")], [b'{"attachment":{"id":7}}'])

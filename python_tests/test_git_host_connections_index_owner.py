@@ -38,6 +38,7 @@ class GitHostConnectionsIndexOwnerTest(unittest.IsolatedAsyncioTestCase):
         self.plugin_response = False
         self.second_digest_changes = False
         self.malformed_approval = False
+        self.native_204_calls: set[int] = set()
 
     def insert(self, count: int) -> None:
         with closing(sqlite3.connect(self.database)) as db, db:
@@ -84,6 +85,8 @@ class GitHostConnectionsIndexOwnerTest(unittest.IsolatedAsyncioTestCase):
     def gateway(self, count: int) -> GitHostIngressGateway:
         def forward(method: str, path: str, body: bytes, headers: dict) -> tuple:
             self.calls.append((method, path, body, headers))
+            if len(self.calls) in self.native_204_calls:
+                return 204, [(b"cache-control", b"no-store")], b""
             if (
                 "X-Redmine-Python-Git-Connections-Index-Preflight" in headers
                 and not self.plugin_response and count <= 25
@@ -185,6 +188,25 @@ class GitHostConnectionsIndexOwnerTest(unittest.IsolatedAsyncioTestCase):
         output = await self.request(gateway, headers=[(b"host", HOST)])
         self.assertEqual(401, output[0]["status"])
         self.assertEqual([], self.calls)
+
+    async def test_native_204_uses_one_callback_per_response(self) -> None:
+        self.insert(1)
+        self.native_204_calls = {1}
+        gateway = self.gateway(1)
+        output = await self.request(gateway)
+        self.assertEqual(204, output[0]["status"])
+        self.assertEqual(1, len(self.calls))
+        self.assertEqual(0, gateway.connections_index_owned_responses)
+        self.assertFalse(any(name.startswith(PREFIX) for name, _ in output[0]["headers"]))
+
+        self.calls.clear()
+        self.native_204_calls = {2}
+        gateway = self.gateway(1)
+        output = await self.request(gateway)
+        self.assertEqual(204, output[0]["status"])
+        self.assertEqual(2, len(self.calls))
+        self.assertEqual(0, gateway.connections_index_owned_responses)
+        self.assertFalse(any(name.startswith(PREFIX) for name, _ in output[0]["headers"]))
 
 
 if __name__ == "__main__":

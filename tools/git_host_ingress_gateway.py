@@ -263,10 +263,16 @@ class GitHostIngressGateway:
                                 )
                                 self.connections_index_owned_responses += 1
                                 return
-                            if second[0] != 204:
+                            if second[0] != 204 or not any(
+                                name.lower().startswith(INDEX_PREFIX)
+                                for name, _ in second[1]
+                            ):
                                 await self._respond(send, second[0], second[2], second[1])
                                 return
-                    elif first[0] != 204:
+                    elif first[0] != 204 or not any(
+                        name.lower().startswith(INDEX_PREFIX)
+                        for name, _ in first[1]
+                    ):
                         await self._respond(send, first[0], first[2], first[1])
                         return
                 status, response_headers, response_body = await asyncio.to_thread(
