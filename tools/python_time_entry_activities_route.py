@@ -208,7 +208,7 @@ def time_entry_activities_approved_json(
                 "SELECT 1 FROM custom_fields WHERE type = ? LIMIT 1",
                 ("TimeEntryActivityCustomField",),
             ).fetchone():
-                raise TimeEntryActivitiesRouteUnavailable("Category custom fields require Rails")
+                raise TimeEntryActivitiesRouteUnavailable("Activity custom fields require Rails")
             rows = database.execute(
                 "SELECT id, position, type, project_id, parent_id, "
                 "length(CAST(name AS BLOB)) AS name_bytes, "
@@ -243,7 +243,7 @@ def time_entry_activities_approved_json(
                     or len(name.encode("utf-8")) != name_bytes
                     or "\x00" in name
                 ):
-                    raise TimeEntryActivitiesRouteUnavailable("Category name is truncated or unsupported")
+                    raise TimeEntryActivitiesRouteUnavailable("Activity name is truncated or unsupported")
                 name = _name(name)
                 raw_default, raw_active = row["is_default"], row["active"]
                 default = _boolean(raw_default)
@@ -268,7 +268,7 @@ def time_entry_activities_approved_json(
         ProjectRouteUnavailable, OSError, sqlite3.Error, UnicodeError,
         OverflowError, RuntimeError, TypeError, ValueError,
     ) as exc:
-        raise TimeEntryActivitiesRouteUnavailable("Category snapshot unavailable") from exc
+        raise TimeEntryActivitiesRouteUnavailable("Activity snapshot unavailable") from exc
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
