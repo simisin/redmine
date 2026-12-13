@@ -3018,19 +3018,28 @@ class PythonFrontController:
             b"referrer-policy": b"strict-origin-when-cross-origin",
         }
         allowed = expected | set(stable) | {
-            b"cache-control", b"content-length", b"x-request-id", b"x-runtime",
+            b"cache-control", b"content-length", b"date", b"x-request-id", b"x-runtime",
         }
         names = [name.lower() for name, _ in headers]
+        normalized = {name.lower(): value for name, value in headers}
+        date = normalized.get(b"date", b"")
+        try:
+            canonical_date = datetime.strptime(
+                date.decode("ascii"), "%a, %d %b %Y %H:%M:%S GMT"
+            ).strftime("%a, %d %b %Y %H:%M:%S GMT").encode("ascii")
+        except (UnicodeError, ValueError):
+            return None
         if (
             status != 204 or body or len(private) != 4
             or {name for name, _ in private} != expected
             or len(names) != len(set(names))
             or any(name not in allowed for name in names)
+            or canonical_date != date
             or [value for name, value in headers if name.lower() == b"cache-control"]
             != [b"private, no-store"]
             or [value for name, value in headers if name.lower() == b"content-length"]
             not in ([], [b"0"])
-            or any(value != stable[name.lower()] for name, value in headers if name.lower() in stable)
+            or any(normalized.get(name) != value for name, value in stable.items())
         ):
             return None
         values = dict(private)

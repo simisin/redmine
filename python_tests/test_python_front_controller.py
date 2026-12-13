@@ -9601,7 +9601,13 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
              (ROLE_DETAIL_XML_ROLE_ID_HEADER, b"3"),
              (ROLE_DETAIL_XML_DIGEST_HEADER, digest),
              (b"cache-control", b"private, no-store"),
-             (b"x-frame-options", b"SAMEORIGIN")],
+             (b"date", b"Sun, 06 Nov 1994 08:49:37 GMT"),
+             (b"x-frame-options", b"SAMEORIGIN"),
+             (b"x-xss-protection", b"1; mode=block"),
+             (b"x-content-type-options", b"nosniff"),
+             (b"x-download-options", b"noopen"),
+             (b"x-permitted-cross-domain-policies", b"none"),
+             (b"referrer-policy", b"strict-origin-when-cross-origin")],
             [b""],
         )
         return database, front, approval
@@ -9633,6 +9639,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, len(self.backend.requests))
         self.assertIn((b"content-type", b"application/xml; charset=utf-8"), output[0]["headers"])
         self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"), output[0]["headers"])
+        self.assertIn((b"date", b"Sun, 06 Nov 1994 08:49:37 GMT"), output[0]["headers"])
+        self.assertIn((b"x-frame-options", b"SAMEORIGIN"), output[0]["headers"])
         self.assertIn((b"etag", b'W/"' + hashlib.sha256(expected).hexdigest()[:32].encode() + b'"'),
                       output[0]["headers"])
         self.assertFalse(any(name.startswith(b"x-redmine-python-") for name, _ in output[0]["headers"]))
@@ -9649,6 +9657,13 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             approval[1] + [(b"transfer-encoding", b"chunked")],
             approval[1] + [(b"etag", b'"unexpected"')],
             approval[1] + [(b"x-redmine-python-other", b"approved")],
+            [(name, value) for name, value in approval[1] if name != b"date"],
+            [(name, value) for name, value in approval[1] if name != b"x-frame-options"],
+            [(name, value) for name, value in approval[1] if name != b"referrer-policy"],
+            [(name, b"Mon, 06 Nov 1994 08:49:37 GMT" if name == b"date" else value)
+             for name, value in approval[1]],
+            [(name, b"invalid" if name == b"date" else value)
+             for name, value in approval[1]],
         ):
             with self.subTest(headers=headers):
                 self.assertIsNone(front._role_detail_xml_approval(204, headers, b""))
@@ -9666,6 +9681,44 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(ROLE_DETAIL_XML_PREFLIGHT_HEADER,
                          [name for name, _ in self.backend.requests[-1]["headers"]])
         self.assertEqual(0, front.role_detail_xml_owned_responses)
+
+    async def test_role_detail_xml_missing_stable_header_at_either_approval_falls_back(self):
+        _, front, approval = self.prepare_role_detail_xml_owner()
+        stable = (
+            b"x-frame-options", b"x-xss-protection", b"x-content-type-options",
+            b"x-download-options", b"x-permitted-cross-domain-policies",
+            b"referrer-policy", b"date",
+        )
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            for omitted in stable:
+                for position in (0, 1):
+                    with self.subTest(omitted=omitted, position=position):
+                        missing = (204, [(name, value) for name, value in approval[1]
+                                         if name != omitted], [b""])
+                        marked = [approval, approval]
+                        marked[position] = missing
+                        self.backend.requests.clear()
+                        self.backend.scripted_responses = marked[:position + 1] + [
+                            (200, [(b"content-type", b"application/xml")], [b"<rails/>"])
+                        ]
+                        output = await self.request(
+                            front=front, method="GET", path=b"/roles/3.xml", query=b"",
+                            chunks=[b""], headers=self.roles_xml_headers(),
+                        )
+                        self.assertEqual(b"<rails/>", output[1]["body"])
+                        self.assertEqual(position + 2, len(self.backend.requests))
+                        self.assertNotIn(ROLE_DETAIL_XML_PREFLIGHT_HEADER,
+                                         [name for name, _ in self.backend.requests[-1]["headers"]])
+                        self.assertEqual(0, front.role_detail_xml_owned_responses)
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
 
     async def test_role_detail_xml_plugin_and_ineligible_requests_are_single_pass(self):
         _, front, _ = self.prepare_role_detail_xml_owner()
