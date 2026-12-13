@@ -30,14 +30,6 @@ Iteration 5-1: Reviewed request parsing, authorization order, source drift, SQLi
 
 Added the project issue index owner rule to `md/MIGRATION.md`. It records the opt-in configuration, exact route profile, two-approval boundary, unchanged-plugin fallback, source hash refresh requirement, live parity gate, and rollback action so later route work cannot silently widen ownership.
 
-## Integration Step 1: Plan
-
-Integrate the project issue index owner after the attachment metadata owner without losing either route, token guard, approval parser, private-header filter, response policy, callback-safe 204 handling, or tests. Resolve the two adjacent Python file conflicts, apply the follow-up callback fix, refresh the Rails controller source hash if needed, and run focused owner tests, syntax, lint, and diff checks. Keep this work on the isolated integration branch.
-
-## Integration Step 2: Plan review
-
-Iteration 2-1: The overlapping functions and tests can be retained as separate blocks. Shared token lists, routing filters, and response paths must contain both owners. A conflict-marker search, source checksum check, and tests for both 204 paths will detect omissions. No unresolved findings; proceed to integration.
-
 ## Follow-up Step 1: Plan
 
 A later review found that a normal Rails 204 without any private project issue approval headers is retried by the generic 204 fallback. Such a retry can repeat Rails callbacks. Keep the first normal 204 as the sole response. If the second preflight is a normal 204 without private approval headers, forward that second response without a third request. Preserve the existing retry for malformed private approvals and keep all other owner behavior unchanged. Add request-count regression tests for both stages, then rerun the front suite, lint, and route tests.
@@ -61,3 +53,27 @@ Iteration 5-1: Checked that the bypass applies only to this owner and only when 
 ## Follow-up Step 6: Rule update
 
 Added the normal 204 callback rule to `md/MIGRATION.md` so future owner changes preserve the one-request initial pass-through and two-request second pass-through. This prevents a retry from repeating an already executed Rails callback.
+
+## Integration Step 1: Plan
+
+Integrate the project issue index owner after the attachment metadata owner without losing either route, token guard, approval parser, private-header filter, response policy, callback-safe 204 handling, or tests. Resolve the two adjacent Python file conflicts, apply the follow-up callback fix, refresh the Rails controller source hash if needed, and run focused owner tests, syntax, lint, and diff checks. Keep this work on the isolated integration branch.
+
+## Integration Step 2: Plan review
+
+Iteration 2-1: The overlapping functions and tests can be retained as separate blocks. Shared token lists, routing filters, and response paths must contain both owners. A conflict-marker search, source checksum check, and tests for both 204 paths will detect omissions. No unresolved findings; proceed to integration.
+
+## Integration Step 3: Implementation
+
+Resolved the two overlapping Python files by retaining the complete attachment metadata route, approval parser, and tests, then adding the project issue route, parser, and tests beside them. Combined both private-header filters and token registrations, kept the shared second-response passthrough variable, and applied the project issue normal-204 callback fix. The Rails controller and routes retained their reviewed source hashes.
+
+## Integration Step 4: Verification
+
+All 10 focused attachment metadata and project issue front tests passed, including both normal-204 callback cases. The complete Python suite passed 710 tests. Python compilation, `git diff --check`, and the conflict-marker search passed. The attachment route, parser, and test block match the pre-integration attachment owner byte for byte. The isolated integration worktree has no Rails database configuration; the project issue Rails tests passed on the source branch before integration and the main CI gate remains required.
+
+## Integration Step 5: Code review
+
+Iteration 5-1: Reviewed both route registrations, their token uniqueness check, private request and response filters, the two approval parsers, the shared second-response control, and the normal-204 paths. The attachment blocks were compared with their original commit and the project issue checks passed together with them. No remaining findings.
+
+## Integration Step 6: Rule update
+
+Added an adjacent-owner integration rule to `md/MIGRATION.md`: preserve both owner branches and test callback-safe 204 handling for each after a merge. This records the conflict pattern encountered here for the next route addition.
