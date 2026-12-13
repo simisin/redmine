@@ -33,3 +33,29 @@ Iteration 5-1 found that a test copied a live SQLite database and could remove W
 ## Step 6 — Rule Update
 
 Added the anonymous issue-status XML owner rule to `md/MIGRATION.md`. Future XML owners must pin the full serializer call chain and runtime byte behavior, handle Builder's C1 mapping explicitly, keep a live SQLite snapshot instead of copying a WAL database during parity tests, and preserve XML-specific response headers separately from JSON. This rule records the source of the review findings and the rollback boundary for the next migration slice.
+
+## Post-#124 Main Integration
+
+### Step 1 — Plan
+
+Rebase only the XML slice onto Public main after PR #124, retain the merged OAuth account owner and existing issue-status JSON owner, check source pins and shared front dispatch, then rerun focused cross-owner and full Python tests before opening an English PR.
+
+### Step 2 — Plan Review
+
+The PR #124 squash placed the same account implementation on main under different commit IDs. Replaying its original commits would conflict with merged account tests, so the reviewed approach replays only the XML commit with `git rebase --onto`. Review found zero further integration-plan issues.
+
+### Step 3 — Implementation
+
+Rebased the XML commit onto main `2393ca4697a68913aa6e4f746e0af0b1c8db2d21`. The relevant main changes since the XML branch base affected only the account integration test; the shared front, Rails controllers, and XML guard dependencies retained their reviewed bytes. Both account and XML owner registrations, tokens, counters, and private-header handling remain present in the integrated front. All XML source digests still match; no guard pin was weakened or refreshed unnecessarily.
+
+### Step 4 — Verification
+
+Ruby 3.3.14 Docker XML, JSON, and account focused suites: 28 tests, 137 assertions, zero failures. The subsequent same-database Query, global News shadow, and issue-index shadow suites: 22 tests, 210 assertions, zero failures and one existing adapter skip. Full Python suite: 722 tests passed. Changed Ruby files: RuboCop zero offenses. `git diff --check` passed. The disposable Puma/TLS probe from before the squash remains applicable because the source serving the XML and account owners did not change on main; it verified XML body and stable-header parity plus plugin and credential fallback. Production activation is still a separate gate.
+
+### Step 5 — Code Review
+
+Post-rebase review checked the final diff, all XML source digests, and the shared front's account/XML owner registrations, token uniqueness, private-header stripping, ordinary response handling, and counters. No integration findings remained.
+
+### Step 6 — Rule Update
+
+Added a shared-front integration rule to `md/MIGRATION.md`: after a squash or rebase, replay only the unmerged slice, verify every affected source pin, preserve other owners, and run focused cross-owner regression tests. This prevents duplicate merged commits and stale guard attestations in later migration slices.
