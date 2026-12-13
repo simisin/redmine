@@ -118,6 +118,7 @@ from python_memberships_index_route import (
 )
 from python_queries_index_route import QueriesIndexRouteUnavailable, queries_index_json
 from python_users_detail_route import UsersDetailRouteUnavailable, users_detail_json
+from python_my_account_route import MyAccountRouteUnavailable, my_account_json
 from python_projects_index_route import ProjectsIndexRouteUnavailable, projects_index_json
 from python_custom_fields_route import CustomFieldsRouteUnavailable, custom_fields_index_json
 from python_users_index_route import UsersIndexRouteUnavailable, users_index_json
@@ -288,6 +289,11 @@ USERS_DETAIL_PREFLIGHT_HEADER = b"x-redmine-python-users-detail-preflight"
 USERS_DETAIL_USER_ID_HEADER = b"x-redmine-python-users-detail-user-id"
 USERS_DETAIL_ANONYMOUS_ID_HEADER = b"x-redmine-python-users-detail-anonymous-id"
 USERS_DETAIL_DIGEST_HEADER = b"x-redmine-python-users-detail-digest"
+MY_ACCOUNT_JSON_PATH = b"/my/account.json"
+MY_ACCOUNT_PREFIX = b"x-redmine-python-my-account-"
+MY_ACCOUNT_PREFLIGHT_HEADER = MY_ACCOUNT_PREFIX + b"preflight"
+MY_ACCOUNT_USER_ID_HEADER = MY_ACCOUNT_PREFIX + b"user-id"
+MY_ACCOUNT_DIGEST_HEADER = MY_ACCOUNT_PREFIX + b"digest"
 WIKI_INDEX_JSON_PATH = re.compile(
     rb"\A/projects/((?![0-9]+/)[a-z0-9_-]{1,100})/wiki/index\.json\Z"
 )
@@ -459,6 +465,9 @@ OWNER_PREFLIGHT_HEADERS = {
     NEWS_GLOBAL_INDEX_DIGEST_HEADER,
     EMPTY_SEARCH_PREFLIGHT_HEADER,
     USERS_DETAIL_PREFLIGHT_HEADER,
+    MY_ACCOUNT_PREFLIGHT_HEADER,
+    MY_ACCOUNT_USER_ID_HEADER,
+    MY_ACCOUNT_DIGEST_HEADER,
     WIKI_INDEX_PREFLIGHT_HEADER,
     WIKI_INDEX_PROJECT_ID_HEADER,
     WIKI_INDEX_WIKI_ID_HEADER,
@@ -842,6 +851,9 @@ class PythonFrontController:
         users_detail_database: Path | None = None,
         users_detail_owner_mode: bool = False,
         users_detail_owner_token: bytes | None = None,
+        my_account_database: Path | None = None,
+        my_account_owner_mode: bool = False,
+        my_account_owner_token: bytes | None = None,
         wiki_index_database: Path | None = None,
         wiki_index_owner_mode: bool = False,
         wiki_index_owner_token: bytes | None = None,
@@ -1255,6 +1267,25 @@ class PythonFrontController:
                 raise ValueError("Empty search owner process timezone must be UTC")
         if type(users_detail_owner_mode) is not bool:
             raise ValueError("User detail owner mode is invalid")
+        if type(my_account_owner_mode) is not bool:
+            raise ValueError("My account owner mode is invalid")
+        if my_account_owner_mode and (
+            my_account_database is None
+            or not isinstance(my_account_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(my_account_owner_token)
+        ):
+            raise ValueError("My account owner configuration is invalid")
+        if my_account_owner_mode:
+            if os.environ.get("TZ") != "UTC":
+                raise ValueError("My account owner process timezone must be UTC")
+            if hasattr(time, "tzset"):
+                time.tzset()
+            if datetime.now().astimezone().utcoffset() != timedelta(0):
+                raise ValueError("My account owner process timezone must be UTC")
+            try:
+                _sqlite_file(my_account_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("My account owner database is invalid") from exc
         if wiki_index_database is not None and not wiki_index_database.is_absolute():
             raise ValueError("Wiki index SQLite database path must be absolute")
         if type(wiki_index_owner_mode) is not bool:
@@ -1455,6 +1486,7 @@ class PythonFrontController:
                 (queries_index_owner_mode, queries_index_owner_token),
                 (empty_search_owner_mode, empty_search_owner_token),
                 (users_detail_owner_mode, users_detail_owner_token),
+                (my_account_owner_mode, my_account_owner_token),
                 (groups_owner_mode, groups_owner_token),
                 (group_detail_owner_mode, group_detail_owner_token),
                 (documents_owner_mode, documents_owner_token),
@@ -1813,6 +1845,11 @@ class PythonFrontController:
         self.users_detail_owner_token = (
             users_detail_owner_token if users_detail_owner_mode else None
         )
+        self.my_account_database = my_account_database
+        self.my_account_owner_mode = my_account_owner_mode
+        self.my_account_owner_token = (
+            my_account_owner_token if my_account_owner_mode else None
+        )
         self.wiki_index_database = wiki_index_database
         self.wiki_index_owner_mode = wiki_index_owner_mode
         self.wiki_index_owner_token = (
@@ -1866,6 +1903,11 @@ class PythonFrontController:
             issue_relation_detail_owner_token if issue_relation_detail_owner_mode else None
         )
         self._owned_json_routes = {}
+        if my_account_owner_mode:
+            self._owned_json_routes[MY_ACCOUNT_JSON_PATH] = OwnedJSONRoute(
+                "my_account", MY_ACCOUNT_PREFLIGHT_HEADER,
+                my_account_owner_token, my_account_database, my_account_json,
+            )
         if issue_status_owner_mode:
             self._owned_json_routes[ISSUE_STATUSES_JSON_PATH] = OwnedJSONRoute(
                 "issue_status", ISSUE_STATUS_PREFLIGHT_HEADER,
@@ -1967,6 +2009,7 @@ class PythonFrontController:
         self.queries_index_owned_responses = 0
         self.empty_search_owned_responses = 0
         self.users_detail_owned_responses = 0
+        self.my_account_owned_responses = 0
         self.wiki_index_owned_responses = 0
         self.wiki_private_index_owned_responses = 0
         self.wiki_detail_owned_responses = 0
@@ -2118,6 +2161,7 @@ class PythonFrontController:
             and not name.startswith(FILES_INDEX_PREFIX)
             and not name.startswith(ATTACHMENT_METADATA_PREFIX)
             and not name.startswith(PROJECT_ISSUE_INDEX_PREFIX)
+            and not name.startswith(MY_ACCOUNT_PREFIX)
             and name not in OWNER_PREFLIGHT_HEADERS
             and not name.startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
         ]
@@ -2207,6 +2251,28 @@ class PythonFrontController:
             return None
         route = self._owned_json_routes.get(target)
         if route is not None:
+            if route.kind == "my_account":
+                authorizations = [
+                    value for name, value in headers if name == b"authorization"
+                ]
+                if (
+                    len(authorizations) != 1
+                    or re.fullmatch(
+                        rb"Bearer [A-Za-z0-9._~+/-]{20,256}", authorizations[0]
+                    ) is None
+                    or any(
+                        name in {
+                            b"proxy-authorization", b"cookie", b"x-redmine-api-key",
+                            b"x-redmine-switch-user", b"x-auth-request-user",
+                            b"x-remote-user", b"remote-user", b"x-redmine-nometa",
+                            b"x-real-ip", b"x-original-url", b"x-rewrite-url",
+                            b"forwarded",
+                        } or name.startswith(b"x-forwarded-")
+                        or name.startswith(MY_ACCOUNT_PREFIX)
+                        for name, _ in headers
+                    )
+                ):
+                    return None
             if route.kind in {"empty_search", "issue_index", "time_entry_index", "news_global_index"} and any(
                 name in {
                     b"authorization", b"proxy-authorization", b"x-redmine-api-key",
@@ -2842,6 +2908,44 @@ class PythonFrontController:
             "expected_digest": fields[b"digest"].decode("ascii"),
         }
 
+    def _my_account_approval(
+        self, response: httpx.Response, route: OwnedJSONRoute,
+    ) -> dict[str, str] | None:
+        if response.status_code != 204:
+            return None
+        raw = [(name.lower(), value) for name, value in response.headers.raw]
+        private = [(name, value) for name, value in raw if name.startswith(MY_ACCOUNT_PREFIX)]
+        required = {
+            MY_ACCOUNT_PREFLIGHT_HEADER, MY_ACCOUNT_USER_ID_HEADER,
+            MY_ACCOUNT_DIGEST_HEADER,
+        }
+        if len(private) != 3 or {name for name, _ in private} != required:
+            return None
+        if [value for name, value in raw if name == b"cache-control"] != [b"private, no-store"]:
+            return None
+        if [value for name, value in raw if name == b"content-length"] not in ([], [b"0"]):
+            return None
+        if any(
+            name in {
+                b"etag", b"last-modified", b"expires", b"pragma", b"set-cookie",
+                b"transfer-encoding", b"content-encoding", b"content-range",
+            }
+            for name, _ in raw
+        ):
+            return None
+        approval = dict(private)
+        if (
+            approval[MY_ACCOUNT_PREFLIGHT_HEADER] != b"approved"
+            or OWNER_APPROVED_ID.fullmatch(approval[MY_ACCOUNT_USER_ID_HEADER]) is None
+            or int(approval[MY_ACCOUNT_USER_ID_HEADER]) > 2**63 - 1
+            or OWNER_APPROVED_DIGEST.fullmatch(approval[MY_ACCOUNT_DIGEST_HEADER]) is None
+        ):
+            return None
+        return {
+            "user_id": approval[MY_ACCOUNT_USER_ID_HEADER].decode("ascii"),
+            "digest": approval[MY_ACCOUNT_DIGEST_HEADER].decode("ascii"),
+        }
+
     async def _http(self, scope: dict, receive: Any, send: Any) -> None:
         if scope.get("scheme") != "https" or scope.get("root_path") not in (None, ""):
             await self._respond(send, 503)
@@ -2939,7 +3043,7 @@ class PythonFrontController:
                 "memberships_index", "queries_index", "issue_index",
                 "project_issue_index",
                 "time_entry_index", "files_index", "news_global_index",
-                "attachment_metadata",
+                "attachment_metadata", "my_account",
                 "empty_search", "users_detail",
                 "projects_index", "custom_fields_index", "users_index", "issue_detail", "wiki_index", "wiki_private_index",
                 "wiki_detail", "wiki_revision",
@@ -2992,6 +3096,7 @@ class PythonFrontController:
                         files_approval = None
                         attachment_approval = None
                         project_issue_approval = None
+                        my_account_approval = None
                         private_second_passthrough = False
                         second_fallback = False
                         if (
@@ -3000,6 +3105,11 @@ class PythonFrontController:
                                 owner_route.kind == "attachment_metadata"
                                 and not any(
                                     name.lower().startswith(ATTACHMENT_METADATA_PREFIX)
+                                    for name, _ in response.headers.raw
+                                )
+                                or owner_route.kind == "my_account"
+                                and not any(
+                                    name.lower().startswith(MY_ACCOUNT_PREFIX)
                                     for name, _ in response.headers.raw
                                 )
                             )
@@ -3391,6 +3501,16 @@ class PythonFrontController:
                                     attachment_approval = self._attachment_metadata_approval(response, owner_route)
                                     if attachment_approval is not None and await response.aread() == b"":
                                         render = partial(render, approval=attachment_approval)
+                                    else:
+                                        render = None
+                                if owner_route.kind == "my_account":
+                                    my_account_approval = self._my_account_approval(response, owner_route)
+                                    if my_account_approval is not None and await response.aread() == b"":
+                                        render = partial(
+                                            render,
+                                            expected_user_id=int(my_account_approval["user_id"]),
+                                            expected_digest=my_account_approval["digest"],
+                                        )
                                     else:
                                         render = None
                                 news_global_approval = None
@@ -4111,6 +4231,7 @@ class PythonFrontController:
                                         TimeEntryIndexShadowUnavailable,
                                         FilesIndexShadowUnavailable,
                                         AttachmentMetadataShadowUnavailable,
+                                        MyAccountRouteUnavailable,
                                         NewsGlobalIndexShadowUnavailable,
                                         WikiIndexRouteUnavailable,
                                         WikiDetailRouteUnavailable,
@@ -4148,17 +4269,17 @@ class PythonFrontController:
                                         response_headers, len(rendered),
                                         etag=(
                                             b'W/"' + hashlib.sha256(rendered).hexdigest()[:32].encode("ascii") + b'"'
-                                            if owner_route.kind in {"queries_index", "issue_index", "project_issue_index", "time_entry_index", "news_global_index", "empty_search", "users_detail", "users_index", "issue_detail", "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else None
+                                            if owner_route.kind in {"queries_index", "issue_index", "project_issue_index", "time_entry_index", "news_global_index", "empty_search", "users_detail", "my_account", "users_index", "issue_detail", "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else None
                                         ),
                                         cache_control=(
                                             b"max-age=0, private, must-revalidate"
-                                            if owner_route.kind in {"issue_index", "project_issue_index", "time_entry_index", "news_global_index", "empty_search", "users_detail", "users_index", "issue_detail", "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else b"no-store"
+                                            if owner_route.kind in {"issue_index", "project_issue_index", "time_entry_index", "news_global_index", "empty_search", "users_detail", "my_account", "users_index", "issue_detail", "projects_index", "custom_fields_index", "wiki_index", "wiki_private_index", "wiki_detail", "wiki_revision"} else b"no-store"
                                         ),
                                     )
                                     if rendered is not None
                                     else None
                                 )
-                                if owner_route.kind in {"files_index", "attachment_metadata"} and owned_headers is not None:
+                                if owner_route.kind in {"files_index", "attachment_metadata", "my_account"} and owned_headers is not None:
                                     await response.aclose()
                                     second = await client.send(
                                         httpx.Request(method, url, headers=request_headers),
@@ -4171,15 +4292,24 @@ class PythonFrontController:
                                             name.lower().startswith(ATTACHMENT_METADATA_PREFIX)
                                             for name, _ in second.headers.raw
                                         )
+                                        or owner_route.kind == "my_account"
+                                        and not any(
+                                            name.lower().startswith(MY_ACCOUNT_PREFIX)
+                                            for name, _ in second.headers.raw
+                                        )
                                     ):
                                         approval_parser = (
                                             self._files_index_approval
                                             if owner_route.kind == "files_index"
                                             else self._attachment_metadata_approval
+                                            if owner_route.kind == "attachment_metadata"
+                                            else self._my_account_approval
                                         )
                                         first_approval = (
                                             files_approval if owner_route.kind == "files_index"
                                             else attachment_approval
+                                            if owner_route.kind == "attachment_metadata"
+                                            else my_account_approval
                                         )
                                         second_approval = approval_parser(second, owner_route)
                                         if (
@@ -4190,11 +4320,7 @@ class PythonFrontController:
                                             owned_headers = self._owned_json_headers(
                                                 second_headers, len(rendered),
                                                 etag=b'W/"' + etag_digest.encode("ascii") + b'"',
-                                                cache_control=(
-                                                    b"max-age=0, private, must-revalidate"
-                                                    if owner_route.kind in {"files_index", "attachment_metadata"}
-                                                    else b"no-store"
-                                                ),
+                                                cache_control=b"max-age=0, private, must-revalidate",
                                             )
                                         else:
                                             owned_headers = None
@@ -4290,6 +4416,8 @@ class PythonFrontController:
                                         self.empty_search_owned_responses += 1
                                     elif owner_route.kind == "users_detail":
                                         self.users_detail_owned_responses += 1
+                                    elif owner_route.kind == "my_account":
+                                        self.my_account_owned_responses += 1
                                     elif owner_route.kind == "projects_index":
                                         self.projects_index_owned_responses += 1
                                     elif owner_route.kind == "custom_fields_index":
@@ -4357,7 +4485,7 @@ class PythonFrontController:
                         skip_candidate = private_second_passthrough or second_fallback or (
                             owner_route is not None
                             and owner_route.kind in {
-                                "files_index", "attachment_metadata", "news_global_index",
+                                "files_index", "attachment_metadata", "my_account", "news_global_index",
                             }
                         )
                         candidate = None if skip_candidate else self._json_candidate(
@@ -4642,6 +4770,7 @@ class PythonFrontController:
             and not name.lower().startswith(FILES_INDEX_PREFIX)
             and not name.lower().startswith(ATTACHMENT_METADATA_PREFIX)
             and not name.lower().startswith(PROJECT_ISSUE_INDEX_PREFIX)
+            and not name.lower().startswith(MY_ACCOUNT_PREFIX)
             and not name.lower().startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
         ]
 
@@ -5027,6 +5156,12 @@ def main() -> None:
         raise ValueError("User detail owner mode is invalid")
     users_detail_owner_token = os.environ.get(
         "REDMINE_PYTHON_FRONT_USERS_DETAIL_OWNER_TOKEN"
+    )
+    my_account_owner_mode = os.environ.get("REDMINE_PYTHON_FRONT_MY_ACCOUNT_OWNER", "0")
+    if my_account_owner_mode not in {"0", "1"}:
+        raise ValueError("My account owner mode is invalid")
+    my_account_owner_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_MY_ACCOUNT_OWNER_TOKEN"
     )
     wiki_index_owner_mode = os.environ.get(
         "REDMINE_PYTHON_FRONT_WIKI_INDEX_OWNER", "0"
@@ -5422,6 +5557,17 @@ def main() -> None:
         users_detail_owner_token=(
             users_detail_owner_token.encode("ascii")
             if users_detail_owner_mode == "1" and users_detail_owner_token
+            else None
+        ),
+        my_account_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_MY_ACCOUNT_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_MY_ACCOUNT_SQLITE_DB")
+            else None
+        ),
+        my_account_owner_mode=my_account_owner_mode == "1",
+        my_account_owner_token=(
+            my_account_owner_token.encode("ascii")
+            if my_account_owner_mode == "1" and my_account_owner_token
             else None
         ),
         wiki_index_database=(
