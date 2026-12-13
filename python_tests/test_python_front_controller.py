@@ -2302,6 +2302,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             ([(b"range", b"bytes=0-1")], b"", [b""]),
             ([(b"if-none-match", b'"test"')], b"", [b""]),
             ([(b"accept-encoding", b"gzip")], b"", [b""]),
+            ([(b"accept-encoding", b"identity")], b"", [b""]),
+            ([(b"x-forwarded-for", b"192.0.2.1")], b"", [b""]),
             ([(TRACKER_JSON_PREFLIGHT_HEADER, b"forged")], b"", [b""]),
             ([(TRACKERS_PREFLIGHT_HEADER, b"forged")], b"", [b""]),
             ([], b"page=1", [b""]),
@@ -2318,6 +2320,15 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             ])
         self.assertEqual(0, front.trackers_owned_responses)
 
+        output = await self.request(
+            front=front, method="GET", path=b"/trackers.json", query=b"", chunks=[b""],
+            headers=[(b"host", b"redmine.example.test")],
+        )
+        self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertNotIn(TRACKER_JSON_PREFLIGHT_HEADER, [
+            name for name, _ in self.backend.requests[-1]["headers"]
+        ])
+
     def test_trackers_owner_rejects_invalid_configuration(self):
         token = b"synthetic-trackers-token-with-no-production-use"
         for database_path, candidate_token in ((None, token), (Path("/tmp/trackers"), b"short")):
@@ -2333,6 +2344,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 trackers_database=Path(self.directory.name) / "missing.sqlite3",
                 trackers_owner_mode=True, trackers_owner_token=token,
             )
+
     def test_trackers_independent_serializer_order_escaping_and_bounds(self):
         database_path, _, _, _ = self.prepare_trackers_owner()
         with closing(sqlite3.connect(database_path)) as database, database:
