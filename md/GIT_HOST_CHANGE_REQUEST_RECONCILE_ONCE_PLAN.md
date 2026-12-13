@@ -6,6 +6,8 @@ This optional operator command runs one historical PR/MR audit pass for one exis
 
 Step 1 defined a one-connection, one-mode pass with immutable child run IDs, a fixed policy-controlled state root, and 11 discovery or 20 known-request provider GETs at most. The scheduled discovery pass always reads one provider-filtered page. Step 2 independent plan review reached zero findings after correcting the short-open-page assumption, the rolling 24-hour gate, fixed lock/state binding, strict receipt validation, and nested process recovery boundary. Step 3 implemented the coordinator and local fake-provider tests. Step 4 validation, Step 5 independent code review, and Step 6 rule update are recorded here as they complete.
 
+Step 4 local validation passed: 15 coordinator tests, 132 Git-host change-request tests, and the complete 774-test Python suite. Both changed Python files compiled, `git diff --check` passed, and a redacted Gitleaks scan of the five changed files found zero leaks. A full-tree Gitleaks scan reported 22 findings, all in unchanged Ruby/YAML source or test fixtures; none is in this change set. Tracked `docs/` and `CLAUDE.md` paths remain absent. Tests used local fake provider responses and child receipts only. A live provider, deployed root policy, operator account, and scheduler have not been exercised.
+
 ## Operator contract
 
 Run as a dedicated non-root operator on one Linux application host. The administrator must provision `/etc/redmine/git-host-reconcile/policy.json` and the owner-only state root before starting any timer. There is no implicit scheduler. Invoke one mode for one connection only when its saved gate permits it:
