@@ -47,7 +47,7 @@ Complete Step 2 with zero findings on this plan, then Step 3 implementation, Ste
 - Iteration 2-2: Review found that generic Unicode and NUL coverage did not explicitly cover non-NUL control escaping or supplementary code points. The plan now requires U+0001/newline and emoji byte canaries plus live Rails/Python parity and fail-closed tests.
 - Iteration 2-3: Review found that the original before-action/no-write condition missed the sudo around callback's possible post-action session timestamp update. The plan now rejects `Redmine::SudoMode.was_used?`, pins the actual after/around callback chain including `record_project_usage` and sudo mode, and requires positive 204 verification after the entire chain with no session or SQL write.
 
-Independent re-review is pending. Step 3 has not started.
+Independent re-review of `e67d152133b3b875a9f98e92debeb4db0149e35c` found zero remaining findings on the provisional base. This records plan-review closure for that base only. After PR #127 and the tracker JSON parity PR merge, rebase onto their actual public main, refresh the source and callback closure and measured Rails headers, and repeat Step 2 independent review to zero findings before Step 3. Step 3 has not started.
 
 ## Step 3: Implementation
 
