@@ -52,7 +52,14 @@ On the isolated PR #127 planning base, runtime commit `2a36b77` replaced the old
 
 ## Step 4: Verification
 
-Pending frozen-head verification and independent Puma/TLS probe after the PR #127 merge.
+On the isolated `0c85b96` runtime/test head derived from the PR #127 planning base:
+
+- Full Python discovery passed 749 tests with `python3 -m unittest discover -s python_tests -p 'test_*.py' -q`.
+- Ruby 3.3.14, the locked issue-status JSON parity gem bundle, and an isolated SQLite test database passed the tracker JSON/XML and issue-status JSON/XML API suites: 60 runs, 289 assertions, zero failures, errors, or skips.
+- Focused RuboCop inspected the four changed Ruby files with zero offenses. Ruby syntax, Python compilation, and `git diff --check` passed.
+- The changed-file public-path check found no `docs/`, `CLAUDE.md`, or misplaced Markdown path. The changed-file Gitleaks directory scan found zero leaks.
+
+Final verification is pending rebase onto the merged PR #127 head, renewed shared-controller/source pins, independent Puma/TLS parity and fallback probe, and hosted CI. These local results do not certify production activation or unchanged Ruby plugins.
 
 ## Step 5: Code review
 
