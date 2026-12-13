@@ -23,6 +23,10 @@ from websockets.exceptions import ConnectionClosed
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from python_front_controller import (
+    DOCUMENT_CATEGORIES_XML_PATH,
+    DOCUMENT_CATEGORIES_XML_PREFIX,
+    TIME_ENTRY_ACTIVITIES_XML_PATH,
+    TIME_ENTRY_ACTIVITIES_XML_PREFIX,
     ISSUE_PRIORITIES_XML_PREFIX,
     ISSUE_PRIORITIES_XML_PREFLIGHT_HEADER,
     ISSUE_PRIORITIES_XML_ANONYMOUS_ID_HEADER,
@@ -265,6 +269,11 @@ from python_issue_priorities_route import (
 from python_issue_priorities_xml_route import (
     _digest as issue_priority_xml_digest,
     issue_priorities_xml,
+)
+from python_enumerations_xml_route import (
+    document_categories_xml,
+    enumeration_xml_digest,
+    time_entry_activities_xml,
 )
 from python_time_entry_activities_route import (
     _approval_digest as time_entry_activity_json_digest,
@@ -2734,6 +2743,134 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(ISSUE_PRIORITIES_XML_PREFLIGHT_HEADER,
                          [name for name, _ in self.backend.requests[-1]["headers"]])
         self.assertEqual(0, front.issue_priorities_xml_owned_responses)
+
+    def prepare_enumeration_xml_owners(self):
+        database, _, _, _ = self.prepare_issue_priorities_owner()
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("ALTER TABLE enumerations ADD COLUMN parent_id INTEGER")
+            db.execute("UPDATE enumerations SET type = 'DocumentCategory', name = 'Category' WHERE id = 2")
+            db.execute("INSERT INTO enumerations VALUES (4, 'Activity', 'TimeEntryActivity', NULL, 2, 1, 1, NULL)")
+        category_token = b"synthetic-category-xml-owner-token"
+        activity_token = b"synthetic-activity-xml-owner-token"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            document_categories_xml_database=database,
+            document_categories_xml_owner_mode=True,
+            document_categories_xml_owner_token=category_token,
+            time_entry_activities_xml_database=database,
+            time_entry_activities_xml_owner_mode=True,
+            time_entry_activities_xml_owner_token=activity_token,
+        )
+        return database, front, category_token, activity_token
+
+    @staticmethod
+    def enumeration_xml_approval(prefix, domain, model, root, child, row):
+        identifier, position, name, default, active = row
+        values = [domain, 7, "login_required=0", "rest_api_enabled=1",
+                  root, child, 1, 0, identifier, position, model, None, None,
+                  name, default, active, 0]
+        return [
+            (prefix + b"preflight", b"approved"),
+            (prefix + b"anonymous-id", b"7"),
+            (prefix + b"count", b"1"),
+            (prefix + b"digest", enumeration_xml_digest(values).encode()),
+            (b"cache-control", b"private, no-store"),
+            (b"content-length", b"0"),
+            (b"date", b"Mon, 01 Jan 2024 00:00:00 GMT"),
+            (b"x-frame-options", b"SAMEORIGIN"),
+            (b"x-xss-protection", b"1; mode=block"),
+            (b"x-content-type-options", b"nosniff"),
+            (b"x-download-options", b"noopen"),
+            (b"x-permitted-cross-domain-policies", b"none"),
+            (b"referrer-policy", b"strict-origin-when-cross-origin"),
+        ]
+
+    async def test_enumeration_xml_owners_use_two_approvals_and_strip_markers(self):
+        database, front, category_token, activity_token = self.prepare_enumeration_xml_owners()
+        cases = (
+            (DOCUMENT_CATEGORIES_XML_PATH, DOCUMENT_CATEGORIES_XML_PREFIX,
+             "document-category-xml-v1", "DocumentCategory", "document_categories",
+             "document_category", (2, 1, "Category", False, False),
+             document_categories_xml, category_token),
+            (TIME_ENTRY_ACTIVITIES_XML_PATH, TIME_ENTRY_ACTIVITIES_XML_PREFIX,
+             "time-entry-activity-xml-v1", "TimeEntryActivity", "time_entry_activities",
+             "time_entry_activity", (4, 2, "Activity", True, True),
+             time_entry_activities_xml, activity_token),
+        )
+        for path, prefix, domain, model, root, child, row, renderer, token in cases:
+            with self.subTest(path=path):
+                self.backend.requests.clear()
+                approval = self.enumeration_xml_approval(prefix, domain, model, root, child, row)
+                self.backend.response_status = 204
+                self.backend.response_headers = approval
+                self.backend.response_chunks = [b""]
+                output = await self.request(
+                    front=front, method="GET", path=path, query=b"", chunks=[b""],
+                    headers=[(b"host", b"redmine.example.test"),
+                             (b"accept-encoding", b"identity")],
+                )
+                body = renderer(database, expected_anonymous_id=7,
+                                expected_count=1, expected_digest=approval[3][1].decode())
+                self.assertEqual(200, output[0]["status"])
+                self.assertEqual(body, b"".join(item.get("body", b"") for item in output[1:]))
+                self.assertEqual(2, len(self.backend.requests))
+                self.assertTrue(all((prefix + b"preflight", token) in request["headers"]
+                                    for request in self.backend.requests))
+                headers = output[0]["headers"]
+                self.assertIn((b"content-type", b"application/xml; charset=utf-8"), headers)
+                self.assertFalse(any(name.startswith(b"x-redmine-python-") for name, _ in headers))
+        self.assertEqual(1, front.document_categories_xml_owned_responses)
+        self.assertEqual(1, front.time_entry_activities_xml_owned_responses)
+
+    async def test_enumeration_xml_malformed_second_approval_uses_ordinary_rails(self):
+        _, front, _, _ = self.prepare_enumeration_xml_owners()
+        approval = self.enumeration_xml_approval(
+            DOCUMENT_CATEGORIES_XML_PREFIX, "document-category-xml-v1",
+            "DocumentCategory", "document_categories", "document_category",
+            (2, 1, "Category", False, False),
+        )
+        ordinary = b"native-rails-category"
+        self.backend.scripted_responses = [
+            (204, approval, [b""]),
+            (204, approval + [(b"set-cookie", b"bad=1")], [b""]),
+            (200, [(b"content-type", b"application/xml"),
+                   (b"content-length", str(len(ordinary)).encode())], [ordinary]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=DOCUMENT_CATEGORIES_XML_PATH,
+            query=b"", chunks=[b""],
+            headers=[(b"host", b"redmine.example.test"),
+                     (b"accept-encoding", b"identity")],
+        )
+        self.assertEqual(ordinary, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(3, len(self.backend.requests))
+        self.assertNotIn(DOCUMENT_CATEGORIES_XML_PREFIX + b"preflight",
+                         [name for name, _ in self.backend.requests[-1]["headers"]])
+        self.assertEqual(0, front.document_categories_xml_owned_responses)
+
+    def test_enumeration_xml_approval_rejects_public_and_private_header_drift(self):
+        _, front, _, _ = self.prepare_enumeration_xml_owners()
+        approval = self.enumeration_xml_approval(
+            TIME_ENTRY_ACTIVITIES_XML_PREFIX, "time-entry-activity-xml-v1",
+            "TimeEntryActivity", "time_entry_activities", "time_entry_activity",
+            (4, 2, "Activity", True, True),
+        )
+        check = lambda headers, body=b"": front._enumeration_xml_approval(
+            204, headers, body, TIME_ENTRY_ACTIVITIES_XML_PREFIX,
+        )
+        self.assertIsNotNone(check(approval))
+        for name in (b"date", b"x-frame-options", b"x-xss-protection",
+                     b"x-content-type-options", b"x-download-options",
+                     b"x-permitted-cross-domain-policies", b"referrer-policy",
+                     TIME_ENTRY_ACTIVITIES_XML_PREFIX + b"digest"):
+            with self.subTest(missing=name):
+                self.assertIsNone(check([(key, value) for key, value in approval if key != name]))
+        for extra in ((b"set-cookie", b"session=x"), (b"content-encoding", b"gzip"),
+                      (b"etag", b"unexpected"), (b"date", approval[6][1]),
+                      (TIME_ENTRY_ACTIVITIES_XML_PREFIX + b"unexpected", b"value")):
+            with self.subTest(extra=extra):
+                self.assertIsNone(check(approval + [extra]))
+        self.assertIsNone(check(approval, b"unexpected"))
 
     @staticmethod
     def issue_priorities_json_approval_headers():
