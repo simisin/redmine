@@ -84,11 +84,11 @@ Independent re-review of `e67d152133b3b875a9f98e92debeb4db0149e35c` found zero r
 - Iteration 2-4: Renewed merged-main review found that the old plan's "unexpected private field" wording did not reserve the entire private request namespace or enumerate cross-route fields. The plan now denies any client `X-Redmine-Python-*` header, accepts exactly four new route-specific approval fields, rejects legacy and other-route fields, and requires ordinary fallback without shadow promotion.
 - Iteration 2-5: Review found that the 204 parser's body and response-header framing were underspecified. The plan now requires empty body, absent/single-zero length, one exact private no-store cache field, no transfer/content/range encoding, cookie, or validator, and no duplicate approval field. Both first and second approval rejection paths have explicit negative tests.
 
-Independent re-review of the renewed plan is pending.
+Independent re-review of the renewed plan at `887963e5620d1dad1ff101a787d508b1e4531c71` found zero remaining findings. Step 2 exit criteria are met on public main `a8dac6d`. This review does not replace the separate postmerge main Tests gate: run `49121719434` must complete successfully with all 13 jobs before Step 3 begins. This evidence-only closure record does not change the reviewed technical scope.
 
 ## Step 3: Implementation
 
-Pending renewed Step 2 zero-finding review and successful merged-main postmerge CI.
+Pending successful merged-main Tests run `49121719434` with 13/13 jobs. The renewed Step 2 plan review is complete; no implementation has started.
 
 ## Step 4: Verification
 
