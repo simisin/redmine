@@ -38,9 +38,11 @@ module Redmine
       return false unless INFLECTOR_SHA256.all? do |path, digest|
         Digest::SHA256.file(File.join(active_support.full_gem_path, path)).hexdigest == digest
       end
+
       return false unless Redmine::RoleDetailXmlOwnerGuard::GEM_SOURCE_SHA256.all? do |path, digest|
         Digest::SHA256.file(File.join(actionpack.full_gem_path, path)).hexdigest == digest
       end
+
       session_file = File.join(rack_session.full_gem_path, 'lib/rack/session/abstract/id.rb')
       return false unless Digest::SHA256.file(session_file).hexdigest ==
                           Redmine::RoleDetailXmlOwnerGuard::RACK_SESSION_SHA256
@@ -86,6 +88,7 @@ module Redmine
       empty.array(IssuePriority.name.underscore.pluralize) {nil}
       return false unless empty.output ==
                           '<?xml version="1.0" encoding="UTF-8"?><issue_priorities type="array"></issue_priorities>'
+
       sample = Redmine::Views::Builders::Xml.new(controller.request, controller.response)
       sample.array(IssuePriority.name.underscore.pluralize) do
         sample.__send__(IssuePriority.name.underscore) do
