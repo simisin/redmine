@@ -26,8 +26,8 @@ Required-login 401; duplicate role position, NUL, C1, 4,097-byte name and 257 gi
 
 ## Step 5: Review
 
-Pending independent code review of the exact post-probe implementation and evidence. Record every finding, correction, repeated verification and the zero-finding exit.
+Independent Step 5-1 review of exact clean head `584446e8ac4fd2ffded736a98fc22f5d3acdbadc` reported zero findings and met the review exit. The evidence commit changed only Markdown; the probed runtime remained `ab195508`.
 
 ## Step 6: Maintainer rule update
 
-`md/MIGRATION.md` records the bounded owner contract, exact-head live parity, Rails fallback and flag-based rollback. Complete the final rule review after Step 5. Preserve `README.md` at the root and keep `docs/` and `CLAUDE.md` out of Public source.
+`md/MIGRATION.md` records the bounded owner contract, exact-head live parity, Rails fallback and flag-based rollback. After the zero-finding Step 5 exit, the rule also records exact-head re-probing after a shared-front change, adjacent-owner checks, loaded-plugin and cold fallbacks, and the synthetic activity custom-field fixture distinction. Preserve `README.md` at the root and keep `docs/` and `CLAUDE.md` out of Public source.
