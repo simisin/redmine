@@ -320,6 +320,7 @@ class Backend:
         ]
         self.response_chunks = [b"hello", b" world"]
         self.scripted_responses = []
+        self.http_callback = None
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
@@ -338,6 +339,8 @@ class Backend:
                     "body": bytes(body),
                 }
             )
+            if self.http_callback is not None:
+                self.http_callback(self.requests[-1])
             if scope["raw_path"] == b"/delayed":
                 await asyncio.sleep(0.1)
             if self.scripted_responses:
@@ -9787,6 +9790,63 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                              [name for name, _ in self.backend.requests[-1]["headers"]])
             self.assertEqual(0, front.role_detail_xml_owned_responses)
         finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+
+    async def test_role_detail_xml_callback_installed_between_approvals_never_replays(self):
+        _, front, approval = self.prepare_role_detail_xml_owner()
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            for mode in ("write", "cookie"):
+                with self.subTest(mode=mode):
+                    calls = []
+                    writes = []
+                    self.backend.requests.clear()
+
+                    def after_request(request):
+                        if len(self.backend.requests) > 1:
+                            calls.append(request)
+                            if mode == "write":
+                                writes.append(request)
+
+                    self.backend.http_callback = after_request
+                    ordinary_headers = [(b"content-type", b"application/xml"),
+                                        (b"cache-control", b"private")]
+                    if mode == "cookie":
+                        ordinary_headers.append((b"set-cookie", b"synthetic_callback=1"))
+                    ordinary = (200, ordinary_headers, [b"<rails/>"])
+                    self.backend.scripted_responses = [approval, ordinary, ordinary]
+                    marked = await self.request(
+                        front=front, method="GET", path=b"/roles/3.xml", query=b"",
+                        chunks=[b""], headers=self.roles_xml_headers(),
+                    )
+                    self.assertEqual(2, len(self.backend.requests))
+                    self.assertEqual(1, len(calls))
+                    self.assertEqual(1 if mode == "write" else 0, len(writes))
+                    self.assertEqual(0, front.role_detail_xml_owned_responses)
+                    self.assertFalse(any(name.startswith(b"x-redmine-python-")
+                                         for name, _ in marked[0]["headers"]))
+                    native = await self.request(
+                        front=front, method="GET", path=b"/roles/3.xml", query=b"",
+                        chunks=[b""], headers=self.roles_xml_headers() + [(b"cookie", b"native=1")],
+                    )
+                    self.assertEqual(marked[0], native[0])
+                    self.assertEqual(
+                        b"".join(item.get("body", b"") for item in marked[1:]),
+                        b"".join(item.get("body", b"") for item in native[1:]),
+                    )
+                    self.assertEqual(3, len(self.backend.requests))
+                    self.assertEqual(2, len(calls))
+                    self.assertEqual(2 if mode == "write" else 0, len(writes))
+                    self.assertNotIn(ROLE_DETAIL_XML_PREFLIGHT_HEADER,
+                                     [name for name, _ in self.backend.requests[-1]["headers"]])
+        finally:
+            self.backend.http_callback = None
             if previous_tz is None:
                 os.environ.pop("TZ", None)
             else:

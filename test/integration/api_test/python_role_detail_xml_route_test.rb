@@ -160,7 +160,100 @@ class Redmine::ApiTest::PythonRoleDetailXmlRouteTest < Redmine::ApiTest::Base
                  RolesController._process_action_callbacks.map {|item| [item.kind, item.filter]}
   end
 
+  test 'a SQL-writing callback installed between approvals stays on ordinary Rails' do
+    verify_between_approvals_callback(write: true)
+  end
+
+  test 'a cookie callback installed between approvals stays on ordinary Rails' do
+    verify_between_approvals_callback(cookie: true)
+  end
+
+  test 'a show method override between approvals rejects ownership' do
+    require_sqlite
+    get '/roles/1.xml', headers: front_headers.merge(HEADER => TOKEN)
+    assert_response :no_content
+    original_show = RolesController.instance_method(:show)
+    calls = 0
+    RolesController.define_method(:show) do
+      calls += 1
+      original_show.bind_call(self)
+    end
+    begin
+      get '/roles/1.xml', headers: front_headers.merge(HEADER => TOKEN)
+      assert_response :success
+      assert_nil response.headers[HEADER]
+      marked = stable_response
+      assert_equal 1, calls
+      get '/roles/1.xml', headers: front_headers
+      assert_equal marked, stable_response
+      assert_equal 2, calls
+    ensure
+      RolesController.define_method(:show, original_show)
+    end
+    assert_equal original_show.source_location, RolesController.instance_method(:show).source_location
+  end
+
+  test 'middleware inventory drift between approvals rejects ownership' do
+    require_sqlite
+    get '/roles/1.xml', headers: front_headers.merge(HEADER => TOKEN)
+    assert_response :no_content
+    original_stack = Rails.application.middleware.to_a
+    added = Struct.new(:klass).new(Class.new)
+    Rails.application.middleware.stubs(:to_a).returns(original_stack + [added])
+    assert_includes Rails.application.middleware.to_a, added
+    get '/roles/1.xml', headers: front_headers.merge(HEADER => TOKEN)
+    assert_response :success
+    assert_nil response.headers[HEADER]
+    marked = stable_response
+    get '/roles/1.xml', headers: front_headers
+    assert_equal marked, stable_response
+  end
+
   private
+
+  def stable_response
+    names = %w[
+      Content-Type Content-Length Cache-Control ETag Content-Encoding
+      Content-Security-Policy Strict-Transport-Security X-Content-Type-Options
+      X-Frame-Options Referrer-Policy X-Download-Options
+      X-Permitted-Cross-Domain-Policies X-XSS-Protection Set-Cookie Vary
+    ]
+    [response.status, response.body.b, names.map {|name| [name, response.headers[name]]}]
+  end
+
+  def verify_between_approvals_callback(write: false, cookie: false)
+    require_sqlite
+    get '/roles/1.xml', headers: front_headers.merge(HEADER => TOKEN)
+    assert_response :no_content
+    observed = 0
+    writes = []
+    callback = lambda do |controller|
+      observed += 1
+      Role.where(id: 1).update_all('name = name') if write
+      controller.response.set_cookie('synthetic_callback', value: '1') if cookie
+    end
+    original_callbacks = RolesController._process_action_callbacks
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      writes << payload[:sql] if payload[:sql].to_s.lstrip.match?(/\AUPDATE\s+"?roles"?/i)
+    end
+    RolesController.after_action callback, only: :show
+    begin
+      get '/roles/1.xml', headers: front_headers.merge(HEADER => TOKEN)
+      assert_response :success
+      assert_nil response.headers[HEADER]
+      marked = stable_response
+      assert_equal 1, observed
+      assert_equal(write ? 1 : 0, writes.length)
+      assert_includes response.headers['Set-Cookie'].to_s, 'synthetic_callback=1' if cookie
+      get '/roles/1.xml', headers: front_headers
+      assert_equal marked, stable_response
+      assert_equal 2, observed
+      assert_equal(write ? 2 : 0, writes.length)
+    ensure
+      RolesController._process_action_callbacks = original_callbacks
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+  end
 
   def require_sqlite
     skip 'The XML owner supports SQLite only' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
