@@ -16,7 +16,6 @@ from unittest import mock
 
 from tools import git_host_change_request_readback as readback
 from tools import git_host_change_request_refresh_worker as refresh
-from tools.git_host_sync_worker import SyncError
 from test_git_host_change_request_readback import binding
 from test_git_host_change_request_snapshot_sweep import FIRST_ID, receipt
 
@@ -154,19 +153,13 @@ class RefreshWorkerTest(unittest.TestCase):
                                     page_runner=delayed, binding_recheck=lambda: item)
         self.assertEqual("timeout", context.exception.code)
 
-    def test_bridge_fixed_argv_duplicate_json_and_timeout(self) -> None:
-        with mock.patch.object(refresh, "run_bounded", return_value=(0, b'{"status":"idle"}\n')) as run:
+    def test_bridge_uses_fixed_broker_operation_and_preserves_timeout(self) -> None:
+        with mock.patch.object(refresh.broker, "call", return_value={"status": "idle"}) as run:
             self.assertEqual({"status": "idle"}, refresh.bridge_call("next", 41, timeout=7.5))
-        self.assertEqual([str(readback.RAILS), "runner", str(refresh.BRIDGE), "next", "41"],
-                         run.call_args.args[0])
+        self.assertEqual(("refresh", ["next", "41"]), run.call_args.args)
         self.assertEqual(7.5, run.call_args.kwargs["timeout"])
         self.assertEqual(refresh.MAX_BRIDGE_BYTES, run.call_args.kwargs["output_limit"])
-        for bad in (b'{"status":"idle","status":"ready"}\n', b"{}\n{}\n", b"{}"):
-            with self.subTest(bad=bad):
-                with mock.patch.object(refresh, "run_bounded", return_value=(0, bad)):
-                    with self.assertRaises(readback.ReadbackError):
-                        refresh.bridge_call("next", 41, timeout=7.5)
-        with mock.patch.object(refresh, "run_bounded", side_effect=SyncError("timeout")):
+        with mock.patch.object(refresh.broker, "call", side_effect=refresh.broker.BrokerError("timeout")):
             with self.assertRaises(readback.ReadbackError) as context:
                 refresh.bridge_call("next", 41, timeout=7.5)
         self.assertEqual("timeout", context.exception.code)

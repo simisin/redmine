@@ -16,7 +16,7 @@ from typing import Callable
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools import git_host_change_request_readback as readback  # noqa: E402
-from tools.git_host_sync_worker import SyncError, _json_object, run_bounded, safe_git_environment  # noqa: E402
+from tools import git_host_rails_broker_client as broker  # noqa: E402
 
 
 MAX_PAGE_ITEMS = 10
@@ -48,18 +48,12 @@ def _decimal(raw: str, *, zero_allowed: bool) -> int:
 
 def bridge_page(connection_id: int, after_number: int) -> dict[str, object]:
     try:
-        code, output = run_bounded(
-            [str(readback.RAILS), "runner", str(readback.BRIDGE),
-             "known_page", str(connection_id), str(after_number)],
+        return broker.call(
+            "known_audit", ["known_page", str(connection_id), str(after_number)],
             timeout=60, output_limit=MAX_BRIDGE_BYTES,
-            memory_limit=2 * 1024**3, failure_code="bridge_failed", cwd=readback.ROOT,
-            env=safe_git_environment(),
         )
-        if code != 0 or output.count(b"\n") != 1:
-            raise readback.ReadbackError("bridge_failed")
-        return _json_object(output, "bridge_failed")
-    except (SyncError, OSError) as exc:
-        raise readback.ReadbackError("bridge_failed") from exc
+    except broker.BrokerError as exc:
+        raise readback.ReadbackError(exc.code) from exc
 
 
 def _checked_page(binding: readback.Binding, after_number: int, payload: dict[str, object]) -> JournalPage:
