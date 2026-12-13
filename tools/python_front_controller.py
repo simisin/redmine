@@ -86,7 +86,7 @@ from python_issue_relations_route import (
 from python_issue_status_route import (
     MAX_ISSUE_STATUS_JSON_BYTES,
     IssueStatusRouteUnavailable,
-    issue_status_json,
+    issue_status_approved_json,
     issue_status_json_with_oracle,
 )
 from python_time_entry_activities_route import (
@@ -171,6 +171,11 @@ ISSUE_DETAIL_ROLE_ID_HEADER = b"x-redmine-python-issue-detail-role-id"
 ISSUE_DETAIL_DIGEST_HEADER = b"x-redmine-python-issue-detail-digest"
 ISSUE_STATUSES_JSON_PATH = b"/issue_statuses.json"
 ISSUE_STATUS_PREFLIGHT_HEADER = b"x-redmine-python-issue-status-preflight"
+ISSUE_STATUS_JSON_PREFIX = b"x-redmine-python-issue-status-json-"
+ISSUE_STATUS_JSON_PREFLIGHT_HEADER = ISSUE_STATUS_JSON_PREFIX + b"preflight"
+ISSUE_STATUS_JSON_ANONYMOUS_ID_HEADER = ISSUE_STATUS_JSON_PREFIX + b"anonymous-id"
+ISSUE_STATUS_JSON_COUNT_HEADER = ISSUE_STATUS_JSON_PREFIX + b"count"
+ISSUE_STATUS_JSON_DIGEST_HEADER = ISSUE_STATUS_JSON_PREFIX + b"digest"
 ISSUE_STATUS_XML_PATH = b"/issue_statuses.xml"
 ISSUE_STATUS_XML_PREFIX = b"x-redmine-python-issue-status-xml-"
 ISSUE_STATUS_XML_PREFLIGHT_HEADER = ISSUE_STATUS_XML_PREFIX + b"preflight"
@@ -1937,11 +1942,6 @@ class PythonFrontController:
                 "my_account", MY_ACCOUNT_PREFLIGHT_HEADER,
                 my_account_owner_token, my_account_database, my_account_json,
             )
-        if issue_status_owner_mode:
-            self._owned_json_routes[ISSUE_STATUSES_JSON_PATH] = OwnedJSONRoute(
-                "issue_status", ISSUE_STATUS_PREFLIGHT_HEADER,
-                issue_status_owner_token, issue_status_database, issue_status_json,
-            )
         if trackers_owner_mode:
             self._owned_json_routes[TRACKERS_JSON_PATH] = OwnedJSONRoute(
                 "trackers", TRACKERS_PREFLIGHT_HEADER,
@@ -2192,6 +2192,7 @@ class PythonFrontController:
             and not name.startswith(ATTACHMENT_METADATA_PREFIX)
             and not name.startswith(PROJECT_ISSUE_INDEX_PREFIX)
             and not name.startswith(MY_ACCOUNT_PREFIX)
+            and not name.startswith(ISSUE_STATUS_JSON_PREFIX)
             and not name.startswith(ISSUE_STATUS_XML_PREFIX)
             and name not in OWNER_PREFLIGHT_HEADERS
             and not name.startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
@@ -2264,6 +2265,152 @@ class PythonFrontController:
         if len(body) > self.limits.request_bytes:
             raise ProxyClientError(413)
         return body, more
+
+    def _issue_status_json_candidate(
+        self, method: str, target: bytes, path: object, body: bytes,
+        more: bool, headers: list[tuple[bytes, bytes]],
+    ) -> bool:
+        if not self.issue_status_owner_mode or (
+            method != "GET" or target != ISSUE_STATUSES_JSON_PATH
+            or path != "/issue_statuses.json" or body or more
+        ):
+            return False
+        return not any(
+            name in OWNER_UNSUPPORTED_REQUEST_HEADERS or name in {
+                b"authorization", b"proxy-authorization", b"cookie",
+                b"x-redmine-api-key", b"x-redmine-switch-user",
+                b"x-auth-request-user", b"x-remote-user", b"remote-user",
+                b"forwarded", b"x-real-ip", b"x-original-url",
+                b"x-rewrite-url", b"x-redmine-nometa",
+            } or name.startswith(b"x-forwarded-")
+            or name.startswith(ISSUE_STATUS_JSON_PREFIX)
+            for name, _ in headers
+        )
+
+    @staticmethod
+    def _issue_status_json_approval(
+        status: int, headers: list[tuple[bytes, bytes]], body: bytes,
+    ) -> tuple[int, int, str] | None:
+        private = [(name.lower(), value) for name, value in headers
+                   if name.lower().startswith(ISSUE_STATUS_JSON_PREFIX)]
+        expected = {
+            ISSUE_STATUS_JSON_PREFLIGHT_HEADER,
+            ISSUE_STATUS_JSON_ANONYMOUS_ID_HEADER,
+            ISSUE_STATUS_JSON_COUNT_HEADER,
+            ISSUE_STATUS_JSON_DIGEST_HEADER,
+        }
+        if (
+            status != 204 or body or len(private) != 4
+            or {name for name, _ in private} != expected
+            or [value for name, value in headers if name.lower() == b"cache-control"]
+            != [b"private, no-store"]
+            or [value for name, value in headers if name.lower() == b"content-length"]
+            not in ([], [b"0"])
+            or any(name.lower() in {
+                b"etag", b"last-modified", b"expires", b"set-cookie",
+                b"transfer-encoding", b"content-encoding", b"content-range",
+            } for name, _ in headers)
+        ):
+            return None
+        values = dict(private)
+        anonymous = values[ISSUE_STATUS_JSON_ANONYMOUS_ID_HEADER]
+        count = values[ISSUE_STATUS_JSON_COUNT_HEADER]
+        digest = values[ISSUE_STATUS_JSON_DIGEST_HEADER]
+        if (
+            values[ISSUE_STATUS_JSON_PREFLIGHT_HEADER] != b"approved"
+            or OWNER_APPROVED_ID.fullmatch(anonymous) is None
+            or int(anonymous) > 2**63 - 1
+            or re.fullmatch(rb"0|[1-9][0-9]{0,2}", count) is None
+            or int(count) > 256
+            or OWNER_APPROVED_DIGEST.fullmatch(digest) is None
+        ):
+            return None
+        return int(anonymous), int(count), digest.decode("ascii")
+
+    def _issue_status_json_headers(
+        self, headers: list[tuple[bytes, bytes]], body: bytes,
+    ) -> list[tuple[bytes, bytes]] | None:
+        if len(body) > self.limits.response_bytes:
+            return None
+        result = [
+            (name, value) for name, value in headers
+            if name not in OWNER_REPLACED_HEADERS
+            and not name.startswith(ISSUE_STATUS_JSON_PREFIX)
+        ]
+        etag = hashlib.sha256(body).hexdigest()[:32].encode("ascii")
+        result.extend((
+            (b"content-type", b"application/json; charset=utf-8"),
+            (b"content-length", str(len(body)).encode("ascii")),
+            (b"cache-control", b"max-age=0, private, must-revalidate"),
+            (b"etag", b'W/"' + etag + b'"'),
+        ))
+        if len(result) > self.limits.header_count or sum(
+            len(name) + len(value) for name, value in result
+        ) > self.limits.header_total_bytes:
+            return None
+        return result
+
+    async def _issue_status_json_reply(
+        self, client: httpx.AsyncClient, url: httpx.URL,
+        forwarded: list[tuple[bytes, bytes]], deadline: float,
+    ) -> tuple[int, list[tuple[bytes, bytes]], bytes, bool]:
+        async def fetch(private: bool):
+            headers = forwarded + (
+                [(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, self.issue_status_owner_token)]
+                if private else []
+            )
+            response = await client.send(httpx.Request("GET", url, headers=headers), stream=True)
+            try:
+                raw = response.headers.raw
+                public = self._response_headers(raw)
+                length = next((value for name, value in public if name == b"content-length"), None)
+                if length is not None and (not length.isdigit() or int(length) > self.limits.response_bytes):
+                    raise ProxyUpstreamError
+                chunks = []
+                size = 0
+                async for chunk in response.aiter_raw(chunk_size=16 * 1024):
+                    size += len(chunk)
+                    if size > self.limits.response_bytes:
+                        raise ProxyUpstreamError
+                    chunks.append(chunk)
+                return response.status_code, raw, public, b"".join(chunks)
+            finally:
+                await response.aclose()
+
+        async def ordinary():
+            status, _, headers, body = await fetch(False)
+            return status, headers, body, False
+
+        first_status, first_raw, first_headers, first_body = await fetch(True)
+        if not any(name.lower().startswith(ISSUE_STATUS_JSON_PREFIX) for name, _ in first_raw):
+            return first_status, first_headers, first_body, False
+        first = self._issue_status_json_approval(first_status, first_raw, first_body)
+        if first is None:
+            return await ordinary()
+        read_budget = min(
+            SCALAR_READ_SECONDS,
+            deadline - asyncio.get_running_loop().time() - SCALAR_SEND_RESERVE_SECONDS,
+        )
+        if read_budget < SCALAR_MIN_READ_SECONDS:
+            return await ordinary()
+        try:
+            body = await asyncio.wait_for(
+                asyncio.to_thread(
+                    issue_status_approved_json, self.issue_status_database,
+                    expected_anonymous_id=first[0], expected_count=first[1],
+                    expected_digest=first[2],
+                ), timeout=read_budget,
+            )
+        except (IssueStatusRouteUnavailable, TimeoutError):
+            return await ordinary()
+        second_status, second_raw, second_headers, second_body = await fetch(True)
+        if not any(name.lower().startswith(ISSUE_STATUS_JSON_PREFIX) for name, _ in second_raw):
+            return second_status, second_headers, second_body, False
+        second = self._issue_status_json_approval(second_status, second_raw, second_body)
+        headers = self._issue_status_json_headers(second_headers, body) if second == first else None
+        if headers is None:
+            return await ordinary()
+        return 200, headers, body, True
 
     def _issue_status_xml_candidate(
         self, method: str, target: bytes, path: object, body: bytes,
@@ -3202,6 +3349,9 @@ class PythonFrontController:
             url = httpx.URL("http://" + self.public_host.decode("ascii")).copy_with(
                 raw_path=target
             )
+            json_owner_candidate = self._issue_status_json_candidate(
+                method, target, scope.get("path"), first_chunk, more, headers,
+            )
             xml_owner_candidate = self._issue_status_xml_candidate(
                 method, target, scope.get("path"), first_chunk, more, headers,
             )
@@ -3247,6 +3397,21 @@ class PythonFrontController:
                     asyncio.get_running_loop().time() + self.limits.response_seconds
                 )
                 async with asyncio.timeout_at(response_deadline):
+                    if json_owner_candidate:
+                        json_status, json_headers, json_body, json_owned = (
+                            await self._issue_status_json_reply(
+                                client, url, forwarded, response_deadline,
+                            )
+                        )
+                        await send({
+                            "type": "http.response.start", "status": json_status,
+                            "headers": json_headers,
+                        })
+                        started = True
+                        await send({"type": "http.response.body", "body": json_body})
+                        if json_owned:
+                            self.issue_status_owned_responses += 1
+                        return
                     if xml_owner_candidate:
                         xml_status, xml_headers, xml_body, xml_owned = (
                             await self._issue_status_xml_reply(
@@ -4678,7 +4843,10 @@ class PythonFrontController:
                                 "files_index", "attachment_metadata", "my_account", "news_global_index",
                             }
                         )
-                        candidate = None if skip_candidate else self._json_candidate(
+                        candidate = None if (
+                            skip_candidate or self.issue_status_owner_mode
+                            and target == ISSUE_STATUSES_JSON_PATH
+                        ) else self._json_candidate(
                             method, target, first_chunk, more,
                             response.status_code, response_headers,
                         )
@@ -4961,6 +5129,7 @@ class PythonFrontController:
             and not name.lower().startswith(ATTACHMENT_METADATA_PREFIX)
             and not name.lower().startswith(PROJECT_ISSUE_INDEX_PREFIX)
             and not name.lower().startswith(MY_ACCOUNT_PREFIX)
+            and not name.lower().startswith(ISSUE_STATUS_JSON_PREFIX)
             and not name.lower().startswith(ISSUE_STATUS_XML_PREFIX)
             and not name.lower().startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
         ]
