@@ -178,6 +178,7 @@ class TrackersController < ApplicationController
     return false unless forwarded == %w[
       HTTP_X_FORWARDED_FOR HTTP_X_FORWARDED_HOST HTTP_X_FORWARDED_PORT HTTP_X_FORWARDED_PROTO
     ]
+
     host = request.get_header('HTTP_HOST').to_s
     expected_host = ENV['REDMINE_PYTHON_FRONT_TRACKERS_XML_PUBLIC_HOST'].to_s
     return false unless expected_host.match?(/\A[a-z0-9.-]+(?::[0-9]{1,5})?\z/i) &&
@@ -186,6 +187,7 @@ class TrackersController < ApplicationController
                         request.get_header('HTTP_X_FORWARDED_PROTO') == 'https' &&
                         request.get_header('HTTP_X_FORWARDED_PORT') ==
                           (expected_host.split(':', 2)[1] || '443')
+
     peer = request.get_header('HTTP_X_FORWARDED_FOR').to_s
     return false unless peer.bytesize.between?(3, 45) && !peer.match?(/[\s,]/) && IPAddr.new(peer).to_s
 
@@ -200,10 +202,12 @@ class TrackersController < ApplicationController
         body.seek(position)
       end
     end
+
     return false unless @python_tracker_xml_sql_wrote == false &&
                         ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i) &&
                         ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero? &&
                         Setting.rest_api_enabled? && !Setting.login_required? && @project.nil?
+
     user = User.current
     return false unless user.instance_of?(AnonymousUser) && user.persisted? && !user.logged? &&
                         user.id.is_a?(Integer) && user.id.between?(1, 2**63 - 1) &&

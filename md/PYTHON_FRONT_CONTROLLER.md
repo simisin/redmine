@@ -131,6 +131,12 @@ Rails handles denied requests and requests with an installed plugin, including a
 
 Maintainer rule for tracker ownership: keep the preflight after Rails authentication and authorization, require both plugin checks, and retain exact path and request eligibility gates. Recheck the independent serializer's property order, escaping, and response bytes against real Rails whenever the API template or `Tracker::CORE_FIELDS` changes. Never forward client-supplied private markers or reuse the issue-status owner token.
 
+### Opt-in Python tracker XML owner
+
+Set `REDMINE_PYTHON_FRONT_TRACKERS_XML_OWNER=1`, `REDMINE_PYTHON_FRONT_TRACKERS_XML_SQLITE_DB` to an absolute guarded live SQLite path, and distinct `REDMINE_PYTHON_FRONT_TRACKERS_XML_OWNER_TOKEN` in both Rails and the front. Set the matching Rails owner flag and `REDMINE_PYTHON_FRONT_TRACKERS_XML_PUBLIC_HOST`, with `TZ=UTC`. Only canonical anonymous, credential-free, query-free, empty-body `GET /trackers.xml` with exactly one `Accept-Encoding: identity` value is eligible. Rails completes its ordinary authentication, authorization, callbacks, and tracker selection before a private bodyless 204 binds the ordered trackers, linked status, description, and enabled core fields to a typed digest. The front verifies one query-only SQLite snapshot and obtains an identical second approval before emitting Builder-equivalent XML with the native private cache policy, weak ETag, length, content type, and stable security headers.
+
+Installed or registered plugins, changed authorization, unsupported text or bitmasks, missing linked status, source or callback drift, middleware or compression drift, malformed approval, changed SQLite/WAL data, and deadlines use the ordinary Rails path. All client-supplied `X-Redmine-Python-Trackers-Xml-*` headers are stripped. The existing `/trackers.json` owner and shadow route remain independent. Disable the XML owner flag and restart the front to roll back without changing data. Production activation and the unchanged Ruby-plugin compatibility matrix require separate evidence.
+
 ## Opt-in Python issue priority list response
 
 Set `REDMINE_PYTHON_FRONT_ISSUE_PRIORITIES_SQLITE_DB` to the absolute path of the live SQLite database to enable the independent issue priority candidate. It uses the same canonical, process-owned file and WAL-sidecar checks as the other SQLite candidates. Leave the setting unset for PostgreSQL, MySQL, or a deployment without its own differential evidence. Unset it and restart the front controller to stop the candidate.

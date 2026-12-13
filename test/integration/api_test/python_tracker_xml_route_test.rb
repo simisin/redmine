@@ -27,8 +27,6 @@ class Redmine::ApiTest::PythonTrackerXmlRouteTest < Redmine::ApiTest::Base
     @previous_rest_api_enabled = Setting.rest_api_enabled
     Setting.login_required = '0'
     Setting.rest_api_enabled = '1'
-    Redmine::PluginLoader.stubs(:directories).returns([])
-    Redmine::Plugin.stubs(:registered_plugins).returns({})
     User.anonymous
     Tracker.sorted.preload(:default_status).to_a
     User.current = nil
@@ -117,8 +115,10 @@ class Redmine::ApiTest::PythonTrackerXmlRouteTest < Redmine::ApiTest::Base
     approved_response
     assert_equal ordinary_body, python_body_from_approval
   ensure
-    tracker&.update_columns(name: original_tracker[0], description: original_tracker[1],
-                            fields_bits: original_tracker[2], default_status_id: original_tracker[3]) if original_tracker
+    if original_tracker
+      tracker&.update_columns(name: original_tracker[0], description: original_tracker[1],
+                              fields_bits: original_tracker[2], default_status_id: original_tracker[3])
+    end
     status&.update_columns(name: original_status) if original_status
   end
 
@@ -137,13 +137,54 @@ class Redmine::ApiTest::PythonTrackerXmlRouteTest < Redmine::ApiTest::Base
     assert_nil response.headers[OWNER_HEADER]
     Redmine::Plugin.stubs(:registered_plugins).returns({})
     tracker = Tracker.find(2)
+    original_name = tracker.name
     original = tracker.description
+    original_status = tracker.default_status_id
     tracker.update_columns(description: "legacy \u0080")
     get '/trackers.xml', headers: base
     assert_response :success
     assert_nil response.headers[OWNER_HEADER]
+    tracker.update_columns(description: nil, default_status_id: 99)
+    get '/trackers.xml', headers: base
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
+    tracker.update_columns(default_status_id: 1, name: "A\u0000B")
+    get '/trackers.xml', headers: base
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
   ensure
-    tracker&.update_columns(description: original) if tracker
+    if tracker
+      tracker.update_columns(name: original_name, description: original,
+                             default_status_id: original_status)
+    end
+  end
+
+  test 'authenticated API key and query stay on ordinary Rails' do
+    require_sqlite
+    token = Token.create!(user: User.find(1), action: 'api')
+    base = front_headers.merge(OWNER_HEADER => OWNER_TOKEN)
+    get '/trackers.xml', headers: base.merge('X-Redmine-API-Key' => token.value)
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
+    get '/trackers.xml?unused=1', headers: base
+    assert_response :success
+    assert_nil response.headers[OWNER_HEADER]
+  ensure
+    token&.destroy
+  end
+
+  test 'middleware drift rejects the owner guard' do
+    controller = TrackersController.new
+    assert Redmine::TrackerXmlOwnerGuard.current?(controller)
+    Rails.application.middleware.stubs(:to_a).returns([])
+    assert_not Redmine::TrackerXmlOwnerGuard.current?(controller)
+  end
+
+  test 'callback drift rejects the owner guard' do
+    controller = TrackersController.new
+    assert Redmine::TrackerXmlOwnerGuard.current?(controller)
+    TrackersController.stubs(:_process_action_callbacks).returns([])
+    assert_not Redmine::TrackerXmlOwnerGuard.current?(controller)
   end
 
   test 'changed controller source refuses approval' do

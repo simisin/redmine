@@ -2448,10 +2448,8 @@ class PythonFrontController:
     ) -> bool:
         if not self.issue_status_xml_owner_mode or (
             method != "GET" or target != ISSUE_STATUS_XML_PATH
-            or path != "/trackers.xml" or body or more
+            or path != "/issue_statuses.xml" or body or more
         ):
-            return False
-        if [value for name, value in headers if name == b"accept-encoding"] != [b"identity"]:
             return False
         return not any(
             name in OWNER_UNSUPPORTED_REQUEST_HEADERS or name in {
@@ -2468,7 +2466,7 @@ class PythonFrontController:
     @staticmethod
     def _issue_status_xml_approval(
         status: int, headers: list[tuple[bytes, bytes]], body: bytes,
-    ) -> tuple[int, int, str] | None:
+    ) -> tuple[int, str] | None:
         private = [(name.lower(), value) for name, value in headers
                    if name.lower().startswith(ISSUE_STATUS_XML_PREFIX)]
         expected = {
@@ -2591,8 +2589,10 @@ class PythonFrontController:
     ) -> bool:
         if not self.tracker_xml_owner_mode or (
             method != "GET" or target != TRACKER_XML_PATH
-            or path != "/issue_statuses.xml" or body or more
+            or path != "/trackers.xml" or body or more
         ):
+            return False
+        if [value for name, value in headers if name == b"accept-encoding"] != [b"identity"]:
             return False
         return not any(
             name in OWNER_UNSUPPORTED_REQUEST_HEADERS or name in {
@@ -2609,7 +2609,7 @@ class PythonFrontController:
     @staticmethod
     def _tracker_xml_approval(
         status: int, headers: list[tuple[bytes, bytes]], body: bytes,
-    ) -> tuple[int, str] | None:
+    ) -> tuple[int, int, str] | None:
         private = [(name.lower(), value) for name, value in headers
                    if name.lower().startswith(TRACKER_XML_PREFIX)]
         expected = {

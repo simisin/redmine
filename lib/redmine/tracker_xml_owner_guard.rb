@@ -8,7 +8,7 @@ require 'redmine/views/builders'
 
 module Redmine
   module TrackerXmlOwnerGuard
-    CONTROLLER_SHA256 = 'PENDING_FINAL_CONTROLLER_SHA256'
+    CONTROLLER_SHA256 = 'e0b5efbeadf2c01311c86db5170901fd028a42ef7f8cdfd5df8ec7947428a1e5'
     SOURCE_SHA256 = {
       'app/controllers/application_controller.rb' => 'fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7',
       'app/models/tracker.rb' => '9fa3fcab4a71af532914f65af964a98d5129b85e703bc4730354db86ee6e104f',
@@ -29,8 +29,25 @@ module Redmine
     BUILDER_XMLMARKUP_SHA256 = 'a35514046456661d618a9595ae36f13ee451ac68b07ba862b5ef1b96410a3aee'
     BUILDER_XCHAR_SHA256 = '7b0b25c8e5ea4177984afb14e9b821687760b74078b0165f7ed30c65bd02d9fc'
     RACK_VERSION = '3.2.9'
+    RAILS_VERSION = '8.1.4.1'
     RACK_ETAG_SHA256 = '10c8723fc6ba62aa36de744528b327603ef8f329ed5acf87cd96b5a62bb00937'
-    EXPECTED_RESPONSE_MIDDLEWARE = [].freeze
+    EXPECTED_MIDDLEWARE_NAMES = %w[
+      Redmine::GitHost::BodyGate Redmine::GitHost::TrustedIngress Rack::ContentLength
+      Rack::Sendfile ActionDispatch::Static Propshaft::Server ActionDispatch::Executor
+      ActiveSupport::Cache::Strategy::LocalCache Rack::Runtime Rack::MethodOverride
+      ActionDispatch::RequestId ActionDispatch::RemoteIp Rails::Rack::Logger
+      ActionDispatch::ShowExceptions ActionDispatch::DebugExceptions
+      ActionDispatch::ActionableExceptions ActionDispatch::Callbacks ActionDispatch::Cookies
+      ActionDispatch::Session::CookieStore ActionDispatch::Flash
+      ActionDispatch::ContentSecurityPolicy::Middleware Rack::Head Rack::ConditionalGet
+      Rack::ETag Rack::TempfileReaper
+    ].freeze
+    EXPECTED_RESPONSE_MIDDLEWARE = [
+      ['Rack::ContentLength', [], true],
+      ['Rack::Head', [], true],
+      ['Rack::ConditionalGet', [], true],
+      ['Rack::ETag', ['no-cache'], true]
+    ].freeze
     CORE_FIELDS = %w[
       assigned_to_id category_id fixed_version_id parent_issue_id start_date due_date
       estimated_hours done_ratio description priority_id
@@ -67,8 +84,11 @@ module Redmine
 
       spec = Gem.loaded_specs['builder']
       return false unless spec&.version.to_s == BUILDER_VERSION
+
       rack = Gem.loaded_specs['rack']
-      return false unless rack&.version.to_s == RACK_VERSION
+      return false unless rack&.version.to_s == RACK_VERSION &&
+                          Gem.loaded_specs['rails']&.version.to_s == RAILS_VERSION &&
+                          Gem.loaded_specs['actionpack']&.version.to_s == RAILS_VERSION
 
       rack_etag = File.join(rack.full_gem_path, 'lib/rack/etag.rb')
       return false unless Digest::SHA256.file(rack_etag).hexdigest == RACK_ETAG_SHA256
@@ -113,32 +133,36 @@ module Redmine
                           Builder::XmlBase.cache_method_calls == true
 
       return false unless Tracker::CORE_FIELDS == CORE_FIELDS && Tracker::CORE_FIELDS.frozen?
+
       return false unless [:initialize, :call, :etag_status?, :skip_caching?, :digest_body].all? do |name|
         method = Rack::ETag.instance_method(name)
         method.owner == Rack::ETag && method.source_location&.first == rack_etag
       end
-      transformers = Rails.application.middleware.filter_map do |middleware|
+
+      middleware_stack = Rails.application.middleware.to_a
+      return false unless middleware_stack.map {|middleware| middleware.klass.name} ==
+                          EXPECTED_MIDDLEWARE_NAMES
+
+      transformers = middleware_stack.filter_map do |middleware|
         name = middleware.klass.name
         [name, middleware.args, middleware.block.nil?] if
           name&.match?(/(ETag|Deflater|Compression|ContentLength|ConditionalGet|Head)\z/)
       end
       return false unless transformers == EXPECTED_RESPONSE_MIDDLEWARE
 
-      empty = Builder::XmlMarkup.new
-      empty.instruct!
-      empty.trackers(type: 'array') {nil}
-      return false unless empty.target! == '<?xml version="1.0" encoding="UTF-8"?>' \
+      empty = Redmine::Views::Builders::Xml.new(controller.request, controller.response)
+      empty.array(:trackers) {nil}
+      return false unless empty.output == '<?xml version="1.0" encoding="UTF-8"?>' \
                                           '<trackers type="array"></trackers>'
 
-      sample = Builder::XmlMarkup.new
-      sample.instruct!
-      sample.trackers(type: 'array') do
+      sample = Redmine::Views::Builders::Xml.new(controller.request, controller.response)
+      sample.array(:trackers) do
         sample.tracker do
           sample.id(1)
           sample.name('日本語 & <B>')
           sample.default_status(id: 2, name: "A\" & <B>\n\r\t")
           sample.description(nil)
-          sample.enabled_standard_fields(type: 'array') do
+          sample.array(:enabled_standard_fields) do
             sample.field('assigned_to_id')
           end
         end
@@ -146,7 +170,7 @@ module Redmine
           sample.id(3)
           sample.name('Empty fields')
           sample.description('')
-          sample.enabled_standard_fields(type: 'array') {nil}
+          sample.array(:enabled_standard_fields) {nil}
         end
       end
       expected = '<?xml version="1.0" encoding="UTF-8"?><trackers type="array">' \
@@ -156,7 +180,14 @@ module Redmine
                  '<field>assigned_to_id</field></enabled_standard_fields></tracker>' \
                  '<tracker><id>3</id><name>Empty fields</name><description></description>' \
                  '<enabled_standard_fields type="array"></enabled_standard_fields></tracker></trackers>'
-      return false unless sample.target! == expected
+      return false unless sample.output == expected
+
+      status, headers, body = Rack::ETag.new(
+        ->(_env) {[200, {'content-type' => 'application/xml'}, ['<trackers type="array"></trackers>']]}
+      ).call({})
+      return false unless status == 200 && body == ['<trackers type="array"></trackers>'] &&
+                          headers['etag'] == 'W/"bcd8ac558a2776ff5f8b32313202a085"' &&
+                          headers['cache-control'] == 'max-age=0, private, must-revalidate'
 
       methods = [
         [TrackersController, :index, TrackersController, controller_file],

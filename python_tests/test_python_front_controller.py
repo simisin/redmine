@@ -8980,6 +8980,37 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(front._tracker_xml_approval(204, headers, b""))
         self.assertIsNone(front._tracker_xml_approval(204, approval[1], b"x"))
 
+    async def test_tracker_xml_owner_requires_matching_second_approval(self):
+        _, front, approval = self.prepare_tracker_xml_owner()
+        second = (
+            204,
+            [(name, b"0" * 64 if name == TRACKER_XML_DIGEST_HEADER else value)
+             for name, value in approval[1]],
+            [b""],
+        )
+        self.backend.scripted_responses = [
+            approval, second, (200, [(b"content-type", b"application/xml")], [b"<rails/>"]),
+        ]
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            output = await self.request(
+                front=front, method="GET", path=b"/trackers.xml", query=b"", chunks=[b""],
+                headers=self.tracker_xml_headers(),
+            )
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+        self.assertEqual(b"<rails/>", output[1]["body"])
+        self.assertEqual(3, len(self.backend.requests))
+        self.assertEqual(0, front.tracker_xml_owned_responses)
+        self.assertNotIn(TRACKER_XML_PREFLIGHT_HEADER,
+                         [name for name, _ in self.backend.requests[-1]["headers"]])
+
 
 if __name__ == "__main__":
     unittest.main()
