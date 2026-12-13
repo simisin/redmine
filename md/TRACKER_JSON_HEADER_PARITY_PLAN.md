@@ -76,4 +76,4 @@ Post-correction gate at exact runtime head `4d1b2a83eb3a193dbefbacc7ff037d404dc4
 
 ## Step 6: Maintainer rule update
 
-Pending Step 5 zero-finding review.
+Added the anonymous tracker JSON owner rule to `md/MIGRATION.md`. It records the exact anonymous SQLite/UTC profile, two Rails data-bound approvals, native JSON and header parity, shared XML and JSON source pins, and rollback. The Step 5 finding showed why checking only the route's own approval prefix is insufficient: a valid 204 can carry an additional legacy or other-owner private marker. The rule requires exactly four private fields across the entire reserved `X-Redmine-Python-*` namespace, strips that namespace in both directions, and forbids legacy owner or shadow promotion on every owner-mode fallback. Future changes to controller, serializer, JSON generator, or response middleware must recertify empty/populated and injected mixed-private 204 behavior with an isolated Puma/TLS comparison. `md/PYTHON_FRONT_CONTROLLER.md` records the same runtime boundary. No `CLAUDE.md` or `docs/` file is published; production activation and unchanged Ruby-plugin compatibility remain separate gates.
