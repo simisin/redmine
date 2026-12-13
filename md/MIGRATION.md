@@ -404,7 +404,8 @@ IDs, and a per-connection lock enforce a conservative rolling 24-hour gate.
 Unexpected child exit or malformed output keeps the pass `inflight` until
 manual recovery checks nested processes and committed receipts. Its candidates
 are nonauthoritative audit leads; it cannot establish complete Git-host sync
-or repair a missed webhook. See
+or repair a missed webhook. GitHub terminal results explicitly identify the
+shared first-ten closed-list limit with `coverage_limit`. See
 [the coordinator contract](GIT_HOST_CHANGE_REQUEST_RECONCILE_ONCE_PLAN.md)
 for provisioning, invocation, coverage, and recovery.
 
