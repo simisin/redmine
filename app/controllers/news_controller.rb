@@ -18,6 +18,7 @@
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
 require 'digest'
+require 'ipaddr'
 require 'redmine/views/builders/json'
 
 class NewsController < ApplicationController
@@ -36,7 +37,7 @@ class NewsController < ApplicationController
     'app/controllers/issues_controller.rb' => '66b4bb23440601c68dd1dca25f320f8a28053a1bc11731ad5565c5ebcd6324b3'
   }.freeze
   PYTHON_GLOBAL_NEWS_INDEX_SOURCE_SHA = '9b9b4d5e13cb7de7e60353e98763691d030fb19b421b713ae4cbed049848a1a9'
-  PYTHON_GLOBAL_NEWS_CERT_SOURCE_SHA = '1fcf16486f7271fa3fe9dabfdfbc45dbc3d861a736f19e99c4b72566375c3d50'
+  PYTHON_GLOBAL_NEWS_CERT_SOURCE_SHA = '80d4e9a2b165a38b0bc801989d4a6904c0410ade4bdce806b2e7b91265a078b1'
   PYTHON_GLOBAL_NEWS_INDEX_CALLBACKS = %w[
     around:track_python_global_news_index_sql
     before:guard_wiki_extensions_emoticon
@@ -221,8 +222,28 @@ class NewsController < ApplicationController
                    X-Redmine-Python-News-Index-Preflight]
     return false unless request.headers['Authorization'].nil? &&
                         forbidden.all? {|name| request.headers[name].nil?} &&
-                        request.headers['Cookie'].blank? &&
-                        request.headers.env.keys.grep(/\AHTTP_X_FORWARDED_/).empty?
+                        request.headers['Cookie'].blank?
+
+    forwarded = request.headers.env.select {|name, _value| name.start_with?('HTTP_X_FORWARDED_')}
+    if forwarded.any?
+      allowed = %w[HTTP_X_FORWARDED_FOR HTTP_X_FORWARDED_HOST
+                   HTTP_X_FORWARDED_PORT HTTP_X_FORWARDED_PROTO]
+      return false unless forwarded.keys.sort == allowed.sort
+
+      host = request.headers.env['HTTP_HOST']
+      remote = forwarded['HTTP_X_FORWARDED_FOR']
+      port = forwarded['HTTP_X_FORWARDED_PORT']
+      return false unless host.is_a?(String) &&
+                          host.match?(/\A[a-z0-9.-]+(?::[0-9]{1,5})?\z/i) &&
+                          forwarded['HTTP_X_FORWARDED_HOST'] == host &&
+                          forwarded['HTTP_X_FORWARDED_PROTO'] == 'https' &&
+                          port.is_a?(String) && port.match?(/\A[1-9][0-9]{0,4}\z/) &&
+                          port.to_i.between?(1, 65535) && port == (host.split(':', 2)[1] || '443') &&
+                          remote.is_a?(String) && remote.bytesize <= 45 &&
+                          remote.match?(/\A[0-9a-f:.]+\z/i)
+
+      IPAddr.new(remote)
+    end
 
     if (body = request.body)
       return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
@@ -236,7 +257,7 @@ class NewsController < ApplicationController
       end
     end
     true
-  rescue IOError, SystemCallError
+  rescue ArgumentError, IOError, SystemCallError
     false
   end
 
