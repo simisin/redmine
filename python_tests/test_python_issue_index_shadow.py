@@ -46,6 +46,8 @@ class IssueIndexShadowTest(unittest.TestCase):
                 "CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT, status INTEGER, "
                 "is_public INTEGER, parent_id INTEGER);"
                 "INSERT INTO projects VALUES (3, 'Sample project', 1, 1, NULL);"
+                "CREATE TABLE enabled_modules (project_id INTEGER, name TEXT);"
+                "INSERT INTO enabled_modules VALUES (3, 'issue_tracking');"
                 "CREATE TABLE trackers (id INTEGER PRIMARY KEY, name TEXT);"
                 "INSERT INTO trackers VALUES (2, 'Bug');"
                 "CREATE TABLE issue_statuses (id INTEGER PRIMARY KEY, name TEXT, is_closed INTEGER);"
@@ -55,6 +57,11 @@ class IssueIndexShadowTest(unittest.TestCase):
                 "CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER, "
                 "firstname TEXT, lastname TEXT);"
                 "INSERT INTO users VALUES (4, 'User', 1, 'Alice', 'Example');"
+                "INSERT INTO users VALUES (1, 'AnonymousUser', 0, '', 'Anonymous');"
+                "CREATE TABLE roles (id INTEGER PRIMARY KEY, builtin INTEGER, "
+                "permissions TEXT, settings TEXT);"
+                "INSERT INTO roles VALUES (2, 2, '--- :view_issues', NULL);"
+                "CREATE TABLE members (project_id INTEGER, user_id INTEGER);"
                 "CREATE TABLE issues (id INTEGER PRIMARY KEY, project_id INTEGER, tracker_id INTEGER, "
                 "status_id INTEGER, priority_id INTEGER, author_id INTEGER, root_id INTEGER, "
                 "lft INTEGER, rgt INTEGER, done_ratio INTEGER, is_private INTEGER, parent_id INTEGER, "
@@ -183,6 +190,65 @@ class IssueIndexShadowTest(unittest.TestCase):
         with patch.object(shadow, "_issue", side_effect=concurrent_change):
             with self.assertRaisesRegex(shadow.IssueIndexShadowUnavailable, "changed during read"):
                 shadow.issue_index_shadow_json(self.database, oracle)
+
+    def certification_digest(self, ids: list[int]) -> str:
+        values: list[object] = [
+            "issue-index-v1", 1, 2, "--- :view_issues", None, len(ids), 0, 25,
+        ]
+        for issue in json.loads(self.oracle(ids))["issues"]:
+            values.extend(shadow._issue_values(issue))
+        return shadow._digest(values)
+
+    def test_certified_snapshot_checks_exact_selection_and_typed_values(self) -> None:
+        self.insert_issue(7)
+        digest = self.certification_digest([7])
+        before = self.database.read_bytes()
+        self.assertEqual(
+            self.oracle([7]),
+            shadow.issue_index_certified_json(self.database, (7,), 1, 1, 2, digest),
+        )
+        self.assertEqual(before, self.database.read_bytes())
+
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE issues SET subject = 'Changed' WHERE id = 7")
+        with self.assertRaisesRegex(shadow.IssueIndexShadowUnavailable, "approval changed"):
+            shadow.issue_index_certified_json(self.database, (7,), 1, 1, 2, digest)
+
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE issues SET subject = 'Sea & <tag>' WHERE id = 7")
+        self.insert_issue(8)
+        with self.assertRaisesRegex(shadow.IssueIndexShadowUnavailable, "selection changed"):
+            shadow.issue_index_certified_json(self.database, (7,), 1, 1, 2, digest)
+
+    def test_certified_snapshot_rejects_malformed_approval_and_role_change(self) -> None:
+        digest = self.certification_digest([])
+        for ids, count, anonymous_id, role_id, proof in (
+            ((7, 7), 2, 1, 2, digest),
+            ((7,), 0, 1, 2, digest),
+            ((), 0, 0, 2, digest),
+            ((), 0, 1, 2, "bad"),
+        ):
+            with self.assertRaisesRegex(shadow.IssueIndexShadowUnavailable, "approval is invalid"):
+                shadow.issue_index_certified_json(
+                    self.database, ids, count, anonymous_id, role_id, proof,
+                )
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE roles SET permissions = '--- :changed' WHERE id = 2")
+        with self.assertRaisesRegex(shadow.IssueIndexShadowUnavailable, "approval changed"):
+            shadow.issue_index_certified_json(self.database, (), 0, 1, 2, digest)
+
+    def test_certified_page_limit_rejects_a_new_twenty_sixth_issue(self) -> None:
+        for identifier in range(1, 26):
+            self.insert_issue(identifier)
+        ids = tuple(range(25, 0, -1))
+        digest = self.certification_digest(list(ids))
+        self.assertEqual(
+            self.oracle(list(ids)),
+            shadow.issue_index_certified_json(self.database, ids, 25, 1, 2, digest),
+        )
+        self.insert_issue(26)
+        with self.assertRaisesRegex(shadow.IssueIndexShadowUnavailable, "selection changed"):
+            shadow.issue_index_certified_json(self.database, ids, 25, 1, 2, digest)
 
 
 if __name__ == "__main__":

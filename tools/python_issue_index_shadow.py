@@ -11,9 +11,11 @@ from contextlib import closing
 from pathlib import Path
 
 from python_issue_detail_route import (
+    DIGEST,
     IssueDetailRouteUnavailable,
     _bool,
     _date,
+    _digest,
     _guard_row,
     _id,
     _row,
@@ -147,6 +149,11 @@ def _issue(db: sqlite3.Connection, issue_id: int) -> dict[str, object]:
     project = _row(db, "projects", ("id", "name", "status", "is_public", "parent_id"), project_id)
     if project["status"] != 1 or not _bool(project["is_public"]) or project["parent_id"] is not None:
         raise IssueIndexShadowUnavailable("Issue project is not public and active")
+    if db.execute(
+        "SELECT 1 FROM enabled_modules WHERE project_id = ? "
+        "AND name = 'issue_tracking' LIMIT 1", (project_id,),
+    ).fetchone() is None:
+        raise IssueIndexShadowUnavailable("Issue tracking module changed")
 
     tracker_id = _id(issue["tracker_id"])
     _guard_row(db, "trackers", tracker_id, {"name": MAX_TEXT_BYTES})
@@ -195,10 +202,44 @@ def _issue(db: sqlite3.Connection, issue_id: int) -> dict[str, object]:
     }
 
 
-def issue_index_shadow_json(database_path: Path, oracle_body: bytes) -> bytes:
-    """Render a Rails-selected default page without changing its serving owner."""
+def _render(issues: list[dict[str, object]]) -> bytes:
+    rendered = json.dumps(
+        {"issues": issues, "total_count": len(issues), "offset": 0, "limit": MAX_ISSUES},
+        ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+    )
+    for character, escape in (
+        ("&", "\\u0026"), ("<", "\\u003c"), (">", "\\u003e"),
+        ("\u2028", "\\u2028"), ("\u2029", "\\u2029"),
+    ):
+        rendered = rendered.replace(character, escape)
+    candidate = rendered.encode("utf-8")
+    if len(candidate) > MAX_ORACLE_BYTES:
+        raise IssueIndexShadowUnavailable("Python index is too large")
+    return candidate
+
+
+def _issue_values(issue: dict[str, object]) -> list[object]:
+    project = issue["project"]
+    tracker = issue["tracker"]
+    status = issue["status"]
+    priority = issue["priority"]
+    author = issue["author"]
+    return [
+        issue["id"], project["id"], project["name"],
+        tracker["id"], tracker["name"], status["id"], status["name"],
+        status["is_closed"], priority["id"], priority["name"],
+        author["id"], author["name"], issue["subject"], issue["description"],
+        issue["start_date"], issue["due_date"], issue["done_ratio"],
+        issue["is_private"], issue["estimated_hours"],
+        issue["total_estimated_hours"], issue["created_on"],
+        issue["updated_on"], issue["closed_on"],
+    ]
+
+
+def _read_page(
+    database_path: Path, ids: list[int], certify: tuple[int, int, str] | None = None,
+) -> bytes:
     try:
-        ids = _oracle_ids(oracle_body)
         if os.environ.get("TZ") != "UTC" or time.timezone != 0:
             raise IssueIndexShadowUnavailable("Issue shadow requires UTC")
         identity = _sqlite_file(database_path)
@@ -221,25 +262,65 @@ def issue_index_shadow_json(database_path: Path, oracle_body: bytes) -> bytes:
                 "SELECT 1 FROM custom_fields WHERE type = 'IssueCustomField' LIMIT 1"
             ).fetchone():
                 raise IssueIndexShadowUnavailable("Issue custom fields are unsupported")
+            if certify is not None:
+                anonymous_id, role_id, expected_digest = certify
+                _guard_row(db, "users", anonymous_id,
+                           {"type": 32, "lastname": MAX_TEXT_BYTES}, ("status",))
+                anonymous = _row(db, "users", ("id", "type", "status", "lastname"), anonymous_id)
+                if (
+                    anonymous["type"] != "AnonymousUser" or anonymous["status"] != 0
+                    or anonymous["lastname"] != "Anonymous"
+                    or [row[0] for row in db.execute(
+                        "SELECT id FROM users WHERE type = 'AnonymousUser' LIMIT 2"
+                    ).fetchall()] != [anonymous_id]
+                ):
+                    raise IssueIndexShadowUnavailable("Anonymous principal changed")
+                _guard_row(db, "roles", role_id,
+                           {"permissions": 16384, "settings": 16384}, ("builtin",))
+                role = _row(db, "roles", ("id", "builtin", "permissions", "settings"), role_id)
+                if (
+                    role["builtin"] != 2
+                    or [row[0] for row in db.execute(
+                        "SELECT id FROM roles WHERE builtin = 2 LIMIT 2"
+                    ).fetchall()] != [role_id]
+                    or _text(role["permissions"], required=True, limit=16384) is None
+                ):
+                    raise IssueIndexShadowUnavailable("Anonymous role changed")
+                role_settings = _text(role["settings"], limit=16384)
+                if db.execute(
+                    "SELECT 1 FROM members INNER JOIN users ON users.id = members.user_id "
+                    "WHERE users.type = 'GroupAnonymous' LIMIT 1"
+                ).fetchone():
+                    raise IssueIndexShadowUnavailable("Anonymous group membership changed")
+                current_ids = [row[0] for row in db.execute(
+                    "SELECT issues.id FROM issues "
+                    "INNER JOIN issue_statuses ON issue_statuses.id = issues.status_id "
+                    "INNER JOIN projects ON projects.id = issues.project_id "
+                    "WHERE issue_statuses.is_closed = 0 AND projects.status = 1 "
+                    "AND projects.is_public = 1 AND issues.is_private = 0 "
+                    "AND EXISTS (SELECT 1 FROM enabled_modules WHERE "
+                    "enabled_modules.project_id = projects.id "
+                    "AND enabled_modules.name = 'issue_tracking') "
+                    "ORDER BY issues.id DESC LIMIT 26"
+                ).fetchall()]
+                if current_ids != ids:
+                    raise IssueIndexShadowUnavailable("Approved issue selection changed")
             issues = [_issue(db, identifier) for identifier in ids]
+            if certify is not None:
+                values: list[object] = [
+                    "issue-index-v1", anonymous_id, role_id,
+                    role["permissions"], role_settings, len(ids), 0, MAX_ISSUES,
+                ]
+                for issue in issues:
+                    values.extend(_issue_values(issue))
+                if _digest(values) != expected_digest:
+                    raise IssueIndexShadowUnavailable("Issue index approval changed")
             db.rollback()
             if db.execute("PRAGMA data_version").fetchone()[0] != before_version:
                 raise IssueIndexShadowUnavailable("Issue database changed during read")
         if _sqlite_file(database_path) != identity:
             raise IssueIndexShadowUnavailable("Issue database changed during read")
-        rendered = json.dumps(
-            {"issues": issues, "total_count": len(issues), "offset": 0, "limit": MAX_ISSUES},
-            ensure_ascii=False, allow_nan=False, separators=(",", ":"),
-        )
-        for character, escape in (
-            ("&", "\\u0026"), ("<", "\\u003c"), (">", "\\u003e"),
-            ("\u2028", "\\u2028"), ("\u2029", "\\u2029"),
-        ):
-            rendered = rendered.replace(character, escape)
-        candidate = rendered.encode("utf-8")
-        if len(candidate) > MAX_ORACLE_BYTES or candidate != oracle_body:
-            raise IssueIndexShadowUnavailable("Python index differs from Rails")
-        return candidate
+        return _render(issues)
     except IssueIndexShadowUnavailable:
         raise
     except (
@@ -248,3 +329,44 @@ def issue_index_shadow_json(database_path: Path, oracle_body: bytes) -> bytes:
         RecursionError,
     ) as exc:
         raise IssueIndexShadowUnavailable("Issue shadow data is unavailable") from exc
+
+
+def issue_index_shadow_json(database_path: Path, oracle_body: bytes) -> bytes:
+    """Render a Rails-selected default page without changing its serving owner."""
+    try:
+        ids = _oracle_ids(oracle_body)
+    except IssueIndexShadowUnavailable:
+        raise
+    except (
+        IssueDetailRouteUnavailable, json.JSONDecodeError, UnicodeError,
+        OverflowError, RecursionError, TypeError, ValueError,
+    ) as exc:
+        raise IssueIndexShadowUnavailable("Oracle JSON is invalid") from exc
+    candidate = _read_page(database_path, ids)
+    if candidate != oracle_body:
+        raise IssueIndexShadowUnavailable("Python index differs from Rails")
+    return candidate
+
+
+def issue_index_certified_json(
+    database_path: Path, expected_ids: tuple[int, ...], expected_count: int,
+    expected_anonymous_id: int, expected_role_id: int, expected_digest: str,
+) -> bytes:
+    """Verify a Rails preflight against one read-only SQLite snapshot."""
+    if (
+        type(expected_ids) is not tuple or len(expected_ids) > MAX_ISSUES
+        or any(type(identifier) is not int for identifier in expected_ids)
+        or list(expected_ids) != sorted(set(expected_ids), reverse=True)
+        or type(expected_count) is not int or expected_count != len(expected_ids)
+        or type(expected_digest) is not str or DIGEST.fullmatch(expected_digest) is None
+    ):
+        raise IssueIndexShadowUnavailable("Issue index approval is invalid")
+    for identifier in (*expected_ids, expected_anonymous_id, expected_role_id):
+        try:
+            _id(identifier)
+        except IssueDetailRouteUnavailable as exc:
+            raise IssueIndexShadowUnavailable("Issue index approval is invalid") from exc
+    return _read_page(
+        database_path, list(expected_ids),
+        (expected_anonymous_id, expected_role_id, expected_digest),
+    )
