@@ -2848,6 +2848,41 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                          [name for name, _ in self.backend.requests[-1]["headers"]])
         self.assertEqual(0, front.document_categories_xml_owned_responses)
 
+    async def test_enumeration_xml_changed_digest_uses_ordinary_rails(self):
+        _, front, _, _ = self.prepare_enumeration_xml_owners()
+        cases = (
+            (DOCUMENT_CATEGORIES_XML_PATH, DOCUMENT_CATEGORIES_XML_PREFIX,
+             "document-category-xml-v1", "DocumentCategory", "document_categories",
+             "document_category", (2, 1, "Category", False, False)),
+            (TIME_ENTRY_ACTIVITIES_XML_PATH, TIME_ENTRY_ACTIVITIES_XML_PREFIX,
+             "time-entry-activity-xml-v1", "TimeEntryActivity", "time_entry_activities",
+             "time_entry_activity", (4, 2, "Activity", True, True)),
+        )
+        for path, prefix, domain, model, root, child, row in cases:
+            with self.subTest(path=path):
+                self.backend.requests.clear()
+                approval = self.enumeration_xml_approval(prefix, domain, model, root, child, row)
+                changed = [(name, b"a" * 64 if name == prefix + b"digest" else value)
+                           for name, value in approval]
+                ordinary = b"native-rails-after-change"
+                self.backend.scripted_responses = [
+                    (204, approval, [b""]),
+                    (204, changed, [b""]),
+                    (200, [(b"content-type", b"application/xml"),
+                           (b"content-length", str(len(ordinary)).encode())], [ordinary]),
+                ]
+                output = await self.request(
+                    front=front, method="GET", path=path, query=b"", chunks=[b""],
+                    headers=[(b"host", b"redmine.example.test"),
+                             (b"accept-encoding", b"identity")],
+                )
+                self.assertEqual(ordinary, b"".join(item.get("body", b"") for item in output[1:]))
+                self.assertEqual(3, len(self.backend.requests))
+                self.assertNotIn(prefix + b"preflight",
+                                 [name for name, _ in self.backend.requests[-1]["headers"]])
+        self.assertEqual(0, front.document_categories_xml_owned_responses)
+        self.assertEqual(0, front.time_entry_activities_xml_owned_responses)
+
     def test_enumeration_xml_approval_rejects_public_and_private_header_drift(self):
         _, front, _, _ = self.prepare_enumeration_xml_owners()
         approval = self.enumeration_xml_approval(
@@ -2871,6 +2906,62 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(extra=extra):
                 self.assertIsNone(check(approval + [extra]))
         self.assertIsNone(check(approval, b"unexpected"))
+
+    def test_enumeration_xml_approval_full_envelope_matrix(self):
+        _, front, _, _ = self.prepare_enumeration_xml_owners()
+        cases = (
+            (DOCUMENT_CATEGORIES_XML_PREFIX, "document-category-xml-v1",
+             "DocumentCategory", "document_categories", "document_category",
+             (2, 1, "Category", False, False)),
+            (TIME_ENTRY_ACTIVITIES_XML_PREFIX, "time-entry-activity-xml-v1",
+             "TimeEntryActivity", "time_entry_activities", "time_entry_activity",
+             (4, 2, "Activity", True, True)),
+        )
+        stable = (b"x-frame-options", b"x-xss-protection", b"x-content-type-options",
+                  b"x-download-options", b"x-permitted-cross-domain-policies",
+                  b"referrer-policy")
+        for prefix, domain, model, root, child, row in cases:
+            approval = self.enumeration_xml_approval(prefix, domain, model, root, child, row)
+            check = lambda headers, body=b"": front._enumeration_xml_approval(
+                204, headers, body, prefix,
+            )
+            self.assertIsNotNone(check(approval))
+            for name in (*stable, b"date", b"cache-control",
+                         *(prefix + field for field in (b"preflight", b"anonymous-id",
+                                                        b"count", b"digest"))):
+                with self.subTest(route=prefix, missing=name):
+                    removed = [(key, value) for key, value in approval if key != name]
+                    self.assertIsNone(check(removed))
+            for name, value in approval:
+                if name in stable or name in (b"date", b"cache-control") or name.startswith(prefix):
+                    with self.subTest(route=prefix, duplicate=name):
+                        self.assertIsNone(check(approval + [(name.upper(), value)]))
+            mutations = (
+                (b"date", b"Mon, 01 Jan 2024 00:00:00 UTC"),
+                (b"date", b"Mon, 1 Jan 2024 00:00:00 GMT"),
+                (b"cache-control", b"public"),
+                (b"content-length", b"1"),
+                (prefix + b"preflight", b"denied"),
+                (prefix + b"anonymous-id", b"01"),
+                (prefix + b"count", b"257"),
+                *( (name, b"changed") for name in stable ),
+            )
+            for name, value in mutations:
+                with self.subTest(route=prefix, changed=name, value=value):
+                    changed = [(key, value if key == name else old)
+                               for key, old in approval]
+                    self.assertIsNone(check(changed))
+            for name in (b"set-cookie", b"etag", b"last-modified", b"content-type",
+                         b"content-encoding", b"transfer-encoding", b"location",
+                         b"unknown-public", prefix + b"unknown",
+                         b"x-redmine-python-other-preflight"):
+                with self.subTest(route=prefix, extra=name):
+                    self.assertIsNone(check(approval + [(name, b"unexpected")]))
+            self.assertIsNone(check(approval + [(b"content-length", b"0")]))
+            self.assertIsNone(check(approval, b"unexpected"))
+            changed_digest = [(name, b"a" * 64 if name == prefix + b"digest" else value)
+                              for name, value in approval]
+            self.assertNotEqual(check(approval), check(changed_digest))
 
     @staticmethod
     def issue_priorities_json_approval_headers():
