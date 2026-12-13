@@ -67,6 +67,7 @@ class ApplicationController < ActionController::Base
   after_action :record_project_usage
   prepend_before_action :guard_python_queries_index_builtins
   prepend_around_action :track_python_queries_index_sql
+  prepend_around_action :track_python_empty_search_sql
   prepend_before_action :guard_python_users_detail_builtins
   prepend_around_action :track_python_users_detail_sql
   prepend_before_action :guard_wiki_extensions_emoticon
@@ -104,6 +105,26 @@ class ApplicationController < ActionController::Base
 
       sql = payload[:sql].to_s.lstrip
       @python_queries_index_sql_wrote = true unless /\ASELECT\b/i.match?(sql)
+    end
+    begin
+      yield
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+  end
+
+  def track_python_empty_search_sql
+    return yield unless controller_name == 'search' && action_name == 'index' &&
+                        request.get? && request.path == '/search.json' &&
+                        request.headers['X-Redmine-Python-Empty-Search-Preflight'].present?
+
+    @python_empty_search_sql_wrote = false
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      sql = payload[:sql].to_s.lstrip
+      @python_empty_search_sql_wrote = true unless /\ASELECT\b/i.match?(sql)
     end
     begin
       yield

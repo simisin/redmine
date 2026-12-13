@@ -31,6 +31,8 @@ from python_front_controller import (
     QUERIES_INDEX_ANONYMOUS_ID_HEADER,
     QUERIES_INDEX_COUNT_HEADER,
     QUERIES_INDEX_DIGEST_HEADER,
+    EMPTY_SEARCH_PREFLIGHT_HEADER,
+    empty_search_json,
     USERS_DETAIL_PREFLIGHT_HEADER,
     USERS_DETAIL_USER_ID_HEADER,
     USERS_DETAIL_ANONYMOUS_ID_HEADER,
@@ -4381,6 +4383,100 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 memberships_index_database=database, memberships_index_owner_mode=True,
                 memberships_index_owner_token=token,
             )
+
+    def prepare_empty_search_owner(self):
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        self.addCleanup(restore_tz)
+        database = Path(self.directory.name) / "empty-search.sqlite3"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+        token = b"synthetic-empty-search-owner-token-for-tests"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            empty_search_database=database, empty_search_owner_mode=True,
+            empty_search_owner_token=token,
+        )
+        return database, token, front
+
+    async def test_empty_search_owner_uses_python_body_after_rails_approval(self):
+        database, token, front = self.prepare_empty_search_owner()
+        self.backend.response_status = 204
+        self.backend.response_headers = [
+            (EMPTY_SEARCH_PREFLIGHT_HEADER, b"approved"),
+            (b"cache-control", b"no-cache"),
+            (b"content-length", b"0"),
+        ]
+        self.backend.response_chunks = [b""]
+        output = await self.request(
+            front=front, method="GET", path=b"/search.json", query=b"", chunks=[b""],
+            headers=[(b"host", b"redmine.example.test"),
+                     (EMPTY_SEARCH_PREFLIGHT_HEADER, b"forged")],
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(empty_search_json(database),
+                         b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, front.empty_search_owned_responses)
+        self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"),
+                      output[0]["headers"])
+        expected_etag = b'W/"' + hashlib.sha256(empty_search_json(database)).hexdigest()[:32].encode() + b'"'
+        self.assertIn((b"etag", expected_etag), output[0]["headers"])
+        self.assertEqual([(EMPTY_SEARCH_PREFLIGHT_HEADER, token)], [
+            (name, value) for name, value in self.backend.requests[0]["headers"]
+            if name == EMPTY_SEARCH_PREFLIGHT_HEADER
+        ])
+        self.assertNotIn(EMPTY_SEARCH_PREFLIGHT_HEADER,
+                         [name for name, _ in output[0]["headers"]])
+
+    async def test_empty_search_owner_falls_back_on_invalid_approval_or_request(self):
+        _, _, front = self.prepare_empty_search_owner()
+        fallback = (200, [(b"content-type", b"application/json")],
+                    [b'{"results":[]}'])
+        for bad in (
+            [(EMPTY_SEARCH_PREFLIGHT_HEADER, b"wrong"), (b"cache-control", b"no-cache")],
+            [(EMPTY_SEARCH_PREFLIGHT_HEADER, b"approved"),
+             (EMPTY_SEARCH_PREFLIGHT_HEADER, b"approved"),
+             (b"cache-control", b"no-cache")],
+            [(EMPTY_SEARCH_PREFLIGHT_HEADER, b"approved"),
+             (b"cache-control", b"public")],
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(204, bad, [b""]), fallback]
+            output = await self.request(
+                front=front, method="GET", path=b"/search.json", query=b"", chunks=[b""],
+            )
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(fallback[2][0],
+                             b"".join(item.get("body", b"") for item in output[1:]))
+        for method, path, query, chunks, headers in (
+            ("GET", b"/search.json", b"q=issue", [b""], []),
+            ("GET", b"/search.json", b"", [b"body"], []),
+            ("POST", b"/search.json", b"", [b""], []),
+            ("GET", b"/search.json", b"", [b""], [(b"cookie", b"s=1")]),
+            ("GET", b"/search.json", b"", [b""], [(b"authorization", b"Basic x")]),
+            ("GET", b"/search.json", b"", [b""], [(b"x-forwarded-user", b"admin")]),
+            ("GET", b"/search.json", b"", [b""], [(b"if-none-match", b"old")]),
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [fallback]
+            output = await self.request(
+                front=front, method=method, path=path, query=query, chunks=chunks,
+                headers=[(b"host", b"redmine.example.test"), *headers],
+            )
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertEqual(fallback[2][0],
+                             b"".join(item.get("body", b"") for item in output[1:]))
+            self.assertNotIn(EMPTY_SEARCH_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[0]["headers"]])
 
     async def test_users_detail_owner_private_headers_and_fallbacks(self):
         database = Path(self.directory.name) / "users-detail.sqlite3"
