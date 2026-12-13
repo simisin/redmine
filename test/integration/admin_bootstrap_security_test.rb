@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 require_relative '../test_helper'
+require_relative '../../db/migrate/20261212020000_rotate_default_administrator_password'
+require 'redmine/initial_admin_bootstrap'
 
 class AdminBootstrapSecurityTest < Redmine::IntegrationTest
   def setup
@@ -11,6 +13,29 @@ class AdminBootstrapSecurityTest < Redmine::IntegrationTest
 
   def teardown
     Rails.application.config.redmine_verify_sessions = @original_session_verification
+  end
+
+  def test_rotated_default_password_cannot_sign_in_before_operator_reset
+    administrator = User.find_by!(login: 'admin')
+    assert administrator.check_password?('admin')
+
+    with_settings password_required_char_classes: Setting::PASSWORD_CHAR_CLASSES.keys do
+      RotateDefaultAdministratorPassword.new.up
+    end
+    assert_not administrator.reload.check_password?('admin')
+
+    post '/login', params: {username: 'admin', password: 'admin'}
+    assert_response :ok
+    assert_nil session[:user_id]
+
+    password = 'Unique bootstrap secret 2026!'
+    Redmine::InitialAdminBootstrap.reset!(password)
+    post '/login', params: {username: 'admin', password: password}
+    assert_response :found
+    assert_equal administrator.id, session[:user_id]
+
+    get '/my/account'
+    assert_redirected_to '/my/password'
   end
 
   def test_builtin_administrator_session_token_is_checked_when_general_verification_is_disabled

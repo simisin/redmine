@@ -16,6 +16,8 @@ In PowerShell, set `$env:RAILS_ENV = 'production'` in the local terminal and the
 
 On upgrade, the migration rotates any local active `admin` account that still accepts the public default password, revokes its core and OAuth tokens, and requires a local reset before sign-in. Accounts with a changed password are preserved. Existing administrator sessions require a valid session token even if general session verification is disabled. Back up the database before upgrading; the credential rotation is intentionally irreversible. A site that has already exposed the public default password should also investigate prior administrator activity and credentials issued before this change.
 
+Maintainer regression rule: test the HTTP login boundary after rotating the public default credential, then confirm that the interactive operator reset restores login while the required password-change flow remains active. Keep the historical security scan pinned to its original revision; use this current operations guidance when assessing new installations.
+
 Maintainer authentication rule: reject a built-in administrator that must change its password based on the original authenticated principal, before applying `X-Redmine-Switch-User`. Keep the API key, OAuth administrator scope, and Atom paths under this rule, and test switch-user attempts with both API key and OAuth authentication.
 
 ## Service keys and logs
