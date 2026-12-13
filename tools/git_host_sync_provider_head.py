@@ -17,8 +17,8 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools import git_host_change_request_discover as discover  # noqa: E402
 from tools import git_host_change_request_readback as readback  # noqa: E402
+from tools import git_host_rails_broker_client as broker  # noqa: E402
 from tools import git_host_mirror_fetch as mirror_fetch  # noqa: E402
 from tools.git_host_sync_worker import GIT, REF, SHA, SyncError, run_bounded, safe_git_environment  # noqa: E402
 
@@ -35,7 +35,13 @@ def _remaining(started: float) -> float:
 
 
 def _sync_binding(connection_id: int, repository_id: int, timeout: float) -> dict[str, object]:
-    return discover._bridge("sync_binding", str(connection_id), str(repository_id), timeout=timeout)
+    try:
+        return broker.call(
+            "readback", ["sync_binding", str(connection_id), str(repository_id)],
+            timeout=min(60, timeout), output_limit=readback.MAX_BRIDGE_BYTES,
+        )
+    except broker.BrokerError as exc:
+        raise readback.ReadbackError(exc.code) from exc
 
 
 def _check_binding(

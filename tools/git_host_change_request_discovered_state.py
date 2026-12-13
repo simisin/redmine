@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import git_host_change_request_discovery_snapshot as discovery_audit  # noqa: E402
 from tools import git_host_change_request_readback as readback  # noqa: E402
 from tools import git_host_change_request_snapshot as snapshot  # noqa: E402
-from tools.git_host_sync_worker import SyncError, _json_object, run_bounded, safe_git_environment  # noqa: E402
+from tools import git_host_rails_broker_client as broker  # noqa: E402
 
 BRIDGE = readback.ROOT / "tools" / "git_host_change_request_discovered_state_bridge.rb"
 MAX_OUTPUT_BYTES = 8192
@@ -77,17 +77,13 @@ def bridge_call(
             or not math.isfinite(timeout) or timeout <= 0):
         raise readback.ReadbackError("argument_invalid")
     try:
-        code, output = run_bounded(
-            [str(readback.RAILS), "runner", str(BRIDGE), command, str(connection_id),
-             source_run_id, run_id, str(number), *args],
-            timeout=min(60, timeout), output_limit=MAX_BRIDGE_BYTES, memory_limit=2 * 1024**3,
-            failure_code="bridge_failed", cwd=readback.ROOT, env=safe_git_environment(),
+        return broker.call(
+            "discovered_state", [command, str(connection_id), source_run_id,
+                                 run_id, str(number), *args],
+            timeout=min(60, timeout), output_limit=MAX_BRIDGE_BYTES,
         )
-        if code != 0 or output.count(b"\n") != 1:
-            raise readback.ReadbackError("bridge_failed")
-        return _json_object(output, "bridge_failed")
-    except (SyncError, OSError) as exc:
-        raise readback.ReadbackError("bridge_failed") from exc
+    except broker.BrokerError as exc:
+        raise readback.ReadbackError(exc.code) from exc
 
 
 def _checked_receipt(

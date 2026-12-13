@@ -334,6 +334,16 @@ def run_bounded(
     file_size_limit: int | None = None,
 ) -> tuple[int, bytes]:
     """Run fixed argv with bounded resources, output, and process-group lifetime."""
+    if len(argv) >= 2 and argv[0] == str(RAILS) and argv[1] == "runner":
+        from tools import git_host_rails_broker_client as broker
+
+        try:
+            policy = broker.load_policy()
+        except broker.BrokerError as exc:
+            raise SyncError("bridge_failed") from exc
+        if os.geteuid() in {0, policy.fetch_uid}:
+            raise SyncError("bridge_failed")
+
     def limits() -> None:
         cpu = max(2, int(timeout) + 1)
         resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 1))
@@ -346,7 +356,7 @@ def run_bounded(
         process = subprocess.Popen(
             argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, cwd=cwd, env=env,
-            start_new_session=True, preexec_fn=limits,
+            start_new_session=True, preexec_fn=limits, close_fds=True,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise SyncError(failure_code) from exc

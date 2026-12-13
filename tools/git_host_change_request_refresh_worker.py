@@ -20,7 +20,7 @@ from tools import git_host_change_request_known_audit as known_audit  # noqa: E4
 from tools import git_host_change_request_readback as readback  # noqa: E402
 from tools import git_host_change_request_snapshot as snapshot  # noqa: E402
 from tools import git_host_change_request_snapshot_sweep as sweep  # noqa: E402
-from tools.git_host_sync_worker import SyncError, _json_object, run_bounded, safe_git_environment  # noqa: E402
+from tools import git_host_rails_broker_client as broker  # noqa: E402
 
 
 BRIDGE = readback.ROOT / "tools" / "git_host_change_request_refresh_bridge.rb"
@@ -37,18 +37,12 @@ def bridge_call(command: str, connection_id: int, *args: int | str, timeout: flo
     if command not in {"next", "complete", "fail", "retry_failed", "inspect_failed"} or type(connection_id) is not int or not 0 < connection_id <= readback.MAX_ID:
         raise readback.ReadbackError("argument_invalid")
     try:
-        code, output = run_bounded(
-            [str(readback.RAILS), "runner", str(BRIDGE), command, str(connection_id), *(str(arg) for arg in args)],
-            timeout=timeout, output_limit=MAX_BRIDGE_BYTES, memory_limit=2 * 1024**3,
-            failure_code="bridge_failed", cwd=readback.ROOT, env=safe_git_environment(),
+        return broker.call(
+            "refresh", [command, str(connection_id), *(str(arg) for arg in args)],
+            timeout=timeout, output_limit=MAX_BRIDGE_BYTES,
         )
-        if code != 0 or output.count(b"\n") != 1 or not output.endswith(b"\n"):
-            raise readback.ReadbackError("bridge_failed")
-        return _json_object(output, "bridge_failed")
-    except SyncError as exc:
-        raise readback.ReadbackError("timeout" if exc.code == "timeout" else "bridge_failed") from exc
-    except OSError as exc:
-        raise readback.ReadbackError("bridge_failed") from exc
+    except broker.BrokerError as exc:
+        raise readback.ReadbackError(exc.code) from exc
 
 
 def _checked_next(payload: dict[str, object], connection_id: int) -> dict[str, object] | None:

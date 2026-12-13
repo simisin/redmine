@@ -24,8 +24,9 @@ from typing import Callable, Iterator
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.git_host_mirror_fetch import _public_ipv4, _safe_owned_file  # noqa: E402
+from tools import git_host_rails_broker_client as broker  # noqa: E402
 from tools.git_host_sync_worker import (  # noqa: E402
-    MAX_ID, RAILS, ROOT, SyncError, _json_object, _unique_object, run_bounded, safe_git_environment,
+    MAX_ID, ROOT, SyncError, _json_object, _unique_object,
 )
 
 
@@ -165,17 +166,12 @@ def _read_token(path: Path) -> str:
 def bridge_details(connection_id: int, number: int) -> dict[str, object]:
     """Read a bounded active binding and journal snapshot from Rails."""
     try:
-        code, output = run_bounded(
-            [str(RAILS), "runner", str(BRIDGE), str(connection_id), str(number)],
-            timeout=60, output_limit=MAX_BRIDGE_BYTES,
-            memory_limit=2 * 1024**3, failure_code="bridge_failed", cwd=ROOT,
-            env=safe_git_environment(),
+        return broker.call(
+            "readback", [str(connection_id), str(number)], timeout=60,
+            output_limit=MAX_BRIDGE_BYTES,
         )
-        if code != 0 or output.count(b"\n") != 1:
-            raise ReadbackError("bridge_failed")
-        return _json_object(output, "bridge_failed")
-    except (SyncError, OSError) as exc:
-        raise ReadbackError("bridge_failed") from exc
+    except broker.BrokerError as exc:
+        raise ReadbackError(exc.code) from exc
 
 
 def _check_bridge(binding: Binding, number: int, details: dict[str, object]) -> dict[str, object] | None:
