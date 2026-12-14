@@ -4,7 +4,7 @@ This GPL-2.0-or-later derivative uses [official Redmine 7.0.4](https://www.redmi
 
 ## Current status
 
-- **Core:** Ruby on Rails remains the main application. A Python front controller forwards traffic to Rails. Selected JSON ownership pilots are off by default, SQLite-only, plugin-free, and require Rails authorization. The Ruby host remains necessary for unchanged plugin routes and hooks. Full Python feature and data parity and compatibility with the selected 30 unchanged Ruby plugins are not certified.
+- **Core:** Rails remains authoritative. Python serves selected JSON/XML routes only after Rails approval; these pilots are off by default and require SQLite without plugins. Ruby remains necessary for unchanged plugins. Full Python/data parity and compatibility with 30 unchanged plugins, including marker-aware behavior, are unverified.
 - **Project work:** Scrum and Kanban, WIP limits on ordinary issue saves, Gantt improvements, and selected [RedMica](https://github.com/redmica/redmica) features are available. Direct SQL and unverified plugin writes remain outside the WIP guard. UI modernization remains incomplete.
 - **Git hosts:** Authenticated webhooks cover GitHub, GitLab Cloud, Bitbucket Cloud, and Azure DevOps. Opt-in signed-push import requires a bootstrapped single-branch mirror, matching checkpoint, operator service, and scheduler. Bounded PR/MR audits flag possible missed events; snapshots and Issue links remain nonauthoritative and do not change Issue status. Full missed-webhook synchronization remains unfinished.
 
