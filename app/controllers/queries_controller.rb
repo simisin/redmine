@@ -1,5 +1,9 @@
 # frozen_string_literal: true
 
+require 'digest'
+require 'ipaddr'
+require 'redmine/queries_index_xml_owner_guard'
+
 # Redmine - project management software
 # Copyright (C) 2006-  Jean-Philippe Lang
 #
@@ -20,6 +24,9 @@
 class QueriesController < ApplicationController
   menu_item :issues
   layout :query_layout
+
+  prepend_before_action :guard_python_queries_xml_builtins, :only => :index
+  prepend_around_action :track_python_queries_xml_sql, :only => :index
 
   before_action :find_query, :only => [:edit, :update, :destroy]
   before_action :find_optional_project, :only => [:new, :create]
@@ -45,7 +52,10 @@ class QueriesController < ApplicationController
                     to_a
     respond_to do |format|
       format.html {render_error :status => 406}
-      format.api {return if python_queries_index_preflight?}
+      format.api do
+        return if request.format.xml? && python_queries_xml_preflight?
+        return if python_queries_index_preflight?
+      end
     end
   end
 
@@ -120,6 +130,180 @@ class QueriesController < ApplicationController
   end
 
   private
+
+  def queries_xml_marked?
+    request.get? && request.path == '/queries.xml' &&
+      request.headers['X-Redmine-Python-Queries-Xml-Preflight'].present?
+  end
+
+  def track_python_queries_xml_sql
+    return yield unless queries_xml_marked?
+
+    @python_queries_xml_sql_wrote = false
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      sql = payload[:sql].to_s.lstrip
+      readonly_schema = /\APRAGMA\s+table_xinfo\(["'`]?(?:users|roles|settings|queries|projects|members|member_roles)["'`]?\)\z/i
+      @python_queries_xml_sql_wrote = true unless /\ASELECT\b/i.match?(sql) || readonly_schema.match?(sql)
+    end
+    begin
+      yield
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+  end
+
+  def guard_python_queries_xml_builtins
+    return unless queries_xml_marked?
+
+    anonymous = Principal.unscoped.where(:type => 'AnonymousUser', :lastname => 'Anonymous').
+                limit(2).pluck(:id, :status)
+    roles = Role.unscoped.where(:builtin => Role::BUILTIN_ANONYMOUS).limit(2).pluck(:id)
+    groups = Principal.unscoped.where(:type => 'GroupAnonymous').limit(2).pluck(:id)
+    if anonymous.length == 1 && anonymous.first.second == Principal::STATUS_ANONYMOUS &&
+       [roles, groups].all? {|ids| ids.length == 1 && ids.first.is_a?(Integer)}
+      @python_queries_xml_builtins = [anonymous.first.first, roles.first, groups.first]
+    end
+  end
+
+  def python_queries_xml_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_QUERIES_XML_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Queries-Xml-Preflight']
+    return false unless ENV['REDMINE_PYTHON_FRONT_QUERIES_XML_OWNER'] == '1' &&
+                        token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) &&
+                        marker.is_a?(String) &&
+                        ActiveSupport::SecurityUtils.secure_compare(token, marker)
+    return false unless request.get? && request.format.xml? &&
+                        request.path == '/queries.xml' && request.query_string.empty? &&
+                        request.content_length.to_i.zero? &&
+                        request.headers['Accept-Encoding'] == 'identity'
+    return false unless request.authorization.blank? &&
+                        request.headers['X-Redmine-API-Key'].blank? &&
+                        request.headers['Cookie'].blank? &&
+                        request.headers['Proxy-Authorization'].blank? &&
+                        request.headers['X-Redmine-Switch-User'].blank? &&
+                        request.headers['X-Auth-Request-User'].blank? &&
+                        request.headers['X-Remote-User'].blank? &&
+                        request.headers['Remote-User'].blank? &&
+                        request.headers['Forwarded'].blank? &&
+                        request.headers['X-Real-IP'].blank? &&
+                        request.headers['X-Redmine-Nometa'].blank?
+    return false if %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since If-Range Range].any? do |name|
+      request.headers[name].present?
+    end
+
+    forwarded = request.env.keys.grep(/\AHTTP_X_FORWARDED_/).sort
+    return false unless forwarded == %w[
+      HTTP_X_FORWARDED_FOR HTTP_X_FORWARDED_HOST HTTP_X_FORWARDED_PORT HTTP_X_FORWARDED_PROTO
+    ]
+
+    expected_host = ENV['REDMINE_PYTHON_FRONT_QUERIES_XML_PUBLIC_HOST'].to_s
+    host = request.get_header('HTTP_HOST').to_s
+    return false unless expected_host.match?(/\A[a-z0-9.-]+(?::[0-9]{1,5})?\z/i) &&
+                        host == expected_host &&
+                        request.get_header('HTTP_X_FORWARDED_HOST') == expected_host &&
+                        request.get_header('HTTP_X_FORWARDED_PROTO') == 'https' &&
+                        request.get_header('HTTP_X_FORWARDED_PORT') ==
+                          (expected_host.split(':', 2)[1] || '443')
+
+    peer = request.get_header('HTTP_X_FORWARDED_FOR').to_s
+    return false unless peer.bytesize.between?(3, 45) && !peer.match?(/[\s,]/) && IPAddr.new(peer).to_s
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek) && body.respond_to?(:rewind)
+
+      position = body.pos
+      begin
+        body.rewind
+        return false unless body.read(1).to_s.empty?
+      ensure
+        body.seek(position)
+      end
+    end
+    return false unless @python_queries_xml_builtins.is_a?(Array) &&
+                        @python_queries_xml_builtins.length == 3 &&
+                        @python_queries_xml_sql_wrote == false &&
+                        ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i) &&
+                        ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero? &&
+                        Setting.rest_api_enabled? && !Setting.login_required? &&
+                        @project.nil? &&
+                        Redmine::PluginLoader.directories == [] &&
+                        Redmine::Plugin.registered_plugins.empty? &&
+                        Redmine::QueriesIndexXmlOwnerGuard.current?(self)
+
+    anonymous = User.current
+    return false unless anonymous.instance_of?(AnonymousUser) && anonymous.persisted? &&
+                        !anonymous.logged? && anonymous.id == @python_queries_xml_builtins.first &&
+                        anonymous.status == Principal::STATUS_ANONYMOUS &&
+                        anonymous.lastname == 'Anonymous' &&
+                        Principal.unscoped.where(:type => 'AnonymousUser', :lastname => 'Anonymous').
+                          limit(2).pluck(:id, :status) ==
+                          [[anonymous.id, Principal::STATUS_ANONYMOUS]] &&
+                        Role.unscoped.where(:builtin => Role::BUILTIN_ANONYMOUS).limit(2).pluck(:id) ==
+                          [@python_queries_xml_builtins.second] &&
+                        Principal.unscoped.where(:type => 'GroupAnonymous').limit(2).pluck(:id) ==
+                          [@python_queries_xml_builtins.third]
+
+    settings = Setting.where(:name => %w[login_required rest_api_enabled]).
+               order(:name, :id).pluck(:name, :value)
+    return false unless settings == [['login_required', '0'], ['rest_api_enabled', '1']]
+    return false unless @offset == 0 && @limit == 25 && @query_count.is_a?(Integer) &&
+                        @query_count.between?(0, 25) && @queries.is_a?(Array) &&
+                        @queries.length == @query_count
+
+    rows = Query.unscoped.where(:type => 'IssueQuery').order(:name).limit(26).to_a
+    return false unless rows.length == @query_count && rows.map(&:id) == @queries.map(&:id)
+
+    values = ['redmine.queries.xml.approval.v1', anonymous.id,
+              @python_queries_xml_builtins.second, @python_queries_xml_builtins.third,
+              'login_required=0', 'rest_api_enabled=1', @query_count, 0, 25]
+    previous_name = nil
+    rows.each_with_index do |query, index|
+      return false unless query.instance_of?(IssueQuery) && query.project_id.nil? &&
+                          query.visibility == Query::VISIBILITY_PUBLIC &&
+                          query.id.is_a?(Integer) && query.id.between?(1, 2**63 - 1)
+
+      name = query.name
+      return false unless name.is_a?(String) && name.present? && name.valid_encoding? &&
+                          name.bytesize <= 4096 && (previous_name.nil? || previous_name < name) &&
+                          name.each_codepoint.all? do |point|
+                            [9, 10, 13].include?(point) ||
+                              (point.between?(32, 0xd7ff) && !point.between?(0x80, 0x9f)) ||
+                              point.between?(0xe000, 0xfffd) || point.between?(0x10000, 0x10ffff)
+                          end
+      return false unless @queries[index].name == name && @queries[index].project_id.nil? &&
+                          @queries[index].visibility == query.visibility && query.is_public?
+
+      previous_name = name
+      values.push(query.id, name, Query::VISIBILITY_PUBLIC, nil, true)
+    end
+    return false unless @python_queries_xml_sql_wrote == false && !Redmine::SudoMode.was_used?
+
+    framed = "redmine.queries.xml.approval.v1\0".b + [values.length].pack('n')
+    values.each do |value|
+      kind, raw = case value
+                  when nil then ['N', ''.b]
+                  when true then ['B', "\x01".b]
+                  when Integer then ['I', value.to_s.b]
+                  when String then ['S', value.encode(Encoding::UTF_8).b]
+                  end
+      return false unless kind && raw && raw.bytesize <= 2**32 - 1
+
+      framed << kind.b << [raw.bytesize].pack('N') << raw
+    end
+    head :no_content,
+         'Cache-Control' => 'private, no-store',
+         'X-Redmine-Python-Queries-Xml-Preflight' => 'approved',
+         'X-Redmine-Python-Queries-Xml-Anonymous-Id' => anonymous.id.to_s,
+         'X-Redmine-Python-Queries-Xml-Count' => @query_count.to_s,
+         'X-Redmine-Python-Queries-Xml-Digest' => Digest::SHA256.hexdigest(framed)
+    true
+  rescue ArgumentError, EncodingError, IOError, SystemCallError, TypeError,
+         ActiveRecord::ActiveRecordError
+    false
+  end
 
   def python_queries_index_preflight?
     token = ENV['REDMINE_PYTHON_FRONT_QUERIES_INDEX_OWNER_TOKEN']
