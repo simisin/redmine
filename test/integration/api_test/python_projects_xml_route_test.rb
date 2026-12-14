@@ -5,6 +5,7 @@
 require_relative '../../test_helper'
 require 'digest'
 require 'open3'
+require 'tempfile'
 
 class Redmine::ApiTest::PythonProjectsXmlRouteTest < Redmine::ApiTest::Base
   self.use_transactional_tests = false
@@ -91,6 +92,22 @@ class Redmine::ApiTest::PythonProjectsXmlRouteTest < Redmine::ApiTest::Base
     native_body
   end
 
+  def assert_marked_native_parity
+    get '/projects.xml'
+    assert_response :ok
+    native_body = response.body.b
+    native_headers = response.headers.slice('Content-Type', 'Content-Length', 'Cache-Control', 'ETag')
+
+    get '/projects.xml', headers: owner_headers
+    assert_response :ok
+    assert_nil response.headers[OWNER_HEADER]
+    assert_nil response.headers['X-Redmine-Python-Projects-Xml-Digest']
+    assert_equal native_body, response.body.b
+    assert_equal native_headers,
+                 response.headers.slice('Content-Type', 'Content-Length', 'Cache-Control', 'ETag')
+    native_body
+  end
+
   test 'anonymous public project XML has exact Python bytes' do
     skip 'The Python projects XML owner supports SQLite only' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
 
@@ -174,6 +191,8 @@ class Redmine::ApiTest::PythonProjectsXmlRouteTest < Redmine::ApiTest::Base
           calls[:activity] += 1
         elsif event.defined_class == ActiveRecord::Associations::Preloader && event.method_id == :call
           calls[:preload] += 1
+        elsif event.defined_class == Project && event.method_id == :visible_custom_field_values
+          calls[:custom_values] += 1
         end
       end
       trace.enable {get '/projects.xml', headers: owner_headers}
@@ -181,6 +200,7 @@ class Redmine::ApiTest::PythonProjectsXmlRouteTest < Redmine::ApiTest::Base
       assert_equal 'approved', response.headers[OWNER_HEADER]
       assert_equal 0, calls[:activity]
       assert_equal 0, calls[:preload]
+      assert_equal 1, calls[:custom_values]
     end
   end
 
@@ -224,6 +244,87 @@ class Redmine::ApiTest::PythonProjectsXmlRouteTest < Redmine::ApiTest::Base
       get '/projects.xml', headers: owner_headers
       assert_response :ok
       assert_nil response.headers[OWNER_HEADER]
+    end
+  end
+
+  test 'lower customizable methods retain core owner and source' do
+    with_settings(rest_api_enabled: '1', login_required: '0') do
+      mixin = Redmine::Acts::Customizable::InstanceMethods
+      [:custom_field_values, :available_custom_fields].each do |name|
+        assert_not Project.method_defined?(name, false)
+        Project.send(:define_method, name) {[]}
+        begin
+          assert_marked_native_parity
+        ensure
+          Project.send(:remove_method, name)
+        end
+
+        original = mixin.instance_method(name)
+        mixin.send(:define_method, name) {[]}
+        begin
+          assert_marked_native_parity
+        ensure
+          mixin.send(:define_method, name, original)
+        end
+        assert_equal original.source_location, mixin.instance_method(name).source_location
+      end
+    end
+  end
+
+  test 'selected project bound methods reject singleton drift' do
+    guard = Redmine::ProjectsXmlOwnerGuard
+    [:visible_custom_field_values, :custom_field_values, :available_custom_fields].each do |name|
+      project = Project.find(1)
+      assert guard.selected_project_custom_fields_current?(project)
+      project.define_singleton_method(name) {[]}
+      assert_not guard.selected_project_custom_fields_current?(project)
+    end
+  end
+
+  test 'native custom field canary rejects a non-Array result' do
+    skip 'The Python projects XML owner supports SQLite only' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+
+    with_settings(rest_api_enabled: '1', login_required: '0') do
+      nonarray = Object.new
+      nonarray.define_singleton_method(:each) {nil}
+      nonarray.define_singleton_method(:empty?) {true}
+      canary_calls = 0
+      nonarray.define_singleton_method(:instance_of?) do |_klass|
+        canary_calls += 1
+        false
+      end
+      Project.any_instance.stubs(:visible_custom_field_values).returns(nonarray)
+      Redmine::ProjectsXmlOwnerGuard.stubs(:current?).returns(true)
+      Redmine::ProjectsXmlOwnerGuard.stubs(:selected_project_custom_fields_current?).returns(true)
+      assert_same nonarray, Project.find(1).visible_custom_field_values
+      assert_equal 1, assert_marked_native_parity.scan('<project>').length
+      assert_equal 1, canary_calls
+    end
+  end
+
+  test 'changed mixin bytes in a disposable copy fail closed' do
+    with_settings(rest_api_enabled: '1', login_required: '0') do
+      source = Rails.root.join('lib/plugins/acts_as_customizable/lib/acts_as_customizable.rb').to_s
+      Tempfile.create(['customizable-drift', '.rb']) do |copy|
+        copy.binmode
+        copy.write(File.binread(source))
+        copy.write("\n# synthetic source drift\n")
+        copy.flush
+        original = Digest::SHA256.method(:file)
+        had_own_file = Digest::SHA256.singleton_class.method_defined?(:file, false)
+        Digest::SHA256.define_singleton_method(:file) do |path|
+          original.call(path.to_s == source ? copy.path : path)
+        end
+        begin
+          assert_marked_native_parity
+        ensure
+          if had_own_file
+            Digest::SHA256.define_singleton_method(:file, original)
+          else
+            Digest::SHA256.singleton_class.send(:remove_method, :file)
+          end
+        end
+      end
     end
   end
 

@@ -690,6 +690,11 @@ class ProjectsController < ApplicationController
                         Project.unscoped.where(:status => Project::STATUS_ACTIVE, :is_public => true).
                           limit(26).pluck(:id).sort == ids.sort
     return false if CustomValue.where(:customized_type => 'Project', :customized_id => ids).exists?
+    return false unless @projects.all? do |project|
+      Redmine::ProjectsXmlOwnerGuard.selected_project_custom_fields_current?(project) &&
+        (custom_fields = project.visible_custom_field_values).instance_of?(Array) &&
+        custom_fields.empty?
+    end
 
     raw_defaults = Setting.where(:name => 'project_list_defaults').limit(2).pluck(:value)
     return false unless raw_defaults.length <= 1 &&

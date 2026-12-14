@@ -7,7 +7,7 @@ require 'redmine/tracker_xml_owner_guard'
 
 module Redmine
   module ProjectsXmlOwnerGuard
-    CONTROLLER_SHA256 = '9de4b2b945ab76129aee62ff03562e2e437cb0f166b3ecac95ca879c358d5c0e'
+    CONTROLLER_SHA256 = '3ced76a29bf3bf34c6c4727b2bdedfc4d4c638e4e73bd95386caf7503d2a2a5d'
     SOURCE_SHA256 = {
       'Gemfile' => 'f45431a67886d44f0c6aea6ede48109572755ed8461754dc8465dfa5438971c8', # gitleaks:allow -- public source SHA-256
       'app/controllers/application_controller.rb' => 'fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7', # gitleaks:allow -- public source SHA-256
@@ -44,6 +44,8 @@ module Redmine
       'config/routes.rb' => '345f9869e4307b5766cd63e8c71b2b2c7f2c317ba04e9c81e557432478a85709', # gitleaks:allow -- public source SHA-256
       'config/settings.yml' => '3dcd873378ca5eef3aa83129465c5e3683d05d57b0c26ecfcc442dd814e970f3', # gitleaks:allow -- public source SHA-256
       'lib/redmine/access_control.rb' => 'e78f72d6ae388a056d2820ee6e87519748099894d319f6248193a061f6a3a531', # gitleaks:allow -- public source SHA-256
+      'lib/plugins/acts_as_customizable/init.rb' => '7d8489161d97917c189e10eda0b3cf9ab2984192165fde171fdd83f1f60a32f4', # gitleaks:allow -- public source SHA-256
+      'lib/plugins/acts_as_customizable/lib/acts_as_customizable.rb' => 'ccf990a00649e91a45943af9dd6a4676b10c50fcfe7bdeace9b61bbea42fed41', # gitleaks:allow -- public source SHA-256
       'lib/redmine/git_host/body_gate.rb' => 'fe3a549c66ab64574175869a62404bf57c9c5671f8f84e11968072a1fac8b243', # gitleaks:allow -- public source SHA-256
       'lib/redmine/git_host/trusted_ingress.rb' => '03238aa7f64a6d29ca22f3f8a821f2e39198e23e64b2dd5be952ca7cfb3a9e64', # gitleaks:allow -- public source SHA-256
       'lib/redmine/plugin.rb' => '72445250fc4dd92761d783d815047755192a5c99f2602628caaed666d204fee4', # gitleaks:allow -- public source SHA-256
@@ -94,6 +96,18 @@ module Redmine
       [:before, :authorize_global],
       [:before, :require_admin]
     ].freeze
+
+    def self.selected_project_custom_fields_current?(project)
+      return false unless project.instance_of?(Project)
+
+      [:visible_custom_field_values, :custom_field_values, :available_custom_fields].all? do |name|
+        actual = project.method(name)
+        expected = Project.instance_method(name)
+        actual.owner == expected.owner && actual.source_location == expected.source_location
+      end
+    rescue NameError, TypeError
+      false
+    end
 
     def self.current?(controller)
       controller_file = Rails.root.join('app/controllers/projects_controller.rb').to_s
@@ -196,6 +210,13 @@ module Redmine
       return false unless methods.all? do |klass, name, file|
         method = klass.instance_method(name)
         method.owner == klass && method.source_location&.first == file
+      end
+
+      customizable = Rails.root.join('lib/plugins/acts_as_customizable/lib/acts_as_customizable.rb').to_s
+      return false unless [:custom_field_values, :available_custom_fields].all? do |name|
+        method = Project.instance_method(name)
+        method.owner == Redmine::Acts::Customizable::InstanceMethods &&
+          method.source_location&.first == customizable
       end
 
       expected_meta = {:total_count => 1, :offset => 0, :limit => 25}
