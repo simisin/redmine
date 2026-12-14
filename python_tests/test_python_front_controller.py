@@ -220,6 +220,10 @@ from python_front_controller import (
     QUERIES_XML_ANONYMOUS_ID_HEADER,
     QUERIES_XML_COUNT_HEADER,
     QUERIES_XML_DIGEST_HEADER,
+    PROJECTS_XML_PREFLIGHT_HEADER,
+    PROJECTS_XML_IDS_HEADER,
+    PROJECTS_XML_COUNT_HEADER,
+    PROJECTS_XML_DIGEST_HEADER,
     ROLES_PREFLIGHT_HEADER,
     ROLE_DETAIL_PREFLIGHT_HEADER,
     ROLE_DETAIL_ROLE_ID_HEADER,
@@ -320,6 +324,11 @@ from python_memberships_index_route import (
 )
 from python_queries_index_route import _digest as _queries_index_digest, queries_index_json
 from python_queries_xml_route import queries_xml, queries_xml_digest
+from python_projects_xml_route import (
+    ProjectsXmlUnavailable,
+    _digest as projects_xml_digest,
+    projects_xml,
+)
 from python_custom_fields_route import CustomFieldsRouteUnavailable
 from python_users_index_route import UsersIndexRouteUnavailable
 from python_trackers_route import (
@@ -10046,6 +10055,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(b"<rails/>", output[1]["body"])
         self.assertEqual(2, len(self.backend.requests))
+
         self.assertNotIn(ROLE_DETAIL_XML_PREFLIGHT_HEADER,
                          [name for name, _ in self.backend.requests[-1]["headers"]])
         self.assertEqual(0, front.role_detail_xml_owned_responses)
@@ -10677,6 +10687,129 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(200, output[0]["status"])
         self.assertEqual(b"<plugin/>", output[1]["body"])
         self.assertEqual(1, len(self.backend.requests))
+        self.assertFalse(any(name.startswith(b"x-redmine-python-")
+                             for name, _ in output[0]["headers"]))
+
+    def prepare_projects_xml_owner(self):
+        database = Path(self.directory.name) / "projects_xml.sqlite3"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executescript("""
+                CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT);
+                CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER,
+                    lastname TEXT);
+                CREATE TABLE roles (id INTEGER PRIMARY KEY, builtin INTEGER,
+                    permissions TEXT);
+                CREATE TABLE members (id INTEGER PRIMARY KEY, user_id INTEGER);
+                CREATE TABLE custom_fields (id INTEGER PRIMARY KEY, type TEXT);
+                CREATE TABLE custom_values (id INTEGER PRIMARY KEY,
+                    customized_type TEXT, customized_id INTEGER);
+                CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT,
+                    identifier TEXT, description TEXT, homepage TEXT,
+                    status INTEGER, is_public INTEGER, inherit_members INTEGER,
+                    created_on TEXT, updated_on TEXT, parent_id INTEGER, lft INTEGER);
+                INSERT INTO settings VALUES (1, 'login_required', '0');
+                INSERT INTO settings VALUES (2, 'rest_api_enabled', '1');
+                INSERT INTO users VALUES (7, 'AnonymousUser', 0, 'Anonymous');
+                INSERT INTO users VALUES (8, 'GroupAnonymous', 1, 'Anonymous users');
+                INSERT INTO roles VALUES (9, 2, '--- []');
+                INSERT INTO projects VALUES (11, 'A & <', 'a', NULL, '',
+                    1, 1, 0, '2020-01-01 00:00:00',
+                    '2020-02-02 00:00:00', NULL, 1);
+            """)
+        digest = projects_xml_digest([
+            "redmine.projects.xml.approval.v1", 7, 9, 8, "--- []",
+            "login_required=0", "rest_api_enabled=1", None, 1, 0, 25, 11,
+            11, 1, "A & <", "a", None, "", 1, True, False,
+            "2020-01-01T00:00:00Z", "2020-02-02T00:00:00Z", None,
+            "anonymous_memberships=0", "group_anonymous_memberships=0",
+            "project_custom_fields=0", "project_custom_values=0",
+        ]).encode("ascii")
+        token = b"synthetic-projects-xml-token-with-no-production-use"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            projects_xml_database=database, projects_xml_owner_mode=True,
+            projects_xml_owner_token=token,
+        )
+        approval = (
+            204,
+            [(PROJECTS_XML_PREFLIGHT_HEADER, b"approved"),
+             (PROJECTS_XML_IDS_HEADER, b"11"),
+             (PROJECTS_XML_COUNT_HEADER, b"1"),
+             (PROJECTS_XML_DIGEST_HEADER, digest),
+             (b"cache-control", b"private, no-store"),
+             (b"content-length", b"0")],
+            [b""],
+        )
+        return database, front, approval
+
+    async def test_projects_xml_owner_uses_two_approvals_and_falls_back(self):
+        database, front, approval = self.prepare_projects_xml_owner()
+        headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
+        self.backend.scripted_responses = [approval, approval]
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            output = await self.request(
+                front=front, method="GET", path=b"/projects.xml", query=b"",
+                chunks=[b""], headers=headers,
+            )
+            expected = projects_xml(
+                database, expected_ids=(11,), expected_count=1,
+                expected_digest=approval[1][3][1].decode("ascii"),
+            )
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(1, front.projects_xml_owned_responses)
+        self.assertFalse(any(name.startswith(b"x-redmine-python-")
+                             for name, _ in output[0]["headers"]))
+
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [(200, [], [b"<plugin/>"])]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects.xml", query=b"",
+            chunks=[b""], headers=headers + [(b"cookie", b"session=client")],
+        )
+        self.assertEqual(b"<plugin/>", output[1]["body"])
+        self.assertEqual(1, len(self.backend.requests))
+
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [approval, (200, [], [b"<rails/>"])]
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE projects SET name = 'Changed' WHERE id = 11")
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            output = await self.request(
+                front=front, method="GET", path=b"/projects.xml", query=b"",
+                chunks=[b""], headers=headers,
+            )
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+        self.assertEqual(b"<rails/>", output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
+
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [approval, (200, [], [b"<handler-fallback/>"])]
+        with patch("python_front_controller.projects_xml", side_effect=ProjectsXmlUnavailable("synthetic handler failure")):
+            output = await self.request(
+                front=front, method="GET", path=b"/projects.xml", query=b"",
+                chunks=[b""], headers=headers,
+            )
+        self.assertEqual(b"<handler-fallback/>", output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
         self.assertFalse(any(name.startswith(b"x-redmine-python-")
                              for name, _ in output[0]["headers"]))
 
