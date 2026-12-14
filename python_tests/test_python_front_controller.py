@@ -324,7 +324,11 @@ from python_memberships_index_route import (
 )
 from python_queries_index_route import _digest as _queries_index_digest, queries_index_json
 from python_queries_xml_route import queries_xml, queries_xml_digest
-from python_projects_xml_route import _digest as projects_xml_digest, projects_xml
+from python_projects_xml_route import (
+    ProjectsXmlUnavailable,
+    _digest as projects_xml_digest,
+    projects_xml,
+)
 from python_custom_fields_route import CustomFieldsRouteUnavailable
 from python_users_index_route import UsersIndexRouteUnavailable
 from python_trackers_route import (
@@ -10051,6 +10055,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(b"<rails/>", output[1]["body"])
         self.assertEqual(2, len(self.backend.requests))
+
         self.assertNotIn(ROLE_DETAIL_XML_PREFLIGHT_HEADER,
                          [name for name, _ in self.backend.requests[-1]["headers"]])
         self.assertEqual(0, front.role_detail_xml_owned_responses)
@@ -10795,6 +10800,18 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             time.tzset()
         self.assertEqual(b"<rails/>", output[1]["body"])
         self.assertEqual(2, len(self.backend.requests))
+
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [approval, (200, [], [b"<handler-fallback/>"])]
+        with patch("python_front_controller.projects_xml", side_effect=ProjectsXmlUnavailable("synthetic handler failure")):
+            output = await self.request(
+                front=front, method="GET", path=b"/projects.xml", query=b"",
+                chunks=[b""], headers=headers,
+            )
+        self.assertEqual(b"<handler-fallback/>", output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertFalse(any(name.startswith(b"x-redmine-python-")
+                             for name, _ in output[0]["headers"]))
 
     def prepare_tracker_xml_owner(self):
         database = Path(self.directory.name) / "tracker_xml.sqlite3"

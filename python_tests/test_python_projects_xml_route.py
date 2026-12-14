@@ -2,6 +2,7 @@
 """Exercise the guarded anonymous project XML snapshot."""
 
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -9,6 +10,8 @@ import time
 import unittest
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from python_projects_xml_route import (  # noqa: E402
@@ -170,6 +173,56 @@ class ProjectsXmlRouteTest(unittest.TestCase):
             db.execute("UPDATE projects SET name = ? WHERE id = 11", ("海" * 1366,))
         with self.assertRaises(ProjectsXmlUnavailable):
             self.render()
+
+    def test_database_file_replacement_during_read_refuses(self):
+        replacement = self.database.with_name("replacement.sqlite3")
+        shutil.copyfile(self.database, replacement)
+        digest = _digest
+
+        def replace_before_final_identity_check(values):
+            result = digest(values)
+            os.replace(replacement, self.database)
+            return result
+
+        with patch("python_projects_xml_route._digest", side_effect=replace_before_final_identity_check):
+            with self.assertRaises(ProjectsXmlUnavailable):
+                self.render()
+
+    def test_journal_mode_and_handler_failure_decisions(self):
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual("wal", db.execute("PRAGMA journal_mode=WAL").fetchone()[0])
+            db.execute("UPDATE projects SET name = name WHERE id = 11")
+            db.commit()
+            self.assertIn(b"<project>", self.render())
+        with self.assertRaises(ProjectsXmlUnavailable):
+            self.render()
+
+        real_connect = sqlite3.connect
+
+        class UnsupportedJournal:
+            def __init__(self, connection):
+                self.connection = connection
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+            def __setattr__(self, name, value):
+                if name == "connection":
+                    object.__setattr__(self, name, value)
+                else:
+                    setattr(self.connection, name, value)
+
+            def execute(self, statement, *args):
+                if statement == "PRAGMA journal_mode":
+                    return SimpleNamespace(fetchone=lambda: ("off",))
+                return self.connection.execute(statement, *args)
+
+        with patch("python_projects_xml_route.sqlite3.connect", side_effect=lambda *args, **kwargs: UnsupportedJournal(real_connect(*args, **kwargs))):
+            with self.assertRaises(ProjectsXmlUnavailable):
+                self.render()
+        with patch("python_projects_xml_route.sqlite3.connect", side_effect=sqlite3.OperationalError("synthetic failure")):
+            with self.assertRaises(ProjectsXmlUnavailable):
+                self.render()
 
 
 if __name__ == "__main__":

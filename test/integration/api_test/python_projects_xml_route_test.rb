@@ -143,11 +143,44 @@ class Redmine::ApiTest::PythonProjectsXmlRouteTest < Redmine::ApiTest::Base
       end
       get '/projects.xml?include=trackers', headers: owner_headers
       assert_nil response.headers[OWNER_HEADER]
-      with_settings(project_list_defaults: {'column_names' => %w[name identifier short_description last_activity_date]}) do
-        get '/projects.xml', headers: owner_headers
-        assert_response :ok
-        assert_nil response.headers[OWNER_HEADER]
+      %w[parent_id last_activity_date].each do |column|
+        with_settings(project_list_defaults: {'column_names' => %w[name identifier short_description] + [column]}) do
+          get '/projects.xml', headers: owner_headers
+          assert_response :ok
+          assert_nil response.headers[OWNER_HEADER]
+        end
       end
+      field_id = @field_ids.first
+      CustomField.where(id: field_id).update_all(type: 'ProjectCustomField')
+      begin
+        with_settings(project_list_defaults: {'column_names' => %w[name identifier short_description] + ["cf_#{field_id}"]}) do
+          get '/projects.xml', headers: owner_headers
+          assert_response :ok
+          assert_nil response.headers[OWNER_HEADER]
+        end
+      ensure
+        CustomField.where(id: field_id).update_all(type: 'DisabledProjectCustomField')
+      end
+    end
+  end
+
+  test 'approved project XML does not enter activity or association preload branches' do
+    skip 'The Python projects XML owner supports SQLite only' unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+
+    with_settings(rest_api_enabled: '1', login_required: '0') do
+      calls = Hash.new(0)
+      trace = TracePoint.new(:call) do |event|
+        if event.defined_class == Project.singleton_class && event.method_id == :load_last_activity_date
+          calls[:activity] += 1
+        elsif event.defined_class == ActiveRecord::Associations::Preloader && event.method_id == :call
+          calls[:preload] += 1
+        end
+      end
+      trace.enable {get '/projects.xml', headers: owner_headers}
+      assert_response :no_content
+      assert_equal 'approved', response.headers[OWNER_HEADER]
+      assert_equal 0, calls[:activity]
+      assert_equal 0, calls[:preload]
     end
   end
 
