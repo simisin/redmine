@@ -10392,6 +10392,90 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(3, len(self.backend.requests))
         self.assertEqual(0, front.roles_xml_owned_responses)
 
+    async def test_roles_xml_owner_retries_unmarked_204_as_ordinary_request(self):
+        _, front, approval = self.prepare_roles_xml_owner()
+        stripped = (
+            204,
+            [(name, value) for name, value in approval[1]
+             if not name.startswith(b"x-redmine-python-")],
+            [b""],
+        )
+        ordinary_headers = [
+            (b"content-type", b"application/xml; charset=utf-8"),
+            (b"cache-control", b"max-age=0, private, must-revalidate"),
+            (b"x-frame-options", b"SAMEORIGIN"),
+            (b"x-redmine-python-other", b"private"),
+        ]
+        ordinary = (200, ordinary_headers, [b"<roles/>"])
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            for replies, expected_marked in (
+                ([stripped, ordinary], [True, False]),
+                ([approval, stripped, ordinary], [True, True, False]),
+            ):
+                with self.subTest(marked=expected_marked):
+                    self.backend.requests.clear()
+                    self.backend.scripted_responses = replies
+                    output = await self.request(
+                        front=front, method="GET", path=b"/roles.xml", query=b"",
+                        chunks=[b""], headers=self.roles_xml_headers(),
+                    )
+                    self.assertEqual(200, output[0]["status"])
+                    self.assertEqual(b"<roles/>", output[1]["body"])
+                    self.assertEqual(ordinary_headers[:-1], output[0]["headers"])
+                    self.assertEqual(len(expected_marked), len(self.backend.requests))
+                    self.assertEqual(expected_marked, [
+                        (ROLES_XML_PREFLIGHT_HEADER, front.roles_xml_owner_token)
+                        in request["headers"] for request in self.backend.requests
+                    ])
+                    self.assertEqual(0, front.roles_xml_owned_responses)
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+
+    async def test_roles_xml_owner_passes_second_unmarked_200_once(self):
+        _, front, approval = self.prepare_roles_xml_owner()
+        second_headers = [
+            (b"content-type", b"application/xml; charset=utf-8"),
+            (b"content-length", b"8"),
+            (b"cache-control", b"max-age=0, private, must-revalidate"),
+            (b"x-frame-options", b"SAMEORIGIN"),
+        ]
+        self.backend.scripted_responses = [
+            approval, (200, second_headers, [b"<roles/>"]),
+        ]
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            output = await self.request(
+                front=front, method="GET", path=b"/roles.xml", query=b"",
+                chunks=[b""], headers=self.roles_xml_headers(),
+            )
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(second_headers, output[0]["headers"])
+        self.assertEqual(b"<roles/>", output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertTrue(all(
+            (ROLES_XML_PREFLIGHT_HEADER, front.roles_xml_owner_token)
+            in request["headers"] for request in self.backend.requests
+        ))
+        self.assertEqual(0, front.roles_xml_owned_responses)
+        self.assertFalse(any(
+            name.startswith(b"x-redmine-python-") for name, _ in output[0]["headers"]
+        ))
+
     async def test_roles_xml_owner_passes_plugin_and_rejects_ineligible_requests(self):
         _, front, _ = self.prepare_roles_xml_owner()
         for headers in (
