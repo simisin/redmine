@@ -21,11 +21,12 @@ require 'digest'
 require 'ipaddr'
 require 'redmine/views/builders/json'
 require 'redmine/news_detail_xml_owner_guard'
+require 'redmine/project_news_index_xml_owner_guard'
 
 class NewsController < ApplicationController
   PYTHON_GLOBAL_NEWS_INDEX_FILES = {
     'app/controllers/application_controller.rb' => 'fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7',
-    'app/views/news/index.api.rsb' => '8575f500c07fb9930339f697c04c7eb7164df9dafe564b0d8337faf2d2c63c1f',
+    'app/views/news/index.api.rsb' => '8575f500c07fb9930339f697c04c7eb7164df9dafe564b0d8337faf2d2c63c1f', # gitleaks:allow -- public source SHA-256
     'app/models/news.rb' => 'ebf3c5c6d68428d9f07b06845dc2c543cd60363cce05b4c252be88740c3c827c',
     'app/models/anonymous_user.rb' => '59ff50ff55861ffb4be7c55947050ae54aba30bdb8a23f7967f8d3e71af7c24d',
     'app/models/project.rb' => '0a75d07b23a91abe8b32ef12c0cd2e02be62b5b1defb150e383161913120441d',
@@ -37,11 +38,12 @@ class NewsController < ApplicationController
     'lib/redmine/sudo_mode.rb' => '67b387c23c01b5f9b38eb34a797c66334c4a068bd3c595a34bb4ad0da83a2b21',
     'app/controllers/issues_controller.rb' => 'cae8a0af21c1082b485c76d489ba4a99754c20badeae94d1bd9a1dda724db36b'
   }.freeze
-  PYTHON_GLOBAL_NEWS_INDEX_SOURCE_SHA = '9b9b4d5e13cb7de7e60353e98763691d030fb19b421b713ae4cbed049848a1a9'
+  PYTHON_GLOBAL_NEWS_INDEX_SOURCE_SHA = '47be16b540a0db1850311bb821e0970481ee9c21f44147f9d5d551d2c9ca6898'
   PYTHON_GLOBAL_NEWS_CERT_SOURCE_SHA = '80d4e9a2b165a38b0bc801989d4a6904c0410ade4bdce806b2e7b91265a078b1'
   PYTHON_GLOBAL_NEWS_INDEX_CALLBACKS = %w[
     before:guard_python_news_detail_xml_builtins
     around:track_python_news_detail_xml_sql
+    around:track_python_project_news_index_xml_sql
     around:track_python_global_news_index_sql
     before:guard_wiki_extensions_emoticon
     around:track_python_users_detail_sql
@@ -70,6 +72,7 @@ class NewsController < ApplicationController
   self.model_object = News
 
   prepend_around_action :track_python_global_news_index_sql, :only => :index
+  prepend_around_action :track_python_project_news_index_xml_sql, :only => :index
   prepend_around_action :track_python_news_detail_xml_sql, :only => :show
   prepend_before_action :guard_python_news_detail_xml_builtins, :only => :show
 
@@ -105,6 +108,8 @@ class NewsController < ApplicationController
                       limit(@limit).
                       offset(@offset).
                       to_a
+    return if api_request? && python_project_news_index_xml_preflight?
+
     if api_request? && request.headers['X-Redmine-Python-News-Global-Index-Preflight'].present?
       certification_methods = [
         :track_python_global_news_index_sql, :python_global_news_index_candidate_request?,
@@ -568,6 +573,204 @@ class NewsController < ApplicationController
          'X-Redmine-Python-News-Index-Role-ID' => role.id.to_s,
          'X-Redmine-Python-News-Index-Role-Digest' => Digest::SHA256.hexdigest(raw_permissions)
     true
+  end
+
+  def python_project_news_index_xml_candidate_request?
+    action_name == 'index' && request.get? && request.format.xml? &&
+      request.headers['X-Redmine-Python-Project-News-Index-Xml-Preflight'].present?
+  end
+
+  def track_python_project_news_index_xml_sql
+    return yield unless python_project_news_index_xml_candidate_request?
+
+    @python_project_news_index_xml_sql_wrote = false
+    @python_project_news_index_xml_session_before = request.session.to_hash.deep_dup
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      sql = payload[:sql].to_s.lstrip
+      readonly_schema = %w[users roles settings news projects enabled_modules members
+                           member_roles comments reactions].any? do |table|
+        sql == %(PRAGMA table_xinfo("#{table}"))
+      end
+      readonly_select = /\ASELECT\b/i.match?(sql) && !/;|--|\/\*|\*\//.match?(sql)
+      @python_project_news_index_xml_sql_wrote = true unless readonly_select || readonly_schema
+    end
+    begin
+      yield
+      if @python_project_news_index_xml_approved &&
+         (@python_project_news_index_xml_sql_wrote ||
+          request.session.to_hash != @python_project_news_index_xml_session_before)
+        response.headers.keys.grep(/\AX-Redmine-Python-Project-News-Index-Xml-/i).each do |name|
+          response.headers.delete(name)
+        end
+      end
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+  end
+
+  def python_project_news_index_xml_digest(values)
+    encoded = "redmine.news.index.xml.approval.v1\0".b + [values.length].pack('n')
+    values.each do |value|
+      kind, raw = case value
+                  when nil then ['N', ''.b]
+                  when true then ['B', "\1".b]
+                  when false then ['B', "\0".b]
+                  when Integer
+                    return nil if value.negative?
+
+                    ['I', value.to_s.b]
+                  when String then ['S', value.encode(Encoding::UTF_8).b]
+                  else return nil
+                  end
+      encoded << kind << [raw.bytesize].pack('N') << raw
+    end
+    Digest::SHA256.hexdigest(encoded)
+  end
+
+  def python_project_news_index_xml_text?(value, max_bytes, required: false)
+    return !required if value.nil?
+    return false unless value.is_a?(String) && (!required || !value.empty?) &&
+                        value.valid_encoding? && value.bytesize <= max_bytes
+
+    value.each_codepoint.all? do |point|
+      [9, 10, 13].include?(point) ||
+        (point.between?(32, 0xd7ff) && !point.between?(0x80, 0x9f)) ||
+        point.between?(0xe000, 0xfffd) || point.between?(0x10000, 0x10ffff)
+    end
+  end
+
+  def python_project_news_index_xml_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_PROJECT_NEWS_INDEX_XML_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Project-News-Index-Xml-Preflight']
+    return false unless ENV['REDMINE_PYTHON_FRONT_PROJECT_NEWS_INDEX_XML_OWNER'] == '1' &&
+                        token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker.is_a?(String) &&
+                        ActiveSupport::SecurityUtils.secure_compare(token, marker)
+    return false unless @project.instance_of?(Project) && @project.id.is_a?(Integer) &&
+                        @project.id.between?(1, 2**63 - 1) &&
+                        request.path == "/projects/#{@project.id}/news.xml" &&
+                        params[:project_id].to_s == @project.id.to_s &&
+                        request.query_string.empty? && request.content_length.to_i.zero? &&
+                        request.headers['Accept-Encoding'] == 'identity'
+    return false unless request.env.keys.grep(/\AHTTP_X_REDMINE_PYTHON_/).sort ==
+                        %w[HTTP_X_REDMINE_PYTHON_PROJECT_NEWS_INDEX_XML_PREFLIGHT]
+
+    identity_headers = %w[Authorization Proxy-Authorization Cookie X-Redmine-API-Key
+                          X-Redmine-Switch-User X-Auth-Request-User X-Remote-User Remote-User
+                          Forwarded X-Real-IP X-Original-URL X-Rewrite-URL X-Redmine-Nometa]
+    return false unless identity_headers.all? {|name| request.headers[name].blank?}
+    return false if %w[If-Match If-None-Match If-Modified-Since If-Unmodified-Since
+                       If-Range Range].any? {|name| request.headers[name].present?}
+    return false unless request.env.keys.grep(/\AHTTP_X_FORWARDED_/).sort == %w[
+      HTTP_X_FORWARDED_FOR HTTP_X_FORWARDED_HOST HTTP_X_FORWARDED_PORT HTTP_X_FORWARDED_PROTO
+    ]
+
+    expected_host = ENV['REDMINE_PYTHON_FRONT_PROJECT_NEWS_INDEX_XML_PUBLIC_HOST'].to_s
+    return false unless expected_host.match?(/\A[a-z0-9.-]+(?::[0-9]{1,5})?\z/i) &&
+                        request.get_header('HTTP_HOST') == expected_host &&
+                        request.get_header('HTTP_X_FORWARDED_HOST') == expected_host &&
+                        request.get_header('HTTP_X_FORWARDED_PROTO') == 'https' &&
+                        request.get_header('HTTP_X_FORWARDED_PORT') ==
+                          (expected_host.split(':', 2)[1] || '443')
+
+    peer = request.get_header('HTTP_X_FORWARDED_FOR').to_s
+    return false unless peer.bytesize.between?(3, 45) && !peer.match?(/[\s,]/) && IPAddr.new(peer).to_s
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek)
+
+      position = body.pos
+      begin
+        body.rewind
+        return false unless body.read(1).to_s.empty?
+      ensure
+        body.seek(position)
+      end
+    end
+    return false unless @python_project_news_index_xml_sql_wrote == false &&
+                        request.session.to_hash == @python_project_news_index_xml_session_before &&
+                        ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i) &&
+                        ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero? &&
+                        Setting.rest_api_enabled? && !Setting.login_required? &&
+                        Setting.user_format == :firstname_lastname &&
+                        Redmine::ProjectNewsIndexXmlOwnerGuard.current?(self)
+
+    anonymous = User.current
+    return false unless anonymous.instance_of?(AnonymousUser) && anonymous.persisted? &&
+                        !anonymous.logged? && !anonymous.admin? && anonymous.oauth_scope.nil? &&
+                        anonymous.id.is_a?(Integer) && anonymous.id.between?(1, 2**63 - 1) &&
+                        anonymous.status == Principal::STATUS_ANONYMOUS &&
+                        anonymous.lastname == 'Anonymous'
+
+    role = anonymous.builtin_role
+    return false unless role.instance_of?(Role) && role.id.is_a?(Integer) &&
+                        role.id.between?(1, 2**63 - 1) &&
+                        role.builtin == Role::BUILTIN_ANONYMOUS &&
+                        role.allowed_to?(:view_news) && anonymous.allowed_to?(:view_news, @project)
+
+    anonymous_ids = Principal.unscoped.where(:type => 'AnonymousUser').limit(2).pluck(:id)
+    group_ids = Principal.unscoped.where(:type => 'GroupAnonymous').limit(2).pluck(:id)
+    role_ids = Role.unscoped.where(:builtin => Role::BUILTIN_ANONYMOUS).limit(2).pluck(:id)
+    return false unless anonymous_ids == [anonymous.id] && group_ids.one? &&
+                        group_ids.first.is_a?(Integer) && group_ids.first.positive? &&
+                        role_ids == [role.id]
+    return false if Member.where(:project_id => @project.id,
+                                 :user_id => [anonymous.id, group_ids.first]).exists?
+
+    module_rows = EnabledModule.where(:project_id => @project.id, :name => 'news').limit(2).pluck(:id)
+    return false unless @project.active? && @project.is_public? && @project.parent_id.nil? &&
+                        @project.enabled_module('news') && module_rows.one? &&
+                        python_project_news_index_xml_text?(@project.name, 4096, required: true)
+
+    raw_role = ActiveRecord::Base.connection.select_one(
+      "SELECT permissions, settings FROM roles WHERE id = #{role.id} LIMIT 1"
+    )
+    return false unless raw_role && raw_role['permissions'].is_a?(String) &&
+                        raw_role['permissions'].bytesize <= 16_384 &&
+                        (raw_role['settings'].nil? || raw_role['settings'].is_a?(String) &&
+                          raw_role['settings'].bytesize <= 16_384)
+    return false unless @offset == 0 && @limit == 25 &&
+                        @news_count.is_a?(Integer) && @news_count.between?(0, 25) &&
+                        @newss.is_a?(Array) && @newss.length == @news_count &&
+                        @project.news.visible.count == @news_count &&
+                        @newss.map(&:created_on).uniq.length == @newss.length
+
+    values = ['redmine.news.index.xml.approval.v1', @project.id, expected_host,
+              anonymous.id, role.id, group_ids.first, raw_role['permissions'],
+              raw_role['settings'], module_rows.first, @project.name, @news_count, 0, 25]
+    @newss.each do |news|
+      return false unless news.instance_of?(News) && news.project_id == @project.id &&
+                          news.id.is_a?(Integer) && news.id.between?(1, 2**63 - 1) &&
+                          news.author.instance_of?(User) && news.author.id == news.author_id &&
+                          news.author_id.is_a?(Integer) && news.author_id.between?(1, 2**63 - 1) &&
+                          news.created_on.is_a?(Time) && news.created_on.usec.zero?
+
+      author = news.author
+      fields = [[news.title, 4096, true], [news.summary, 4096, false],
+                [news.description, 4096, true], [author.firstname, 4096, true],
+                [author.lastname, 4096, true], [author.name, 8193, true]]
+      return false unless fields.all? do |value, limit, required|
+        python_project_news_index_xml_text?(value, limit, required: required)
+      end
+
+      values.push(news.id, author.id, news.title, news.summary, news.description,
+                  news.created_on.utc.iso8601, author.firstname, author.lastname,
+                  author.name)
+    end
+    digest = python_project_news_index_xml_digest(values)
+    return false unless digest
+
+    head :no_content,
+         'Cache-Control' => 'private, no-store',
+         'X-Redmine-Python-Project-News-Index-Xml-Preflight' => 'approved',
+         'X-Redmine-Python-Project-News-Index-Xml-Project-ID' => @project.id.to_s,
+         'X-Redmine-Python-Project-News-Index-Xml-Digest' => digest
+    @python_project_news_index_xml_approved = true
+    true
+  rescue ArgumentError, EncodingError, TypeError, IOError, SystemCallError, ActiveRecord::ActiveRecordError
+    false
   end
 
   def python_news_detail_preflight?

@@ -231,6 +231,9 @@ from python_front_controller import (
     NEWS_DETAIL_XML_PREFLIGHT_HEADER,
     NEWS_DETAIL_XML_ID_HEADER,
     NEWS_DETAIL_XML_DIGEST_HEADER,
+    PROJECT_NEWS_INDEX_XML_PREFLIGHT_HEADER,
+    PROJECT_NEWS_INDEX_XML_ID_HEADER,
+    PROJECT_NEWS_INDEX_XML_DIGEST_HEADER,
     ROLES_PREFLIGHT_HEADER,
     ROLE_DETAIL_PREFLIGHT_HEADER,
     ROLE_DETAIL_ROLE_ID_HEADER,
@@ -349,6 +352,11 @@ from python_news_detail_xml_route import (
     _database_fingerprint as news_detail_xml_fingerprint,
     _shm_fingerprint as news_detail_xml_shm_fingerprint,
     news_detail_xml,
+)
+from python_project_news_index_xml_route import (
+    ProjectNewsIndexXmlUnavailable,
+    _digest as project_news_index_xml_digest,
+    project_news_index_xml,
 )
 from python_custom_fields_route import CustomFieldsRouteUnavailable
 from python_users_index_route import UsersIndexRouteUnavailable
@@ -11890,6 +11898,153 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             else:
                 os.environ["TZ"] = previous_tz
             time.tzset()
+
+    def prepare_project_news_index_xml_owner(self):
+        database = Path(self.directory.name) / "project_news_index_xml.sqlite3"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executescript("""
+                CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT);
+                CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER,
+                    lastname TEXT, firstname TEXT);
+                CREATE TABLE roles (id INTEGER PRIMARY KEY, builtin INTEGER,
+                    permissions TEXT, settings TEXT);
+                CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT, status INTEGER,
+                    is_public INTEGER, parent_id INTEGER);
+                CREATE TABLE enabled_modules (id INTEGER PRIMARY KEY, project_id INTEGER,
+                    name TEXT);
+                CREATE TABLE members (id INTEGER PRIMARY KEY, project_id INTEGER, user_id INTEGER);
+                CREATE TABLE news (id INTEGER PRIMARY KEY, project_id INTEGER,
+                    author_id INTEGER, title TEXT, summary TEXT, description TEXT,
+                    created_on TEXT);
+                INSERT INTO settings VALUES (1, 'rest_api_enabled', '1');
+                INSERT INTO users VALUES (5, 'AnonymousUser', 0, 'Anonymous', '');
+                INSERT INTO users VALUES (7, 'GroupAnonymous', 1, 'Anonymous', '');
+                INSERT INTO users VALUES (2, 'User', 1, 'Smith', 'John');
+                INSERT INTO roles VALUES (6, 2, 'permissions', NULL);
+                INSERT INTO projects VALUES (1, 'Sample', 1, 1, NULL);
+                INSERT INTO enabled_modules VALUES (8, 1, 'news');
+                INSERT INTO news VALUES (1000, 1, 2, 'Title', NULL, 'Description',
+                    '2026-12-14 00:00:00');
+            """)
+        digest = project_news_index_xml_digest([
+            "redmine.news.index.xml.approval.v1", 1, "redmine.example.test",
+            5, 6, 7, "permissions", None, 8, "Sample", 1, 0, 25,
+            1000, 2, "Title", None, "Description", "2026-12-14T00:00:00Z",
+            "John", "Smith", "John Smith",
+        ]).encode("ascii")
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            project_news_index_xml_database=database,
+            project_news_index_xml_owner_mode=True,
+            project_news_index_xml_owner_token=b"synthetic-project-news-xml-token-for-test-only",
+            project_news_index_xml_public_host="redmine.example.test",
+        )
+        approval = (
+            204,
+            [(PROJECT_NEWS_INDEX_XML_PREFLIGHT_HEADER, b"approved"),
+             (PROJECT_NEWS_INDEX_XML_ID_HEADER, b"1"),
+             (PROJECT_NEWS_INDEX_XML_DIGEST_HEADER, digest),
+             (b"cache-control", b"private, no-store"),
+             (b"content-length", b"0")],
+            [b""],
+        )
+        return database, front, approval
+
+    async def test_project_news_index_xml_two_approvals_and_fallback(self):
+        database, front, approval = self.prepare_project_news_index_xml_owner()
+        headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            self.backend.scripted_responses = [approval, approval]
+            output = await self.request(
+                front=front, method="GET", path=b"/projects/1/news.xml",
+                query=b"", chunks=[b""], headers=headers,
+            )
+            expected = project_news_index_xml(
+                database, project_id=1,
+                expected_digest=approval[1][2][1].decode("ascii"),
+                expected_host="redmine.example.test",
+            )
+            self.assertEqual(200, output[0]["status"])
+            self.assertEqual(expected, output[1]["body"])
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(1, front.project_news_index_xml_owned_responses)
+            self.assertFalse(any(
+                name.startswith(b"x-redmine-python-")
+                for name, _ in output[0]["headers"]
+            ))
+
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+            output = await self.request(
+                front=front, method="GET", path=b"/projects/1/news.xml",
+                query=b"", chunks=[b""],
+                headers=headers + [(b"cookie", b"session=client")],
+            )
+            self.assertEqual(b"<native/>", output[1]["body"])
+            self.assertEqual(1, len(self.backend.requests))
+
+            self.backend.requests.clear()
+            changed = (
+                204,
+                [(name, b"0" * 64 if name == PROJECT_NEWS_INDEX_XML_DIGEST_HEADER else value)
+                 for name, value in approval[1]],
+                [b""],
+            )
+            self.backend.scripted_responses = [
+                approval, changed, (200, [], [b"<fallback/>"]),
+            ]
+            output = await self.request(
+                front=front, method="GET", path=b"/projects/1/news.xml",
+                query=b"", chunks=[b""], headers=headers,
+            )
+            self.assertEqual(b"<fallback/>", output[1]["body"])
+            self.assertEqual(3, len(self.backend.requests))
+            self.assertEqual(1, front.project_news_index_xml_owned_responses)
+            self.assertNotIn(
+                PROJECT_NEWS_INDEX_XML_PREFLIGHT_HEADER,
+                [name for name, _ in self.backend.requests[-1]["headers"]],
+            )
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+
+    async def test_project_news_index_xml_rejects_forged_requests(self):
+        _database, front, approval = self.prepare_project_news_index_xml_owner()
+        headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
+        for path, extra, query in (
+            (b"/projects/01/news.xml", [], b""),
+            (b"/projects/1/news.xml", [(b"x-redmine-python-project-news-index-xml-preflight",
+                                       b"forged")], b""),
+            (b"/projects/1/news.xml", [(b"authorization", b"Basic synthetic")], b""),
+            (b"/projects/1/news.xml", [], b"limit=1"),
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+            output = await self.request(
+                front=front, method="GET", path=path, query=query,
+                chunks=[b""], headers=headers + extra,
+            )
+            self.assertEqual(b"<native/>", output[1]["body"])
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertEqual(0, front.project_news_index_xml_owned_responses)
+
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [
+            (204, approval[1] + [(b"set-cookie", b"synthetic=1")], [b""]),
+            (200, [], [b"<fallback/>"]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/1/news.xml",
+            query=b"", chunks=[b""], headers=headers,
+        )
+        self.assertEqual(b"<fallback/>", output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
 
 
 if __name__ == "__main__":
