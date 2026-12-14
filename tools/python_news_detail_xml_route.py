@@ -143,7 +143,8 @@ def _element(name: str, value: str | None) -> str:
 
 
 def _attribute(value: str) -> str:
-    return _xml_text(value).replace('"', "&quot;")
+    return (_xml_text(value).replace("\n", "&#10;").replace("\r", "&#13;")
+            .replace('"', "&quot;"))
 
 
 def news_detail_xml(

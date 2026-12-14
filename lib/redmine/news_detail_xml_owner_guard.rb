@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 require 'digest'
+require 'redmine/views/builders/xml'
 
 module Redmine
   module NewsDetailXmlOwnerGuard
@@ -13,7 +14,7 @@ module Redmine
       "Gemfile" => "f45431a67886d44f0c6aea6ede48109572755ed8461754dc8465dfa5438971c8", # gitleaks:allow -- public source SHA-256
       "app/controllers/application_controller.rb" => "fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7", # gitleaks:allow -- public source SHA-256
       "app/controllers/news_controller.rb" => "3987b0ba77d4086b6465d321aa7e9eea526e0b2d66a2b6c3ae384d153a0fe402", # gitleaks:allow -- public source SHA-256
-      "app/controllers/projects_controller.rb" => "9de4b2b945ab76129aee62ff03562e2e437cb0f166b3ecac95ca879c358d5c0e", # gitleaks:allow -- public source SHA-256
+      "app/controllers/projects_controller.rb" => "3ced76a29bf3bf34c6c4727b2bdedfc4d4c638e4e73bd95386caf7503d2a2a5d", # gitleaks:allow -- public source SHA-256
       "app/helpers/application_helper.rb" => "46d0656476f8373d51f0fb5162a18790e7ae21fd8d9ce5b16fa14574e6a24947", # gitleaks:allow -- public source SHA-256
       "app/helpers/attachments_helper.rb" => "efe0195094bf223c05c8c50f4e8723b6f60d1dccf6944f253b93ec44b58ebdbb", # gitleaks:allow -- public source SHA-256
       "app/models/anonymous_user.rb" => "59ff50ff55861ffb4be7c55947050ae54aba30bdb8a23f7967f8d3e71af7c24d", # gitleaks:allow -- public source SHA-256
@@ -48,9 +49,9 @@ module Redmine
       "lib/redmine/plugin.rb" => "72445250fc4dd92761d783d815047755192a5c99f2602628caaed666d204fee4", # gitleaks:allow -- public source SHA-256
       "lib/redmine/plugin_loader.rb" => "2985dd12a247836c7f33fe486441cf6716f0cf07c0d8f2c7d993ef2d25699ac2", # gitleaks:allow -- public source SHA-256
       "lib/redmine/preparation.rb" => "3f47ea2cd281012d8351c88537bebb76650e9f7db400b8cd56526edae10a389c", # gitleaks:allow -- public source SHA-256
-      "lib/redmine/project_detail_xml_owner_guard.rb" => "87e311a03a6163dc4271898f3213cb9e8e06ecbc64e9e460e8f0883ad76404a5", # gitleaks:allow -- public source SHA-256
+      "lib/redmine/project_detail_xml_owner_guard.rb" => "05c3c1061ceaaef6598e551cdc48cb82dc22b5e4cae02004c3873cae928a0751", # gitleaks:allow -- public source SHA-256
       "lib/redmine/project_jump_box.rb" => "e5dc6e7dfe44954d4e6d949bb3055c470bc47a5dc141093bd81cf1445c7ad0f9", # gitleaks:allow -- public source SHA-256
-      "lib/redmine/projects_xml_owner_guard.rb" => "17a07051e67dc700f252daa48503bbc5b1c0cb2481879e3a289c143e7763fc35", # gitleaks:allow -- public source SHA-256
+      "lib/redmine/projects_xml_owner_guard.rb" => "3d01cb64aaf6370d8a3120b0a5439422198b3d927853263e3bcfda5b049aa9c7", # gitleaks:allow -- public source SHA-256
       "lib/redmine/reaction.rb" => "4ceead4c855c4c05d26c72d90615feeb64b616d3cb401f32eaba0f0e01ef1b31", # gitleaks:allow -- public source SHA-256
       "lib/redmine/sudo_mode.rb" => "67b387c23c01b5f9b38eb34a797c66334c4a068bd3c595a34bb4ad0da83a2b21", # gitleaks:allow -- public source SHA-256
       "lib/redmine/views/api_template_handler.rb" => "845549c27cf86acc68f0b8bdde7282e7a68a1e11fcb6baa77e21b506c213fbbc", # gitleaks:allow -- public source SHA-256
@@ -64,7 +65,7 @@ module Redmine
       "tools/python_project_detail_xml_route.py" => "fda9c6f7ed23e4400aa70084d224bd100a64f31eb35b3697886d6eafb0160628", # gitleaks:allow -- public source SHA-256
       "tools/python_project_route.py" => "fc8515f9944e54546bd9f802c6150a3042f189b55df591d095f2ad9ce7a4c5c3", # gitleaks:allow -- public source SHA-256
       "tools/python_projects_xml_route.py" => "af034c674d1af6dc75787579dfa6fb40cdb1ce20a2896a0839655c7004715ee6", # gitleaks:allow -- public source SHA-256
-      "tools/python_news_detail_xml_route.py" => "e771653bf2620884c1be3f584921f634e0b19e153f29f1cf9bbd92c5d0d024ff", # gitleaks:allow -- public source SHA-256
+      "tools/python_news_detail_xml_route.py" => "668a8c8043b50b3d4f577cb52912227fe9d7a027a70476d8d3f5563f34d355f5", # gitleaks:allow -- public source SHA-256
     }.freeze
     GEM_SOURCE_SHA256 = {
       ["actionpack", "8.1.4.1", "lib/abstract_controller/base.rb"] => "375bc049e582928b77900860c82438306573855292a9a5a59f9801fca131680f", # gitleaks:allow -- public source SHA-256
@@ -194,6 +195,12 @@ module Redmine
       ["Redmine::Views::Builders::Structure", "encode_value", "instance", "Redmine::Views::Builders::Structure", "repo:lib/redmine/views/builders/structure.rb"],
       ["NewsController", "run_callbacks", "instance", "ActiveSupport::Callbacks", "gem:activesupport-8.1.4.1/lib/active_support/callbacks.rb"],
       ["NewsController", "set_callback", "singleton", "ActiveSupport::Callbacks::ClassMethods", "gem:activesupport-8.1.4.1/lib/active_support/callbacks.rb"],
+      ["Builder::XmlBase", "_escape_attribute", "instance", "Builder::XmlBase", "gem:builder-3.3.0/lib/builder/xmlbase.rb"],
+      ["Builder::XmlBase", "_escape", "instance", "Builder::XmlBase", "gem:builder-3.3.0/lib/builder/xmlbase.rb"],
+      ["Builder::XmlBase", "tag!", "instance", "Builder::XmlBase", "gem:builder-3.3.0/lib/builder/xmlbase.rb"],
+      ["Builder::XChar", "encode", "singleton", "#<Class:Builder::XChar>", "gem:builder-3.3.0/lib/builder/xchar.rb"],
+      ["Redmine::Views::Builders::Xml", "tag!", "instance", "Redmine::Views::Builders::Xml", "repo:lib/redmine/views/builders/xml.rb"],
+      ["String", "blank?", "instance", "String", "gem:activesupport-8.1.4.1/lib/active_support/core_ext/object/blank.rb"],
     ].freeze
     EXPECTED_MIDDLEWARE = ["Redmine::GitHost::BodyGate", "Redmine::GitHost::TrustedIngress", "Rack::ContentLength", "Rack::Sendfile", "ActionDispatch::Static", "Propshaft::Server", "ActionDispatch::Executor", "ActiveSupport::Cache::Strategy::LocalCache::Middleware", "Rack::Runtime", "Rack::MethodOverride", "ActionDispatch::RequestId", "ActionDispatch::RemoteIp", "Rails::Rack::Logger", "ActionDispatch::ShowExceptions", "ActionDispatch::DebugExceptions", "ActionDispatch::ActionableExceptions", "ActionDispatch::Callbacks", "ActionDispatch::Cookies", "ActionDispatch::Session::CookieStore", "ActionDispatch::Flash", "ActionDispatch::ContentSecurityPolicy::Middleware", "Rack::Head", "Rack::ConditionalGet", "Rack::ETag", "Rack::TempfileReaper"].freeze
     # rubocop:enable Layout/LineLength
@@ -293,7 +300,7 @@ module Redmine
       sample = Redmine::Views::Builders::Xml.new(controller.request, controller.response)
       sample.news do
         sample.id(2)
-        sample.project(:id => 1, :name => 'A & <B> " Q')
+        sample.project(:id => 1, :name => "A & <B> \" Q\nR\rS")
         sample.author(:id => 2, :name => 'John "Smith"')
         sample.title('Hello & <world>')
         sample.description(nil)
@@ -301,7 +308,7 @@ module Redmine
       end
       sample.output ==
         '<?xml version="1.0" encoding="UTF-8"?><news><id>2</id>' \
-        '<project id="1" name="A &amp; &lt;B&gt; &quot; Q"/>' \
+        '<project id="1" name="A &amp; &lt;B&gt; &quot; Q&#10;R&#13;S"/>' \
         '<author id="2" name="John &quot;Smith&quot;"/>' \
         '<title>Hello &amp; &lt;world&gt;</title><description/>' \
         '<created_on>2024-01-02T03:04:05Z</created_on></news>'

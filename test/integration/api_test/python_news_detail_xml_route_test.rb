@@ -25,10 +25,11 @@ class Redmine::ApiTest::PythonNewsDetailXmlRouteTest < Redmine::ApiTest::Base
     User.current = nil
     Redmine::PluginLoader.stubs(:directories).returns([])
     Redmine::Plugin.stubs(:registered_plugins).returns({})
+    core_hook_classes = [Redmine::Hook::ViewListener,
+                         Redmine::PluginCompatibility::MegaCalendarIssueGuard::HeadHook]
     @original_hook_classes = Redmine::Hook.listeners.map(&:class)
     Redmine::Hook.clear_listeners
-    Redmine::Hook.add_listener(Redmine::Hook::ViewListener)
-    Redmine::Hook.add_listener(Redmine::PluginCompatibility::MegaCalendarIssueGuard::HeadHook)
+    core_hook_classes.each {|klass| Redmine::Hook.add_listener(klass)}
   end
 
   def teardown
@@ -113,7 +114,7 @@ class Redmine::ApiTest::PythonNewsDetailXmlRouteTest < Redmine::ApiTest::Base
       original_news = news.attributes.slice('title', 'summary', 'description')
       original_author = author.attributes.slice('firstname', 'lastname')
       begin
-        [{summary: nil}, {summary: ''}, {summary: '   '},
+        [{summary: nil}, {summary: ''}, {summary: '   '}, {summary: "\u2003"},
          {title: 'A & < 海 😀', summary: 'Note & <text>', description: '"Quoted" & <body>'}].each do |values|
           news.update_columns(values)
           author.update_columns(firstname: 'Jo"hn', lastname: 'Sm&ith')
@@ -128,6 +129,76 @@ class Redmine::ApiTest::PythonNewsDetailXmlRouteTest < Redmine::ApiTest::Base
       ensure
         news.update_columns(original_news)
         author.update_columns(original_author)
+      end
+    end
+  end
+
+  test 'disabled reactions match native XML and illegal controls fall back' do
+    skip 'The News XML owner supports SQLite only' unless
+      ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+
+    with_settings(rest_api_enabled: '1', login_required: '0',
+                  user_format: 'firstname_lastname', reactions_enabled: '0') do
+      get '/news/2.xml'
+      assert_response :ok
+      native = response.body.b
+      get '/news/2.xml', :headers => owner_headers
+      assert_response :no_content
+      assert_equal native, python_body_from_approval
+
+      news = News.find(2)
+      original_title = news.title
+      begin
+        news.update_column(:title, "Invalid\u0001 title")
+        get '/news/2.xml', :headers => owner_headers
+        assert_response :ok
+        assert_nil response.headers[OWNER_HEADER]
+      ensure
+        news.update_column(:title, original_title)
+      end
+    end
+  end
+
+  test 'noncanonical and conditional requests remain native' do
+    with_owner_settings do
+      get '/news/999.xml', :headers => owner_headers
+      assert_response :not_found
+      assert_nil response.headers[OWNER_HEADER]
+
+      get '/news/02.xml', :headers => owner_headers
+      assert_response :ok
+      assert_nil response.headers[OWNER_HEADER]
+
+      get '/news/2.xml', :headers => owner_headers.merge('If-None-Match' => '"synthetic"')
+      assert_nil response.headers[OWNER_HEADER]
+      get '/news/2.xml', :headers => owner_headers.merge('Accept-Encoding' => 'gzip')
+      assert_nil response.headers[OWNER_HEADER]
+    end
+  end
+
+  test 'project and author attribute newlines match native Builder bytes' do
+    skip 'The News XML owner supports SQLite only' unless
+      ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+
+    with_owner_settings do
+      project = Project.find(1)
+      author = News.find(2).author
+      original_name = project.name
+      original_firstname, original_lastname = author.firstname, author.lastname
+      begin
+        project.update_column(:name, "e\nCookbook")
+        author.update_columns(firstname: "Jo\nhn", lastname: "Sm\rith")
+        get '/news/2.xml'
+        assert_response :ok
+        native = response.body.b
+        assert_includes native, 'name="e&#10;Cookbook"'
+        assert_includes native, 'name="Jo&#10;hn Sm&#13;ith"'
+        get '/news/2.xml', :headers => owner_headers
+        assert_response :no_content
+        assert_equal native, python_body_from_approval
+      ensure
+        project.update_column(:name, original_name)
+        author.update_columns(firstname: original_firstname, lastname: original_lastname)
       end
     end
   end
@@ -180,6 +251,11 @@ class Redmine::ApiTest::PythonNewsDetailXmlRouteTest < Redmine::ApiTest::Base
     end
     with_owner_settings do
       Comment.stubs(:preload_reaction_details).returns(nil)
+      get '/news/2.xml', :headers => owner_headers
+      assert_nil response.headers[OWNER_HEADER]
+    end
+    with_owner_settings do
+      Builder::XmlBase.any_instance.stubs(:_escape_attribute).returns('synthetic')
       get '/news/2.xml', :headers => owner_headers
       assert_nil response.headers[OWNER_HEADER]
     end

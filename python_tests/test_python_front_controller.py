@@ -11838,6 +11838,59 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 os.environ["TZ"] = previous_tz
             time.tzset()
 
+    async def test_news_detail_xml_shm_replacement_falls_back(self):
+        database, front, approval = self.prepare_news_detail_xml_owner()
+        self.backend.scripted_responses = [approval, (200, [], [b"<native/>"])]
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            with closing(sqlite3.connect(database)) as keeper:
+                self.assertEqual(
+                    "wal", keeper.execute("PRAGMA journal_mode=WAL").fetchone()[0],
+                )
+                keeper.execute("UPDATE news SET title = title WHERE id = 11")
+                keeper.commit()
+                shm = Path(f"{database}-shm")
+                original = news_detail_xml_shm_fingerprint(
+                    shm, time.monotonic() + 2,
+                )
+                replacement = shm.with_name("news_replacement.sqlite3-shm")
+                replacement.write_bytes(shm.read_bytes())
+                os.chmod(replacement, stat.S_IMODE(shm.stat().st_mode))
+                calls = 0
+
+                def replace_after_first(path, deadline):
+                    nonlocal calls
+                    result = news_detail_xml_fingerprint(path, deadline)
+                    calls += 1
+                    if calls == 1:
+                        os.replace(replacement, shm)
+                    return result
+
+                with patch("python_news_detail_xml_route._database_fingerprint",
+                           side_effect=replace_after_first):
+                    output = await self.request(
+                        front=front, method="GET", path=b"/news/11.xml", query=b"",
+                        chunks=[b""], headers=[
+                            (b"host", b"redmine.example.test"),
+                            (b"accept-encoding", b"identity"),
+                        ],
+                    )
+                self.assertGreaterEqual(calls, 2)
+                self.assertNotEqual(original, news_detail_xml_shm_fingerprint(
+                    shm, time.monotonic() + 2,
+                ))
+                self.assertEqual(b"<native/>", output[1]["body"])
+                self.assertEqual(2, len(self.backend.requests))
+                self.assertEqual(0, front.news_detail_xml_owned_responses)
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+
 
 if __name__ == "__main__":
     unittest.main()
