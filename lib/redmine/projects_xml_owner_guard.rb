@@ -7,7 +7,7 @@ require 'redmine/tracker_xml_owner_guard'
 
 module Redmine
   module ProjectsXmlOwnerGuard
-    CONTROLLER_SHA256 = '4537e343ea6d8173546e0224e38d6bbc2d1f1d0058c0f8e36cb5062b4e557857'
+    CONTROLLER_SHA256 = '4d41fa7bd2f1cbac936dbce496cee95825c66215c37a48c0d9076ff913446bd8'
     SOURCE_SHA256 = {
       'Gemfile' => 'f45431a67886d44f0c6aea6ede48109572755ed8461754dc8465dfa5438971c8', # gitleaks:allow -- public source SHA-256
       'app/controllers/application_controller.rb' => 'fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7', # gitleaks:allow -- public source SHA-256

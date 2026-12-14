@@ -194,6 +194,53 @@ class Redmine::ApiTest::PythonProjectsXmlRouteTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'marked SQL monitor allows only exact read-only schema introspection' do
+    controller = ProjectsController.new
+    controller.stubs(:projects_xml_marked?).returns(true)
+    tables = %w[users roles settings queries projects members member_roles custom_fields custom_values]
+    allowed = ['SELECT 1'] + tables.map {|table| %(PRAGMA table_xinfo("#{table}"))}
+    rejected = [
+      'PRAGMA user_version', 'PRAGMA table_xinfo(projects)',
+      "PRAGMA table_xinfo('projects')", 'PRAGMA table_xinfo("projects\')',
+      'PRAGMA table_xinfo("projects"); DELETE FROM projects',
+      'SELECT 1; DELETE FROM projects', 'SELECT 1 -- injected',
+      'UPDATE projects SET name = \'changed\'',
+      'INSERT INTO projects DEFAULT VALUES', 'DELETE FROM projects',
+      'BEGIN IMMEDIATE', 'COMMIT'
+    ]
+    allowed.each do |sql|
+      controller.send(:track_python_projects_xml_sql) do
+        ActiveSupport::Notifications.instrument('sql.active_record', :sql => sql)
+      end
+      assert_equal false, controller.instance_variable_get(:@python_projects_xml_sql_wrote), sql
+    end
+    rejected.each do |sql|
+      controller.send(:track_python_projects_xml_sql) do
+        ActiveSupport::Notifications.instrument('sql.active_record', :sql => sql)
+      end
+      assert_equal true, controller.instance_variable_get(:@python_projects_xml_sql_wrote), sql
+    end
+  end
+
+  test 'actual non-SQLite adapter uses one native XML response' do
+    skip 'This case requires PostgreSQL, MySQL2, or Trilogy' if
+      ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+
+    with_settings(rest_api_enabled: '1', login_required: '0') do
+      get '/projects.xml', headers: owner_headers.except(OWNER_HEADER)
+      assert_response :ok
+      native_body = response.body.b
+      native_headers = response.headers.slice('Content-Type', 'Content-Length', 'Cache-Control', 'ETag')
+      get '/projects.xml', headers: owner_headers
+      assert_response :ok
+      assert_nil response.headers[OWNER_HEADER]
+      assert_nil response.headers['X-Redmine-Python-Projects-Xml-Digest']
+      assert_equal native_body, response.body.b
+      assert_equal native_headers,
+                   response.headers.slice('Content-Type', 'Content-Length', 'Cache-Control', 'ETag')
+    end
+  end
+
   test 'custom defaults and loaded plugins retain native XML' do
     with_settings(rest_api_enabled: '1', login_required: '0') do
       Redmine::Plugin.stubs(:registered_plugins).returns({synthetic: Object.new})

@@ -373,8 +373,12 @@ class ProjectsController < ApplicationController
       next unless Thread.current == request_thread
 
       sql = payload[:sql].to_s.lstrip
-      readonly_schema = /\APRAGMA\s+table_xinfo\(["'`]?(?:users|roles|settings|queries|projects|members|member_roles|custom_fields|custom_values)["'`]?\)\z/i
-      @python_projects_xml_sql_wrote = true unless /\ASELECT\b/i.match?(sql) || readonly_schema.match?(sql)
+      readonly_schema = %w[users roles settings queries projects members member_roles
+                           custom_fields custom_values].any? do |table|
+        sql == %(PRAGMA table_xinfo("#{table}"))
+      end
+      readonly_select = /\ASELECT\b/i.match?(sql) && !/;|--|\/\*|\*\//.match?(sql)
+      @python_projects_xml_sql_wrote = true unless readonly_select || readonly_schema
     end
     begin
       yield
