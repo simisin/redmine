@@ -7,7 +7,7 @@ require 'redmine/tracker_xml_owner_guard'
 
 module Redmine
   module ProjectsXmlOwnerGuard
-    CONTROLLER_SHA256 = '4d41fa7bd2f1cbac936dbce496cee95825c66215c37a48c0d9076ff913446bd8'
+    CONTROLLER_SHA256 = '9de4b2b945ab76129aee62ff03562e2e437cb0f166b3ecac95ca879c358d5c0e'
     SOURCE_SHA256 = {
       'Gemfile' => 'f45431a67886d44f0c6aea6ede48109572755ed8461754dc8465dfa5438971c8', # gitleaks:allow -- public source SHA-256
       'app/controllers/application_controller.rb' => 'fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7', # gitleaks:allow -- public source SHA-256
@@ -66,6 +66,8 @@ module Redmine
       'lib/active_support/inflector/methods.rb' => '5d18bda3d601d773b1e281f4fd8f3b9f158b2eb52783efc7024b2afb82b2f3c6', # gitleaks:allow -- public source SHA-256
     }.freeze
     EXPECTED_CALLBACKS = [
+      [:before, :guard_python_project_detail_xml_builtins],
+      [:around, :track_python_project_detail_xml_sql],
       [:around, :track_python_projects_xml_sql],
       [:before, :guard_python_projects_xml_builtins],
       [:around, :track_python_projects_index_sql],
