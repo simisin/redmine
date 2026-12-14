@@ -338,6 +338,7 @@ from python_project_detail_xml_route import (
     _digest as project_detail_xml_digest,
     project_detail_xml,
     _database_fingerprint as project_detail_xml_fingerprint,
+    _shm_fingerprint as project_detail_xml_shm_fingerprint,
 )
 from python_custom_fields_route import CustomFieldsRouteUnavailable
 from python_users_index_route import UsersIndexRouteUnavailable
@@ -11191,6 +11192,130 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             else:
                 os.environ["TZ"] = previous_tz
             time.tzset()
+
+    async def test_project_detail_xml_accepts_shm_content_change_after_read(self):
+        database, _front, approval = self.prepare_project_detail_xml_owner()
+        previous_tz = os.environ.get("TZ")
+        calls = 0
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            with closing(sqlite3.connect(database)) as keeper:
+                self.assertEqual("wal", keeper.execute("PRAGMA journal_mode=WAL").fetchone()[0])
+                keeper.execute("UPDATE projects SET name = name WHERE id = 11")
+                keeper.commit()
+                shm = Path(f"{database}-shm")
+                before = hashlib.sha256(shm.read_bytes()).digest()
+
+                def change_shm_on_second_fingerprint(path, deadline):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:
+                        with shm.open("r+b") as file:
+                            file.seek(-1, os.SEEK_END)
+                            old = file.read(1)
+                            file.seek(-1, os.SEEK_END)
+                            file.write(bytes((old[0] ^ 1,)))
+                    return project_detail_xml_fingerprint(path, deadline)
+
+                with patch("python_project_detail_xml_route._database_fingerprint",
+                           side_effect=change_shm_on_second_fingerprint):
+                    body = project_detail_xml(
+                        database, project_id=11,
+                        expected_digest=approval[1][2][1].decode("ascii"),
+                        expected_host="redmine.example.test",
+                    )
+                self.assertEqual(2, calls)
+                self.assertIn(b"<name>A &amp; &lt;</name>", body)
+                self.assertNotEqual(before, hashlib.sha256(shm.read_bytes()).digest())
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+
+    async def test_project_detail_xml_wal_and_shm_file_changes_fall_back(self):
+        headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            for label in ("wal_append", "wal_checkpoint", "shm_replace",
+                          "shm_symlink", "shm_mode", "shm_size"):
+                with self.subTest(label=label):
+                    database, front, approval = self.prepare_project_detail_xml_owner()
+                    self.backend.requests.clear()
+                    self.backend.scripted_responses = [approval, (200, [], [b"<ordinary/>"])]
+                    calls = 0
+                    with closing(sqlite3.connect(database)) as keeper:
+                        self.assertEqual(
+                            "wal", keeper.execute("PRAGMA journal_mode=WAL").fetchone()[0],
+                        )
+                        keeper.execute("UPDATE projects SET name = name WHERE id = 11")
+                        keeper.commit()
+                        wal = Path(f"{database}-wal")
+                        shm = Path(f"{database}-shm")
+
+                        def change_on_second_fingerprint(path, deadline):
+                            nonlocal calls
+                            calls += 1
+                            if calls == 2:
+                                if label == "wal_append":
+                                    with wal.open("ab") as file:
+                                        file.write(b"changed")
+                                elif label == "wal_checkpoint":
+                                    self.assertEqual(
+                                        0, keeper.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                                        .fetchone()[0],
+                                    )
+                                elif label == "shm_replace":
+                                    replacement = Path(f"{shm}.replacement")
+                                    replacement.write_bytes(shm.read_bytes())
+                                    replacement.replace(shm)
+                                elif label == "shm_symlink":
+                                    target = Path(f"{shm}.target")
+                                    target.write_bytes(shm.read_bytes())
+                                    shm.unlink()
+                                    shm.symlink_to(target)
+                                elif label == "shm_mode":
+                                    shm.chmod(0o666)
+                                else:
+                                    with shm.open("ab") as file:
+                                        file.write(b"changed")
+                            return project_detail_xml_fingerprint(path, deadline)
+
+                        with patch("python_project_detail_xml_route._database_fingerprint",
+                                   side_effect=change_on_second_fingerprint):
+                            output = await self.request(
+                                front=front, method="GET", path=b"/projects/11.xml",
+                                query=b"", chunks=[b""], headers=headers,
+                            )
+                    self.assertEqual(2, calls)
+                    self.assertEqual(200, output[0]["status"])
+                    self.assertEqual(b"<ordinary/>", output[1]["body"])
+                    self.assertEqual(2, len(self.backend.requests))
+                    self.assertEqual(0, front.project_detail_xml_owned_responses)
+                    for suffix in ("-wal", "-shm", "-shm.target", "-shm.replacement"):
+                        Path(f"{database}{suffix}").unlink(missing_ok=True)
+
+            database, _front, _approval = self.prepare_project_detail_xml_owner()
+            with closing(sqlite3.connect(database)) as keeper:
+                keeper.execute("PRAGMA journal_mode=WAL")
+                keeper.execute("UPDATE projects SET name = name WHERE id = 11")
+                keeper.commit()
+                shm = Path(f"{database}-shm")
+                with patch("python_project_detail_xml_route.os.geteuid",
+                           return_value=os.geteuid() + 1):
+                    with self.assertRaises(ProjectDetailXmlUnavailable):
+                        project_detail_xml_shm_fingerprint(shm, time.monotonic() + 1)
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+
     async def test_project_detail_xml_corrupt_approvals_and_native_response(self):
         _database, front, approval = self.prepare_project_detail_xml_owner()
         headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]

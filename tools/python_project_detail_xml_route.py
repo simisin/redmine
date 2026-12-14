@@ -54,16 +54,40 @@ def _file_fingerprint(path: Path, limit: int, deadline: float) -> tuple[object, 
         os.close(descriptor)
 
 
+def _shm_fingerprint(path: Path, deadline: float) -> tuple[int, ...]:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        before = os.fstat(descriptor)
+        after = os.fstat(descriptor)
+        current = path.lstat()
+
+        def identity(details):
+            return (details.st_dev, details.st_ino, details.st_uid, details.st_gid,
+                    details.st_mode & 0o7777, details.st_size)
+
+        if any(
+            not stat.S_ISREG(details.st_mode)
+            or details.st_uid != os.geteuid()
+            or details.st_mode & 0o022
+            or not 0 < details.st_size <= MAX_SIDECAR_BYTES
+            for details in (before, after, current)
+        ) or identity(before) != identity(after) or identity(after) != identity(current):
+            raise ProjectDetailXmlUnavailable("SQLite shared memory identity changed")
+        if time.monotonic() > deadline:
+            raise ProjectDetailXmlUnavailable("SQLite shared memory check timed out")
+        return identity(current)
+    finally:
+        os.close(descriptor)
+
+
 def _database_fingerprint(path: Path, deadline: float) -> tuple[object, ...]:
     identity = _sqlite_file(path)
-    names = (path,) if len(identity) == 1 else (
-        path, Path(f"{path}-wal"), Path(f"{path}-shm"),
-    )
-    fingerprints = tuple(
-        _file_fingerprint(name, MAX_DATABASE_BYTES if name == path else MAX_SIDECAR_BYTES,
-                          deadline)
-        for name in names
-    )
+    fingerprints = (_file_fingerprint(path, MAX_DATABASE_BYTES, deadline),)
+    if len(identity) != 1:
+        fingerprints += (
+            _file_fingerprint(Path(f"{path}-wal"), MAX_SIDECAR_BYTES, deadline),
+            _shm_fingerprint(Path(f"{path}-shm"), deadline),
+        )
     if _sqlite_file(path) != identity:
         raise ProjectDetailXmlUnavailable("Database identity changed")
     return identity, fingerprints

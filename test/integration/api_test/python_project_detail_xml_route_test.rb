@@ -77,10 +77,7 @@ class Redmine::ApiTest::PythonProjectDetailXmlRouteTest < Redmine::ApiTest::Base
     with_settings(rest_api_enabled: '1', login_required: '0') do
       project = Project.find(1)
       original = project.attributes.slice('name', 'description', 'homepage')
-      connection = ActiveRecord::Base.connection
-      original_journal_mode = connection.select_value('PRAGMA journal_mode')
       begin
-        assert_equal 'delete', connection.select_value('PRAGMA journal_mode=DELETE')
         project.update_columns(name: 'A & < 海 😀', description: nil, homepage: '')
         get '/projects/1.xml'
         assert_response :ok
@@ -92,7 +89,6 @@ class Redmine::ApiTest::PythonProjectDetailXmlRouteTest < Redmine::ApiTest::Base
         assert_equal native_body, python_body_from_approval
       ensure
         project.update_columns(original)
-        connection.execute('PRAGMA journal_mode=WAL') if original_journal_mode == 'wal'
       end
     end
   end
