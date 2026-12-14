@@ -126,6 +126,7 @@ from python_memberships_index_route import (
 from python_queries_index_route import QueriesIndexRouteUnavailable, queries_index_json
 from python_queries_xml_route import QueriesXmlUnavailable, queries_xml
 from python_projects_xml_route import ProjectsXmlUnavailable, projects_xml
+from python_project_detail_xml_route import ProjectDetailXmlUnavailable, project_detail_xml
 from python_users_detail_route import UsersDetailRouteUnavailable, users_detail_json
 from python_my_account_route import MyAccountRouteUnavailable, my_account_json
 from python_issue_status_xml_route import IssueStatusXmlUnavailable, issue_status_xml
@@ -326,6 +327,11 @@ PROJECTS_XML_PREFLIGHT_HEADER = PROJECTS_XML_PREFIX + b"preflight"
 PROJECTS_XML_IDS_HEADER = PROJECTS_XML_PREFIX + b"ids"
 PROJECTS_XML_COUNT_HEADER = PROJECTS_XML_PREFIX + b"count"
 PROJECTS_XML_DIGEST_HEADER = PROJECTS_XML_PREFIX + b"digest"
+PROJECT_DETAIL_XML_PATH = re.compile(rb"\A/projects/([1-9][0-9]{0,18})\.xml\Z")
+PROJECT_DETAIL_XML_PREFIX = b"x-redmine-python-project-detail-xml-"
+PROJECT_DETAIL_XML_PREFLIGHT_HEADER = PROJECT_DETAIL_XML_PREFIX + b"preflight"
+PROJECT_DETAIL_XML_ID_HEADER = PROJECT_DETAIL_XML_PREFIX + b"id"
+PROJECT_DETAIL_XML_DIGEST_HEADER = PROJECT_DETAIL_XML_PREFIX + b"digest"
 ISSUE_INDEX_JSON_PATH = b"/issues.json"
 ISSUE_INDEX_PREFLIGHT_HEADER = b"x-redmine-python-issue-index-preflight"
 ISSUE_INDEX_IDS_HEADER = b"x-redmine-python-issue-index-ids"
@@ -984,6 +990,10 @@ class PythonFrontController:
         projects_xml_database: Path | None = None,
         projects_xml_owner_mode: bool = False,
         projects_xml_owner_token: bytes | None = None,
+        project_detail_xml_database: Path | None = None,
+        project_detail_xml_owner_mode: bool = False,
+        project_detail_xml_owner_token: bytes | None = None,
+        project_detail_xml_public_host: str | None = None,
         empty_search_database: Path | None = None,
         empty_search_owner_mode: bool = False,
         empty_search_owner_token: bytes | None = None,
@@ -1300,6 +1310,16 @@ class PythonFrontController:
             or not OWNER_TOKEN.fullmatch(projects_xml_owner_token)
         ):
             raise ValueError("Projects XML owner configuration is invalid")
+        if type(project_detail_xml_owner_mode) is not bool:
+            raise ValueError("Project detail XML owner mode is invalid")
+        if project_detail_xml_owner_mode and (
+            project_detail_xml_database is None
+            or not project_detail_xml_database.is_absolute()
+            or not isinstance(project_detail_xml_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(project_detail_xml_owner_token)
+            or project_detail_xml_public_host != public_host
+        ):
+            raise ValueError("Project detail XML owner configuration is invalid")
         if type(role_detail_xml_owner_mode) is not bool:
             raise ValueError("Role detail XML owner mode is invalid")
         if role_detail_xml_owner_mode and (
@@ -1710,6 +1730,7 @@ class PythonFrontController:
                 (roles_xml_owner_mode, roles_xml_owner_token),
                 (queries_xml_owner_mode, queries_xml_owner_token),
                 (projects_xml_owner_mode, projects_xml_owner_token),
+                (project_detail_xml_owner_mode, project_detail_xml_owner_token),
                 (role_detail_xml_owner_mode, role_detail_xml_owner_token),
                 (trackers_owner_mode, trackers_owner_token),
                 (issue_priorities_owner_mode, issue_priorities_owner_token),
@@ -1838,6 +1859,11 @@ class PythonFrontController:
                 _sqlite_file(projects_xml_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Projects XML owner database is invalid") from exc
+        if project_detail_xml_owner_mode:
+            try:
+                _sqlite_file(project_detail_xml_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Project detail XML owner database is invalid") from exc
         if role_detail_xml_owner_mode:
             try:
                 _sqlite_file(role_detail_xml_database)
@@ -2082,6 +2108,11 @@ class PythonFrontController:
         self.projects_xml_owner_token = (
             projects_xml_owner_token if projects_xml_owner_mode else None
         )
+        self.project_detail_xml_database = project_detail_xml_database
+        self.project_detail_xml_owner_mode = project_detail_xml_owner_mode
+        self.project_detail_xml_owner_token = (
+            project_detail_xml_owner_token if project_detail_xml_owner_mode else None
+        )
         self.role_detail_xml_database = role_detail_xml_database
         self.role_detail_xml_owner_mode = role_detail_xml_owner_mode
         self.role_detail_xml_owner_token = (
@@ -2297,6 +2328,7 @@ class PythonFrontController:
         self.roles_xml_owned_responses = 0
         self.queries_xml_owned_responses = 0
         self.projects_xml_owned_responses = 0
+        self.project_detail_xml_owned_responses = 0
         self.role_detail_xml_owned_responses = 0
         self.trackers_promotions = 0
         self.trackers_owned_responses = 0
@@ -3452,6 +3484,139 @@ class PythonFrontController:
         if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in second_raw):
             return await ordinary()
         second = self._projects_xml_approval(second_status, second_raw, second_body)
+        headers = self._projects_xml_headers(second_headers, body) if second == first else None
+        if headers is None:
+            return await ordinary()
+        return 200, headers, body, True
+
+    def _project_detail_xml_candidate(
+        self, method: str, target: bytes, path: object, body: bytes,
+        more: bool, headers: list[tuple[bytes, bytes]],
+    ) -> int | None:
+        if not self.project_detail_xml_owner_mode or method != "GET" or body or more:
+            return None
+        match = PROJECT_DETAIL_XML_PATH.fullmatch(target)
+        if match is None or path != target.decode("ascii"):
+            return None
+        project_id = int(match.group(1))
+        if project_id > 2**63 - 1:
+            return None
+        if [value for name, value in headers if name == b"accept-encoding"] != [b"identity"]:
+            return None
+        if any(
+            name in OWNER_UNSUPPORTED_REQUEST_HEADERS or name in {
+                b"authorization", b"proxy-authorization", b"cookie",
+                b"x-redmine-api-key", b"x-redmine-switch-user",
+                b"x-auth-request-user", b"x-remote-user", b"remote-user",
+                b"forwarded", b"x-real-ip", b"x-original-url",
+                b"x-rewrite-url", b"x-redmine-nometa",
+            } or name.startswith(b"x-forwarded-")
+            or name.startswith(b"x-redmine-python-")
+            for name, _ in headers
+        ):
+            return None
+        return project_id
+
+    @staticmethod
+    def _project_detail_xml_approval(
+        status: int, headers: list[tuple[bytes, bytes]], body: bytes,
+        project_id: int,
+    ) -> str | None:
+        private = [(name.lower(), value) for name, value in headers
+                   if name.lower().startswith(b"x-redmine-python-")]
+        expected = {
+            PROJECT_DETAIL_XML_PREFLIGHT_HEADER,
+            PROJECT_DETAIL_XML_ID_HEADER,
+            PROJECT_DETAIL_XML_DIGEST_HEADER,
+        }
+        if (
+            status != 204 or body or len(private) != 3
+            or {name for name, _ in private} != expected
+            or [value for name, value in headers if name.lower() == b"cache-control"]
+            != [b"private, no-store"]
+            or [value for name, value in headers if name.lower() == b"content-length"]
+            not in ([], [b"0"])
+            or any(name.lower() in {
+                b"etag", b"last-modified", b"expires", b"set-cookie",
+                b"transfer-encoding", b"content-encoding", b"content-range",
+            } for name, _ in headers)
+        ):
+            return None
+        values = dict(private)
+        if (
+            values[PROJECT_DETAIL_XML_PREFLIGHT_HEADER] != b"approved"
+            or values[PROJECT_DETAIL_XML_ID_HEADER] != str(project_id).encode("ascii")
+            or OWNER_APPROVED_DIGEST.fullmatch(values[PROJECT_DETAIL_XML_DIGEST_HEADER]) is None
+        ):
+            return None
+        return values[PROJECT_DETAIL_XML_DIGEST_HEADER].decode("ascii")
+
+    async def _project_detail_xml_reply(
+        self, client: httpx.AsyncClient, url: httpx.URL,
+        forwarded: list[tuple[bytes, bytes]], deadline: float,
+        project_id: int,
+    ) -> tuple[int, list[tuple[bytes, bytes]], bytes, bool]:
+        async def fetch(private: bool):
+            headers = forwarded + (
+                [(PROJECT_DETAIL_XML_PREFLIGHT_HEADER, self.project_detail_xml_owner_token)]
+                if private else []
+            )
+            response = await client.send(httpx.Request("GET", url, headers=headers), stream=True)
+            try:
+                raw = response.headers.raw
+                public = self._response_headers(raw)
+                length = next((value for name, value in public if name == b"content-length"), None)
+                if length is not None and (not length.isdigit() or int(length) > self.limits.response_bytes):
+                    raise ProxyUpstreamError
+                chunks = []
+                size = 0
+                async for chunk in response.aiter_raw(chunk_size=16 * 1024):
+                    size += len(chunk)
+                    if size > self.limits.response_bytes:
+                        raise ProxyUpstreamError
+                    chunks.append(chunk)
+                return response.status_code, raw, public, b"".join(chunks)
+            finally:
+                await response.aclose()
+
+        async def ordinary():
+            status, _, headers, body = await fetch(False)
+            return status, headers, body, False
+
+        first_status, first_raw, first_headers, first_body = await fetch(True)
+        if first_status != 204:
+            return first_status, first_headers, first_body, False
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in first_raw):
+            return await ordinary()
+        first = self._project_detail_xml_approval(
+            first_status, first_raw, first_body, project_id,
+        )
+        if first is None:
+            return await ordinary()
+        read_budget = min(
+            SCALAR_READ_SECONDS,
+            deadline - asyncio.get_running_loop().time() - SCALAR_SEND_RESERVE_SECONDS,
+        )
+        if read_budget < SCALAR_MIN_READ_SECONDS:
+            return await ordinary()
+        try:
+            body = await asyncio.wait_for(
+                asyncio.to_thread(
+                    project_detail_xml, self.project_detail_xml_database,
+                    project_id=project_id, expected_digest=first,
+                    expected_host=self.public_host.decode("ascii"),
+                ), timeout=read_budget,
+            )
+        except (ProjectDetailXmlUnavailable, TimeoutError):
+            return await ordinary()
+        second_status, second_raw, second_headers, second_body = await fetch(True)
+        if second_status != 204:
+            return second_status, second_headers, second_body, False
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in second_raw):
+            return await ordinary()
+        second = self._project_detail_xml_approval(
+            second_status, second_raw, second_body, project_id,
+        )
         headers = self._projects_xml_headers(second_headers, body) if second == first else None
         if headers is None:
             return await ordinary()
@@ -5449,6 +5614,9 @@ class PythonFrontController:
             projects_xml_candidate = self._projects_xml_candidate(
                 method, target, scope.get("path"), first_chunk, more, headers,
             )
+            project_detail_xml_candidate = self._project_detail_xml_candidate(
+                method, target, scope.get("path"), first_chunk, more, headers,
+            )
             role_detail_xml_candidate = self._role_detail_xml_candidate(
                 method, target, scope.get("path"), first_chunk, more, headers,
             )
@@ -5677,6 +5845,22 @@ class PythonFrontController:
                         await send({"type": "http.response.body", "body": project_body})
                         if project_owned:
                             self.projects_xml_owned_responses += 1
+                        return
+                    if project_detail_xml_candidate is not None:
+                        detail_status, detail_headers, detail_body, detail_owned = (
+                            await self._project_detail_xml_reply(
+                                client, url, forwarded, response_deadline,
+                                project_detail_xml_candidate,
+                            )
+                        )
+                        await send({
+                            "type": "http.response.start", "status": detail_status,
+                            "headers": detail_headers,
+                        })
+                        started = True
+                        await send({"type": "http.response.body", "body": detail_body})
+                        if detail_owned:
+                            self.project_detail_xml_owned_responses += 1
                         return
                     if role_detail_xml_candidate is not None:
                         detail_status, detail_headers, detail_body, detail_owned = (
@@ -7640,6 +7824,14 @@ def main() -> None:
     if projects_xml_mode not in {"0", "1"}:
         raise ValueError("Projects XML owner mode must be 0 or 1")
     projects_xml_token = os.environ.get("REDMINE_PYTHON_FRONT_PROJECTS_XML_OWNER_TOKEN")
+    project_detail_xml_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_PROJECT_DETAIL_XML_OWNER", "0",
+    )
+    if project_detail_xml_mode not in {"0", "1"}:
+        raise ValueError("Project detail XML owner mode must be 0 or 1")
+    project_detail_xml_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_PROJECT_DETAIL_XML_OWNER_TOKEN",
+    )
     role_detail_xml_mode = os.environ.get("REDMINE_PYTHON_FRONT_ROLE_DETAIL_XML_OWNER", "0")
     if role_detail_xml_mode not in {"0", "1"}:
         raise ValueError("Role detail XML owner mode must be 0 or 1")
@@ -8107,6 +8299,19 @@ def main() -> None:
         projects_xml_owner_token=(
             projects_xml_token.encode("ascii")
             if projects_xml_mode == "1" and projects_xml_token else None
+        ),
+        project_detail_xml_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_PROJECT_DETAIL_XML_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_PROJECT_DETAIL_XML_SQLITE_DB")
+            else None
+        ),
+        project_detail_xml_owner_mode=project_detail_xml_mode == "1",
+        project_detail_xml_owner_token=(
+            project_detail_xml_token.encode("ascii")
+            if project_detail_xml_mode == "1" and project_detail_xml_token else None
+        ),
+        project_detail_xml_public_host=os.environ.get(
+            "REDMINE_PYTHON_FRONT_PROJECT_DETAIL_XML_PUBLIC_HOST",
         ),
         role_detail_xml_database=(
             Path(os.environ["REDMINE_PYTHON_FRONT_ROLE_DETAIL_XML_SQLITE_DB"])
