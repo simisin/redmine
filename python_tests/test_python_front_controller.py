@@ -16,6 +16,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 import uvicorn
 from websockets.asyncio.server import unix_serve
 from websockets.exceptions import ConnectionClosed
@@ -1927,6 +1928,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(401, output[0]["status"])
         self.assertEqual(b"denied", b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(1, len(self.backend.requests))
         self.backend.response_status = 200
         self.backend.response_headers = [
             (b"content-type", b"application/json"),
@@ -1939,6 +1941,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(200, output[0]["status"])
         self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
         self.assertEqual(0, front.issue_status_owned_responses)
 
     async def test_issue_status_owner_retries_normal_rails_after_sqlite_failure(self):
@@ -2012,6 +2015,102 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 name for name, _ in self.backend.requests[-1]["headers"]
             ])
         self.assertEqual(0, front.issue_status_owned_responses)
+
+    async def test_issue_status_owner_retries_rails_when_approval_headers_are_stripped(self):
+        _, original_body, _, front = self.prepare_issue_status_owner()
+        native_headers = [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(original_body)).encode()),
+            (b"cache-control", b"private, no-store"),
+            (b"x-frame-options", b"SAMEORIGIN"),
+        ]
+        for position in ("first", "second"):
+            with self.subTest(position=position):
+                self.backend.requests.clear()
+                responses = []
+                if position == "second":
+                    responses.append((204, self.issue_status_approval_headers(), [b""]))
+                responses.extend((
+                    (204, [(b"cache-control", b"private, no-store")], [b""]),
+                    (200, native_headers, [original_body]),
+                ))
+                expected_requests = len(responses)
+                self.backend.scripted_responses = responses
+                output = await self.request(
+                    front=front, method="GET", path=b"/issue_statuses.json",
+                    query=b"", chunks=[b""],
+                )
+                self.assertEqual(200, output[0]["status"])
+                self.assertEqual(native_headers, output[0]["headers"])
+                self.assertEqual(original_body, b"".join(
+                    item.get("body", b"") for item in output[1:]
+                ))
+                self.assertEqual(expected_requests, len(self.backend.requests))
+                for request in self.backend.requests[:-1]:
+                    self.assertIn(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, {
+                        name for name, _ in request["headers"]
+                    })
+                self.assertNotIn(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, {
+                    name for name, _ in self.backend.requests[-1]["headers"]
+                })
+                self.assertFalse(any(
+                    name.startswith(b"x-redmine-python-")
+                    for name, _ in output[0]["headers"]
+                ))
+                self.assertEqual(0, front.issue_status_owned_responses)
+
+    async def test_issue_status_owner_retries_malformed_markerless_204(self):
+        _, original_body, _, front = self.prepare_issue_status_owner()
+        native_headers = [(b"content-type", b"application/json")]
+        for position in ("first", "second"):
+            with self.subTest(position=position):
+                requests = []
+                responses = []
+                if position == "second":
+                    responses.append(httpx.Response(
+                        204, headers=self.issue_status_approval_headers(),
+                        stream=httpx.ByteStream(b""),
+                    ))
+                responses.extend((
+                    httpx.Response(
+                        204,
+                        headers=[(b"content-type", b"text/plain"),
+                                 (b"content-length", b"7")],
+                        stream=httpx.ByteStream(b"garbage"),
+                    ),
+                    httpx.Response(
+                        200, headers=native_headers,
+                        stream=httpx.ByteStream(original_body),
+                    ),
+                ))
+
+                def reply(request):
+                    requests.append(request)
+                    return responses.pop(0)
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+                    status, headers, body, owned = await front._issue_status_json_reply(
+                        client, httpx.URL("http://redmine.example.test/issue_statuses.json"),
+                        [(b"host", b"redmine.example.test")],
+                        asyncio.get_running_loop().time() + 5,
+                    )
+                self.assertEqual(200, status)
+                self.assertEqual(native_headers, headers)
+                self.assertEqual(original_body, body)
+                self.assertFalse(owned)
+                self.assertEqual(0, len(responses))
+                self.assertEqual(2 if position == "first" else 3, len(requests))
+                self.assertTrue(all(
+                    ISSUE_STATUS_JSON_PREFLIGHT_HEADER in {
+                        name for name, _ in request.headers.raw
+                    }
+                    for request in requests[:-1]
+                ))
+                self.assertNotIn(
+                    ISSUE_STATUS_JSON_PREFLIGHT_HEADER,
+                    {name for name, _ in requests[-1].headers.raw},
+                )
+                self.assertEqual(0, front.issue_status_owned_responses)
 
     async def test_issue_status_owner_rejects_changed_second_approval(self):
         _, original_body, _, front = self.prepare_issue_status_owner()
