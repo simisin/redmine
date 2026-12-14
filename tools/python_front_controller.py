@@ -2668,6 +2668,8 @@ class PythonFrontController:
 
         first_status, first_raw, first_headers, first_body = await fetch(True)
         if not any(name.lower().startswith(ISSUE_STATUS_JSON_PREFIX) for name, _ in first_raw):
+            if first_status == 204:
+                return await ordinary()
             return first_status, first_headers, first_body, False
         first = self._issue_status_json_approval(first_status, first_raw, first_body)
         if first is None:
@@ -2690,6 +2692,8 @@ class PythonFrontController:
             return await ordinary()
         second_status, second_raw, second_headers, second_body = await fetch(True)
         if not any(name.lower().startswith(ISSUE_STATUS_JSON_PREFIX) for name, _ in second_raw):
+            if second_status == 204:
+                return await ordinary()
             return second_status, second_headers, second_body, False
         second = self._issue_status_json_approval(second_status, second_raw, second_body)
         headers = self._issue_status_json_headers(second_headers, body) if second == first else None
