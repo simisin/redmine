@@ -228,6 +228,9 @@ from python_front_controller import (
     PROJECT_DETAIL_XML_PREFLIGHT_HEADER,
     PROJECT_DETAIL_XML_ID_HEADER,
     PROJECT_DETAIL_XML_DIGEST_HEADER,
+    NEWS_DETAIL_XML_PREFLIGHT_HEADER,
+    NEWS_DETAIL_XML_ID_HEADER,
+    NEWS_DETAIL_XML_DIGEST_HEADER,
     ROLES_PREFLIGHT_HEADER,
     ROLE_DETAIL_PREFLIGHT_HEADER,
     ROLE_DETAIL_ROLE_ID_HEADER,
@@ -339,6 +342,13 @@ from python_project_detail_xml_route import (
     project_detail_xml,
     _database_fingerprint as project_detail_xml_fingerprint,
     _shm_fingerprint as project_detail_xml_shm_fingerprint,
+)
+from python_news_detail_xml_route import (
+    NewsDetailXmlUnavailable,
+    _digest as news_detail_xml_digest,
+    _database_fingerprint as news_detail_xml_fingerprint,
+    _shm_fingerprint as news_detail_xml_shm_fingerprint,
+    news_detail_xml,
 )
 from python_custom_fields_route import CustomFieldsRouteUnavailable
 from python_users_index_route import UsersIndexRouteUnavailable
@@ -11532,6 +11542,354 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(0, front.tracker_xml_owned_responses)
         self.assertNotIn(TRACKER_XML_PREFLIGHT_HEADER,
                          [name for name, _ in self.backend.requests[-1]["headers"]])
+
+
+    def prepare_news_detail_xml_owner(self):
+        database = Path(self.directory.name) / "news_detail_xml.sqlite3"
+        database.unlink(missing_ok=True)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executescript("""
+                CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT);
+                CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER,
+                    lastname TEXT, firstname TEXT);
+                CREATE TABLE roles (id INTEGER PRIMARY KEY, builtin INTEGER,
+                    permissions TEXT);
+                CREATE TABLE members (id INTEGER PRIMARY KEY, user_id INTEGER);
+                CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT, status INTEGER,
+                    is_public INTEGER, parent_id INTEGER);
+                CREATE TABLE enabled_modules (id INTEGER PRIMARY KEY, project_id INTEGER,
+                    name TEXT);
+                CREATE TABLE news (id INTEGER PRIMARY KEY, project_id INTEGER,
+                    author_id INTEGER, title TEXT, summary TEXT, description TEXT,
+                    created_on TEXT);
+                CREATE TABLE comments (id INTEGER PRIMARY KEY, commented_type TEXT,
+                    commented_id INTEGER);
+                CREATE TABLE attachments (id INTEGER PRIMARY KEY, container_type TEXT,
+                    container_id INTEGER);
+                INSERT INTO settings VALUES (1, 'login_required', '0');
+                INSERT INTO settings VALUES (2, 'reactions_enabled', '1');
+                INSERT INTO settings VALUES (3, 'rest_api_enabled', '1');
+                INSERT INTO settings VALUES (4, 'user_format', 'firstname_lastname');
+                INSERT INTO users VALUES (7, 'AnonymousUser', 0, 'Anonymous', '');
+                INSERT INTO users VALUES (8, 'GroupAnonymous', 1, 'Anonymous users', '');
+                INSERT INTO users VALUES (3, 'User', 1, 'Smith', 'John');
+                INSERT INTO roles VALUES (9, 2, '--- [view_news]');
+                INSERT INTO projects VALUES (2, 'A & <', 1, 1, NULL);
+                INSERT INTO enabled_modules VALUES (1, 2, 'news');
+                INSERT INTO news VALUES (11, 2, 3, 'Hello & <world>', NULL, 'A story',
+                    '2024-01-02 03:04:05');
+            """)
+        digest = news_detail_xml_digest([
+            "redmine.news.detail.xml.approval.v1", 11, "redmine.example.test",
+            2, 3, 7, 9, 8, "--- [view_news]", "login_required=0",
+            "rest_api_enabled=1", "user_format=firstname_lastname",
+            "reactions_enabled=1", True, True, True, True,
+            "Hello & <world>", None, "A story", "A & <", "John", "Smith",
+            "John Smith", "2024-01-02T03:04:05Z", "comments=0",
+            "attachments=0", "anonymous_memberships=0",
+            "group_anonymous_memberships=0",
+        ]).encode("ascii")
+        token = b"synthetic-news-detail-xml-token-with-no-production-use"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            news_detail_xml_database=database, news_detail_xml_owner_mode=True,
+            news_detail_xml_owner_token=token,
+            news_detail_xml_public_host="redmine.example.test",
+        )
+        approval = (
+            204,
+            [(NEWS_DETAIL_XML_PREFLIGHT_HEADER, b"approved"),
+             (NEWS_DETAIL_XML_ID_HEADER, b"11"),
+             (NEWS_DETAIL_XML_DIGEST_HEADER, digest),
+             (b"cache-control", b"private, no-store"),
+             (b"content-length", b"0")],
+            [b""],
+        )
+        return database, front, approval
+
+    async def test_news_detail_xml_two_approvals_and_native_fallback(self):
+        database, front, approval = self.prepare_news_detail_xml_owner()
+        headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            self.backend.scripted_responses = [approval, approval]
+            output = await self.request(
+                front=front, method="GET", path=b"/news/11.xml", query=b"",
+                chunks=[b""], headers=headers,
+            )
+            expected = news_detail_xml(
+                database, news_id=11,
+                expected_digest=approval[1][2][1].decode("ascii"),
+                expected_host="redmine.example.test",
+            )
+            self.assertEqual(200, output[0]["status"])
+            self.assertEqual(expected, output[1]["body"])
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(1, front.news_detail_xml_owned_responses)
+            self.assertFalse(any(name.startswith(b"x-redmine-python-")
+                                 for name, _ in output[0]["headers"]))
+
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+            output = await self.request(
+                front=front, method="GET", path=b"/news/11.xml", query=b"",
+                chunks=[b""], headers=headers + [(b"cookie", b"session=client")],
+            )
+            self.assertEqual(b"<native/>", output[1]["body"])
+            self.assertEqual(1, len(self.backend.requests))
+
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [approval, (200, [], [b"<fallback/>"])]
+            with patch("python_front_controller.news_detail_xml",
+                       side_effect=NewsDetailXmlUnavailable("synthetic read failure")):
+                output = await self.request(
+                    front=front, method="GET", path=b"/news/11.xml", query=b"",
+                    chunks=[b""], headers=headers,
+                )
+            self.assertEqual(b"<fallback/>", output[1]["body"])
+            self.assertEqual(2, len(self.backend.requests))
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+
+    async def test_news_detail_xml_rejects_changed_approval_and_include(self):
+        _database, front, approval = self.prepare_news_detail_xml_owner()
+        headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+
+            self.backend.scripted_responses = [
+                approval,
+                (204, approval[1] + [(NEWS_DETAIL_XML_DIGEST_HEADER, approval[1][2][1])], [b""]),
+                (200, [], [b"<fallback/>"]),
+            ]
+            output = await self.request(
+                front=front, method="GET", path=b"/news/11.xml", query=b"",
+                chunks=[b""], headers=headers,
+            )
+            self.assertEqual(b"<fallback/>", output[1]["body"])
+            self.assertEqual(3, len(self.backend.requests))
+            self.assertEqual(0, front.news_detail_xml_owned_responses)
+
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(200, [], [b"<include/>"])]
+            output = await self.request(
+                front=front, method="GET", path=b"/news/11.xml",
+                query=b"include=comments", chunks=[b""], headers=headers,
+            )
+            self.assertEqual(b"<include/>", output[1]["body"])
+            self.assertEqual(1, len(self.backend.requests))
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+
+    async def test_news_detail_xml_database_races_fall_back_once(self):
+        changes = {
+            "text": "UPDATE news SET title = 'changed' WHERE id = 11",
+            "visibility": "UPDATE projects SET is_public = 0 WHERE id = 2",
+            "role": "UPDATE roles SET permissions = '--- []' WHERE id = 9",
+            "membership": "INSERT INTO members VALUES (1, 7)",
+            "settings": "UPDATE settings SET value = '0' WHERE name = 'rest_api_enabled'",
+            "author": "UPDATE users SET firstname = 'Other' WHERE id = 3",
+            "module": "DELETE FROM enabled_modules WHERE id = 1",
+            "comments": "INSERT INTO comments VALUES (1, 'News', 11)",
+            "attachments": "INSERT INTO attachments VALUES (1, 'News', 11)",
+        }
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+
+            for category, sql in changes.items():
+                with self.subTest(category=category):
+                    database, front, approval = self.prepare_news_detail_xml_owner()
+                    self.backend.requests.clear()
+                    self.backend.scripted_responses = [approval, (200, [], [b"<native/>"])]
+
+                    def change_then_read(*args, **kwargs):
+                        with closing(sqlite3.connect(database)) as db, db:
+                            db.execute(sql)
+                        return news_detail_xml(*args, **kwargs)
+
+                    with patch("python_front_controller.news_detail_xml",
+                               side_effect=change_then_read):
+                        output = await self.request(
+                            front=front, method="GET", path=b"/news/11.xml", query=b"",
+                            chunks=[b""], headers=[
+                                (b"host", b"redmine.example.test"),
+                                (b"accept-encoding", b"identity"),
+                            ],
+                        )
+                    self.assertEqual(b"<native/>", output[1]["body"])
+                    self.assertEqual(2, len(self.backend.requests))
+                    self.assertEqual(0, front.news_detail_xml_owned_responses)
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+
+    async def test_news_detail_xml_wal_read_and_sidecar_identity(self):
+        database, _front, approval = self.prepare_news_detail_xml_owner()
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+
+            with closing(sqlite3.connect(database)) as keeper:
+                self.assertEqual("wal", keeper.execute("PRAGMA journal_mode=WAL").fetchone()[0])
+                keeper.execute("PRAGMA wal_autocheckpoint=0")
+                keeper.execute("UPDATE news SET title = title WHERE id = 11")
+                keeper.commit()
+                before = news_detail_xml_fingerprint(database, time.monotonic() + 2)
+                body = news_detail_xml(
+                    database, news_id=11,
+                    expected_digest=approval[1][2][1].decode("ascii"),
+                    expected_host="redmine.example.test",
+                )
+                self.assertIn(b"<news>", body)
+                self.assertEqual(before, news_detail_xml_fingerprint(
+                    database, time.monotonic() + 2,
+                ))
+
+                shm = Path(f"{database}-shm")
+                shm_before = news_detail_xml_shm_fingerprint(shm, time.monotonic() + 2)
+                with open(shm, "r+b") as handle:
+                    handle.seek(-1, os.SEEK_END)
+                    original = handle.read(1)
+                    handle.seek(-1, os.SEEK_END)
+                    handle.write(bytes([original[0] ^ 1]))
+                self.assertEqual(shm_before, news_detail_xml_shm_fingerprint(
+                    shm, time.monotonic() + 2,
+                ))
+                original_mode = stat.S_IMODE(shm.stat().st_mode)
+                try:
+                    os.chmod(shm, 0o666)
+                    with self.assertRaises(NewsDetailXmlUnavailable):
+                        news_detail_xml_shm_fingerprint(shm, time.monotonic() + 2)
+                finally:
+                    os.chmod(shm, original_mode)
+
+                keeper.execute("UPDATE news SET title = 'Changed' WHERE id = 11")
+                keeper.commit()
+                self.assertNotEqual(before, news_detail_xml_fingerprint(
+                    database, time.monotonic() + 2,
+                ))
+                with self.assertRaises(NewsDetailXmlUnavailable):
+                    news_detail_xml(
+                        database, news_id=11,
+                        expected_digest=approval[1][2][1].decode("ascii"),
+                        expected_host="redmine.example.test",
+                    )
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+
+    async def test_news_detail_xml_file_replacement_falls_back(self):
+        database, front, approval = self.prepare_news_detail_xml_owner()
+        self.backend.scripted_responses = [approval, (200, [], [b"<native/>"])]
+        replacement = database.with_name("news_replacement.sqlite3")
+        calls = 0
+
+        def replace_after_first(path, deadline):
+            nonlocal calls
+            result = news_detail_xml_fingerprint(path, deadline)
+            calls += 1
+            if calls == 1:
+                replacement.write_bytes(database.read_bytes())
+                os.replace(replacement, database)
+            return result
+
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            with patch("python_news_detail_xml_route._database_fingerprint",
+                       side_effect=replace_after_first):
+                output = await self.request(
+                    front=front, method="GET", path=b"/news/11.xml", query=b"",
+                    chunks=[b""], headers=[
+                        (b"host", b"redmine.example.test"),
+                        (b"accept-encoding", b"identity"),
+                    ],
+                )
+            self.assertGreaterEqual(calls, 2)
+            self.assertEqual(b"<native/>", output[1]["body"])
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(0, front.news_detail_xml_owned_responses)
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+
+    async def test_news_detail_xml_shm_replacement_falls_back(self):
+        database, front, approval = self.prepare_news_detail_xml_owner()
+        self.backend.scripted_responses = [approval, (200, [], [b"<native/>"])]
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            with closing(sqlite3.connect(database)) as keeper:
+                self.assertEqual(
+                    "wal", keeper.execute("PRAGMA journal_mode=WAL").fetchone()[0],
+                )
+                keeper.execute("UPDATE news SET title = title WHERE id = 11")
+                keeper.commit()
+                shm = Path(f"{database}-shm")
+                original = news_detail_xml_shm_fingerprint(
+                    shm, time.monotonic() + 2,
+                )
+                replacement = shm.with_name("news_replacement.sqlite3-shm")
+                replacement.write_bytes(shm.read_bytes())
+                os.chmod(replacement, stat.S_IMODE(shm.stat().st_mode))
+                calls = 0
+
+                def replace_after_first(path, deadline):
+                    nonlocal calls
+                    result = news_detail_xml_fingerprint(path, deadline)
+                    calls += 1
+                    if calls == 1:
+                        os.replace(replacement, shm)
+                    return result
+
+                with patch("python_news_detail_xml_route._database_fingerprint",
+                           side_effect=replace_after_first):
+                    output = await self.request(
+                        front=front, method="GET", path=b"/news/11.xml", query=b"",
+                        chunks=[b""], headers=[
+                            (b"host", b"redmine.example.test"),
+                            (b"accept-encoding", b"identity"),
+                        ],
+                    )
+                self.assertGreaterEqual(calls, 2)
+                self.assertNotEqual(original, news_detail_xml_shm_fingerprint(
+                    shm, time.monotonic() + 2,
+                ))
+                self.assertEqual(b"<native/>", output[1]["body"])
+                self.assertEqual(2, len(self.backend.requests))
+                self.assertEqual(0, front.news_detail_xml_owned_responses)
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
 
 
 if __name__ == "__main__":
