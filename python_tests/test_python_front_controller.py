@@ -358,6 +358,15 @@ from python_project_news_index_xml_route import (
     _digest as project_news_index_xml_digest,
     project_news_index_xml,
 )
+from python_project_versions_index_xml_route import (
+    _digest as project_versions_index_xml_digest,
+    project_versions_index_xml,
+)
+from python_front_controller import (
+    PROJECT_VERSIONS_INDEX_XML_PREFLIGHT_HEADER,
+    PROJECT_VERSIONS_INDEX_XML_ID_HEADER,
+    PROJECT_VERSIONS_INDEX_XML_DIGEST_HEADER,
+)
 from python_custom_fields_route import CustomFieldsRouteUnavailable
 from python_users_index_route import UsersIndexRouteUnavailable
 from python_trackers_route import (
@@ -11898,6 +11907,182 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             else:
                 os.environ["TZ"] = previous_tz
             time.tzset()
+
+    def prepare_project_versions_index_xml_owner(self):
+        database = Path(self.directory.name) / "project_versions_index_xml.sqlite3"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executescript("""
+                CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT);
+                CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER,
+                    lastname TEXT);
+                CREATE TABLE roles (id INTEGER PRIMARY KEY, builtin INTEGER,
+                    permissions TEXT, settings TEXT);
+                CREATE TABLE projects (id INTEGER PRIMARY KEY, identifier TEXT,
+                    name TEXT, status INTEGER, is_public INTEGER, parent_id INTEGER);
+                CREATE TABLE enabled_modules (id INTEGER PRIMARY KEY, project_id INTEGER,
+                    name TEXT);
+                CREATE TABLE members (id INTEGER PRIMARY KEY, project_id INTEGER,
+                    user_id INTEGER);
+                CREATE TABLE versions (id INTEGER PRIMARY KEY, project_id INTEGER,
+                    name TEXT, description TEXT, status TEXT, effective_date TEXT,
+                    sharing TEXT, wiki_page_title TEXT, created_on TEXT, updated_on TEXT);
+                CREATE TABLE custom_fields (id INTEGER PRIMARY KEY, type TEXT);
+                CREATE TABLE custom_values (id INTEGER PRIMARY KEY,
+                    customized_type TEXT, customized_id INTEGER);
+                INSERT INTO settings VALUES (1,'login_required','0');
+                INSERT INTO settings VALUES (2,'rest_api_enabled','1');
+                INSERT INTO users VALUES (4,'AnonymousUser',0,'Anonymous');
+                INSERT INTO roles VALUES (2,2,'permissions',NULL);
+                INSERT INTO projects VALUES (1,'versions-parity','Versions parity',1,1,NULL);
+                INSERT INTO enabled_modules VALUES (1,1,'issue_tracking');
+                INSERT INTO versions VALUES (1,1,'Release 01','Roadmap & <milestones>',
+                    'open','2024-02-01','none','Roadmap',
+                    '2024-01-01 00:00:00','2024-01-01 00:00:00');
+            """)
+        digest = project_versions_index_xml_digest([
+            "redmine.versions.index.xml.approval.v1", "redmine.example.test",
+            1, "versions-parity", "Versions parity", 1, 1, 4, 0, 2,
+            "permissions", None, "1", "0", 1,
+            1, "Release 01", "Roadmap & <milestones>", "open", "2024-02-01",
+            "none", "Roadmap", "2024-01-01T00:00:00Z",
+            "2024-01-01T00:00:00Z",
+        ]).encode("ascii")
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            project_versions_index_xml_database=database,
+            project_versions_index_xml_owner_mode=True,
+            project_versions_index_xml_owner_token=b"synthetic-project-versions-xml-token-for-test-only",
+            project_versions_index_xml_public_host="redmine.example.test",
+        )
+        approval = (
+            204,
+            [(PROJECT_VERSIONS_INDEX_XML_PREFLIGHT_HEADER, b"approved"),
+             (PROJECT_VERSIONS_INDEX_XML_ID_HEADER, b"1"),
+             (PROJECT_VERSIONS_INDEX_XML_DIGEST_HEADER, digest),
+             (b"cache-control", b"private, no-store"),
+             (b"content-length", b"0")],
+            [b""],
+        )
+        return database, front, approval
+
+    async def test_project_versions_index_xml_two_approvals_and_fallback(self):
+        database, front, approval = self.prepare_project_versions_index_xml_owner()
+        headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            self.backend.scripted_responses = [approval, approval]
+            output = await self.request(
+                front=front, method="GET", path=b"/projects/versions-parity/versions.xml",
+                query=b"", chunks=[b""], headers=headers,
+            )
+            expected = project_versions_index_xml(
+                database, project_id=1, project_identifier="versions-parity",
+                expected_digest=approval[1][2][1].decode("ascii"),
+                expected_host="redmine.example.test",
+            )
+            self.assertEqual(200, output[0]["status"])
+            self.assertEqual(expected, output[1]["body"])
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(1, front.project_versions_index_xml_owned_responses)
+            self.assertFalse(any(
+                name.startswith(b"x-redmine-python-") for name, _ in output[0]["headers"]
+            ))
+
+            self.backend.requests.clear()
+            changed = (
+                204,
+                [(name, b"0" * 64 if name == PROJECT_VERSIONS_INDEX_XML_DIGEST_HEADER else value)
+                 for name, value in approval[1]],
+                [b""],
+            )
+            self.backend.scripted_responses = [approval, changed,
+                                               (200, [], [b"<fallback/>"])]
+            output = await self.request(
+                front=front, method="GET", path=b"/projects/versions-parity/versions.xml",
+                query=b"", chunks=[b""], headers=headers,
+            )
+            self.assertEqual(b"<fallback/>", output[1]["body"])
+            self.assertEqual(3, len(self.backend.requests))
+            self.assertNotIn(PROJECT_VERSIONS_INDEX_XML_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[-1]["headers"]])
+
+            self.backend.requests.clear()
+            malicious = (
+                204, approval[1] + [(b"set-cookie", b"synthetic=1")], [b""],
+            )
+            self.backend.scripted_responses = [malicious, (200, [], [b"<fallback/>"])]
+            output = await self.request(
+                front=front, method="GET", path=b"/projects/versions-parity/versions.xml",
+                query=b"", chunks=[b""], headers=headers,
+            )
+            self.assertEqual(b"<fallback/>", output[1]["body"])
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertNotIn(PROJECT_VERSIONS_INDEX_XML_PREFLIGHT_HEADER,
+                             [name for name, _ in self.backend.requests[-1]["headers"]])
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+
+    def test_project_versions_index_xml_rejects_private_response_header_drift(self):
+        _database, front, approval = self.prepare_project_versions_index_xml_owner()
+        valid = approval[1]
+        self.assertIsNotNone(front._project_versions_index_xml_approval(204, valid, b""))
+        for extra in (
+            (b"set-cookie", b"synthetic=1"), (b"etag", b'W/"synthetic"'),
+            (b"content-encoding", b"gzip"), (b"transfer-encoding", b"chunked"),
+            (b"location", b"/other"), (b"x-extra", b"unexpected"),
+            (b"cache-control", b"private, no-store"),
+            (PROJECT_VERSIONS_INDEX_XML_DIGEST_HEADER, approval[1][2][1]),
+        ):
+            with self.subTest(extra=extra[0]):
+                self.assertIsNone(front._project_versions_index_xml_approval(
+                    204, valid + [extra], b"",
+                ))
+        for changed in (
+            [(name, b"public" if name == b"cache-control" else value)
+             for name, value in valid],
+            [(name, b"1" if name == b"content-length" else value)
+             for name, value in valid],
+            [(name, value) for name, value in valid if name != b"cache-control"],
+        ):
+            self.assertIsNone(front._project_versions_index_xml_approval(
+                204, changed, b"",
+            ))
+
+    async def test_project_versions_index_xml_pre_marker_and_nometa_fallback(self):
+        database, front, _approval = self.prepare_project_versions_index_xml_owner()
+        headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
+        for extra in (
+            [(b"x-redmine-nometa", b"")],
+            [(b"cookie", b"")],
+            [(b"cookie", b"synthetic=1")],
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+            output = await self.request(
+                front=front, method="GET", path=b"/projects/versions-parity/versions.xml",
+                query=b"", chunks=[b""], headers=headers + extra,
+            )
+            self.assertEqual(b"<native/>", output[1]["body"])
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertEqual(0, front.project_versions_index_xml_owned_responses)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DELETE FROM roles")
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/versions-parity/versions.xml",
+            query=b"", chunks=[b""], headers=headers,
+        )
+        self.assertEqual(b"<native/>", output[1]["body"])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertNotIn(PROJECT_VERSIONS_INDEX_XML_PREFLIGHT_HEADER,
+                         [name for name, _ in self.backend.requests[0]["headers"]])
 
     def prepare_project_news_index_xml_owner(self):
         database = Path(self.directory.name) / "project_news_index_xml.sqlite3"
