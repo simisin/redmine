@@ -124,6 +124,7 @@ from python_memberships_index_route import (
     memberships_index_json,
 )
 from python_queries_index_route import QueriesIndexRouteUnavailable, queries_index_json
+from python_queries_xml_route import QueriesXmlUnavailable, queries_xml
 from python_users_detail_route import UsersDetailRouteUnavailable, users_detail_json
 from python_my_account_route import MyAccountRouteUnavailable, my_account_json
 from python_issue_status_xml_route import IssueStatusXmlUnavailable, issue_status_xml
@@ -312,6 +313,12 @@ QUERIES_INDEX_PREFLIGHT_HEADER = b"x-redmine-python-queries-index-preflight"
 QUERIES_INDEX_ANONYMOUS_ID_HEADER = b"x-redmine-python-queries-index-anonymous-id"
 QUERIES_INDEX_COUNT_HEADER = b"x-redmine-python-queries-index-count"
 QUERIES_INDEX_DIGEST_HEADER = b"x-redmine-python-queries-index-digest"
+QUERIES_XML_PATH = b"/queries.xml"
+QUERIES_XML_PREFIX = b"x-redmine-python-queries-xml-"
+QUERIES_XML_PREFLIGHT_HEADER = QUERIES_XML_PREFIX + b"preflight"
+QUERIES_XML_ANONYMOUS_ID_HEADER = QUERIES_XML_PREFIX + b"anonymous-id"
+QUERIES_XML_COUNT_HEADER = QUERIES_XML_PREFIX + b"count"
+QUERIES_XML_DIGEST_HEADER = QUERIES_XML_PREFIX + b"digest"
 ISSUE_INDEX_JSON_PATH = b"/issues.json"
 ISSUE_INDEX_PREFLIGHT_HEADER = b"x-redmine-python-issue-index-preflight"
 ISSUE_INDEX_IDS_HEADER = b"x-redmine-python-issue-index-ids"
@@ -533,6 +540,10 @@ OWNER_PREFLIGHT_HEADERS = {
     QUERIES_INDEX_ANONYMOUS_ID_HEADER,
     QUERIES_INDEX_COUNT_HEADER,
     QUERIES_INDEX_DIGEST_HEADER,
+    QUERIES_XML_PREFLIGHT_HEADER,
+    QUERIES_XML_ANONYMOUS_ID_HEADER,
+    QUERIES_XML_COUNT_HEADER,
+    QUERIES_XML_DIGEST_HEADER,
     ISSUE_INDEX_PREFLIGHT_HEADER,
     ISSUE_INDEX_IDS_HEADER,
     ISSUE_INDEX_COUNT_HEADER,
@@ -960,6 +971,9 @@ class PythonFrontController:
         queries_index_database: Path | None = None,
         queries_index_owner_mode: bool = False,
         queries_index_owner_token: bytes | None = None,
+        queries_xml_database: Path | None = None,
+        queries_xml_owner_mode: bool = False,
+        queries_xml_owner_token: bytes | None = None,
         empty_search_database: Path | None = None,
         empty_search_owner_mode: bool = False,
         empty_search_owner_token: bytes | None = None,
@@ -1258,6 +1272,15 @@ class PythonFrontController:
             or not OWNER_TOKEN.fullmatch(roles_xml_owner_token)
         ):
             raise ValueError("Roles XML owner configuration is invalid")
+        if type(queries_xml_owner_mode) is not bool:
+            raise ValueError("Queries XML owner mode is invalid")
+        if queries_xml_owner_mode and (
+            queries_xml_database is None
+            or not queries_xml_database.is_absolute()
+            or not isinstance(queries_xml_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(queries_xml_owner_token)
+        ):
+            raise ValueError("Queries XML owner configuration is invalid")
         if type(role_detail_xml_owner_mode) is not bool:
             raise ValueError("Role detail XML owner mode is invalid")
         if role_detail_xml_owner_mode and (
@@ -1666,6 +1689,7 @@ class PythonFrontController:
                 (issue_status_xml_owner_mode, issue_status_xml_owner_token),
                 (tracker_xml_owner_mode, tracker_xml_owner_token),
                 (roles_xml_owner_mode, roles_xml_owner_token),
+                (queries_xml_owner_mode, queries_xml_owner_token),
                 (role_detail_xml_owner_mode, role_detail_xml_owner_token),
                 (trackers_owner_mode, trackers_owner_token),
                 (issue_priorities_owner_mode, issue_priorities_owner_token),
@@ -1784,6 +1808,11 @@ class PythonFrontController:
                 _sqlite_file(roles_xml_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Roles XML owner database is invalid") from exc
+        if queries_xml_owner_mode:
+            try:
+                _sqlite_file(queries_xml_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Queries XML owner database is invalid") from exc
         if role_detail_xml_owner_mode:
             try:
                 _sqlite_file(role_detail_xml_database)
@@ -2018,6 +2047,11 @@ class PythonFrontController:
         self.roles_xml_database = roles_xml_database
         self.roles_xml_owner_mode = roles_xml_owner_mode
         self.roles_xml_owner_token = roles_xml_owner_token if roles_xml_owner_mode else None
+        self.queries_xml_database = queries_xml_database
+        self.queries_xml_owner_mode = queries_xml_owner_mode
+        self.queries_xml_owner_token = (
+            queries_xml_owner_token if queries_xml_owner_mode else None
+        )
         self.role_detail_xml_database = role_detail_xml_database
         self.role_detail_xml_owner_mode = role_detail_xml_owner_mode
         self.role_detail_xml_owner_token = (
@@ -2231,6 +2265,7 @@ class PythonFrontController:
         self.issue_status_xml_owned_responses = 0
         self.tracker_xml_owned_responses = 0
         self.roles_xml_owned_responses = 0
+        self.queries_xml_owned_responses = 0
         self.role_detail_xml_owned_responses = 0
         self.trackers_promotions = 0
         self.trackers_owned_responses = 0
@@ -3064,6 +3099,158 @@ class PythonFrontController:
             return second_status, second_headers, second_body, False
         second = self._roles_xml_approval(second_status, second_raw, second_body)
         headers = self._roles_xml_headers(second_headers, body) if second == first else None
+        if headers is None:
+            return await ordinary()
+        return 200, headers, body, True
+
+    def _queries_xml_candidate(
+        self, method: str, target: bytes, path: object, body: bytes,
+        more: bool, headers: list[tuple[bytes, bytes]],
+    ) -> bool:
+        if not self.queries_xml_owner_mode or (
+            method != "GET" or target != QUERIES_XML_PATH
+            or path != "/queries.xml" or body or more
+        ):
+            return False
+        if [value for name, value in headers if name == b"accept-encoding"] != [b"identity"]:
+            return False
+        return not any(
+            name in OWNER_UNSUPPORTED_REQUEST_HEADERS or name in {
+                b"authorization", b"proxy-authorization", b"cookie",
+                b"x-redmine-api-key", b"x-redmine-switch-user",
+                b"x-auth-request-user", b"x-remote-user", b"remote-user",
+                b"forwarded", b"x-real-ip", b"x-original-url",
+                b"x-rewrite-url", b"x-redmine-nometa",
+            } or name.startswith(b"x-forwarded-")
+            or name.startswith(b"x-redmine-python-")
+            for name, _ in headers
+        )
+
+    @staticmethod
+    def _queries_xml_approval(
+        status: int, headers: list[tuple[bytes, bytes]], body: bytes,
+    ) -> tuple[int, int, str] | None:
+        private = [(name.lower(), value) for name, value in headers
+                   if name.lower().startswith(b"x-redmine-python-")]
+        expected = {
+            QUERIES_XML_PREFLIGHT_HEADER,
+            QUERIES_XML_ANONYMOUS_ID_HEADER,
+            QUERIES_XML_COUNT_HEADER,
+            QUERIES_XML_DIGEST_HEADER,
+        }
+        if (
+            status != 204 or body or len(private) != 4
+            or {name for name, _ in private} != expected
+            or [value for name, value in headers if name.lower() == b"cache-control"]
+            != [b"private, no-store"]
+            or [value for name, value in headers if name.lower() == b"content-length"]
+            not in ([], [b"0"])
+            or any(name.lower() in {
+                b"etag", b"last-modified", b"expires", b"set-cookie",
+                b"transfer-encoding", b"content-encoding", b"content-range",
+            } for name, _ in headers)
+        ):
+            return None
+        values = dict(private)
+        anonymous = values[QUERIES_XML_ANONYMOUS_ID_HEADER]
+        count = values[QUERIES_XML_COUNT_HEADER]
+        digest = values[QUERIES_XML_DIGEST_HEADER]
+        if (
+            values[QUERIES_XML_PREFLIGHT_HEADER] != b"approved"
+            or OWNER_APPROVED_ID.fullmatch(anonymous) is None
+            or int(anonymous) > 2**63 - 1
+            or re.fullmatch(rb"(0|[1-9][0-9]{0,2})", count) is None
+            or int(count) > 25
+            or OWNER_APPROVED_DIGEST.fullmatch(digest) is None
+        ):
+            return None
+        return int(anonymous), int(count), digest.decode("ascii")
+
+    def _queries_xml_headers(
+        self, headers: list[tuple[bytes, bytes]], body: bytes,
+    ) -> list[tuple[bytes, bytes]] | None:
+        if len(body) > self.limits.response_bytes:
+            return None
+        result = [
+            (name, value) for name, value in headers
+            if name not in OWNER_REPLACED_HEADERS
+            and not name.startswith(b"x-redmine-python-")
+        ]
+        etag = hashlib.sha256(body).hexdigest()[:32].encode("ascii")
+        result.extend((
+            (b"content-type", b"application/xml; charset=utf-8"),
+            (b"content-length", str(len(body)).encode("ascii")),
+            (b"cache-control", b"max-age=0, private, must-revalidate"),
+            (b"etag", b'W/"' + etag + b'"'),
+        ))
+        if len(result) > self.limits.header_count or sum(
+            len(name) + len(value) for name, value in result
+        ) > self.limits.header_total_bytes:
+            return None
+        return result
+
+    async def _queries_xml_reply(
+        self, client: httpx.AsyncClient, url: httpx.URL,
+        forwarded: list[tuple[bytes, bytes]], deadline: float,
+    ) -> tuple[int, list[tuple[bytes, bytes]], bytes, bool]:
+        async def fetch(private: bool):
+            headers = forwarded + (
+                [(QUERIES_XML_PREFLIGHT_HEADER, self.queries_xml_owner_token)]
+                if private else []
+            )
+            response = await client.send(httpx.Request("GET", url, headers=headers), stream=True)
+            try:
+                raw = response.headers.raw
+                public = self._response_headers(raw)
+                length = next((value for name, value in public if name == b"content-length"), None)
+                if length is not None and (not length.isdigit() or int(length) > self.limits.response_bytes):
+                    raise ProxyUpstreamError
+                chunks = []
+                size = 0
+                async for chunk in response.aiter_raw(chunk_size=16 * 1024):
+                    size += len(chunk)
+                    if size > self.limits.response_bytes:
+                        raise ProxyUpstreamError
+                    chunks.append(chunk)
+                return response.status_code, raw, public, b"".join(chunks)
+            finally:
+                await response.aclose()
+
+        async def ordinary():
+            status, _, headers, body = await fetch(False)
+            return status, headers, body, False
+
+        first_status, first_raw, first_headers, first_body = await fetch(True)
+        if first_status != 204:
+            return first_status, first_headers, first_body, False
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in first_raw):
+            return await ordinary()
+        first = self._queries_xml_approval(first_status, first_raw, first_body)
+        if first is None:
+            return await ordinary()
+        read_budget = min(
+            SCALAR_READ_SECONDS,
+            deadline - asyncio.get_running_loop().time() - SCALAR_SEND_RESERVE_SECONDS,
+        )
+        if read_budget < SCALAR_MIN_READ_SECONDS:
+            return await ordinary()
+        try:
+            body = await asyncio.wait_for(
+                asyncio.to_thread(
+                    queries_xml, self.queries_xml_database,
+                    expected_anonymous_id=first[0], expected_count=first[1],
+                    expected_digest=first[2],
+                ), timeout=read_budget,
+            )
+        except (QueriesXmlUnavailable, TimeoutError):
+            return await ordinary()
+        second_status, second_raw, second_headers, second_body = await fetch(True)
+        if second_status != 204:
+            return second_status, second_headers, second_body, False
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in second_raw):
+            return await ordinary()
+        second = self._queries_xml_approval(second_status, second_raw, second_body)
+        headers = self._queries_xml_headers(second_headers, body) if second == first else None
         if headers is None:
             return await ordinary()
         return 200, headers, body, True
@@ -5054,6 +5241,9 @@ class PythonFrontController:
             roles_xml_candidate = self._roles_xml_candidate(
                 method, target, scope.get("path"), first_chunk, more, headers,
             )
+            queries_xml_candidate = self._queries_xml_candidate(
+                method, target, scope.get("path"), first_chunk, more, headers,
+            )
             role_detail_xml_candidate = self._role_detail_xml_candidate(
                 method, target, scope.get("path"), first_chunk, more, headers,
             )
@@ -5252,6 +5442,21 @@ class PythonFrontController:
                         await send({"type": "http.response.body", "body": roles_xml_body})
                         if roles_owned:
                             self.roles_xml_owned_responses += 1
+                        return
+                    if queries_xml_candidate:
+                        query_status, query_headers, query_body, query_owned = (
+                            await self._queries_xml_reply(
+                                client, url, forwarded, response_deadline,
+                            )
+                        )
+                        await send({
+                            "type": "http.response.start", "status": query_status,
+                            "headers": query_headers,
+                        })
+                        started = True
+                        await send({"type": "http.response.body", "body": query_body})
+                        if query_owned:
+                            self.queries_xml_owned_responses += 1
                         return
                     if role_detail_xml_candidate is not None:
                         detail_status, detail_headers, detail_body, detail_owned = (
@@ -7207,6 +7412,10 @@ def main() -> None:
     if roles_xml_mode not in {"0", "1"}:
         raise ValueError("Roles XML owner mode must be 0 or 1")
     roles_xml_token = os.environ.get("REDMINE_PYTHON_FRONT_ROLES_XML_OWNER_TOKEN")
+    queries_xml_mode = os.environ.get("REDMINE_PYTHON_FRONT_QUERIES_XML_OWNER", "0")
+    if queries_xml_mode not in {"0", "1"}:
+        raise ValueError("Queries XML owner mode must be 0 or 1")
+    queries_xml_token = os.environ.get("REDMINE_PYTHON_FRONT_QUERIES_XML_OWNER_TOKEN")
     role_detail_xml_mode = os.environ.get("REDMINE_PYTHON_FRONT_ROLE_DETAIL_XML_OWNER", "0")
     if role_detail_xml_mode not in {"0", "1"}:
         raise ValueError("Role detail XML owner mode must be 0 or 1")
@@ -7654,6 +7863,16 @@ def main() -> None:
         roles_xml_owner_token=(
             roles_xml_token.encode("ascii")
             if roles_xml_mode == "1" and roles_xml_token else None
+        ),
+        queries_xml_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_QUERIES_XML_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_QUERIES_XML_SQLITE_DB")
+            else None
+        ),
+        queries_xml_owner_mode=queries_xml_mode == "1",
+        queries_xml_owner_token=(
+            queries_xml_token.encode("ascii")
+            if queries_xml_mode == "1" and queries_xml_token else None
         ),
         role_detail_xml_database=(
             Path(os.environ["REDMINE_PYTHON_FRONT_ROLE_DETAIL_XML_SQLITE_DB"])

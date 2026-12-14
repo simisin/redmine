@@ -216,6 +216,10 @@ from python_front_controller import (
     ROLES_XML_ANONYMOUS_ID_HEADER,
     ROLES_XML_COUNT_HEADER,
     ROLES_XML_DIGEST_HEADER,
+    QUERIES_XML_PREFLIGHT_HEADER,
+    QUERIES_XML_ANONYMOUS_ID_HEADER,
+    QUERIES_XML_COUNT_HEADER,
+    QUERIES_XML_DIGEST_HEADER,
     ROLES_PREFLIGHT_HEADER,
     ROLE_DETAIL_PREFLIGHT_HEADER,
     ROLE_DETAIL_ROLE_ID_HEADER,
@@ -315,6 +319,7 @@ from python_memberships_index_route import (
     memberships_index_json,
 )
 from python_queries_index_route import _digest as _queries_index_digest, queries_index_json
+from python_queries_xml_route import queries_xml, queries_xml_digest
 from python_custom_fields_route import CustomFieldsRouteUnavailable
 from python_users_index_route import UsersIndexRouteUnavailable
 from python_trackers_route import (
@@ -10416,6 +10421,180 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b"<plugin/>", output[1]["body"])
         self.assertEqual(1, len(self.backend.requests))
         self.assertEqual(0, front.roles_xml_owned_responses)
+
+    def prepare_queries_xml_owner(self):
+        database = Path(self.directory.name) / "queries_xml.sqlite3"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executescript("""
+                CREATE TABLE settings (id INTEGER PRIMARY KEY, name TEXT, value TEXT);
+                CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER,
+                    lastname TEXT);
+                CREATE TABLE roles (id INTEGER PRIMARY KEY, builtin INTEGER);
+                CREATE TABLE queries (id INTEGER PRIMARY KEY, type TEXT, name TEXT,
+                    visibility INTEGER, project_id INTEGER);
+                INSERT INTO settings VALUES (1, 'login_required', '0');
+                INSERT INTO settings VALUES (2, 'rest_api_enabled', '1');
+                INSERT INTO users VALUES (7, 'AnonymousUser', 0, 'Anonymous');
+                INSERT INTO users VALUES (8, 'GroupAnonymous', 1, 'Anonymous users');
+                INSERT INTO roles VALUES (9, 2);
+                INSERT INTO queries VALUES (11, 'IssueQuery', 'A & <B>', 2, NULL);
+            """)
+        digest = queries_xml_digest([
+            "redmine.queries.xml.approval.v1", 7, 9, 8,
+            "login_required=0", "rest_api_enabled=1", 1, 0, 25,
+            11, "A & <B>", 2, None, True,
+        ]).encode("ascii")
+        token = b"synthetic-queries-xml-token-with-no-production-use"
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            queries_xml_database=database, queries_xml_owner_mode=True,
+            queries_xml_owner_token=token,
+        )
+        approval = (
+            204,
+            [(QUERIES_XML_PREFLIGHT_HEADER, b"approved"),
+             (QUERIES_XML_ANONYMOUS_ID_HEADER, b"7"),
+             (QUERIES_XML_COUNT_HEADER, b"1"),
+             (QUERIES_XML_DIGEST_HEADER, digest),
+             (b"cache-control", b"private, no-store"),
+             (b"content-length", b"0"),
+             (b"x-frame-options", b"SAMEORIGIN")],
+            [b""],
+        )
+        return database, front, approval
+
+    @staticmethod
+    def queries_xml_headers():
+        return [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
+
+    async def test_queries_xml_owner_uses_two_approvals_and_native_headers(self):
+        database, front, approval = self.prepare_queries_xml_owner()
+        self.backend.scripted_responses = [approval, approval]
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            output = await self.request(
+                front=front, method="GET", path=b"/queries.xml", query=b"", chunks=[b""],
+                headers=self.queries_xml_headers(),
+            )
+            expected = queries_xml(
+                database, expected_anonymous_id=7, expected_count=1,
+                expected_digest=approval[1][3][1].decode("ascii"),
+            )
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, b"".join(item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(1, front.queries_xml_owned_responses)
+        self.assertIn((b"content-type", b"application/xml; charset=utf-8"), output[0]["headers"])
+        self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"),
+                      output[0]["headers"])
+        self.assertIn((b"etag", b'W/"' + hashlib.sha256(expected).hexdigest()[:32].encode() + b'"'),
+                      output[0]["headers"])
+        self.assertFalse(any(name.startswith(b"x-redmine-python-") for name, _ in output[0]["headers"]))
+        for request in self.backend.requests:
+            self.assertIn((QUERIES_XML_PREFLIGHT_HEADER, front.queries_xml_owner_token),
+                          request["headers"])
+
+    async def test_queries_xml_owner_rejects_stale_approval_and_unsafe_request(self):
+        database, front, approval = self.prepare_queries_xml_owner()
+        mixed = (204, approval[1] + [(b"x-redmine-python-other", b"unexpected")], [b""])
+        self.assertIsNone(front._queries_xml_approval(204, mixed[1], b""))
+        for headers in (
+            approval[1] + [(QUERIES_XML_COUNT_HEADER, b"1")],
+            approval[1] + [(b"set-cookie", b"session=unexpected")],
+            approval[1] + [(b"content-encoding", b"gzip")],
+        ):
+            self.assertIsNone(front._queries_xml_approval(204, headers, b""))
+        self.backend.scripted_responses = [mixed, (200, [], [b"<rails/>"])]
+        output = await self.request(
+            front=front, method="GET", path=b"/queries.xml", query=b"", chunks=[b""],
+            headers=self.queries_xml_headers(),
+        )
+        self.assertEqual(b"<rails/>", output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.backend.requests.clear()
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE queries SET name = 'Changed' WHERE id = 11")
+        self.backend.scripted_responses = [approval, (200, [], [b"<fallback/>"])]
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            output = await self.request(
+                front=front, method="GET", path=b"/queries.xml", query=b"", chunks=[b""],
+                headers=self.queries_xml_headers(),
+            )
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+        self.assertEqual(b"<fallback/>", output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
+        for headers in (
+            [(b"host", b"redmine.example.test")],
+            self.queries_xml_headers() + [(b"cookie", b"session=client")],
+            self.queries_xml_headers() + [(b"x-forwarded-for", b"198.51.100.1")],
+            self.queries_xml_headers() + [(b"x-redmine-python-other", b"forged")],
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(200, [], [b"<plugin/>"])]
+            output = await self.request(
+                front=front, method="GET", path=b"/queries.xml", query=b"", chunks=[b""],
+                headers=headers,
+            )
+            self.assertEqual(b"<plugin/>", output[1]["body"])
+            self.assertEqual(1, len(self.backend.requests))
+        self.assertEqual(0, front.queries_xml_owned_responses)
+
+    async def test_queries_xml_owner_rejects_unmarked_204_approval(self):
+        _, front, approval = self.prepare_queries_xml_owner()
+        stripped = (204, [(b"cache-control", b"private, no-store")], [b""])
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            for replies, count in (
+                ([stripped, (200, [], [b"<rails/>"])], 2),
+                ([approval, stripped, (200, [], [b"<rails/>"])], 3),
+            ):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = replies
+                output = await self.request(
+                    front=front, method="GET", path=b"/queries.xml", query=b"",
+                    chunks=[b""], headers=self.queries_xml_headers(),
+                )
+                self.assertEqual(200, output[0]["status"])
+                self.assertEqual(b"<rails/>", output[1]["body"])
+                self.assertEqual(count, len(self.backend.requests))
+                self.assertEqual(0, front.queries_xml_owned_responses)
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [
+            (200, [(b"x-redmine-python-other", b"plugin")], [b"<plugin/>"])
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/queries.xml", query=b"",
+            chunks=[b""], headers=self.queries_xml_headers(),
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(b"<plugin/>", output[1]["body"])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertFalse(any(name.startswith(b"x-redmine-python-")
+                             for name, _ in output[0]["headers"]))
 
     def prepare_tracker_xml_owner(self):
         database = Path(self.directory.name) / "tracker_xml.sqlite3"
