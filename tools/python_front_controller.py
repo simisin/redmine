@@ -811,6 +811,7 @@ WEBSOCKET_HANDSHAKE_HEADERS = {
 MAX_HEADERS = 128
 MAX_HEADER_VALUE = 16 * 1024
 MAX_HEADER_TOTAL = 64 * 1024
+FALLBACK_DATE_FIELD_BYTES = len(b"date") + len(b"Sun, 06 Nov 1994 08:49:37 GMT")
 MAX_TARGET_BYTES = 16 * 1024
 SOCKET_WAIT_SECONDS = 5
 SCALAR_READ_SECONDS = 0.2
@@ -2645,15 +2646,31 @@ class PythonFrontController:
         if scope.get("type") == "lifespan":
             await self._lifespan(receive, send)
         elif scope.get("type") == "http":
+            response_started = False
+
             async def send_with_date(message: dict) -> None:
+                nonlocal response_started
                 if message["type"] == "http.response.start":
                     headers = list(message.get("headers", ()))
                     if not any(name.lower() == b"date" for name, _ in headers):
                         headers.append((b"date", formatdate(usegmt=True).encode("ascii")))
+                    if (
+                        len(headers) > self.limits.header_count
+                        or sum(len(name) + len(value) for name, value in headers)
+                        > self.limits.header_total_bytes
+                    ):
+                        raise ProxyUpstreamError
                     message = {**message, "headers": headers}
                 await send(message)
+                if message["type"] == "http.response.start":
+                    response_started = True
 
-            await self._http(scope, receive, send_with_date)
+            try:
+                await self._http(scope, receive, send_with_date)
+            except ProxyUpstreamError:
+                if response_started:
+                    raise
+                await self._respond(send_with_date, 502)
         elif scope.get("type") == "websocket":
             await self._websocket(scope, receive, send)
 
@@ -8903,7 +8920,7 @@ class PythonFrontController:
         )
 
     def _response_headers(
-        self, headers: list[tuple[bytes, bytes]]
+        self, headers: list[tuple[bytes, bytes]], *, reserve_date: bool = True,
     ) -> list[tuple[bytes, bytes]]:
         if len(headers) > self.limits.header_count:
             raise ProxyUpstreamError
@@ -8931,7 +8948,7 @@ class PythonFrontController:
         if {b"content-length", b"transfer-encoding"} <= singleton:
             raise ProxyUpstreamError
         excluded = HOP_HEADERS | connection_names
-        return [
+        result = [
             (name.lower(), value)
             for name, value in headers
             if name.lower() not in excluded
@@ -8947,6 +8964,14 @@ class PythonFrontController:
             and not name.lower().startswith(b"x-redmine-python-")
             and not name.lower().startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
         ]
+        if reserve_date and not any(name == b"date" for name, _ in result):
+            if (
+                len(result) + 1 > self.limits.header_count
+                or sum(len(name) + len(value) for name, value in result)
+                + FALLBACK_DATE_FIELD_BYTES > self.limits.header_total_bytes
+            ):
+                raise ProxyUpstreamError
+        return result
 
     async def _websocket(self, scope: dict, receive: Any, send: Any) -> None:
         event = await receive()
@@ -9009,7 +9034,7 @@ class PythonFrontController:
                     [
                         (name.encode("ascii"), value.encode("latin-1"))
                         for name, value in upstream.response.headers.raw_items()
-                    ]
+                    ], reserve_date=False,
                 )
                 response_headers = [
                     (name, value)

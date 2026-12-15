@@ -275,6 +275,7 @@ from python_front_controller import (
     ProxyLimits,
     ProxyUpstreamError,
     PythonFrontController,
+    FALLBACK_DATE_FIELD_BYTES,
     main as front_main,
     valid_public_host,
 )
@@ -1053,6 +1054,100 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     [(header, b"first"), (header.title(), b"second")]
                 )
 
+    def test_upstream_reserves_final_date_header_budget(self):
+        self.assertEqual(33, FALLBACK_DATE_FIELD_BYTES)
+        count_headers = [(f"x-test-{index}".encode(), b"1") for index in range(127)]
+        self.assertEqual(count_headers, self.front._response_headers(count_headers))
+        with self.assertRaises(ProxyUpstreamError):
+            self.front._response_headers(count_headers + [(b"x-last", b"1")])
+        self.assertEqual(128, len(self.front._response_headers(
+            count_headers + [(b"date", b"Mon, 01 Jan 2024 00:00:00 GMT")]
+        )))
+        self.assertEqual(128, len(self.front._response_headers(
+            count_headers + [(b"x-last", b"1")], reserve_date=False,
+        )))
+
+        byte_headers = [(f"x{index}".encode(), b"1" * size)
+                        for index, size in enumerate((16384, 16384, 16384, 16343))]
+        self.assertEqual(65536 - FALLBACK_DATE_FIELD_BYTES, sum(
+            len(name) + len(value) for name, value in byte_headers
+        ))
+        self.assertEqual(byte_headers, self.front._response_headers(byte_headers))
+        oversized = byte_headers[:-1] + [(b"x3", b"1" * 16344)]
+        with self.assertRaises(ProxyUpstreamError):
+            self.front._response_headers(oversized)
+        self.assertEqual(5, len(self.front._response_headers(
+            byte_headers + [(b"date", b"Mon, 01 Jan 2024 00:00:00 GMT")]
+        )))
+
+    async def test_final_http_send_enforces_count_and_byte_budget(self):
+        count_headers = [(f"x-test-{index}".encode(), b"1") for index in range(127)]
+        byte_headers = [(f"x{index}".encode(), b"1" * size)
+                        for index, size in enumerate((16384, 16384, 16384, 16343))]
+        dated = [(b"date", b"Mon, 01 Jan 2024 00:00:00 GMT")]
+        owner_headers = self.front._projects_xml_headers(
+            [(f"x-owner-{index}".encode(), b"1") for index in range(124)], b"owner"
+        )
+        self.assertIsNotNone(owner_headers)
+        self.assertEqual(128, len(owner_headers))
+        cases = (
+            (count_headers, 200, 128, None),
+            (count_headers + [(b"x-last", b"1")], 502, None, None),
+            (byte_headers, 200, 5, 65536),
+            (byte_headers[:-1] + [(b"x3", b"1" * 16344)], 502, None, None),
+            (count_headers + dated, 200, 128, None),
+            (byte_headers + dated, 200, 5, 65536),
+            (owner_headers, 502, None, None),
+        )
+        for headers, status, count, total in cases:
+            with self.subTest(status=status, header_count=len(headers), total=total):
+                async def fake_http(_scope, _receive, send):
+                    await send({"type": "http.response.start", "status": 200,
+                                "headers": headers})
+                    await send({"type": "http.response.body", "body": b"native"})
+
+                with patch.object(self.front, "_http", fake_http):
+                    output = await self.request(method="GET", path=b"/issues",
+                                                query=b"", chunks=[b""])
+                self.assertEqual(status, output[0]["status"])
+                emitted = output[0]["headers"]
+                self.assertLessEqual(len(emitted), self.front.limits.header_count)
+                self.assertLessEqual(sum(len(name) + len(value) for name, value in emitted),
+                                     self.front.limits.header_total_bytes)
+                self.assertEqual(1, sum(name.lower() == b"date" for name, _ in emitted))
+                if status == 200:
+                    self.assertEqual(count, len(emitted))
+                    if total is not None:
+                        self.assertEqual(total, sum(len(name) + len(value)
+                                                    for name, value in emitted))
+                    self.assertEqual(b"native", output[1]["body"])
+                else:
+                    self.assertEqual(b"", output[1]["body"])
+
+    async def test_gateway_overflow_returns_empty_bounded_response(self):
+        async def gateway(_scope, _receive, send):
+            await send({
+                "type": "http.response.start", "status": 200,
+                "headers": [(f"x-gateway-{index}".encode(), b"1")
+                            for index in range(128)],
+            })
+            await send({"type": "http.response.body", "body": b"private gateway body"})
+
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            git_gateway=gateway,
+        )
+        output = await self.request(
+            front=front, method="GET",
+            path=b"/projects/ecookbook/git_host_connections", query=b"", chunks=[b""],
+        )
+        self.assertEqual(502, output[0]["status"])
+        self.assertEqual([(b"content-length", b"0"), (b"cache-control", b"no-store")],
+                         [(name, value) for name, value in output[0]["headers"]
+                          if name != b"date"])
+        self.assertEqual(1, sum(name == b"date" for name, _ in output[0]["headers"]))
+        self.assertEqual(b"", b"".join(message.get("body", b"") for message in output[1:]))
+
     async def test_duplicate_upstream_date_or_server_returns_bounded_error(self):
         for header in (b"date", b"server"):
             with self.subTest(header=header):
@@ -1147,6 +1242,19 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn((b"etag", b'W/"rails"'), fields)
             self.assertIn((b"x-frame-options", b"SAMEORIGIN"), fields)
             self.assertIn(b"Rails response", body)
+
+            self.backend.scripted_responses = [(
+                200,
+                [(f"x-test-{index}".encode(), b"1") for index in range(127)]
+                + [(b"content-length", b"0")],
+                [b""],
+            )]
+            status, fields, body = await wire(b"/issues")
+            self.assertEqual(502, status)
+            self.assertIn((b"content-length", b"0"), fields)
+            self.assertEqual(b"", body)
+            self.assertEqual(1, sum(name == b"date" for name, _ in fields))
+            self.assertFalse(any(name.startswith(b"x-test-") for name, _ in fields))
 
             _fixture, documents_front, approval = self.prepare_project_documents_index_xml_owner()
             current_front[0] = documents_front
