@@ -61,6 +61,57 @@ of the pinned 30-plugin set. Repeat the route, hook, write, denial, migration,
 and combined-plugin checks against each unchanged pinned plugin on isolated
 data before certifying compatibility.
 
+## Real Puma and Python front contract probe
+
+The SQLite/Ruby 3.3 CI job runs `tools/plugin_contract_bridge_probe.py` after
+the Rails suite. To run the same bounded check locally after generating an
+ignored `Gemfile.lock` and installing the pinned Python requirements:
+
+```sh
+python3 -m pip install -r requirements-python-front-controller.txt
+python3 tools/plugin_contract_bridge_probe.py
+```
+
+The probe creates a private disposable worktree and two independent SQLite
+copies after seeding the viewer's preference. It compares an authorized plugin
+route write, a read-only member's
+403 denial without a write, and a plugin hook's persisted change to a core
+issue creation through direct Puma and the Python front. A persistent SQLite
+`data_version` observer must remain unchanged across each denied request,
+including writes to tables outside the issue snapshot. It then requires a
+plugin-free Issue Status JSON request to receive Rails' private approval and
+one actual Python response promotion. The plugin-free boot must have no
+registered plugins and its fixture route must return 404. The same request with
+the fixture plugin loaded must return native Rails bytes with zero promotions.
+The final plugin-loaded Puma boot repeats core issue creation and verifies the
+persisted hook result through the Python front.
+A wrong owner token must fail the positive control; CI runs that real negative
+case as a separate check. All owned processes, sockets and databases are
+verified absent before a passing run. The probe caps response bodies at
+256 KiB and reserves 60 seconds of a five-minute budget for cleanup. It runs
+Rails, Git and cleanup commands in owned process groups, and fully redacts and
+scans private captured logs before deletion.
+
+If any cleanup stage fails, including a log scan whose scratch files are later
+removed, the probe fails with a fixed nonzero stage and writes a mode-0600
+residual record under
+`/dev/shm/redmine-plugin-bridge-residual-*.json`. It never publishes logs or
+the residual record. The record states whether scratch and owned processes
+remain. To recover locally, verify the record's UID and scratch
+path prefix, verify and stop its listed owned process groups, retry removal of
+the recorded Git worktree (or prune a stale registration), then remove only the
+verified scratch root. Confirm no owned process, socket, database or worktree
+registration remains before removing the record. Kernel-level I/O stalls can
+prevent both a hard cutoff and immediate physical deletion; such a run is a
+failure, not evidence of a clean probe. Remove the CI step to roll back this
+additional gate.
+
+This test uses the unchanged first-party fixture, SQLite and test-mode session
+and CSRF settings. Other database adapters retain their Rails matrix tests.
+It does not establish production readiness or compatibility of third-party
+plugins. Keep the private 30-plugin evidence and any third-party sources out of
+the Public repository.
+
 Maintainer rule for pinned callback guards: verify the exact plugin source and
 callback event conditions before installation and each guarded action. Keep the
 host wrapper's model lock order aligned with core write paths, and test

@@ -67,6 +67,25 @@ jobs:
         run: |
           bin/rails test
 
+      - name: Run first-party plugin bridge probe
+        if: matrix.db == 'sqlite3' && matrix.ruby.series == '3.3'
+        timeout-minutes: 20
+        env:
+          BUNDLE_PATH: ${{ github.workspace }}/vendor/bundle
+        run: |
+          python3 -m venv "$RUNNER_TEMP/redmine-plugin-bridge-venv"
+          "$RUNNER_TEMP/redmine-plugin-bridge-venv/bin/python" -m pip install --disable-pip-version-check -r requirements-python-front-controller.txt
+          "$RUNNER_TEMP/redmine-plugin-bridge-venv/bin/python" -m unittest python_tests.test_plugin_contract_bridge_probe
+          "$RUNNER_TEMP/redmine-plugin-bridge-venv/bin/python" tools/plugin_contract_bridge_probe.py
+          set +e
+          negative_output="$("$RUNNER_TEMP/redmine-plugin-bridge-venv/bin/python" tools/plugin_contract_bridge_probe.py --inject-wrong-token 2>&1)"
+          negative_status=$?
+          set -e
+          if [[ "$negative_status" -ne 2 || "$negative_output" != 'plugin-bridge: owner-positive-promotion' ]]; then
+            echo 'Plugin bridge wrong-token control failed' >&2
+            exit 1
+          fi
+
       - name: Run bazaar non ascii test
         env:
           LANG: en_US.ISO8859-1
