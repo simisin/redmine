@@ -9,15 +9,16 @@ require 'redmine/views/builders/xml'
 module Redmine
   module IssueCategoryDetailXmlOwnerGuard
     SOURCE_SHA256 = Redmine::IssueRelationDetailXmlOwnerGuard::SOURCE_SHA256.merge(
-      'app/controllers/issue_categories_controller.rb' => 'ef6318ec5059c6bca42f4cfffca0432757073cb3d8b1143681f2371da2deab21',
+      'app/controllers/issue_categories_controller.rb' => '89d001fab5ac7d5ca7ebbf303a5f2327eb0c17327b5e4ccc7cfe10197ec08a4c',
       'app/models/issue_category.rb' => '8f2c10d821655c9ec1cf6847ddd84d24db3d281a0d2d7b30e86166db30ecd54e',
       'app/views/issue_categories/show.api.rsb' => 'ae49b1e440e745a09aca51f47d92fff02adf6dadd3df40bef6dd86209a520b8b', # gitleaks:allow -- public source SHA-256
-      'lib/redmine/issue_relation_detail_xml_owner_guard.rb' => '211c8e9fb418567375a8dde494cde0fbecf37f38da88a8d569496322979a6b56',
+      'lib/redmine/issue_relation_detail_xml_owner_guard.rb' => 'd6b29ffd4c26dc90d0a56bf817069f9a60c123989798ae7b0a0752143290bbde',
       'tools/python_issue_category_detail_xml_route.py' => 'aed04105b2e562883c922e728332f43e0e2f37526116c402785bd69d9769d9bc'
     ).freeze
 
     EXPECTED_CALLBACKS = [
       ["around", "track_python_issue_category_detail_xml_sql", [["AbstractController::Callbacks::ActionFilter", ["track_python_issue_category_detail_xml_sql"], "only", ["show"]]], []],
+      ["around", "track_python_issue_categories_index_xml_sql", [["AbstractController::Callbacks::ActionFilter", ["track_python_issue_categories_index_xml_sql"], "only", ["index"]]], []],
       ["before", "guard_wiki_extensions_emoticon", [], []],
       ["around", "track_python_users_detail_sql", [], []],
       ["before", "guard_python_users_detail_builtins", [], []],

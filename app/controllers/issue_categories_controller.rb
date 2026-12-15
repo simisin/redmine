@@ -20,11 +20,13 @@
 require 'digest'
 require 'ipaddr'
 require 'redmine/issue_category_detail_xml_owner_guard'
+require 'redmine/issue_categories_index_xml_owner_guard'
 
 class IssueCategoriesController < ApplicationController
   self.model_object = IssueCategory
 
   menu_item :settings
+  prepend_around_action :track_python_issue_categories_index_xml_sql, :only => :index
   prepend_around_action :track_python_issue_category_detail_xml_sql, :only => :show
   before_action :find_model_object, :except => [:index, :new, :create]
   before_action :find_project_from_association, :except => [:index, :new, :create]
@@ -39,6 +41,7 @@ class IssueCategoriesController < ApplicationController
         return if python_issue_categories_preflight?
 
         @categories = @project.issue_categories.to_a
+        return if request.format.xml? && python_issue_categories_index_xml_preflight?
       end
     end
   end
@@ -126,6 +129,201 @@ class IssueCategoriesController < ApplicationController
   end
 
   private
+
+  def python_issue_categories_index_xml_candidate_request?
+    action_name == 'index' && request.get? && request.format.xml? &&
+      request.path.match?(%r{\A/projects/[1-9][0-9]{0,18}/issue_categories\.xml\z}) &&
+      !request.headers['X-Redmine-Python-Issue-Categories-Index-Xml-Preflight'].nil?
+  end
+
+  def track_python_issue_categories_index_xml_sql
+    return yield unless python_issue_categories_index_xml_candidate_request?
+
+    @python_issue_categories_index_xml_sql_wrote = false
+    @python_issue_categories_index_xml_session_before = request.session.to_hash.deep_dup
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      sql = payload[:sql].to_s.lstrip
+      readonly_select = /\ASELECT\b/i.match?(sql) && !/;|--|\/\*|\*\//.match?(sql)
+      @python_issue_categories_index_xml_sql_wrote = true unless readonly_select
+    end
+    begin
+      yield
+      if @python_issue_categories_index_xml_approved &&
+         (@python_issue_categories_index_xml_sql_wrote ||
+          request.session.to_hash != @python_issue_categories_index_xml_session_before)
+        response.headers.keys.grep(/\AX-Redmine-Python-Issue-Categories-Index-Xml-/i).each do |name|
+          response.headers.delete(name)
+        end
+      end
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+  end
+
+  def python_issue_categories_index_xml_digest(values)
+    encoded = "redmine.issue.categories.index.xml.approval.v1\0".b
+    encoded << [values.length].pack('n')
+    values.each do |value|
+      kind, raw = case value
+                  when nil then ['N', ''.b]
+                  when Integer
+                    return nil unless value.between?(-(2**63 - 1), 2**63 - 1)
+
+                    ['I', value.to_s.b]
+                  when String then ['S', value.encode(Encoding::UTF_8).b]
+                  else return nil
+                  end
+      encoded << kind << [raw.bytesize].pack('N') << raw
+    end
+    Digest::SHA256.hexdigest(encoded)
+  end
+
+  def python_issue_categories_index_xml_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_ISSUE_CATEGORIES_INDEX_XML_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Issue-Categories-Index-Xml-Preflight']
+    return false unless ENV['REDMINE_PYTHON_FRONT_ISSUE_CATEGORIES_INDEX_XML_OWNER'] == '1' &&
+                        token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker.is_a?(String) &&
+                        ActiveSupport::SecurityUtils.secure_compare(token, marker)
+    return false unless request.get? && request.format.xml? && request.query_string.empty? &&
+                        request.content_length.to_i.zero? &&
+                        request.headers['Accept-Encoding'] == 'identity' &&
+                        request.env.keys.grep(/\AHTTP_X_REDMINE_PYTHON_/).sort == %w[
+                          HTTP_X_REDMINE_PYTHON_ISSUE_CATEGORIES_INDEX_XML_PREFLIGHT
+                        ]
+
+    project_id = params[:project_id]
+    return false unless project_id.is_a?(String) &&
+                        project_id.match?(/\A[1-9][0-9]{0,18}\z/) &&
+                        request.path == "/projects/#{project_id}/issue_categories.xml" &&
+                        @project.instance_of?(Project) && @project.id.to_s == project_id
+
+    forbidden = %w[Authorization Proxy-Authorization Cookie X-Redmine-API-Key
+                   X-Redmine-Switch-User X-Auth-Request-User X-Remote-User
+                   Remote-User API-Key X-API-Key X-Auth-Token X-Access-Token
+                   Forwarded X-Real-IP X-Original-URL X-Rewrite-URL
+                   X-Redmine-Nometa If-Match If-None-Match If-Modified-Since
+                   If-Unmodified-Since If-Range Range]
+    return false if forbidden.any? {|name| request.env.key?("HTTP_#{name.upcase.tr('-', '_')}")}
+    return false unless request.env.keys.grep(/\AHTTP_X_FORWARDED_/).sort == %w[
+      HTTP_X_FORWARDED_FOR HTTP_X_FORWARDED_HOST HTTP_X_FORWARDED_PORT HTTP_X_FORWARDED_PROTO
+    ]
+
+    host = ENV['REDMINE_PYTHON_FRONT_ISSUE_CATEGORIES_INDEX_XML_PUBLIC_HOST'].to_s
+    return false unless host.match?(/\A[a-z0-9.-]+(?::[0-9]{1,5})?\z/i) &&
+                        request.get_header('HTTP_HOST') == host &&
+                        request.get_header('HTTP_X_FORWARDED_HOST') == host &&
+                        request.get_header('HTTP_X_FORWARDED_PROTO') == 'https' &&
+                        request.get_header('HTTP_X_FORWARDED_PORT') ==
+                          (host.split(':', 2)[1] || '443') && request.base_url == "https://#{host}"
+
+    peer = request.get_header('HTTP_X_FORWARDED_FOR').to_s
+    return false unless peer.bytesize.between?(3, 45) && !peer.match?(/[\s,]/) &&
+                        IPAddr.new(peer).to_s == peer
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek)
+
+      position = body.pos
+      begin
+        body.rewind
+        return false unless body.read(1).to_s.empty?
+      ensure
+        body.seek(position)
+      end
+    end
+
+    user = User.current
+    return false unless user.instance_of?(AnonymousUser) && user.persisted? &&
+                        user.status == Principal::STATUS_ANONYMOUS && !user.logged?
+
+    user_rows = User.unscoped.where(:type => 'AnonymousUser').limit(2).pluck(:id, :type, :status)
+    return false unless user_rows == [[user.id, 'AnonymousUser', Principal::STATUS_ANONYMOUS]]
+
+    role_rows = Role.unscoped.where(:builtin => Role::BUILTIN_ANONYMOUS).limit(2).to_a
+    return false unless role_rows.length == 1 && role_rows.first.id == user.builtin_role.id &&
+                        role_rows.first.has_permission?(:view_issues)
+
+    role = role_rows.first
+    permissions = role.read_attribute_before_type_cast(:permissions)
+    return false unless permissions.instance_of?(String) &&
+                        permissions.valid_encoding? && permissions.bytesize.between?(1, 8192)
+
+    project = @project
+    return false unless project.active? && project.is_public? && project.parent_id.nil? &&
+                        project.module_enabled?(:issue_tracking) &&
+                        user.allowed_to?(:view_issues, project) &&
+                        Setting.rest_api_enabled? && !Setting.login_required? &&
+                        python_issue_category_detail_xml_text?(project.name) &&
+                        @categories.instance_of?(Array) && @categories.length <= 256
+
+    names = []
+    @categories.each do |category|
+      return false unless category.instance_of?(IssueCategory) &&
+                          category.project_id == project.id &&
+                          category.id.instance_of?(Integer) &&
+                          category.id.between?(1, 2**63 - 1) &&
+                          category.assigned_to_id.nil? && category.assigned_to.nil? &&
+                          python_issue_category_detail_xml_text?(category.name)
+
+      associated = category.project
+      return false unless associated.instance_of?(Project) &&
+                          associated.id == project.id && associated.name == project.name &&
+                          associated.status == project.status &&
+                          associated.is_public? == project.is_public? &&
+                          associated.parent_id == project.parent_id
+
+      names << category.name
+    end
+    return false unless names.uniq.length == names.length &&
+                        ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i) &&
+                        ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero? &&
+                        Rails.application.config.session_store == ActionDispatch::Session::CookieStore &&
+                        Redmine::IssueCategoriesIndexXmlOwnerGuard.current?(self) &&
+                        @python_issue_categories_index_xml_sql_wrote == false &&
+                        request.session.to_hash == @python_issue_categories_index_xml_session_before
+
+    ids = [project.id, user.id, role.id]
+    return false unless ids.all? {|id| id.instance_of?(Integer) && id.between?(1, 2**63 - 1)}
+
+    module_rows = EnabledModule.unscoped.where(:project_id => project.id,
+                                               :name => 'issue_tracking').limit(2).pluck(:id, :name)
+    return false unless module_rows.length == 1 &&
+                        module_rows.first[0].instance_of?(Integer) &&
+                        module_rows.first[0].between?(1, 2**63 - 1) &&
+                        module_rows.first[1] == 'issue_tracking'
+
+    rest = Setting.unscoped.where(:name => 'rest_api_enabled').limit(2).pluck(:value)
+    login = Setting.unscoped.where(:name => 'login_required').limit(2).pluck(:value)
+    return false unless rest == ['1'] && login == ['0'] &&
+                        @python_issue_categories_index_xml_sql_wrote == false &&
+                        request.session.to_hash == @python_issue_categories_index_xml_session_before
+
+    values = ['redmine.issue.categories.index.xml.approval.v1',
+              project.id, project.name, project.status, project.is_public? ? 1 : 0,
+              project.parent_id, module_rows.first[0], module_rows.first[1],
+              user.id, user.type, user.status, role.id, role.builtin, permissions,
+              rest.first, login.first, @categories.length]
+    @categories.each do |category|
+      values.push(category.id, category.project_id, category.name, category.assigned_to_id)
+    end
+    digest = python_issue_categories_index_xml_digest(values)
+    return false unless digest
+
+    head :no_content,
+         'Cache-Control' => 'private, no-store',
+         'X-Redmine-Python-Issue-Categories-Index-Xml-Preflight' => 'approved',
+         'X-Redmine-Python-Issue-Categories-Index-Xml-Project-ID' => project.id.to_s,
+         'X-Redmine-Python-Issue-Categories-Index-Xml-Anonymous-ID' => user.id.to_s,
+         'X-Redmine-Python-Issue-Categories-Index-Xml-Digest' => digest
+    @python_issue_categories_index_xml_approved = true
+    true
+  rescue ArgumentError, EncodingError, TypeError, IOError, SystemCallError,
+         ActiveRecord::ActiveRecordError
+    false
+  end
 
   def python_issue_category_detail_xml_candidate_request?
     action_name == 'show' && request.get? && request.format.xml? &&
