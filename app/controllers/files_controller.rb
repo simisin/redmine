@@ -20,6 +20,7 @@
 require 'digest'
 require 'ipaddr'
 require 'redmine/views/builders/json'
+require 'redmine/project_files_index_xml_owner_guard'
 
 class FilesController < ApplicationController
   PYTHON_FILES_INDEX_FILES = {
@@ -48,6 +49,8 @@ class FilesController < ApplicationController
   menu_item :files
 
   prepend_around_action :track_python_files_index_sql, :only => :index
+  prepend_before_action :guard_python_project_files_index_xml_builtins, :only => :index
+  prepend_around_action :track_python_project_files_index_xml_sql, :only => :index
 
   before_action :find_project_by_project_id
   before_action :authorize
@@ -69,6 +72,7 @@ class FilesController < ApplicationController
     @containers += @project.versions.includes(:attachments).
                     references(:attachments).reorder(sort_clause).to_a.sort.reverse
     return if python_files_index_preflight?
+    return if python_project_files_index_xml_preflight?
 
     respond_to do |format|
       format.html {render :layout => !request.xhr?}
@@ -110,6 +114,318 @@ class FilesController < ApplicationController
   end
 
   private
+
+  def python_project_files_index_xml_candidate_request?
+    action_name == 'index' && request.get? && request.format.xml? &&
+      request.path.match?(%r{\A/projects/[1-9][0-9]{0,18}/files\.xml\z}) &&
+      !request.headers['X-Redmine-Python-Project-Files-Index-Xml-Preflight'].nil?
+  end
+
+  def guard_python_project_files_index_xml_builtins
+    return unless python_project_files_index_xml_candidate_request?
+
+    token = ENV['REDMINE_PYTHON_FRONT_PROJECT_FILES_INDEX_XML_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Project-Files-Index-Xml-Preflight']
+    return unless ENV['REDMINE_PYTHON_FRONT_PROJECT_FILES_INDEX_XML_OWNER'] == '1' &&
+                  token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker.is_a?(String) &&
+                  ActiveSupport::SecurityUtils.secure_compare(token, marker)
+
+    principals = Principal.unscoped.where(:type => 'AnonymousUser', :lastname => 'Anonymous').
+      limit(2).pluck(:id, :status)
+    roles = Role.unscoped.where(:builtin => Role::BUILTIN_ANONYMOUS).limit(2).pluck(:id)
+    if principals.length == 1 && principals.first.second == Principal::STATUS_ANONYMOUS &&
+       roles.length == 1 && [principals.first.first, roles.first].all? do |id|
+         id.instance_of?(Integer) && id.between?(1, 2**63 - 1)
+       end
+      @python_project_files_index_xml_builtins = [principals.first.first, roles.first]
+    else
+      head :no_content, 'Cache-Control' => 'private, no-store'
+    end
+  end
+
+  def track_python_project_files_index_xml_sql
+    return yield unless python_project_files_index_xml_candidate_request?
+
+    @python_project_files_index_xml_sql_wrote = false
+    @python_project_files_index_xml_session_before = request.session.to_hash.deep_dup
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      sql = payload[:sql].to_s.lstrip
+      readonly_schema = %w[users roles settings projects enabled_modules versions
+                           attachments members].any? do |table|
+        sql == %(PRAGMA table_xinfo("#{table}"))
+      end
+      readonly_select = /\ASELECT\b/i.match?(sql) && !/;|--|\/\*|\*\//.match?(sql)
+      @python_project_files_index_xml_sql_wrote = true unless readonly_select || readonly_schema
+    end
+    begin
+      yield
+      if @python_project_files_index_xml_approved &&
+         (@python_project_files_index_xml_sql_wrote ||
+          request.session.to_hash != @python_project_files_index_xml_session_before)
+        response.headers.keys.grep(/\AX-Redmine-Python-Project-Files-Index-Xml-/i).each do |name|
+          response.headers.delete(name)
+        end
+      end
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+  end
+
+  def python_project_files_index_xml_digest(values)
+    encoded = "redmine.files.index.xml.approval.v1\0".b + [values.length].pack('n')
+    values.each do |value|
+      kind, raw = case value
+                  when nil then ['N', ''.b]
+                  when Integer
+                    return nil if value.negative?
+
+                    ['I', value.to_s.b]
+                  when String then ['S', value.encode(Encoding::UTF_8).b]
+                  else return nil
+                  end
+      encoded << kind << [raw.bytesize].pack('N') << raw
+    end
+    Digest::SHA256.hexdigest(encoded)
+  end
+
+  def python_project_files_index_xml_text?(value, limit, required: false)
+    return !required if value.nil?
+    return false unless value.instance_of?(String) && value.valid_encoding? &&
+                        value.bytesize <= limit && (!required || !value.empty?)
+
+    value.each_codepoint.all? do |point|
+      [9, 10, 13].include?(point) ||
+        (point.between?(32, 0xd7ff) && !point.between?(0x80, 0x9f)) ||
+        point.between?(0xe000, 0xfffd) || point.between?(0x10000, 0x10ffff)
+    end
+  end
+
+  def python_project_files_index_xml_session_restorable?
+    baseline = @python_project_files_index_xml_session_before
+    current = request.session.to_hash
+    key = sort_name
+    baseline.instance_of?(Hash) && key == 'files_index_sort' &&
+      !baseline.key?(key) && !baseline.key?(key.to_sym) &&
+      current.except(key, key.to_sym) == baseline
+  end
+
+  def python_project_files_index_xml_restore_session
+    return false unless python_project_files_index_xml_session_restorable?
+
+    request.session.delete(sort_name)
+    request.session.to_hash == @python_project_files_index_xml_session_before
+  end
+
+  def python_project_files_index_xml_preflight?
+    return false unless python_project_files_index_xml_candidate_request? &&
+                        @python_project_files_index_xml_builtins.is_a?(Array) &&
+                        @python_project_files_index_xml_builtins.length == 2
+
+    token = ENV['REDMINE_PYTHON_FRONT_PROJECT_FILES_INDEX_XML_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Project-Files-Index-Xml-Preflight']
+    return false unless ENV['REDMINE_PYTHON_FRONT_PROJECT_FILES_INDEX_XML_OWNER'] == '1' &&
+                        token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker.is_a?(String) &&
+                        ActiveSupport::SecurityUtils.secure_compare(token, marker) &&
+                        ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i) &&
+                        ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero? &&
+                        Setting.rest_api_enabled? && !Setting.login_required? &&
+                        Setting.user_format == :firstname_lastname &&
+                        Rails.application.config.session_store == ActionDispatch::Session::CookieStore
+
+    project_id = params[:project_id]
+    return false unless project_id.is_a?(String) &&
+                        project_id.match?(/\A[1-9][0-9]{0,18}\z/) &&
+                        request.path == "/projects/#{project_id}/files.xml" &&
+                        request.query_string.empty? && request.content_length.to_i.zero? &&
+                        request.headers['Accept-Encoding'] == 'identity' &&
+                        request.env.keys.grep(/\AHTTP_X_REDMINE_PYTHON_/).sort == %w[
+                          HTTP_X_REDMINE_PYTHON_PROJECT_FILES_INDEX_XML_PREFLIGHT
+                        ]
+
+    forbidden = %w[Authorization Proxy-Authorization Cookie X-Redmine-API-Key
+                   X-Redmine-Switch-User X-Auth-Request-User X-Remote-User Remote-User
+                   Forwarded X-Real-IP X-Original-URL X-Rewrite-URL X-Redmine-Nometa
+                   If-Match If-None-Match If-Modified-Since If-Unmodified-Since
+                   If-Range Range]
+    return false if forbidden.any? do |name|
+      request.env.key?("HTTP_#{name.upcase.tr('-', '_')}")
+    end
+    return false unless request.env.keys.grep(/\AHTTP_X_FORWARDED_/).sort == %w[
+      HTTP_X_FORWARDED_FOR HTTP_X_FORWARDED_HOST HTTP_X_FORWARDED_PORT HTTP_X_FORWARDED_PROTO
+    ]
+
+    host = ENV['REDMINE_PYTHON_FRONT_PROJECT_FILES_INDEX_XML_PUBLIC_HOST'].to_s
+    return false unless host.match?(/\A[a-z0-9.-]+(?::[0-9]{1,5})?\z/i) &&
+                        request.get_header('HTTP_HOST') == host &&
+                        request.get_header('HTTP_X_FORWARDED_HOST') == host &&
+                        request.get_header('HTTP_X_FORWARDED_PROTO') == 'https' &&
+                        request.get_header('HTTP_X_FORWARDED_PORT') ==
+                          (host.split(':', 2)[1] || '443')
+
+    peer = request.get_header('HTTP_X_FORWARDED_FOR').to_s
+    return false unless peer.bytesize.between?(3, 45) && !peer.match?(/[\s,]/) &&
+                        IPAddr.new(peer).to_s == peer
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek)
+
+      position = body.pos
+      begin
+        body.rewind
+        has_body = !body.read(1).to_s.empty?
+      ensure
+        body.seek(position)
+      end
+      return false if has_body
+    end
+
+    user = User.current
+    return false unless user.instance_of?(AnonymousUser) &&
+                        user.id == @python_project_files_index_xml_builtins[0] &&
+                        user.status == Principal::STATUS_ANONYMOUS && !user.logged? &&
+                        !user.admin? && user.oauth_scope.nil? && user.lastname == 'Anonymous'
+
+    role = user.builtin_role
+    return false unless role.instance_of?(Role) &&
+                        role.id == @python_project_files_index_xml_builtins[1] &&
+                        role.builtin == Role::BUILTIN_ANONYMOUS &&
+                        role.allowed_to?(:view_files) && user.allowed_to?(:view_files, @project) &&
+                        Role.unscoped.where(:builtin => Role::BUILTIN_ANONYMOUS).
+                          limit(2).pluck(:id) == [role.id]
+
+    groups = Principal.unscoped.where(:type => 'GroupAnonymous').limit(2).pluck(:id)
+    return false if groups.length > 1 || Member.where(:user_id => [user.id, groups.first || 0]).exists?
+
+    project = @project
+    return false unless project.instance_of?(Project) && project.id.to_s == project_id &&
+                        project.active? && project.is_public? && project.parent_id.nil? &&
+                        project.visible?(user) && project.module_enabled?(:files) &&
+                        !Version.unscoped.where(:project_id => project.id).exists?
+
+    modules = EnabledModule.unscoped.where(:project_id => project.id, :name => 'files').
+      limit(2).pluck(:id)
+    return false unless modules.length == 1 && python_files_index_id?(modules.first) &&
+                        sort_name == 'files_index_sort' &&
+                        @sort_criteria.instance_of?(Redmine::SortCriteria) &&
+                        @sort_criteria.to_a == [['filename', 'asc']] &&
+                        @containers.instance_of?(Array) && @containers.length == 1 &&
+                        @containers.first.instance_of?(Project) &&
+                        @containers.first.id == project.id
+
+    attachments = @containers.first.attachments.to_a
+    # Exact class identity is part of the approval boundary.
+    # rubocop:disable Style/PredicateWithKind
+    return false unless attachments.length <= 25 &&
+                        attachments.all? {|item| item.instance_of?(Attachment)} &&
+                        python_files_index_raw_metadata?(project, user, modules.first, attachments)
+    # rubocop:enable Style/PredicateWithKind
+
+    ids = attachments.map(&:id)
+    selected = Attachment.unscoped.where(:container_type => 'Project', :container_id => project.id).
+      order(Arel.sql('filename COLLATE BINARY ASC, id ASC')).limit(26).pluck(:id)
+    return false unless ids == selected && ids.uniq == ids
+
+    settings = python_files_index_settings
+    origin = request.base_url
+    return false unless settings && host.bytesize <= 256 &&
+                        origin == "https://#{host}" &&
+                        request.get_header('HTTP_HOST') == host &&
+                        python_project_files_index_xml_session_restorable? &&
+                        @python_project_files_index_xml_sql_wrote == false &&
+                        !Redmine::SudoMode.was_used? &&
+                        Redmine::PluginLoader.directories.empty? &&
+                        Redmine::Plugin.registered_plugins.empty? &&
+                        python_files_index_builtin_hooks? &&
+                        python_files_index_builtins? &&
+                        python_files_index_after_actions? &&
+                        python_files_index_around_actions?
+
+    guard = Redmine::ProjectFilesIndexXmlOwnerGuard
+    method = guard.method(:current?)
+    return false unless method.owner == guard.singleton_class &&
+                        method.source_location&.first ==
+                          Rails.root.join('lib/redmine/project_files_index_xml_owner_guard.rb').to_s &&
+                        guard.current?(self)
+
+    raw_permissions = role.read_attribute_before_type_cast(:permissions)
+    raw_settings = role.read_attribute_before_type_cast(:settings)
+    issue_visibility = role.read_attribute_before_type_cast(:issues_visibility)
+    time_visibility = role.read_attribute_before_type_cast(:time_entries_visibility)
+    return false unless python_project_files_index_xml_text?(raw_permissions, 16384, required: true) &&
+                        python_project_files_index_xml_text?(raw_settings, 16384) &&
+                        [issue_visibility, time_visibility].all? do |value|
+                          python_project_files_index_xml_text?(value, 32)
+                        end
+
+    values = ['redmine.files.index.xml.approval.v1', user.id, 0, 'Anonymous', role.id,
+              raw_permissions, raw_settings, issue_visibility, time_visibility,
+              *settings, project.id, 1, 1, modules.first, origin, attachments.length]
+    names = []
+    estimated_bytes = 64
+    attachments.each do |attachment|
+      return false unless python_files_index_id?(attachment.id) &&
+                          attachment.container_type == 'Project' &&
+                          attachment.container_id == project.id &&
+                          python_project_files_index_xml_text?(attachment.filename, 128, required: true) &&
+                          attachment.filename.match?(/\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.zip\z/) &&
+                          attachment.filesize.instance_of?(Integer) &&
+                          attachment.filesize.between?(0, 2**63 - 1) &&
+                          %w[application/octet-stream application/zip].include?(attachment.content_type) &&
+                          python_project_files_index_xml_text?(attachment.description, 4096) &&
+                          attachment.digest.instance_of?(String) &&
+                          attachment.digest.match?(/\A(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64})\z/) &&
+                          attachment.downloads.instance_of?(Integer) &&
+                          attachment.downloads.between?(0, 2**63 - 1) &&
+                          !attachment.thumbnailable?
+
+      author = attachment.author
+      return false unless author.instance_of?(User) && author.active? &&
+                          python_files_index_id?(author.id) &&
+                          python_project_files_index_xml_text?(author.firstname, 4096, required: true) &&
+                          python_project_files_index_xml_text?(author.lastname, 4096, required: true) &&
+                          author.name == "#{author.firstname} #{author.lastname}"
+
+      created = attachment.created_on
+      return false unless created.is_a?(Time) && created.utc_offset.zero? && created.nsec.zero?
+
+      content_url = download_named_attachment_url(attachment, attachment.filename)
+      return false unless content_url ==
+                          "#{origin}/attachments/download/#{attachment.id}/#{attachment.filename}"
+
+      names << attachment.filename
+      values.push(attachment.id, attachment.filename, attachment.filesize,
+                  attachment.content_type, attachment.description, content_url,
+                  author.id, author.name, created.utc.iso8601,
+                  attachment.digest, attachment.downloads)
+      estimated_bytes += 300 + attachment.filename.bytesize +
+                         attachment.description.to_s.bytesize + content_url.bytesize +
+                         author.name.bytesize
+      return false if estimated_bytes > 60 * 1024
+    end
+    return false unless names == names.uniq.sort &&
+                        @python_project_files_index_xml_sql_wrote == false &&
+                        python_project_files_index_xml_session_restorable? &&
+                        !Redmine::SudoMode.was_used?
+
+    digest = python_project_files_index_xml_digest(values)
+    return false unless digest && python_project_files_index_xml_restore_session
+
+    @python_project_files_index_xml_approved = true
+    head :no_content,
+         'Cache-Control' => 'private, no-store',
+         'X-Redmine-Python-Project-Files-Index-Xml-Preflight' => 'approved',
+         'X-Redmine-Python-Project-Files-Index-Xml-Project-ID' => project.id.to_s,
+         'X-Redmine-Python-Project-Files-Index-Xml-Anonymous-ID' => user.id.to_s,
+         'X-Redmine-Python-Project-Files-Index-Xml-Role-ID' => role.id.to_s,
+         'X-Redmine-Python-Project-Files-Index-Xml-Digest' => digest
+    true
+  rescue ArgumentError, EncodingError, TypeError, IOError, SystemCallError,
+         ActiveRecord::ActiveRecordError, NameError
+    false
+  end
 
   def python_files_index_candidate_request?
     token = ENV['REDMINE_PYTHON_FRONT_FILES_INDEX_CERTIFY_TOKEN']
@@ -257,7 +573,8 @@ class FilesController < ApplicationController
   end
 
   def python_files_index_around_actions?
-    expected = [:track_python_files_index_sql, :track_python_users_detail_sql,
+    expected = [:track_python_project_files_index_xml_sql, :track_python_files_index_sql,
+                :track_python_users_detail_sql,
                 :track_python_empty_search_sql, :track_python_queries_index_sql, :sudo_mode]
     callbacks = self.class._process_action_callbacks.select {|callback| callback.kind == :around}
     was_used = Redmine::SudoMode.method(:was_used?)
