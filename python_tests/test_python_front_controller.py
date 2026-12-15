@@ -2,6 +2,7 @@
 """Exercise the opt-in front controller against a real private Unix backend."""
 
 import ast
+from collections import Counter
 import asyncio
 import hashlib
 import json
@@ -281,7 +282,7 @@ from python_front_controller import (
     TRACKER_JSON_DIGEST_HEADER,
     ProxyLimits,
     ProxyUpstreamError,
-    PythonFrontController,
+    PythonFrontController as _PythonFrontController,
     FALLBACK_DATE_FIELD_BYTES,
     main as front_main,
     valid_public_host,
@@ -415,6 +416,16 @@ from python_trackers_route import (
     CORE_FIELDS, _approval_digest as tracker_json_digest,
     tracker_approved_json, trackers_json, trackers_json_with_oracle,
 )
+class PythonFrontController(_PythonFrontController):
+    """Keep legacy owner fixtures explicit while production defaults to Rails."""
+
+    def __init__(self, **kwargs):
+        self._test_admitted = True
+        self._test_init_kwargs = kwargs.copy()
+        super().__init__(**kwargs)
+
+    def _owner_admitted(self):
+        return self._test_admitted
 
 
 class Backend:
@@ -2564,6 +2575,239 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             issue_status_owner_token=token,
         )
         return database_path, original_body, token, front
+
+    async def test_default_owner_admission_keeps_json_and_xml_on_one_rails_request(self):
+        self.assertFalse(_PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+        )._owner_admitted())
+        _, _, _, json_front = self.prepare_issue_status_owner()
+        _, xml_front, _ = self.prepare_issue_status_xml_owner()
+        for fixture, path in (
+            (json_front, b"/issue_statuses.json"),
+            (xml_front, b"/issue_statuses.xml"),
+        ):
+            front = _PythonFrontController(**fixture._test_init_kwargs)
+            self.assertIs(type(front), _PythonFrontController)
+            self.assertNotIn("_test_admitted", vars(front))
+            self.backend.requests.clear()
+            self.backend.scripted_responses = []
+            self.backend.response_status = 200
+            self.backend.response_headers = [
+                (b"content-type", b"application/xml"),
+                (b"etag", b'W/"native"'),
+                (b"cache-control", b"private"),
+            ]
+            self.backend.response_chunks = [b"<native/>"]
+            counters = {name: value for name, value in vars(front).items()
+                        if name.endswith("_owned_responses")}
+            output = await self.request(
+                front=front, method="GET", path=path, query=b"", chunks=[b""],
+                headers=[(b"host", b"redmine.example.test"),
+                         (b"accept-encoding", b"identity")],
+            )
+            self.assertEqual(200, output[0]["status"])
+            self.assertEqual(b"<native/>", output[1]["body"])
+            native_headers = dict(output[0]["headers"])
+            for name, value in self.backend.response_headers:
+                self.assertEqual(value, native_headers.get(name))
+            self.assertEqual(1, len(self.backend.requests))
+            self.assertFalse(any(
+                name.startswith(b"x-redmine-python-")
+                for name, _ in self.backend.requests[0]["headers"]
+            ))
+            self.assertEqual(counters, {name: value for name, value in vars(front).items()
+                                        if name.endswith("_owned_responses")})
+
+    async def test_default_admission_keeps_adjacent_owner_families_on_ruby(self):
+        cases = (
+            (self.prepare_projects_xml_owner()[1], b"/projects.xml"),
+            (self.prepare_enumeration_xml_owners()[1],
+             b"/enumerations/document_categories.xml"),
+            (self.prepare_project_owner()[3], b"/projects/1.json"),
+            (self.prepare_membership_detail_owner()[2], b"/memberships/2.json"),
+            (self.prepare_issue_index_owner()[2], b"/issues.json"),
+        )
+        for fixture, path in cases:
+            with self.subTest(path=path):
+                front = _PythonFrontController(**fixture._test_init_kwargs)
+                self.assertIs(type(front), _PythonFrontController)
+                self.assertNotIn("_test_admitted", vars(front))
+                self.backend.requests.clear()
+                self.backend.scripted_responses = []
+                self.backend.response_status = 200
+                self.backend.response_headers = [
+                    (b"content-type", b"application/json"),
+                    (b"etag", b'W/"native"'),
+                    (b"cache-control", b"private"),
+                ]
+                self.backend.response_chunks = [b"native"]
+                counters = {name: value for name, value in vars(front).items()
+                            if name.endswith("_owned_responses")}
+                output = await self.request(
+                    front=front, method="GET", path=path, query=b"", chunks=[b""],
+                    headers=[(b"host", b"redmine.example.test"),
+                             (b"accept-encoding", b"identity")],
+                )
+                self.assertEqual(200, output[0]["status"])
+                self.assertEqual(b"native", output[1]["body"])
+                native_headers = dict(output[0]["headers"])
+                for name, value in self.backend.response_headers:
+                    self.assertEqual(value, native_headers.get(name))
+                self.assertEqual(1, len(self.backend.requests))
+                self.assertFalse(any(
+                    name.startswith(b"x-redmine-python-")
+                    for name, _ in self.backend.requests[0]["headers"]
+                ))
+                self.assertEqual(counters, {name: value for name, value in vars(front).items()
+                                            if name.endswith("_owned_responses")})
+
+    def test_default_admission_closes_every_owner_candidate(self):
+        source = ast.parse((ROOT / "tools/python_front_controller.py").read_text())
+        front = next(node for node in source.body if isinstance(node, ast.ClassDef)
+                     and node.name == "PythonFrontController")
+        http = next(node for node in front.body if isinstance(node, ast.AsyncFunctionDef)
+                    and node.name == "_http")
+        gate = next(node for node in ast.walk(http) if isinstance(node, ast.If)
+                    and ast.unparse(node.test) == "not self._owner_admitted()")
+
+        def assigned_names(statements):
+            return {
+                name.id
+                for statement in statements
+                for node in ast.walk(statement)
+                if isinstance(node, (ast.Assign, ast.AnnAssign))
+                for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+                for name in ast.walk(target)
+                if isinstance(name, ast.Name)
+            }
+
+        candidates = {
+            name for name in assigned_names([http])
+            if name.endswith("_candidate") and name != "skip_candidate"
+        }
+        candidates.add("owner_route")
+        self.assertEqual(candidates, assigned_names(gate.body))
+
+    def _assert_private_marker_send_site_inventory(self, source_text):
+        source = ast.parse(source_text)
+        front = next(node for node in source.body if isinstance(node, ast.ClassDef)
+                     and node.name == "PythonFrontController")
+        dedicated = {
+            "_issue_status_xml_reply", "_tracker_xml_reply", "_roles_xml_reply",
+            "_queries_xml_reply", "_projects_xml_reply", "_project_detail_xml_reply",
+            "_news_detail_xml_reply", "_project_news_index_xml_reply",
+            "_news_global_index_xml_reply", "_project_versions_index_xml_reply",
+            "_project_files_index_xml_reply", "_project_documents_index_xml_reply",
+            "_document_detail_xml_reply", "_version_detail_xml_reply",
+            "_issue_relation_detail_xml_reply", "_issue_category_detail_xml_reply",
+            "_issue_categories_index_xml_reply", "_wiki_index_xml_reply",
+            "_role_detail_xml_reply", "_issue_priorities_xml_reply",
+            "_enumeration_xml_reply", "_issue_status_json_reply", "_tracker_json_reply",
+            "_issue_priorities_json_reply", "_time_entry_activities_json_reply",
+            "_document_categories_json_reply",
+        }
+        expected_requests = Counter({(name, "headers"): 1 for name in dedicated})
+        expected_requests[("_enumeration_xml_reply", "headers")] = 0
+        expected_requests[("_enumeration_xml_reply", "request_headers")] = 1
+        expected_requests[("_http", "request_headers")] = 4
+        expected_requests[("_http", "forwarded")] = 1
+        expected_sends = Counter({name: 1 for name in dedicated}) + Counter({"_http": 5})
+        actual_requests = Counter()
+        sends = Counter()
+        for method in front.body:
+            if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for node in ast.walk(method):
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                    continue
+                owner = ast.unparse(node.func.value)
+                if owner == "httpx" and node.func.attr == "Request":
+                    header = [ast.unparse(item.value) for item in node.keywords
+                              if item.arg == "headers"]
+                    self.assertEqual(1, len(header))
+                    actual_requests[(method.name, header[0])] += 1
+                if (owner, node.func.attr) == ("client", "send"):
+                    sends[method.name] += 1
+        self.assertEqual(+expected_requests, actual_requests)
+        self.assertEqual(expected_sends, sends)
+
+        imports = []
+        request_calls = 0
+        send_calls = 0
+        websocket_sends = 0
+        constructors = Counter()
+        client_passes = Counter()
+        direct_verbs = {"get", "post", "put", "patch", "delete", "head",
+                        "options", "request", "stream"}
+        for node in ast.walk(source):
+            if isinstance(node, ast.Import):
+                imports.extend((alias.name, alias.asname) for alias in node.names
+                               if alias.name == "httpx" or alias.name.startswith("httpx."))
+            elif isinstance(node, ast.ImportFrom) and node.module and (
+                    node.module == "httpx" or node.module.startswith("httpx.")):
+                self.fail("HTTPX imports must use only unaliased import httpx")
+            elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                value = node.value
+                self.assertFalse(isinstance(value, ast.Name) and value.id == "client",
+                                 "HTTPX client alias requires review")
+                if isinstance(value, ast.Attribute):
+                    self.assertNotIn(ast.unparse(value),
+                                     {"httpx.Request", "httpx.AsyncClient",
+                                      "httpx.AsyncHTTPTransport"})
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name) and node.func.id == "getattr" and node.args:
+                self.assertFalse(isinstance(node.args[0], ast.Name) and
+                                 node.args[0].id in {"httpx", "client"},
+                                 "dynamic HTTPX access requires review")
+            if any(isinstance(arg, ast.Name) and arg.id == "client" for arg in node.args):
+                client_passes[ast.unparse(node.func)] += 1
+            if any(item.arg == "client" and isinstance(item.value, ast.Name) and
+                   item.value.id == "client" for item in node.keywords):
+                self.fail("new HTTPX client keyword pass requires review")
+            if not isinstance(node.func, ast.Attribute):
+                continue
+            owner = ast.unparse(node.func.value)
+            attribute = node.func.attr
+            if owner == "httpx":
+                self.assertNotIn(attribute, direct_verbs | {"send", "Client"})
+                if attribute == "Request":
+                    request_calls += 1
+                if attribute in {"AsyncClient", "AsyncHTTPTransport"}:
+                    constructors[attribute] += 1
+            if (owner, attribute) == ("client", "send"):
+                send_calls += 1
+            elif (owner, attribute) == ("upstream", "send"):
+                websocket_sends += 1
+            elif attribute in {"send", "request", "stream"}:
+                self.fail("unreviewed HTTP send syntax")
+            if owner == "client":
+                self.assertNotIn(attribute, direct_verbs)
+        self.assertEqual([("httpx", None)], imports)
+        self.assertEqual(31, request_calls)
+        self.assertEqual(31, send_calls)
+        self.assertEqual(2, websocket_sends)
+        self.assertEqual(Counter({"AsyncClient": 1, "AsyncHTTPTransport": 1}),
+                         constructors)
+        self.assertEqual(Counter({"isinstance": 1}) +
+                         Counter({"self." + name: 1 for name in dedicated}), client_passes)
+
+    def test_private_marker_send_sites_match_reviewed_inventory(self):
+        self._assert_private_marker_send_site_inventory(
+            (ROOT / "tools/python_front_controller.py").read_text())
+
+    def test_private_marker_inventory_rejects_new_sender_syntax(self):
+        source = (ROOT / "tools/python_front_controller.py").read_text()
+        mutations = (
+            "\ndef bypass(client):\n    return client.get('http://example.invalid')\n",
+            "\ndef bypass(client):\n    return client.send(None)\n",
+            "\nfrom httpx import Request\n",
+            "\ndef bypass(client):\n    wire = client\n    return wire.get('http://example.invalid')\n",
+        )
+        for mutation in mutations:
+            with self.subTest(mutation=mutation.splitlines()[1]):
+                with self.assertRaises(AssertionError):
+                    self._assert_private_marker_send_site_inventory(source + mutation)
 
     @staticmethod
     def issue_status_approval_headers():

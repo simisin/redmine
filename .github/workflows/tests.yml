@@ -76,6 +76,11 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/redmine-plugin-bridge-venv"
           "$RUNNER_TEMP/redmine-plugin-bridge-venv/bin/python" -m pip install --disable-pip-version-check -r requirements-python-front-controller.txt
           "$RUNNER_TEMP/redmine-plugin-bridge-venv/bin/python" -m unittest python_tests.test_plugin_contract_bridge_probe
+          "$RUNNER_TEMP/redmine-plugin-bridge-venv/bin/python" -m unittest \
+            python_tests.test_python_front_controller.PythonFrontControllerTest.test_default_owner_admission_keeps_json_and_xml_on_one_rails_request \
+            python_tests.test_python_front_controller.PythonFrontControllerTest.test_default_admission_keeps_adjacent_owner_families_on_ruby \
+            python_tests.test_python_front_controller.PythonFrontControllerTest.test_default_admission_closes_every_owner_candidate \
+            python_tests.test_python_front_controller.PythonFrontControllerTest.test_private_marker_send_sites_match_reviewed_inventory
           "$RUNNER_TEMP/redmine-plugin-bridge-venv/bin/python" tools/plugin_contract_bridge_probe.py
           set +e
           negative_output="$("$RUNNER_TEMP/redmine-plugin-bridge-venv/bin/python" tools/plugin_contract_bridge_probe.py --inject-wrong-token 2>&1)"

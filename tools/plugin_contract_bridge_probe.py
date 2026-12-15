@@ -20,6 +20,7 @@ import time
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from unittest import mock
 from urllib.parse import urlsplit
 
 import httpx
@@ -50,6 +51,7 @@ MASK_BYTE = b"X"
 PROBE_LIMITS = ProxyLimits(request_bytes=64 * 1024,
                            response_bytes=MAX_RESPONSE_BYTES,
                            request_seconds=20, response_seconds=20)
+REAL_ASYNC_HTTP_TRANSPORT = httpx.AsyncHTTPTransport
 
 
 class ProbeError(RuntimeError):
@@ -62,6 +64,56 @@ class OwnerResult:
     body: bytes
     headers: tuple[tuple[bytes, bytes], ...]
     promotions: int
+
+
+@dataclass(frozen=True)
+class OwnerRequestSpec:
+    method: str = "GET"
+    path: str = OWNER_PATH
+    scheme: str = "https"
+    host: bytes = HOST.encode()
+    accept_encoding: bytes = b"identity"
+    body: bytes = b""
+    peer: tuple[str, int] = ("203.0.113.9", 1234)
+
+    def scope(self) -> dict:
+        return {
+            "type": "http", "scheme": self.scheme, "root_path": "",
+            "method": self.method, "raw_path": self.path.encode(),
+            "path": self.path, "query_string": b"",
+            "headers": [(b"host", self.host),
+                        (b"accept-encoding", self.accept_encoding)],
+            "client": self.peer,
+        }
+
+
+OWNER_REQUEST = OwnerRequestSpec()
+
+
+class _ObservedUdsTransport(httpx.AsyncBaseTransport):
+    """Record actual front-to-Puma sends without changing their responses."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport, observed: list[tuple]):
+        self.inner = inner
+        self.observed = observed
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        names = tuple(name.lower() for name, _ in request.headers.raw)
+        self.observed.append((
+            request.method, request.url.raw_path, names,
+            ISSUE_STATUS_JSON_PREFLIGHT_HEADER in names,
+        ))
+        return await self.inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self.inner.aclose()
+
+
+class _TestOnlyOwnerFront(PythonFrontController):
+    """Retain the old private owner protocol only inside this probe."""
+
+    def _owner_admitted(self) -> bool:
+        return True
 
 
 def require(condition: bool, stage: str) -> None:
@@ -272,7 +324,7 @@ def _backup(source: Path, target: Path, deadline: float | None = None) -> None:
 
 def require_positive_owner_control(native: httpx.Response, private: httpx.Response,
                                    front: OwnerResult) -> None:
-    """A plugin-free control must prove that the exact request was promoted."""
+    """The test-only owner protocol must promote an exact private approval."""
     raw = [(name.lower(), value) for name, value in private.headers.raw]
     private_headers = [(name, value) for name, value in raw
                        if name.startswith(ISSUE_STATUS_JSON_PREFIX)]
@@ -293,7 +345,7 @@ def require_positive_owner_control(native: httpx.Response, private: httpx.Respon
     ) is not None, "owner-private-shape")
     require(front.status == 200 and front.body == native.content and front.promotions == 1,
             "owner-positive-promotion")
-    require(not any(name.lower().startswith(ISSUE_STATUS_JSON_PREFIX)
+    require(not any(name.lower().startswith(b"x-redmine-python-")
                     for name, _ in front.headers), "owner-private-leak")
 
 
@@ -303,7 +355,7 @@ def require_loaded_fallback(native: httpx.Response, private: httpx.Response,
             "loaded-status")
     require(native.content == private.content == front.body and bool(front.body),
             "loaded-native-bytes")
-    require(not any(name.lower().startswith(ISSUE_STATUS_JSON_PREFIX)
+    require(not any(name.lower().startswith(b"x-redmine-python-")
                     for name, _ in private.headers.raw), "loaded-private-marker")
     require(front.promotions == 0, "loaded-promotion")
 
@@ -777,20 +829,21 @@ async def differential(direct_socket: Path, front_socket: Path,
                               before_versions, after_versions)
 
 
-def _owner_app(socket: Path, database: Path, token: bytes) -> PythonFrontController:
-    return PythonFrontController(puma_socket=socket, public_host=HOST,
-                                 issue_status_database=database,
-                                 issue_status_owner_mode=True,
-                                 issue_status_owner_token=token,
-                                 limits=PROBE_LIMITS)
+def _owner_app(socket: Path, database: Path, token: bytes,
+               *, test_only: bool = True) -> PythonFrontController:
+    front_type = _TestOnlyOwnerFront if test_only else PythonFrontController
+    return front_type(puma_socket=socket, public_host=HOST,
+                      issue_status_database=database,
+                      issue_status_owner_mode=True,
+                      issue_status_owner_token=token,
+                      limits=PROBE_LIMITS)
 
 
 async def _owner_front(app: PythonFrontController,
-                       deadline: float | None = None) -> OwnerResult:
-    scope = {"type": "http", "scheme": "https", "root_path": "", "method": "GET",
-             "raw_path": OWNER_PATH.encode(), "path": OWNER_PATH, "query_string": b"",
-             "headers": [(b"host", HOST.encode()), (b"accept-encoding", b"identity")],
-             "client": ("203.0.113.9", 1234)}
+                       deadline: float | None = None,
+                       observed: list[tuple] | None = None,
+                       spec: OwnerRequestSpec = OWNER_REQUEST) -> OwnerResult:
+    scope = spec.scope()
     start: dict | None = None
     body = bytearray()
     events = 0
@@ -818,8 +871,15 @@ async def _owner_front(app: PythonFrontController,
         else:
             raise ProbeError("owner-asgi-event")
 
+    def recording_transport(*args, **kwargs):
+        return _ObservedUdsTransport(REAL_ASYNC_HTTP_TRANSPORT(*args, **kwargs), observed)
+
     async with asyncio.timeout(_duration(deadline, TIMEOUT, "owner-front-deadline")):
-        await app(scope, receive, send)
+        if observed is None:
+            await app(scope, receive, send)
+        else:
+            with mock.patch.object(httpx, "AsyncHTTPTransport", new=recording_transport):
+                await app(scope, receive, send)
     require(request_events == 1, "owner-asgi-request-count")
     require(start is not None, "owner-front-start")
     return OwnerResult(start["status"], bytes(body),
@@ -838,6 +898,7 @@ def _owner_headers(token: bytes | None = None) -> dict[str, str]:
 
 async def owner_control(socket: Path, database: Path,
                         *, deadline: float, inject_wrong_token: bool = False) -> bytes:
+    """Prove test-only promotion and production default deny on one Puma boot."""
     app = _owner_app(socket, database, WRONG_TOKEN if inject_wrong_token else TOKEN)
     async with _direct_client(socket) as direct:
         missing_route = await _request(direct, "PATCH", ROUTE, deadline=deadline,
@@ -849,8 +910,34 @@ async def owner_control(socket: Path, database: Path,
                                     headers=_owner_headers())
         private = await _request(direct, "GET", OWNER_PATH, deadline=deadline,
                                  headers=_owner_headers(TOKEN))
-    front = await _owner_front(app, deadline)
+    positive_observed: list[tuple] = []
+    front = await _owner_front(app, deadline, positive_observed, OWNER_REQUEST)
     require_positive_owner_control(native, private, front)
+    require(len(positive_observed) == 2 and all(
+        item[0:2] == (OWNER_REQUEST.method, OWNER_PATH.encode()) and item[3]
+        for item in positive_observed
+    ), "test-only-private-send")
+
+    production = _owner_app(socket, database, TOKEN, test_only=False)
+    production_observed: list[tuple] = []
+    ordinary = await _owner_front(production, deadline, production_observed, OWNER_REQUEST)
+    require(ordinary.status == native.status_code == 200 and
+            ordinary.body == native.content and ordinary.promotions == 0,
+            "production-owner-disabled-native")
+    ordinary_headers = dict((name.lower(), value) for name, value in ordinary.headers)
+    require(all(
+        ordinary_headers.get(name) == native.headers.get(name.decode(), "").encode()
+        for name in (b"content-type", b"etag", b"cache-control")
+        if name.decode() in native.headers
+    ), "production-owner-disabled-headers")
+    require(len(production_observed) == 1 and
+            production_observed[0][0:2] == (OWNER_REQUEST.method, OWNER_PATH.encode()) and
+            not production_observed[0][3] and
+            not any(name.startswith(b"x-redmine-python-")
+                    for name in production_observed[0][2]),
+            "production-owner-disabled-one-unmarked")
+    require(not any(name.lower().startswith(b"x-redmine-python-")
+                    for name, _ in ordinary.headers), "production-owner-disabled-no-leak")
 
     wrong = _owner_app(socket, database, WRONG_TOKEN)
     wrong_front = await _owner_front(wrong, deadline)
@@ -931,7 +1018,7 @@ def main(argv: list[str] | None = None) -> int:
                         default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--lock-file", type=Path)
     parser.add_argument("--inject-wrong-token", action="store_true",
-                        help="Test-only failure injection for the positive owner control")
+                        help="Failure injection for the test-only positive owner protocol")
     parser.add_argument("--cleanup-worker", choices=("mask", "remove"),
                         help=argparse.SUPPRESS)
     parser.add_argument("--wal-keeper", action="store_true", help=argparse.SUPPRESS)
