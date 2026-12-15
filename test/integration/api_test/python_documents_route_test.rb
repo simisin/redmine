@@ -168,6 +168,8 @@ class Redmine::ApiTest::PythonDocumentsRouteTest < Redmine::ApiTest::Base
   end
 
   test 'document detail matches committed Python bytes and preserves index bytes' do
+    previous_tz = ENV['TZ']
+    ENV['TZ'] = 'UTC'
     require_sqlite_candidate
     with_rest_api_setting do
       [1, 2].each do |id|
@@ -207,6 +209,8 @@ class Redmine::ApiTest::PythonDocumentsRouteTest < Redmine::ApiTest::Base
         document.update_columns(:title => old_values[2], :description => old_values[3])
       end
     end
+  ensure
+    ENV['TZ'] = previous_tz
   end
 
   test 'document detail preflight binds Rails authorization and metadata' do
