@@ -10,7 +10,7 @@ module Redmine
   module ProjectNewsIndexXmlOwnerGuard
     SOURCE_SHA256 = {
       'app/views/news/index.api.rsb' => '8575f500c07fb9930339f697c04c7eb7164df9dafe564b0d8337faf2d2c63c1f', # gitleaks:allow -- public source SHA-256
-      'lib/redmine/news_detail_xml_owner_guard.rb' => 'bf37e61accd84dbdc75d00c7f861e825294df6278745f61999f270eadfc46045',
+      'lib/redmine/news_detail_xml_owner_guard.rb' => 'ab8a3c46f76a62fd2950035ef7b69571770b13912f0e508678d38ede02bbc6a8',
       'tools/python_project_news_index_xml_route.py' => 'f5b0bd8c9bc6e3df5c0de8c3abc83fbe48b19e7699649c6b4ca85f5654d8107c',
     }.freeze
 

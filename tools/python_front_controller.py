@@ -153,6 +153,9 @@ from python_document_detail_xml_route import (
 from python_version_detail_xml_route import (
     VersionDetailXmlUnavailable, version_detail_xml,
 )
+from python_issue_relation_detail_xml_route import (
+    IssueRelationDetailXmlUnavailable, issue_relation_detail_xml,
+)
 from python_users_detail_route import UsersDetailRouteUnavailable, users_detail_json
 from python_my_account_route import MyAccountRouteUnavailable, my_account_json
 from python_issue_status_xml_route import IssueStatusXmlUnavailable, issue_status_xml
@@ -441,6 +444,22 @@ VERSION_DETAIL_XML_APPROVAL_HEADERS = frozenset({
     VERSION_DETAIL_XML_PREFLIGHT_HEADER, VERSION_DETAIL_XML_VERSION_ID_HEADER,
     VERSION_DETAIL_XML_PROJECT_ID_HEADER, VERSION_DETAIL_XML_ADMIN_ID_HEADER,
     VERSION_DETAIL_XML_DIGEST_HEADER,
+    b"cache-control", b"content-length", b"date", b"referrer-policy",
+    b"x-content-type-options", b"x-download-options", b"x-frame-options",
+    b"x-permitted-cross-domain-policies", b"x-request-id", b"x-runtime",
+    b"x-xss-protection",
+})
+ISSUE_RELATION_DETAIL_XML_PATH = re.compile(rb"\A/relations/([1-9][0-9]{0,18})\.xml\Z")
+ISSUE_RELATION_DETAIL_XML_PREFIX = b"x-redmine-python-issue-relation-detail-xml-"
+ISSUE_RELATION_DETAIL_XML_PREFLIGHT_HEADER = ISSUE_RELATION_DETAIL_XML_PREFIX + b"preflight"
+ISSUE_RELATION_DETAIL_XML_RELATION_ID_HEADER = ISSUE_RELATION_DETAIL_XML_PREFIX + b"relation-id"
+ISSUE_RELATION_DETAIL_XML_PROJECT_ID_HEADER = ISSUE_RELATION_DETAIL_XML_PREFIX + b"project-id"
+ISSUE_RELATION_DETAIL_XML_ADMIN_ID_HEADER = ISSUE_RELATION_DETAIL_XML_PREFIX + b"admin-id"
+ISSUE_RELATION_DETAIL_XML_DIGEST_HEADER = ISSUE_RELATION_DETAIL_XML_PREFIX + b"digest"
+ISSUE_RELATION_DETAIL_XML_APPROVAL_HEADERS = frozenset({
+    ISSUE_RELATION_DETAIL_XML_PREFLIGHT_HEADER, ISSUE_RELATION_DETAIL_XML_RELATION_ID_HEADER,
+    ISSUE_RELATION_DETAIL_XML_PROJECT_ID_HEADER, ISSUE_RELATION_DETAIL_XML_ADMIN_ID_HEADER,
+    ISSUE_RELATION_DETAIL_XML_DIGEST_HEADER,
     b"cache-control", b"content-length", b"date", b"referrer-policy",
     b"x-content-type-options", b"x-download-options", b"x-frame-options",
     b"x-permitted-cross-domain-policies", b"x-request-id", b"x-runtime",
@@ -1179,6 +1198,10 @@ class PythonFrontController:
         version_detail_xml_owner_mode: bool = False,
         version_detail_xml_owner_token: bytes | None = None,
         version_detail_xml_public_host: str | None = None,
+        issue_relation_detail_xml_database: Path | None = None,
+        issue_relation_detail_xml_owner_mode: bool = False,
+        issue_relation_detail_xml_owner_token: bytes | None = None,
+        issue_relation_detail_xml_public_host: str | None = None,
         empty_search_database: Path | None = None,
         empty_search_owner_mode: bool = False,
         empty_search_owner_token: bytes | None = None,
@@ -1579,6 +1602,16 @@ class PythonFrontController:
             or version_detail_xml_public_host != public_host
         ):
             raise ValueError("Version detail XML owner configuration is invalid")
+        if type(issue_relation_detail_xml_owner_mode) is not bool:
+            raise ValueError("Issue relation detail XML owner mode is invalid")
+        if issue_relation_detail_xml_owner_mode and (
+            issue_relation_detail_xml_database is None
+            or not issue_relation_detail_xml_database.is_absolute()
+            or not isinstance(issue_relation_detail_xml_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(issue_relation_detail_xml_owner_token)
+            or issue_relation_detail_xml_public_host != public_host
+        ):
+            raise ValueError("Issue relation detail XML owner configuration is invalid")
         if type(role_detail_xml_owner_mode) is not bool:
             raise ValueError("Role detail XML owner mode is invalid")
         if role_detail_xml_owner_mode and (
@@ -2010,6 +2043,7 @@ class PythonFrontController:
                 (project_documents_index_xml_owner_mode, project_documents_index_xml_owner_token),
                 (document_detail_xml_owner_mode, document_detail_xml_owner_token),
                 (version_detail_xml_owner_mode, version_detail_xml_owner_token),
+                (issue_relation_detail_xml_owner_mode, issue_relation_detail_xml_owner_token),
                 (role_detail_xml_owner_mode, role_detail_xml_owner_token),
                 (trackers_owner_mode, trackers_owner_token),
                 (issue_priorities_owner_mode, issue_priorities_owner_token),
@@ -2178,6 +2212,11 @@ class PythonFrontController:
                 _sqlite_file(version_detail_xml_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Version detail XML owner database is invalid") from exc
+        if issue_relation_detail_xml_owner_mode:
+            try:
+                _sqlite_file(issue_relation_detail_xml_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Issue relation detail XML owner database is invalid") from exc
         if role_detail_xml_owner_mode:
             try:
                 _sqlite_file(role_detail_xml_database)
@@ -2468,6 +2507,11 @@ class PythonFrontController:
         self.version_detail_xml_owner_token = (
             version_detail_xml_owner_token if version_detail_xml_owner_mode else None
         )
+        self.issue_relation_detail_xml_database = issue_relation_detail_xml_database
+        self.issue_relation_detail_xml_owner_mode = issue_relation_detail_xml_owner_mode
+        self.issue_relation_detail_xml_owner_token = (
+            issue_relation_detail_xml_owner_token if issue_relation_detail_xml_owner_mode else None
+        )
         self.role_detail_xml_database = role_detail_xml_database
         self.role_detail_xml_owner_mode = role_detail_xml_owner_mode
         self.role_detail_xml_owner_token = (
@@ -2696,6 +2740,7 @@ class PythonFrontController:
         self.project_documents_index_xml_owned_responses = 0
         self.document_detail_xml_owned_responses = 0
         self.version_detail_xml_owned_responses = 0
+        self.issue_relation_detail_xml_owned_responses = 0
         self.wiki_index_xml_owned_responses = 0
         self.role_detail_xml_owned_responses = 0
         self.trackers_promotions = 0
@@ -5137,6 +5182,166 @@ class PythonFrontController:
             return await ordinary()
         return 200, headers, body, True
 
+    def _issue_relation_detail_xml_candidate(
+        self, method: str, target: bytes, path: object, body: bytes,
+        more: bool, headers: list[tuple[bytes, bytes]],
+    ) -> int | None:
+        if not self.issue_relation_detail_xml_owner_mode or method != "GET" or body or more:
+            return None
+        match = ISSUE_RELATION_DETAIL_XML_PATH.fullmatch(target)
+        if match is None or path != target.decode("ascii"):
+            return None
+        identifier = int(match.group(1))
+        if identifier > 2**63 - 1:
+            return None
+        if [value for name, value in headers if name == b"accept-encoding"] != [b"identity"]:
+            return None
+        api_keys = [value for name, value in headers if name == b"x-redmine-api-key"]
+        if len(api_keys) != 1 or re.fullmatch(rb"[0-9a-f]{40}", api_keys[0]) is None:
+            return None
+        if any(
+            name in OWNER_UNSUPPORTED_REQUEST_HEADERS or name in {
+                b"authorization", b"proxy-authorization", b"cookie",
+                b"x-redmine-switch-user", b"x-auth-request-user",
+                b"x-remote-user", b"remote-user", b"api-key",
+                b"x-api-key", b"x-auth-token", b"x-access-token",
+                b"forwarded", b"x-real-ip", b"x-original-url",
+                b"x-rewrite-url", b"x-redmine-nometa",
+            } or name.startswith(b"x-forwarded-")
+            or name.startswith(b"x-redmine-python-")
+            for name, _ in headers
+        ):
+            return None
+        return identifier
+
+    @staticmethod
+    def _issue_relation_detail_xml_approval(
+        status: int, headers: list[tuple[bytes, bytes]], body: bytes,
+    ) -> tuple[int, int, int, str] | None:
+        normalized = [(name.lower(), value) for name, value in headers]
+        names = [name for name, _ in normalized]
+        private = [(name, value) for name, value in normalized
+                   if name.startswith(b"x-redmine-python-")]
+        expected = {
+            ISSUE_RELATION_DETAIL_XML_PREFLIGHT_HEADER,
+            ISSUE_RELATION_DETAIL_XML_RELATION_ID_HEADER,
+            ISSUE_RELATION_DETAIL_XML_PROJECT_ID_HEADER,
+            ISSUE_RELATION_DETAIL_XML_ADMIN_ID_HEADER,
+            ISSUE_RELATION_DETAIL_XML_DIGEST_HEADER,
+        }
+        if (
+            status != 204 or body or len(names) != len(set(names))
+            or not set(names) <= ISSUE_RELATION_DETAIL_XML_APPROVAL_HEADERS
+            or len(private) != len(expected)
+            or [value for name, value in normalized if name == b"cache-control"]
+            != [b"private, no-store"]
+            or [value for name, value in normalized if name == b"content-length"]
+            not in ([], [b"0"])
+        ):
+            return None
+        values = dict(private)
+        stable = {
+            b"x-frame-options": b"SAMEORIGIN",
+            b"x-content-type-options": b"nosniff",
+            b"x-download-options": b"noopen",
+            b"x-permitted-cross-domain-policies": b"none",
+            b"x-xss-protection": b"1; mode=block",
+            b"referrer-policy": b"strict-origin-when-cross-origin",
+        }
+        public_values = dict(normalized)
+        if (set(values) != expected or values[ISSUE_RELATION_DETAIL_XML_PREFLIGHT_HEADER] != b"approved"
+                or any(public_values.get(name) != value for name, value in stable.items())):
+            return None
+        if any(
+            len(public_values[name]) > limit
+            for name, limit in ((b"date", 64), (b"x-request-id", 128), (b"x-runtime", 32))
+            if name in public_values
+        ):
+            return None
+        identifiers = []
+        for name in (
+            ISSUE_RELATION_DETAIL_XML_RELATION_ID_HEADER,
+            ISSUE_RELATION_DETAIL_XML_PROJECT_ID_HEADER,
+            ISSUE_RELATION_DETAIL_XML_ADMIN_ID_HEADER,
+        ):
+            raw_id = values[name]
+            if (not 1 <= len(raw_id) <= 19 or not raw_id.isdigit()
+                    or raw_id.startswith(b"0") or int(raw_id) > 2**63 - 1):
+                return None
+            identifiers.append(int(raw_id))
+        raw_digest = values[ISSUE_RELATION_DETAIL_XML_DIGEST_HEADER]
+        if OWNER_APPROVED_DIGEST.fullmatch(raw_digest) is None:
+            return None
+        return (*identifiers, raw_digest.decode("ascii"))
+
+    async def _issue_relation_detail_xml_reply(
+        self, client: httpx.AsyncClient, url: httpx.URL,
+        forwarded: list[tuple[bytes, bytes]], deadline: float,
+        relation_id: int,
+    ) -> tuple[int, list[tuple[bytes, bytes]], bytes, bool]:
+        async def fetch(private: bool):
+            headers = forwarded + (
+                [(ISSUE_RELATION_DETAIL_XML_PREFLIGHT_HEADER,
+                  self.issue_relation_detail_xml_owner_token)] if private else []
+            )
+            response = await client.send(httpx.Request("GET", url, headers=headers), stream=True)
+            try:
+                raw = response.headers.raw
+                public = self._response_headers(raw)
+                length = next((value for name, value in public if name == b"content-length"), None)
+                if length is not None and (not length.isdigit() or int(length) > self.limits.response_bytes):
+                    raise ProxyUpstreamError
+                chunks = []
+                size = 0
+                async for chunk in response.aiter_raw(chunk_size=16 * 1024):
+                    size += len(chunk)
+                    if size > self.limits.response_bytes:
+                        raise ProxyUpstreamError
+                    chunks.append(chunk)
+                return response.status_code, raw, public, b"".join(chunks)
+            finally:
+                await response.aclose()
+
+        async def ordinary():
+            status, _, headers, body = await fetch(False)
+            return status, headers, body, False
+
+        first_status, first_raw, first_headers, first_body = await fetch(True)
+        if first_status != 204:
+            return first_status, first_headers, first_body, False
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in first_raw):
+            return first_status, first_headers, first_body, False
+        first = self._issue_relation_detail_xml_approval(first_status, first_raw, first_body)
+        if first is None or first[0] != relation_id:
+            return await ordinary()
+        read_budget = min(
+            SCALAR_READ_SECONDS,
+            deadline - asyncio.get_running_loop().time() - SCALAR_SEND_RESERVE_SECONDS,
+        )
+        if read_budget < SCALAR_MIN_READ_SECONDS:
+            return await ordinary()
+        try:
+            body = await asyncio.wait_for(
+                asyncio.to_thread(
+                    issue_relation_detail_xml,
+                    self.issue_relation_detail_xml_database,
+                    relation_id=first[0], project_id=first[1],
+                    admin_id=first[2], expected_digest=first[3],
+                ), timeout=read_budget,
+            )
+        except (IssueRelationDetailXmlUnavailable, TimeoutError):
+            return await ordinary()
+        second_status, second_raw, second_headers, second_body = await fetch(True)
+        if second_status != 204:
+            return await ordinary()
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in second_raw):
+            return second_status, second_headers, second_body, False
+        second = self._issue_relation_detail_xml_approval(second_status, second_raw, second_body)
+        headers = self._projects_xml_headers(second_headers, body) if second == first else None
+        if headers is None:
+            return await ordinary()
+        return 200, headers, body, True
+
     def _wiki_index_xml_candidate(
         self, method: str, target: bytes, path: object, body: bytes,
         more: bool, headers: list[tuple[bytes, bytes]],
@@ -7321,6 +7526,9 @@ class PythonFrontController:
             version_detail_xml_candidate = self._version_detail_xml_candidate(
                 method, target, scope.get("path"), first_chunk, more, headers,
             )
+            issue_relation_detail_xml_candidate = self._issue_relation_detail_xml_candidate(
+                method, target, scope.get("path"), first_chunk, more, headers,
+            )
             wiki_index_xml_candidate = self._wiki_index_xml_candidate(
                 method, target, scope.get("path"), first_chunk, more, headers,
             )
@@ -7680,6 +7888,22 @@ class PythonFrontController:
                         await send({"type": "http.response.body", "body": detail_body})
                         if detail_owned:
                             self.version_detail_xml_owned_responses += 1
+                        return
+                    if issue_relation_detail_xml_candidate is not None:
+                        detail_status, detail_headers, detail_body, detail_owned = (
+                            await self._issue_relation_detail_xml_reply(
+                                client, url, forwarded, response_deadline,
+                                issue_relation_detail_xml_candidate,
+                            )
+                        )
+                        await send({
+                            "type": "http.response.start", "status": detail_status,
+                            "headers": detail_headers,
+                        })
+                        started = True
+                        await send({"type": "http.response.body", "body": detail_body})
+                        if detail_owned:
+                            self.issue_relation_detail_xml_owned_responses += 1
                         return
                     if wiki_index_xml_candidate is not None:
                         index_status, index_headers, index_body, index_owned = (
@@ -9731,6 +9955,14 @@ def main() -> None:
     version_detail_xml_token = os.environ.get(
         "REDMINE_PYTHON_FRONT_VERSION_DETAIL_XML_OWNER_TOKEN",
     )
+    issue_relation_detail_xml_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_XML_OWNER", "0",
+    )
+    if issue_relation_detail_xml_mode not in {"0", "1"}:
+        raise ValueError("Issue relation detail XML owner mode must be 0 or 1")
+    issue_relation_detail_xml_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_XML_OWNER_TOKEN",
+    )
     role_detail_xml_mode = os.environ.get("REDMINE_PYTHON_FRONT_ROLE_DETAIL_XML_OWNER", "0")
     if role_detail_xml_mode not in {"0", "1"}:
         raise ValueError("Role detail XML owner mode must be 0 or 1")
@@ -10310,6 +10542,19 @@ def main() -> None:
         ),
         version_detail_xml_public_host=os.environ.get(
             "REDMINE_PYTHON_FRONT_VERSION_DETAIL_XML_PUBLIC_HOST",
+        ),
+        issue_relation_detail_xml_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_XML_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_XML_SQLITE_DB")
+            else None
+        ),
+        issue_relation_detail_xml_owner_mode=issue_relation_detail_xml_mode == "1",
+        issue_relation_detail_xml_owner_token=(
+            issue_relation_detail_xml_token.encode("ascii")
+            if issue_relation_detail_xml_mode == "1" and issue_relation_detail_xml_token else None
+        ),
+        issue_relation_detail_xml_public_host=os.environ.get(
+            "REDMINE_PYTHON_FRONT_ISSUE_RELATION_DETAIL_XML_PUBLIC_HOST",
         ),
         role_detail_xml_database=(
             Path(os.environ["REDMINE_PYTHON_FRONT_ROLE_DETAIL_XML_SQLITE_DB"])

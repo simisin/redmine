@@ -38,9 +38,9 @@ module Redmine
       'lib/redmine/views/api_template_handler.rb' =>
         '845549c27cf86acc68f0b8bdde7282e7a68a1e11fcb6baa77e21b506c213fbbc',
       'lib/redmine/views/builders/xml.rb' => 'a8d09c813a45635fe6730f96f2884107ba14a1c10d07beee4baae70368463273',
-      'lib/redmine/news_detail_xml_owner_guard.rb' => 'bf37e61accd84dbdc75d00c7f861e825294df6278745f61999f270eadfc46045',
+      'lib/redmine/news_detail_xml_owner_guard.rb' => 'ab8a3c46f76a62fd2950035ef7b69571770b13912f0e508678d38ede02bbc6a8',
       'tools/python_files_index_shadow.py' => '7ba5d2ce8dc943922e94d205d7708d9b2eaf5c615f88a56158d654c46b8a2e47',
-      'tools/python_front_controller.py' => '8e5bb4f184041d5bae594b33d58175f6ff649d20c9e40bcd624be8d8264e01c5',
+      'tools/python_front_controller.py' => '9ac2e720e7a536601f8c6f4fb8257aba6cebcbc7f0465bc51096ee228106bbc9',
       'tools/python_project_files_index_xml_route.py' => '779002b2f49a840c6bac96309a1e6cb69179232712d9c2056d4bc5ac82cd6441',
     }.freeze
     GEM_SOURCE_SHA256 = {
