@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -164,6 +166,124 @@ class OwnerControlsTest(unittest.TestCase):
 
 
 class ScratchControlsTest(unittest.TestCase):
+    def test_synchronous_timeout_kills_descendant_group(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            probe = bridge.Probe(Path(__file__).resolve().parent.parent,
+                                 Path(__file__).resolve())
+            probe.root = Path(directory)
+            probe.tree = Path(directory)
+            probe.deadline = time.monotonic() + 5
+            probe.run_deadline = time.monotonic() + 0.3
+            command = [sys.executable, "-c", "import subprocess,sys,time;"
+                       "subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"
+                       "time.sleep(60)"]
+            with self.assertRaises(bridge.ProbeError):
+                probe._run("timed-command", command)
+            self.assertEqual(1, len(probe.processes))
+            self.assertFalse(bridge._group_alive(probe.processes[0].pid))
+            self.assertFalse(probe.active_groups)
+
+    def test_exited_leader_with_descendant_fails_command(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            probe = bridge.Probe(Path(__file__).resolve().parent.parent,
+                                 Path(__file__).resolve())
+            probe.root = Path(directory)
+            probe.tree = Path(directory)
+            command = [sys.executable, "-c", "import subprocess,sys;"
+                       "subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'])"]
+            with self.assertRaises(bridge.ProbeError):
+                probe._run("orphan-command", command, timeout=3)
+            self.assertFalse(bridge._group_alive(probe.processes[0].pid))
+            self.assertFalse(probe.active_groups)
+
+    def test_stalled_cleanup_workers_are_killed(self) -> None:
+        probe = bridge.Probe(Path(__file__).resolve().parent.parent,
+                             Path(__file__).resolve())
+        probe.deadline = time.monotonic() + 5
+        for stage in ("mask-worker", "scratch-remove"):
+            with self.subTest(stage=stage):
+                self.assertFalse(probe._cleanup_command(
+                    stage, [sys.executable, "-c", "import time;time.sleep(60)"],
+                    limit=0.1,
+                ))
+                self.assertFalse(bridge._group_alive(probe.processes[-1].pid))
+        self.assertFalse(probe.active_groups)
+
+    def test_cleanup_worker_masks_then_removes_only_private_scratch(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="redmine-plugin-bridge-"))
+        try:
+            raw = root / "stage.raw"
+            bridge._private_file(raw, b"synthetic private line\n")
+            self.assertEqual(0, bridge._cleanup_worker("mask", root))
+            self.assertEqual(b"X" * raw.stat().st_size,
+                             (root / "stage.raw.masked").read_bytes())
+            self.assertEqual(0, bridge._cleanup_worker("remove", root))
+            self.assertFalse(root.exists())
+        finally:
+            if root.exists():
+                shutil.rmtree(root)
+
+        with tempfile.TemporaryDirectory() as unrelated:
+            outside = Path(unrelated)
+            self.assertEqual(2, bridge._cleanup_worker("remove", outside))
+            self.assertTrue(outside.exists())
+
+    def test_residual_record_is_private_and_contains_no_raw_log(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="redmine-plugin-bridge-"))
+        with tempfile.TemporaryDirectory() as manifest_dir:
+            probe = bridge.Probe(Path(__file__).resolve().parent.parent,
+                                 Path(__file__).resolve())
+            probe.root = root
+            probe.residual_dir = Path(manifest_dir)
+            raw = root / "stage.raw"
+            bridge._private_file(raw, b"synthetic marker only in raw log")
+            try:
+                with mock.patch.object(probe, "_cleanup_command", return_value=False):
+                    with self.assertRaisesRegex(bridge.ProbeError, "cleanup"):
+                        probe.cleanup()
+                manifest = probe.residual_manifest
+                self.assertIsNotNone(manifest)
+                self.assertTrue(bridge._mode_600(manifest))
+                document = json.loads(manifest.read_text())
+                self.assertEqual(str(root), document["scratch"])
+                self.assertNotIn("synthetic marker only in raw log", manifest.read_text())
+            finally:
+                shutil.rmtree(root)
+
+    def test_unstoppable_owned_group_creates_private_residual_record(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="redmine-plugin-bridge-"))
+        with tempfile.TemporaryDirectory() as manifest_dir:
+            probe = bridge.Probe(Path(__file__).resolve().parent.parent,
+                                 Path(__file__).resolve())
+            probe.root = root
+            probe.residual_dir = Path(manifest_dir)
+            probe.deadline = time.monotonic() + 10
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import signal,time;"
+                 "signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+                 "print('ready',flush=True);time.sleep(60)"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            try:
+                self.assertEqual(b"ready\n", child.stdout.readline())
+                probe.processes.append(child)
+                probe.active_groups.add(child.pid)
+                with mock.patch.object(bridge, "_signal_group",
+                                       side_effect=bridge.ProbeError("injected-signal-failure")):
+                    with self.assertRaisesRegex(bridge.ProbeError, "cleanup"):
+                        probe.cleanup()
+                self.assertIsNotNone(probe.residual_manifest)
+                self.assertTrue(bridge._mode_600(probe.residual_manifest))
+                record = json.loads(probe.residual_manifest.read_text())
+                self.assertIn(child.pid, record["active_groups"])
+            finally:
+                if child.poll() is None:
+                    os.killpg(child.pid, bridge.signal.SIGKILL)
+                    child.wait(timeout=5)
+                child.stdout.close()
+                if root.exists():
+                    shutil.rmtree(root)
     @staticmethod
     def _issue_status_database(path: Path) -> None:
         with closing(sqlite3.connect(path)) as database, database:
@@ -281,10 +401,10 @@ class ScratchControlsTest(unittest.TestCase):
             probe.tree = Path(directory)
             probe.deadline = time.monotonic() - 1
             probe.run_deadline = probe.deadline - bridge.CLEANUP_RESERVE_SECONDS
-            with mock.patch.object(bridge.subprocess, "run") as run:
+            with mock.patch.object(probe, "_spawn") as spawn:
                 with self.assertRaises(bridge.ProbeError):
                     probe._run("late", ["true"])
-                run.assert_not_called()
+                spawn.assert_not_called()
 
     def test_expired_run_deadline_still_kills_owned_process(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -312,11 +432,9 @@ class ScratchControlsTest(unittest.TestCase):
                 child.stdout.close()
 
     def test_cleanup_failure_is_reported_after_scratch_removal(self) -> None:
-        temporary = tempfile.TemporaryDirectory()
-        root = Path(temporary.name)
+        root = Path(tempfile.mkdtemp(prefix="redmine-plugin-bridge-"))
         probe = bridge.Probe(Path(__file__).resolve().parent.parent,
                              Path(__file__).resolve())
-        probe.temporary = temporary
         probe.root = root
         raw = root / "bad.raw"
         raw.write_bytes(b"synthetic")
@@ -339,6 +457,7 @@ class ScratchControlsTest(unittest.TestCase):
         try:
             self.assertEqual(b"ready\n", child.stdout.readline())
             probe.processes.append(child)
+            probe.active_groups.add(child.pid)
             probe.deadline = time.monotonic() - 1
             with self.assertRaisesRegex(bridge.ProbeError, "cleanup"):
                 probe.cleanup()

@@ -82,10 +82,22 @@ registered plugins and its fixture route must return 404. The same request with
 the fixture plugin loaded must return native Rails bytes with zero promotions.
 A wrong owner token must fail the positive control; CI runs that real negative
 case as a separate check. All owned processes, sockets and databases are
-removed after the run. The probe caps response bodies at 256 KiB, reserves
-cleanup time within one absolute five-minute budget, and fully redacts and
-scans private captured logs before cleanup. A nonzero exit fails CI. Remove
-this CI step to roll back the additional gate.
+verified absent before a passing run. The probe caps response bodies at
+256 KiB and reserves 60 seconds of a five-minute budget for cleanup. It runs
+Rails, Git and cleanup commands in owned process groups, and fully redacts and
+scans private captured logs before deletion.
+
+If cleanup cannot be verified within the budget, the probe fails with a fixed
+nonzero stage and writes a mode-0600 residual record under
+`/dev/shm/redmine-plugin-bridge-residual-*.json`. It never publishes logs or
+the residual record. To recover locally, verify the record's UID and scratch
+path prefix, verify and stop its listed owned process groups, retry removal of
+the recorded Git worktree (or prune a stale registration), then remove only the
+verified scratch root. Confirm no owned process, socket, database or worktree
+registration remains before removing the record. Kernel-level I/O stalls can
+prevent both a hard cutoff and immediate physical deletion; such a run is a
+failure, not evidence of a clean probe. Remove the CI step to roll back this
+additional gate.
 
 This test uses the unchanged first-party fixture, SQLite and test-mode session
 and CSRF settings. Other database adapters retain their Rails matrix tests.

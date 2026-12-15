@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
+import secrets
 import shutil
 import signal
 import sqlite3
@@ -108,17 +110,108 @@ def _redact_and_scan(raw: Path) -> None:
 
 def _signal_owned(process: subprocess.Popen[bytes], action: signal.Signals) -> None:
     """Signal only the process group created by this probe."""
-    if process.poll() is not None:
+    _signal_group(process.pid, action)
+
+
+def _group_members(group: int) -> list[tuple[int, int]]:
+    """Return live PID/UID pairs from an owned Linux process group."""
+    members = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            fields = (entry / "stat").read_text().rpartition(") ")[2].split()
+            if len(fields) > 2 and int(fields[2]) == group and fields[0] not in {"Z", "X"}:
+                members.append((int(entry.name), entry.stat().st_uid))
+        except (FileNotFoundError, PermissionError, ValueError):
+            continue
+    return members
+
+
+def _group_alive(group: int) -> bool:
+    return bool(_group_members(group))
+
+
+def _signal_group(group: int, action: signal.Signals) -> None:
+    members = _group_members(group)
+    if not members:
         return
-    try:
-        group = os.getpgid(process.pid)
-    except ProcessLookupError:
-        return
-    require(group == process.pid, "process-group")
+    require(all(uid == os.geteuid() for _, uid in members), "process-group-owner")
     try:
         os.killpg(group, action)
     except ProcessLookupError:
         pass
+
+
+def _stop_owned_group(process: subprocess.Popen[bytes], deadline: float,
+                      *, graceful: bool = True) -> bool:
+    """Stop descendants even when the group leader already exited."""
+    group = process.pid
+    if graceful and time.monotonic() < deadline:
+        _signal_group(group, signal.SIGTERM)
+        grace_end = min(time.monotonic() + 1, deadline)
+        while _group_alive(group) and time.monotonic() < grace_end:
+            time.sleep(0.05)
+    if _group_alive(group):
+        _signal_group(group, signal.SIGKILL)
+    try:
+        process.wait(timeout=max(0.05, min(2, deadline - time.monotonic())))
+    except subprocess.TimeoutExpired:
+        pass
+    return process.poll() is not None and not _group_alive(group)
+
+
+def _safe_scratch(path: Path) -> bool:
+    try:
+        details = path.lstat()
+        return (path.is_absolute() and path.resolve(strict=True) == path
+                and path.parent == Path(tempfile.gettempdir()).resolve()
+                and path.name.startswith("redmine-plugin-bridge-")
+                and stat.S_ISDIR(details.st_mode)
+                and stat.S_IMODE(details.st_mode) == 0o700
+                and details.st_uid == os.geteuid())
+    except (OSError, ValueError):
+        return False
+
+
+def _cleanup_worker(kind: str, scratch: Path) -> int:
+    """Run blocking cleanup I/O only inside a disposable owned process group."""
+    if not _safe_scratch(scratch):
+        return 2
+    try:
+        if kind == "mask":
+            logs = list(scratch.glob("*.raw"))
+            rails_log = scratch / "source/log/test.log"
+            if rails_log.exists():
+                logs.append(rails_log)
+            require(len(logs) <= 32, "raw-log-count")
+            for path in logs:
+                _redact_and_scan(path)
+        elif kind == "remove":
+            shutil.rmtree(scratch)
+        else:
+            return 2
+    except (OSError, ProbeError):
+        return 2
+    return 0
+
+
+def _wal_worker(scratch: Path, database: Path) -> int:
+    if not _safe_scratch(scratch):
+        return 2
+    try:
+        require(database.resolve(strict=True) == database and
+                database.is_relative_to(scratch) and _mode_600(database),
+                "wal-database")
+        with closing(sqlite3.connect(database, timeout=5)) as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("BEGIN")
+            connection.execute("SELECT count(*) FROM issue_statuses").fetchone()
+            _private_file(scratch / "wal-ready", b"ready\n")
+            while True:
+                time.sleep(60)
+    except (OSError, ProbeError, sqlite3.Error):
+        return 2
 
 
 def _database_state(path: Path, deadline: float | None = None) -> tuple[int, str, int, str]:
@@ -208,13 +301,16 @@ class Probe:
         self.inject_wrong_token = inject_wrong_token
         self.deadline = time.monotonic() + PROBE_SECONDS
         self.run_deadline = self.deadline - CLEANUP_RESERVE_SECONDS
-        self.temporary: tempfile.TemporaryDirectory[str] | None = None
         self.root: Path | None = None
         self.tree: Path | None = None
         self.processes: list[subprocess.Popen[bytes]] = []
+        self.active_groups: set[int] = set()
         self.logs: list[Path] = []
         self.worktree_added = False
-        self.wal_keeper: sqlite3.Connection | None = None
+        self.wal_keeper: subprocess.Popen[bytes] | None = None
+        self.residual_dir = Path("/dev/shm")
+        self.residual_manifest: Path | None = None
+        self.source_commit = "unverified"
 
     @property
     def scratch(self) -> Path:
@@ -232,17 +328,56 @@ class Probe:
         self.logs.append(path)
         return os.fdopen(fd, "wb", buffering=0)
 
+    def _spawn(self, command: list[str], *, cwd: Path,
+               env: dict[str, str] | None = None, output=None,
+               capture: bool = False) -> subprocess.Popen[bytes]:
+        process = subprocess.Popen(
+            command, cwd=cwd, env=env,
+            stdout=subprocess.PIPE if capture else
+            (output if output is not None else subprocess.DEVNULL),
+            stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        self.processes.append(process)
+        self.active_groups.add(process.pid)
+        return process
+
     def _run(self, name: str, command: list[str], *, env: dict[str, str] | None = None,
              cwd: Path | None = None, timeout: float = 180.0) -> None:
         timeout = _duration(self.run_deadline, timeout, "whole-probe-deadline")
         with self._log(name) as output:
             try:
-                result = subprocess.run(command, cwd=cwd or self.worktree, env=env,
-                                        stdout=output, stderr=subprocess.STDOUT,
-                                        timeout=timeout, check=False)
-            except (OSError, subprocess.TimeoutExpired) as exc:
+                process = self._spawn(command, cwd=cwd or self.worktree,
+                                      env=env, output=output)
+                result = process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                if _stop_owned_group(process, self.deadline):
+                    self.active_groups.discard(process.pid)
                 raise ProbeError(name) from exc
-        require(result.returncode == 0, name)
+            except OSError as exc:
+                raise ProbeError(name) from exc
+        if _group_alive(process.pid):
+            if _stop_owned_group(process, self.deadline):
+                self.active_groups.discard(process.pid)
+            raise ProbeError(name)
+        self.active_groups.discard(process.pid)
+        require(result == 0, name)
+
+    def _capture(self, name: str, command: list[str], *, deadline: float,
+                 limit: int = 1024 * 1024) -> bytes:
+        process = self._spawn(command, cwd=self.source, capture=True)
+        try:
+            output, _ = process.communicate(timeout=_duration(deadline, 10, name))
+        except subprocess.TimeoutExpired as exc:
+            if _stop_owned_group(process, self.deadline):
+                self.active_groups.discard(process.pid)
+            raise ProbeError(name) from exc
+        if _group_alive(process.pid):
+            if _stop_owned_group(process, self.deadline):
+                self.active_groups.discard(process.pid)
+            raise ProbeError(name)
+        self.active_groups.discard(process.pid)
+        require(process.returncode == 0 and len(output) <= limit, name)
+        return output
 
     def _env(self, database: Path, *, plugin: bool) -> dict[str, str]:
         env = os.environ.copy()
@@ -261,9 +396,13 @@ class Probe:
 
     def prepare(self) -> tuple[Path, Path]:
         os.umask(0o077)
-        self.temporary = tempfile.TemporaryDirectory(prefix="redmine-plugin-bridge-")
-        self.root = Path(self.temporary.name)
+        self.root = Path(tempfile.mkdtemp(prefix="redmine-plugin-bridge-"))
         require(stat.S_IMODE(self.root.stat().st_mode) == 0o700, "scratch-mode")
+        commit = self._capture("source-commit", ["git", "rev-parse", "HEAD"],
+                               deadline=self.run_deadline, limit=64).strip()
+        require(len(commit) == 40 and all(byte in b"0123456789abcdef" for byte in commit),
+                "source-commit")
+        self.source_commit = commit.decode("ascii")
         self.tree = self.root / "source"
         self._run("worktree-add", ["git", "worktree", "add", "--detach",
                                    str(self.tree), "HEAD"], cwd=self.source, timeout=30)
@@ -307,12 +446,11 @@ class Probe:
         _duration(self.run_deadline, 45, "whole-probe-deadline")
         require(not socket.exists(), "socket-stale")
         with self._log(name) as output:
-            process = subprocess.Popen(
+            process = self._spawn(
                 ["bundle", "exec", "puma", "-b", f"unix://{socket}", "-e", "test"],
                 cwd=self.worktree, env=self._env(database, plugin=plugin),
-                stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+                output=output,
             )
-        self.processes.append(process)
         deadline = time.monotonic() + _duration(
             self.run_deadline, 45, "whole-probe-deadline"
         )
@@ -326,30 +464,33 @@ class Probe:
         raise ProbeError("puma-start-timeout")
 
     def stop_puma(self, process: subprocess.Popen[bytes], socket: Path) -> None:
-        if process.poll() is None:
-            if time.monotonic() >= self.run_deadline:
-                _signal_owned(process, signal.SIGKILL)
-            else:
-                _signal_owned(process, signal.SIGTERM)
-                try:
-                    process.wait(timeout=min(3, max(0.05, self.run_deadline - time.monotonic())))
-                except subprocess.TimeoutExpired:
-                    _signal_owned(process, signal.SIGKILL)
-            if process.poll() is None:
-                process.wait(timeout=min(5, max(0.05, self.deadline - time.monotonic())))
+        stopped = _stop_owned_group(
+            process, self.deadline, graceful=time.monotonic() < self.run_deadline,
+        )
+        if stopped:
+            self.active_groups.discard(process.pid)
         if socket.exists():
             socket.unlink()
-        require(process.poll() is not None and not socket.exists(), "puma-cleanup")
+        require(stopped and not socket.exists(), "puma-cleanup")
 
     def keep_wal(self, database: Path) -> None:
-        self.wal_keeper = sqlite3.connect(
-            database, timeout=_duration(self.run_deadline, 5, "whole-probe-deadline"),
+        ready = self.scratch / "wal-ready"
+        self.wal_keeper = self._spawn(
+            [sys.executable, str(self.source / "tools/plugin_contract_bridge_probe.py"),
+             "--wal-keeper", "--scratch", str(self.scratch), "--database", str(database)],
+            cwd=self.source,
         )
-        self.wal_keeper.execute("PRAGMA journal_mode=WAL")
-        self.wal_keeper.execute("BEGIN")
-        self.wal_keeper.execute("SELECT count(*) FROM issue_statuses").fetchone()
-        require(all(Path(f"{database}{suffix}").is_file() for suffix in ("-wal", "-shm")),
-                "wal-sidecars")
+        deadline = time.monotonic() + _duration(
+            self.run_deadline, 5, "whole-probe-deadline"
+        )
+        while time.monotonic() < deadline:
+            require(self.wal_keeper.poll() is None, "wal-keeper-exited")
+            if ready.exists() and all(Path(f"{database}{suffix}").is_file()
+                                      for suffix in ("-wal", "-shm")):
+                require(_mode_600(ready), "wal-ready-mode")
+                return
+            time.sleep(0.05)
+        raise ProbeError("wal-sidecars")
 
     def verify_plugin_free_registration(self, database: Path) -> None:
         runner = self.scratch / "verify-plugin-free.rb"
@@ -361,69 +502,119 @@ class Probe:
                                                 str(runner)],
                   env=self._env(database, plugin=False))
 
+    def _cleanup_command(self, name: str, command: list[str], *, limit: float) -> bool:
+        process: subprocess.Popen[bytes] | None = None
+        try:
+            process = self._spawn(command, cwd=self.source)
+            result = process.wait(timeout=_duration(self.deadline, limit, name))
+        except (OSError, subprocess.TimeoutExpired, ProbeError):
+            if process is not None and _stop_owned_group(process, self.deadline):
+                self.active_groups.discard(process.pid)
+            return False
+        if _group_alive(process.pid):
+            if _stop_owned_group(process, self.deadline):
+                self.active_groups.discard(process.pid)
+            return False
+        self.active_groups.discard(process.pid)
+        return result == 0
+
+    def _registered_worktree(self) -> bool | None:
+        if self.tree is None:
+            return False
+        try:
+            listing = self._capture("worktree-list", ["git", "worktree", "list",
+                                                      "--porcelain"],
+                                    deadline=self.deadline)
+        except (OSError, ProbeError):
+            return None
+        target = b"worktree " + os.fsencode(self.tree)
+        return target in listing.splitlines()
+
+    def _write_residual(self, failures: list[str], registered: bool | None) -> None:
+        details = {
+            "schema": "redmine-plugin-bridge-residual-v1",
+            "source_commit": self.source_commit,
+            "source": str(self.source),
+            "scratch": str(self.root) if self.root is not None else None,
+            "owner_uid": os.geteuid(),
+            "active_groups": sorted(group for group in self.active_groups
+                                    if _group_alive(group)),
+            "registered_worktree": registered,
+            "failures": sorted(set(failures)),
+        }
+        path = self.residual_dir / (
+            "redmine-plugin-bridge-residual-" + secrets.token_hex(12) + ".json"
+        )
+        _private_file(path, (json.dumps(details, sort_keys=True) + "\n").encode())
+        require(_mode_600(path), "residual-manifest-mode")
+        self.residual_manifest = path
+
     def cleanup(self) -> None:
         failures: list[str] = []
-        for process in self.processes:
-            if process.poll() is None:
-                try:
-                    _signal_owned(process, signal.SIGTERM)
-                except (OSError, ProbeError):
-                    failures.append("process-group")
-        grace_end = min(time.monotonic() + 5, self.deadline - 35)
+        for group in tuple(self.active_groups):
+            try:
+                _signal_group(group, signal.SIGTERM)
+            except (OSError, ProbeError):
+                failures.append("process-group")
+        grace_end = min(time.monotonic() + 3, self.deadline - 45)
         while time.monotonic() < grace_end and any(
-            process.poll() is None for process in self.processes
+            _group_alive(group) for group in self.active_groups
         ):
             time.sleep(0.05)
-        for process in self.processes:
-            if process.poll() is None:
+        for group in tuple(self.active_groups):
+            if _group_alive(group):
                 try:
-                    _signal_owned(process, signal.SIGKILL)
+                    _signal_group(group, signal.SIGKILL)
                 except (OSError, ProbeError):
                     failures.append("process-kill")
-        reap_end = min(time.monotonic() + 5, self.deadline - 30)
+        reap_end = min(time.monotonic() + 3, self.deadline - 40)
         for process in self.processes:
             if process.poll() is None:
                 try:
                     process.wait(timeout=max(0.05, reap_end - time.monotonic()))
                 except subprocess.TimeoutExpired:
                     failures.append("process-leftover")
-            if process.poll() is None:
+        for group in tuple(self.active_groups):
+            if _group_alive(group):
                 failures.append("process-leftover")
-        if self.wal_keeper is not None:
-            try:
-                self.wal_keeper.close()
-            except sqlite3.Error:
-                failures.append("wal-close")
-        if self.tree is not None:
-            rails_log = self.tree / "log/test.log"
-            if rails_log.exists():
-                try:
-                    _redact_and_scan(rails_log)
-                except (OSError, ProbeError):
-                    failures.append("rails-log-mask")
-        for path in self.logs:
-            try:
-                _redact_and_scan(path)
-            except (OSError, ProbeError):
-                failures.append("masked-log")
-        if self.tree is not None and self.worktree_added:
-            try:
-                result = subprocess.run(["git", "worktree", "remove", "--force",
-                                         str(self.tree)], cwd=self.source,
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                        timeout=min(30, max(0.05, self.deadline - time.monotonic())),
-                                        check=False)
-                if result.returncode != 0:
-                    failures.append("worktree-remove")
-            except (OSError, subprocess.TimeoutExpired):
+            else:
+                self.active_groups.discard(group)
+        worker = str(self.source / "tools/plugin_contract_bridge_probe.py")
+        if self.root is not None and self.root.exists():
+            if not self._cleanup_command(
+                "mask-worker", [sys.executable, worker, "--cleanup-worker", "mask",
+                                "--scratch", str(self.root)], limit=20,
+            ):
+                failures.append("mask-worker")
+        if self.tree is not None and (self.worktree_added or self.tree.exists()):
+            if not self._cleanup_command(
+                "worktree-remove", ["git", "worktree", "remove", "--force",
+                                    str(self.tree)], limit=20,
+            ):
                 failures.append("worktree-remove")
-        if self.temporary is not None:
-            try:
-                self.temporary.cleanup()
-            except OSError:
+        if self.root is not None and self.root.exists():
+            if not self._cleanup_command(
+                "scratch-remove", [sys.executable, worker, "--cleanup-worker", "remove",
+                                   "--scratch", str(self.root)], limit=15,
+            ):
                 failures.append("scratch-remove")
+        registered = self._registered_worktree()
+        if registered is not False:
+            failures.append("worktree-registered")
+        if self.root is not None and self.root.exists():
+            failures.append("scratch-leftover")
+        for group in tuple(self.active_groups):
+            if _group_alive(group):
+                failures.append("process-leftover")
+            else:
+                self.active_groups.discard(group)
         if time.monotonic() > self.deadline:
             failures.append("cleanup-deadline")
+        if (self.root is not None and self.root.exists()) or registered is not False or self.active_groups:
+            try:
+                self._write_residual(failures, registered)
+            except (OSError, ProbeError):
+                failures.append("residual-manifest")
         if failures:
             raise ProbeError("cleanup")
 
@@ -664,7 +855,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lock-file", type=Path)
     parser.add_argument("--inject-wrong-token", action="store_true",
                         help="Test-only failure injection for the positive owner control")
+    parser.add_argument("--cleanup-worker", choices=("mask", "remove"),
+                        help=argparse.SUPPRESS)
+    parser.add_argument("--wal-keeper", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--scratch", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--database", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.cleanup_worker is not None:
+        return _cleanup_worker(args.cleanup_worker, args.scratch) if args.scratch else 2
+    if args.wal_keeper:
+        return _wal_worker(args.scratch, args.database) if args.scratch and args.database else 2
     source = args.source.resolve(strict=True)
     lock_file = args.lock_file or source / "Gemfile.lock"
     if not lock_file.is_file():
