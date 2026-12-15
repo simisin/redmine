@@ -393,6 +393,7 @@ from python_project_documents_index_xml_route import project_documents_index_xml
 sys.path.insert(0, str(ROOT / "python_tests"))
 import test_python_wiki_index_route as wiki_fixture
 import test_python_project_documents_index_xml_route as documents_xml_fixture
+import test_python_document_detail_xml_route as document_detail_xml_fixture
 from python_users_index_route import UsersIndexRouteUnavailable
 from python_trackers_route import (
     CORE_FIELDS, _approval_digest as tracker_json_digest,
@@ -13067,6 +13068,261 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b"<native/>", output[1]["body"])
         self.assertEqual(1, len(self.backend.requests))
         self.assertEqual(0, front.project_documents_index_xml_owned_responses)
+
+    def prepare_document_detail_xml_owner(self):
+        fixture = document_detail_xml_fixture.DocumentDetailXmlRouteTest(
+            "test_exact_detail_with_attachment_updated_on_and_escaping"
+        )
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            document_detail_xml_database=fixture.path,
+            document_detail_xml_owner_mode=True,
+            document_detail_xml_owner_token=b"synthetic-document-detail-xml-token-test-only",
+            document_detail_xml_public_host="redmine.example.test",
+        )
+        prefix = b"x-redmine-python-document-detail-xml-"
+        approval = (
+            204,
+            [(prefix + b"preflight", b"approved"),
+             (prefix + b"document-id", b"11"),
+             (prefix + b"project-id", b"3"),
+             (prefix + b"category-id", b"9"),
+             (prefix + b"admin-id", b"5"),
+             (prefix + b"digest", document_detail_xml_fixture._digest(fixture.values).encode()),
+             (b"cache-control", b"private, no-store"),
+             (b"content-length", b"0"),
+             (b"x-frame-options", b"SAMEORIGIN"),
+             (b"x-content-type-options", b"nosniff"),
+             (b"x-download-options", b"noopen"),
+             (b"x-permitted-cross-domain-policies", b"none"),
+             (b"x-xss-protection", b"1; mode=block"),
+             (b"referrer-policy", b"strict-origin-when-cross-origin")],
+            [b""],
+        )
+        return fixture, front, approval
+
+    async def test_document_detail_xml_two_approvals_and_second_denial_retry(self):
+        fixture, front, approval = self.prepare_document_detail_xml_owner()
+        headers = [(b"host", b"redmine.example.test"),
+                   (b"accept-encoding", b"identity"),
+                   (b"x-redmine-api-key", b"a" * 40)]
+        self.backend.scripted_responses = [approval, approval]
+        output = await self.request(
+            front=front, method="GET", path=b"/documents/11.xml",
+            query=b"", chunks=[b""], headers=headers,
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(fixture.render(), output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(1, front.document_detail_xml_owned_responses)
+        self.assertFalse(any(name.startswith(b"x-redmine-python-")
+                             for name, _ in output[0]["headers"]))
+
+        prefix = b"x-redmine-python-document-detail-xml-"
+        for second in (
+            (204, [(name, b"0" * 64 if name == prefix + b"digest" else value)
+                   for name, value in approval[1]], [b""]),
+            (403, [(prefix + b"preflight", b"denied")], [b"private"]),
+        ):
+            with self.subTest(status=second[0]):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [approval, second, (200, [], [b"<native/>"])]
+                output = await self.request(
+                    front=front, method="GET", path=b"/documents/11.xml",
+                    query=b"", chunks=[b""], headers=headers,
+                )
+                self.assertEqual(b"<native/>", output[1]["body"])
+                self.assertEqual(3, len(self.backend.requests))
+                self.assertNotIn(prefix + b"preflight",
+                                 [name for name, _ in self.backend.requests[2]["headers"]])
+
+    async def test_document_detail_xml_first_marked_denial_is_forwarded_filtered(self):
+        _fixture, front, _approval = self.prepare_document_detail_xml_owner()
+        private = b"x-redmine-python-document-detail-xml-preflight"
+        self.backend.scripted_responses = [
+            (403, [(private, b"denied"), (b"content-type", b"text/plain")], [b"denied"])
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/documents/11.xml",
+            query=b"", chunks=[b""],
+            headers=[(b"host", b"redmine.example.test"),
+                     (b"accept-encoding", b"identity"),
+                     (b"x-redmine-api-key", b"a" * 40)],
+        )
+        self.assertEqual(403, output[0]["status"])
+        self.assertEqual(b"denied", output[1]["body"])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertNotIn(private, [name for name, _ in output[0]["headers"]])
+
+    async def test_document_detail_xml_stale_snapshot_uses_ordinary_retry(self):
+        fixture, front, approval = self.prepare_document_detail_xml_owner()
+        fixture.db.execute("UPDATE documents SET title='Changed' WHERE id=11")
+        fixture.db.commit()
+        self.backend.scripted_responses = [approval, (200, [], [b"<native/>"])]
+        output = await self.request(
+            front=front, method="GET", path=b"/documents/11.xml",
+            query=b"", chunks=[b""],
+            headers=[(b"host", b"redmine.example.test"),
+                     (b"accept-encoding", b"identity"),
+                     (b"x-redmine-api-key", b"a" * 40)],
+        )
+        self.assertEqual(b"<native/>", output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(0, front.document_detail_xml_owned_responses)
+
+    async def test_document_detail_xml_oversized_escaped_body_uses_ordinary_retry(self):
+        fixture, front, approval = self.prepare_document_detail_xml_owner()
+        description = "&" * 16_384
+        fixture.db.execute(
+            "UPDATE documents SET description = ? WHERE id = 11", (description,)
+        )
+        fixture.db.commit()
+        fixture.values[10] = description
+        digest = document_detail_xml_fixture._digest(fixture.values).encode()
+        approval = (approval[0], [
+            (name, digest if name.endswith(b"-digest") else value)
+            for name, value in approval[1]
+        ], approval[2])
+        self.backend.scripted_responses = [approval, (200, [], [b"<native/>"])]
+        output = await self.request(
+            front=front, method="GET", path=b"/documents/11.xml",
+            query=b"", chunks=[b""],
+            headers=[(b"host", b"redmine.example.test"),
+                     (b"accept-encoding", b"identity"),
+                     (b"x-redmine-api-key", b"a" * 40)],
+        )
+        self.assertEqual(b"<native/>", output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(0, front.document_detail_xml_owned_responses)
+
+    async def test_document_detail_xml_file_replacement_uses_ordinary_retry(self):
+        for suffix in ("", "-wal", "-shm"):
+            with self.subTest(suffix=suffix):
+                fixture, front, approval = self.prepare_document_detail_xml_owner()
+                target = Path(f"{fixture.path}{suffix}")
+                original_inode = target.stat().st_ino
+                calls = 0
+
+                def replace_at_second_fingerprint(path, deadline):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:
+                        replacement = target.with_name(f"{target.name}.replacement")
+                        replacement.write_bytes(target.read_bytes())
+                        replacement.chmod(stat.S_IMODE(target.stat().st_mode))
+                        os.replace(replacement, target)
+                    return document_detail_xml_fixture._secure_fingerprint(path, deadline)
+
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [
+                    approval, (200, [], [b"<native/>"])
+                ]
+                with patch("python_document_detail_xml_route._secure_fingerprint",
+                           side_effect=replace_at_second_fingerprint):
+                    output = await self.request(
+                        front=front, method="GET", path=b"/documents/11.xml",
+                        query=b"", chunks=[b""],
+                        headers=[(b"host", b"redmine.example.test"),
+                                 (b"accept-encoding", b"identity"),
+                                 (b"x-redmine-api-key", b"a" * 40)],
+                    )
+                self.assertEqual(2, calls)
+                self.assertNotEqual(original_inode, target.stat().st_ino)
+                self.assertEqual(b"<native/>", output[1]["body"])
+                self.assertEqual(2, len(self.backend.requests))
+                self.assertEqual(0, front.document_detail_xml_owned_responses)
+
+    async def test_document_detail_xml_expired_deadline_uses_ordinary_retry(self):
+        _fixture, front, approval = self.prepare_document_detail_xml_owner()
+        self.backend.scripted_responses = [approval, (200, [], [b"<native/>"])]
+        with patch("python_document_detail_xml_route.READ_SECONDS", 0.0):
+            output = await self.request(
+                front=front, method="GET", path=b"/documents/11.xml",
+                query=b"", chunks=[b""],
+                headers=[(b"host", b"redmine.example.test"),
+                         (b"accept-encoding", b"identity"),
+                         (b"x-redmine-api-key", b"a" * 40)],
+            )
+        self.assertEqual(b"<native/>", output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(0, front.document_detail_xml_owned_responses)
+
+    def test_document_detail_xml_rejects_approval_header_drift(self):
+        _fixture, front, approval = self.prepare_document_detail_xml_owner()
+        valid = approval[1]
+        self.assertIsNotNone(front._document_detail_xml_approval(204, valid, b""))
+        for extra in ((b"set-cookie", b"synthetic=1"), (b"x-extra", b"unexpected"),
+                      (b"cache-control", b"private, no-store"), valid[5]):
+            with self.subTest(extra=extra[0]):
+                self.assertIsNone(front._document_detail_xml_approval(
+                    204, valid + [extra], b"",
+                ))
+
+    async def test_document_detail_xml_raw_credential_and_encoding_gates(self):
+        _fixture, front, _approval = self.prepare_document_detail_xml_owner()
+        good = [(b"host", b"redmine.example.test"),
+                (b"accept-encoding", b"identity"),
+                (b"x-redmine-api-key", b"a" * 40)]
+        cases = (
+            [header for header in good if header[0] != b"accept-encoding"],
+            good + [(b"Accept-Encoding", b"identity")],
+            good[:1] + [(b"accept-encoding", b"gzip")] + good[2:],
+            good[:1] + [(b"accept-encoding", b"Identity")] + good[2:],
+            good[:1] + [(b"accept-encoding", b"identity, gzip")] + good[2:],
+            [header for header in good if header[0] != b"x-redmine-api-key"],
+            good + [(b"X-Redmine-API-Key", b"a" * 40)],
+            good[:-1] + [(b"x-redmine-api-key", b"A" * 40)],
+            good[:-1] + [(b"x-redmine-api-key", b"a" * 39)],
+            good[:-1] + [(b"x-redmine-api-key", b"a" * 40 + b",b")],
+            good + [(b"authorization", b"Basic synthetic")],
+            good + [(b"authorization", b"Bearer synthetic")],
+            good + [(b"proxy-authorization", b"Basic synthetic")],
+            good + [(b"x-redmine-switch-user", b"admin")],
+            good + [(b"x-auth-request-user", b"admin")],
+            good + [(b"x-api-key", b"synthetic")],
+            good + [(b"cookie", b"synthetic=1")],
+        )
+        prefix = b"x-redmine-python-document-detail-xml-preflight"
+        for headers in cases:
+            with self.subTest(headers=[name for name, _ in headers]):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+                output = await self.request(
+                    front=front, method="GET", path=b"/documents/11.xml",
+                    query=b"", chunks=[b""], headers=headers,
+                )
+                self.assertEqual(b"<native/>", output[1]["body"])
+                self.assertEqual(1, len(self.backend.requests))
+                self.assertNotIn(prefix,
+                                 [name for name, _ in self.backend.requests[0]["headers"]])
+
+    async def test_document_detail_xml_query_and_flag_off_use_plain_rails(self):
+        _fixture, front, _approval = self.prepare_document_detail_xml_owner()
+        headers = [(b"host", b"redmine.example.test"),
+                   (b"accept-encoding", b"identity"),
+                   (b"x-redmine-api-key", b"a" * 40)]
+        for path, query in ((b"/documents/011.xml", b""),
+                            (b"/documents/11.xml", b"key=synthetic")):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+            output = await self.request(
+                front=front, method="GET", path=path, query=query,
+                chunks=[b""], headers=headers,
+            )
+            self.assertEqual(b"<native/>", output[1]["body"])
+            self.assertEqual(1, len(self.backend.requests))
+        front.document_detail_xml_owner_mode = False
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+        output = await self.request(
+            front=front, method="GET", path=b"/documents/11.xml", query=b"",
+            chunks=[b""], headers=headers,
+        )
+        self.assertEqual(b"<native/>", output[1]["body"])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertEqual(0, front.document_detail_xml_owned_responses)
 
 
 if __name__ == "__main__":
