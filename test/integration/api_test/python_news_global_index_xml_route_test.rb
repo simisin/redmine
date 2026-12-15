@@ -50,6 +50,11 @@ class Redmine::ApiTest::PythonNewsGlobalIndexXmlRouteTest < Redmine::ApiTest::Ba
      'X-Forwarded-Proto' => 'https'}
   end
 
+  def require_sqlite_owner!
+    skip 'The global News XML owner supports SQLite only' unless
+      ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+  end
+
   def rack_request(path = '/news.xml', marked: true, extra_headers: {})
     User.current = nil
     env = Rack::MockRequest.env_for("https://#{PUBLIC_HOST}#{path}", :method => 'GET')
@@ -111,8 +116,7 @@ class Redmine::ApiTest::PythonNewsGlobalIndexXmlRouteTest < Redmine::ApiTest::Ba
   end
 
   test 'empty, one, two and twenty five rows have native XML bytes' do
-    skip 'The global News XML owner supports SQLite only' unless
-      ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+    require_sqlite_owner!
 
     with_empty_news do
       with_settings(rest_api_enabled: '1', login_required: '0',
@@ -138,6 +142,7 @@ class Redmine::ApiTest::PythonNewsGlobalIndexXmlRouteTest < Redmine::ApiTest::Ba
   end
 
   test 'credentials, policy, plugins and overrides retain Rails' do
+    require_sqlite_owner!
     with_empty_news do
       add_news(0)
       with_settings(rest_api_enabled: '1', login_required: '0',
@@ -165,6 +170,7 @@ class Redmine::ApiTest::PythonNewsGlobalIndexXmlRouteTest < Redmine::ApiTest::Ba
   end
 
   test 'role, project, source and effective view helper drift deny approval' do
+    require_sqlite_owner!
     with_empty_news do
       add_news(0)
       with_settings(rest_api_enabled: '1', login_required: '0',
@@ -207,6 +213,7 @@ class Redmine::ApiTest::PythonNewsGlobalIndexXmlRouteTest < Redmine::ApiTest::Ba
   end
 
   test 'first-use anonymous group and callback drift deny approval' do
+    require_sqlite_owner!
     with_empty_news do
       with_settings(rest_api_enabled: '1', login_required: '0',
                     user_format: 'firstname_lastname') do
@@ -229,6 +236,23 @@ class Redmine::ApiTest::PythonNewsGlobalIndexXmlRouteTest < Redmine::ApiTest::Ba
         ensure
           filter.instance_variable_set(:@actions, original)
         end
+      end
+    end
+  end
+
+  test 'non SQLite adapters keep native XML without private approval' do
+    skip 'This fallback test requires a non-SQLite adapter' if
+      ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+
+    with_empty_news do
+      with_settings(rest_api_enabled: '1', login_required: '0',
+                    user_format: 'firstname_lastname') do
+        native_status, _native_headers, native_body = rack_request(marked: false)
+        marked_status, marked_headers, marked_body = rack_request
+        assert_equal 200, native_status
+        assert_equal 200, marked_status
+        assert_nil marked_headers[OWNER_HEADER]
+        assert_equal native_body, marked_body
       end
     end
   end
