@@ -458,6 +458,8 @@ class Probe:
             "viewer = User.find(7)\n"
             "role = Role.create!(name: 'Bridge viewer', permissions: [:view_issues])\n"
             "Member.create!(user: viewer, project: issue.project, role_ids: [role.id])\n"
+            "viewer.pref.save!\n"
+            "raise 'viewer preference missing' unless viewer.pref.persisted?\n"
             "raise 'viewer cannot see issue' unless issue.visible?(viewer)\n"
             "raise 'viewer may edit issue' if viewer.allowed_to?(:edit_issues, issue.project)\n"
         ).encode())

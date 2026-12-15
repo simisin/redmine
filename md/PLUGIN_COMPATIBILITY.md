@@ -73,7 +73,8 @@ python3 tools/plugin_contract_bridge_probe.py
 ```
 
 The probe creates a private disposable worktree and two independent SQLite
-copies. It compares an authorized plugin route write, a read-only member's
+copies after seeding the viewer's preference. It compares an authorized plugin
+route write, a read-only member's
 403 denial without a write, and a plugin hook's persisted change to a core
 issue creation through direct Puma and the Python front. A persistent SQLite
 `data_version` observer must remain unchanged across each denied request,
