@@ -13,7 +13,7 @@ module Redmine
       "lib/plugins/acts_as_attachable/lib/acts_as_attachable.rb" => "f6374b5add51975cd72f15c62397baad3264f797cd225c7ec96890923ea5654f", # gitleaks:allow -- public source SHA-256
       "Gemfile" => "f45431a67886d44f0c6aea6ede48109572755ed8461754dc8465dfa5438971c8", # gitleaks:allow -- public source SHA-256
       "app/controllers/application_controller.rb" => "fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7", # gitleaks:allow -- public source SHA-256
-      "app/controllers/news_controller.rb" => "1d41e424af5e033df763323b1650ba9e170190e84c71c98f53f736130c8b05c7", # gitleaks:allow -- public source SHA-256
+      "app/controllers/news_controller.rb" => "a91721496e235ed2d71b1a6850cd5232ce1964330edce7cfd91de878a8adf78d", # gitleaks:allow -- public source SHA-256
       "app/controllers/projects_controller.rb" => "3ced76a29bf3bf34c6c4727b2bdedfc4d4c638e4e73bd95386caf7503d2a2a5d", # gitleaks:allow -- public source SHA-256
       "app/helpers/application_helper.rb" => "46d0656476f8373d51f0fb5162a18790e7ae21fd8d9ce5b16fa14574e6a24947", # gitleaks:allow -- public source SHA-256
       "app/helpers/attachments_helper.rb" => "efe0195094bf223c05c8c50f4e8723b6f60d1dccf6944f253b93ec44b58ebdbb", # gitleaks:allow -- public source SHA-256
@@ -49,7 +49,7 @@ module Redmine
       "lib/redmine/plugin.rb" => "72445250fc4dd92761d783d815047755192a5c99f2602628caaed666d204fee4", # gitleaks:allow -- public source SHA-256
       "lib/redmine/plugin_loader.rb" => "2985dd12a247836c7f33fe486441cf6716f0cf07c0d8f2c7d993ef2d25699ac2", # gitleaks:allow -- public source SHA-256
       "lib/redmine/preparation.rb" => "3f47ea2cd281012d8351c88537bebb76650e9f7db400b8cd56526edae10a389c", # gitleaks:allow -- public source SHA-256
-      "lib/redmine/project_detail_xml_owner_guard.rb" => "1b2101aa1063853402365495faf537cde5f4793b60c0d9a2e83ec47ef878c530", # gitleaks:allow -- public source SHA-256
+      "lib/redmine/project_detail_xml_owner_guard.rb" => "67406fa2cc3a4f9fa50e41239c621e4e29861884f27220ff308e04cb80bdc1e5", # gitleaks:allow -- public source SHA-256
       "lib/redmine/project_jump_box.rb" => "e5dc6e7dfe44954d4e6d949bb3055c470bc47a5dc141093bd81cf1445c7ad0f9", # gitleaks:allow -- public source SHA-256
       "lib/redmine/projects_xml_owner_guard.rb" => "3d01cb64aaf6370d8a3120b0a5439422198b3d927853263e3bcfda5b049aa9c7", # gitleaks:allow -- public source SHA-256
       "lib/redmine/reaction.rb" => "4ceead4c855c4c05d26c72d90615feeb64b616d3cb401f32eaba0f0e01ef1b31", # gitleaks:allow -- public source SHA-256
@@ -59,7 +59,7 @@ module Redmine
       "lib/redmine/views/builders/structure.rb" => "33fd36e7993d53b0adff93b1c65790befeb625bfbe372a79adb75499bb88981b", # gitleaks:allow -- public source SHA-256
       "lib/redmine/views/builders/xml.rb" => "a8d09c813a45635fe6730f96f2884107ba14a1c10d07beee4baae70368463273", # gitleaks:allow -- public source SHA-256
       "requirements-python-front-controller.txt" => "8f0d18190bce7f2d5e23323da5c35bd152d3ee02fd54a0c94739705abd8977a0", # gitleaks:allow -- public source SHA-256
-      "tools/python_front_controller.py" => "f7fdb9a1a2fce3df08d79a670a9d119f912a96f4d0f424eac6d35bea25b71bab", # gitleaks:allow -- public source SHA-256
+      "tools/python_front_controller.py" => "f373133ccfb334665f214e30b0cb25e808163d68cfe79f574d753ba04741c46c", # gitleaks:allow -- public source SHA-256
       "tools/python_news_index_route.py" => "06ba9ebe6d3560b501d3ff7fdd7d1b0361959253a25209b0577824c18c25b8e7", # gitleaks:allow -- public source SHA-256
       "tools/python_news_route.py" => "7b0a2b06219d77b85f10a879c54e1404387f7b2bd851cd8a939b6655890daf8f", # gitleaks:allow -- public source SHA-256
       "tools/python_project_detail_xml_route.py" => "fda9c6f7ed23e4400aa70084d224bd100a64f31eb35b3697886d6eafb0160628", # gitleaks:allow -- public source SHA-256
@@ -105,6 +105,7 @@ module Redmine
       ["around", "track_python_news_detail_xml_sql", [["AbstractController::Callbacks::ActionFilter", ["track_python_news_detail_xml_sql"], "only", ["show"]]], []],
       ["around", "track_python_project_news_index_xml_sql", [["AbstractController::Callbacks::ActionFilter", ["track_python_project_news_index_xml_sql"], "only", ["index"]]], []],
       ["around", "track_python_global_news_index_sql", [["AbstractController::Callbacks::ActionFilter", ["track_python_global_news_index_sql"], "only", ["index"]]], []],
+      ["around", "track_python_news_global_index_xml_sql", [["AbstractController::Callbacks::ActionFilter", ["track_python_news_global_index_xml_sql"], "only", ["index"]]], []],
       ["before", "guard_wiki_extensions_emoticon", [], []],
       ["around", "track_python_users_detail_sql", [], []],
       ["before", "guard_python_users_detail_builtins", [], []],
