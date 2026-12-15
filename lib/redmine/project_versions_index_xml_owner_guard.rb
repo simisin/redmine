@@ -10,7 +10,7 @@ require 'redmine/views/builders/xml'
 module Redmine
   module ProjectVersionsIndexXmlOwnerGuard
     SOURCE_SHA256 = {
-      'app/controllers/versions_controller.rb' => 'f80076d0e25c3dac2ea0939ac33185c1da6506b8872283209bdad52cc10af5ff',
+      'app/controllers/versions_controller.rb' => 'd2383ffe3f4692560e8c8b8667fdd605364559620481803af378618bc50d7120',
       'app/views/versions/index.api.rsb' => 'a8e3ef237877d5bbef245703cd36be95b44976e9631da01a698ec9178faf0cdc', # gitleaks:allow -- public source SHA-256
       'app/models/version.rb' => '6b636b84a82447434b3b5ec149eefa08a774c6a1973d1f2ffbeb6656131177bf',
       'app/models/project.rb' => '0a75d07b23a91abe8b32ef12c0cd2e02be62b5b1defb150e383161913120441d',
@@ -39,8 +39,8 @@ module Redmine
       'lib/redmine/views/builders/structure.rb' =>
         '33fd36e7993d53b0adff93b1c65790befeb625bfbe372a79adb75499bb88981b',
       'lib/redmine/views/builders/xml.rb' => 'a8d09c813a45635fe6730f96f2884107ba14a1c10d07beee4baae70368463273',
-      'lib/redmine/news_detail_xml_owner_guard.rb' => 'a16b45826f04e69eaaa998361e084eb4455aefe4449489df7606ccedd374af49',
-      'tools/python_front_controller.py' => '6af70bf2952c146e3c181db066b238e2f9db13ed28a540f8341379bbe8b1e1a7',
+      'lib/redmine/news_detail_xml_owner_guard.rb' => 'bf37e61accd84dbdc75d00c7f861e825294df6278745f61999f270eadfc46045',
+      'tools/python_front_controller.py' => '8e5bb4f184041d5bae594b33d58175f6ff649d20c9e40bcd624be8d8264e01c5',
       'tools/python_project_versions_index_xml_route.py' => '1edf825361e6f026aaa97d2e5aac20504976ac23fa4f9ce329260313c0e5fad8',
       'tools/python_project_news_index_xml_route.py' => 'f5b0bd8c9bc6e3df5c0de8c3abc83fbe48b19e7699649c6b4ca85f5654d8107c',
       'tools/python_news_detail_xml_route.py' => '668a8c8043b50b3d4f577cb52912227fe9d7a027a70476d8d3f5563f34d355f5',
@@ -56,6 +56,9 @@ module Redmine
     }.freeze
 
     EXPECTED_CALLBACKS = [
+      ['around', 'track_python_version_detail_xml_sql',
+       [['AbstractController::Callbacks::ActionFilter',
+         ['track_python_version_detail_xml_sql'], 'only', ['show']]], []],
       ['around', 'track_python_project_versions_index_xml_sql',
        [['AbstractController::Callbacks::ActionFilter',
          ['track_python_project_versions_index_xml_sql'], 'only', ['index']]], []],

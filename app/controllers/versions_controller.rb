@@ -20,6 +20,7 @@
 require 'digest'
 require 'ipaddr'
 require 'redmine/project_versions_index_xml_owner_guard'
+require 'redmine/version_detail_xml_owner_guard'
 
 class VersionsController < ApplicationController
   self.model_object = Version
@@ -31,6 +32,7 @@ class VersionsController < ApplicationController
   before_action :authorize
   prepend_before_action :guard_python_project_versions_index_xml_builtins, :only => :index
   prepend_around_action :track_python_project_versions_index_xml_sql, :only => :index
+  prepend_around_action :track_python_version_detail_xml_sql, :only => :show
 
   accept_api_auth :index, :show, :create, :update, :destroy
 
@@ -82,7 +84,10 @@ class VersionsController < ApplicationController
           reorder("#{Tracker.table_name}.position, #{Issue.table_name}.id").
           to_a
       end
-      format.api {return if python_version_detail_preflight?}
+      format.api do
+        return if request.format.xml? && python_version_detail_xml_preflight?
+        return if python_version_detail_preflight?
+      end
       format.text do
         send_data(version_to_text(@version), type: 'text/plain', filename: "#{@version.name}.txt")
       end
@@ -443,6 +448,190 @@ class VersionsController < ApplicationController
          'X-Redmine-Python-Project-Versions-Index-Xml-Preflight' => 'approved',
          'X-Redmine-Python-Project-Versions-Index-Xml-Project-ID' => @project.id.to_s,
          'X-Redmine-Python-Project-Versions-Index-Xml-Digest' => digest
+    true
+  rescue ArgumentError, EncodingError, TypeError, IOError, SystemCallError,
+         ActiveRecord::ActiveRecordError
+    false
+  end
+
+  def python_version_detail_xml_candidate_request?
+    action_name == 'show' && request.get? && request.format.xml? &&
+      request.path.match?(/\A\/versions\/[1-9][0-9]{0,18}\.xml\z/) &&
+      !request.headers['X-Redmine-Python-Version-Detail-Xml-Preflight'].nil?
+  end
+
+  def track_python_version_detail_xml_sql
+    return yield unless python_version_detail_xml_candidate_request?
+
+    @python_version_detail_xml_sql_wrote = false
+    @python_version_detail_xml_session_before = request.session.to_hash.deep_dup
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      sql = payload[:sql].to_s.lstrip
+      readonly_select = /\ASELECT\b/i.match?(sql) && !/;|--|\/\*|\*\//.match?(sql)
+      @python_version_detail_xml_sql_wrote = true unless readonly_select
+    end
+    begin
+      yield
+      if @python_version_detail_xml_approved &&
+         (@python_version_detail_xml_sql_wrote ||
+          request.session.to_hash != @python_version_detail_xml_session_before)
+        response.headers.keys.grep(/\AX-Redmine-Python-Version-Detail-Xml-/i).each do |name|
+          response.headers.delete(name)
+        end
+      end
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+  end
+
+  def python_version_detail_xml_digest(values)
+    encoded = "redmine.version.detail.xml.approval.v1\0".b
+    encoded << [values.length].pack('n')
+    values.each do |value|
+      kind, raw = case value
+                  when nil then ['N', ''.b]
+                  when Integer
+                    return nil if value.negative?
+
+                    ['I', value.to_s.b]
+                  when String then ['S', value.encode(Encoding::UTF_8).b]
+                  else return nil
+                  end
+      encoded << kind << [raw.bytesize].pack('N') << raw
+    end
+    Digest::SHA256.hexdigest(encoded)
+  end
+
+  def python_version_detail_xml_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_VERSION_DETAIL_XML_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Version-Detail-Xml-Preflight']
+    return false unless ENV['REDMINE_PYTHON_FRONT_VERSION_DETAIL_XML_OWNER'] == '1' &&
+                        token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker.is_a?(String) &&
+                        ActiveSupport::SecurityUtils.secure_compare(token, marker)
+    return false unless request.get? && request.format.xml? && request.query_string.empty? &&
+                        request.content_length.to_i.zero? &&
+                        request.headers['Accept-Encoding'] == 'identity' &&
+                        request.env.keys.grep(/\AHTTP_X_REDMINE_PYTHON_/).sort == %w[
+                          HTTP_X_REDMINE_PYTHON_VERSION_DETAIL_XML_PREFLIGHT
+                        ]
+
+    version_id = params[:id]
+    return false unless version_id.is_a?(String) && version_id.match?(/\A[1-9][0-9]{0,18}\z/) &&
+                        @version.instance_of?(Version) && @version.id.to_s == version_id &&
+                        request.path == "/versions/#{version_id}.xml" &&
+                        @project.instance_of?(Project) && @version.project_id == @project.id
+
+    forbidden = %w[Authorization Proxy-Authorization Cookie X-Redmine-Switch-User
+                   X-Auth-Request-User X-Remote-User Remote-User API-Key X-API-Key
+                   X-Auth-Token X-Access-Token Forwarded X-Real-IP X-Original-URL
+                   X-Rewrite-URL X-Redmine-Nometa If-Match If-None-Match
+                   If-Modified-Since If-Unmodified-Since If-Range Range]
+    return false if forbidden.any? {|name| request.env.key?("HTTP_#{name.upcase.tr('-', '_')}")}
+    return false unless request.env.keys.grep(/\AHTTP_X_FORWARDED_/).sort == %w[
+      HTTP_X_FORWARDED_FOR HTTP_X_FORWARDED_HOST HTTP_X_FORWARDED_PORT HTTP_X_FORWARDED_PROTO
+    ]
+
+    api_key = request.headers['X-Redmine-API-Key']
+    return false unless api_key.is_a?(String) && api_key.match?(/\A[0-9a-f]{40}\z/) &&
+                        request.env['HTTP_X_REDMINE_API_KEY'] == api_key
+
+    user = User.current
+    return false unless user.instance_of?(User) && user.persisted? && user.active? &&
+                        user.admin? && user.oauth_scope.nil? &&
+                        Token.find_token('api', api_key)&.user == user
+
+    project = @project
+    return false unless project.active? && project.is_public? && project.parent_id.nil? &&
+                        project.module_enabled?(:issue_tracking) &&
+                        project.module_enabled?(:time_tracking) &&
+                        user.allowed_to?(:view_time_entries, project) &&
+                        Setting.rest_api_enabled? && !VersionCustomField.exists?
+    return false unless @version.sharing == 'none' &&
+                        %w[open locked closed].include?(@version.status) &&
+                        @version.custom_values.empty? &&
+                        @version.visible_custom_field_values.empty? &&
+                        !Issue.where(:fixed_version_id => @version.id).exists? &&
+                        @version.visible_fixed_issues.estimated_hours == 0.0 &&
+                        @version.spent_hours == 0.0
+    return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i) &&
+                        ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero? &&
+                        Rails.application.config.session_store == ActionDispatch::Session::CookieStore &&
+                        Redmine::VersionDetailXmlOwnerGuard.current?(self)
+    return false unless @python_version_detail_xml_sql_wrote == false &&
+                        request.session.to_hash == @python_version_detail_xml_session_before
+
+    host = ENV['REDMINE_PYTHON_FRONT_VERSION_DETAIL_XML_PUBLIC_HOST'].to_s
+    return false unless host.match?(/\A[a-z0-9.-]+(?::[0-9]{1,5})?\z/i) &&
+                        request.get_header('HTTP_HOST') == host &&
+                        request.get_header('HTTP_X_FORWARDED_HOST') == host &&
+                        request.get_header('HTTP_X_FORWARDED_PROTO') == 'https' &&
+                        request.get_header('HTTP_X_FORWARDED_PORT') ==
+                          (host.split(':', 2)[1] || '443') && request.base_url == "https://#{host}"
+
+    peer = request.get_header('HTTP_X_FORWARDED_FOR').to_s
+    return false unless peer.bytesize.between?(3, 45) && !peer.match?(/[\s,]/) &&
+                        IPAddr.new(peer).to_s == peer
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek)
+
+      position = body.pos
+      begin
+        body.rewind
+        return false unless body.read(1).to_s.empty?
+      ensure
+        body.seek(position)
+      end
+    end
+
+    ids = [@version.id, project.id, user.id]
+    return false unless ids.all? {|id| id.instance_of?(Integer) && id.between?(1, 2**63 - 1)}
+
+    fields = [project.name, @version.name, @version.description,
+              @version.status, @version.sharing, @version.wiki_page_title]
+    return false unless fields.all? {|value| python_project_versions_index_xml_text?(value, 4096)}
+    return false unless fields[0..1].all?(&:present?) &&
+                        (@version.effective_date.nil? || @version.effective_date.instance_of?(Date))
+
+    module_rows = EnabledModule.unscoped.where(:project_id => project.id,
+                                               :name => %w[issue_tracking time_tracking]).
+      limit(3).pluck(:id, :name)
+    module_ids = module_rows.to_h {|id, name| [name, id]}
+    return false unless module_rows.length == 2 &&
+                        module_ids.keys.sort == %w[issue_tracking time_tracking] &&
+                        module_ids.values.all? {|id| id.instance_of?(Integer) && id.between?(1, 2**63 - 1)}
+
+    rest = Setting.unscoped.where(:name => 'rest_api_enabled').limit(2).pluck(:value)
+    return false unless rest == ['1']
+
+    times = [@version.created_on, @version.updated_on]
+    return false unless times.all? do |value|
+      value.is_a?(Time) && value.utc_offset.zero? && value.nsec.zero?
+    end
+
+    values = ['redmine.version.detail.xml.approval.v1', @version.id,
+              project.id, project.name, module_ids['issue_tracking'],
+              module_ids['time_tracking'], user.id, rest.first, @version.name,
+              @version.description, @version.status, @version.effective_date&.iso8601,
+              @version.sharing, @version.wiki_page_title, '0.0', '0.0',
+              @version.created_on.utc.iso8601, @version.updated_on.utc.iso8601]
+    return false if @python_version_detail_xml_sql_wrote ||
+                    request.session.to_hash != @python_version_detail_xml_session_before
+
+    digest = python_version_detail_xml_digest(values)
+    return false unless digest
+
+    head :no_content,
+         'Cache-Control' => 'private, no-store',
+         'X-Redmine-Python-Version-Detail-Xml-Preflight' => 'approved',
+         'X-Redmine-Python-Version-Detail-Xml-Version-ID' => @version.id.to_s,
+         'X-Redmine-Python-Version-Detail-Xml-Project-ID' => project.id.to_s,
+         'X-Redmine-Python-Version-Detail-Xml-Admin-ID' => user.id.to_s,
+         'X-Redmine-Python-Version-Detail-Xml-Digest' => digest
+    @python_version_detail_xml_approved = true
     true
   rescue ArgumentError, EncodingError, TypeError, IOError, SystemCallError,
          ActiveRecord::ActiveRecordError
