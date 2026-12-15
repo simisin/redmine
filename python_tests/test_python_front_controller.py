@@ -396,6 +396,7 @@ import test_python_project_documents_index_xml_route as documents_xml_fixture
 import test_python_document_detail_xml_route as document_detail_xml_fixture
 import test_python_version_detail_xml_route as version_detail_xml_fixture
 import test_python_issue_relation_detail_xml_route as issue_relation_detail_xml_fixture
+import test_python_issue_category_detail_xml_route as issue_category_detail_xml_fixture
 from python_users_index_route import UsersIndexRouteUnavailable
 from python_trackers_route import (
     CORE_FIELDS, _approval_digest as tracker_json_digest,
@@ -13661,6 +13662,159 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b"<native/>", output[1]["body"])
         self.assertEqual(1, len(self.backend.requests))
         self.assertEqual(0, front.issue_relation_detail_xml_owned_responses)
+
+    def prepare_issue_category_detail_xml_owner(self):
+        fixture = issue_category_detail_xml_fixture.IssueCategoryDetailXmlRouteTest(
+            "test_exact_xml_and_principal_ready"
+        )
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            issue_category_detail_xml_database=fixture.path,
+            issue_category_detail_xml_owner_mode=True,
+            issue_category_detail_xml_owner_token=b"synthetic-issue-category-detail-xml-token-test",
+            issue_category_detail_xml_public_host="redmine.example.test",
+        )
+        prefix = b"x-redmine-python-issue-category-detail-xml-"
+        approval = (
+            204,
+            [(prefix + b"preflight", b"approved"),
+             (prefix + b"category-id", b"9"),
+             (prefix + b"project-id", b"3"),
+             (prefix + b"anonymous-id", b"5"),
+             (prefix + b"digest", issue_category_detail_xml_fixture._digest(fixture.values).encode()),
+             (b"cache-control", b"private, no-store"),
+             (b"content-length", b"0"),
+             (b"x-frame-options", b"SAMEORIGIN"),
+             (b"x-content-type-options", b"nosniff"),
+             (b"x-download-options", b"noopen"),
+             (b"x-permitted-cross-domain-policies", b"none"),
+             (b"x-xss-protection", b"1; mode=block"),
+             (b"referrer-policy", b"strict-origin-when-cross-origin")],
+            [b""],
+        )
+        return fixture, front, approval
+
+    async def test_issue_category_detail_xml_two_approvals_and_changed_second_retry(self):
+        fixture, front, approval = self.prepare_issue_category_detail_xml_owner()
+        headers = [(b"host", b"redmine.example.test"),
+                   (b"accept-encoding", b"identity")]
+        self.backend.scripted_responses = [approval, approval]
+        output = await self.request(
+            front=front, method="GET", path=b"/issue_categories/9.xml",
+            query=b"", chunks=[b""], headers=headers,
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(fixture.render(), output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(1, front.issue_category_detail_xml_owned_responses)
+        self.assertFalse(any(name.startswith(b"x-redmine-python-")
+                             for name, _ in output[0]["headers"]))
+
+        prefix = b"x-redmine-python-issue-category-detail-xml-"
+        changed = (204, [(name, b"0" * 64 if name == prefix + b"digest" else value)
+                         for name, value in approval[1]], [b""])
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [approval, changed, (200, [], [b"<native/>"])]
+        output = await self.request(
+            front=front, method="GET", path=b"/issue_categories/9.xml",
+            query=b"", chunks=[b""], headers=headers,
+        )
+        self.assertEqual(b"<native/>", output[1]["body"])
+        self.assertEqual(3, len(self.backend.requests))
+        self.assertNotIn(prefix + b"preflight",
+                         [name for name, _ in self.backend.requests[2]["headers"]])
+
+    async def test_issue_category_detail_xml_first_use_and_stale_snapshot_fallback(self):
+        fixture, front, approval = self.prepare_issue_category_detail_xml_owner()
+        headers = [(b"host", b"redmine.example.test"),
+                   (b"accept-encoding", b"identity")]
+        fixture.update("DELETE FROM users WHERE id = 5")
+        self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+        output = await self.request(
+            front=front, method="GET", path=b"/issue_categories/9.xml",
+            query=b"", chunks=[b""], headers=headers,
+        )
+        self.assertEqual(b"<native/>", output[1]["body"])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertFalse(any(name.startswith(b"x-redmine-python-")
+                             for name, _ in self.backend.requests[0]["headers"]))
+
+        fixture.update("INSERT INTO users VALUES (5,'AnonymousUser',0)")
+        fixture.update("DELETE FROM roles WHERE id = 6")
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+        output = await self.request(
+            front=front, method="GET", path=b"/issue_categories/9.xml",
+            query=b"", chunks=[b""], headers=headers,
+        )
+        self.assertEqual(b"<native/>", output[1]["body"])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertFalse(any(name.startswith(b"x-redmine-python-")
+                             for name, _ in self.backend.requests[0]["headers"]))
+
+        fixture.update("INSERT INTO roles VALUES (6,2,?)", ("---\n- :view_issues\n",))
+        fixture.update("UPDATE issue_categories SET name = 'Changed' WHERE id = 9")
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [approval, (200, [], [b"<native/>"])]
+        output = await self.request(
+            front=front, method="GET", path=b"/issue_categories/9.xml",
+            query=b"", chunks=[b""], headers=headers,
+        )
+        self.assertEqual(b"<native/>", output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
+
+    async def test_issue_category_detail_xml_request_and_normal_204_gates(self):
+        _fixture, front, approval = self.prepare_issue_category_detail_xml_owner()
+        good = [(b"host", b"redmine.example.test"),
+                (b"accept-encoding", b"identity")]
+        for path, query, headers in (
+            (b"/issue_categories/09.xml", b"", good),
+            (b"/issue_categories/9.xml", b"unused=1", good),
+            (b"/issue_categories/9.xml", b"", good + [(b"x-redmine-nometa", b"")]),
+            (b"/issue_categories/9.xml", b"", good + [(b"x-redmine-api-key", b"a" * 40)]),
+            (b"/issue_categories/9.xml", b"", good + [(b"authorization", b"Basic synthetic")]),
+            (b"/issue_categories/9.xml", b"", good + [(b"accept-encoding", b"gzip")]),
+        ):
+            with self.subTest(path=path, query=query, headers=headers):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+                output = await self.request(
+                    front=front, method="GET", path=path, query=query,
+                    chunks=[b""], headers=headers,
+                )
+                self.assertEqual(b"<native/>", output[1]["body"])
+                self.assertEqual(1, len(self.backend.requests))
+        self.backend.requests.clear()
+        output = await self.request(
+            front=front, method="GET", path=b"/issue_categories/9.xml",
+            query=b"", chunks=[b""],
+            headers=good + [(b"host", b"redmine.example.test")],
+        )
+        self.assertEqual(400, output[0]["status"])
+        self.assertEqual(0, len(self.backend.requests))
+        native = (204, [(b"cache-control", b"private, no-store")], [b""])
+        for scripted, count in (([native], 1), ([approval, native], 2)):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = scripted
+            output = await self.request(
+                front=front, method="GET", path=b"/issue_categories/9.xml",
+                query=b"", chunks=[b""], headers=good,
+            )
+            self.assertEqual(204, output[0]["status"])
+            self.assertEqual(count, len(self.backend.requests))
+
+    def test_issue_category_detail_xml_rejects_header_drift(self):
+        _fixture, front, approval = self.prepare_issue_category_detail_xml_owner()
+        valid = approval[1]
+        self.assertIsNotNone(front._issue_category_detail_xml_approval(204, valid, b""))
+        for extra in ((b"set-cookie", b"synthetic=1"), (b"x-extra", b"unexpected"),
+                      (b"cache-control", b"private, no-store"), valid[4]):
+            with self.subTest(extra=extra[0]):
+                self.assertIsNone(front._issue_category_detail_xml_approval(
+                    204, valid + [extra], b"",
+                ))
 
 
 if __name__ == "__main__":
