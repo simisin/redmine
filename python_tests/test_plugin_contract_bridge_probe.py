@@ -211,7 +211,7 @@ class OwnerControlsTest(unittest.TestCase):
         created = _response(302, b"")
         created.headers["location"] = "/issues/11"
         before = (10, "Original", 0, "Changed by plugin hook")
-        after = (11, "Original", 0, "Final plugin hook contract")
+        after = (11, "Original", 0, "Plugin hook contract")
         app = mock.Mock(issue_status_owned_responses=0)
         with mock.patch.object(bridge, "_direct_client", return_value=Client()), \
              mock.patch.object(bridge, "_front_client", return_value=(app, Client())), \

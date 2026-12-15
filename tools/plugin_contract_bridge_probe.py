@@ -887,7 +887,7 @@ async def loaded_control(socket: Path, database: Path, positive_native: bytes,
         require(login.status_code == 302, "loaded-hook-login")
         created = await _request(hook_front, "POST", "/issues", deadline=deadline,
                                  data={"project_id": "1", "issue[tracker_id]": "2",
-                                       "issue[subject]": "Final plugin hook contract",
+                                       "issue[subject]": "Plugin hook contract",
                                        "issue[description]": "Final boot hook probe"})
     location = urlsplit(created.headers.get("location", ""))
     require(created.status_code == 302 and location.path.startswith("/issues/") and
