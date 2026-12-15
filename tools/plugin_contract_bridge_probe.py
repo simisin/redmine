@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import json
 import os
 import secrets
@@ -121,10 +122,15 @@ def _group_members(group: int) -> list[tuple[int, int]]:
             continue
         try:
             fields = (entry / "stat").read_text().rpartition(") ")[2].split()
-            if len(fields) > 2 and int(fields[2]) == group and fields[0] not in {"Z", "X"}:
+            require(len(fields) > 2, "process-stat-format")
+            if int(fields[2]) == group and fields[0] not in {"Z", "X"}:
                 members.append((int(entry.name), entry.stat().st_uid))
-        except (OSError, ValueError):
-            continue
+        except OSError as exc:
+            if exc.errno in {errno.ENOENT, errno.ESRCH}:
+                continue
+            raise
+        except ValueError as exc:
+            raise ProbeError("process-stat-format") from exc
     return members
 
 

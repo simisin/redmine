@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import shutil
@@ -329,6 +330,59 @@ class ScratchControlsTest(unittest.TestCase):
                 child.stdout.close()
                 if root.exists():
                     shutil.rmtree(root)
+
+    def test_per_pid_process_scan_errors_fail_closed(self) -> None:
+        cases = (("read_text", PermissionError(errno.EACCES, "injected denial")),
+                 ("stat", OSError(errno.EIO, "injected I/O error")))
+        for operation, injected in cases:
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as directory:
+                probe = bridge.Probe(Path(__file__).resolve().parent.parent,
+                                     Path(__file__).resolve())
+                probe.residual_dir = Path(directory)
+                probe.deadline = time.monotonic() + 10
+                child = subprocess.Popen(
+                    [sys.executable, "-c", "import signal,time;"
+                     "signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+                     "print('ready',flush=True);time.sleep(60)"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                try:
+                    self.assertEqual(b"ready\n", child.stdout.readline())
+                    probe.processes.append(child)
+                    probe.active_groups.add(child.pid)
+                    self.assertIn((child.pid, os.geteuid()), bridge._group_members(child.pid))
+                    denied_path = Path(f"/proc/{child.pid}")
+                    original = getattr(Path, operation)
+
+                    def fail_owned_path(path, *args, **kwargs):
+                        if path == (denied_path / "stat" if operation == "read_text"
+                                    else denied_path):
+                            raise injected
+                        return original(path, *args, **kwargs)
+
+                    with mock.patch.object(Path, operation, fail_owned_path):
+                        with self.assertRaises(type(injected)):
+                            bridge._group_members(child.pid)
+                        self.assertTrue(bridge._group_alive(child.pid))
+                        with self.assertRaises(type(injected)):
+                            bridge._signal_group(child.pid, bridge.signal.SIGTERM)
+                        self.assertIsNone(child.poll())
+                        with self.assertRaisesRegex(bridge.ProbeError, "cleanup"):
+                            probe.cleanup()
+                        self.assertIsNone(child.poll())
+                    self.assertIsNotNone(probe.residual_manifest)
+                    self.assertTrue(bridge._mode_600(probe.residual_manifest))
+                    record = json.loads(probe.residual_manifest.read_text())
+                    self.assertIn("process-group", record["failures"])
+                    self.assertIn(child.pid, record["active_groups"])
+                    self.assertFalse(record["cleanup_verified_zero"])
+                finally:
+                    if child.poll() is None:
+                        os.killpg(child.pid, bridge.signal.SIGKILL)
+                        child.wait(timeout=5)
+                    child.stdout.close()
+
     @staticmethod
     def _issue_status_database(path: Path) -> None:
         with closing(sqlite3.connect(path)) as database, database:
