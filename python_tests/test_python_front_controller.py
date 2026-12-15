@@ -385,8 +385,10 @@ from python_front_controller import (
 from python_custom_fields_route import CustomFieldsRouteUnavailable
 from python_wiki_index_route import _digest as wiki_index_digest
 from python_wiki_index_xml_route import wiki_index_xml
+from python_project_documents_index_xml_route import project_documents_index_xml
 sys.path.insert(0, str(ROOT / "python_tests"))
 import test_python_wiki_index_route as wiki_fixture
+import test_python_project_documents_index_xml_route as documents_xml_fixture
 from python_users_index_route import UsersIndexRouteUnavailable
 from python_trackers_route import (
     CORE_FIELDS, _approval_digest as tracker_json_digest,
@@ -12590,6 +12592,132 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(1, len(self.backend.requests))
                 self.assertNotIn(WIKI_INDEX_XML_PREFLIGHT_HEADER,
                                  [name for name, _ in self.backend.requests[0]["headers"]])
+
+    def prepare_project_documents_index_xml_owner(self):
+        fixture = documents_xml_fixture.ProjectDocumentsIndexXmlRouteTest(
+            "test_exact_document_with_attachment_and_xml_escaping"
+        )
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            project_documents_index_xml_database=fixture.path,
+            project_documents_index_xml_owner_mode=True,
+            project_documents_index_xml_owner_token=b"synthetic-documents-xml-token-for-test-only",
+            project_documents_index_xml_public_host="redmine.example.test",
+        )
+        prefix = b"x-redmine-python-project-documents-index-xml-"
+        approval = (
+            204,
+            [(prefix + b"preflight", b"approved"),
+             (prefix + b"project-id", b"3"),
+             (prefix + b"anonymous-id", b"2"),
+             (prefix + b"role-id", b"5"),
+             (prefix + b"group-id", b"4"),
+             (prefix + b"count", b"1"),
+             (prefix + b"ids", b"11"),
+             (prefix + b"digest", documents_xml_fixture._digest(fixture.values).encode("ascii")),
+             (b"cache-control", b"private, no-store"),
+             (b"content-length", b"0"),
+             (b"x-frame-options", b"SAMEORIGIN"),
+             (b"x-content-type-options", b"nosniff"),
+             (b"x-download-options", b"noopen"),
+             (b"x-permitted-cross-domain-policies", b"none"),
+             (b"x-xss-protection", b"1; mode=block"),
+             (b"referrer-policy", b"strict-origin-when-cross-origin")],
+            [b""],
+        )
+        return fixture, front, approval
+
+    async def test_project_documents_index_xml_two_approvals_and_retry(self):
+        fixture, front, approval = self.prepare_project_documents_index_xml_owner()
+        headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
+        self.backend.scripted_responses = [approval, approval]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/3/documents.xml",
+            query=b"", chunks=[b""], headers=headers,
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(
+            project_documents_index_xml(
+                fixture.path, project_id=3, anonymous_id=2, role_id=5, group_id=4,
+                expected_count=1, expected_ids=(11,),
+                expected_digest=documents_xml_fixture._digest(fixture.values),
+                expected_host="redmine.example.test",
+            ),
+            output[1]["body"],
+        )
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(1, front.project_documents_index_xml_owned_responses)
+        self.assertFalse(any(name.startswith(b"x-redmine-python-")
+                             for name, _ in output[0]["headers"]))
+
+        prefix = b"x-redmine-python-project-documents-index-xml-"
+        for second in (
+            (204, [(name, b"0" * 64 if name == prefix + b"digest" else value)
+                   for name, value in approval[1]], [b""]),
+            (403, [(prefix + b"preflight", b"denied")], [b"private"]),
+        ):
+            with self.subTest(second=second[0]):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [approval, second, (200, [], [b"<native/>"])]
+                output = await self.request(
+                    front=front, method="GET", path=b"/projects/3/documents.xml",
+                    query=b"", chunks=[b""], headers=headers,
+                )
+                self.assertEqual(b"<native/>", output[1]["body"])
+                self.assertEqual(3, len(self.backend.requests))
+                self.assertNotIn(prefix + b"preflight",
+                                 [name for name, _ in self.backend.requests[2]["headers"]])
+                self.assertEqual(1, front.project_documents_index_xml_owned_responses)
+
+    def test_project_documents_index_xml_rejects_approval_header_drift(self):
+        _fixture, front, approval = self.prepare_project_documents_index_xml_owner()
+        valid = approval[1]
+        self.assertIsNotNone(front._project_documents_index_xml_approval(204, valid, b""))
+        for extra in ((b"set-cookie", b"synthetic=1"), (b"x-extra", b"unexpected"),
+                      (b"cache-control", b"private, no-store"), valid[7]):
+            with self.subTest(extra=extra[0]):
+                self.assertIsNone(front._project_documents_index_xml_approval(
+                    204, valid + [extra], b""
+                ))
+
+    async def test_project_documents_index_xml_ineligible_requests_use_plain_rails(self):
+        _fixture, front, _approval = self.prepare_project_documents_index_xml_owner()
+        headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
+        prefix = b"x-redmine-python-project-documents-index-xml-preflight"
+        for path, query, extra in (
+            (b"/projects/03/documents.xml", b"", []),
+            (b"/projects/3/documents.xml", b"limit=1", []),
+            (b"/projects/3/documents.xml", b"", [(b"cookie", b"")]),
+            (b"/projects/3/documents.xml", b"", [(b"x-redmine-nometa", b"")]),
+            (b"/projects/3/documents.xml", b"", [(b"authorization", b"Basic synthetic")]),
+        ):
+            with self.subTest(path=path, query=query, extra=extra):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+                output = await self.request(
+                    front=front, method="GET", path=path, query=query,
+                    chunks=[b""], headers=headers + extra,
+                )
+                self.assertEqual(b"<native/>", output[1]["body"])
+                self.assertEqual(1, len(self.backend.requests))
+                self.assertNotIn(prefix,
+                                 [name for name, _ in self.backend.requests[0]["headers"]])
+
+    async def test_project_documents_index_xml_flag_off_uses_plain_rails(self):
+        _fixture, front, _approval = self.prepare_project_documents_index_xml_owner()
+        front.project_documents_index_xml_owner_mode = False
+        self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/3/documents.xml",
+            query=b"", chunks=[b""],
+            headers=[(b"host", b"redmine.example.test"),
+                     (b"accept-encoding", b"identity")],
+        )
+        self.assertEqual(b"<native/>", output[1]["body"])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertEqual(0, front.project_documents_index_xml_owned_responses)
 
 
 if __name__ == "__main__":
