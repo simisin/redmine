@@ -111,6 +111,12 @@ from python_front_controller import (
     NEWS_GLOBAL_INDEX_ROLE_ID_HEADER,
     NEWS_GLOBAL_INDEX_ROLE_DIGEST_HEADER,
     NEWS_GLOBAL_INDEX_DIGEST_HEADER,
+    WIKI_INDEX_XML_PREFLIGHT_HEADER,
+    WIKI_INDEX_XML_PROJECT_ID_HEADER,
+    WIKI_INDEX_XML_WIKI_ID_HEADER,
+    WIKI_INDEX_XML_IDS_HEADER,
+    WIKI_INDEX_XML_COUNT_HEADER,
+    WIKI_INDEX_XML_DIGEST_HEADER,
     WIKI_INDEX_PREFLIGHT_HEADER,
     WIKI_INDEX_PROJECT_ID_HEADER,
     WIKI_INDEX_WIKI_ID_HEADER,
@@ -377,6 +383,10 @@ from python_front_controller import (
     PROJECT_VERSIONS_INDEX_XML_DIGEST_HEADER,
 )
 from python_custom_fields_route import CustomFieldsRouteUnavailable
+from python_wiki_index_route import _digest as wiki_index_digest
+from python_wiki_index_xml_route import wiki_index_xml
+sys.path.insert(0, str(ROOT / "python_tests"))
+import test_python_wiki_index_route as wiki_fixture
 from python_users_index_route import UsersIndexRouteUnavailable
 from python_trackers_route import (
     CORE_FIELDS, _approval_digest as tracker_json_digest,
@@ -12451,6 +12461,135 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(b"<fallback/>", output[1]["body"])
         self.assertEqual(2, len(self.backend.requests))
+
+    def prepare_wiki_index_xml_owner(self):
+        fixture = wiki_fixture.WikiIndexRouteTest("test_exact_page_and_stale_state")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            wiki_index_xml_database=fixture.path,
+            wiki_index_xml_owner_mode=True,
+            wiki_index_xml_owner_token=b"synthetic-wiki-index-xml-token-for-test-only",
+            wiki_index_xml_public_host="redmine.example.test",
+        )
+        digest = wiki_index_digest(fixture.values).encode("ascii")
+        approval = (
+            204,
+            [(WIKI_INDEX_XML_PREFLIGHT_HEADER, b"approved"),
+             (WIKI_INDEX_XML_PROJECT_ID_HEADER, b"1"),
+             (WIKI_INDEX_XML_WIKI_ID_HEADER, b"2"),
+             (WIKI_INDEX_XML_IDS_HEADER, b"10"),
+             (WIKI_INDEX_XML_COUNT_HEADER, b"1"),
+             (WIKI_INDEX_XML_DIGEST_HEADER, digest),
+             (b"cache-control", b"private, no-store"),
+             (b"content-length", b"0"),
+             (b"x-frame-options", b"SAMEORIGIN"),
+             (b"x-content-type-options", b"nosniff"),
+             (b"x-download-options", b"noopen"),
+             (b"x-permitted-cross-domain-policies", b"none"),
+             (b"x-xss-protection", b"1; mode=block"),
+             (b"referrer-policy", b"strict-origin-when-cross-origin")],
+            [b""],
+        )
+        return fixture, front, approval
+
+    async def test_wiki_index_xml_two_approvals_and_fallback(self):
+        fixture, front, approval = self.prepare_wiki_index_xml_owner()
+        headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
+        self.backend.scripted_responses = [approval, approval]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/ecookbook/wiki/index.xml",
+            query=b"", chunks=[b""], headers=headers,
+        )
+        expected = wiki_index_xml(
+            fixture.path, project_identifier="ecookbook", expected_project_id=1,
+            expected_wiki_id=2, expected_ids=(10,), expected_count=1,
+            expected_digest=approval[1][5][1].decode("ascii"),
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(1, front.wiki_index_xml_owned_responses)
+        self.assertFalse(any(
+            name.startswith(b"x-redmine-python-") for name, _ in output[0]["headers"]
+        ))
+
+        self.backend.requests.clear()
+        changed = (204, [
+            (name, b"0" * 64 if name == WIKI_INDEX_XML_DIGEST_HEADER else value)
+            for name, value in approval[1]
+        ], [b""])
+        self.backend.scripted_responses = [approval, changed, (200, [], [b"<native/>"])]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/ecookbook/wiki/index.xml",
+            query=b"", chunks=[b""], headers=headers,
+        )
+        self.assertEqual(b"<native/>", output[1]["body"])
+        self.assertEqual(3, len(self.backend.requests))
+
+    async def test_wiki_index_xml_second_non_204_retries_unmarked_rails(self):
+        _fixture, front, approval = self.prepare_wiki_index_xml_owner()
+        headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
+        self.backend.scripted_responses = [
+            approval,
+            (403, [(WIKI_INDEX_XML_PREFLIGHT_HEADER, b"denied")], [b"private"]),
+            (200, [], [b"<native/>"]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/ecookbook/wiki/index.xml",
+            query=b"", chunks=[b""], headers=headers,
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(b"<native/>", output[1]["body"])
+        self.assertEqual(3, len(self.backend.requests))
+        self.assertEqual(0, front.wiki_index_xml_owned_responses)
+        self.assertIn(
+            WIKI_INDEX_XML_PREFLIGHT_HEADER,
+            [name for name, _ in self.backend.requests[1]["headers"]],
+        )
+        self.assertNotIn(
+            WIKI_INDEX_XML_PREFLIGHT_HEADER,
+            [name for name, _ in self.backend.requests[2]["headers"]],
+        )
+        self.assertFalse(any(
+            name.startswith(b"x-redmine-python-") for name, _ in output[0]["headers"]
+        ))
+
+    def test_wiki_index_xml_rejects_approval_header_drift(self):
+        _fixture, front, approval = self.prepare_wiki_index_xml_owner()
+        valid = approval[1]
+        self.assertIsNotNone(front._wiki_index_xml_approval(204, valid, b""))
+        for extra in (
+            (b"set-cookie", b"synthetic=1"), (b"etag", b'W/"synthetic"'),
+            (b"content-encoding", b"gzip"), (b"location", b"/other"),
+            (b"x-extra", b"unexpected"), (b"cache-control", b"private, no-store"),
+            (WIKI_INDEX_XML_DIGEST_HEADER, valid[5][1]),
+        ):
+            with self.subTest(extra=extra[0]):
+                self.assertIsNone(front._wiki_index_xml_approval(204, valid + [extra], b""))
+
+    async def test_wiki_index_xml_ineligible_requests_use_plain_rails(self):
+        _fixture, front, _approval = self.prepare_wiki_index_xml_owner()
+        headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
+        for path, query, extra in (
+            (b"/projects/ecookbook/wiki/index.xml", b"x=1", []),
+            (b"/projects/ecookbook/wiki/index.xml", b"", [(b"cookie", b"")]),
+            (b"/projects/ecookbook/wiki/index.xml", b"", [(b"x-redmine-api-key", b"key")]),
+            (b"/projects/ecookbook/wiki/index.xml", b"", [(b"if-none-match", b'"old"')]),
+            (b"/projects/123/wiki/index.xml", b"", []),
+        ):
+            with self.subTest(path=path, query=query, extra=extra):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+                output = await self.request(
+                    front=front, method="GET", path=path, query=query,
+                    chunks=[b""], headers=headers + extra,
+                )
+                self.assertEqual(b"<native/>", output[1]["body"])
+                self.assertEqual(1, len(self.backend.requests))
+                self.assertNotIn(WIKI_INDEX_XML_PREFLIGHT_HEADER,
+                                 [name for name, _ in self.backend.requests[0]["headers"]])
 
 
 if __name__ == "__main__":
