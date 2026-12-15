@@ -151,6 +151,7 @@ from python_projects_index_route import ProjectsIndexRouteUnavailable, projects_
 from python_custom_fields_route import CustomFieldsRouteUnavailable, custom_fields_index_json
 from python_users_index_route import UsersIndexRouteUnavailable, users_index_json
 from python_empty_search_route import empty_search_json
+from python_wiki_index_xml_route import WikiIndexXmlUnavailable, wiki_index_xml
 from python_wiki_index_route import (
     WikiIndexRouteUnavailable, wiki_index_json, wiki_private_index_json,
 )
@@ -448,6 +449,26 @@ MY_ACCOUNT_PREFIX = b"x-redmine-python-my-account-"
 MY_ACCOUNT_PREFLIGHT_HEADER = MY_ACCOUNT_PREFIX + b"preflight"
 MY_ACCOUNT_USER_ID_HEADER = MY_ACCOUNT_PREFIX + b"user-id"
 MY_ACCOUNT_DIGEST_HEADER = MY_ACCOUNT_PREFIX + b"digest"
+WIKI_INDEX_XML_PATH = re.compile(
+    rb"\A/projects/((?![0-9]+/)[a-z0-9_-]{1,100})/wiki/index\.xml\Z"
+)
+WIKI_INDEX_XML_PREFIX = b"x-redmine-python-wiki-index-xml-"
+WIKI_INDEX_XML_PREFLIGHT_HEADER = WIKI_INDEX_XML_PREFIX + b"preflight"
+WIKI_INDEX_XML_PROJECT_ID_HEADER = WIKI_INDEX_XML_PREFIX + b"project-id"
+WIKI_INDEX_XML_WIKI_ID_HEADER = WIKI_INDEX_XML_PREFIX + b"wiki-id"
+WIKI_INDEX_XML_IDS_HEADER = WIKI_INDEX_XML_PREFIX + b"ids"
+WIKI_INDEX_XML_COUNT_HEADER = WIKI_INDEX_XML_PREFIX + b"count"
+WIKI_INDEX_XML_DIGEST_HEADER = WIKI_INDEX_XML_PREFIX + b"digest"
+WIKI_INDEX_XML_APPROVAL_HEADERS = frozenset({
+    WIKI_INDEX_XML_PREFLIGHT_HEADER, WIKI_INDEX_XML_PROJECT_ID_HEADER,
+    WIKI_INDEX_XML_WIKI_ID_HEADER, WIKI_INDEX_XML_IDS_HEADER,
+    WIKI_INDEX_XML_COUNT_HEADER, WIKI_INDEX_XML_DIGEST_HEADER,
+    b"cache-control", b"content-length", b"content-type",
+    b"date", b"server", b"x-request-id", b"x-runtime",
+    b"x-frame-options", b"x-content-type-options", b"x-download-options",
+    b"x-permitted-cross-domain-policies", b"x-xss-protection",
+    b"referrer-policy",
+})
 WIKI_INDEX_JSON_PATH = re.compile(
     rb"\A/projects/((?![0-9]+/)[a-z0-9_-]{1,100})/wiki/index\.json\Z"
 )
@@ -642,6 +663,12 @@ OWNER_PREFLIGHT_HEADERS = {
     MY_ACCOUNT_PREFLIGHT_HEADER,
     MY_ACCOUNT_USER_ID_HEADER,
     MY_ACCOUNT_DIGEST_HEADER,
+    WIKI_INDEX_XML_PREFLIGHT_HEADER,
+    WIKI_INDEX_XML_PROJECT_ID_HEADER,
+    WIKI_INDEX_XML_WIKI_ID_HEADER,
+    WIKI_INDEX_XML_IDS_HEADER,
+    WIKI_INDEX_XML_COUNT_HEADER,
+    WIKI_INDEX_XML_DIGEST_HEADER,
     WIKI_INDEX_PREFLIGHT_HEADER,
     WIKI_INDEX_PROJECT_ID_HEADER,
     WIKI_INDEX_WIKI_ID_HEADER,
@@ -1075,6 +1102,10 @@ class PythonFrontController:
         my_account_database: Path | None = None,
         my_account_owner_mode: bool = False,
         my_account_owner_token: bytes | None = None,
+        wiki_index_xml_database: Path | None = None,
+        wiki_index_xml_owner_mode: bool = False,
+        wiki_index_xml_owner_token: bytes | None = None,
+        wiki_index_xml_public_host: str | None = None,
         wiki_index_database: Path | None = None,
         wiki_index_owner_mode: bool = False,
         wiki_index_owner_token: bytes | None = None,
@@ -1653,6 +1684,18 @@ class PythonFrontController:
                 _sqlite_file(my_account_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("My account owner database is invalid") from exc
+        if type(wiki_index_xml_owner_mode) is not bool:
+            raise ValueError("Wiki index XML owner mode is invalid")
+        if wiki_index_xml_owner_mode and (
+            wiki_index_xml_database is None
+            or not wiki_index_xml_database.is_absolute()
+            or not isinstance(wiki_index_xml_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(wiki_index_xml_owner_token)
+            or wiki_index_xml_public_host != public_host
+            or os.environ.get("TZ") != "UTC"
+            or datetime.now().astimezone().utcoffset() != timedelta(0)
+        ):
+            raise ValueError("Wiki index XML owner configuration is invalid")
         if wiki_index_database is not None and not wiki_index_database.is_absolute():
             raise ValueError("Wiki index SQLite database path must be absolute")
         if type(wiki_index_owner_mode) is not bool:
@@ -1832,6 +1875,7 @@ class PythonFrontController:
                 (files_index_owner_mode, files_index_owner_token),
                 (attachment_metadata_owner_mode, attachment_metadata_owner_token),
                 (news_global_index_owner_mode, news_global_index_owner_token),
+                (wiki_index_xml_owner_mode, wiki_index_xml_owner_token),
                 (wiki_index_owner_mode, wiki_index_owner_token),
                 (wiki_private_index_owner_mode, wiki_private_index_owner_token),
                 (wiki_detail_owner_mode, wiki_detail_owner_token),
@@ -2101,6 +2145,11 @@ class PythonFrontController:
                 _sqlite_file(users_detail_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("User detail owner database is invalid") from exc
+        if wiki_index_xml_owner_mode:
+            try:
+                _sqlite_file(wiki_index_xml_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Wiki index XML owner database is invalid") from exc
         if wiki_index_owner_mode:
             try:
                 _sqlite_file(wiki_index_database)
@@ -2368,6 +2417,11 @@ class PythonFrontController:
         self.my_account_owner_token = (
             my_account_owner_token if my_account_owner_mode else None
         )
+        self.wiki_index_xml_database = wiki_index_xml_database
+        self.wiki_index_xml_owner_mode = wiki_index_xml_owner_mode
+        self.wiki_index_xml_owner_token = (
+            wiki_index_xml_owner_token if wiki_index_xml_owner_mode else None
+        )
         self.wiki_index_database = wiki_index_database
         self.wiki_index_owner_mode = wiki_index_owner_mode
         self.wiki_index_owner_token = (
@@ -2489,6 +2543,7 @@ class PythonFrontController:
         self.project_news_index_xml_owned_responses = 0
         self.project_versions_index_xml_owned_responses = 0
         self.project_files_index_xml_owned_responses = 0
+        self.wiki_index_xml_owned_responses = 0
         self.role_detail_xml_owned_responses = 0
         self.trackers_promotions = 0
         self.trackers_owned_responses = 0
@@ -4376,6 +4431,174 @@ class PythonFrontController:
         second = self._project_files_index_xml_approval(
             second_status, second_raw, second_body,
         )
+        headers = self._projects_xml_headers(second_headers, body) if second == first else None
+        if headers is None:
+            return await ordinary()
+        return 200, headers, body, True
+
+    def _wiki_index_xml_candidate(
+        self, method: str, target: bytes, path: object, body: bytes,
+        more: bool, headers: list[tuple[bytes, bytes]],
+    ) -> str | None:
+        if not self.wiki_index_xml_owner_mode or method != "GET" or body or more:
+            return None
+        match = WIKI_INDEX_XML_PATH.fullmatch(target)
+        if match is None or path != target.decode("ascii"):
+            return None
+        if [value for name, value in headers if name == b"accept-encoding"] != [b"identity"]:
+            return None
+        if any(
+            name in OWNER_UNSUPPORTED_REQUEST_HEADERS or name in {
+                b"authorization", b"proxy-authorization", b"cookie",
+                b"x-redmine-api-key", b"x-redmine-switch-user",
+                b"x-auth-request-user", b"x-remote-user", b"remote-user",
+                b"forwarded", b"x-real-ip", b"x-original-url",
+                b"x-rewrite-url", b"x-redmine-nometa",
+            } or name.startswith(b"x-forwarded-")
+            or name.startswith(b"x-redmine-python-")
+            for name, _ in headers
+        ):
+            return None
+        return match.group(1).decode("ascii")
+
+    @staticmethod
+    def _wiki_index_xml_approval(
+        status: int, headers: list[tuple[bytes, bytes]], body: bytes,
+    ) -> tuple[int, int, tuple[int, ...], int, str] | None:
+        normalized = [(name.lower(), value) for name, value in headers]
+        names = [name for name, _ in normalized]
+        private = [(name, value) for name, value in normalized
+                   if name.startswith(b"x-redmine-python-")]
+        expected = {
+            WIKI_INDEX_XML_PREFLIGHT_HEADER, WIKI_INDEX_XML_PROJECT_ID_HEADER,
+            WIKI_INDEX_XML_WIKI_ID_HEADER, WIKI_INDEX_XML_IDS_HEADER,
+            WIKI_INDEX_XML_COUNT_HEADER, WIKI_INDEX_XML_DIGEST_HEADER,
+        }
+        if (
+            status != 204 or body or len(names) != len(set(names))
+            or not set(names) <= WIKI_INDEX_XML_APPROVAL_HEADERS
+            or len(private) != len(expected)
+            or [value for name, value in normalized if name == b"cache-control"]
+            != [b"private, no-store"]
+            or [value for name, value in normalized if name == b"content-length"]
+            not in ([], [b"0"])
+        ):
+            return None
+        values = dict(private)
+        stable = {
+            b"x-frame-options": b"SAMEORIGIN",
+            b"x-content-type-options": b"nosniff",
+            b"x-download-options": b"noopen",
+            b"x-permitted-cross-domain-policies": b"none",
+            b"x-xss-protection": b"1; mode=block",
+            b"referrer-policy": b"strict-origin-when-cross-origin",
+        }
+        public_values = dict(normalized)
+        if any(public_values.get(name) != value for name, value in stable.items()):
+            return None
+        if any(
+            len(public_values[name]) > limit
+            for name, limit in ((b"date", 64), (b"x-request-id", 128), (b"x-runtime", 32))
+            if name in public_values
+        ):
+            return None
+        if set(values) != expected or values[WIKI_INDEX_XML_PREFLIGHT_HEADER] != b"approved":
+            return None
+        ids = []
+        for name in (WIKI_INDEX_XML_PROJECT_ID_HEADER, WIKI_INDEX_XML_WIKI_ID_HEADER):
+            raw_id = values[name]
+            if OWNER_APPROVED_ID.fullmatch(raw_id) is None or int(raw_id) > 2**63 - 1:
+                return None
+            ids.append(int(raw_id))
+        raw_ids = values[WIKI_INDEX_XML_IDS_HEADER]
+        if len(raw_ids) > 499 or re.fullmatch(
+            rb"(?:0|[1-9][0-9]{0,18}(?:,[1-9][0-9]{0,18}){0,24})", raw_ids,
+        ) is None:
+            return None
+        page_ids = () if raw_ids == b"0" else tuple(map(int, raw_ids.split(b",")))
+        if len(set(page_ids)) != len(page_ids) or any(value > 2**63 - 1 for value in page_ids):
+            return None
+        raw_count = values[WIKI_INDEX_XML_COUNT_HEADER]
+        if re.fullmatch(rb"(?:0|[1-9]|1[0-9]|2[0-5])", raw_count) is None:
+            return None
+        count = int(raw_count)
+        if count != len(page_ids):
+            return None
+        raw_digest = values[WIKI_INDEX_XML_DIGEST_HEADER]
+        if OWNER_APPROVED_DIGEST.fullmatch(raw_digest) is None:
+            return None
+        return ids[0], ids[1], page_ids, count, raw_digest.decode("ascii")
+
+    async def _wiki_index_xml_reply(
+        self, client: httpx.AsyncClient, url: httpx.URL,
+        forwarded: list[tuple[bytes, bytes]], deadline: float,
+        project_identifier: str,
+    ) -> tuple[int, list[tuple[bytes, bytes]], bytes, bool]:
+        async def fetch(private: bool):
+            headers = forwarded + (
+                [(WIKI_INDEX_XML_PREFLIGHT_HEADER,
+                  self.wiki_index_xml_owner_token)] if private else []
+            )
+            response = await client.send(httpx.Request("GET", url, headers=headers), stream=True)
+            try:
+                raw = response.headers.raw
+                public = self._response_headers(raw)
+                length = next((value for name, value in public if name == b"content-length"), None)
+                if length is not None and (not length.isdigit() or int(length) > self.limits.response_bytes):
+                    raise ProxyUpstreamError
+                chunks = []
+                size = 0
+                async for chunk in response.aiter_raw(chunk_size=16 * 1024):
+                    size += len(chunk)
+                    if size > self.limits.response_bytes:
+                        raise ProxyUpstreamError
+                    chunks.append(chunk)
+                return response.status_code, raw, public, b"".join(chunks)
+            finally:
+                await response.aclose()
+
+        async def ordinary():
+            status, _, headers, body = await fetch(False)
+            return status, headers, body, False
+
+        read_budget = min(
+            SCALAR_READ_SECONDS,
+            deadline - asyncio.get_running_loop().time() - SCALAR_SEND_RESERVE_SECONDS,
+        )
+        if read_budget < SCALAR_MIN_READ_SECONDS:
+            return await ordinary()
+        first_status, first_raw, first_headers, first_body = await fetch(True)
+        if first_status != 204:
+            return first_status, first_headers, first_body, False
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in first_raw):
+            return await ordinary()
+        first = self._wiki_index_xml_approval(first_status, first_raw, first_body)
+        if first is None:
+            return await ordinary()
+        read_budget = min(
+            SCALAR_READ_SECONDS,
+            deadline - asyncio.get_running_loop().time() - SCALAR_SEND_RESERVE_SECONDS,
+        )
+        if read_budget < SCALAR_MIN_READ_SECONDS:
+            return await ordinary()
+        try:
+            body = await asyncio.wait_for(
+                asyncio.to_thread(
+                    wiki_index_xml, self.wiki_index_xml_database,
+                    project_identifier=project_identifier,
+                    expected_project_id=first[0], expected_wiki_id=first[1],
+                    expected_ids=first[2], expected_count=first[3],
+                    expected_digest=first[4],
+                ), timeout=read_budget,
+            )
+        except (WikiIndexXmlUnavailable, TimeoutError):
+            return await ordinary()
+        second_status, second_raw, second_headers, second_body = await fetch(True)
+        if second_status != 204:
+            return await ordinary()
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in second_raw):
+            return await ordinary()
+        second = self._wiki_index_xml_approval(second_status, second_raw, second_body)
         headers = self._projects_xml_headers(second_headers, body) if second == first else None
         if headers is None:
             return await ordinary()
@@ -6388,6 +6611,9 @@ class PythonFrontController:
             project_files_index_xml_candidate = self._project_files_index_xml_candidate(
                 method, target, scope.get("path"), first_chunk, more, headers,
             )
+            wiki_index_xml_candidate = self._wiki_index_xml_candidate(
+                method, target, scope.get("path"), first_chunk, more, headers,
+            )
             role_detail_xml_candidate = self._role_detail_xml_candidate(
                 method, target, scope.get("path"), first_chunk, more, headers,
             )
@@ -6696,6 +6922,22 @@ class PythonFrontController:
                         await send({"type": "http.response.body", "body": index_body})
                         if index_owned:
                             self.project_files_index_xml_owned_responses += 1
+                        return
+                    if wiki_index_xml_candidate is not None:
+                        index_status, index_headers, index_body, index_owned = (
+                            await self._wiki_index_xml_reply(
+                                client, url, forwarded, response_deadline,
+                                wiki_index_xml_candidate,
+                            )
+                        )
+                        await send({
+                            "type": "http.response.start", "status": index_status,
+                            "headers": index_headers,
+                        })
+                        started = True
+                        await send({"type": "http.response.body", "body": index_body})
+                        if index_owned:
+                            self.wiki_index_xml_owned_responses += 1
                         return
                     if role_detail_xml_candidate is not None:
                         detail_status, detail_headers, detail_body, detail_owned = (
@@ -8897,6 +9139,14 @@ def main() -> None:
     my_account_owner_token = os.environ.get(
         "REDMINE_PYTHON_FRONT_MY_ACCOUNT_OWNER_TOKEN"
     )
+    wiki_index_xml_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_WIKI_INDEX_XML_OWNER", "0"
+    )
+    if wiki_index_xml_mode not in {"0", "1"}:
+        raise ValueError("Wiki index XML owner mode is invalid")
+    wiki_index_xml_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_WIKI_INDEX_XML_OWNER_TOKEN"
+    )
     wiki_index_owner_mode = os.environ.get(
         "REDMINE_PYTHON_FRONT_WIKI_INDEX_OWNER", "0"
     )
@@ -9458,6 +9708,19 @@ def main() -> None:
             my_account_owner_token.encode("ascii")
             if my_account_owner_mode == "1" and my_account_owner_token
             else None
+        ),
+        wiki_index_xml_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_WIKI_INDEX_XML_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_WIKI_INDEX_XML_SQLITE_DB")
+            else None
+        ),
+        wiki_index_xml_owner_mode=wiki_index_xml_mode == "1",
+        wiki_index_xml_owner_token=(
+            wiki_index_xml_token.encode("ascii")
+            if wiki_index_xml_mode == "1" and wiki_index_xml_token else None
+        ),
+        wiki_index_xml_public_host=os.environ.get(
+            "REDMINE_PYTHON_FRONT_WIKI_INDEX_XML_PUBLIC_HOST"
         ),
         wiki_index_database=(
             Path(os.environ["REDMINE_PYTHON_FRONT_WIKI_INDEX_SQLITE_DB"])

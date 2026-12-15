@@ -34,6 +34,8 @@ require 'zip'
 #
 # TODO: still being worked on
 require 'digest'
+require 'ipaddr'
+require 'redmine/project_wiki_index_xml_owner_guard'
 
 class WikiController < ApplicationController
   PYTHON_WIKI_INDEX_ROLE_BYTES = 16_384
@@ -44,6 +46,8 @@ class WikiController < ApplicationController
 
   prepend_before_action :guard_python_wiki_index_builtins
   prepend_around_action :track_python_wiki_index_sql
+  prepend_before_action :guard_python_wiki_index_xml_builtins
+  prepend_around_action :track_python_wiki_index_xml_sql
   prepend_around_action :track_python_wiki_private_index_sql
   prepend_before_action :guard_python_wiki_detail_builtins
   prepend_around_action :track_python_wiki_detail_sql
@@ -71,6 +75,8 @@ class WikiController < ApplicationController
       end
       format.api do
         return if python_wiki_private_index_preflight?
+
+        return if python_wiki_index_xml_preflight?
 
         return if python_wiki_index_preflight?
       end
@@ -378,6 +384,56 @@ class WikiController < ApplicationController
 
   private
 
+  def python_wiki_index_xml_marked?
+    action_name == 'index' && request.get? &&
+      request.path.match?(%r{\A/projects/(?![0-9]+/)[a-z0-9_-]{1,100}/wiki/index\.xml\z}) &&
+      !request.headers['X-Redmine-Python-Wiki-Index-Xml-Preflight'].nil?
+  end
+
+  def track_python_wiki_index_xml_sql
+    return yield unless python_wiki_index_xml_marked?
+
+    @python_wiki_index_xml_sql_wrote = false
+    @python_wiki_index_xml_session_before = request.session.to_hash.deep_dup
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      sql = payload[:sql].to_s.lstrip
+      readonly = /\ASELECT\b/i.match?(sql) && !/;|--|\/\*|\*\//.match?(sql)
+      @python_wiki_index_xml_sql_wrote = true unless readonly
+    end
+    begin
+      yield
+      if @python_wiki_index_xml_approved &&
+         (@python_wiki_index_xml_sql_wrote ||
+          request.session.to_hash != @python_wiki_index_xml_session_before)
+        response.headers.keys.grep(/\AX-Redmine-Python-Wiki-Index-Xml-/i).each do |name|
+          response.headers.delete(name)
+        end
+      end
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+  end
+
+  def guard_python_wiki_index_xml_builtins
+    return unless python_wiki_index_xml_marked?
+
+    anonymous = Principal.unscoped.where(type: 'AnonymousUser', lastname: 'Anonymous').
+      limit(2).pluck(:id, :status)
+    roles = Role.unscoped.where(builtin: Role::BUILTIN_ANONYMOUS).limit(2).pluck(:id)
+    groups = Principal.unscoped.where(type: 'GroupAnonymous').limit(2).pluck(:id)
+    return unless anonymous.length == 1 && anonymous.first.second == Principal::STATUS_ANONYMOUS &&
+                  roles.length == 1 && groups.length == 1
+
+    ids = [anonymous.first.first, roles.first, groups.first]
+    return unless ids.all? {|id| id.instance_of?(Integer) && id.between?(1, 2**63 - 1)}
+    return if Member.where(user_id: [ids.first, ids.third]).exists?
+
+    @python_wiki_index_xml_builtins = ids
+  end
+
   def python_wiki_index_marked?
     action_name == 'index' && request.get? &&
       request.path.match?(%r{\A/projects/(?![0-9]+/)[a-z0-9_-]{1,100}/wiki/index\.json\z}) &&
@@ -418,14 +474,69 @@ class WikiController < ApplicationController
     @python_wiki_index_builtins = ids
   end
 
-  def python_wiki_index_preflight?
-    token = ENV['REDMINE_PYTHON_FRONT_WIKI_INDEX_OWNER_TOKEN']
-    marker = request.headers['X-Redmine-Python-Wiki-Index-Preflight']
-    return false unless ENV['REDMINE_PYTHON_FRONT_WIKI_INDEX_OWNER'] == '1'
+  def python_wiki_index_xml_preflight?
+    return false unless python_wiki_index_xml_marked?
+
+    host = ENV['REDMINE_PYTHON_FRONT_WIKI_INDEX_XML_PUBLIC_HOST'].to_s
+    return false unless host.match?(/\A[a-z0-9.-]+(?::[0-9]{1,5})?\z/i) &&
+                        request.get_header('HTTP_HOST') == host &&
+                        request.get_header('HTTP_X_FORWARDED_HOST') == host &&
+                        request.get_header('HTTP_X_FORWARDED_PROTO') == 'https' &&
+                        request.get_header('HTTP_X_FORWARDED_PORT') ==
+                          (host.split(':', 2)[1] || '443') &&
+                        request.base_url == "https://#{host}" &&
+                        request.headers['Accept-Encoding'] == 'identity'
+
+    peer = request.get_header('HTTP_X_FORWARDED_FOR').to_s
+    return false unless peer.bytesize.between?(3, 45) && !peer.match?(/[\s,]/) &&
+                        IPAddr.new(peer).to_s == peer
+    return false unless request.env.keys.grep(/\AHTTP_X_REDMINE_PYTHON_/).sort == %w[
+      HTTP_X_REDMINE_PYTHON_WIKI_INDEX_XML_PREFLIGHT
+    ]
+    return false unless @python_wiki_index_xml_session_before.is_a?(Hash) &&
+                        request.session.to_hash == @python_wiki_index_xml_session_before
+
+    guard = Redmine::ProjectWikiIndexXmlOwnerGuard
+    method = guard.method(:current?)
+    return false unless method.owner == guard.singleton_class &&
+                        method.source_location&.first ==
+                          Rails.root.join('lib/redmine/project_wiki_index_xml_owner_guard.rb').to_s &&
+                        guard.current?(self)
+
+    python_wiki_index_preflight?(xml: true)
+  rescue ArgumentError
+    false
+  end
+
+  def python_wiki_index_xml_text?(value)
+    return false unless value.is_a?(String) && value.valid_encoding? && value.bytesize <= 4096
+
+    value.each_codepoint.all? do |point|
+      [9, 10, 13].include?(point) ||
+        point.between?(32, 0xD7FF) && !point.between?(0x80, 0x9F) ||
+        point.between?(0xE000, 0xFFFD) || point.between?(0x10000, 0x10FFFF)
+    end
+  end
+
+  def python_wiki_index_preflight?(xml: false)
+    flag_key, token_key, marker_header = if xml
+                                           ['REDMINE_PYTHON_FRONT_WIKI_INDEX_XML_OWNER',
+                                            'REDMINE_PYTHON_FRONT_WIKI_INDEX_XML_OWNER_TOKEN',
+                                            'X-Redmine-Python-Wiki-Index-Xml-Preflight']
+                                         else
+                                           ['REDMINE_PYTHON_FRONT_WIKI_INDEX_OWNER',
+                                            'REDMINE_PYTHON_FRONT_WIKI_INDEX_OWNER_TOKEN',
+                                            'X-Redmine-Python-Wiki-Index-Preflight']
+                                         end
+    return false unless ENV[flag_key] == '1'
+
+    token = ENV[token_key]
+    marker = request.headers[marker_header]
     return false unless token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker.is_a?(String)
-    return false unless request.get? && request.format.json? && request.query_string.empty? &&
+    return false unless request.get? && (xml ? request.format.xml? : request.format.json?) &&
+                        request.query_string.empty? &&
                         request.content_length.to_i.zero? &&
-                        request.path == "/projects/#{@project.identifier}/wiki/index.json" &&
+                        request.path == "/projects/#{@project.identifier}/wiki/index.#{xml ? 'xml' : 'json'}" &&
                         @project.identifier.match?(/\A(?![0-9]+\z)[a-z0-9_-]{1,100}\z/)
     return false if request.authorization.present? || request.headers['Proxy-Authorization'].present? ||
                     request.headers['Cookie'].present? || request.headers['X-Redmine-API-Key'].present? ||
@@ -456,15 +567,16 @@ class WikiController < ApplicationController
       end
       return false if has_body
     end
-    return false unless @python_wiki_index_builtins.is_a?(Array) &&
-                        @python_wiki_index_builtins.length == 3 && @python_wiki_index_sql_wrote == false
+    builtins = xml ? @python_wiki_index_xml_builtins : @python_wiki_index_builtins
+    sql_wrote = xml ? @python_wiki_index_xml_sql_wrote : @python_wiki_index_sql_wrote
+    return false unless builtins.is_a?(Array) && builtins.length == 3 && sql_wrote == false
     return false unless ActiveSupport::SecurityUtils.secure_compare(token, marker)
     return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
     return false unless ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero?
     return false unless Setting.rest_api_enabled? && !Setting.login_required?
     return false unless Redmine::PluginLoader.directories.empty? && Redmine::Plugin.registered_plugins.empty?
 
-    anonymous_id, role_id, group_id = @python_wiki_index_builtins
+    anonymous_id, role_id, group_id = builtins
     anonymous = User.current
     return false unless anonymous.instance_of?(AnonymousUser) && anonymous.id == anonymous_id &&
                         anonymous.status == Principal::STATUS_ANONYMOUS &&
@@ -517,6 +629,7 @@ class WikiController < ApplicationController
 
     fields = [@project.identifier, @project.name]
     return false unless fields.all? {|value| value.is_a?(String) && value.valid_encoding? && value.bytesize <= 4096}
+    return false if xml && !fields.all? {|value| python_wiki_index_xml_text?(value)}
 
     values = ['wiki-index-v1', anonymous_id, role_id, group_id, raw_permissions,
               'rest_api_enabled=1', 'login_required=0', @project.id, @project.identifier,
@@ -540,6 +653,7 @@ class WikiController < ApplicationController
                           page.updated_on == content.updated_on
       return false unless page.title.is_a?(String) && page.title.valid_encoding? &&
                           page.title.bytesize <= 4096
+      return false if xml && !python_wiki_index_xml_text?(page.title)
 
       parent = page.parent_id.nil? ? nil : page_by_id[page.parent_id]
       rendered_parent = page.parent
@@ -548,6 +662,8 @@ class WikiController < ApplicationController
       return false if parent && rendered_parent.title != parent.title
 
       parent_title = rendered_parent&.title
+      return false if xml && !parent_title.nil? && !python_wiki_index_xml_text?(parent_title)
+
       dates = [page.created_on, content.updated_on]
       return false unless dates.all? {|value| value.nil? || value.is_a?(Time) && value.usec.zero?}
 
@@ -555,7 +671,7 @@ class WikiController < ApplicationController
                   content.id, content.version, *dates.map {|value| value&.utc&.iso8601})
     end
     values.push('anonymous_memberships=0', 'group_anonymous_memberships=0')
-    return false if @python_wiki_index_sql_wrote
+    return false if xml ? @python_wiki_index_xml_sql_wrote : @python_wiki_index_sql_wrote
 
     digest_input = values.map do |value|
       case value
@@ -569,13 +685,18 @@ class WikiController < ApplicationController
     ids_header = ids.empty? ? '0' : ids.join(',')
     return false if ids_header.bytesize > 499
 
-    head :no_content,
-         'X-Redmine-Python-Wiki-Index-Preflight' => 'approved',
-         'X-Redmine-Python-Wiki-Index-Project-ID' => @project.id.to_s,
-         'X-Redmine-Python-Wiki-Index-Wiki-ID' => @wiki.id.to_s,
-         'X-Redmine-Python-Wiki-Index-IDs' => ids_header,
-         'X-Redmine-Python-Wiki-Index-Count' => ids.length.to_s,
-         'X-Redmine-Python-Wiki-Index-Digest' => Digest::SHA256.hexdigest(digest_input)
+    header = xml ? 'X-Redmine-Python-Wiki-Index-Xml-' : 'X-Redmine-Python-Wiki-Index-'
+    approval_headers = {
+      "#{header}Preflight" => 'approved',
+      "#{header}Project-ID" => @project.id.to_s,
+      "#{header}Wiki-ID" => @wiki.id.to_s,
+      "#{header}IDs" => ids_header,
+      "#{header}Count" => ids.length.to_s,
+      "#{header}Digest" => Digest::SHA256.hexdigest(digest_input)
+    }
+    approval_headers['Cache-Control'] = 'private, no-store' if xml
+    @python_wiki_index_xml_approved = true if xml
+    head :no_content, approval_headers
     true
   rescue ArgumentError, EncodingError, TypeError, ActiveRecord::ActiveRecordError
     false
