@@ -960,9 +960,9 @@ class Worker:
         except SyncError as exc:
             code = exc.code if exc.code in FAIL_CODES else "bridge_failed"
             outcome = self.bridge.call("application_fail", application_id, code)
-            if outcome.get("status") == "pending":
+            if exact_result(outcome, "pending"):
                 self.retrying += 1
-            elif outcome.get("status") == "failed":
+            elif exact_result(outcome, "failed") or exact_result(outcome, "blocked"):
                 self.failed += 1
             else:
                 self.errors += 1

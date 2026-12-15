@@ -97,6 +97,26 @@ class ApplyWorkerTest(unittest.TestCase):
         self.assertEqual(bridge.calls, ["application_target"])
         self.assertEqual(git.calls, [])
 
+    def test_expired_reconciliation_blocked_after_import_counts_failed_once(self):
+        for receipt, expected_failed, expected_errors in (
+            ({"status": "blocked", "application_id": 17}, 1, 0),
+            ({"status": "blocked", "application_id": True}, 0, 1),
+            ({"status": "blocked", "application_id": 17, "extra": True}, 0, 1),
+        ):
+            bridge, git = FakeBridge(), FakeGit()
+            bridge.import_result = {"status": "blocked", "application_id": 17}
+            bridge.fail_result = receipt
+            worker = worker_source.Worker({4: Path("/synthetic/mirror")},
+                                          FakeMirrors(), bridge, git)
+            with self.subTest(receipt=receipt), \
+                 patch.object(policy_source, "load_policy", return_value=POLICY), \
+                 patch.object(worker_source, "mirror_import_lock", return_value=nullcontext()):
+                summary = worker.run_application(17)
+            self.assertEqual(summary["failed"], expected_failed)
+            self.assertEqual(summary["errors"], expected_errors)
+            self.assertEqual(bridge.calls,
+                             ["application_target", "application_import", "application_fail"])
+
     def test_transient_target_and_mirror_failures_retry_same_id(self):
         for failure in ("target", "mirror"):
             with self.subTest(failure=failure):
