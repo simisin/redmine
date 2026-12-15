@@ -132,6 +132,10 @@ from python_news_detail_xml_route import NewsDetailXmlUnavailable, news_detail_x
 from python_project_news_index_xml_route import (
     ProjectNewsIndexXmlUnavailable, project_news_index_xml,
 )
+from python_news_global_index_xml_route import (
+    NewsGlobalIndexXmlUnavailable, _readiness as news_global_xml_principal_ready,
+    news_global_index_xml,
+)
 from python_project_versions_index_xml_route import (
     ProjectVersionsIndexXmlUnavailable,
     project_versions_index_xml,
@@ -378,6 +382,20 @@ PROJECT_NEWS_INDEX_XML_PREFIX = b"x-redmine-python-project-news-index-xml-"
 PROJECT_NEWS_INDEX_XML_PREFLIGHT_HEADER = PROJECT_NEWS_INDEX_XML_PREFIX + b"preflight"
 PROJECT_NEWS_INDEX_XML_ID_HEADER = PROJECT_NEWS_INDEX_XML_PREFIX + b"project-id"
 PROJECT_NEWS_INDEX_XML_DIGEST_HEADER = PROJECT_NEWS_INDEX_XML_PREFIX + b"digest"
+NEWS_GLOBAL_INDEX_XML_PATH = b"/news.xml"
+NEWS_GLOBAL_INDEX_XML_PREFIX = b"x-redmine-python-news-global-index-xml-"
+NEWS_GLOBAL_INDEX_XML_PREFLIGHT_HEADER = NEWS_GLOBAL_INDEX_XML_PREFIX + b"preflight"
+NEWS_GLOBAL_INDEX_XML_COUNT_HEADER = NEWS_GLOBAL_INDEX_XML_PREFIX + b"count"
+NEWS_GLOBAL_INDEX_XML_PROJECT_ID_HEADER = NEWS_GLOBAL_INDEX_XML_PREFIX + b"project-id"
+NEWS_GLOBAL_INDEX_XML_DIGEST_HEADER = NEWS_GLOBAL_INDEX_XML_PREFIX + b"digest"
+NEWS_GLOBAL_INDEX_XML_APPROVAL_HEADERS = frozenset({
+    NEWS_GLOBAL_INDEX_XML_PREFLIGHT_HEADER, NEWS_GLOBAL_INDEX_XML_COUNT_HEADER,
+    NEWS_GLOBAL_INDEX_XML_PROJECT_ID_HEADER, NEWS_GLOBAL_INDEX_XML_DIGEST_HEADER,
+    b"cache-control", b"content-length", b"date", b"referrer-policy",
+    b"x-content-type-options", b"x-download-options", b"x-frame-options",
+    b"x-permitted-cross-domain-policies", b"x-request-id", b"x-runtime",
+    b"x-xss-protection",
+})
 PROJECT_VERSIONS_INDEX_XML_PATH = re.compile(
     rb"\A/projects/([a-z0-9_-]{1,100})/versions\.xml\Z"
 )
@@ -1222,6 +1240,10 @@ class PythonFrontController:
         project_news_index_xml_owner_mode: bool = False,
         project_news_index_xml_owner_token: bytes | None = None,
         project_news_index_xml_public_host: str | None = None,
+        news_global_index_xml_database: Path | None = None,
+        news_global_index_xml_owner_mode: bool = False,
+        news_global_index_xml_owner_token: bytes | None = None,
+        news_global_index_xml_public_host: str | None = None,
         project_versions_index_xml_database: Path | None = None,
         project_versions_index_xml_owner_mode: bool = False,
         project_versions_index_xml_owner_token: bytes | None = None,
@@ -1604,6 +1626,16 @@ class PythonFrontController:
             or project_news_index_xml_public_host != public_host
         ):
             raise ValueError("Project News index XML owner configuration is invalid")
+        if type(news_global_index_xml_owner_mode) is not bool:
+            raise ValueError("Global News index XML owner mode is invalid")
+        if news_global_index_xml_owner_mode and (
+            news_global_index_xml_database is None
+            or not news_global_index_xml_database.is_absolute()
+            or not isinstance(news_global_index_xml_owner_token, bytes)
+            or not OWNER_TOKEN.fullmatch(news_global_index_xml_owner_token)
+            or news_global_index_xml_public_host != public_host
+        ):
+            raise ValueError("Global News index XML owner configuration is invalid")
         if type(project_versions_index_xml_owner_mode) is not bool:
             raise ValueError("Project Versions index XML owner mode is invalid")
         if project_versions_index_xml_owner_mode and (
@@ -2110,6 +2142,7 @@ class PythonFrontController:
                 (project_detail_xml_owner_mode, project_detail_xml_owner_token),
                 (news_detail_xml_owner_mode, news_detail_xml_owner_token),
                 (project_news_index_xml_owner_mode, project_news_index_xml_owner_token),
+                (news_global_index_xml_owner_mode, news_global_index_xml_owner_token),
                 (project_versions_index_xml_owner_mode, project_versions_index_xml_owner_token),
                 (project_files_index_xml_owner_mode, project_files_index_xml_owner_token),
                 (project_documents_index_xml_owner_mode, project_documents_index_xml_owner_token),
@@ -2261,6 +2294,11 @@ class PythonFrontController:
                 _sqlite_file(project_news_index_xml_database)
             except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
                 raise ValueError("Project News index XML owner database is invalid") from exc
+        if news_global_index_xml_owner_mode:
+            try:
+                _sqlite_file(news_global_index_xml_database)
+            except (OSError, ProjectRouteUnavailable, RuntimeError) as exc:
+                raise ValueError("Global News index XML owner database is invalid") from exc
         if project_versions_index_xml_owner_mode:
             try:
                 _sqlite_file(project_versions_index_xml_database)
@@ -2565,6 +2603,11 @@ class PythonFrontController:
         self.project_news_index_xml_owner_token = (
             project_news_index_xml_owner_token if project_news_index_xml_owner_mode else None
         )
+        self.news_global_index_xml_database = news_global_index_xml_database
+        self.news_global_index_xml_owner_mode = news_global_index_xml_owner_mode
+        self.news_global_index_xml_owner_token = (
+            news_global_index_xml_owner_token if news_global_index_xml_owner_mode else None
+        )
         self.project_versions_index_xml_database = project_versions_index_xml_database
         self.project_versions_index_xml_owner_mode = project_versions_index_xml_owner_mode
         self.project_versions_index_xml_owner_token = (
@@ -2829,6 +2872,7 @@ class PythonFrontController:
         self.project_detail_xml_owned_responses = 0
         self.news_detail_xml_owned_responses = 0
         self.project_news_index_xml_owned_responses = 0
+        self.news_global_index_xml_owned_responses = 0
         self.project_versions_index_xml_owned_responses = 0
         self.project_files_index_xml_owned_responses = 0
         self.project_documents_index_xml_owned_responses = 0
@@ -4418,6 +4462,181 @@ class PythonFrontController:
         second = self._project_news_index_xml_approval(
             second_status, second_raw, second_body, project_id,
         )
+        headers = self._projects_xml_headers(second_headers, body) if second == first else None
+        if headers is None:
+            return await ordinary()
+        return 200, headers, body, True
+
+    def _news_global_index_xml_candidate(
+        self, method: str, target: bytes, path: object, body: bytes,
+        more: bool, headers: list[tuple[bytes, bytes]],
+    ) -> bool:
+        if (not self.news_global_index_xml_owner_mode or method != "GET"
+                or body or more or target != NEWS_GLOBAL_INDEX_XML_PATH
+                or path != "/news.xml"):
+            return False
+        if [value for name, value in headers if name == b"accept-encoding"] != [b"identity"]:
+            return False
+        hosts = [value for name, value in headers if name == b"host"]
+        if len(hosts) != 1 or hosts[0].lower() != self.public_host:
+            return False
+        if any(sum(name == field for name, _ in headers) > 1
+               for field in FRAMING_HEADERS):
+            return False
+        if any(
+            name in OWNER_UNSUPPORTED_REQUEST_HEADERS or name in {
+                b"authorization", b"proxy-authorization", b"cookie",
+                b"x-redmine-api-key", b"transfer-encoding", b"expect",
+                b"x-redmine-switch-user", b"x-auth-request-user",
+                b"x-remote-user", b"remote-user", b"api-key", b"x-api-key",
+                b"x-auth-token", b"x-access-token", b"forwarded",
+                b"x-real-ip", b"x-original-url", b"x-rewrite-url",
+                b"x-redmine-nometa",
+            } or name.startswith(b"x-forwarded-")
+            or name.startswith(b"x-redmine-python-")
+            for name, _ in headers
+        ):
+            return False
+        return True
+
+    @staticmethod
+    def _news_global_index_xml_approval(
+        status: int, headers: list[tuple[bytes, bytes]], body: bytes,
+    ) -> tuple[int, int, str] | None:
+        normalized = [(name.lower(), value) for name, value in headers]
+        names = [name for name, _ in normalized]
+        private = [(name, value) for name, value in normalized
+                   if name.startswith(b"x-redmine-python-")]
+        expected = {
+            NEWS_GLOBAL_INDEX_XML_PREFLIGHT_HEADER,
+            NEWS_GLOBAL_INDEX_XML_COUNT_HEADER,
+            NEWS_GLOBAL_INDEX_XML_PROJECT_ID_HEADER,
+            NEWS_GLOBAL_INDEX_XML_DIGEST_HEADER,
+        }
+        if (
+            status != 204 or body or len(names) != len(set(names))
+            or not set(names) <= NEWS_GLOBAL_INDEX_XML_APPROVAL_HEADERS
+            or len(private) != len(expected)
+            or [value for name, value in normalized if name == b"cache-control"]
+            != [b"private, no-store"]
+            or [value for name, value in normalized if name == b"content-length"]
+            not in ([], [b"0"])
+        ):
+            return None
+        values = dict(private)
+        stable = {
+            b"x-frame-options": b"SAMEORIGIN",
+            b"x-content-type-options": b"nosniff",
+            b"x-download-options": b"noopen",
+            b"x-permitted-cross-domain-policies": b"none",
+            b"x-xss-protection": b"1; mode=block",
+            b"referrer-policy": b"strict-origin-when-cross-origin",
+        }
+        public_values = dict(normalized)
+        if (set(values) != expected or
+                values[NEWS_GLOBAL_INDEX_XML_PREFLIGHT_HEADER] != b"approved" or
+                any(public_values.get(name) != value for name, value in stable.items())):
+            return None
+        if any(
+            len(public_values[name]) > limit
+            for name, limit in ((b"date", 64), (b"x-request-id", 128), (b"x-runtime", 32))
+            if name in public_values
+        ):
+            return None
+        count = values[NEWS_GLOBAL_INDEX_XML_COUNT_HEADER]
+        project_id = values[NEWS_GLOBAL_INDEX_XML_PROJECT_ID_HEADER]
+        if (not 1 <= len(count) <= 2 or not count.isdigit()
+                or (len(count) > 1 and count.startswith(b"0"))
+                or int(count) > 25
+                or not 1 <= len(project_id) <= 19 or not project_id.isdigit()
+                or (len(project_id) > 1 and project_id.startswith(b"0"))
+                or int(project_id) > 2**63 - 1
+                or (int(count) == 0) != (int(project_id) == 0)):
+            return None
+        raw_digest = values[NEWS_GLOBAL_INDEX_XML_DIGEST_HEADER]
+        if OWNER_APPROVED_DIGEST.fullmatch(raw_digest) is None:
+            return None
+        return int(count), int(project_id), raw_digest.decode("ascii")
+
+    async def _news_global_index_xml_reply(
+        self, client: httpx.AsyncClient, url: httpx.URL,
+        forwarded: list[tuple[bytes, bytes]], deadline: float,
+    ) -> tuple[int, list[tuple[bytes, bytes]], bytes, bool]:
+        async def fetch(private: bool):
+            headers = forwarded + (
+                [(NEWS_GLOBAL_INDEX_XML_PREFLIGHT_HEADER,
+                  self.news_global_index_xml_owner_token)] if private else []
+            )
+            response = await client.send(httpx.Request("GET", url, headers=headers), stream=True)
+            try:
+                raw = response.headers.raw
+                public = self._response_headers(raw)
+                length = next((value for name, value in public if name == b"content-length"), None)
+                if length is not None and (not length.isdigit() or int(length) > self.limits.response_bytes):
+                    raise ProxyUpstreamError
+                chunks = []
+                size = 0
+                async for chunk in response.aiter_raw(chunk_size=16 * 1024):
+                    size += len(chunk)
+                    if size > self.limits.response_bytes:
+                        raise ProxyUpstreamError
+                    chunks.append(chunk)
+                return response.status_code, raw, public, b"".join(chunks)
+            finally:
+                await response.aclose()
+
+        async def ordinary():
+            status, _, headers, body = await fetch(False)
+            return status, headers, body, False
+
+        ready_budget = min(
+            SCALAR_READ_SECONDS,
+            deadline - asyncio.get_running_loop().time() - SCALAR_SEND_RESERVE_SECONDS,
+        )
+        if ready_budget < SCALAR_MIN_READ_SECONDS:
+            return await ordinary()
+        try:
+            ready = await asyncio.wait_for(
+                asyncio.to_thread(news_global_xml_principal_ready,
+                                  self.news_global_index_xml_database),
+                timeout=ready_budget,
+            )
+        except TimeoutError:
+            ready = False
+        if not ready:
+            return await ordinary()
+
+        first_status, first_raw, first_headers, first_body = await fetch(True)
+        if first_status != 204:
+            return first_status, first_headers, first_body, False
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in first_raw):
+            return first_status, first_headers, first_body, False
+        first = self._news_global_index_xml_approval(first_status, first_raw, first_body)
+        if first is None:
+            return await ordinary()
+        read_budget = min(
+            SCALAR_READ_SECONDS,
+            deadline - asyncio.get_running_loop().time() - SCALAR_SEND_RESERVE_SECONDS,
+        )
+        if read_budget < SCALAR_MIN_READ_SECONDS:
+            return await ordinary()
+        try:
+            body = await asyncio.wait_for(
+                asyncio.to_thread(
+                    news_global_index_xml, self.news_global_index_xml_database,
+                    expected_count=first[0], expected_project_id=first[1],
+                    expected_digest=first[2],
+                    expected_host=self.public_host.decode("ascii"),
+                ), timeout=read_budget,
+            )
+        except (NewsGlobalIndexXmlUnavailable, TimeoutError):
+            return await ordinary()
+        second_status, second_raw, second_headers, second_body = await fetch(True)
+        if second_status != 204:
+            return await ordinary()
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in second_raw):
+            return second_status, second_headers, second_body, False
+        second = self._news_global_index_xml_approval(second_status, second_raw, second_body)
         headers = self._projects_xml_headers(second_headers, body) if second == first else None
         if headers is None:
             return await ordinary()
@@ -7965,6 +8184,9 @@ class PythonFrontController:
             project_news_index_xml_candidate = self._project_news_index_xml_candidate(
                 method, target, scope.get("path"), first_chunk, more, headers,
             )
+            news_global_index_xml_candidate = self._news_global_index_xml_candidate(
+                method, target, scope.get("path"), first_chunk, more, headers,
+            )
             project_versions_index_xml_candidate = self._project_versions_index_xml_candidate(
                 method, target, scope.get("path"), first_chunk, more, headers,
             )
@@ -8268,6 +8490,21 @@ class PythonFrontController:
                         await send({"type": "http.response.body", "body": index_body})
                         if index_owned:
                             self.project_news_index_xml_owned_responses += 1
+                        return
+                    if news_global_index_xml_candidate:
+                        index_status, index_headers, index_body, index_owned = (
+                            await self._news_global_index_xml_reply(
+                                client, url, forwarded, response_deadline,
+                            )
+                        )
+                        await send({
+                            "type": "http.response.start", "status": index_status,
+                            "headers": index_headers,
+                        })
+                        started = True
+                        await send({"type": "http.response.body", "body": index_body})
+                        if index_owned:
+                            self.news_global_index_xml_owned_responses += 1
                         return
                     if project_versions_index_xml_candidate is not None:
                         index_status, index_headers, index_body, index_owned = (
@@ -10407,6 +10644,14 @@ def main() -> None:
     project_news_index_xml_token = os.environ.get(
         "REDMINE_PYTHON_FRONT_PROJECT_NEWS_INDEX_XML_OWNER_TOKEN",
     )
+    news_global_index_xml_mode = os.environ.get(
+        "REDMINE_PYTHON_FRONT_NEWS_GLOBAL_INDEX_XML_OWNER", "0",
+    )
+    if news_global_index_xml_mode not in {"0", "1"}:
+        raise ValueError("Global News index XML owner mode must be 0 or 1")
+    news_global_index_xml_token = os.environ.get(
+        "REDMINE_PYTHON_FRONT_NEWS_GLOBAL_INDEX_XML_OWNER_TOKEN",
+    )
     project_versions_index_xml_mode = os.environ.get(
         "REDMINE_PYTHON_FRONT_PROJECT_VERSIONS_INDEX_XML_OWNER", "0",
     )
@@ -10985,6 +11230,19 @@ def main() -> None:
         ),
         project_news_index_xml_public_host=os.environ.get(
             "REDMINE_PYTHON_FRONT_PROJECT_NEWS_INDEX_XML_PUBLIC_HOST",
+        ),
+        news_global_index_xml_database=(
+            Path(os.environ["REDMINE_PYTHON_FRONT_NEWS_GLOBAL_INDEX_XML_SQLITE_DB"])
+            if os.environ.get("REDMINE_PYTHON_FRONT_NEWS_GLOBAL_INDEX_XML_SQLITE_DB")
+            else None
+        ),
+        news_global_index_xml_owner_mode=news_global_index_xml_mode == "1",
+        news_global_index_xml_owner_token=(
+            news_global_index_xml_token.encode("ascii")
+            if news_global_index_xml_mode == "1" and news_global_index_xml_token else None
+        ),
+        news_global_index_xml_public_host=os.environ.get(
+            "REDMINE_PYTHON_FRONT_NEWS_GLOBAL_INDEX_XML_PUBLIC_HOST",
         ),
         project_versions_index_xml_database=(
             Path(os.environ["REDMINE_PYTHON_FRONT_PROJECT_VERSIONS_INDEX_XML_SQLITE_DB"])

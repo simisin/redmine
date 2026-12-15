@@ -113,6 +113,10 @@ from python_front_controller import (
     NEWS_GLOBAL_INDEX_ROLE_ID_HEADER,
     NEWS_GLOBAL_INDEX_ROLE_DIGEST_HEADER,
     NEWS_GLOBAL_INDEX_DIGEST_HEADER,
+    NEWS_GLOBAL_INDEX_XML_PREFLIGHT_HEADER,
+    NEWS_GLOBAL_INDEX_XML_COUNT_HEADER,
+    NEWS_GLOBAL_INDEX_XML_PROJECT_ID_HEADER,
+    NEWS_GLOBAL_INDEX_XML_DIGEST_HEADER,
     WIKI_INDEX_XML_PREFLIGHT_HEADER,
     WIKI_INDEX_XML_PROJECT_ID_HEADER,
     WIKI_INDEX_XML_WIKI_ID_HEADER,
@@ -368,6 +372,10 @@ from python_project_news_index_xml_route import (
     _digest as project_news_index_xml_digest,
     project_news_index_xml,
 )
+from python_news_global_index_xml_route import (
+    _digest as news_global_index_xml_digest,
+    news_global_index_xml,
+)
 from python_project_versions_index_xml_route import (
     _digest as project_versions_index_xml_digest,
     project_versions_index_xml,
@@ -398,6 +406,7 @@ import test_python_version_detail_xml_route as version_detail_xml_fixture
 import test_python_issue_relation_detail_xml_route as issue_relation_detail_xml_fixture
 import test_python_issue_category_detail_xml_route as issue_category_detail_xml_fixture
 import test_python_issue_categories_index_xml_route as issue_categories_index_xml_fixture
+import test_python_news_global_index_xml_route as news_global_index_xml_fixture
 from python_users_index_route import UsersIndexRouteUnavailable
 from python_trackers_route import (
     CORE_FIELDS, _approval_digest as tracker_json_digest,
@@ -12690,6 +12699,132 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(0, front.project_files_index_xml_owned_responses)
         self.assertEqual(before, hashlib.sha256(database.read_bytes()).digest())
+
+    def prepare_news_global_index_xml_owner(self):
+        fixture = news_global_index_xml_fixture.NewsGlobalIndexXmlRouteTest(
+            "test_empty_one_two_and_twenty_five"
+        )
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.insert(1)
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            news_global_index_xml_database=fixture.path,
+            news_global_index_xml_owner_mode=True,
+            news_global_index_xml_owner_token=b"synthetic-global-news-xml-token-for-test-only",
+            news_global_index_xml_public_host="redmine.example.test",
+        )
+        digest = news_global_index_xml_digest(fixture.values(1)).encode("ascii")
+        approval = (
+            204,
+            [(NEWS_GLOBAL_INDEX_XML_PREFLIGHT_HEADER, b"approved"),
+             (NEWS_GLOBAL_INDEX_XML_COUNT_HEADER, b"1"),
+             (NEWS_GLOBAL_INDEX_XML_PROJECT_ID_HEADER, b"1"),
+             (NEWS_GLOBAL_INDEX_XML_DIGEST_HEADER, digest),
+             (b"cache-control", b"private, no-store"),
+             (b"content-length", b"0"),
+             (b"x-frame-options", b"SAMEORIGIN"),
+             (b"x-content-type-options", b"nosniff"),
+             (b"x-download-options", b"noopen"),
+             (b"x-permitted-cross-domain-policies", b"none"),
+             (b"x-xss-protection", b"1; mode=block"),
+             (b"referrer-policy", b"strict-origin-when-cross-origin")],
+            [b""],
+        )
+        return fixture, front, approval
+
+    async def test_news_global_index_xml_two_approvals_and_fallback(self):
+        fixture, front, approval = self.prepare_news_global_index_xml_owner()
+        headers = [(b"host", b"redmine.example.test"),
+                   (b"accept-encoding", b"identity")]
+        self.backend.scripted_responses = [approval, approval]
+        output = await self.request(
+            front=front, method="GET", path=b"/news.xml",
+            query=b"", chunks=[b""], headers=headers,
+        )
+        expected = news_global_index_xml(
+            fixture.path, expected_count=1, expected_project_id=1,
+            expected_digest=approval[1][3][1].decode("ascii"),
+            expected_host="redmine.example.test",
+        )
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(expected, output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(1, front.news_global_index_xml_owned_responses)
+        self.assertFalse(any(name.startswith(b"x-redmine-python-")
+                             for name, _ in output[0]["headers"]))
+
+        self.backend.requests.clear()
+        changed = (204, [
+            (name, b"0" * 64 if name == NEWS_GLOBAL_INDEX_XML_DIGEST_HEADER else value)
+            for name, value in approval[1]
+        ], [b""])
+        self.backend.scripted_responses = [approval, changed,
+                                           (200, [], [b"<fallback/>"])]
+        output = await self.request(
+            front=front, method="GET", path=b"/news.xml",
+            query=b"", chunks=[b""], headers=headers,
+        )
+        self.assertEqual(b"<fallback/>", output[1]["body"])
+        self.assertEqual(3, len(self.backend.requests))
+        self.assertNotIn(NEWS_GLOBAL_INDEX_XML_PREFLIGHT_HEADER,
+                         [name for name, _ in self.backend.requests[-1]["headers"]])
+
+        for path, extra, query in (
+            (b"/news.xml", [(b"cookie", b"synthetic=client")], b""),
+            (b"/news.xml", [(b"x-redmine-python-news-global-index-xml-preflight",
+                             b"forged")], b""),
+            (b"/news.xml", [(b"authorization", b"Basic synthetic")], b""),
+            (b"/news.xml", [], b"limit=1"),
+            (b"/news.json", [], b""),
+        ):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+            output = await self.request(
+                front=front, method="GET", path=path, query=query,
+                chunks=[b""], headers=headers + extra,
+            )
+            self.assertEqual(200, output[0]["status"], repr(extra))
+            self.assertEqual(b"<native/>", output[1]["body"])
+            self.assertEqual(1, len(self.backend.requests))
+
+        self.backend.requests.clear()
+        output = await self.request(
+            front=front, method="GET", path=b"/news.xml", query=b"",
+            chunks=[b""], headers=headers + [(b"host", b"redmine.example.test")],
+        )
+        self.assertEqual(400, output[0]["status"])
+        self.assertEqual(0, len(self.backend.requests))
+
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+        output = await self.request(
+            front=front, method="GET", path=b"/news.xml", query=b"",
+            chunks=[b""], headers=headers + [(b"accept-encoding", b"identity")],
+        )
+        self.assertEqual(b"<native/>", output[1]["body"])
+        self.assertEqual(1, len(self.backend.requests))
+
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [(204, [], [b""])]
+        output = await self.request(
+            front=front, method="GET", path=b"/news.xml",
+            query=b"", chunks=[b""], headers=headers,
+        )
+        self.assertEqual(204, output[0]["status"])
+        self.assertEqual(1, len(self.backend.requests))
+
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [
+            (204, approval[1] + [(b"set-cookie", b"synthetic=1")], [b""]),
+            (200, [], [b"<fallback/>"]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/news.xml",
+            query=b"", chunks=[b""], headers=headers,
+        )
+        self.assertEqual(b"<fallback/>", output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
 
     def prepare_project_news_index_xml_owner(self):
         database = Path(self.directory.name) / "project_news_index_xml.sqlite3"
