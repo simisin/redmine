@@ -362,7 +362,16 @@ from python_project_versions_index_xml_route import (
     _digest as project_versions_index_xml_digest,
     project_versions_index_xml,
 )
+from python_project_files_index_xml_route import (
+    _digest as project_files_index_xml_digest,
+    project_files_index_xml,
+)
 from python_front_controller import (
+    PROJECT_FILES_INDEX_XML_PREFLIGHT_HEADER,
+    PROJECT_FILES_INDEX_XML_ID_HEADER,
+    PROJECT_FILES_INDEX_XML_ANONYMOUS_ID_HEADER,
+    PROJECT_FILES_INDEX_XML_ROLE_ID_HEADER,
+    PROJECT_FILES_INDEX_XML_DIGEST_HEADER,
     PROJECT_VERSIONS_INDEX_XML_PREFLIGHT_HEADER,
     PROJECT_VERSIONS_INDEX_XML_ID_HEADER,
     PROJECT_VERSIONS_INDEX_XML_DIGEST_HEADER,
@@ -12083,6 +12092,218 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, len(self.backend.requests))
         self.assertNotIn(PROJECT_VERSIONS_INDEX_XML_PREFLIGHT_HEADER,
                          [name for name, _ in self.backend.requests[0]["headers"]])
+
+    def prepare_project_files_index_xml_owner(self):
+        database = Path(self.directory.name) / "project_files_index_xml.sqlite3"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executescript("""
+                CREATE TABLE projects (id INTEGER PRIMARY KEY, status INTEGER,
+                    is_public INTEGER, parent_id INTEGER);
+                INSERT INTO projects VALUES (3,1,1,NULL);
+                CREATE TABLE enabled_modules (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT);
+                INSERT INTO enabled_modules VALUES (7,3,'files');
+                CREATE TABLE versions (id INTEGER PRIMARY KEY, project_id INTEGER);
+                CREATE TABLE users (id INTEGER PRIMARY KEY, type TEXT, status INTEGER,
+                    firstname TEXT, lastname TEXT);
+                INSERT INTO users VALUES (2,'AnonymousUser',0,'','Anonymous');
+                INSERT INTO users VALUES (4,'User',1,'Alice','Example');
+                CREATE TABLE roles (id INTEGER PRIMARY KEY, builtin INTEGER,
+                    permissions TEXT, settings TEXT, issues_visibility TEXT,
+                    time_entries_visibility TEXT);
+                INSERT INTO roles VALUES (5,2,'--- view_files',NULL,'all','all');
+                CREATE TABLE members (user_id INTEGER);
+                CREATE TABLE settings (name TEXT, value TEXT);
+                INSERT INTO settings VALUES ('login_required','0');
+                INSERT INTO settings VALUES ('rest_api_enabled','1');
+                INSERT INTO settings VALUES ('user_format','firstname_lastname');
+                CREATE TABLE attachments (id INTEGER PRIMARY KEY, container_id INTEGER,
+                    container_type TEXT, filename TEXT, filesize INTEGER,
+                    content_type TEXT, description TEXT, digest TEXT,
+                    downloads INTEGER, author_id INTEGER, created_on TEXT);
+                INSERT INTO attachments VALUES
+                    (1,3,'Project','file_01.zip',320,'application/octet-stream',NULL,
+                     'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',0,4,'2026-12-13 00:00:00');
+            """)
+        digest = project_files_index_xml_digest([
+            "redmine.files.index.xml.approval.v1", 2, 0, "Anonymous", 5,
+            "--- view_files", None, "all", "all", "0", "1",
+            "firstname_lastname", 3, 1, 1, 7, "https://redmine.example.test", 1,
+            1, "file_01.zip", 320, "application/octet-stream", None,
+            "https://redmine.example.test/attachments/download/1/file_01.zip",
+            4, "Alice Example", "2026-12-13T00:00:00Z", "a" * 32, 0,
+        ]).encode("ascii")
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            project_files_index_xml_database=database,
+            project_files_index_xml_owner_mode=True,
+            project_files_index_xml_owner_token=b"synthetic-project-files-xml-token-for-test-only",
+            project_files_index_xml_public_host="redmine.example.test",
+        )
+        approval = (
+            204,
+            [(PROJECT_FILES_INDEX_XML_PREFLIGHT_HEADER, b"approved"),
+             (PROJECT_FILES_INDEX_XML_ID_HEADER, b"3"),
+             (PROJECT_FILES_INDEX_XML_ANONYMOUS_ID_HEADER, b"2"),
+             (PROJECT_FILES_INDEX_XML_ROLE_ID_HEADER, b"5"),
+             (PROJECT_FILES_INDEX_XML_DIGEST_HEADER, digest),
+             (b"cache-control", b"private, no-store"),
+             (b"content-length", b"0"),
+             (b"x-frame-options", b"SAMEORIGIN"),
+             (b"x-content-type-options", b"nosniff"),
+             (b"x-download-options", b"noopen"),
+             (b"x-permitted-cross-domain-policies", b"none"),
+             (b"x-xss-protection", b"1; mode=block"),
+             (b"referrer-policy", b"strict-origin-when-cross-origin")],
+            [b""],
+        )
+        return database, front, approval
+
+    async def test_project_files_index_xml_two_approvals_and_fallback(self):
+        database, front, approval = self.prepare_project_files_index_xml_owner()
+        headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            self.backend.scripted_responses = [approval, approval]
+            output = await self.request(
+                front=front, method="GET", path=b"/projects/3/files.xml",
+                query=b"", chunks=[b""], headers=headers,
+            )
+            expected = project_files_index_xml(
+                database, project_id=3, anonymous_id=2, role_id=5,
+                expected_digest=approval[1][4][1].decode("ascii"),
+                expected_host="redmine.example.test",
+            )
+            self.assertEqual(200, output[0]["status"])
+            self.assertEqual(expected, output[1]["body"])
+            self.assertEqual(2, len(self.backend.requests))
+            self.assertEqual(1, front.project_files_index_xml_owned_responses)
+            self.assertFalse(any(
+                name.startswith(b"x-redmine-python-") for name, _ in output[0]["headers"]
+            ))
+
+            self.backend.requests.clear()
+            changed = (204, [
+                (name, b"0" * 64 if name == PROJECT_FILES_INDEX_XML_DIGEST_HEADER else value)
+                for name, value in approval[1]
+            ], [b""])
+            self.backend.scripted_responses = [approval, changed, (200, [], [b"<native/>"])]
+            output = await self.request(
+                front=front, method="GET", path=b"/projects/3/files.xml",
+                query=b"", chunks=[b""], headers=headers,
+            )
+            self.assertEqual(b"<native/>", output[1]["body"])
+            self.assertEqual(3, len(self.backend.requests))
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+
+    def test_project_files_index_xml_rejects_204_header_drift(self):
+        _database, front, approval = self.prepare_project_files_index_xml_owner()
+        valid = approval[1]
+        self.assertIsNotNone(front._project_files_index_xml_approval(204, valid, b""))
+        for extra in (
+            (b"set-cookie", b"synthetic=1"), (b"etag", b'W/"synthetic"'),
+            (b"content-encoding", b"gzip"), (b"location", b"/other"),
+            (b"x-extra", b"unexpected"), (b"cache-control", b"private, no-store"),
+            (PROJECT_FILES_INDEX_XML_DIGEST_HEADER, valid[4][1]),
+        ):
+            with self.subTest(extra=extra[0]):
+                self.assertIsNone(front._project_files_index_xml_approval(
+                    204, valid + [extra], b"",
+                ))
+        weakened = [
+            (name, b"ALLOWALL" if name == b"x-frame-options" else value)
+            for name, value in valid
+        ]
+        self.assertIsNone(front._project_files_index_xml_approval(204, weakened, b""))
+
+    async def test_project_files_index_xml_ineligible_requests_never_send_a_marker(self):
+        _database, front, _approval = self.prepare_project_files_index_xml_owner()
+        basic = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
+        cases = (
+            (b"/projects/3/files.xml", b"", [(b"cookie", b"")]),
+            (b"/projects/3/files.xml", b"", [(b"x-redmine-nometa", b"")]),
+            (b"/projects/3/files.xml", b"sort=downloads:desc", []),
+            (b"/projects/%33/files.xml", b"", []),
+            (b"/projects/03/files.xml", b"", []),
+            (b"/projects/3/files.xml", b"", [(b"authorization", b"Basic synthetic")]),
+        )
+        for path, query, extra in cases:
+            with self.subTest(path=path, query=query, extra=extra):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+                output = await self.request(
+                    front=front, method="GET", path=path, query=query,
+                    chunks=[b""], headers=basic + extra,
+                )
+                self.assertEqual(b"<native/>", output[1]["body"])
+                self.assertEqual(1, len(self.backend.requests))
+                self.assertNotIn(
+                    PROJECT_FILES_INDEX_XML_PREFLIGHT_HEADER,
+                    [name for name, _ in self.backend.requests[0]["headers"]],
+                )
+
+    async def test_project_files_index_xml_missing_wal_sidecars_falls_back(self):
+        database, front, _approval = self.prepare_project_files_index_xml_owner()
+        with closing(sqlite3.connect(database)) as db, db:
+            self.assertEqual("wal", db.execute("PRAGMA journal_mode=WAL").fetchone()[0])
+        self.assertFalse(Path(f"{database}-wal").exists())
+        self.assertFalse(Path(f"{database}-shm").exists())
+        self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/3/files.xml",
+            query=b"", chunks=[b""],
+            headers=[(b"host", b"redmine.example.test"),
+                     (b"accept-encoding", b"identity")],
+        )
+        self.assertEqual(b"<native/>", output[1]["body"])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertNotIn(
+            PROJECT_FILES_INDEX_XML_PREFLIGHT_HEADER,
+            [name for name, _ in self.backend.requests[0]["headers"]],
+        )
+        self.assertEqual(0, front.project_files_index_xml_owned_responses)
+
+    async def test_project_files_index_xml_post_start_wal_sidecar_loss_falls_back(self):
+        database, _initial_front, _approval = self.prepare_project_files_index_xml_owner()
+        with closing(sqlite3.connect(database)) as keeper:
+            self.assertEqual("wal", keeper.execute("PRAGMA journal_mode=WAL").fetchone()[0])
+            keeper.execute("BEGIN")
+            keeper.execute("SELECT COUNT(*) FROM projects").fetchone()
+            self.assertTrue(Path(f"{database}-wal").exists())
+            self.assertTrue(Path(f"{database}-shm").exists())
+            front = PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                project_files_index_xml_database=database,
+                project_files_index_xml_owner_mode=True,
+                project_files_index_xml_owner_token=(
+                    b"synthetic-project-files-xml-token-for-test-only"
+                ),
+                project_files_index_xml_public_host="redmine.example.test",
+            )
+        self.assertFalse(Path(f"{database}-wal").exists())
+        self.assertFalse(Path(f"{database}-shm").exists())
+        before = hashlib.sha256(database.read_bytes()).digest()
+        self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/3/files.xml",
+            query=b"", chunks=[b""],
+            headers=[(b"host", b"redmine.example.test"),
+                     (b"accept-encoding", b"identity")],
+        )
+        self.assertEqual(b"<native/>", output[1]["body"])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertNotIn(
+            PROJECT_FILES_INDEX_XML_PREFLIGHT_HEADER,
+            [name for name, _ in self.backend.requests[0]["headers"]],
+        )
+        self.assertEqual(0, front.project_files_index_xml_owned_responses)
+        self.assertEqual(before, hashlib.sha256(database.read_bytes()).digest())
 
     def prepare_project_news_index_xml_owner(self):
         database = Path(self.directory.name) / "project_news_index_xml.sqlite3"
