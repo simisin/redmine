@@ -10674,6 +10674,17 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         try:
             os.environ["TZ"] = "UTC"
             time.tzset()
+
+            def without_date(response):
+                return {
+                    **response,
+                    "headers": [
+                        (name, value)
+                        for name, value in response["headers"]
+                        if name != b"date"
+                    ],
+                }
+
             for mode in ("write", "cookie"):
                 with self.subTest(mode=mode):
                     calls = []
@@ -10707,7 +10718,16 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                         front=front, method="GET", path=b"/roles/3.xml", query=b"",
                         chunks=[b""], headers=self.roles_xml_headers() + [(b"cookie", b"native=1")],
                     )
-                    self.assertEqual(marked[0], native[0])
+                    for response in (marked[0], native[0]):
+                        dates = [
+                            value for name, value in response["headers"]
+                            if name == b"date"
+                        ]
+                        self.assertEqual(1, len(dates))
+                        self.assertIsNotNone(
+                            parsedate_to_datetime(dates[0].decode("ascii"))
+                        )
+                    self.assertEqual(without_date(marked[0]), without_date(native[0]))
                     self.assertEqual(
                         b"".join(item.get("body", b"") for item in marked[1:]),
                         b"".join(item.get("body", b"") for item in native[1:]),
