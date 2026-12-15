@@ -555,7 +555,17 @@ def _launcher_reply(connection: socket.socket, operation: str,
                              or not isinstance(response["attestation"], dict)
                              or len(received) != 1))
                     or (operation == "retire"
-                        and (response != {"ok": True, "retired": True} or received))
+                        and (received or response != {"ok": True, "retired": True}
+                             and (set(response) != {"ok", "retired", "archive_id",
+                                                    "archive_sha256", "record_sha256"}
+                                  or response["retired"] is not True
+                                  or type(response["archive_id"]) is not str
+                                  or re.fullmatch(
+                                      rf"{RUN_ID.pattern[:-2]}-[0-9a-f]{{32}}",
+                                      response["archive_id"]) is None
+                                  or any(type(response[key]) is not str
+                                         or SHA256.fullmatch(response[key]) is None
+                                         for key in ("archive_sha256", "record_sha256")))))
                     or (operation == "identity"
                         and (set(response) != {"ok", "broker_instance", "launcher_instance", "boot_id"}
                              or received))
@@ -694,16 +704,27 @@ def valid_argv(script: str, argv: object) -> bool:
         return False
     first = argv[0]
     if script == "apply_receipt":
+        if first == "reconcile_receipt":
+            return (len(argv) == 3 and RUN_ID.fullmatch(argv[1]) is not None
+                    and _id(argv[2]))
         return (first == "receipt" and len(argv) == 4
                 and RUN_ID.fullmatch(argv[1]) is not None
                 and _id(argv[2]) and _id(argv[3]))
     if script == "apply_commit":
+        if first == "reconcile":
+            return (len(argv) == 5 and RUN_ID.fullmatch(argv[1]) is not None
+                    and _id(argv[2])
+                    and all(Path(path).is_absolute() and ".." not in Path(path).parts
+                            for path in argv[3:5]))
         return (first == "apply" and len(argv) == 6
                 and RUN_ID.fullmatch(argv[1]) is not None
                 and _id(argv[2]) and _id(argv[3])
                 and all(Path(path).is_absolute() and ".." not in Path(path).parts
                         for path in argv[4:6]))
     if script == "apply_preflight":
+        if first == "reconcile_preflight":
+            return (len(argv) == 3 and RUN_ID.fullmatch(argv[1]) is not None
+                    and _id(argv[2]))
         return (first == "preflight" and len(argv) == 4
                 and RUN_ID.fullmatch(argv[1]) is not None
                 and _id(argv[2]) and _id(argv[3]))
@@ -724,8 +745,18 @@ def valid_argv(script: str, argv: object) -> bool:
             data = json.loads(argv[10], object_pairs_hook=_unique_object)
         except (ValueError, RecursionError):
             return False
-        return (isinstance(data, dict) and set(data) == {"connection_id", "repository_id", "sync_binding",
-                                                      "policy", "selected_binding"}
+        ordinary = {"connection_id", "repository_id", "sync_binding",
+                    "policy", "selected_binding"}
+        marker = data.get("reconciliation") if isinstance(data, dict) else None
+        return (isinstance(data, dict) and
+                (set(data) == ordinary or
+                 (set(data) == ordinary | {"reconciliation"}
+                  and type(marker) is dict
+                  and set(marker) == {"ticket_id", "application_id"}
+                  and type(marker["ticket_id"]) is str
+                  and RUN_ID.fullmatch(marker["ticket_id"]) is not None
+                  and type(marker["application_id"]) is int
+                  and _id(str(marker["application_id"]))))
                 and data["connection_id"] == int(argv[6])
                 and data["repository_id"] == int(argv[8])
                 and isinstance(data["sync_binding"], dict)
@@ -739,12 +770,33 @@ def valid_argv(script: str, argv: object) -> bool:
                 and hashlib.sha256(argv[10].encode("ascii")).hexdigest() == argv[12]
                 and _canonical_json(data).decode("ascii") == argv[10])
     if script == "apply_internal":
-        if first != "apply" or len(argv) != 2:
+        if first not in {"apply", "reconcile_commit"} or len(argv) != 2:
             return False
         try:
             data = json.loads(argv[1], object_pairs_hook=_unique_object)
         except (ValueError, RecursionError):
             return False
+        if first == "reconcile_commit":
+            keys = {"ticket_id", "application_id", "fresh_audit_id", "provider_uid",
+                    "provider_gid", "observed", "proof_run_id", "proof_fingerprint",
+                    "proof_record_sha256", "archive_id", "archive_sha256",
+                    "observation_output_sha256"}
+            return (type(data) is dict and set(data) == keys
+                    and type(data["ticket_id"]) is str
+                    and type(data["proof_run_id"]) is str
+                    and RUN_ID.fullmatch(data["ticket_id"]) is not None
+                    and RUN_ID.fullmatch(data["proof_run_id"]) is not None
+                    and all(type(data[key]) is int and _id(str(data[key]))
+                            for key in ("application_id", "fresh_audit_id",
+                                        "provider_uid", "provider_gid"))
+                    and type(data["observed"]) is dict
+                    and all(type(data[key]) is str and SHA256.fullmatch(data[key]) is not None
+                            for key in ("proof_fingerprint", "proof_record_sha256",
+                                        "archive_sha256", "observation_output_sha256"))
+                    and type(data["archive_id"]) is str
+                    and data["archive_id"].startswith(data["proof_run_id"] + "-")
+                    and launcher.NONCE.fullmatch(data["archive_id"][-32:]) is not None
+                    and _canonical_json(data).decode("ascii") == argv[1])
         keys = {"run_id", "connection_id", "repository_id", "observed_head_sha",
                 "provider_observed_at", "deployment_id", "generation", "policy_sha256",
                 "provider_uid",
@@ -893,10 +945,12 @@ def supervised_v2_read(script: str, argv: list[str], timeout: float, output_limi
                                            tuple[dict[str, object], int | None]] = call_launcher,
                        check_source: bool = True,
                        expected_uid: int | None = None,
-                       expected_gid: int | None = None) -> dict[str, object]:
+                       expected_gid: int | None = None,
+                       archive_reconciliation: bool = False) -> dict[str, object] | tuple[dict[str, object], dict[str, object]]:
     """Run nonfinal bridge operations only through the distinct-UID root launcher."""
     if (policy.version != 2 or os.geteuid() != policy.broker_uid
             or script not in SCRIPTS or script in {"audit_final", "audit_abort"}
+            or (archive_reconciliation and script != "apply_observe")
             or not valid_argv(script, argv)
             or type(timeout) not in (int, float) or not 0 < timeout <= 60
             or type(output_limit) is not int or not 0 < output_limit <= SCRIPTS[script][1]):
@@ -938,10 +992,30 @@ def supervised_v2_read(script: str, argv: list[str], timeout: float, output_limi
             "fingerprint": request.fingerprint, "nonce": request.nonce,
             "broker_instance": journal.instance,
         }, policy)
-        if retired != {"ok": True, "retired": True} or other_fd is not None:
+        if archive_reconciliation:
+            if (type(retired) is not dict
+                    or set(retired) != {"ok", "retired", "archive_id",
+                                        "archive_sha256", "record_sha256"}
+                    or retired["ok"] is not True or retired["retired"] is not True
+                    or retired["archive_id"] != f"{request.run_id}-{request.nonce}"
+                    or retired["record_sha256"] != attestation["record_sha256"]
+                    or type(retired["archive_sha256"]) is not str
+                    or SHA256.fullmatch(retired["archive_sha256"]) is None
+                    or hashlib.sha256(_canonical_json(result) + b"\n").hexdigest()
+                    != attestation["output_sha256"] or other_fd is not None):
+                raise client.BrokerError()
+        elif retired != {"ok": True, "retired": True} or other_fd is not None:
             raise client.BrokerError()
         if attestation["exit_code"] != 0:
             raise client.BrokerError()
+        if archive_reconciliation:
+            return result, {
+                "proof_run_id": request.run_id, "proof_fingerprint": request.fingerprint,
+                "proof_record_sha256": attestation["record_sha256"],
+                "observation_output_sha256": attestation["output_sha256"],
+                "archive_id": retired["archive_id"],
+                "archive_sha256": retired["archive_sha256"],
+            }
         return result
     finally:
         os.close(pidfd)
@@ -957,13 +1031,21 @@ def supervised_v2_apply(argv: list[str], policy: client.Policy,
 
     if not valid_argv("apply_commit", argv) or policy.version != 2:
         raise client.BrokerError()
-    _operation, run_id, raw_connection_id, raw_repository_id, binding_path, mirror_path = argv
-    connection_id, repository_id = int(raw_connection_id), int(raw_repository_id)
+    reconcile = argv[0] == "reconcile"
+    if reconcile:
+        _operation, ticket_id, raw_application_id, binding_path, mirror_path = argv
+        application_id = int(raw_application_id)
+        run_id = ""
+        connection_id = repository_id = 0
+    else:
+        _operation, run_id, raw_connection_id, raw_repository_id, binding_path, mirror_path = argv
+        connection_id, repository_id = int(raw_connection_id), int(raw_repository_id)
     deadline = time.monotonic() + 58
 
     def read(script: str, arguments: list[str], limit: int = 8192,
              expected_uid: int | None = None,
-             expected_gid: int | None = None) -> dict[str, object]:
+             expected_gid: int | None = None,
+             archive_reconciliation: bool = False) -> dict[str, object] | tuple[dict[str, object], dict[str, object]]:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise client.BrokerError("timeout")
@@ -971,41 +1053,92 @@ def supervised_v2_apply(argv: list[str], policy: client.Policy,
             script, arguments, min(remaining, 50), limit, policy, journal,
             root_call=root_call, check_source=check_source,
             expected_uid=expected_uid, expected_gid=expected_gid,
+            archive_reconciliation=archive_reconciliation,
         )
 
-    receipt_args = ["receipt", run_id, raw_connection_id, raw_repository_id]
+    receipt_args = (["reconcile_receipt", ticket_id, raw_application_id] if reconcile else
+                    ["receipt", run_id, raw_connection_id, raw_repository_id])
     prior = read("apply_receipt", receipt_args)
-    if prior.get("status") != "absent":
-        if (prior.get("run_id") != run_id or prior.get("connection_id") != connection_id
-                or prior.get("repository_id") != repository_id):
+    if reconcile:
+        if type(prior) is not dict:
             raise client.BrokerError()
-        return prior
-    if prior != {"status": "absent", "run_id": run_id}:
-        raise client.BrokerError()
+        if prior != {"status": "absent", "ticket_id": ticket_id,
+                     "application_id": application_id}:
+            if (set(prior) != {"status", "ticket_id", "application_id",
+                               "reconciliation_id", "valid_until"}
+                    or prior["status"] != "already_recorded"
+                    or prior["ticket_id"] != ticket_id
+                    or type(prior["application_id"]) is not int
+                    or prior["application_id"] != application_id
+                    or type(prior["reconciliation_id"]) is not int
+                    or not 0 < prior["reconciliation_id"] < 2**63
+                    or type(prior["valid_until"]) is not str):
+                raise client.BrokerError()
+            return prior
+    else:
+        if prior.get("status") != "absent":
+            if (prior.get("run_id") != run_id or prior.get("connection_id") != connection_id
+                    or prior.get("repository_id") != repository_id):
+                raise client.BrokerError()
+            return prior
+        if prior != {"status": "absent", "run_id": run_id}:
+            raise client.BrokerError()
     try:
         active = apply_policy.load_policy()
         account = pwd.getpwuid(active.provider_uid)
     except (apply_policy.ApplyPolicyError, KeyError, OSError) as exc:
         raise client.BrokerError() from exc
     provider_gid = account.pw_gid
-    if (connection_id not in active.connection_ids
-            or active.provider_uid in {policy.fetch_uid, policy.broker_uid,
+    if (active.provider_uid in {policy.fetch_uid, policy.broker_uid,
                                        policy.rails_uid, policy.resolver_uid}
             or type(provider_gid) is not int or not 0 < provider_gid < 2**31
             or provider_gid == policy.ipc_gid):
         raise client.BrokerError()
-    try:
-        selected = active.binding(connection_id)
-    except apply_policy.ApplyPolicyError as exc:
-        raise client.BrokerError() from exc
-    if (binding_path != selected["binding_config_path"]
-            or mirror_path != selected["mirror_config_path"]):
-        raise client.BrokerError()
-    preflight_args = ["preflight", run_id, raw_connection_id, raw_repository_id]
+    if not reconcile:
+        try:
+            selected = active.binding(connection_id)
+        except apply_policy.ApplyPolicyError as exc:
+            raise client.BrokerError() from exc
+        if (binding_path != selected["binding_config_path"]
+                or mirror_path != selected["mirror_config_path"]):
+            raise client.BrokerError()
+    preflight_args = (["reconcile_preflight", ticket_id, raw_application_id] if reconcile else
+                      ["preflight", run_id, raw_connection_id, raw_repository_id])
     before = read("apply_preflight", preflight_args)
-    if (set(before) != {"status", "run_id", "connection_id", "repository_id",
-                       "sync_binding", "mirror", "audit", "policy"}
-            or before["status"] != "ready" or before["run_id"] != run_id
+    if reconcile:
+        if (type(before) is not dict
+                or set(before) != {"status", "ticket_id", "application_id", "fresh_audit_id",
+                                   "connection_id", "repository_id", "sync_binding", "mirror",
+                                   "audit", "policy"}
+                or before["status"] != "ready" or before["ticket_id"] != ticket_id
+                or type(before["application_id"]) is not int
+                or before["application_id"] != application_id
+                or type(before["fresh_audit_id"]) is not int
+                or not 0 < before["fresh_audit_id"] < 2**63
+                or type(before["connection_id"]) is not int
+                or type(before["repository_id"]) is not int):
+            raise client.BrokerError()
+        connection_id, repository_id = before["connection_id"], before["repository_id"]
+        raw_connection_id, raw_repository_id = str(connection_id), str(repository_id)
+    else:
+        if type(before) is not dict:
+            raise client.BrokerError()
+    if connection_id not in active.connection_ids:
+        raise client.BrokerError()
+    if reconcile:
+        try:
+            selected = active.binding(connection_id)
+        except apply_policy.ApplyPolicyError as exc:
+            raise client.BrokerError() from exc
+        if (binding_path != selected["binding_config_path"]
+                or mirror_path != selected["mirror_config_path"]):
+            raise client.BrokerError()
+    if (set(before) != ({"status", "ticket_id", "application_id", "fresh_audit_id",
+                         "connection_id", "repository_id", "sync_binding", "mirror", "audit", "policy"}
+                        if reconcile else
+                        {"status", "run_id", "connection_id", "repository_id",
+                         "sync_binding", "mirror", "audit", "policy"})
+            or before["status"] != "ready" or (not reconcile and before["run_id"] != run_id)
             or before["connection_id"] != connection_id
             or before["repository_id"] != repository_id
             or not isinstance(before["sync_binding"], dict)
@@ -1043,11 +1176,15 @@ def supervised_v2_apply(argv: list[str], policy: client.Policy,
         raise client.BrokerError()
     if audit["provider"] != selected["provider"] or audit["ref"] != selected["ref"]:
         raise client.BrokerError()
-    snapshot = _canonical_json({
+    snapshot_data = {
         "connection_id": connection_id, "repository_id": repository_id,
         "sync_binding": rails_binding, "policy": before["policy"],
         "selected_binding": selected,
-    }).decode("ascii")
+    }
+    if reconcile:
+        snapshot_data["reconciliation"] = {"ticket_id": ticket_id,
+                                             "application_id": application_id}
+    snapshot = _canonical_json(snapshot_data).decode("ascii")
     observe_args = [
         "--supervised-observe", "--binding-config", selected["binding_config_path"],
         "--mirror-config", selected["mirror_config_path"], "--connection-id", raw_connection_id,
@@ -1055,8 +1192,16 @@ def supervised_v2_apply(argv: list[str], policy: client.Policy,
         "--preflight-sha256", hashlib.sha256(snapshot.encode("ascii")).hexdigest(),
         "--provider-uid", str(active.provider_uid),
     ]
-    observed = read("apply_observe", observe_args, expected_uid=active.provider_uid,
-                    expected_gid=provider_gid)
+    observation_reply = read("apply_observe", observe_args,
+                             expected_uid=active.provider_uid,
+                             expected_gid=provider_gid,
+                             archive_reconciliation=reconcile)
+    if reconcile:
+        if (type(observation_reply) is not tuple or len(observation_reply) != 2):
+            raise client.BrokerError()
+        observed, proof = observation_reply
+    else:
+        observed = observation_reply
     if (set(observed) != {"connection_id", "repository_id", "provider", "ref",
                           "provider_head_sha", "checked_at", "source", "authoritative",
                           "persisted", "binding_semantic", "mirror_semantic",
@@ -1133,6 +1278,26 @@ def supervised_v2_apply(argv: list[str], policy: client.Policy,
     after = read("apply_preflight", preflight_args)
     if after != before or apply_policy.load_policy() != active:
         raise client.BrokerError()
+    if reconcile:
+        data = {
+            "ticket_id": ticket_id, "application_id": application_id,
+            "fresh_audit_id": before["fresh_audit_id"],
+            "provider_uid": active.provider_uid, "provider_gid": provider_gid,
+            "observed": observed, **proof,
+        }
+        result = read("apply_internal", ["reconcile_commit",
+                                         _canonical_json(data).decode("ascii")])
+        if (type(result) is not dict
+                or set(result) != {"status", "application_id", "reconciliation_id",
+                                   "valid_until"}
+                or result["status"] != "reopened"
+                or type(result["application_id"]) is not int
+                or result["application_id"] != application_id
+                or type(result["reconciliation_id"]) is not int
+                or not 0 < result["reconciliation_id"] < 2**63
+                or type(result["valid_until"]) is not str):
+            raise client.BrokerError()
+        return result
     data = {
         "run_id": run_id, "connection_id": connection_id,
         "repository_id": repository_id,

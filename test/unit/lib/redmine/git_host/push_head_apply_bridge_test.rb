@@ -14,6 +14,21 @@ end
 raise 'Stage C test database guards unavailable' unless Redmine::GitHost::PushHeadApplyBridge.guards_installed?
 
 class Redmine::GitHost::PushHeadApplyBridgeTest < ActiveSupport::TestCase
+  def test_observation_output_sha_matches_fixed_python_canonical_fixture
+    value = {
+      'authoritative' => false,
+      'binding_semantic' => {'connection_id' => 3, 'external_project_id' => nil,
+                             'provider' => 'github'},
+      'checked_at' => '2026-12-15T00:00:00Z', 'connection_id' => 3,
+      'mirror_semantic' => {'mirror' => '/synthetic/mirror.git',
+                            'ref' => 'refs/heads/main'},
+      'persisted' => false, 'provider_head_sha' => 'b' * 40,
+      'source' => 'provider_api'
+    }
+    assert_equal 'bc271f2c37632b6e94cd8e9526bfe20f1273d126eabf48d83d5c7a8b532c3e18',
+                 Digest::SHA256.hexdigest("#{@bridge.policy_canonical_json(value)}\n")
+  end
+
   def test_root_policy_v2_requires_pinned_private_paths_and_digest_shape
     record = {
       'connection_id' => 3, 'project_id' => 5, 'repository_id' => 4,
@@ -320,5 +335,184 @@ class Redmine::GitHost::PushHeadApplyBridgeTest < ActiveSupport::TestCase
     assert_equal winner.receipt, @bridge.apply(data)
     conflicting = data.merge('provider_binding_config_sha256' => 'd' * 64)
     assert_raises(@bridge::Refused) { @bridge.apply(conflicting) }
+  end
+
+  def test_same_policy_blocked_application_reopens_once_with_fresh_audit_and_proof
+    now = @bridge.db_utc_now
+    Changeset.create!(repository: @repository, revision: @audit.checkpoint_sha,
+                      scmid: @audit.checkpoint_sha, comments: 'Synthetic checkpoint',
+                      committed_on: now)
+    @repository.update_columns(git_host_checkpoint_ref: @audit.ref,
+                               git_host_checkpoint_sha: @audit.checkpoint_sha)
+    row = pending_application
+    row.update!(status: 'blocked', attempt_count: 3,
+                last_error_code: 'preimport_retryable')
+    fresh = @audit.dup
+    fresh.run_id = SecureRandom.uuid
+    fresh.checked_at = now - 2.seconds
+    fresh.recorded_at = now
+    fresh.save!
+    GitHostPushHeadApplyPolicy.create!(git_host_connection: @connection,
+                                       deployment_id: @deployment_id, generation: 7,
+                                       policy_sha256: '3' * 64, enabled: true)
+    selected = {
+      'connection_id' => @connection.id, 'repository_id' => @repository.id,
+      'project_id' => @repository.project_id, 'provider' => 'github',
+      'provider_instance' => @connection.provider_instance,
+      'external_project_id' => nil,
+      'external_repository_id' => @connection.external_repository_id,
+      'repository_path' => 'org/repo', 'mirror' => '/synthetic/mirror.git',
+      'remote' => 'https://github.com/org/repo.git', 'ref' => @audit.ref,
+      'binding_config_sha256' => '8' * 64,
+      'mirror_config_sha256' => 'a' * 64,
+      'binding_metadata_sha256' => 'c' * 64,
+      'mirror_metadata_sha256' => 'd' * 64,
+      'token_metadata_sha256' => 'e' * 64
+    }
+    observed = {
+      'connection_id' => @connection.id, 'repository_id' => @repository.id,
+      'provider' => 'github', 'ref' => @audit.ref,
+      'provider_head_sha' => @audit.provider_head_sha,
+      'checked_at' => now.iso8601, 'source' => 'provider_api',
+      'authoritative' => false, 'persisted' => false,
+      'binding_semantic' => selected.slice('connection_id', 'project_id', 'provider',
+                                            'provider_instance', 'external_project_id',
+                                            'external_repository_id', 'repository_path'),
+      'mirror_semantic' => selected.slice('mirror', 'provider', 'remote', 'ref'),
+      'provider_binding_config_sha256' => '8' * 64,
+      'provider_binding_file_identity_sha256' => '9' * 64,
+      'provider_mirror_config_sha256' => 'a' * 64,
+      'provider_mirror_file_identity_sha256' => 'b' * 64,
+      'provider_binding_metadata_sha256' => 'c' * 64,
+      'provider_mirror_metadata_sha256' => 'd' * 64,
+      'provider_token_metadata_sha256' => 'e' * 64
+    }
+    ticket_id = SecureRandom.uuid
+    proof_run_id = SecureRandom.uuid
+    ticket = {
+      'ticket_id' => ticket_id, 'application_id' => row.id,
+      'run_id' => row.run_id, 'target_digest' => row.target_digest,
+      'last_error_code' => 'preimport_retryable', 'attempt_count' => 3,
+      'fresh_audit_run_id' => fresh.run_id,
+      'reason' => 'retry_after_transient', 'operator_id' => 'operator1'
+    }
+    @bridge.stubs(:reconciliation_ticket).returns([ticket, 'f' * 64, now + 100.seconds])
+    @bridge.stubs(:root_policy).returns(
+      deployment_id: @deployment_id, generation: 7, provider_uid: 2001,
+      connection_ids: [@connection.id], sha256: '3' * 64, bindings: [selected]
+    )
+    @bridge.stubs(:current_binding?).returns(true)
+    Redmine::GitHost::ChangeRequestReadbackBridge.stubs(:sync_binding).returns(
+      status: 'ready', binding_sha256: row.binding_digest,
+      checkpoint_ref: row.ref, checkpoint_sha: row.checkpoint_sha,
+      work_present: false
+    )
+    registry = mock('mirror registry')
+    registry.stubs(:validate_repository!).returns('/synthetic/mirror.git')
+    Redmine::GitHost::MirrorRegistry.stubs(:new).returns(registry)
+    @bridge.stubs(:verify_local_mirror!).returns(nil)
+    @bridge.expects(:reconciliation_archive).twice.returns({})
+    data = {
+      'ticket_id' => ticket_id, 'application_id' => row.id,
+      'fresh_audit_id' => fresh.id, 'provider_uid' => 2001, 'provider_gid' => 2002,
+      'observed' => observed, 'proof_run_id' => proof_run_id,
+      'proof_fingerprint' => 'a' * 64, 'proof_record_sha256' => 'b' * 64,
+      'archive_id' => "#{proof_run_id}-#{'c' * 32}",
+      'archive_sha256' => 'd' * 64, 'observation_output_sha256' => 'e' * 64
+    }
+    assert_raises(@bridge::Refused) do
+      @bridge.reconcile_commit(data.merge('fresh_audit_id' => @audit.id))
+    end
+    assert_raises(@bridge::Refused) do
+      @bridge.reconcile_commit(data.merge('observed' =>
+        observed.merge('provider_head_sha' => '4' * 40)))
+    end
+    assert_equal 'blocked', row.reload.status
+    assert_not GitHostPushHeadApplicationReconciliation.exists?(application_id: row.id)
+    result = @bridge.reconcile_commit(data)
+    assert_equal 'reopened', result[:status]
+    assert_equal row.id, result[:application_id]
+    assert_equal ['pending', 0, nil],
+                 row.reload.attributes.values_at('status', 'attempt_count', 'last_error_code')
+    assert_equal row.run_id, @audit.run_id
+    ledger = GitHostPushHeadApplicationReconciliation.find(result[:reconciliation_id])
+    assert_equal [row.id, fresh.id, 3, 'preimport_retryable'],
+                 ledger.attributes.values_at('application_id', 'fresh_audit_id',
+                                             'prior_attempt_count', 'prior_error_code')
+    assert_equal 'already_recorded', @bridge.reconcile_receipt(ticket_id, row.id)[:status]
+  end
+
+  def test_reconciliation_archive_checks_full_canonical_root_record_and_output
+    ticket_id = SecureRandom.uuid
+    proof_run_id = SecureRandom.uuid
+    nonce = 'a' * 32
+    archive_id = "#{proof_run_id}-#{nonce}"
+    observed = {'status' => 'synthetic'}
+    output_sha = Digest::SHA256.hexdigest("#{@bridge.policy_canonical_json(observed)}\n")
+    record = {
+      'state' => 'reaped', 'run_id' => proof_run_id, 'fingerprint' => 'b' * 64,
+      'nonce' => nonce, 'broker_instance' => SecureRandom.uuid,
+      'launcher_instance' => SecureRandom.uuid, 'boot_id' => SecureRandom.uuid,
+      'child_pid' => 123, 'pidfd_inode' => 456,
+      'cgroup_path' => "/sys/fs/cgroup/redmine-git-host-rails-launcher/#{archive_id}",
+      'exit_code' => 0, 'cgroup_dev' => 2, 'cgroup_inode' => 3,
+      'output_sha256' => output_sha, 'target_uid' => 2001, 'target_gid' => 2002
+    }
+    record['record_sha256'] = Digest::SHA256.hexdigest(@bridge.policy_canonical_json(record))
+    archive = {
+      'version' => 1, 'ticket_id' => ticket_id, 'application_id' => 17,
+      'proof_run_id' => proof_run_id, 'proof_nonce' => nonce, 'attestation' => record
+    }
+    archive['archive_sha256'] = Digest::SHA256.hexdigest(@bridge.policy_canonical_json(archive))
+    raw = "#{@bridge.policy_canonical_json(archive)}\n"
+    @bridge.stubs(:root_reconciliation_file).returns(raw)
+    args = [archive_id, archive['archive_sha256'], ticket_id, 17,
+            proof_run_id, record['fingerprint'], record['record_sha256'],
+            output_sha, 2001, 2002, observed]
+    assert_equal record, @bridge.reconciliation_archive(*args)
+    assert_raises(@bridge::Refused) do
+      @bridge.reconciliation_archive(*args[0...-1], {'status' => 'changed'})
+    end
+    assert_raises(@bridge::Refused) do
+      @bridge.reconciliation_archive(*args[0...-3], 0, 2002, observed)
+    end
+  end
+
+  def test_expired_reconciliation_blocks_target_and_prevents_import
+    row = pending_application
+    fresh = @audit.dup
+    fresh.run_id = SecureRandom.uuid
+    fresh.save!
+    accepted = 90.seconds.ago
+    GitHostPushHeadApplicationReconciliation.create!(
+      application_id: row.id, fresh_audit_id: fresh.id,
+      ticket_id: SecureRandom.uuid, ticket_sha256: 'a' * 64,
+      proof_run_id: SecureRandom.uuid, proof_fingerprint: 'b' * 64,
+      proof_record_sha256: 'c' * 64, archive_id: "#{SecureRandom.uuid}-#{'d' * 32}",
+      archive_sha256: 'e' * 64, observation_output_sha256: 'f' * 64,
+      provider_observed_at: accepted, observed_head_sha: row.observed_head_sha,
+      provider_uid: row.provider_uid, provider_gid: 2002,
+      binding_digest: row.binding_digest,
+      provider_binding_config_sha256: row.provider_binding_config_sha256,
+      provider_binding_file_identity_sha256: row.provider_binding_file_identity_sha256,
+      provider_mirror_config_sha256: row.provider_mirror_config_sha256,
+      provider_mirror_file_identity_sha256: row.provider_mirror_file_identity_sha256,
+      provider_binding_metadata_sha256: '1' * 64,
+      provider_mirror_metadata_sha256: '2' * 64,
+      provider_token_metadata_sha256: '3' * 64,
+      reason_code: 'retry_after_transient', operator_id: 'operator1',
+      prior_status: 'blocked', prior_error_code: 'preimport_retryable',
+      prior_attempt_count: 3, accepted_at: accepted, valid_until: accepted + 80.seconds
+    )
+    @bridge.stubs(:reconciliation_archive).returns({})
+    Repository::Git.any_instance.expects(:fetch_changesets).never
+    assert_equal({status: 'blocked', application_id: row.id}, @bridge.target(row.id))
+    assert_equal ['blocked', 'reconciliation_expired', 1],
+                 row.reload.attributes.values_at('status', 'last_error_code', 'attempt_count')
+    row.update!(status: 'pending', attempt_count: 0, last_error_code: nil)
+    @bridge.stubs(:active_policy?).returns(true)
+    assert_raises(@bridge::Refused) { @bridge.import(row.id, row.checkpoint_sha) }
+    assert_equal({status: 'blocked', application_id: row.id},
+                 @bridge.fail_application(row.id, 'bridge_failed'))
   end
 end

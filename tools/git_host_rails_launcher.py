@@ -42,6 +42,8 @@ ALLOWED_SERVICE_ENV = frozenset({
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
 SOCKET_PATH = Path("/run/redmine-git-host-rails-launcher/bridge.sock")
 JOURNAL_ROOT = Path("/run/redmine-git-host-rails-launcher/journal")
+RECONCILIATION_PROOF_ROOT = Path(
+    "/var/lib/redmine-git-host-push-head-apply/reconciliation-proofs")
 CGROUP_ROOT = Path("/sys/fs/cgroup/redmine-git-host-rails-launcher")
 SCRIPT_IDS = {
     "readback": "git_host_change_request_readback_bridge.rb",
@@ -274,6 +276,71 @@ def _trusted_path(path: Path, *, regular: bool) -> None:
                 raise LauncherError("source_untrusted")
     except OSError as exc:
         raise LauncherError("source_untrusted") from exc
+
+
+def _archive_reconciliation_proof(request: LaunchRequest,
+                                  record: dict[str, object]) -> dict[str, object]:
+    """Persist one verified reaped proof before releasing its live pidfd."""
+    from tools import git_host_rails_broker as broker
+
+    if request.script != "apply_observe" or not broker.valid_argv("apply_observe", list(request.argv)):
+        raise LauncherError("archive_unavailable")
+    snapshot = json.loads(request.argv[10], object_pairs_hook=broker._unique_object)
+    marker = snapshot.get("reconciliation")
+    if (type(marker) is not dict or set(marker) != {"ticket_id", "application_id"}
+            or not _uuid4(marker["ticket_id"])
+            or type(marker["application_id"]) is not int
+            or not 0 < marker["application_id"] < 2**63
+            or record.get("state") != "reaped" or record.get("exit_code") != 0):
+        raise LauncherError("archive_unavailable")
+    archive_id = f"{request.run_id}-{request.nonce}"
+    body: dict[str, object] = {
+        "version": 1, "ticket_id": marker["ticket_id"],
+        "application_id": marker["application_id"],
+        "proof_run_id": request.run_id, "proof_nonce": request.nonce,
+        "attestation": record,
+    }
+    digest = hashlib.sha256(_canonical_json(body)).hexdigest()
+    raw = _canonical_json({**body, "archive_sha256": digest}) + b"\n"
+    if len(raw) > 4096:
+        raise LauncherError("archive_unavailable")
+    root = RECONCILIATION_PROOF_ROOT
+    try:
+        _trusted_path(root, regular=False)
+        directory = root.stat()
+        if stat.S_IMODE(directory.st_mode) != 0o750:
+            raise LauncherError("archive_unavailable")
+        directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            held = os.fstat(directory_fd)
+            if (held.st_dev, held.st_ino, held.st_uid, held.st_gid,
+                    stat.S_IMODE(held.st_mode)) != (
+                    directory.st_dev, directory.st_ino, 0, directory.st_gid, 0o750):
+                raise LauncherError("archive_unavailable")
+            filename = f"{archive_id}.json"
+            descriptor = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                                 os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory_fd)
+            try:
+                if os.write(descriptor, raw) != len(raw):
+                    raise LauncherError("archive_unavailable")
+                os.fsync(descriptor)
+                os.fchown(descriptor, 0, held.st_gid)
+                os.fchmod(descriptor, 0o640)
+                os.fsync(descriptor)
+                info = os.fstat(descriptor)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                        or info.st_gid != held.st_gid or info.st_nlink != 1
+                        or stat.S_IMODE(info.st_mode) != 0o640 or info.st_size != len(raw)):
+                    raise LauncherError("archive_unavailable")
+            finally:
+                os.close(descriptor)
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except (OSError, ValueError, TypeError, UnicodeError, RecursionError) as exc:
+        raise LauncherError("archive_unavailable") from exc
+    return {"archive_id": archive_id, "archive_sha256": digest,
+            "record_sha256": record["record_sha256"]}
 
 
 @contextmanager
@@ -621,9 +688,17 @@ class RootLauncherService:
         proof, record, result = self._live(identity)
         if value["operation"] == "status":
             return {"ok": True, "result": result, "attestation": record}, proof.pidfd
-        release_proof(proof)
-        del self.proofs[(identity[0], identity[2])]
-        return {"ok": True, "retired": True}, None
+        request = self.proofs[(identity[0], identity[2])][0]
+        archive = None
+        try:
+            if request.script == "apply_observe":
+                snapshot = json.loads(request.argv[10])
+                if "reconciliation" in snapshot:
+                    archive = _archive_reconciliation_proof(request, record)
+        finally:
+            release_proof(proof)
+            del self.proofs[(identity[0], identity[2])]
+        return {"ok": True, "retired": True, **(archive or {})}, None
 
 
 def _check_socket(path: Path, expected_gid: int) -> tuple[int, int]:

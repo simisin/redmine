@@ -136,6 +136,98 @@ def _fifo_launcher_case(case):
 
 
 class ApplyLauncherTest(unittest.TestCase):
+    def test_reconciliation_archive_is_canonical_exclusive_and_fail_closed(self):
+        from tools import git_host_rails_broker as broker_source
+
+        run_id = "550e8400-e29b-41d4-a716-446655440000"
+        nonce = "a" * 32
+        argv = [""] * 11
+        argv[10] = json.dumps({"reconciliation": {"ticket_id": run_id,
+                                                   "application_id": 17}})
+        request = launcher.LaunchRequest("apply_observe", tuple(argv), 10, 8192,
+                                         run_id, "b" * 64, nonce, run_id)
+        record = {"state": "reaped", "exit_code": 0, "record_sha256": "c" * 64}
+        real_fstat = os.fstat
+
+        def root_like_fstat(descriptor):
+            info = real_fstat(descriptor)
+            values = {key: getattr(info, key) for key in (
+                "st_dev", "st_ino", "st_mode", "st_nlink", "st_size")}
+            return SimpleNamespace(**values, st_uid=0, st_gid=os.getegid())
+
+        with tempfile.TemporaryDirectory(prefix="stagec-reconcile-archive-") as directory:
+            root = Path(directory) / "proofs"
+            root.mkdir(mode=0o750)
+            root.chmod(0o750)
+            with patch.object(launcher, "RECONCILIATION_PROOF_ROOT", root), \
+                 patch.object(launcher, "_trusted_path"), \
+                 patch.object(broker_source, "valid_argv", return_value=True), \
+                 patch.object(launcher.os, "fstat", side_effect=root_like_fstat), \
+                 patch.object(launcher.os, "fchown"):
+                receipt = launcher._archive_reconciliation_proof(request, record)
+                file = root / f"{receipt['archive_id']}.json"
+                raw = file.read_bytes()
+                archive = json.loads(raw)
+                self.assertEqual(raw, launcher._canonical_json(archive) + b"\n")
+                self.assertEqual(archive["attestation"], record)
+                self.assertEqual(receipt["archive_sha256"], hashlib.sha256(
+                    launcher._canonical_json({key: value for key, value in archive.items()
+                                              if key != "archive_sha256"})).hexdigest())
+                self.assertEqual(file.stat().st_mode & 0o777, 0o640)
+                with self.assertRaises(launcher.LauncherError):
+                    launcher._archive_reconciliation_proof(request, record)
+                self.assertEqual(file.read_bytes(), raw)
+
+                second = launcher.LaunchRequest("apply_observe", tuple(argv), 10, 8192,
+                                                run_id, "b" * 64, "d" * 32, run_id)
+                with patch.object(launcher.os, "write", return_value=1):
+                    with self.assertRaises(launcher.LauncherError):
+                        launcher._archive_reconciliation_proof(second, record)
+                orphan = root / f"{second.run_id}-{second.nonce}.json"
+                self.assertTrue(orphan.exists())
+                self.assertEqual(orphan.stat().st_mode & 0o777, 0o600)
+
+    def test_reconciliation_retire_archives_before_releasing_live_proof(self):
+        run_id = "550e8400-e29b-41d4-a716-446655440000"
+        nonce = "a" * 32
+        fingerprint = "b" * 64
+        marker = {"ticket_id": run_id, "application_id": 17}
+        argv = [""] * 11
+        argv[10] = json.dumps({"reconciliation": marker})
+        request = launcher.LaunchRequest("apply_observe", tuple(argv), 10, 8192,
+                                         run_id, fingerprint, nonce, run_id)
+        proof = SimpleNamespace(pidfd=43)
+        record = {"record_sha256": "c" * 64}
+        service = object.__new__(launcher.RootLauncherService)
+        service.proofs = {(run_id, nonce): (request, proof, record, {})}
+        service._live = lambda _identity: (proof, record, {})
+        identity = {"operation": "retire", "run_id": run_id, "fingerprint": fingerprint,
+                    "nonce": nonce, "broker_instance": run_id}
+        order = []
+
+        def archive(_request, _record):
+            order.append("archive")
+            self.assertIn((run_id, nonce), service.proofs)
+            return {"archive_id": f"{run_id}-{nonce}", "archive_sha256": "d" * 64,
+                    "record_sha256": "c" * 64}
+
+        with patch.object(launcher, "_archive_reconciliation_proof", side_effect=archive), \
+             patch.object(launcher, "release_proof", side_effect=lambda _proof: order.append("release")):
+            response, descriptor = service.handle(identity)
+        self.assertIsNone(descriptor)
+        self.assertEqual(response["archive_sha256"], "d" * 64)
+        self.assertEqual(order, ["archive", "release"])
+        self.assertEqual(service.proofs, {})
+
+        service.proofs = {(run_id, nonce): (request, proof, record, {})}
+        with patch.object(launcher, "_archive_reconciliation_proof",
+                          side_effect=launcher.LauncherError("archive_unavailable")), \
+             patch.object(launcher, "release_proof", side_effect=lambda _proof: order.append("release")):
+            with self.assertRaises(launcher.LauncherError):
+                service.handle(identity)
+        self.assertEqual(order[-1], "release")
+        self.assertEqual(service.proofs, {})
+
     def test_invalid_provider_gid_rejected_before_fork(self):
         for gid in (0, 4294967295, -1, True, "2001"):
             with self.subTest(gid=gid), \

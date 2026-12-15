@@ -19,6 +19,20 @@ RUN = "550e8400-e29b-41d4-a716-446655440000"
 
 
 class ApplyBrokerTest(unittest.TestCase):
+    def test_observation_output_sha_matches_fixed_ruby_canonical_fixture(self):
+        value = {
+            "authoritative": False,
+            "binding_semantic": {"connection_id": 3, "external_project_id": None,
+                                 "provider": "github"},
+            "checked_at": "2026-12-15T00:00:00Z", "connection_id": 3,
+            "mirror_semantic": {"mirror": "/synthetic/mirror.git",
+                                "ref": "refs/heads/main"},
+            "persisted": False, "provider_head_sha": "b" * 40,
+            "source": "provider_api",
+        }
+        self.assertEqual(hashlib.sha256(broker._canonical_json(value) + b"\n").hexdigest(),
+                         "bc271f2c37632b6e94cd8e9526bfe20f1273d126eabf48d83d5c7a8b532c3e18")
+
     def setUp(self):
         self.policy = client.Policy(1000, 1001, 1002, 2, 1003, 1004)
 
@@ -75,6 +89,46 @@ class ApplyBrokerTest(unittest.TestCase):
             with self.subTest(bad=bad.get("provider_uid")):
                 self.assertFalse(accepted(bad))
         self.assertFalse(client._allowed_script(self.policy, 1000, "apply_internal"))
+
+    def test_malformed_reconciliation_ids_refuse_at_broker_and_root_boundaries(self):
+        active, before, _observed = self.broker_fixture()
+        snapshot = {
+            "connection_id": 3, "repository_id": 4,
+            "sync_binding": before["sync_binding"], "policy": before["policy"],
+            "selected_binding": active.binding(3),
+            "reconciliation": {"ticket_id": 42, "application_id": 1},
+        }
+        encoded = broker._canonical_json(snapshot).decode("ascii")
+        observe = [
+            "--supervised-observe", "--binding-config", "/provider/binding.json",
+            "--mirror-config", "/provider/mirror.json", "--connection-id", "3",
+            "--repository-id", "4", "--preflight", encoded,
+            "--preflight-sha256", hashlib.sha256(encoded.encode("ascii")).hexdigest(),
+            "--provider-uid", "2001",
+        ]
+        commit = {
+            "ticket_id": 42, "application_id": 1, "fresh_audit_id": 2,
+            "provider_uid": 2001, "provider_gid": 2002, "observed": {},
+            "proof_run_id": RUN, "proof_fingerprint": "a" * 64,
+            "proof_record_sha256": "b" * 64,
+            "archive_id": f"{RUN}-{'c' * 32}", "archive_sha256": "d" * 64,
+            "observation_output_sha256": "e" * 64,
+        }
+        for script, argv in (
+            ("apply_observe", observe),
+            ("apply_internal", ["reconcile_commit", broker._canonical_json(commit).decode("ascii")]),
+            ("apply_internal", ["reconcile_commit", broker._canonical_json(
+                dict(commit, ticket_id=RUN, proof_run_id=False)).decode("ascii")]),
+        ):
+            with self.subTest(script=script, argv=argv[0]):
+                self.assertFalse(broker.valid_argv(script, argv))
+                request = {
+                    "script": script, "argv": argv, "timeout": 10, "output_limit": 8192,
+                    "run_id": RUN, "fingerprint": "a" * 64, "nonce": "b" * 32,
+                    "broker_instance": RUN,
+                }
+                with self.assertRaisesRegex(launcher.LauncherError, "request_invalid"):
+                    launcher.parse_launch_request(request)
 
     def broker_fixture(self):
         selected = dict(RECORD, binding_config_sha256="2" * 64,
@@ -213,6 +267,54 @@ class ApplyBrokerTest(unittest.TestCase):
                                  ("apply_preflight", None, None),
                                  ("apply_internal", None, None)])
 
+    def test_reconcile_attests_new_observation_and_commits_exact_original_id(self):
+        active, before, observed = self.broker_fixture()
+        before.pop("run_id")
+        before.update(ticket_id=RUN, application_id=17, fresh_audit_id=23)
+        proof = {
+            "proof_run_id": "550e8400-e29b-41d4-a716-446655440001",
+            "proof_fingerprint": "a" * 64, "proof_record_sha256": "b" * 64,
+            "observation_output_sha256": "c" * 64,
+            "archive_id": "550e8400-e29b-41d4-a716-446655440001-" + "d" * 32,
+            "archive_sha256": "e" * 64,
+        }
+        calls = []
+
+        def read(script, arguments, _timeout, _limit, _policy, _journal, **kwargs):
+            calls.append(script)
+            if script == "apply_receipt":
+                self.assertEqual(arguments, ["reconcile_receipt", RUN, "17"])
+                return {"status": "absent", "ticket_id": RUN, "application_id": 17}
+            if script == "apply_preflight":
+                self.assertEqual(arguments, ["reconcile_preflight", RUN, "17"])
+                return before
+            if script == "apply_observe":
+                self.assertTrue(kwargs["archive_reconciliation"])
+                self.assertEqual(kwargs["expected_uid"], 2001)
+                self.assertEqual(kwargs["expected_gid"], 2001)
+                self.assertTrue(broker.valid_argv(script, arguments))
+                snapshot = json.loads(arguments[10])
+                self.assertEqual(snapshot["reconciliation"],
+                                 {"ticket_id": RUN, "application_id": 17})
+                return observed, proof
+            if script == "apply_internal":
+                self.assertTrue(broker.valid_argv(script, arguments))
+                self.assertEqual(arguments[0], "reconcile_commit")
+                self.assertEqual(json.loads(arguments[1])["application_id"], 17)
+                return {"status": "reopened", "application_id": 17,
+                        "reconciliation_id": 31, "valid_until": "2026-12-15T00:02:00Z"}
+            self.fail(script)
+
+        with patch.object(broker, "supervised_v2_read", side_effect=read), \
+             patch.object(apply_policy, "load_policy", return_value=active), \
+             patch.object(broker.pwd, "getpwuid", return_value=SimpleNamespace(pw_gid=2001)):
+            result = broker.supervised_v2_apply(
+                ["reconcile", RUN, "17", "/provider/binding.json", "/provider/mirror.json"],
+                self.policy, object(), check_source=False)
+        self.assertEqual(result["status"], "reopened")
+        self.assertEqual(calls, ["apply_receipt", "apply_preflight", "apply_observe",
+                                 "apply_preflight", "apply_internal"])
+
     def test_late_nss_change_cannot_change_vetted_observation_gid(self):
         active, before, observed = self.broker_fixture()
         args = ["apply", RUN, "3", "4", "/provider/binding.json", "/provider/mirror.json"]
@@ -313,6 +415,49 @@ class ApplyBrokerTest(unittest.TestCase):
                                           check_source=False, expected_uid=2001,
                                           expected_gid=2001)
         self.assertEqual(operations, ["identity", "launch"])
+
+    def test_reconciliation_read_requires_matching_durable_archive_receipt(self):
+        policy = client.Policy(1000, os.geteuid(), 1002, 2, 1003, 1004)
+        instance = "c2d12996-6ce5-4f14-998a-17430af1bc51"
+        journal = SimpleNamespace(instance=RUN, boot_id="f47ac10b-58cc-4372-a567-0e02b2c3d479")
+        result = {"status": "ready"}
+        output_sha = hashlib.sha256(broker._canonical_json(result) + b"\n").hexdigest()
+
+        def run_case(wrong_archive):
+            state = {}
+
+            def root_call(value, _policy):
+                if value["operation"] == "identity":
+                    return {"ok": True, "broker_instance": RUN,
+                            "launcher_instance": instance, "boot_id": journal.boot_id}, None
+                if value["operation"] == "launch":
+                    state.update(value)
+                    read_fd, write_fd = os.pipe()
+                    os.close(write_fd)
+                    return {"ok": True, "result": result,
+                            "attestation": {"exit_code": 0, "record_sha256": "a" * 64,
+                                            "output_sha256": output_sha}}, read_fd
+                self.assertEqual(value["operation"], "retire")
+                archive_id = f"{state['run_id']}-{state['nonce']}"
+                if wrong_archive:
+                    archive_id = f"{state['run_id']}-{'f' * 32}"
+                return {"ok": True, "retired": True, "archive_id": archive_id,
+                        "archive_sha256": "b" * 64, "record_sha256": "a" * 64}, None
+
+            with patch.object(broker, "valid_argv", return_value=True), \
+                 patch.object(broker, "verify_launcher_attestation", return_value=instance):
+                return broker.supervised_v2_read(
+                    "apply_observe", ["synthetic"], 10, 8192, policy, journal,
+                    root_call=root_call, check_source=False,
+                    expected_uid=2001, expected_gid=2001,
+                    archive_reconciliation=True)
+
+        observed, proof = run_case(False)
+        self.assertEqual(observed, result)
+        self.assertEqual(proof["observation_output_sha256"], output_sha)
+        self.assertEqual(proof["archive_sha256"], "b" * 64)
+        with self.assertRaises(client.BrokerError):
+            run_case(True)
 
     def test_supervised_apply_refuses_without_root_policy_before_observation(self):
         calls = []
