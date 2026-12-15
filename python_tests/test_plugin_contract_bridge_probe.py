@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -16,6 +19,10 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import plugin_contract_bridge_probe as bridge  # noqa: E402
+from python_issue_status_route import (  # noqa: E402
+    IssueStatusRouteUnavailable,
+    issue_status_approved_json,
+)
 
 
 def _response(status: int, body: bytes, *, private: bool = False) -> httpx.Response:
@@ -57,6 +64,11 @@ class OwnerControlsTest(unittest.TestCase):
                 with self.assertRaises(bridge.ProbeError):
                     bridge.require_positive_owner_control(native, private, front)
 
+        malformed = _response(204, b"", private=True)
+        malformed.headers[bridge.ISSUE_STATUS_JSON_DIGEST_HEADER.decode()] = "bad-digest"
+        with self.assertRaisesRegex(bridge.ProbeError, "owner-private-shape"):
+            bridge.require_positive_owner_control(self.native, malformed, self.front)
+
     def test_loaded_fallback_requires_native_bytes_and_zero_promotions(self) -> None:
         ordinary = _response(200, self.native.content)
         bridge.require_loaded_fallback(ordinary, ordinary,
@@ -77,6 +89,7 @@ class OwnerControlsTest(unittest.TestCase):
             async def __call__(self, scope, receive, send):
                 self.scope = scope
                 self.first = await receive()
+                self.second = await receive()
                 await send({"type": "http.response.start", "status": 200, "headers": []})
                 await send({"type": "http.response.body", "body": b"owned"})
 
@@ -86,6 +99,7 @@ class OwnerControlsTest(unittest.TestCase):
         self.assertEqual("https", app.scope["scheme"])
         self.assertEqual({"type": "http.request", "body": b"", "more_body": False},
                          app.first)
+        self.assertEqual({"type": "http.disconnect"}, app.second)
         self.assertEqual((200, b"owned", 1), (result.status, result.body,
                                                 result.promotions))
 
@@ -111,8 +125,87 @@ class OwnerControlsTest(unittest.TestCase):
         self.assertEqual(2, status)
         self.assertIn("owner-positive-promotion", output.call_args.args[0])
 
+    def test_viewer_denial_rejects_write_or_success_response(self) -> None:
+        before = (10, "Original", 0, "Original")
+        denied = _response(403, b"denied")
+        bridge.require_viewer_denial(denied, denied, before, before, before, before)
+        for response, after in (
+            (_response(200, b"changed"), before),
+            (denied, (10, "Changed", 0, "Changed")),
+            (denied, (11, "Original", 1, "Unauthorized bridge change")),
+        ):
+            with self.subTest(status=response.status_code, after=after):
+                with self.assertRaises(bridge.ProbeError):
+                    bridge.require_viewer_denial(denied, response, before, before,
+                                                 before, after)
+
+    def test_missing_plugin_route_fails_loaded_control(self) -> None:
+        class Client:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return None
+
+        native = _response(200, self.native.content)
+        missing = _response(404, b"missing")
+        fallback = bridge.OwnerResult(200, native.content, (), 0)
+        with mock.patch.object(bridge, "_direct_client", return_value=Client()), \
+             mock.patch.object(bridge, "_request", new_callable=mock.AsyncMock,
+                               side_effect=[native, native, missing]), \
+             mock.patch.object(bridge, "_owner_app"), \
+             mock.patch.object(bridge, "_owner_front", new_callable=mock.AsyncMock,
+                               return_value=fallback):
+            with self.assertRaisesRegex(bridge.ProbeError,
+                                        "loaded-plugin-route-missing"):
+                asyncio.run(bridge.loaded_control(Path("/tmp/unused.sock"),
+                                                  Path("/tmp/unused.sqlite3"),
+                                                  native.content, time.monotonic() + 5))
+
 
 class ScratchControlsTest(unittest.TestCase):
+    @staticmethod
+    def _issue_status_database(path: Path) -> None:
+        with closing(sqlite3.connect(path)) as database, database:
+            database.executescript(
+                "CREATE TABLE settings (id INTEGER, name TEXT, value TEXT);"
+                "INSERT INTO settings VALUES (1, 'login_required', '0');"
+                "INSERT INTO settings VALUES (2, 'rest_api_enabled', '1');"
+                "CREATE TABLE users (id INTEGER, type TEXT, status INTEGER, lastname TEXT);"
+                "INSERT INTO users VALUES (7, 'AnonymousUser', 0, 'Anonymous');"
+                "CREATE TABLE issue_statuses (id INTEGER, position INTEGER, "
+                "is_closed INTEGER, name TEXT, description TEXT);"
+                "INSERT INTO issue_statuses VALUES (1, 1, 0, 'New', NULL);"
+            )
+        os.chmod(path, 0o600)
+
+    def test_changed_digest_and_missing_wal_sidecars_fail_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "statuses.sqlite3"
+            self._issue_status_database(database)
+            previous_tz = os.environ.get("TZ")
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            try:
+                with self.assertRaisesRegex(IssueStatusRouteUnavailable, "changed"):
+                    issue_status_approved_json(database, expected_anonymous_id=7,
+                                               expected_count=1, expected_digest="a" * 64)
+                with closing(sqlite3.connect(database)) as connection, connection:
+                    connection.execute("PRAGMA journal_mode=WAL")
+                for suffix in ("-wal", "-shm"):
+                    sidecar = Path(f"{database}{suffix}")
+                    if sidecar.exists():
+                        sidecar.unlink()
+                with self.assertRaises(IssueStatusRouteUnavailable):
+                    issue_status_approved_json(database, expected_anonymous_id=7,
+                                               expected_count=1, expected_digest="a" * 64)
+            finally:
+                if previous_tz is None:
+                    os.environ.pop("TZ", None)
+                else:
+                    os.environ["TZ"] = previous_tz
+                time.tzset()
+
     def test_http_response_is_bounded_before_buffering(self) -> None:
         async def oversized(request):
             return httpx.Response(200, content=b"X" * (bridge.MAX_RESPONSE_BYTES + 1))
@@ -142,18 +235,18 @@ class ScratchControlsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "source.sqlite3"
             target = Path(directory) / "target.sqlite3"
-            with sqlite3.connect(source) as database:
+            with closing(sqlite3.connect(source)) as database, database:
                 database.execute("CREATE TABLE users (login TEXT)")
                 database.executemany("INSERT INTO users VALUES (?)",
                                      [("jsmith",), ("someone",)])
             bridge._backup(source, target)
             self.assertTrue(bridge._mode_600(target))
-            with sqlite3.connect(target) as database:
+            with closing(sqlite3.connect(target)) as database, database:
                 database.execute("INSERT INTO users VALUES ('new')")
                 self.assertEqual(3, database.execute(
                     "SELECT count(*) FROM users"
                 ).fetchone()[0])
-            with sqlite3.connect(source) as database:
+            with closing(sqlite3.connect(source)) as database, database:
                 self.assertEqual(2, database.execute(
                     "SELECT count(*) FROM users"
                 ).fetchone()[0])
@@ -187,10 +280,74 @@ class ScratchControlsTest(unittest.TestCase):
             probe.root = Path(directory)
             probe.tree = Path(directory)
             probe.deadline = time.monotonic() - 1
+            probe.run_deadline = probe.deadline - bridge.CLEANUP_RESERVE_SECONDS
             with mock.patch.object(bridge.subprocess, "run") as run:
                 with self.assertRaises(bridge.ProbeError):
                     probe._run("late", ["true"])
                 run.assert_not_called()
+
+    def test_expired_run_deadline_still_kills_owned_process(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            probe = bridge.Probe(Path(__file__).resolve().parent.parent,
+                                 Path(__file__).resolve())
+            probe.run_deadline = time.monotonic() - 1
+            socket = Path(directory) / "owned.sock"
+            socket.touch()
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import signal,time;"
+                 "signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+                 "print('ready',flush=True);time.sleep(60)"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            try:
+                self.assertEqual(b"ready\n", child.stdout.readline())
+                probe.stop_puma(child, socket)
+                self.assertIsNotNone(child.poll())
+                self.assertFalse(socket.exists())
+            finally:
+                if child.poll() is None:
+                    os.killpg(child.pid, bridge.signal.SIGKILL)
+                    child.wait(timeout=5)
+                child.stdout.close()
+
+    def test_cleanup_failure_is_reported_after_scratch_removal(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        root = Path(temporary.name)
+        probe = bridge.Probe(Path(__file__).resolve().parent.parent,
+                             Path(__file__).resolve())
+        probe.temporary = temporary
+        probe.root = root
+        raw = root / "bad.raw"
+        raw.write_bytes(b"synthetic")
+        os.chmod(raw, 0o644)
+        probe.logs.append(raw)
+        with self.assertRaisesRegex(bridge.ProbeError, "cleanup"):
+            probe.cleanup()
+        self.assertFalse(root.exists())
+
+    def test_expired_total_deadline_still_kills_process_in_cleanup(self) -> None:
+        probe = bridge.Probe(Path(__file__).resolve().parent.parent,
+                             Path(__file__).resolve())
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import signal,time;"
+             "signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+             "print('ready',flush=True);time.sleep(60)"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            self.assertEqual(b"ready\n", child.stdout.readline())
+            probe.processes.append(child)
+            probe.deadline = time.monotonic() - 1
+            with self.assertRaisesRegex(bridge.ProbeError, "cleanup"):
+                probe.cleanup()
+            self.assertIsNotNone(child.poll())
+        finally:
+            if child.poll() is None:
+                os.killpg(child.pid, bridge.signal.SIGKILL)
+                child.wait(timeout=5)
+            child.stdout.close()
 
 
 if __name__ == "__main__":

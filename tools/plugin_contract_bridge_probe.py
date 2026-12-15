@@ -39,8 +39,10 @@ ROUTE = "/plugin_contract/issues/1"
 OWNER_PATH = "/issue_statuses.json"
 TIMEOUT = 20.0
 PROBE_SECONDS = 300.0
+CLEANUP_RESERVE_SECONDS = 60.0
 MAX_RESPONSE_BYTES = 256 * 1024
 MAX_ASGI_EVENTS = 64
+MAX_CAPTURE_BYTES = 16 * 1024 * 1024
 MASK_BYTE = b"X"
 PROBE_LIMITS = ProxyLimits(request_bytes=64 * 1024,
                            response_bytes=MAX_RESPONSE_BYTES,
@@ -95,12 +97,28 @@ def _scan_redacted(path: Path, expected_size: int) -> None:
 def _redact_and_scan(raw: Path) -> None:
     """Replace every raw byte before inspecting only the masked copy."""
     require(_mode_600(raw), "raw-log-mode")
+    require(raw.stat().st_size <= MAX_CAPTURE_BYTES, "raw-log-size")
     masked = raw.with_suffix(raw.suffix + ".masked")
     fd = os.open(masked, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
     with raw.open("rb") as source, os.fdopen(fd, "wb") as target:
         while chunk := source.read(64 * 1024):
             target.write(MASK_BYTE * len(chunk))
     _scan_redacted(masked, raw.stat().st_size)
+
+
+def _signal_owned(process: subprocess.Popen[bytes], action: signal.Signals) -> None:
+    """Signal only the process group created by this probe."""
+    if process.poll() is not None:
+        return
+    try:
+        group = os.getpgid(process.pid)
+    except ProcessLookupError:
+        return
+    require(group == process.pid, "process-group")
+    try:
+        os.killpg(group, action)
+    except ProcessLookupError:
+        pass
 
 
 def _database_state(path: Path, deadline: float | None = None) -> tuple[int, str, int, str]:
@@ -173,6 +191,14 @@ def require_loaded_fallback(native: httpx.Response, private: httpx.Response,
     require(front.promotions == 0, "loaded-promotion")
 
 
+def require_viewer_denial(direct: httpx.Response, front: httpx.Response,
+                          before_direct: tuple, before_front: tuple,
+                          after_direct: tuple, after_front: tuple) -> None:
+    require(direct.status_code == front.status_code == 403, "viewer-denial")
+    require(before_direct == before_front == after_direct == after_front and
+            after_direct[2] == 0, "viewer-no-write")
+
+
 class Probe:
     def __init__(self, source: Path, lock_file: Path, *, inject_wrong_token: bool = False):
         self.source = source.resolve(strict=True)
@@ -181,6 +207,7 @@ class Probe:
                 "lock-file-size")
         self.inject_wrong_token = inject_wrong_token
         self.deadline = time.monotonic() + PROBE_SECONDS
+        self.run_deadline = self.deadline - CLEANUP_RESERVE_SECONDS
         self.temporary: tempfile.TemporaryDirectory[str] | None = None
         self.root: Path | None = None
         self.tree: Path | None = None
@@ -207,7 +234,7 @@ class Probe:
 
     def _run(self, name: str, command: list[str], *, env: dict[str, str] | None = None,
              cwd: Path | None = None, timeout: float = 180.0) -> None:
-        timeout = _duration(self.deadline, timeout, "whole-probe-deadline")
+        timeout = _duration(self.run_deadline, timeout, "whole-probe-deadline")
         with self._log(name) as output:
             try:
                 result = subprocess.run(command, cwd=cwd or self.worktree, env=env,
@@ -267,17 +294,17 @@ class Probe:
         require(_mode_600(database), "setup-database-mode")
         direct = self.tree / "db/bridge-direct.sqlite3"
         front = self.tree / "db/bridge-front.sqlite3"
-        _backup(database, direct, self.deadline)
-        _backup(database, front, self.deadline)
+        _backup(database, direct, self.run_deadline)
+        _backup(database, front, self.run_deadline)
         require(direct.stat().st_ino != front.stat().st_ino, "backup-identity")
-        require(_database_state(direct, self.deadline) ==
-                _database_state(front, self.deadline), "backup-state")
+        require(_database_state(direct, self.run_deadline) ==
+                _database_state(front, self.run_deadline), "backup-state")
         require(_mode_600(self.tree / "log/test.log"), "rails-log-mode")
         return direct, front
 
     def start_puma(self, name: str, database: Path, *, plugin: bool,
                    socket: Path) -> subprocess.Popen[bytes]:
-        _duration(self.deadline, 45, "whole-probe-deadline")
+        _duration(self.run_deadline, 45, "whole-probe-deadline")
         require(not socket.exists(), "socket-stale")
         with self._log(name) as output:
             process = subprocess.Popen(
@@ -287,7 +314,7 @@ class Probe:
             )
         self.processes.append(process)
         deadline = time.monotonic() + _duration(
-            self.deadline, 45, "whole-probe-deadline"
+            self.run_deadline, 45, "whole-probe-deadline"
         )
         while time.monotonic() < deadline:
             require(process.poll() is None, "puma-exited")
@@ -300,20 +327,23 @@ class Probe:
 
     def stop_puma(self, process: subprocess.Popen[bytes], socket: Path) -> None:
         if process.poll() is None:
-            require(os.getpgid(process.pid) == process.pid, "process-group")
-            os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.wait(timeout=_duration(self.deadline, 10, "whole-probe-deadline"))
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=5)
+            if time.monotonic() >= self.run_deadline:
+                _signal_owned(process, signal.SIGKILL)
+            else:
+                _signal_owned(process, signal.SIGTERM)
+                try:
+                    process.wait(timeout=min(3, max(0.05, self.run_deadline - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    _signal_owned(process, signal.SIGKILL)
+            if process.poll() is None:
+                process.wait(timeout=min(5, max(0.05, self.deadline - time.monotonic())))
         if socket.exists():
             socket.unlink()
         require(process.poll() is not None and not socket.exists(), "puma-cleanup")
 
     def keep_wal(self, database: Path) -> None:
         self.wal_keeper = sqlite3.connect(
-            database, timeout=_duration(self.deadline, 5, "whole-probe-deadline"),
+            database, timeout=_duration(self.run_deadline, 5, "whole-probe-deadline"),
         )
         self.wal_keeper.execute("PRAGMA journal_mode=WAL")
         self.wal_keeper.execute("BEGIN")
@@ -321,26 +351,49 @@ class Probe:
         require(all(Path(f"{database}{suffix}").is_file() for suffix in ("-wal", "-shm")),
                 "wal-sidecars")
 
+    def verify_plugin_free_registration(self, database: Path) -> None:
+        runner = self.scratch / "verify-plugin-free.rb"
+        _private_file(runner, (
+            "raise 'plugin registered' unless Redmine::Plugin.registered_plugins.empty?\n"
+            "raise 'plugin directory loaded' unless Redmine::PluginLoader.directories.empty?\n"
+        ).encode())
+        self._run("plugin-free-registration", ["bundle", "exec", "rails", "runner",
+                                                str(runner)],
+                  env=self._env(database, plugin=False))
+
     def cleanup(self) -> None:
         failures: list[str] = []
-        for process in reversed(self.processes):
+        for process in self.processes:
             if process.poll() is None:
                 try:
-                    require(os.getpgid(process.pid) == process.pid, "process-group")
-                    os.killpg(process.pid, signal.SIGTERM)
-                    process.wait(timeout=10)
-                except (OSError, subprocess.TimeoutExpired, ProbeError) as exc:
-                    failures.append(type(exc).__name__)
-                    try:
-                        if process.poll() is None and os.getpgid(process.pid) == process.pid:
-                            os.killpg(process.pid, signal.SIGKILL)
-                            process.wait(timeout=5)
-                    except (OSError, subprocess.TimeoutExpired):
-                        failures.append("process-leftover")
+                    _signal_owned(process, signal.SIGTERM)
+                except (OSError, ProbeError):
+                    failures.append("process-group")
+        grace_end = min(time.monotonic() + 5, self.deadline - 35)
+        while time.monotonic() < grace_end and any(
+            process.poll() is None for process in self.processes
+        ):
+            time.sleep(0.05)
+        for process in self.processes:
+            if process.poll() is None:
+                try:
+                    _signal_owned(process, signal.SIGKILL)
+                except (OSError, ProbeError):
+                    failures.append("process-kill")
+        reap_end = min(time.monotonic() + 5, self.deadline - 30)
+        for process in self.processes:
+            if process.poll() is None:
+                try:
+                    process.wait(timeout=max(0.05, reap_end - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    failures.append("process-leftover")
             if process.poll() is None:
                 failures.append("process-leftover")
         if self.wal_keeper is not None:
-            self.wal_keeper.close()
+            try:
+                self.wal_keeper.close()
+            except sqlite3.Error:
+                failures.append("wal-close")
         if self.tree is not None:
             rails_log = self.tree / "log/test.log"
             if rails_log.exists():
@@ -358,7 +411,8 @@ class Probe:
                 result = subprocess.run(["git", "worktree", "remove", "--force",
                                          str(self.tree)], cwd=self.source,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                        timeout=30, check=False)
+                                        timeout=min(30, max(0.05, self.deadline - time.monotonic())),
+                                        check=False)
                 if result.returncode != 0:
                     failures.append("worktree-remove")
             except (OSError, subprocess.TimeoutExpired):
@@ -368,6 +422,8 @@ class Probe:
                 self.temporary.cleanup()
             except OSError:
                 failures.append("scratch-remove")
+        if time.monotonic() > self.deadline:
+            failures.append("cleanup-deadline")
         if failures:
             raise ProbeError("cleanup")
 
@@ -464,11 +520,10 @@ async def differential(direct_socket: Path, front_socket: Path,
         data = {"subject": "Unauthorized bridge change"}
         dpatch = await _request(direct, "PATCH", ROUTE, deadline=deadline, data=data)
         fpatch = await _request(front, "PATCH", ROUTE, deadline=deadline, data=data)
-        require(dpatch.status_code == fpatch.status_code == 403, "viewer-denial")
         after_direct, after_front = (_database_state(direct_db, deadline),
                                      _database_state(front_db, deadline))
-        require(after_direct == after_front == before_direct and after_direct[2] == 0,
-                "viewer-no-write")
+        require_viewer_denial(dpatch, fpatch, before_direct, before_front,
+                              after_direct, after_front)
 
 
 def _owner_app(socket: Path, database: Path, token: bytes) -> PythonFrontController:
@@ -488,8 +543,13 @@ async def _owner_front(app: PythonFrontController,
     start: dict | None = None
     body = bytearray()
     events = 0
+    request_events = 0
 
     async def receive() -> dict:
+        nonlocal request_events
+        if request_events:
+            return {"type": "http.disconnect"}
+        request_events += 1
         return {"type": "http.request", "body": b"", "more_body": False}
 
     async def send(event: dict) -> None:
@@ -509,6 +569,7 @@ async def _owner_front(app: PythonFrontController,
 
     async with asyncio.timeout(_duration(deadline, TIMEOUT, "owner-front-deadline")):
         await app(scope, receive, send)
+    require(request_events == 1, "owner-asgi-request-count")
     require(start is not None, "owner-front-start")
     return OwnerResult(start["status"], bytes(body),
                        tuple(start.get("headers", ())),
@@ -528,6 +589,9 @@ async def owner_control(socket: Path, database: Path,
                         *, deadline: float, inject_wrong_token: bool = False) -> bytes:
     app = _owner_app(socket, database, WRONG_TOKEN if inject_wrong_token else TOKEN)
     async with _direct_client(socket) as direct:
+        missing_route = await _request(direct, "PATCH", ROUTE, deadline=deadline,
+                                       data={"subject": "No plugin route"})
+        require(missing_route.status_code == 404, "plugin-free-route")
         # A bounded ordinary request warms Rails' anonymous and status caches.
         for _ in range(3):
             native = await _request(direct, "GET", OWNER_PATH, deadline=deadline,
@@ -563,7 +627,7 @@ async def loaded_control(socket: Path, database: Path, positive_native: bytes,
     front = await _owner_front(app, deadline)
     require_loaded_fallback(native, private, front)
     require(native.content == positive_native, "loaded-positive-native-difference")
-    require(plugin_route.status_code != 404, "loaded-plugin-route-missing")
+    require(plugin_route.status_code in (302, 403), "loaded-plugin-route-missing")
 
 
 async def run_probe(probe: Probe) -> None:
@@ -576,17 +640,18 @@ async def run_probe(probe: Probe) -> None:
                                    socket=direct_socket)
     front_puma = probe.start_puma("puma-front", front_db, plugin=True,
                                   socket=front_socket)
-    await differential(direct_socket, front_socket, direct_db, front_db, probe.deadline)
+    await differential(direct_socket, front_socket, direct_db, front_db, probe.run_deadline)
     probe.stop_puma(front_puma, front_socket)
     probe.keep_wal(front_db)
+    probe.verify_plugin_free_registration(front_db)
     plugin_free = probe.start_puma("puma-plugin-free", front_db, plugin=False,
                                     socket=front_socket)
-    positive_native = await owner_control(front_socket, front_db, deadline=probe.deadline,
+    positive_native = await owner_control(front_socket, front_db, deadline=probe.run_deadline,
                                           inject_wrong_token=probe.inject_wrong_token)
     probe.stop_puma(plugin_free, front_socket)
     plugin_loaded = probe.start_puma("puma-plugin-loaded", front_db, plugin=True,
                                       socket=front_socket)
-    await loaded_control(front_socket, front_db, positive_native, probe.deadline)
+    await loaded_control(front_socket, front_db, positive_native, probe.run_deadline)
     probe.stop_puma(plugin_loaded, front_socket)
     probe.stop_puma(direct_puma, direct_socket)
     require(_mode_600(probe.worktree / "log/test.log"), "rails-log-mode")
@@ -613,10 +678,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         probe = Probe(source, lock_file, inject_wrong_token=args.inject_wrong_token)
         asyncio.run(asyncio.wait_for(
-            run_probe(probe), timeout=_duration(probe.deadline, PROBE_SECONDS,
+            run_probe(probe), timeout=_duration(probe.run_deadline, PROBE_SECONDS,
                                                 "whole-probe-deadline"),
         ))
-    except (ProbeError, OSError, sqlite3.Error, httpx.HTTPError,
+    except (ProbeError, OSError, ValueError, sqlite3.Error, httpx.HTTPError,
             asyncio.TimeoutError, subprocess.SubprocessError) as exc:
         stage = exc.args[0] if isinstance(exc, ProbeError) else type(exc).__name__
     finally:

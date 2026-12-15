@@ -77,13 +77,15 @@ copies. It compares an authorized plugin route write, a read-only member's
 403 denial without a write, and a plugin hook's persisted change to a core
 issue creation through direct Puma and the Python front. It then requires a
 plugin-free Issue Status JSON request to receive Rails' private approval and
-one actual Python response promotion. The same request with the fixture plugin
-loaded must return native Rails bytes with zero promotions. A wrong owner token
-must fail the positive control. All owned processes, sockets and databases are
-removed after the run. The probe caps response bodies at 256 KiB, applies one
-absolute five-minute execution deadline across Rails setup and HTTP checks,
-and fully redacts and scans private captured logs before cleanup. A nonzero
-exit fails CI. Remove this CI step to roll back the additional gate.
+one actual Python response promotion. The plugin-free boot must have no
+registered plugins and its fixture route must return 404. The same request with
+the fixture plugin loaded must return native Rails bytes with zero promotions.
+A wrong owner token must fail the positive control; CI runs that real negative
+case as a separate check. All owned processes, sockets and databases are
+removed after the run. The probe caps response bodies at 256 KiB, reserves
+cleanup time within one absolute five-minute budget, and fully redacts and
+scans private captured logs before cleanup. A nonzero exit fails CI. Remove
+this CI step to roll back the additional gate.
 
 This test uses the unchanged first-party fixture, SQLite and test-mode session
 and CSRF settings. Other database adapters retain their Rails matrix tests.
