@@ -14,6 +14,7 @@ import stat
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from email.utils import formatdate
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable
@@ -2644,7 +2645,15 @@ class PythonFrontController:
         if scope.get("type") == "lifespan":
             await self._lifespan(receive, send)
         elif scope.get("type") == "http":
-            await self._http(scope, receive, send)
+            async def send_with_date(message: dict) -> None:
+                if message["type"] == "http.response.start":
+                    headers = list(message.get("headers", ()))
+                    if not any(name.lower() == b"date" for name, _ in headers):
+                        headers.append((b"date", formatdate(usegmt=True).encode("ascii")))
+                    message = {**message, "headers": headers}
+                await send(message)
+
+            await self._http(scope, receive, send_with_date)
         elif scope.get("type") == "websocket":
             await self._websocket(scope, receive, send)
 
@@ -8900,7 +8909,7 @@ class PythonFrontController:
             raise ProxyUpstreamError
         connection_names = set()
         total = 0
-        framing = set()
+        singleton = set()
         for name, value in headers:
             lower = name.lower()
             total += len(name) + len(value)
@@ -8911,15 +8920,15 @@ class PythonFrontController:
                 or any(byte in value for byte in b"\x00\r\n")
             ):
                 raise ProxyUpstreamError
-            if lower in {b"content-length", b"transfer-encoding"}:
-                if lower in framing:
+            if lower in {b"content-length", b"transfer-encoding", b"date", b"server"}:
+                if lower in singleton:
                     raise ProxyUpstreamError
-                framing.add(lower)
+                singleton.add(lower)
             if name.lower() == b"connection":
                 connection_names.update(
                     token.strip().lower() for token in value.split(b",")
                 )
-        if {b"content-length", b"transfer-encoding"} <= framing:
+        if {b"content-length", b"transfer-encoding"} <= singleton:
             raise ProxyUpstreamError
         excluded = HOP_HEADERS | connection_names
         return [
@@ -10158,6 +10167,8 @@ def main() -> None:
         proxy_headers=False,
         forwarded_allow_ips="",
         access_log=False,
+        server_header=False,
+        date_header=False,
         limit_concurrency=(
             application.limits.http_connections
             + application.limits.websocket_connections

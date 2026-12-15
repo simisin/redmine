@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import os
+import socket
 import sqlite3
 import stat
 import sys
@@ -13,6 +14,7 @@ import threading
 import time
 import unittest
 from contextlib import closing
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -273,6 +275,7 @@ from python_front_controller import (
     ProxyLimits,
     ProxyUpstreamError,
     PythonFrontController,
+    main as front_main,
     valid_public_host,
 )
 from python_issue_categories_route import issue_category_detail_json, issue_categories_json
@@ -1044,6 +1047,146 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             self.front._response_headers(
                 [(b"content-length", b"1"), (b"transfer-encoding", b"chunked")]
             )
+        for header in (b"date", b"server"):
+            with self.subTest(header=header), self.assertRaises(ProxyUpstreamError):
+                self.front._response_headers(
+                    [(header, b"first"), (header.title(), b"second")]
+                )
+
+    async def test_duplicate_upstream_date_or_server_returns_bounded_error(self):
+        for header in (b"date", b"server"):
+            with self.subTest(header=header):
+                self.backend.scripted_responses = [
+                    (200, [(header, b"first"), (header.title(), b"second")], [b"invalid"])
+                ]
+                response = await self.request(method="GET", path=b"/issues", query=b"", chunks=[b""])
+                self.assertEqual(502, response[0]["status"])
+                names = [name.lower() for name, _ in response[0]["headers"]]
+                self.assertEqual(1, names.count(b"date"))
+                self.assertEqual(0, names.count(b"server"))
+                self.assertNotIn(b"invalid", b"".join(item.get("body", b"") for item in response[1:]))
+
+    def test_production_launcher_disables_uvicorn_date_and_server(self):
+        certificate = Path(self.directory.name) / "front.crt"
+        private_key = Path(self.directory.name) / "front.key"
+        certificate.write_text("synthetic certificate\n", encoding="ascii")
+        private_key.write_text("synthetic private key\n", encoding="ascii")
+        private_key.chmod(0o600)
+        environment = {
+            "REDMINE_PYTHON_FRONT_TLS_CERT_FILE": str(certificate),
+            "REDMINE_PYTHON_FRONT_TLS_KEY_FILE": str(private_key),
+            "REDMINE_PYTHON_FRONT_PUMA_SOCKET": str(self.socket_path),
+            "REDMINE_PYTHON_FRONT_PUBLIC_HOST": "redmine.example.test",
+        }
+        with (patch.dict(os.environ, environment, clear=True),
+              patch.object(sys, "argv", ["python_front_controller.py"]),
+              patch("uvicorn.run") as run):
+            front_main()
+        self.assertIs(run.call_args.kwargs["date_header"], False)
+        self.assertIs(run.call_args.kwargs["server_header"], False)
+
+    async def test_uvicorn_wire_has_singleton_application_headers(self):
+        current_front = [self.front]
+
+        async def application(scope, receive, send):
+            if scope["type"] == "http":
+                scope = {**scope, "scheme": "https"}
+            await current_front[0](scope, receive, send)
+
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.setblocking(False)
+        port = listener.getsockname()[1]
+        config = uvicorn.Config(
+            application, host="127.0.0.1", port=port, http="h11", lifespan="off",
+            log_config=None, access_log=False, date_header=False, server_header=False,
+        )
+        server = uvicorn.Server(config)
+        task = asyncio.create_task(server.serve(sockets=[listener]))
+
+        async def wire(path, *, host=b"redmine.example.test", raw=None):
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            request = raw if raw is not None else (
+                b"GET " + path + b" HTTP/1.1\r\nHost: " + host
+                + b"\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+            )
+            writer.write(request)
+            await writer.drain()
+            response = await asyncio.wait_for(reader.read(), 5)
+            writer.close()
+            await writer.wait_closed()
+            head, _, body = response.partition(b"\r\n\r\n")
+            lines = head.split(b"\r\n")
+            fields = [(name.lower(), value.strip()) for name, value in
+                      (line.split(b":", 1) for line in lines[1:])]
+            self.assertLessEqual(sum(name == b"date" for name, _ in fields), 1)
+            self.assertLessEqual(sum(name == b"server" for name, _ in fields), 1)
+            return int(lines[0].split()[1]), fields, body
+
+        try:
+            for _ in range(100):
+                if server.started:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertTrue(server.started)
+
+            rails_date = b"Mon, 01 Jan 2024 00:00:00 GMT"
+            self.backend.scripted_responses = [(
+                200,
+                [(b"Date", rails_date), (b"Server", b"Puma"),
+                 (b"content-type", b"text/plain"), (b"cache-control", b"private"),
+                 (b"etag", b'W/"rails"'), (b"x-frame-options", b"SAMEORIGIN")],
+                [b"Rails response"],
+            )]
+            status, fields, body = await wire(b"/issues")
+            self.assertEqual(200, status)
+            self.assertIn((b"date", rails_date), fields)
+            self.assertIn((b"server", b"Puma"), fields)
+            self.assertIn((b"cache-control", b"private"), fields)
+            self.assertIn((b"etag", b'W/"rails"'), fields)
+            self.assertIn((b"x-frame-options", b"SAMEORIGIN"), fields)
+            self.assertIn(b"Rails response", body)
+
+            _fixture, documents_front, approval = self.prepare_project_documents_index_xml_owner()
+            current_front[0] = documents_front
+            self.backend.scripted_responses = [approval, approval]
+            status, fields, body = await wire(b"/projects/3/documents.xml")
+            self.assertEqual(200, status)
+            self.assertEqual(1, sum(name == b"date" for name, _ in fields))
+            self.assertIn((b"cache-control", b"max-age=0, private, must-revalidate"), fields)
+            self.assertTrue(any(name == b"etag" for name, _ in fields))
+            self.assertFalse(any(name.startswith(b"x-redmine-python-") for name, _ in fields))
+            self.assertIn(b"<documents", body)
+            self.assertEqual(1, documents_front.project_documents_index_xml_owned_responses)
+
+            _fixture, wiki_front, approval = self.prepare_wiki_index_xml_owner()
+            current_front[0] = wiki_front
+            self.backend.scripted_responses = [approval, approval]
+            status, fields, body = await wire(b"/projects/ecookbook/wiki/index.xml")
+            self.assertEqual(200, status)
+            self.assertEqual(1, sum(name == b"date" for name, _ in fields))
+            self.assertFalse(any(name.startswith(b"x-redmine-python-") for name, _ in fields))
+            self.assertIn(b"<wiki", body)
+            self.assertEqual(1, wiki_front.wiki_index_xml_owned_responses)
+
+            current_front[0] = self.front
+            for path, host, expected in ((b"/issues", b"invalid.example.test", 400),
+                                         (b"/projects/ecookbook/git_host_connections", b"redmine.example.test", 503)):
+                status, fields, _body = await wire(path, host=host)
+                self.assertEqual(expected, status)
+                dates = [value for name, value in fields if name == b"date"]
+                self.assertEqual(1, len(dates))
+                self.assertIsNotNone(parsedate_to_datetime(dates[0].decode("ascii")))
+                self.assertFalse(any(name == b"server" for name, _ in fields))
+
+            status, fields, _body = await wire(b"", raw=b"NOT VALID\r\n\r\n")
+            self.assertEqual(400, status)
+            self.assertEqual(0, sum(name == b"date" for name, _ in fields))
+            self.assertEqual(0, sum(name == b"server" for name, _ in fields))
+        finally:
+            server.should_exit = True
+            await asyncio.wait_for(task, 5)
 
     async def test_oversized_websocket_message_closes_before_reaching_rails(self):
         front = PythonFrontController(
@@ -2099,7 +2242,13 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     query=b"", chunks=[b""],
                 )
                 self.assertEqual(200, output[0]["status"])
-                self.assertEqual(native_headers, output[0]["headers"])
+                self.assertEqual(native_headers, [
+                    (name, value) for name, value in output[0]["headers"]
+                    if name != b"date"
+                ])
+                self.assertEqual(1, sum(
+                    name == b"date" for name, _ in output[0]["headers"]
+                ))
                 self.assertEqual(original_body, b"".join(
                     item.get("body", b"") for item in output[1:]
                 ))
@@ -10591,7 +10740,13 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(200, output[0]["status"])
                     self.assertEqual(b"<roles/>", output[1]["body"])
-                    self.assertEqual(ordinary_headers[:-1], output[0]["headers"])
+                    self.assertEqual(ordinary_headers[:-1], [
+                        (name, value) for name, value in output[0]["headers"]
+                        if name != b"date"
+                    ])
+                    self.assertEqual(1, sum(
+                        name == b"date" for name, _ in output[0]["headers"]
+                    ))
                     self.assertEqual(len(expected_marked), len(self.backend.requests))
                     self.assertEqual(expected_marked, [
                         (ROLES_XML_PREFLIGHT_HEADER, front.roles_xml_owner_token)
@@ -10631,7 +10786,13 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 os.environ["TZ"] = previous_tz
             time.tzset()
         self.assertEqual(200, output[0]["status"])
-        self.assertEqual(second_headers, output[0]["headers"])
+        self.assertEqual(second_headers, [
+            (name, value) for name, value in output[0]["headers"]
+            if name != b"date"
+        ])
+        self.assertEqual(1, sum(
+            name == b"date" for name, _ in output[0]["headers"]
+        ))
         self.assertEqual(b"<roles/>", output[1]["body"])
         self.assertEqual(2, len(self.backend.requests))
         self.assertTrue(all(
