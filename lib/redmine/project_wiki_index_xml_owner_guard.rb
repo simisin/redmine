@@ -23,7 +23,7 @@ module Redmine
       'app/models/setting.rb' => 'e63d0bd1c8a9f7631018d52219583e340435c5689494a901d9f16c4ad13e04f2',
       'config/routes.rb' => '345f9869e4307b5766cd63e8c71b2b2c7f2c317ba04e9c81e557432478a85709',
       'lib/redmine/hook.rb' => '51935ab597aaa7570cbbf2c145d38f493288ec6f99b59e714271992710ecc1cd',
-      'lib/redmine/news_detail_xml_owner_guard.rb' => '1303e90b585d021de0fbf4ab3827c1336edb595dd6907a9bfa127952f6d7648e',
+      'lib/redmine/news_detail_xml_owner_guard.rb' => 'a16b45826f04e69eaaa998361e084eb4455aefe4449489df7606ccedd374af49',
       'lib/redmine/plugin.rb' => '72445250fc4dd92761d783d815047755192a5c99f2602628caaed666d204fee4',
       'lib/redmine/plugin_loader.rb' => '2985dd12a247836c7f33fe486441cf6716f0cf07c0d8f2c7d993ef2d25699ac2',
       'lib/redmine/preparation.rb' => '3f47ea2cd281012d8351c88537bebb76650e9f7db400b8cd56526edae10a389c',
@@ -32,7 +32,7 @@ module Redmine
       'app/views/wiki/index.api.rsb' => 'c3dc3b1215074caf3bcf1654951012c18de7b69caae6f77746e45aa7da6f1940', # gitleaks:allow -- public source SHA-256
       'lib/redmine/views/builders/structure.rb' => '33fd36e7993d53b0adff93b1c65790befeb625bfbe372a79adb75499bb88981b',
       'lib/redmine/views/builders/xml.rb' => 'a8d09c813a45635fe6730f96f2884107ba14a1c10d07beee4baae70368463273',
-      'tools/python_front_controller.py' => 'c74fbf219ffdd27f32f9d5145f26e36a9855ad6c72d21a4bb99062f4e328174f',
+      'tools/python_front_controller.py' => '6af70bf2952c146e3c181db066b238e2f9db13ed28a540f8341379bbe8b1e1a7',
       'tools/python_wiki_index_route.py' => '84e3b186092740d9393952eeb69d0aff26cb779d80220048476c098ebf3c2a00',
       'tools/python_wiki_index_xml_route.py' => 'b47ddcd7c3aeea7db5073532c823d54a5296c8bce6d6e37972cf366259032727',
     }.freeze

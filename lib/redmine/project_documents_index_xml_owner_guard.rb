@@ -10,7 +10,7 @@ module Redmine
   module ProjectDocumentsIndexXmlOwnerGuard
     SOURCE_SHA256 = {
       'app/controllers/application_controller.rb' => 'fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7',
-      'app/controllers/documents_controller.rb' => '6761d6c008b9a8de9a3c1390affab67d092bb5edbefb67cd8dea7155115a3cbd',
+      'app/controllers/documents_controller.rb' => '23bc22c9afe26772b0d4ae79651f14ecf08300d3e6c3b69c657e6aaf7289834e',
       'app/helpers/application_helper.rb' => '46d0656476f8373d51f0fb5162a18790e7ae21fd8d9ce5b16fa14574e6a24947',
       'app/models/anonymous_user.rb' => '59ff50ff55861ffb4be7c55947050ae54aba30bdb8a23f7967f8d3e71af7c24d',
       'app/models/attachment.rb' => '165c4b3e946fecc49948394c4265a0615494b7cc27dace34f10da2b05a9c39fe',
@@ -28,11 +28,12 @@ module Redmine
       'tools/python_project_route.py' => 'fc8515f9944e54546bd9f802c6150a3042f189b55df591d095f2ad9ce7a4c5c3',
       'app/models/document_category.rb' => '7a1b0bdf011f9b34c0051217356e6e9c83a34c79716312c0ede01bfb558aa778',
       'lib/redmine/views/builders/structure.rb' => '33fd36e7993d53b0adff93b1c65790befeb625bfbe372a79adb75499bb88981b',
-      'tools/python_front_controller.py' => 'c74fbf219ffdd27f32f9d5145f26e36a9855ad6c72d21a4bb99062f4e328174f',
+      'tools/python_front_controller.py' => '6af70bf2952c146e3c181db066b238e2f9db13ed28a540f8341379bbe8b1e1a7',
       'tools/python_project_documents_index_xml_route.py' => 'ce4d3d4d7af40408fbd1bad3675d40646142ce681e8cd95bb5eeec1b77340ee1',
     }.freeze
 
     EXPECTED_CALLBACKS = [
+      [:around, :track_python_document_detail_xml_sql],
       [:around, :track_python_project_documents_index_xml_sql],
       [:before, :guard_python_project_documents_index_xml_builtins],
       [:before, :guard_wiki_extensions_emoticon],

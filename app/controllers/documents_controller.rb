@@ -21,6 +21,7 @@
 
 require 'digest'
 require 'ipaddr'
+require 'redmine/document_detail_xml_owner_guard'
 require 'redmine/project_documents_index_xml_owner_guard'
 
 class DocumentsController < ApplicationController
@@ -28,6 +29,7 @@ class DocumentsController < ApplicationController
 
   prepend_before_action :guard_python_project_documents_index_xml_builtins, :only => :index
   prepend_around_action :track_python_project_documents_index_xml_sql, :only => :index
+  prepend_around_action :track_python_document_detail_xml_sql, :only => :show
 
   default_search_scope :documents
   before_action :find_project_by_project_id, :only => [:index, :new, :create]
@@ -94,7 +96,13 @@ class DocumentsController < ApplicationController
     @attachments = @document.attachments.to_a
     respond_to do |format|
       format.html
-      format.api {return if python_document_detail_preflight?}
+      format.api do
+        if request.format.xml?
+          return if python_document_detail_xml_preflight?
+        elsif python_document_detail_preflight?
+          return
+        end
+      end
     end
   end
 
@@ -436,6 +444,193 @@ class DocumentsController < ApplicationController
          'X-Redmine-Python-Project-Documents-Index-Xml-IDs' => ids.join(','),
          'X-Redmine-Python-Project-Documents-Index-Xml-Digest' => digest
     @python_project_documents_index_xml_approved = true
+    true
+  rescue ArgumentError, EncodingError, TypeError, IOError, SystemCallError,
+         ActiveRecord::ActiveRecordError
+    false
+  end
+
+  def python_document_detail_xml_candidate_request?
+    action_name == 'show' && request.get? && request.format.xml? &&
+      request.path.match?(%r{\A/documents/[1-9][0-9]{0,18}\.xml\z}) &&
+      !request.headers['X-Redmine-Python-Document-Detail-Xml-Preflight'].nil?
+  end
+
+  def track_python_document_detail_xml_sql
+    return yield unless python_document_detail_xml_candidate_request?
+
+    @python_document_detail_xml_sql_wrote = false
+    @python_document_detail_xml_session_before = request.session.to_hash.deep_dup
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      sql = payload[:sql].to_s.lstrip
+      readonly_select = /\ASELECT\b/i.match?(sql) && !/;|--|\/\*|\*\//.match?(sql)
+      @python_document_detail_xml_sql_wrote = true unless readonly_select
+    end
+    begin
+      yield
+      if @python_document_detail_xml_approved &&
+         (@python_document_detail_xml_sql_wrote ||
+          request.session.to_hash != @python_document_detail_xml_session_before)
+        response.headers.keys.grep(/\AX-Redmine-Python-Document-Detail-Xml-/i).each do |name|
+          response.headers.delete(name)
+        end
+      end
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+  end
+
+  def python_document_detail_xml_digest(values)
+    encoded = "redmine.document.detail.xml.approval.v1\0".b
+    encoded << [values.length].pack('n')
+    values.each do |value|
+      kind, raw = case value
+                  when nil then ['N', ''.b]
+                  when Integer
+                    return nil if value.negative?
+
+                    ['I', value.to_s.b]
+                  when String then ['S', value.encode(Encoding::UTF_8).b]
+                  else return nil
+                  end
+      encoded << kind << [raw.bytesize].pack('N') << raw
+    end
+    Digest::SHA256.hexdigest(encoded)
+  end
+
+  def python_document_detail_xml_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_DOCUMENT_DETAIL_XML_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Document-Detail-Xml-Preflight']
+    return false unless ENV['REDMINE_PYTHON_FRONT_DOCUMENT_DETAIL_XML_OWNER'] == '1' &&
+                        token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker.is_a?(String) &&
+                        ActiveSupport::SecurityUtils.secure_compare(token, marker)
+    return false unless request.get? && request.format.xml? && request.query_string.empty? &&
+                        request.content_length.to_i.zero? && request.headers['Accept-Encoding'] == 'identity' &&
+                        request.env.keys.grep(/\AHTTP_X_REDMINE_PYTHON_/).sort == %w[
+                          HTTP_X_REDMINE_PYTHON_DOCUMENT_DETAIL_XML_PREFLIGHT
+                        ]
+
+    document_id = params[:id]
+    return false unless document_id.is_a?(String) && document_id.match?(/\A[1-9][0-9]{0,18}\z/) &&
+                        @document.instance_of?(Document) && @document.id.to_s == document_id &&
+                        request.path == "/documents/#{document_id}.xml" &&
+                        @project.instance_of?(Project) && @document.project_id == @project.id
+
+    forbidden = %w[Authorization Proxy-Authorization Cookie X-Redmine-Switch-User
+                   X-Auth-Request-User X-Remote-User Remote-User API-Key X-API-Key
+                   X-Auth-Token X-Access-Token Forwarded X-Real-IP X-Original-URL
+                   X-Rewrite-URL X-Redmine-Nometa If-Match If-None-Match
+                   If-Modified-Since If-Unmodified-Since If-Range Range]
+    return false if forbidden.any? {|name| request.env.key?("HTTP_#{name.upcase.tr('-', '_')}")}
+    return false unless request.env.keys.grep(/\AHTTP_X_FORWARDED_/).sort == %w[
+      HTTP_X_FORWARDED_FOR HTTP_X_FORWARDED_HOST HTTP_X_FORWARDED_PORT HTTP_X_FORWARDED_PROTO
+    ]
+
+    api_key = request.headers['X-Redmine-API-Key']
+    return false unless api_key.is_a?(String) && api_key.match?(/\A[0-9a-f]{40}\z/) &&
+                        request.env['HTTP_X_REDMINE_API_KEY'] == api_key
+
+    user = User.current
+    return false unless user.instance_of?(User) && user.persisted? && user.active? &&
+                        user.admin? && user.oauth_scope.nil? &&
+                        Token.find_token('api', api_key)&.user == user
+    return false unless @project.active? && @project.is_public? && @project.parent_id.nil? &&
+                        @project.module_enabled?(:documents) &&
+                        user.allowed_to?(:view_documents, @project) &&
+                        Setting.rest_api_enabled? && !DocumentCustomField.exists?
+    return false unless @document.category.instance_of?(DocumentCategory) &&
+                        @document.category.id == @document.category_id &&
+                        @document.visible_custom_field_values.empty? && @document.custom_values.empty?
+    return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i) &&
+                        ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero? &&
+                        Rails.application.config.session_store == ActionDispatch::Session::CookieStore &&
+                        Redmine::DocumentDetailXmlOwnerGuard.current?(self)
+    return false unless @python_document_detail_xml_sql_wrote == false &&
+                        request.session.to_hash == @python_document_detail_xml_session_before
+
+    host = ENV['REDMINE_PYTHON_FRONT_DOCUMENT_DETAIL_XML_PUBLIC_HOST'].to_s
+    return false unless host.match?(/\A[a-z0-9.-]+(?::[0-9]{1,5})?\z/i) &&
+                        request.get_header('HTTP_HOST') == host &&
+                        request.get_header('HTTP_X_FORWARDED_HOST') == host &&
+                        request.get_header('HTTP_X_FORWARDED_PROTO') == 'https' &&
+                        request.get_header('HTTP_X_FORWARDED_PORT') ==
+                          (host.split(':', 2)[1] || '443') && request.base_url == "https://#{host}"
+
+    peer = request.get_header('HTTP_X_FORWARDED_FOR').to_s
+    return false unless peer.bytesize.between?(3, 45) && !peer.match?(/[\s,]/) &&
+                        IPAddr.new(peer).to_s == peer
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek)
+
+      position = body.pos
+      begin
+        body.rewind
+        return false unless body.read(1).to_s.empty?
+      ensure
+        body.seek(position)
+      end
+    end
+
+    ids = [@document.id, @project.id, @document.category_id, user.id]
+    return false unless ids.all? {|id| id.instance_of?(Integer) && id.between?(1, 2**63 - 1)}
+    return false unless python_project_documents_index_xml_text?(@project.name, 4096, required: true) &&
+                        python_project_documents_index_xml_text?(@document.category.name, 4096, required: true) &&
+                        python_project_documents_index_xml_text?(@document.title, 4096, required: true) &&
+                        python_project_documents_index_xml_text?(@document.description, 16_384)
+
+    module_ids = EnabledModule.unscoped.where(:project_id => @project.id, :name => 'documents').
+      limit(2).pluck(:id)
+    return false unless module_ids.length == 1 && module_ids.first.instance_of?(Integer) &&
+                        module_ids.first.between?(1, 2**63 - 1)
+
+    rest = Setting.unscoped.where(:name => 'rest_api_enabled').limit(2).pluck(:value)
+    return false unless rest == ['1']
+
+    created = @document.created_on
+    updated = @document.updated_on
+    return false unless created.is_a?(Time) && updated.is_a?(Time) &&
+                        created.utc_offset.zero? && updated.utc_offset.zero? &&
+                        created.nsec.zero? && updated.nsec.zero?
+
+    attachments = @attachments
+    return false unless attachments.instance_of?(Array) && attachments.length <= 8 &&
+                        attachments.all? do |item|
+                          item.instance_of?(Attachment) && item.id.instance_of?(Integer) &&
+                            item.id.between?(1, 2**63 - 1) && item.container_type == 'Document' &&
+                            item.container_id == @document.id && item.created_on.is_a?(Time) &&
+                            item.created_on.utc_offset.zero? && item.created_on.nsec.zero?
+                        end
+
+    attachment_rows = Attachment.unscoped.where(:container_type => 'Document', :container_id => @document.id).
+      order(Arel.sql('attachments.created_on ASC, attachments.id ASC')).limit(9).pluck(:id, :created_on)
+    return false unless attachment_rows == attachments.map {|item| [item.id, item.created_on]} &&
+                        updated == (attachments.last&.created_on || created)
+
+    values = ['redmine.document.detail.xml.approval.v1', @document.id,
+              @project.id, @project.name, module_ids.first, @document.category_id,
+              @document.category.name, user.id, rest.first, @document.title,
+              @document.description, created.utc.iso8601, updated.utc.iso8601,
+              attachments.length]
+    attachments.each {|item| values.push(item.id, item.created_on.utc.iso8601)}
+    return false if @python_document_detail_xml_sql_wrote ||
+                    request.session.to_hash != @python_document_detail_xml_session_before
+
+    digest = python_document_detail_xml_digest(values)
+    return false unless digest
+
+    head :no_content,
+         'Cache-Control' => 'private, no-store',
+         'X-Redmine-Python-Document-Detail-Xml-Preflight' => 'approved',
+         'X-Redmine-Python-Document-Detail-Xml-Document-ID' => @document.id.to_s,
+         'X-Redmine-Python-Document-Detail-Xml-Project-ID' => @project.id.to_s,
+         'X-Redmine-Python-Document-Detail-Xml-Category-ID' => @document.category_id.to_s,
+         'X-Redmine-Python-Document-Detail-Xml-Admin-ID' => user.id.to_s,
+         'X-Redmine-Python-Document-Detail-Xml-Digest' => digest
+    @python_document_detail_xml_approved = true
     true
   rescue ArgumentError, EncodingError, TypeError, IOError, SystemCallError,
          ActiveRecord::ActiveRecordError
