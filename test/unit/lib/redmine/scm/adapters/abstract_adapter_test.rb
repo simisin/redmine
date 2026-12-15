@@ -49,9 +49,11 @@ class AbstractAdapterTest < ActiveSupport::TestCase
       Redmine::Scm::Adapters::AbstractAdapter.stubs(:logger).returns(logger)
       Redmine::Scm::Adapters::AbstractAdapter.stubs(:stderr_log_file).returns(path)
 
-      output = Redmine::Scm::Adapters::AbstractAdapter.shellout(
-        [RbConfig.ruby, '-e', 'STDERR.write("after"); STDOUT.write("ok")']
-      ) {|io| io.read}
+      output = Bundler.with_unbundled_env do
+        Redmine::Scm::Adapters::AbstractAdapter.shellout(
+          [RbConfig.ruby, '-e', 'STDERR.write("after"); STDOUT.write("ok")']
+        ) {|io| io.read}
+      end
 
       assert_equal 'ok', output
       assert_equal 'beforeafter', File.read(path)
