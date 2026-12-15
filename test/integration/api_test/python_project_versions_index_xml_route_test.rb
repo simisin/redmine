@@ -8,6 +8,8 @@ require 'open3'
 class Redmine::ApiTest::PythonProjectVersionsIndexXmlRouteTest < Redmine::ApiTest::Base
   self.use_transactional_tests = false
 
+  EXPECTED_HOOK_CLASSES = [Redmine::Hook::ViewListener,
+                           Redmine::PluginCompatibility::MegaCalendarIssueGuard::HeadHook].freeze
   OWNER_HEADER = 'X-Redmine-Python-Project-Versions-Index-Xml-Preflight'
   OWNER_TOKEN = 'synthetic-project-versions-xml-token-2026'
   PUBLIC_HOST = 'redmine.example.test'
@@ -27,8 +29,7 @@ class Redmine::ApiTest::PythonProjectVersionsIndexXmlRouteTest < Redmine::ApiTes
     Redmine::Plugin.stubs(:registered_plugins).returns({})
     @hook_classes = Redmine::Hook.listeners.map(&:class)
     Redmine::Hook.clear_listeners
-    [Redmine::Hook::ViewListener,
-     Redmine::PluginCompatibility::MegaCalendarIssueGuard::HeadHook].each do |klass|
+    EXPECTED_HOOK_CLASSES.each do |klass|
       Redmine::Hook.add_listener(klass)
     end
 

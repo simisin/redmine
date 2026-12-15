@@ -1,0 +1,30 @@
+[Unit]
+Description=Redmine Git host Rails broker
+Requires=redmine-git-host-rails-broker.socket redmine-git-host-rails-launcher.socket
+After=redmine-git-host-rails-broker.socket redmine-git-host-rails-launcher.socket
+
+[Service]
+Type=exec
+User=redmine-git-broker
+Group=redmine-git-broker
+SupplementaryGroups=redmine-git-ipc
+WorkingDirectory=/opt/redmine
+ExecStart=/usr/bin/python3.12 -I -S /opt/redmine/tools/git_host_rails_broker.py
+Environment=LANG=C.UTF-8
+SetLoginEnvironment=no
+UnsetEnvironment=USER LOGNAME HOME SHELL LISTEN_FDNAMES MEMORY_PRESSURE_WATCH MEMORY_PRESSURE_WRITE
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=full
+ProtectHome=yes
+InaccessiblePaths=-/private
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+LockPersonality=yes
