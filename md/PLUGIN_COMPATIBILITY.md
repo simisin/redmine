@@ -61,6 +61,34 @@ of the pinned 30-plugin set. Repeat the route, hook, write, denial, migration,
 and combined-plugin checks against each unchanged pinned plugin on isolated
 data before certifying compatibility.
 
+## Real Puma and Python front contract probe
+
+The SQLite/Ruby 3.3 CI job runs `tools/plugin_contract_bridge_probe.py` after
+the Rails suite. To run the same bounded check locally after generating an
+ignored `Gemfile.lock` and installing the pinned Python requirements:
+
+```sh
+python3 -m pip install -r requirements-python-front-controller.txt
+python3 tools/plugin_contract_bridge_probe.py
+```
+
+The probe creates a private disposable worktree and two independent SQLite
+copies. It compares an authorized plugin route write, a read-only member's
+403 denial without a write, and a plugin hook's persisted change to a core
+issue creation through direct Puma and the Python front. It then requires a
+plugin-free Issue Status JSON request to receive Rails' private approval and
+one actual Python response promotion. The same request with the fixture plugin
+loaded must return native Rails bytes with zero promotions. A wrong owner token
+must fail the positive control. All owned processes, sockets and databases are
+removed after the run; a nonzero exit fails CI. Remove this CI step to roll
+back the additional gate.
+
+This test uses the unchanged first-party fixture, SQLite and test-mode session
+and CSRF settings. Other database adapters retain their Rails matrix tests.
+It does not establish production readiness or compatibility of third-party
+plugins. Keep the private 30-plugin evidence and any third-party sources out of
+the Public repository.
+
 Maintainer rule for pinned callback guards: verify the exact plugin source and
 callback event conditions before installation and each guarded action. Keep the
 host wrapper's model lock order aligned with core write paths, and test
