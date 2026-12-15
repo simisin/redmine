@@ -70,6 +70,8 @@ jobs:
       - name: Run first-party plugin bridge probe
         if: matrix.db == 'sqlite3' && matrix.ruby.series == '3.3'
         timeout-minutes: 20
+        env:
+          BUNDLE_PATH: ${{ github.workspace }}/vendor/bundle
         run: |
           python3 -m venv "$RUNNER_TEMP/redmine-plugin-bridge-venv"
           "$RUNNER_TEMP/redmine-plugin-bridge-venv/bin/python" -m pip install --disable-pip-version-check -r requirements-python-front-controller.txt
