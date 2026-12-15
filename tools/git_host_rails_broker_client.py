@@ -23,7 +23,9 @@ V1_FETCH_SCRIPTS = frozenset({
     "readback", "known_audit", "snapshot", "discovery_snapshot", "refresh",
     "discovered_state",
 })
-V2_FETCH_SCRIPTS = V1_FETCH_SCRIPTS | frozenset({"audit_reserve", "audit_final"})
+V2_FETCH_SCRIPTS = V1_FETCH_SCRIPTS | frozenset({
+    "audit_reserve", "audit_final", "apply_receipt", "apply_commit",
+})
 V2_RESOLVER_SCRIPTS = frozenset({"audit_receipt", "audit_abort"})
 
 

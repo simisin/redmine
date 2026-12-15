@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import json
 import os
+import pwd
 import re
 import secrets
 import select
@@ -17,6 +18,7 @@ import socket
 import stat
 import struct
 import sys
+import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -61,6 +63,11 @@ SCRIPTS = {
     "audit_receipt": ("git_host_push_head_audit_bridge.rb", 8192),
     "audit_abort": ("git_host_push_head_audit_bridge.rb", 2048),
     "audit_final": ("git_host_push_head_audit_bridge.rb", 8192),
+    "apply_receipt": ("git_host_push_head_apply_bridge.rb", 8192),
+    "apply_commit": ("git_host_push_head_apply_bridge.rb", 8192),
+    "apply_preflight": ("git_host_push_head_apply_bridge.rb", 8192),
+    "apply_internal": ("git_host_push_head_apply_bridge.rb", 8192),
+    "apply_observe": ("git_host_push_head_apply_once.py", 8192),
 }
 LEGACY_SCRIPTS = frozenset({"readback", "known_audit", "snapshot", "discovery_snapshot",
                             "refresh", "discovered_state"})
@@ -426,13 +433,17 @@ def _uuid4(value: object) -> bool:
 
 
 def verify_launcher_attestation(record: object, request: launcher.LaunchRequest,
-                                pidfd: int, boot_id: str) -> str:
+                                pidfd: int, boot_id: str,
+                                expected_uid: int | None = None,
+                                expected_gid: int | None = None) -> str:
     """Check the root launcher identity and a live duplicate of its reaped pidfd."""
     keys = {
         "state", "run_id", "fingerprint", "nonce", "broker_instance", "launcher_instance",
         "boot_id", "child_pid", "pidfd_inode", "cgroup_path", "exit_code",
         "cgroup_dev", "cgroup_inode", "output_sha256", "record_sha256",
     }
+    if type(request) is launcher.LaunchRequest and request.script == "apply_observe":
+        keys.update({"target_uid", "target_gid"})
     if (not isinstance(record, dict) or set(record) != keys
             or type(request) is not launcher.LaunchRequest or type(pidfd) is not int
             or pidfd < 0 or not _uuid4(boot_id)):
@@ -455,6 +466,14 @@ def verify_launcher_attestation(record: object, request: launcher.LaunchRequest,
             or not isinstance(record["record_sha256"], str)
             or record["record_sha256"] != hashlib.sha256(_canonical_json(body)).hexdigest()):
         raise client.BrokerError()
+    if request.script == "apply_observe":
+        if (type(expected_uid) is not int or type(expected_gid) is not int
+                or not 0 < expected_gid < 2**31
+                or type(record["target_uid"]) is not int
+                or record["target_uid"] != expected_uid
+                or type(record["target_gid"]) is not int
+                or record["target_gid"] != expected_gid):
+            raise client.BrokerError()
     try:
         if (os.fstat(pidfd).st_ino != record["pidfd_inode"]
                 or os.readlink(f"/proc/self/fd/{pidfd}") != "anon_inode:[pidfd]"):
@@ -657,14 +676,99 @@ def _audit_final_payload(raw: str) -> bool:
                   and UTC_SECONDS.fullmatch(data["checked_at"]) is not None)))
 
 
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
 def valid_argv(script: str, argv: object) -> bool:
     """Mirror the Ruby entrypoint's fixed dispatch and bounded argument shape."""
     if (script not in SCRIPTS or not isinstance(argv, list) or not argv
-            or not all(isinstance(item, str) and 0 < len(item.encode("utf-8")) <= 4096
+            or not all(isinstance(item, str) and item.isascii() and 0 < len(item.encode("utf-8")) <= 4096
                        and "\x00" not in item and not any(ord(char) < 32 for char in item)
                        for item in argv)):
         return False
     first = argv[0]
+    if script == "apply_receipt":
+        return (first == "receipt" and len(argv) == 4
+                and RUN_ID.fullmatch(argv[1]) is not None
+                and _id(argv[2]) and _id(argv[3]))
+    if script == "apply_commit":
+        return (first == "apply" and len(argv) == 6
+                and RUN_ID.fullmatch(argv[1]) is not None
+                and _id(argv[2]) and _id(argv[3])
+                and all(Path(path).is_absolute() and ".." not in Path(path).parts
+                        for path in argv[4:6]))
+    if script == "apply_preflight":
+        return (first == "preflight" and len(argv) == 4
+                and RUN_ID.fullmatch(argv[1]) is not None
+                and _id(argv[2]) and _id(argv[3]))
+    if script == "apply_observe":
+        from tools import git_host_push_head_apply_policy as apply_policy
+
+        flags = ("--supervised-observe", "--binding-config", "--mirror-config",
+                 "--connection-id", "--repository-id", "--preflight",
+                 "--preflight-sha256", "--provider-uid")
+        if (len(argv) != 15 or argv[0] != flags[0]
+                or any(argv[1 + 2 * index] != flag for index, flag in enumerate(flags[1:]))
+                or not all(Path(argv[index]).is_absolute() and ".." not in Path(argv[index]).parts
+                            for index in (2, 4))
+                or not _id(argv[6]) or not _id(argv[8]) or not _id(argv[14])
+                or SHA256.fullmatch(argv[12]) is None):
+            return False
+        try:
+            data = json.loads(argv[10], object_pairs_hook=_unique_object)
+        except (ValueError, RecursionError):
+            return False
+        return (isinstance(data, dict) and set(data) == {"connection_id", "repository_id", "sync_binding",
+                                                      "policy", "selected_binding"}
+                and data["connection_id"] == int(argv[6])
+                and data["repository_id"] == int(argv[8])
+                and isinstance(data["sync_binding"], dict)
+                and isinstance(data["policy"], dict)
+                and isinstance(data["selected_binding"], dict)
+                and set(data["selected_binding"]) == apply_policy.RECORD_KEYS
+                and data["selected_binding"].get("connection_id") == int(argv[6])
+                and data["selected_binding"].get("repository_id") == int(argv[8])
+                and data["selected_binding"].get("binding_config_path") == argv[2]
+                and data["selected_binding"].get("mirror_config_path") == argv[4]
+                and hashlib.sha256(argv[10].encode("ascii")).hexdigest() == argv[12]
+                and _canonical_json(data).decode("ascii") == argv[10])
+    if script == "apply_internal":
+        if first != "apply" or len(argv) != 2:
+            return False
+        try:
+            data = json.loads(argv[1], object_pairs_hook=_unique_object)
+        except (ValueError, RecursionError):
+            return False
+        keys = {"run_id", "connection_id", "repository_id", "observed_head_sha",
+                "provider_observed_at", "deployment_id", "generation", "policy_sha256",
+                "provider_uid",
+                "audit_binding_config_sha256", "audit_binding_file_identity_sha256",
+                "audit_mirror_config_sha256", "audit_mirror_file_identity_sha256",
+                "provider_binding_config_sha256", "provider_binding_file_identity_sha256",
+                "provider_mirror_config_sha256", "provider_mirror_file_identity_sha256"}
+        return (isinstance(data, dict) and set(data) == keys
+                and all(isinstance(data[key], str) for key in (
+                    "run_id", "deployment_id", "observed_head_sha",
+                    "policy_sha256", "provider_observed_at"))
+                and RUN_ID.fullmatch(data["run_id"]) is not None
+                and RUN_ID.fullmatch(data["deployment_id"]) is not None
+                and _id(str(data["connection_id"])) and type(data["connection_id"]) is int
+                and _id(str(data["repository_id"])) and type(data["repository_id"]) is int
+                and _id(str(data["generation"])) and type(data["generation"]) is int
+                and type(data["provider_uid"]) is int
+                and 0 < data["provider_uid"] < 2**31
+                and SHA1.fullmatch(data["observed_head_sha"]) is not None
+                and SHA256.fullmatch(data["policy_sha256"]) is not None
+                and all(type(data[key]) is str and SHA256.fullmatch(data[key]) is not None
+                        for key in keys if key.endswith("_sha256") and key != "policy_sha256")
+                and UTC_SECONDS.fullmatch(data["provider_observed_at"]) is not None
+                and json.dumps(data, sort_keys=True, separators=(",", ":")) == argv[1])
     if script in {"audit_reserve", "audit_receipt", "audit_abort", "audit_final"}:
         expected = {"audit_reserve": ("reserve", 5), "audit_receipt": ("receipt", 5),
                     "audit_abort": ("abort", 6), "audit_final": ("final", 6)}[script]
@@ -787,7 +891,9 @@ def supervised_v2_read(script: str, argv: list[str], timeout: float, output_limi
                        policy: client.Policy, journal: BrokerRunJournal, *,
                        root_call: Callable[[dict[str, object], client.Policy],
                                            tuple[dict[str, object], int | None]] = call_launcher,
-                       check_source: bool = True) -> dict[str, object]:
+                       check_source: bool = True,
+                       expected_uid: int | None = None,
+                       expected_gid: int | None = None) -> dict[str, object]:
     """Run nonfinal bridge operations only through the distinct-UID root launcher."""
     if (policy.version != 2 or os.geteuid() != policy.broker_uid
             or script not in SCRIPTS or script in {"audit_final", "audit_abort"}
@@ -823,7 +929,9 @@ def supervised_v2_read(script: str, argv: list[str], timeout: float, output_limi
         if (response.get("ok") is not True or not isinstance(attestation, dict)
                 or not isinstance(result, dict)
                 or verify_launcher_attestation(attestation, request, pidfd,
-                                               journal.boot_id) != identity["launcher_instance"]):
+                                               journal.boot_id,
+                                               expected_uid or policy.rails_uid,
+                                               expected_gid) != identity["launcher_instance"]):
             raise client.BrokerError()
         retired, other_fd = root_call({
             "operation": "retire", "run_id": request.run_id,
@@ -837,6 +945,214 @@ def supervised_v2_read(script: str, argv: list[str], timeout: float, output_limi
         return result
     finally:
         os.close(pidfd)
+
+
+def supervised_v2_apply(argv: list[str], policy: client.Policy,
+                        journal: BrokerRunJournal, *,
+                        root_call: Callable[[dict[str, object], client.Policy],
+                                            tuple[dict[str, object], int | None]] = call_launcher,
+                        check_source: bool = True) -> dict[str, object]:
+    """Never accept a fetch-UID observation; attest a distinct-UID read."""
+    from tools import git_host_push_head_apply_policy as apply_policy
+
+    if not valid_argv("apply_commit", argv) or policy.version != 2:
+        raise client.BrokerError()
+    _operation, run_id, raw_connection_id, raw_repository_id, binding_path, mirror_path = argv
+    connection_id, repository_id = int(raw_connection_id), int(raw_repository_id)
+    deadline = time.monotonic() + 58
+
+    def read(script: str, arguments: list[str], limit: int = 8192,
+             expected_uid: int | None = None,
+             expected_gid: int | None = None) -> dict[str, object]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise client.BrokerError("timeout")
+        return supervised_v2_read(
+            script, arguments, min(remaining, 50), limit, policy, journal,
+            root_call=root_call, check_source=check_source,
+            expected_uid=expected_uid, expected_gid=expected_gid,
+        )
+
+    receipt_args = ["receipt", run_id, raw_connection_id, raw_repository_id]
+    prior = read("apply_receipt", receipt_args)
+    if prior.get("status") != "absent":
+        if (prior.get("run_id") != run_id or prior.get("connection_id") != connection_id
+                or prior.get("repository_id") != repository_id):
+            raise client.BrokerError()
+        return prior
+    if prior != {"status": "absent", "run_id": run_id}:
+        raise client.BrokerError()
+    try:
+        active = apply_policy.load_policy()
+        account = pwd.getpwuid(active.provider_uid)
+    except (apply_policy.ApplyPolicyError, KeyError, OSError) as exc:
+        raise client.BrokerError() from exc
+    provider_gid = account.pw_gid
+    if (connection_id not in active.connection_ids
+            or active.provider_uid in {policy.fetch_uid, policy.broker_uid,
+                                       policy.rails_uid, policy.resolver_uid}
+            or type(provider_gid) is not int or not 0 < provider_gid < 2**31
+            or provider_gid == policy.ipc_gid):
+        raise client.BrokerError()
+    try:
+        selected = active.binding(connection_id)
+    except apply_policy.ApplyPolicyError as exc:
+        raise client.BrokerError() from exc
+    if (binding_path != selected["binding_config_path"]
+            or mirror_path != selected["mirror_config_path"]):
+        raise client.BrokerError()
+    preflight_args = ["preflight", run_id, raw_connection_id, raw_repository_id]
+    before = read("apply_preflight", preflight_args)
+    if (set(before) != {"status", "run_id", "connection_id", "repository_id",
+                       "sync_binding", "mirror", "audit", "policy"}
+            or before["status"] != "ready" or before["run_id"] != run_id
+            or before["connection_id"] != connection_id
+            or before["repository_id"] != repository_id
+            or not isinstance(before["sync_binding"], dict)
+            or not isinstance(before["audit"], dict)
+            or before["policy"] != {
+                "deployment_id": active.deployment_id, "generation": active.generation,
+                "policy_sha256": active.sha256, "provider_uid": active.provider_uid,
+            }):
+        raise client.BrokerError()
+    audit = before["audit"]
+    rails_binding = before["sync_binding"]
+    if (not isinstance(rails_binding, dict)
+            or any(rails_binding.get(key) != selected[key] for key in (
+                "connection_id", "project_id", "repository_id", "provider",
+                "provider_instance", "external_repository_id"))
+            or before["mirror"] != selected["mirror"]):
+        raise client.BrokerError()
+    if (set(audit) != {"provider", "ref", "checkpoint_sha", "provider_head_sha",
+                       "checked_at", "request_fingerprint", "binding_digest",
+                       "binding_config_sha256", "binding_file_identity_sha256",
+                       "mirror_config_sha256", "mirror_file_identity_sha256"}
+            or type(audit["provider"]) is not str
+            or audit["provider"] not in PROVIDERS
+            or type(audit["provider_head_sha"]) is not str
+            or SHA1.fullmatch(audit["provider_head_sha"]) is None
+            or type(audit["checkpoint_sha"]) is not str
+            or SHA1.fullmatch(audit["checkpoint_sha"]) is None
+            or type(audit["binding_digest"]) is not str
+            or SHA256.fullmatch(audit["binding_digest"]) is None
+            or any(type(audit[key]) is not str or SHA256.fullmatch(audit[key]) is None
+                   for key in ("binding_config_sha256", "binding_file_identity_sha256",
+                               "mirror_config_sha256", "mirror_file_identity_sha256",
+                               "request_fingerprint"))
+            or type(audit["checked_at"]) is not str):
+        raise client.BrokerError()
+    if audit["provider"] != selected["provider"] or audit["ref"] != selected["ref"]:
+        raise client.BrokerError()
+    snapshot = _canonical_json({
+        "connection_id": connection_id, "repository_id": repository_id,
+        "sync_binding": rails_binding, "policy": before["policy"],
+        "selected_binding": selected,
+    }).decode("ascii")
+    observe_args = [
+        "--supervised-observe", "--binding-config", selected["binding_config_path"],
+        "--mirror-config", selected["mirror_config_path"], "--connection-id", raw_connection_id,
+        "--repository-id", raw_repository_id, "--preflight", snapshot,
+        "--preflight-sha256", hashlib.sha256(snapshot.encode("ascii")).hexdigest(),
+        "--provider-uid", str(active.provider_uid),
+    ]
+    observed = read("apply_observe", observe_args, expected_uid=active.provider_uid,
+                    expected_gid=provider_gid)
+    if (set(observed) != {"connection_id", "repository_id", "provider", "ref",
+                          "provider_head_sha", "checked_at", "source", "authoritative",
+                          "persisted", "binding_semantic", "mirror_semantic",
+                          "provider_binding_config_sha256",
+                          "provider_binding_file_identity_sha256",
+                          "provider_mirror_config_sha256",
+                          "provider_mirror_file_identity_sha256",
+                          "provider_binding_metadata_sha256",
+                          "provider_mirror_metadata_sha256",
+                          "provider_token_metadata_sha256"}
+            or observed["connection_id"] != connection_id
+            or observed["repository_id"] != repository_id
+            or observed["provider"] != audit["provider"]
+            or observed["ref"] != audit["ref"]
+            or observed["provider_head_sha"] != audit["provider_head_sha"]
+            or observed["source"] != "provider_api"
+            or observed["authoritative"] is not False
+            or observed["persisted"] is not False
+            or not isinstance(observed["binding_semantic"], dict)
+            or not isinstance(observed["mirror_semantic"], dict)
+            or observed["mirror_semantic"].get("mirror") != selected["mirror"]
+            or observed["mirror_semantic"].get("provider") != selected["provider"]
+            or observed["mirror_semantic"].get("remote") != selected["remote"]
+            or observed["mirror_semantic"].get("ref") != selected["ref"]
+            or not UTC_SECONDS.fullmatch(observed["checked_at"])):
+        raise client.BrokerError()
+    binding_semantic = observed["binding_semantic"]
+    sync_binding = before["sync_binding"]
+    mirror_semantic = observed["mirror_semantic"]
+    if (set(binding_semantic) != {"connection_id", "project_id", "provider",
+                                 "provider_instance", "external_project_id",
+                                 "external_repository_id", "repository_path"}
+            or set(mirror_semantic) != {"mirror", "provider", "remote", "ref"}
+            or type(binding_semantic["repository_path"]) is not str
+            or type(mirror_semantic["remote"]) is not str):
+        raise client.BrokerError()
+    for key in ("connection_id", "project_id", "provider", "provider_instance",
+                "external_project_id", "external_repository_id", "repository_path"):
+        if binding_semantic.get(key) != selected.get(key):
+            raise client.BrokerError()
+    for observed_key, policy_key in (
+            ("provider_binding_config_sha256", "binding_config_sha256"),
+            ("provider_mirror_config_sha256", "mirror_config_sha256")):
+        if observed[observed_key] != selected[policy_key]:
+            raise client.BrokerError()
+    try:
+        from tools import git_host_sync_provider_head as provider_head
+        binding = provider_head.readback.Binding(
+            connection_id=connection_id,
+            project_id=binding_semantic["project_id"],
+            provider=binding_semantic["provider"],
+            provider_instance=binding_semantic["provider_instance"],
+            external_repository_id=binding_semantic["external_repository_id"],
+            repository_path=binding_semantic["repository_path"],
+            token_file=Path("/dev/null"),
+            external_project_id=binding_semantic["external_project_id"],
+        )
+        provider_head._mirror_binding(
+            binding, (Path(before["mirror"]), mirror_semantic["provider"],
+                      mirror_semantic["remote"], mirror_semantic["ref"]),
+        )
+    except (ValueError, TypeError, KeyError, provider_head.readback.ReadbackError) as exc:
+        raise client.BrokerError() from exc
+    for key in ("provider_binding_config_sha256", "provider_binding_file_identity_sha256",
+                "provider_mirror_config_sha256", "provider_mirror_file_identity_sha256"):
+        if type(observed[key]) is not str or SHA256.fullmatch(observed[key]) is None:
+            raise client.BrokerError()
+    for observed_key, policy_key in (
+            ("provider_binding_metadata_sha256", "binding_metadata_sha256"),
+            ("provider_mirror_metadata_sha256", "mirror_metadata_sha256"),
+            ("provider_token_metadata_sha256", "token_metadata_sha256")):
+        if observed[observed_key] != selected[policy_key]:
+            raise client.BrokerError()
+    after = read("apply_preflight", preflight_args)
+    if after != before or apply_policy.load_policy() != active:
+        raise client.BrokerError()
+    data = {
+        "run_id": run_id, "connection_id": connection_id,
+        "repository_id": repository_id,
+        "observed_head_sha": observed["provider_head_sha"],
+        "provider_observed_at": observed["checked_at"],
+        "deployment_id": active.deployment_id, "generation": active.generation,
+        "policy_sha256": active.sha256, "provider_uid": active.provider_uid,
+        "audit_binding_config_sha256": audit["binding_config_sha256"],
+        "audit_binding_file_identity_sha256": audit["binding_file_identity_sha256"],
+        "audit_mirror_config_sha256": audit["mirror_config_sha256"],
+        "audit_mirror_file_identity_sha256": audit["mirror_file_identity_sha256"],
+    }
+    for key in ("provider_binding_config_sha256", "provider_binding_file_identity_sha256",
+                "provider_mirror_config_sha256", "provider_mirror_file_identity_sha256"):
+        data[key] = observed[key]
+    result = read("apply_internal", ["apply", _canonical_json(data).decode("ascii")])
+    if (result.get("run_id") != run_id or result.get("connection_id") != connection_id
+            or result.get("repository_id") != repository_id):
+        raise client.BrokerError()
+    return result
 
 
 def _state_call(role: str, request: dict[str, object]) -> dict[str, object]:
@@ -1269,6 +1585,9 @@ def dispatch(request: object, peer_uid: int, policy: client.Policy,
         if script == "audit_abort":
             return supervised_v2_abort(argv, timeout, output_limit, policy, journal,
                                        root_call=root_call, state_call=state_call,
+                                       check_source=check_source)
+        if script == "apply_commit":
+            return supervised_v2_apply(argv, policy, journal, root_call=root_call,
                                        check_source=check_source)
         return supervised_v2_read(script, argv, timeout, output_limit, policy, journal,
                                   root_call=root_call, check_source=check_source)

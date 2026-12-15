@@ -5,6 +5,7 @@
 require 'redmine/git_host/mirror_registry'
 require 'redmine/git_host/repository_lock'
 require 'redmine/git_host/db_identity'
+require 'redmine/git_host/push_head_apply_bridge'
 require 'time'
 
 module Redmine
@@ -33,6 +34,14 @@ module Redmine
           target(parse_id(connection_id), parse_id(repository_id), parse_id(delivery_id))
         in ['next', connection_id, repository_id]
           next_target(parse_id(connection_id), parse_id(repository_id))
+        in ['application_target', application_id]
+          PushHeadApplyBridge.target(parse_id(application_id))
+        in ['application_import', application_id, checkpoint]
+          PushHeadApplyBridge.import(parse_id(application_id), parse_checkpoint(checkpoint))
+        in ['application_fail', application_id, code]
+          PushHeadApplyBridge.fail_application(parse_id(application_id), code)
+        in ['application_receipt', run_id, connection_id, repository_id]
+          PushHeadApplyBridge.receipt(run_id, parse_id(connection_id), parse_id(repository_id))
         else
           raise ArgumentError, 'Invalid Git host sync command'
         end
