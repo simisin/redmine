@@ -87,10 +87,12 @@ verified absent before a passing run. The probe caps response bodies at
 Rails, Git and cleanup commands in owned process groups, and fully redacts and
 scans private captured logs before deletion.
 
-If cleanup cannot be verified within the budget, the probe fails with a fixed
-nonzero stage and writes a mode-0600 residual record under
+If any cleanup stage fails, including a log scan whose scratch files are later
+removed, the probe fails with a fixed nonzero stage and writes a mode-0600
+residual record under
 `/dev/shm/redmine-plugin-bridge-residual-*.json`. It never publishes logs or
-the residual record. To recover locally, verify the record's UID and scratch
+the residual record. The record states whether scratch and owned processes
+remain. To recover locally, verify the record's UID and scratch
 path prefix, verify and stop its listed owned process groups, retry removal of
 the recorded Git worktree (or prune a stale registration), then remove only the
 verified scratch root. Confirm no owned process, socket, database or worktree

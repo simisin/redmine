@@ -123,13 +123,16 @@ def _group_members(group: int) -> list[tuple[int, int]]:
             fields = (entry / "stat").read_text().rpartition(") ")[2].split()
             if len(fields) > 2 and int(fields[2]) == group and fields[0] not in {"Z", "X"}:
                 members.append((int(entry.name), entry.stat().st_uid))
-        except (FileNotFoundError, PermissionError, ValueError):
+        except (OSError, ValueError):
             continue
     return members
 
 
 def _group_alive(group: int) -> bool:
-    return bool(_group_members(group))
+    try:
+        return bool(_group_members(group))
+    except OSError:
+        return True
 
 
 def _signal_group(group: int, action: signal.Signals) -> None:
@@ -311,6 +314,7 @@ class Probe:
         self.residual_dir = Path("/dev/shm")
         self.residual_manifest: Path | None = None
         self.source_commit = "unverified"
+        self.cleanup_stage = "not-started"
 
     @property
     def scratch(self) -> Path:
@@ -508,12 +512,19 @@ class Probe:
             process = self._spawn(command, cwd=self.source)
             result = process.wait(timeout=_duration(self.deadline, limit, name))
         except (OSError, subprocess.TimeoutExpired, ProbeError):
-            if process is not None and _stop_owned_group(process, self.deadline):
-                self.active_groups.discard(process.pid)
+            if process is not None:
+                try:
+                    if _stop_owned_group(process, self.deadline):
+                        self.active_groups.discard(process.pid)
+                except (OSError, ProbeError):
+                    pass
             return False
         if _group_alive(process.pid):
-            if _stop_owned_group(process, self.deadline):
-                self.active_groups.discard(process.pid)
+            try:
+                if _stop_owned_group(process, self.deadline):
+                    self.active_groups.discard(process.pid)
+            except (OSError, ProbeError):
+                pass
             return False
         self.active_groups.discard(process.pid)
         return result == 0
@@ -531,15 +542,19 @@ class Probe:
         return target in listing.splitlines()
 
     def _write_residual(self, failures: list[str], registered: bool | None) -> None:
+        active = sorted(group for group in self.active_groups if _group_alive(group))
+        scratch_remaining = self.root is not None and self.root.exists()
         details = {
             "schema": "redmine-plugin-bridge-residual-v1",
             "source_commit": self.source_commit,
             "source": str(self.source),
             "scratch": str(self.root) if self.root is not None else None,
             "owner_uid": os.geteuid(),
-            "active_groups": sorted(group for group in self.active_groups
-                                    if _group_alive(group)),
+            "active_groups": active,
             "registered_worktree": registered,
+            "scratch_remaining": scratch_remaining,
+            "cleanup_verified_zero": (not scratch_remaining and registered is False
+                                      and not active),
             "failures": sorted(set(failures)),
         }
         path = self.residual_dir / (
@@ -551,6 +566,7 @@ class Probe:
 
     def cleanup(self) -> None:
         failures: list[str] = []
+        self.cleanup_stage = "process-stop"
         for group in tuple(self.active_groups):
             try:
                 _signal_group(group, signal.SIGTERM)
@@ -567,12 +583,13 @@ class Probe:
                     _signal_group(group, signal.SIGKILL)
                 except (OSError, ProbeError):
                     failures.append("process-kill")
+        self.cleanup_stage = "process-reap"
         reap_end = min(time.monotonic() + 3, self.deadline - 40)
         for process in self.processes:
             if process.poll() is None:
                 try:
                     process.wait(timeout=max(0.05, reap_end - time.monotonic()))
-                except subprocess.TimeoutExpired:
+                except (OSError, subprocess.TimeoutExpired):
                     failures.append("process-leftover")
         for group in tuple(self.active_groups):
             if _group_alive(group):
@@ -580,24 +597,28 @@ class Probe:
             else:
                 self.active_groups.discard(group)
         worker = str(self.source / "tools/plugin_contract_bridge_probe.py")
+        self.cleanup_stage = "mask"
         if self.root is not None and self.root.exists():
             if not self._cleanup_command(
                 "mask-worker", [sys.executable, worker, "--cleanup-worker", "mask",
                                 "--scratch", str(self.root)], limit=20,
             ):
                 failures.append("mask-worker")
+        self.cleanup_stage = "worktree-remove"
         if self.tree is not None and (self.worktree_added or self.tree.exists()):
             if not self._cleanup_command(
                 "worktree-remove", ["git", "worktree", "remove", "--force",
                                     str(self.tree)], limit=20,
             ):
                 failures.append("worktree-remove")
+        self.cleanup_stage = "scratch-remove"
         if self.root is not None and self.root.exists():
             if not self._cleanup_command(
                 "scratch-remove", [sys.executable, worker, "--cleanup-worker", "remove",
                                    "--scratch", str(self.root)], limit=15,
             ):
                 failures.append("scratch-remove")
+        self.cleanup_stage = "verify"
         registered = self._registered_worktree()
         if registered is not False:
             failures.append("worktree-registered")
@@ -610,7 +631,8 @@ class Probe:
                 self.active_groups.discard(group)
         if time.monotonic() > self.deadline:
             failures.append("cleanup-deadline")
-        if (self.root is not None and self.root.exists()) or registered is not False or self.active_groups:
+        if failures:
+            self.cleanup_stage = "manifest"
             try:
                 self._write_residual(failures, registered)
             except (OSError, ProbeError):
@@ -888,7 +910,24 @@ def main(argv: list[str] | None = None) -> int:
         if probe is not None:
             try:
                 probe.cleanup()
-            except (ProbeError, OSError, subprocess.SubprocessError):
+            except Exception as exc:
+                failed_stage = probe.cleanup_stage
+                try:
+                    probe.cleanup()
+                except Exception:
+                    pass
+                if probe.residual_manifest is None:
+                    try:
+                        registered = probe._registered_worktree()
+                    except Exception:
+                        registered = None
+                    try:
+                        probe._write_residual(
+                            ["cleanup-unexpected", "stage-" + failed_stage,
+                             "exception-" + type(exc).__name__], registered,
+                        )
+                    except Exception:
+                        pass
                 stage = "cleanup"
     print(f"plugin-bridge: {stage}", file=sys.stderr if stage != "passed" else sys.stdout)
     return 0 if stage == "passed" else 2

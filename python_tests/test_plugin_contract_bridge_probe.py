@@ -284,6 +284,51 @@ class ScratchControlsTest(unittest.TestCase):
                 child.stdout.close()
                 if root.exists():
                     shutil.rmtree(root)
+
+    def test_transient_process_scan_failure_still_cleans_and_records(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="redmine-plugin-bridge-"))
+        with tempfile.TemporaryDirectory() as manifest_dir:
+            probe = bridge.Probe(Path(__file__).resolve().parent.parent,
+                                 Path(__file__).resolve())
+            probe.root = root
+            probe.residual_dir = Path(manifest_dir)
+            probe.deadline = time.monotonic() + 10
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import signal,time;"
+                 "signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+                 "print('ready',flush=True);time.sleep(60)"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            original = bridge._group_members
+            first = True
+
+            def transient(group):
+                nonlocal first
+                if first:
+                    first = False
+                    raise OSError("injected process scan race")
+                return original(group)
+
+            try:
+                self.assertEqual(b"ready\n", child.stdout.readline())
+                probe.processes.append(child)
+                probe.active_groups.add(child.pid)
+                with mock.patch.object(bridge, "_group_members", side_effect=transient):
+                    with self.assertRaisesRegex(bridge.ProbeError, "cleanup"):
+                        probe.cleanup()
+                self.assertIsNotNone(child.poll())
+                self.assertFalse(root.exists())
+                record = json.loads(probe.residual_manifest.read_text())
+                self.assertIn("process-group", record["failures"])
+                self.assertTrue(record["cleanup_verified_zero"])
+            finally:
+                if child.poll() is None:
+                    os.killpg(child.pid, bridge.signal.SIGKILL)
+                    child.wait(timeout=5)
+                child.stdout.close()
+                if root.exists():
+                    shutil.rmtree(root)
     @staticmethod
     def _issue_status_database(path: Path) -> None:
         with closing(sqlite3.connect(path)) as database, database:
@@ -440,13 +485,25 @@ class ScratchControlsTest(unittest.TestCase):
         raw.write_bytes(b"synthetic")
         os.chmod(raw, 0o644)
         probe.logs.append(raw)
-        with self.assertRaisesRegex(bridge.ProbeError, "cleanup"):
-            probe.cleanup()
-        self.assertFalse(root.exists())
+        with tempfile.TemporaryDirectory() as manifest_dir:
+            probe.residual_dir = Path(manifest_dir)
+            with self.assertRaisesRegex(bridge.ProbeError, "cleanup"):
+                probe.cleanup()
+            self.assertFalse(root.exists())
+            self.assertIsNotNone(probe.residual_manifest)
+            self.assertTrue(bridge._mode_600(probe.residual_manifest))
+            record = json.loads(probe.residual_manifest.read_text())
+            self.assertIn("mask-worker", record["failures"])
+            self.assertTrue(record["cleanup_verified_zero"])
+            self.assertFalse(record["scratch_remaining"])
+            self.assertEqual([], record["active_groups"])
+            self.assertIs(record["registered_worktree"], False)
 
     def test_expired_total_deadline_still_kills_process_in_cleanup(self) -> None:
         probe = bridge.Probe(Path(__file__).resolve().parent.parent,
                              Path(__file__).resolve())
+        manifest_dir = tempfile.TemporaryDirectory()
+        probe.residual_dir = Path(manifest_dir.name)
         child = subprocess.Popen(
             [sys.executable, "-c", "import signal,time;"
              "signal.signal(signal.SIGTERM,signal.SIG_IGN);"
@@ -467,6 +524,7 @@ class ScratchControlsTest(unittest.TestCase):
                 os.killpg(child.pid, bridge.signal.SIGKILL)
                 child.wait(timeout=5)
             child.stdout.close()
+            manifest_dir.cleanup()
 
 
 if __name__ == "__main__":
