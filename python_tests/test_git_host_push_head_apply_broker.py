@@ -1,6 +1,9 @@
 """Stage C broker roles and fixed Ruby entrypoint are offline only."""
 
+import hashlib
 import json
+import os
+import select
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -8,6 +11,7 @@ from unittest.mock import patch
 from tools import git_host_rails_broker as broker
 from tools import git_host_rails_broker_client as client
 from tools import git_host_push_head_apply_policy as apply_policy
+from tools import git_host_rails_launcher as launcher
 from python_tests.test_git_host_push_head_apply_policy import RECORD
 
 
@@ -180,7 +184,7 @@ class ApplyBrokerTest(unittest.TestCase):
 
         def read(script, arguments, _timeout, _limit, _policy, _journal,
                  **kwargs):
-            calls.append((script, kwargs.get("expected_uid")))
+            calls.append((script, kwargs.get("expected_uid"), kwargs.get("expected_gid")))
             if script == "apply_receipt":
                 return {"status": "absent", "run_id": RUN}
             if script == "apply_preflight":
@@ -204,9 +208,111 @@ class ApplyBrokerTest(unittest.TestCase):
              patch.object(broker.pwd, "getpwuid", return_value=SimpleNamespace(pw_gid=2001)):
             result = broker.supervised_v2_apply(args, self.policy, object(), check_source=False)
         self.assertEqual(result["status"], "pending")
-        self.assertEqual(calls, [("apply_receipt", None), ("apply_preflight", None),
-                                 ("apply_observe", 2001), ("apply_preflight", None),
-                                 ("apply_internal", None)])
+        self.assertEqual(calls, [("apply_receipt", None, None), ("apply_preflight", None, None),
+                                 ("apply_observe", 2001, 2001),
+                                 ("apply_preflight", None, None),
+                                 ("apply_internal", None, None)])
+
+    def test_late_nss_change_cannot_change_vetted_observation_gid(self):
+        active, before, observed = self.broker_fixture()
+        args = ["apply", RUN, "3", "4", "/provider/binding.json", "/provider/mirror.json"]
+        for later in (KeyError("missing"), SimpleNamespace(pw_gid=3001)):
+            with self.subTest(later=later):
+                calls = []
+
+                def read(script, _args, *_rest, **kwargs):
+                    calls.append((script, kwargs.get("expected_gid")))
+                    if script == "apply_receipt":
+                        return {"status": "absent", "run_id": RUN}
+                    if script == "apply_preflight":
+                        return before
+                    if script == "apply_observe":
+                        return observed
+                    if script == "apply_internal":
+                        return {"status": "pending", "run_id": RUN,
+                                "connection_id": 3, "repository_id": 4}
+                    self.fail(script)
+
+                with patch.object(broker, "supervised_v2_read", side_effect=read), \
+                     patch.object(apply_policy, "load_policy", return_value=active), \
+                     patch.object(broker.pwd, "getpwuid",
+                                  side_effect=[SimpleNamespace(pw_gid=2001), later]) as nss:
+                    self.assertEqual(broker.supervised_v2_apply(
+                        args, self.policy, object(), check_source=False)["status"], "pending")
+                self.assertEqual(nss.call_count, 1)
+                self.assertIn(("apply_observe", 2001), calls)
+
+    def test_observation_attestation_uses_exact_vetted_gid_without_nss(self):
+        request = launcher.LaunchRequest("apply_observe", ("synthetic",), 10, 8192,
+                                         RUN, "a" * 64, "b" * 32, RUN)
+        boot_id = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+        instance = "c2d12996-6ce5-4f14-998a-17430af1bc51"
+        body = {"state": "reaped", "run_id": RUN, "fingerprint": request.fingerprint,
+                "nonce": request.nonce, "broker_instance": request.broker_instance,
+                "launcher_instance": instance, "boot_id": boot_id,
+                "child_pid": 44, "pidfd_inode": 123,
+                "cgroup_path": str(launcher.CGROUP_ROOT / f"{RUN}-{request.nonce}"),
+                "exit_code": 0, "cgroup_dev": 17, "cgroup_inode": 23,
+                "output_sha256": "c" * 64, "target_uid": 2001, "target_gid": 2001}
+        def record(value):
+            return {**value, "record_sha256": hashlib.sha256(
+                broker._canonical_json(value)).hexdigest()}
+        poller = type("Poller", (), {"register": lambda self, _fd, _events: None,
+                                      "poll": lambda self, _timeout: [(43, select.POLLIN)]})()
+        with patch.object(broker.os, "fstat", return_value=SimpleNamespace(st_ino=123)), \
+             patch.object(broker.os, "readlink", return_value="anon_inode:[pidfd]"), \
+             patch.object(broker.select, "poll", return_value=poller), \
+             patch.object(broker.pwd, "getpwuid", side_effect=KeyError("missing")) as nss:
+            self.assertEqual(broker.verify_launcher_attestation(
+                record(body), request, 43, boot_id, 2001, 2001), instance)
+            with self.assertRaises(client.BrokerError):
+                broker.verify_launcher_attestation(record(dict(body, target_gid=3001)),
+                                                   request, 43, boot_id, 2001, 2001)
+            self.assertEqual(nss.call_count, 0)
+
+    def test_verified_observation_proof_retires_once_and_next_request_survives(self):
+        policy = client.Policy(1000, os.geteuid(), 1002, 2, 1003, 1004)
+        instance = "c2d12996-6ce5-4f14-998a-17430af1bc51"
+        journal = SimpleNamespace(instance=RUN, boot_id="f47ac10b-58cc-4372-a567-0e02b2c3d479")
+        operations = []
+        exit_codes = [1, 0]
+
+        def root_call(value, _policy):
+            operations.append(value["operation"])
+            if value["operation"] == "identity":
+                return {"ok": True, "broker_instance": RUN,
+                        "launcher_instance": instance, "boot_id": journal.boot_id}, None
+            if value["operation"] == "retire":
+                return {"ok": True, "retired": True}, None
+            read_fd, write_fd = os.pipe()
+            os.close(write_fd)
+            return {"ok": True, "result": {"status": "ready"},
+                    "attestation": {"exit_code": exit_codes.pop(0)}}, read_fd
+
+        with patch.object(broker, "valid_argv", return_value=True), \
+             patch.object(broker, "verify_launcher_attestation", return_value=instance) as verify:
+            with self.assertRaises(client.BrokerError):
+                broker.supervised_v2_read("apply_observe", ["synthetic"], 10, 8192,
+                                          policy, journal, root_call=root_call,
+                                          check_source=False, expected_uid=2001,
+                                          expected_gid=2001)
+            self.assertEqual(broker.supervised_v2_read(
+                "apply_observe", ["synthetic"], 10, 8192, policy, journal,
+                root_call=root_call, check_source=False,
+                expected_uid=2001, expected_gid=2001), {"status": "ready"})
+            self.assertEqual(verify.call_count, 2)
+            self.assertEqual(verify.call_args.args[-2:], (2001, 2001))
+            self.assertEqual(verify.call_args.kwargs, {})
+            self.assertEqual(operations, ["identity", "launch", "retire"] * 2)
+            operations.clear()
+            exit_codes.append(0)
+            verify.side_effect = client.BrokerError()
+            with self.assertRaises(client.BrokerError):
+                broker.supervised_v2_read("apply_observe", ["synthetic"], 10, 8192,
+                                          policy, journal, root_call=root_call,
+                                          check_source=False, expected_uid=2001,
+                                          expected_gid=2001)
+        self.assertEqual(operations, ["identity", "launch"])
 
     def test_supervised_apply_refuses_without_root_policy_before_observation(self):
         calls = []

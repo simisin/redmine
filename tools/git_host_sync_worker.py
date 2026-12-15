@@ -39,7 +39,7 @@ FAIL_CODES = frozenset({
     "mirror_unavailable", "ref_missing", "commit_missing", "not_ancestor",
     "git_failed", "bridge_failed", "import_failed", "timeout",
     "capacity_exceeded", "sha_missing", "head_mismatch", "mirror_scope",
-    "policy_changed",
+    "policy_changed", "preimport_retryable",
 })
 STATUSES = frozenset({"completed", "pending", "failed", "skipped"})
 PROVIDERS = frozenset({"github", "gitlab", "bitbucket", "azure_devops"})
@@ -463,10 +463,15 @@ class Bridge:
             if payload != {"status": "empty"}:
                 _validate_next_target(payload, args[0], args[1])
         elif command == "application_target":
+            if (type(payload.get("application_id")) is int
+                    and payload == {"status": "blocked", "application_id": args[0]}):
+                return payload
             if (set(payload) != {"status", "application_id", "connection_id", "repository_id",
                                  "ref", "checkpoint_sha", "observed_head_sha", "target_digest",
                                  "policy_deployment_id", "policy_generation", "policy_sha256"}
-                    or payload["status"] != "ready" or payload["application_id"] != args[0]
+                    or payload["status"] != "ready"
+                    or type(payload["application_id"]) is not int
+                    or payload["application_id"] != args[0]
                     or any(type(payload[key]) is not int or not 0 < payload[key] <= MAX_ID
                            for key in ("connection_id", "repository_id"))
                     or not isinstance(payload["ref"], str) or not REF.fullmatch(payload["ref"])
@@ -483,6 +488,14 @@ class Bridge:
         elif command == "application_receipt":
             if (payload.get("run_id") != args[0] or payload.get("status") not in
                     {"absent", "pending", "completed", "blocked", "failed"}):
+                raise SyncError("bridge_failed")
+        elif command in {"application_import", "application_fail"}:
+            allowed = ({"pending", "blocked", "failed", "completed"}
+                       if command == "application_fail" else {"pending", "completed"})
+            if (set(payload) != {"status", "application_id"}
+                    or type(payload["application_id"]) is not int
+                    or payload["application_id"] != args[0]
+                    or payload["status"] not in allowed):
                 raise SyncError("bridge_failed")
         elif payload.get("status") not in STATUSES:
             raise SyncError("bridge_failed")
@@ -890,18 +903,44 @@ class Worker:
         from tools import git_host_push_head_apply_policy as apply_policy
 
         _positive_id(application_id)
+        def exact_result(value: object, status: str) -> bool:
+            return (type(value) is dict and type(value.get("application_id")) is int
+                    and value == {"status": status, "application_id": application_id})
+
+        def summary() -> dict[str, int]:
+            return {"completed": self.completed, "retrying": self.retrying,
+                    "failed": self.failed, "reconciled": 0, "errors": self.errors}
+
         try:
-            policy = apply_policy.load_policy()
-        except apply_policy.ApplyPolicyError as exc:
-            raise SyncError("policy_unavailable") from exc
-        target = self.bridge.call("application_target", application_id)
-        if (target["connection_id"] not in policy.connection_ids
-                or target["policy_deployment_id"] != policy.deployment_id
-                or target["policy_generation"] != policy.generation
-                or target["policy_sha256"] != policy.sha256):
-            raise SyncError("policy_changed")
-        repository_id = _positive_id(target["repository_id"])
-        mirror = self._mirror(repository_id)
+            try:
+                policy = apply_policy.load_policy()
+            except apply_policy.ApplyPolicyError as exc:
+                raise SyncError("policy_unavailable") from exc
+            target = self.bridge.call("application_target", application_id)
+            if exact_result(target, "blocked"):
+                self.failed += 1
+                return summary()
+            if (target["connection_id"] not in policy.connection_ids
+                    or target["policy_deployment_id"] != policy.deployment_id
+                    or target["policy_generation"] != policy.generation
+                    or target["policy_sha256"] != policy.sha256):
+                raise SyncError("policy_changed")
+            repository_id = _positive_id(target["repository_id"])
+            mirror = self._mirror(repository_id)
+        except SyncError as exc:
+            code = "policy_changed" if exc.code == "policy_changed" else "preimport_retryable"
+            try:
+                outcome = self.bridge.call("application_fail", application_id, code)
+            except SyncError:
+                self.errors += 1
+                return summary()
+            if exact_result(outcome, "pending") and code == "preimport_retryable":
+                self.retrying += 1
+            elif exact_result(outcome, "blocked"):
+                self.failed += 1
+            else:
+                self.errors += 1
+            return summary()
         try:
             with mirror_import_lock(mirror):
                 self.git.check_capacity(mirror)
@@ -915,7 +954,7 @@ class Worker:
                     raise SyncError("policy_changed")
                 result = self.bridge.call("application_import", application_id,
                                           target["checkpoint_sha"])
-            if result != {"status": "completed", "application_id": application_id}:
+            if not exact_result(result, "completed"):
                 raise SyncError("sha_missing")
             self.completed += 1
         except SyncError as exc:
@@ -927,8 +966,7 @@ class Worker:
                 self.failed += 1
             else:
                 self.errors += 1
-        return {"completed": self.completed, "retrying": self.retrying,
-                "failed": self.failed, "reconciled": 0, "errors": self.errors}
+        return summary()
 
 
 def _cli_id(value: str) -> int:

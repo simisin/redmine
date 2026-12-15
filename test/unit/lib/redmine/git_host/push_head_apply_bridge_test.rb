@@ -80,6 +80,80 @@ class Redmine::GitHost::PushHeadApplyBridgeTest < ActiveSupport::TestCase
      'provider_observed_at' => observed_at.utc.iso8601}.merge(provenance(audit))
   end
 
+  def pending_application
+    observed_at = Time.current.change(usec: 0)
+    data = intent_data(@audit, observed_at)
+    intent = @bridge.intent_digest(@audit, data)
+    fingerprint = @bridge.digest('observation', [intent, @audit.provider_head_sha,
+                                                 observed_at.utc.iso8601(6)])
+    GitHostPushHeadApplication.create!(
+      run_id: @run_id, git_host_connection: @connection, repository: @repository,
+      ref: @audit.ref, checkpoint_sha: @audit.checkpoint_sha,
+      observed_head_sha: @audit.provider_head_sha,
+      provider_observed_at: observed_at, recorded_at: Time.current,
+      policy_deployment_id: @deployment_id, policy_generation: 7,
+      policy_sha256: '3' * 64, provider_uid: 2001,
+      binding_digest: @audit.binding_digest,
+      **provenance(@audit).transform_keys(&:to_sym),
+      intent_digest: intent, observation_fingerprint: fingerprint,
+      target_digest: '5' * 64, status: 'pending', attempt_count: 0
+    )
+  end
+
+  def test_target_proven_policy_drift_blocks_exact_row_before_import
+    row = pending_application
+    GitHostPushHeadApplyPolicy.create!(git_host_connection: @connection,
+                                       deployment_id: @deployment_id, generation: 7,
+                                       policy_sha256: '3' * 64, enabled: true)
+    @bridge.stubs(:root_policy).returns(
+      deployment_id: @deployment_id, generation: 7, provider_uid: 2001,
+      connection_ids: [@connection.id], sha256: '4' * 64
+    )
+    Repository::Git.any_instance.expects(:fetch_changesets).never
+    assert_equal({status: 'blocked', application_id: row.id}, @bridge.target(row.id))
+    assert_equal ['blocked', 'policy_changed', 1],
+                 row.reload.attributes.values_at('status', 'last_error_code', 'attempt_count')
+    assert_equal @audit.checkpoint_sha, row.checkpoint_sha
+  end
+
+  def test_unavailable_policy_keeps_pending_then_retryable_failure_caps_at_blocked
+    row = pending_application
+    @bridge.stubs(:root_policy).raises(@bridge::Refused)
+    assert_raises(@bridge::Refused) { @bridge.target(row.id) }
+    assert_equal 'pending', row.reload.status
+    2.times do |index|
+      assert_equal({status: 'pending', application_id: row.id},
+                   @bridge.fail_application(row.id, 'preimport_retryable'))
+      assert_equal index + 1, row.reload.attempt_count
+    end
+    assert_equal({status: 'blocked', application_id: row.id},
+                 @bridge.fail_application(row.id, 'preimport_retryable'))
+    assert_equal ['blocked', 'preimport_retryable', 3],
+                 row.reload.attributes.values_at('status', 'last_error_code', 'attempt_count')
+    assert_equal({status: 'blocked', application_id: row.id},
+                 @bridge.fail_application(row.id, 'preimport_retryable'))
+    assert_equal 3, row.reload.attempt_count
+    assert_not GitHostPushHeadApplication.where(git_host_connection_id: @connection.id,
+                                                status: %w[pending failed]).exists?
+  end
+
+  def test_target_proven_binding_drift_blocks_before_mirror_or_import
+    row = pending_application
+    GitHostPushHeadApplyPolicy.create!(git_host_connection: @connection,
+                                       deployment_id: @deployment_id, generation: 7,
+                                       policy_sha256: '3' * 64, enabled: true)
+    @bridge.stubs(:root_policy).returns(
+      deployment_id: @deployment_id, generation: 7, provider_uid: 2001,
+      connection_ids: [@connection.id], sha256: '3' * 64
+    )
+    @bridge.stubs(:current_binding?).returns(false)
+    Redmine::GitHost::MirrorRegistry.expects(:new).never
+    Repository::Git.any_instance.expects(:fetch_changesets).never
+    assert_equal({status: 'blocked', application_id: row.id}, @bridge.target(row.id))
+    assert_equal ['blocked', 'preimport_drift', 1],
+                 row.reload.attributes.values_at('status', 'last_error_code', 'attempt_count')
+  end
+
   def test_local_mirror_head_and_ancestry_reject_advanced_ref
     Dir.mktmpdir('stagec-local-git-') do |mirror|
       git = lambda do |*args, input: ''|
@@ -218,7 +292,27 @@ class Redmine::GitHost::PushHeadApplyBridgeTest < ActiveSupport::TestCase
     assert_equal checkpoint, repository.reload.git_host_checkpoint_sha
 
     winner = GitHostPushHeadApplication.find(first[:application_id])
-    winner.update!(status: 'completed')
+    2.times do
+      assert_equal 'pending', @bridge.fail_application(winner.id, 'preimport_retryable')[:status]
+    end
+    assert_equal 'blocked', @bridge.fail_application(winner.id, 'preimport_retryable')[:status]
+    assert_equal 'blocked', winner.reload.status
+    Redmine::GitHost::DbIdentity.stubs(:sha256).returns(audit.binding_digest)
+    assert_equal 'ready', @bridge.preflight(competing_audit.run_id, connection.id, repository.id)[:status]
+    assert_raises(@bridge::Refused) do
+      @bridge.apply(data.merge('run_id' => competing_audit.run_id))
+    end
+
+    different_audit = audit.dup
+    different_audit.run_id = SecureRandom.uuid
+    different_audit.provider_head_sha = '4' * 40
+    different_audit.save!
+    different_data = data.merge('run_id' => different_audit.run_id,
+                                'observed_head_sha' => different_audit.provider_head_sha)
+    second = @bridge.apply(different_data)
+    assert_equal 'pending', second[:status]
+    GitHostPushHeadApplication.find(second[:application_id]).update!(status: 'completed')
+
     locked = mock('application lock lookup')
     locked.stubs(:find_by).returns(nil)
     GitHostPushHeadApplication.stubs(:lock).returns(locked)

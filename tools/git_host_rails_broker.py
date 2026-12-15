@@ -434,7 +434,8 @@ def _uuid4(value: object) -> bool:
 
 def verify_launcher_attestation(record: object, request: launcher.LaunchRequest,
                                 pidfd: int, boot_id: str,
-                                expected_uid: int | None = None) -> str:
+                                expected_uid: int | None = None,
+                                expected_gid: int | None = None) -> str:
     """Check the root launcher identity and a live duplicate of its reaped pidfd."""
     keys = {
         "state", "run_id", "fingerprint", "nonce", "broker_instance", "launcher_instance",
@@ -466,10 +467,12 @@ def verify_launcher_attestation(record: object, request: launcher.LaunchRequest,
             or record["record_sha256"] != hashlib.sha256(_canonical_json(body)).hexdigest()):
         raise client.BrokerError()
     if request.script == "apply_observe":
-        if (expected_uid is None or type(record["target_uid"]) is not int
+        if (type(expected_uid) is not int or type(expected_gid) is not int
+                or not 0 < expected_gid < 2**31
+                or type(record["target_uid"]) is not int
                 or record["target_uid"] != expected_uid
                 or type(record["target_gid"]) is not int
-                or record["target_gid"] != pwd.getpwuid(expected_uid).pw_gid):
+                or record["target_gid"] != expected_gid):
             raise client.BrokerError()
     try:
         if (os.fstat(pidfd).st_ino != record["pidfd_inode"]
@@ -889,7 +892,8 @@ def supervised_v2_read(script: str, argv: list[str], timeout: float, output_limi
                        root_call: Callable[[dict[str, object], client.Policy],
                                            tuple[dict[str, object], int | None]] = call_launcher,
                        check_source: bool = True,
-                       expected_uid: int | None = None) -> dict[str, object]:
+                       expected_uid: int | None = None,
+                       expected_gid: int | None = None) -> dict[str, object]:
     """Run nonfinal bridge operations only through the distinct-UID root launcher."""
     if (policy.version != 2 or os.geteuid() != policy.broker_uid
             or script not in SCRIPTS or script in {"audit_final", "audit_abort"}
@@ -926,7 +930,8 @@ def supervised_v2_read(script: str, argv: list[str], timeout: float, output_limi
                 or not isinstance(result, dict)
                 or verify_launcher_attestation(attestation, request, pidfd,
                                                journal.boot_id,
-                                               expected_uid or policy.rails_uid) != identity["launcher_instance"]):
+                                               expected_uid or policy.rails_uid,
+                                               expected_gid) != identity["launcher_instance"]):
             raise client.BrokerError()
         retired, other_fd = root_call({
             "operation": "retire", "run_id": request.run_id,
@@ -957,13 +962,15 @@ def supervised_v2_apply(argv: list[str], policy: client.Policy,
     deadline = time.monotonic() + 58
 
     def read(script: str, arguments: list[str], limit: int = 8192,
-             expected_uid: int | None = None) -> dict[str, object]:
+             expected_uid: int | None = None,
+             expected_gid: int | None = None) -> dict[str, object]:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise client.BrokerError("timeout")
         return supervised_v2_read(
             script, arguments, min(remaining, 50), limit, policy, journal,
-            root_call=root_call, check_source=check_source, expected_uid=expected_uid,
+            root_call=root_call, check_source=check_source,
+            expected_uid=expected_uid, expected_gid=expected_gid,
         )
 
     receipt_args = ["receipt", run_id, raw_connection_id, raw_repository_id]
@@ -1048,7 +1055,8 @@ def supervised_v2_apply(argv: list[str], policy: client.Policy,
         "--preflight-sha256", hashlib.sha256(snapshot.encode("ascii")).hexdigest(),
         "--provider-uid", str(active.provider_uid),
     ]
-    observed = read("apply_observe", observe_args, expected_uid=active.provider_uid)
+    observed = read("apply_observe", observe_args, expected_uid=active.provider_uid,
+                    expected_gid=provider_gid)
     if (set(observed) != {"connection_id", "repository_id", "provider", "ref",
                           "provider_head_sha", "checked_at", "source", "authoritative",
                           "persisted", "binding_semantic", "mirror_semantic",

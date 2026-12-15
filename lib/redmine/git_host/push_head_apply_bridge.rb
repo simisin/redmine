@@ -44,7 +44,8 @@ module Redmine
                       provider_uid].concat(PROVENANCE_KEYS).freeze
       ERROR_CODES = %w[mirror_unavailable ref_missing commit_missing not_ancestor
                        git_failed bridge_failed import_failed timeout capacity_exceeded
-                       sha_missing head_mismatch mirror_scope policy_changed].freeze
+                       sha_missing head_mismatch mirror_scope policy_changed
+                       preimport_drift preimport_retryable].freeze
 
       module_function
 
@@ -457,15 +458,27 @@ module Redmine
         RepositoryLock.with_lock(row.repository_id, wait_timeout: 5) do
           Repository.transaction do
             row.reload.lock!
-            raise Refused unless row.status == 'pending' && active_policy?(row)
+            raise Refused unless row.status == 'pending'
+
+            operator = root_policy
+            rails_policy = GitHostPushHeadApplyPolicy.find_by(git_host_connection_id: row.git_host_connection_id)
+            policy_matches = rails_policy&.enabled? &&
+                             operator[:connection_ids].include?(row.git_host_connection_id) &&
+                             operator[:deployment_id] == row.policy_deployment_id &&
+                             operator[:generation] == row.policy_generation &&
+                             operator[:sha256] == row.policy_sha256 &&
+                             rails_policy.deployment_id == row.policy_deployment_id &&
+                             rails_policy.generation == row.policy_generation &&
+                             rails_policy.policy_sha256 == row.policy_sha256
+            next block_application_target!(row, 'policy_changed') unless policy_matches
 
             repository = Repository.lock.find_by(id: row.repository_id)
             connection = GitHostConnection.lock.find_by(id: row.git_host_connection_id)
-            raise Refused unless current_binding?(row, repository, connection) &&
-                                 repository.git_host_checkpoint_ref == row.ref &&
-                                 repository.git_host_checkpoint_sha == row.checkpoint_sha &&
-                                 !GitHostDelivery.where(git_host_connection_id: connection.id,
-                                                        sync_status: %w[pending failed]).exists?
+            next block_application_target!(row, 'preimport_drift') unless current_binding?(row, repository, connection) &&
+                                                                       repository.git_host_checkpoint_ref == row.ref &&
+                                                                       repository.git_host_checkpoint_sha == row.checkpoint_sha
+            raise Refused if GitHostDelivery.where(git_host_connection_id: connection.id,
+                                                   sync_status: %w[pending failed]).exists?
 
             verify_local_mirror!(MirrorRegistry.new.validate_repository!(repository), row)
             {status: 'ready', application_id: row.id, connection_id: connection.id,
@@ -475,6 +488,12 @@ module Redmine
              policy_generation: row.policy_generation, policy_sha256: row.policy_sha256}
           end
         end
+      end
+
+      def block_application_target!(row, code)
+        attempts = [row.attempt_count + 1, GitHostPushHeadApplication::MAX_ATTEMPTS].min
+        row.update!(attempt_count: attempts, last_error_code: code, status: 'blocked')
+        {status: 'blocked', application_id: row.id}
       end
 
       def active_policy?(row)
@@ -625,7 +644,8 @@ module Redmine
           row.with_lock do
             if row.status == 'pending'
               attempts = [row.attempt_count + 1, GitHostPushHeadApplication::MAX_ATTEMPTS].min
-              status = if code == 'policy_changed'
+              status = if %w[policy_changed preimport_drift].include?(code) ||
+                          (code == 'preimport_retryable' && attempts == GitHostPushHeadApplication::MAX_ATTEMPTS)
                          'blocked'
                        elsif attempts == GitHostPushHeadApplication::MAX_ATTEMPTS
                          'failed'
