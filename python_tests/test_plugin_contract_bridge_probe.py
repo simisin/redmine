@@ -167,6 +167,33 @@ class OwnerControlsTest(unittest.TestCase):
 
 
 class ScratchControlsTest(unittest.TestCase):
+    def test_prepare_pins_and_verifies_the_captured_source_commit(self) -> None:
+        class StopAfterCheckout(Exception):
+            pass
+
+        commit = b"a" * 40
+        for checked_out in (commit, b"b" * 40):
+            with self.subTest(checked_out=checked_out == commit):
+                probe = bridge.Probe(Path(__file__).resolve().parent.parent,
+                                     Path(__file__).resolve())
+                try:
+                    with mock.patch.object(probe, "_capture",
+                                           side_effect=[commit, checked_out]) as capture, \
+                         mock.patch.object(probe, "_run") as run, \
+                         mock.patch.object(bridge.shutil, "copyfile",
+                                           side_effect=StopAfterCheckout):
+                        expected = (StopAfterCheckout if checked_out == commit
+                                    else bridge.ProbeError)
+                        with self.assertRaises(expected):
+                            probe.prepare()
+                    self.assertEqual(commit.decode(), run.call_args.args[1][-1])
+                    self.assertEqual(probe.worktree, capture.call_args.kwargs["cwd"])
+                    self.assertEqual(2, capture.call_count)
+                    self.assertTrue(probe.worktree_added)
+                finally:
+                    if probe.root is not None:
+                        shutil.rmtree(probe.root)
+
     def test_synchronous_timeout_kills_descendant_group(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             probe = bridge.Probe(Path(__file__).resolve().parent.parent,

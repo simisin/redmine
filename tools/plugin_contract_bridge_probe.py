@@ -373,8 +373,8 @@ class Probe:
         require(result == 0, name)
 
     def _capture(self, name: str, command: list[str], *, deadline: float,
-                 limit: int = 1024 * 1024) -> bytes:
-        process = self._spawn(command, cwd=self.source, capture=True)
+                 limit: int = 1024 * 1024, cwd: Path | None = None) -> bytes:
+        process = self._spawn(command, cwd=cwd or self.source, capture=True)
         try:
             output, _ = process.communicate(timeout=_duration(deadline, 10, name))
         except subprocess.TimeoutExpired as exc:
@@ -415,8 +415,13 @@ class Probe:
         self.source_commit = commit.decode("ascii")
         self.tree = self.root / "source"
         self._run("worktree-add", ["git", "worktree", "add", "--detach",
-                                   str(self.tree), "HEAD"], cwd=self.source, timeout=30)
+                                   str(self.tree), self.source_commit],
+                  cwd=self.source, timeout=30)
         self.worktree_added = True
+        checked_out = self._capture("worktree-commit", ["git", "rev-parse", "HEAD"],
+                                    deadline=self.run_deadline, limit=64,
+                                    cwd=self.worktree).strip()
+        require(checked_out == commit, "worktree-commit-drift")
         shutil.copyfile(self.lock_file, self.tree / "Gemfile.lock")
         os.chmod(self.tree / "Gemfile.lock", 0o600)
         database = self.tree / "db/bridge-setup.sqlite3"
