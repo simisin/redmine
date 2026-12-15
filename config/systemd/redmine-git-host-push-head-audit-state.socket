@@ -1,0 +1,16 @@
+[Unit]
+Description=Redmine Git host push-head audit state sockets
+After=systemd-tmpfiles-setup.service
+Requires=systemd-tmpfiles-setup.service
+
+[Socket]
+# The state service binds fd 3, 4 and 5 to these roles in this order.
+ListenStream=/run/redmine-git-host-push-head-audit/worker.sock
+ListenStream=/run/redmine-git-host-push-head-audit/broker-status.sock
+ListenStream=/run/redmine-git-host-push-head-audit/admin.sock
+SocketUser=root
+SocketGroup=redmine-git-ipc
+SocketMode=0660
+DirectoryMode=0750
+Accept=no
+RemoveOnStop=yes

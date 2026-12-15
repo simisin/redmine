@@ -1,0 +1,30 @@
+[Unit]
+Description=Redmine Git host push-head audit state
+Requires=redmine-git-host-push-head-audit-state.socket
+After=redmine-git-host-push-head-audit-state.socket
+
+[Service]
+Type=exec
+User=redmine-git-resolver
+Group=redmine-git-resolver
+SupplementaryGroups=redmine-git-ipc
+WorkingDirectory=/opt/redmine
+ExecStart=/usr/bin/python3.12 -I -S /opt/redmine/tools/git_host_push_head_audit_state.py
+Environment=LANG=C.UTF-8
+SetLoginEnvironment=no
+UnsetEnvironment=USER LOGNAME HOME SHELL LISTEN_FDNAMES MEMORY_PRESSURE_WATCH MEMORY_PRESSURE_WRITE
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=full
+ProtectHome=yes
+InaccessiblePaths=-/private
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+LockPersonality=yes

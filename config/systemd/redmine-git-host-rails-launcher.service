@@ -1,0 +1,31 @@
+[Unit]
+Description=Redmine Git host root launcher
+Requires=redmine-git-host-rails-launcher.socket
+After=redmine-git-host-rails-launcher.socket
+
+[Service]
+Type=exec
+User=root
+Group=root
+WorkingDirectory=/opt/redmine
+ExecStartPre=+/usr/bin/install -d -o root -g root -m 0700 /sys/fs/cgroup/redmine-git-host-rails-launcher
+ExecStart=/usr/bin/python3.12 -I -S /opt/redmine/tools/git_host_rails_launcher.py
+Environment=LANG=C.UTF-8
+SetLoginEnvironment=no
+UnsetEnvironment=USER LOGNAME HOME SHELL LISTEN_FDNAMES MEMORY_PRESSURE_WATCH MEMORY_PRESSURE_WRITE
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL
+AmbientCapabilities=CAP_SETUID
+ProtectSystem=full
+ProtectHome=yes
+InaccessiblePaths=-/private
+ProtectControlGroups=no
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+LockPersonality=yes

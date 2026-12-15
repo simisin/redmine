@@ -4,11 +4,13 @@
 
 from __future__ import annotations
 
+import array
 import json
 import os
 import socket
 import stat
 import struct
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +19,12 @@ POLICY_PATH = Path("/etc/redmine/git-host-rails-broker/policy.json")
 SOCKET_PATH = Path("/run/redmine-git-host-rails-broker/bridge.sock")
 MAX_REQUEST = 32 * 1024
 MAX_RESPONSE = 128 * 1024
+V1_FETCH_SCRIPTS = frozenset({
+    "readback", "known_audit", "snapshot", "discovery_snapshot", "refresh",
+    "discovered_state",
+})
+V2_FETCH_SCRIPTS = V1_FETCH_SCRIPTS | frozenset({"audit_reserve", "audit_final"})
+V2_RESOLVER_SCRIPTS = frozenset({"audit_receipt", "audit_abort"})
 
 
 class BrokerError(Exception):
@@ -30,6 +38,9 @@ class Policy:
     fetch_uid: int
     broker_uid: int
     ipc_gid: int
+    version: int = 1
+    rails_uid: int | None = None
+    resolver_uid: int | None = None
 
 
 def _check_source() -> None:
@@ -55,6 +66,25 @@ def _pairs(values: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
+def _parse_policy(data: object) -> Policy:
+    if not isinstance(data, dict) or type(data.get("version")) is not int:
+        raise BrokerError()
+    version = data["version"]
+    expected = ({"version", "fetch_uid", "broker_uid", "ipc_gid"} if version == 1 else
+                {"version", "fetch_uid", "broker_uid", "rails_uid", "resolver_uid", "ipc_gid"}
+                if version == 2 else set())
+    if not expected or set(data) != expected:
+        raise BrokerError()
+    ids = tuple(data[key] for key in ("fetch_uid", "broker_uid", "rails_uid", "resolver_uid")
+                if key in data)
+    group = data["ipc_gid"]
+    if (any(type(value) is not int or not 0 < value < 2**31 for value in (*ids, group))
+            or len(set(ids)) != len(ids)):
+        raise BrokerError()
+    return Policy(data["fetch_uid"], data["broker_uid"], group, version,
+                  data.get("rails_uid"), data.get("resolver_uid"))
+
+
 def load_policy(path: Path = POLICY_PATH) -> Policy:
     """Read a root-pinned, public policy without trusting a writable path."""
     try:
@@ -74,14 +104,8 @@ def load_policy(path: Path = POLICY_PATH) -> Policy:
         finally:
             os.close(fd)
         data = json.loads(raw.decode("ascii"), object_pairs_hook=_pairs)
-        if (not isinstance(data, dict) or set(data) != {"version", "fetch_uid", "broker_uid", "ipc_gid"}
-                or type(data["version"]) is not int or data["version"] != 1):
-            raise BrokerError()
-        ids = (data["fetch_uid"], data["broker_uid"], data["ipc_gid"])
-        if any(type(value) is not int or not 0 < value < 2**31 for value in ids) or ids[0] == ids[1]:
-            raise BrokerError()
-        return Policy(*ids)
-    except (OSError, ValueError, UnicodeError, TypeError, RecursionError) as exc:
+        return _parse_policy(data)
+    except (OSError, ValueError, UnicodeError, TypeError, KeyError, RecursionError) as exc:
         raise BrokerError() from exc
 
 
@@ -107,13 +131,27 @@ def _recv_line(connection: socket.socket, limit: int, *, expected_uid: int | Non
         if expected_uid is None:
             chunk = connection.recv(min(4096, limit + 1 - len(data)))
         else:
-            chunk, controls, _flags, _address = connection.recvmsg(
-                min(4096, limit + 1 - len(data)), socket.CMSG_SPACE(12)
+            chunk, controls, flags, _address = connection.recvmsg(
+                min(4096, limit + 1 - len(data)),
+                socket.CMSG_SPACE(12) + socket.CMSG_SPACE(4 * 16),
+                socket.MSG_CMSG_CLOEXEC,
             )
-            identities = [struct.unpack("3i", value) for level, kind, value in controls
-                          if level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS
-                          and len(value) == 12]
-            if len(identities) != 1 or identities[0][1] != expected_uid:
+            identities = []
+            unexpected = bool(flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC))
+            for level, kind, value in controls:
+                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                    descriptors = array.array("i")
+                    width = descriptors.itemsize
+                    descriptors.frombytes(value[:len(value) // width * width])
+                    for descriptor in descriptors:
+                        os.close(descriptor)
+                    unexpected = True
+                elif (level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS
+                      and len(value) == 12):
+                    identities.append(struct.unpack("3i", value))
+                else:
+                    unexpected = True
+            if unexpected or len(identities) != 1 or identities[0][1] != expected_uid:
                 raise BrokerError()
         if not chunk:
             raise BrokerError()
@@ -126,13 +164,25 @@ def _recv_line(connection: socket.socket, limit: int, *, expected_uid: int | Non
             return bytes(data[:-1])
 
 
+def _allowed_script(policy: Policy, uid: int, script: str) -> bool:
+    if not isinstance(policy, Policy) or not isinstance(script, str):
+        return False
+    if policy.version == 1:
+        return uid == policy.fetch_uid and script in V1_FETCH_SCRIPTS
+    if (policy.version != 2 or policy.rails_uid is None or policy.resolver_uid is None
+            or len({policy.fetch_uid, policy.broker_uid, policy.rails_uid, policy.resolver_uid}) != 4):
+        return False
+    return ((uid == policy.fetch_uid and script in V2_FETCH_SCRIPTS)
+            or (uid == policy.resolver_uid and script in V2_RESOLVER_SCRIPTS))
+
+
 def call(script: str, arguments: list[str], *, timeout: float = 60,
          output_limit: int = 8192, policy: Policy | None = None) -> dict[str, object]:
     """Send one typed request; the worker never starts Rails itself."""
     active = policy if policy is not None else load_policy()
     if policy is None:
         _check_source()
-    if (os.geteuid() != active.fetch_uid or type(timeout) not in (int, float)
+    if (not _allowed_script(active, os.geteuid(), script) or type(timeout) not in (int, float)
             or not 0 < timeout <= 60 or type(output_limit) is not int
             or not 0 < output_limit <= MAX_RESPONSE or not isinstance(script, str)
             or not isinstance(arguments, list) or not all(isinstance(item, str) for item in arguments)):
@@ -141,16 +191,22 @@ def call(script: str, arguments: list[str], *, timeout: float = 60,
                           "output_limit": output_limit}, separators=(",", ":"), ensure_ascii=True).encode("ascii") + b"\n"
     if len(request) > MAX_REQUEST:
         raise BrokerError()
-    socket_identity = _check_socket_path(SOCKET_PATH, active)
+    return _send_request(request, active, timeout + 5)
+
+
+def _send_request(request: bytes, policy: Policy, timeout: float) -> dict[str, object]:
+    if not isinstance(request, bytes) or not 0 < len(request) <= MAX_REQUEST:
+        raise BrokerError()
+    socket_identity = _check_socket_path(SOCKET_PATH, policy)
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(timeout + 5)
+            connection.settimeout(timeout)
             connection.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             connection.connect(str(SOCKET_PATH))
-            if _check_socket_path(SOCKET_PATH, active) != socket_identity:
+            if _check_socket_path(SOCKET_PATH, policy) != socket_identity:
                 raise BrokerError()
             connection.sendall(request)
-            payload = _recv_line(connection, MAX_RESPONSE, expected_uid=active.broker_uid)
+            payload = _recv_line(connection, MAX_RESPONSE, expected_uid=policy.broker_uid)
         response = json.loads(payload.decode("utf-8"), object_pairs_hook=_pairs)
         if not isinstance(response, dict) or set(response) not in ({"ok", "result"}, {"ok", "error"}):
             raise BrokerError()
@@ -161,3 +217,29 @@ def call(script: str, arguments: list[str], *, timeout: float = 60,
         return response["result"]
     except (OSError, ValueError, UnicodeError, RecursionError) as exc:
         raise BrokerError() from exc
+
+
+def release_terminal(run_id: str, fingerprint: str, *,
+                     policy: Policy | None = None) -> dict[str, object]:
+    """Request exact terminal-proof cleanup from the resolver UID only."""
+    active = policy if policy is not None else load_policy()
+    if policy is None:
+        _check_source()
+    try:
+        parsed = uuid.UUID(run_id)
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise BrokerError() from exc
+    if (type(active) is not Policy or active.version != 2
+            or os.geteuid() != active.resolver_uid
+            or parsed.version != 4 or str(parsed) != run_id
+            or not isinstance(fingerprint, str) or len(fingerprint) != 64
+            or any(character not in "0123456789abcdef" for character in fingerprint)):
+        raise BrokerError()
+    request = json.dumps({"operation": "audit_release", "run_id": run_id,
+                          "fingerprint": fingerprint}, separators=(",", ":"),
+                         ensure_ascii=True).encode("ascii") + b"\n"
+    result = _send_request(request, active, 300)
+    if result != {"status": "released", "run_id": run_id,
+                   "request_fingerprint": fingerprint}:
+        raise BrokerError()
+    return result
