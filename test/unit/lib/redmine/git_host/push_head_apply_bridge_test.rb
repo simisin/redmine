@@ -1,0 +1,230 @@
+# frozen_string_literal: true
+
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+require_relative '../../../../test_helper'
+require 'open3'
+require 'tmpdir'
+require 'redmine/git_host/push_head_apply_bridge'
+require Rails.root.join('db/migrate/20261215010000_create_git_host_push_head_applications').to_s
+
+unless Redmine::GitHost::PushHeadApplyBridge.guards_installed?
+  CreateGitHostPushHeadApplications.new.send(:install_guards)
+end
+raise 'Stage C test database guards unavailable' unless Redmine::GitHost::PushHeadApplyBridge.guards_installed?
+
+class Redmine::GitHost::PushHeadApplyBridgeTest < ActiveSupport::TestCase
+  def test_root_policy_v2_requires_pinned_private_paths_and_digest_shape
+    record = {
+      'connection_id' => 3, 'project_id' => 5, 'repository_id' => 4,
+      'provider' => 'github', 'provider_instance' => 'github.com',
+      'external_project_id' => nil, 'external_repository_id' => '123',
+      'repository_path' => 'org/repo', 'mirror' => '/synthetic/mirror.git',
+      'remote' => 'https://github.com/org/repo.git', 'ref' => 'refs/heads/main',
+      'binding_config_path' => '/provider/binding.json',
+      'mirror_config_path' => '/provider/mirror.json',
+      'token_file_path' => '/provider/token',
+      'binding_config_sha256' => 'a' * 64, 'binding_metadata_sha256' => 'b' * 64,
+      'mirror_config_sha256' => 'c' * 64, 'mirror_metadata_sha256' => 'd' * 64,
+      'token_metadata_sha256' => 'e' * 64
+    }
+    bridge = Redmine::GitHost::PushHeadApplyBridge
+    assert bridge.valid_policy_binding?(record)
+    assert_not bridge.valid_policy_binding?(record.merge('token_file_path' => '../other-token'))
+    assert_not bridge.valid_policy_binding?(record.merge('token_file_path' => '/provider/token/'))
+    assert_not bridge.valid_policy_binding?(record.merge('token_metadata_sha256' => 'g' * 64))
+    assert_not bridge.valid_policy_binding?(record.merge('token_file_path' => record['binding_config_path']))
+  end
+
+  setup do
+    @bridge = Redmine::GitHost::PushHeadApplyBridge
+    @repository = Repository::Git.create!(project: Project.find('ecookbook'),
+                                          identifier: "apply-bridge-#{SecureRandom.hex(4)}",
+                                          url: '/tmp/apply-bridge-test.git')
+    @connection = GitHostConnection.new(project: @repository.project, provider: 'github')
+    @connection.secret = 'synthetic-apply-bridge-secret'
+    @connection.save!
+    @run_id = SecureRandom.uuid
+    @deployment_id = SecureRandom.uuid
+    @audit = GitHostPushHeadAuditRun.create!(
+      run_id: @run_id, deployment_id: @deployment_id,
+      git_host_connection: @connection, repository: @repository,
+      policy_generation: 7, provider: 'github', ref: 'refs/heads/main',
+      request_fingerprint: 'a' * 64, binding_digest: 'b' * 64,
+      binding_config_sha256: 'c' * 64, mirror_config_sha256: 'd' * 64,
+      binding_file_identity_sha256: 'e' * 64, mirror_file_identity_sha256: 'f' * 64,
+      checkpoint_sha: '1' * 40, provider_head_sha: '2' * 40,
+      work_present: false, classification: 'head_diverged_at_read',
+      checked_at: Time.current, config_checked_at: Time.current,
+      recorded_at: Time.current, authoritative: false
+    )
+  end
+
+  def provenance(audit)
+    {
+      'audit_binding_config_sha256' => audit.binding_config_sha256,
+      'audit_binding_file_identity_sha256' => audit.binding_file_identity_sha256,
+      'audit_mirror_config_sha256' => audit.mirror_config_sha256,
+      'audit_mirror_file_identity_sha256' => audit.mirror_file_identity_sha256,
+      'provider_binding_config_sha256' => '8' * 64,
+      'provider_binding_file_identity_sha256' => '9' * 64,
+      'provider_mirror_config_sha256' => 'a' * 64,
+      'provider_mirror_file_identity_sha256' => 'b' * 64
+    }
+  end
+
+  def intent_data(audit, observed_at)
+    {'deployment_id' => audit.deployment_id, 'generation' => audit.policy_generation,
+     'policy_sha256' => '3' * 64, 'provider_uid' => 2001,
+     'observed_head_sha' => audit.provider_head_sha,
+     'provider_observed_at' => observed_at.utc.iso8601}.merge(provenance(audit))
+  end
+
+  def test_local_mirror_head_and_ancestry_reject_advanced_ref
+    Dir.mktmpdir('stagec-local-git-') do |mirror|
+      git = lambda do |*args, input: ''|
+        output, _error, status = Open3.capture3(
+          {'GIT_AUTHOR_NAME' => 'Synthetic', 'GIT_AUTHOR_EMAIL' => 'synthetic@example.invalid',
+           'GIT_COMMITTER_NAME' => 'Synthetic', 'GIT_COMMITTER_EMAIL' => 'synthetic@example.invalid'},
+          '/usr/bin/git', *args, stdin_data: input
+        )
+        assert status.success?
+        output.strip
+      end
+      git.call('init', '--bare', '-q', mirror)
+      tree = git.call("--git-dir=#{mirror}", 'mktree')
+      checkpoint = git.call("--git-dir=#{mirror}", 'commit-tree', tree, '-m', 'checkpoint')
+      observed = git.call("--git-dir=#{mirror}", 'commit-tree', tree, '-p', checkpoint, '-m', 'observed')
+      git.call("--git-dir=#{mirror}", 'update-ref', 'refs/heads/main', observed)
+      target = Struct.new(:ref, :checkpoint_sha, :observed_head_sha).new('refs/heads/main', checkpoint, observed)
+      assert_nil @bridge.verify_local_mirror!(mirror, target)
+      advanced = git.call("--git-dir=#{mirror}", 'commit-tree', tree, '-p', observed, '-m', 'advanced')
+      git.call("--git-dir=#{mirror}", 'update-ref', 'refs/heads/main', advanced)
+      assert_raises(@bridge::Refused) { @bridge.verify_local_mirror!(mirror, target) }
+    end
+  end
+
+  def test_receipt_first_returns_original_after_commit_even_without_live_policy
+    observed_at = Time.current.change(usec: 0)
+    data = intent_data(@audit, observed_at)
+    intent = @bridge.intent_digest(@audit, data)
+    fingerprint = @bridge.digest('observation', [intent, @audit.provider_head_sha,
+                                                 observed_at.utc.iso8601(6)])
+    row = GitHostPushHeadApplication.create!(
+      run_id: @run_id, git_host_connection: @connection, repository: @repository,
+      ref: @audit.ref, checkpoint_sha: @audit.checkpoint_sha,
+      observed_head_sha: @audit.provider_head_sha,
+      provider_observed_at: observed_at, recorded_at: Time.current,
+      policy_deployment_id: @deployment_id, policy_generation: 7,
+      policy_sha256: '3' * 64, provider_uid: 2001,
+      binding_digest: @audit.binding_digest,
+      **provenance(@audit).transform_keys(&:to_sym),
+      intent_digest: intent, observation_fingerprint: fingerprint,
+      target_digest: '5' * 64, status: 'pending', attempt_count: 0
+    )
+    first = @bridge.receipt(@run_id, @connection.id, @repository.id)
+    assert_equal row.id, first[:application_id]
+    assert_equal first, @bridge.receipt(@run_id, @connection.id, @repository.id)
+    assert_equal 'pending', first[:status]
+    assert_raises(@bridge::Refused) { @bridge.receipt(@run_id, @connection.id + 1, @repository.id) }
+    assert_equal 1, GitHostPushHeadApplication.where(run_id: @run_id).count
+  end
+
+  def test_absent_receipt_and_default_off_application_refusal
+    assert_equal({status: 'absent', run_id: @run_id},
+                 @bridge.receipt(@run_id, @connection.id, @repository.id))
+    data = {
+      'run_id' => @run_id, 'connection_id' => @connection.id,
+      'repository_id' => @repository.id, 'observed_head_sha' => '2' * 40,
+      'provider_observed_at' => Time.current.utc.iso8601,
+      'deployment_id' => @deployment_id, 'generation' => 7,
+      'policy_sha256' => '3' * 64, 'provider_uid' => 2001
+    }.merge(provenance(@audit))
+    assert_raises(@bridge::Refused) { @bridge.apply(data) }
+    assert_nil GitHostPushHeadApplication.find_by(run_id: @run_id)
+  end
+
+  def test_enabled_fixture_inserts_once_and_lost_response_replays_without_new_observation
+    repository = Repository::Git.create!(project: Project.find('ecookbook'),
+                                         identifier: "apply-positive-#{SecureRandom.hex(4)}",
+                                         url: '/tmp/apply-positive-test.git')
+    connection = GitHostConnection.new(
+      project: repository.project, repository: repository, provider: 'github',
+      external_repository_id: '12345', provider_instance: 'github.com', sync_enabled: true
+    )
+    connection.secret = 'synthetic-apply-positive-secret'
+    Redmine::GitHost::RepositoryLock.with_lock(repository.id) { connection.save! }
+    checkpoint = '1' * 40
+    Changeset.create!(repository: repository, revision: checkpoint, scmid: checkpoint,
+                      comments: 'Synthetic checkpoint', committed_on: Time.current)
+    repository.update_columns(git_host_checkpoint_ref: 'refs/heads/main', git_host_checkpoint_sha: checkpoint)
+    run_id = SecureRandom.uuid
+    deployment = SecureRandom.uuid
+    db_now = @bridge.db_utc_now
+    audit = GitHostPushHeadAuditRun.create!(
+      run_id: run_id, deployment_id: deployment,
+      git_host_connection: connection, repository: repository,
+      policy_generation: 7, provider: 'github', ref: 'refs/heads/main',
+      request_fingerprint: 'a' * 64, binding_digest: 'b' * 64,
+      binding_config_sha256: 'c' * 64, mirror_config_sha256: 'd' * 64,
+      binding_file_identity_sha256: 'e' * 64, mirror_file_identity_sha256: 'f' * 64,
+      checkpoint_sha: checkpoint, provider_head_sha: '2' * 40,
+      work_present: false, classification: 'head_diverged_at_read',
+      checked_at: db_now - 5.seconds, config_checked_at: db_now,
+      recorded_at: db_now, authoritative: false
+    )
+    GitHostPushHeadApplyPolicy.create!(
+      git_host_connection: connection, deployment_id: deployment,
+      generation: 7, policy_sha256: '3' * 64, enabled: true
+    )
+    Redmine::GitHost::ChangeRequestReadbackBridge.stubs(:sync_binding).returns(
+      status: 'ready', binding_sha256: audit.binding_digest,
+      checkpoint_ref: audit.ref, checkpoint_sha: checkpoint, work_present: false
+    )
+    registry = mock('mirror registry')
+    registry.stubs(:validate_repository!).returns('/tmp/apply-positive-test.git')
+    Redmine::GitHost::MirrorRegistry.stubs(:new).returns(registry)
+    observed_at = db_now
+    data = {
+      'run_id' => run_id, 'connection_id' => connection.id,
+      'repository_id' => repository.id, 'observed_head_sha' => '2' * 40,
+      'provider_observed_at' => observed_at.utc.iso8601,
+      'deployment_id' => deployment, 'generation' => 7,
+      'policy_sha256' => '3' * 64, 'provider_uid' => 2001
+    }.merge(provenance(audit))
+    @bridge.stubs(:root_policy).returns(
+      deployment_id: deployment, generation: 7, provider_uid: 2001,
+      connection_ids: [connection.id], sha256: '3' * 64
+    )
+    before = [Issue.count, Changeset.count, GitHostDelivery.count]
+    first = @bridge.apply(data)
+    assert_equal 'pending', first[:status]
+    assert_equal first, @bridge.receipt(run_id, connection.id, repository.id)
+    assert_equal first, @bridge.apply(data)
+    assert_equal 1, GitHostPushHeadApplication.where(run_id: run_id).count
+    competing_audit = audit.dup
+    competing_audit.run_id = SecureRandom.uuid
+    competing_audit.save!
+    assert_raises(@bridge::Refused) do
+      @bridge.preflight(competing_audit.run_id, connection.id, repository.id)
+    end
+    @bridge.stubs(:current_binding?).returns(true)
+    @bridge.stubs(:local_git_output).returns("#{audit.ref}\n", "#{'3' * 40}\n")
+    Repository::Git.any_instance.expects(:fetch_changesets).never
+    assert_raises(@bridge::Refused) { @bridge.import(first[:application_id], checkpoint) }
+    assert_equal 'pending', GitHostPushHeadApplication.find(first[:application_id]).status
+    assert_equal checkpoint, repository.reload.git_host_checkpoint_sha
+    assert_equal before, [Issue.count, Changeset.count, GitHostDelivery.count]
+    assert_equal checkpoint, repository.reload.git_host_checkpoint_sha
+
+    winner = GitHostPushHeadApplication.find(first[:application_id])
+    winner.update!(status: 'completed')
+    locked = mock('application lock lookup')
+    locked.stubs(:find_by).returns(nil)
+    GitHostPushHeadApplication.stubs(:lock).returns(locked)
+    GitHostPushHeadApplication.stubs(:create!).raises(ActiveRecord::RecordNotUnique)
+    assert_equal winner.receipt, @bridge.apply(data)
+    conflicting = data.merge('provider_binding_config_sha256' => 'd' * 64)
+    assert_raises(@bridge::Refused) { @bridge.apply(conflicting) }
+  end
+end

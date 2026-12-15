@@ -21,6 +21,8 @@ class GitHostConnection < ApplicationRecord
   has_many :provider_snapshot_runs, class_name: 'GitHostChangeRequestProviderSnapshotRun', dependent: :delete_all
   has_many :issue_links, class_name: 'GitHostChangeRequestIssueLink', dependent: :delete_all
   has_many :issue_link_commands, class_name: 'GitHostChangeRequestIssueLinkCommand', dependent: :delete_all
+  has_many :push_head_applications, class_name: 'GitHostPushHeadApplication', dependent: :restrict_with_error
+  has_one :push_head_apply_policy, class_name: 'GitHostPushHeadApplyPolicy', dependent: :restrict_with_error
 
   before_validation :assign_public_id, on: :create
   before_create :lock_repository_for_sync, if: :sync_enabled?

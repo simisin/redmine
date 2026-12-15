@@ -39,6 +39,7 @@ FAIL_CODES = frozenset({
     "mirror_unavailable", "ref_missing", "commit_missing", "not_ancestor",
     "git_failed", "bridge_failed", "import_failed", "timeout",
     "capacity_exceeded", "sha_missing", "head_mismatch", "mirror_scope",
+    "policy_changed",
 })
 STATUSES = frozenset({"completed", "pending", "failed", "skipped"})
 PROVIDERS = frozenset({"github", "gitlab", "bitbucket", "azure_devops"})
@@ -399,12 +400,13 @@ class Bridge:
     def call(
         self, command: str, *args: int | str, deadline: float | None = None
     ) -> dict[str, object]:
-        if command not in {"list", "import", "satisfy", "reconcile", "fail", "inspect", "target", "next"}:
+        if command not in {"list", "import", "satisfy", "reconcile", "fail", "inspect", "target", "next",
+                           "application_target", "application_import", "application_fail", "application_receipt"}:
             raise SyncError("bridge_failed")
         if command == "list":
             if len(args) != 2 or any(type(arg) is not int or not 0 <= arg <= MAX_ID for arg in args):
                 raise SyncError("bridge_failed")
-        elif command == "import":
+        elif command in {"import", "application_import"}:
             if (
                 len(args) != 2 or type(args[0]) is not int
                 or not 0 < args[0] <= MAX_ID
@@ -412,7 +414,7 @@ class Bridge:
                 or (args[1] != "-" and not SHA.fullmatch(args[1]))
             ):
                 raise SyncError("bridge_failed")
-        elif command == "fail":
+        elif command in {"fail", "application_fail"}:
             if (
                 len(args) != 2 or type(args[0]) is not int
                 or not 0 < args[0] <= MAX_ID or type(args[1]) is not str
@@ -423,6 +425,11 @@ class Bridge:
             if len(args) != 2 or any(
                 type(arg) is not int or not 0 < arg <= MAX_ID for arg in args
             ):
+                raise SyncError("bridge_failed")
+        elif command == "application_receipt":
+            if (len(args) != 3 or type(args[0]) is not str or
+                    re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", args[0]) is None or
+                    any(type(arg) is not int or not 0 < arg <= MAX_ID for arg in args[1:])):
                 raise SyncError("bridge_failed")
         elif command == "target":
             if len(args) != 3 or any(
@@ -455,6 +462,28 @@ class Bridge:
         elif command == "next":
             if payload != {"status": "empty"}:
                 _validate_next_target(payload, args[0], args[1])
+        elif command == "application_target":
+            if (set(payload) != {"status", "application_id", "connection_id", "repository_id",
+                                 "ref", "checkpoint_sha", "observed_head_sha", "target_digest",
+                                 "policy_deployment_id", "policy_generation", "policy_sha256"}
+                    or payload["status"] != "ready" or payload["application_id"] != args[0]
+                    or any(type(payload[key]) is not int or not 0 < payload[key] <= MAX_ID
+                           for key in ("connection_id", "repository_id"))
+                    or not isinstance(payload["ref"], str) or not REF.fullmatch(payload["ref"])
+                    or any(not isinstance(payload[key], str) or not SHA.fullmatch(payload[key])
+                           for key in ("checkpoint_sha", "observed_head_sha"))
+                    or not isinstance(payload["target_digest"], str)
+                    or re.fullmatch(r"[0-9a-f]{64}", payload["target_digest"]) is None
+                    or type(payload["policy_generation"]) is not int
+                    or not 0 < payload["policy_generation"] <= MAX_ID
+                    or not isinstance(payload["policy_deployment_id"], str)
+                    or not isinstance(payload["policy_sha256"], str)
+                    or re.fullmatch(r"[0-9a-f]{64}", payload["policy_sha256"]) is None):
+                raise SyncError("bridge_failed")
+        elif command == "application_receipt":
+            if (payload.get("run_id") != args[0] or payload.get("status") not in
+                    {"absent", "pending", "completed", "blocked", "failed"}):
+                raise SyncError("bridge_failed")
         elif payload.get("status") not in STATUSES:
             raise SyncError("bridge_failed")
         return payload
@@ -856,6 +885,51 @@ class Worker:
             "failed": self.failed, "reconciled": 0, "errors": self.errors,
         }
 
+    def run_application(self, application_id: int) -> dict[str, int]:
+        """Process one explicit Rails application without any provider fetch."""
+        from tools import git_host_push_head_apply_policy as apply_policy
+
+        _positive_id(application_id)
+        try:
+            policy = apply_policy.load_policy()
+        except apply_policy.ApplyPolicyError as exc:
+            raise SyncError("policy_unavailable") from exc
+        target = self.bridge.call("application_target", application_id)
+        if (target["connection_id"] not in policy.connection_ids
+                or target["policy_deployment_id"] != policy.deployment_id
+                or target["policy_generation"] != policy.generation
+                or target["policy_sha256"] != policy.sha256):
+            raise SyncError("policy_changed")
+        repository_id = _positive_id(target["repository_id"])
+        mirror = self._mirror(repository_id)
+        try:
+            with mirror_import_lock(mirror):
+                self.git.check_capacity(mirror)
+                self.git.verify_push(mirror, target["ref"], target["observed_head_sha"],
+                                     target["ref"], target["checkpoint_sha"])
+                try:
+                    refreshed = apply_policy.load_policy()
+                except apply_policy.ApplyPolicyError as exc:
+                    raise SyncError("policy_changed") from exc
+                if refreshed != policy:
+                    raise SyncError("policy_changed")
+                result = self.bridge.call("application_import", application_id,
+                                          target["checkpoint_sha"])
+            if result != {"status": "completed", "application_id": application_id}:
+                raise SyncError("sha_missing")
+            self.completed += 1
+        except SyncError as exc:
+            code = exc.code if exc.code in FAIL_CODES else "bridge_failed"
+            outcome = self.bridge.call("application_fail", application_id, code)
+            if outcome.get("status") == "pending":
+                self.retrying += 1
+            elif outcome.get("status") == "failed":
+                self.failed += 1
+            else:
+                self.errors += 1
+        return {"completed": self.completed, "retrying": self.retrying,
+                "failed": self.failed, "reconciled": 0, "errors": self.errors}
+
 
 def _cli_id(value: str) -> int:
     if not re.fullmatch(r"[1-9][0-9]{0,18}", value) or int(value) > MAX_ID:
@@ -872,15 +946,19 @@ def main() -> int:
     parser.add_argument("--connection-id")
     parser.add_argument("--repository-id")
     parser.add_argument("--delivery-id")
+    parser.add_argument("--application-id")
     args = parser.parse_args()
     raw_target = (args.connection_id, args.repository_id, args.delivery_id)
     try:
+        if args.application_id is not None and any(value is not None for value in raw_target):
+            raise SyncError("target_invalid")
         if any(value is not None for value in raw_target):
             if any(value is None for value in raw_target):
                 raise SyncError("target_invalid")
             target = tuple(_cli_id(value) for value in raw_target)
         else:
             target = None
+        application_id = _cli_id(args.application_id) if args.application_id is not None else None
     except SyncError as exc:
         print(f"Git sync worker failed: {exc.code}", file=sys.stderr)
         return 2
@@ -895,7 +973,10 @@ def main() -> int:
         mirrors = MirrorRoot(Path(root_name))
         with single_worker_lock(registry_path):
             worker = Worker(mapping, mirrors, Bridge(), LocalGit())
-            summary = worker.run() if target is None else worker.run_target(*target)
+            if application_id is not None:
+                summary = worker.run_application(application_id)
+            else:
+                summary = worker.run() if target is None else worker.run_target(*target)
     except WorkerBusy:
         print("Git sync worker is already running", file=sys.stderr)
         return 75

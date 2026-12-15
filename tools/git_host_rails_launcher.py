@@ -54,6 +54,11 @@ SCRIPT_IDS = {
     "audit_receipt": "git_host_push_head_audit_bridge.rb",
     "audit_abort": "git_host_push_head_audit_bridge.rb",
     "audit_final": "git_host_push_head_audit_bridge.rb",
+    "apply_receipt": "git_host_push_head_apply_bridge.rb",
+    "apply_commit": "git_host_push_head_apply_bridge.rb",
+    "apply_preflight": "git_host_push_head_apply_bridge.rb",
+    "apply_internal": "git_host_push_head_apply_bridge.rb",
+    "apply_observe": "git_host_push_head_apply_once.py",
 }
 
 
@@ -206,7 +211,9 @@ class LaunchJournal:
             raise LauncherError("journal_unavailable") from exc
 
     def mark_reaped(self, request: LaunchRequest, proof: ChildProof,
-                    broker_instance: str, launcher_instance: str, boot_id: str) -> dict[str, object]:
+                    broker_instance: str, launcher_instance: str, boot_id: str,
+                    target_uid: int | None = None,
+                    target_gid: int | None = None) -> dict[str, object]:
         path = self._path(request)
         prepared = self._load(path)
         if (prepared.get("state") != "launch_prepared"
@@ -233,6 +240,11 @@ class LaunchJournal:
             "cgroup_inode": proof.cgroup_path.stat().st_ino,
             "output_sha256": hashlib.sha256(proof.output).hexdigest(),
         }
+        if request.script == "apply_observe":
+            if (type(target_uid) is not int or target_uid <= 0
+                    or type(target_gid) is not int or target_gid <= 0):
+                raise LauncherError("journal_unavailable")
+            record.update(target_uid=target_uid, target_gid=target_gid)
         temporary = path.with_suffix(".tmp")
         raw = self._record(record)
         try:
@@ -413,10 +425,12 @@ class RootLauncherService:
     """Retain each live pidfd and cgroup until the broker retires the proof."""
 
     def __init__(self, rails_uid: int, journal: LaunchJournal,
-                 cgroup_root: Path = CGROUP_ROOT) -> None:
+                 cgroup_root: Path = CGROUP_ROOT,
+                 broker_policy: object | None = None) -> None:
         if os.geteuid() != 0 or type(rails_uid) is not int or rails_uid <= 0:
             raise LauncherError("runtime_untrusted")
         self.rails_uid = rails_uid
+        self.broker_policy = broker_policy
         self.journal = journal
         self.cgroup_root = cgroup_root
         self.instance = str(uuid.uuid4())
@@ -453,6 +467,8 @@ class RootLauncherService:
             return self._launch_under_gate(request)
 
     def _launch_under_gate(self, request: LaunchRequest) -> tuple[dict[str, object], int]:
+        from tools import git_host_push_head_apply_policy as apply_policy
+
         if (len(self.proofs) + len(self.ambiguous) >= MAX_RETAINED_PROOFS
                 or (request.run_id, request.nonce) in self.proofs
                 or (request.run_id, request.nonce) in self.ambiguous
@@ -461,21 +477,105 @@ class RootLauncherService:
         script = SOURCE_ROOT / "tools" / SCRIPT_IDS[request.script]
         rails = SOURCE_ROOT / "bin" / "rails"
         _trusted_path(script, regular=True)
-        _trusted_path(rails, regular=True)
         from tools import git_host_rails_broker as broker
 
-        self.journal.prepare(request, request.broker_instance, self.instance, self.boot_id)
-        proof = launch_isolated(
-            (str(rails), "runner", str(script), *request.argv), broker._environment(),
-            self.rails_uid, self.cgroup_root, request.run_id, request.fingerprint, request.nonce,
-            timeout=request.timeout, output_limit=request.output_limit,
-        )
+        target_uid = self.rails_uid
+        held_policy_files: list[tuple[Path, int, str, int]] = []
+        if request.script == "apply_observe":
+            from tools import git_host_rails_broker_client as client
+
+            try:
+                active = apply_policy.load_policy()
+                provider_gid = pwd.getpwuid(active.provider_uid).pw_gid
+                selected = active.binding(int(request.argv[6]))
+            except (apply_policy.ApplyPolicyError, KeyError, OSError, ValueError, TypeError) as exc:
+                raise LauncherError("policy_unavailable") from exc
+            peer = self.broker_policy
+            snapshot = json.loads(request.argv[10], object_pairs_hook=broker._unique_object)
+            expected_policy = {
+                "deployment_id": active.deployment_id,
+                "generation": active.generation,
+                "policy_sha256": active.sha256,
+                "provider_uid": active.provider_uid,
+            }
+            if (not isinstance(peer, client.Policy) or peer.version != 2
+                    or active.provider_uid in {peer.fetch_uid, peer.broker_uid,
+                                               peer.rails_uid, peer.resolver_uid}
+                    or int(request.argv[6]) not in active.connection_ids
+                    or snapshot.get("policy") != expected_policy
+                    or snapshot.get("selected_binding") != selected
+                    or request.argv[2] != selected["binding_config_path"]
+                    or request.argv[4] != selected["mirror_config_path"]
+                    or active.provider_uid != int(request.argv[-1])
+                    or type(provider_gid) is not int or not 0 < provider_gid < 2**31
+                    or provider_gid == peer.ipc_gid):
+                raise LauncherError("policy_unavailable")
+            target_uid = active.provider_uid
+            executable = Path(sys.executable).resolve(strict=True)
+            _trusted_path(executable, regular=True)
+            argv = (str(executable), "-I", "-S", str(script), *request.argv)
+            try:
+                for path_key, digest_key, limit in (
+                        ("binding_config_path", "binding_metadata_sha256", apply_policy.MAX_CONFIG_BYTES),
+                        ("mirror_config_path", "mirror_metadata_sha256", apply_policy.MAX_CONFIG_BYTES),
+                        ("token_file_path", "token_metadata_sha256", apply_policy.MAX_TOKEN_BYTES + 1)):
+                    path = Path(selected[path_key])
+                    held_fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    held_policy_files.append((path, held_fd, selected[digest_key], limit))
+                    actual = apply_policy.path_metadata_sha256(
+                        path, active.provider_uid, provider_gid, limit, held_fd=held_fd)
+                    if actual != selected[digest_key]:
+                        raise LauncherError("policy_unavailable")
+            except (OSError, apply_policy.ApplyPolicyError, LauncherError) as exc:
+                close_failed = False
+                for _path, held_fd, _digest, _limit in held_policy_files:
+                    try:
+                        os.close(held_fd)
+                    except OSError:
+                        close_failed = True
+                held_policy_files.clear()
+                if close_failed:
+                    raise LauncherError("policy_unavailable") from exc
+                raise LauncherError("policy_unavailable") from exc
+        else:
+            _trusted_path(rails, regular=True)
+            argv = (str(rails), "runner", str(script), *request.argv)
+        target_gid = provider_gid if request.script == "apply_observe" else None
+
+        proof = None
         try:
-            record = self.journal.mark_reaped(request, proof, request.broker_instance,
-                                              self.instance, self.boot_id)
-        except LauncherError:
-            self.ambiguous[(request.run_id, request.nonce)] = proof
-            raise
+            self.journal.prepare(request, request.broker_instance, self.instance, self.boot_id)
+            proof = launch_isolated(
+                argv, broker._environment(), target_uid, self.cgroup_root,
+                request.run_id, request.fingerprint, request.nonce,
+                timeout=request.timeout, output_limit=request.output_limit,
+                provider_gid=target_gid,
+            )
+            try:
+                record = self.journal.mark_reaped(request, proof, request.broker_instance,
+                                                  self.instance, self.boot_id,
+                                                  target_uid, target_gid)
+                for path, held_fd, digest, limit in held_policy_files:
+                    if apply_policy.path_metadata_sha256(
+                            path, target_uid, target_gid, limit, held_fd=held_fd) != digest:
+                        raise LauncherError("policy_unavailable")
+            except LauncherError:
+                self.ambiguous[(request.run_id, request.nonce)] = proof
+                raise
+            except (apply_policy.ApplyPolicyError, OSError) as exc:
+                self.ambiguous[(request.run_id, request.nonce)] = proof
+                raise LauncherError("policy_unavailable") from exc
+        finally:
+            close_failed = False
+            for _path, held_fd, _digest, _limit in held_policy_files:
+                try:
+                    os.close(held_fd)
+                except OSError:
+                    close_failed = True
+            if close_failed:
+                if proof is not None:
+                    self.ambiguous[(request.run_id, request.nonce)] = proof
+                raise LauncherError("policy_unavailable")
         self.proofs[(request.run_id, request.nonce)] = (request, proof, record, None)
         try:
             if proof.output.count(b"\n") != 1 or not proof.output.endswith(b"\n"):
@@ -598,7 +698,7 @@ def main() -> int:
                 raise LauncherError("socket_unavailable")
             journal = LaunchJournal()
             _checked_cgroup_root(CGROUP_ROOT)
-            service = RootLauncherService(policy.rails_uid, journal)
+            service = RootLauncherService(policy.rails_uid, journal, broker_policy=policy)
             while True:
                 connection, _address = listener.accept()
                 with connection:
@@ -668,7 +768,7 @@ def _cgroup_empty(path: Path) -> bool:
 
 
 def _drop_and_exec(argv: tuple[str, ...], environment: dict[str, str], rails_uid: int,
-                   barrier: int, output: int) -> None:
+                   barrier: int, output: int, provider_gid: int | None = None) -> None:
     try:
         if os.read(barrier, 1) != b"1":
             os._exit(126)
@@ -680,9 +780,14 @@ def _drop_and_exec(argv: tuple[str, ...], environment: dict[str, str], rails_uid
         libc = ctypes.CDLL(None, use_errno=True)
         if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
             os._exit(126)
-        account = pwd.getpwuid(rails_uid)
+        if provider_gid is not None and (type(provider_gid) is not int or
+                                         not 0 < provider_gid < 2**31):
+            os._exit(126)
+        target_gid = pwd.getpwuid(rails_uid).pw_gid if provider_gid is None else provider_gid
         os.setgroups([])
-        os.setresgid(account.pw_gid, account.pw_gid, account.pw_gid)
+        os.setresgid(target_gid, target_gid, target_gid)
+        if provider_gid is not None and os.getresgid() != (target_gid, target_gid, target_gid):
+            os._exit(126)
         os.setresuid(rails_uid, rails_uid, rails_uid)
         if libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
             os._exit(126)
@@ -695,12 +800,15 @@ def _drop_and_exec(argv: tuple[str, ...], environment: dict[str, str], rails_uid
 
 def launch_isolated(argv: tuple[str, ...], environment: dict[str, str], rails_uid: int,
                     cgroup_root: Path, run_id: str, fingerprint: str, nonce: str,
-                    *, timeout: float, output_limit: int) -> ChildProof:
+                    *, timeout: float, output_limit: int,
+                    provider_gid: int | None = None) -> ChildProof:
     """Return an open pidfd only after parent waitid and empty-cgroup proof."""
     if (os.geteuid() != 0 or not RUN_ID.fullmatch(run_id) or not SHA256.fullmatch(fingerprint)
             or not NONCE.fullmatch(nonce) or type(rails_uid) is not int or rails_uid <= 0
             or type(timeout) not in (int, float) or not 0 < timeout <= 60
             or type(output_limit) is not int or not 0 < output_limit <= MAX_OUTPUT
+            or (provider_gid is not None and
+                (type(provider_gid) is not int or not 0 < provider_gid < 2**31))
             or not argv or any(not isinstance(item, str) or "\x00" in item for item in argv)
             or not Path(argv[0]).is_absolute() or not isinstance(environment, dict)
             or any(not isinstance(key, str) or not isinstance(value, str)
@@ -723,7 +831,8 @@ def launch_isolated(argv: tuple[str, ...], environment: dict[str, str], rails_ui
         if child_pid == 0:
             os.close(barrier_write)
             os.close(output_read)
-            _drop_and_exec(argv, environment, rails_uid, barrier_read, output_write)
+            _drop_and_exec(argv, environment, rails_uid, barrier_read, output_write,
+                           provider_gid)
             os._exit(126)
         os.close(barrier_read)
         barrier_read = -1
