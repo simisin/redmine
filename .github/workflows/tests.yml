@@ -78,6 +78,23 @@ jobs:
         run: |
           bin/rails test:autoload
 
+      - name: Verify plugin-free route ownership ledger
+        if: matrix.db == 'sqlite3' && matrix.ruby.series == '3.3'
+        env:
+          RAILS_ENV: test
+        run: |
+          umask 077
+          if ! bundle exec rails runner tools/export_routes.rb > "$RUNNER_TEMP/redmine-routes-1.json" 2> "$RUNNER_TEMP/redmine-routes-1.err"; then
+            echo "First route export failed"
+            exit 1
+          fi
+          if ! bundle exec rails runner tools/export_routes.rb > "$RUNNER_TEMP/redmine-routes-2.json" 2> "$RUNNER_TEMP/redmine-routes-2.err"; then
+            echo "Second route export failed"
+            exit 1
+          fi
+          cmp "$RUNNER_TEMP/redmine-routes-1.json" "$RUNNER_TEMP/redmine-routes-2.json"
+          python3 tools/route_ownership_ledger.py "$RUNNER_TEMP/redmine-routes-1.json" --check config/route_ownership_ledger.json
+
   system-tests:
     name: system test
     runs-on: ubuntu-24.04

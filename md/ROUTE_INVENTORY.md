@@ -3,13 +3,25 @@
 The migration gate uses the routes actually loaded by Rails, including routes registered by installed plugins. Run the exporter only in a disposable test environment with the intended plugin set installed:
 
 ```sh
+umask 077
 RAILS_ENV=test bundle exec bin/rails runner tools/export_routes.rb > /tmp/redmine-routes.json
 python3 tools/route_coverage.py /tmp/redmine-routes.json
 ```
 
+The committed ownership ledger is a plugin-free reference. Run its check against an export from the plugin-free Redmine 7.0.4 test environment. The source-pin check is independent of the installed plugin set:
+
+```sh
+umask 077
+RAILS_ENV=test bundle exec bin/rails runner tools/export_routes.rb > /tmp/redmine-plugin-free-routes.json
+python3 tools/route_ownership_ledger.py /tmp/redmine-plugin-free-routes.json --check config/route_ownership_ledger.json
+python3 tools/check_owner_source_pins.py
+```
+
 The exporter writes a deterministic JSON document with each route's declaration ordinal, verb, path, name, controller, action, and parent mount chain. It omits arbitrary defaults, constraints, runtime objects, database content, and environment settings. A mounted route set is expanded recursively; a Rack endpoint without an exposed route set is marked `opaque`.
 
-On the Redmine 7.0.4 test environment without third-party plugins, the current export contains 459 routes: 457 controller routes and two opaque Rack endpoints (`/cable` and the Git-host delivery endpoint). All 459 are Ruby-owned. This count is a baseline for that environment, not proof of Python parity or of the 30-plugin compatibility target. `--require-fully-expanded` fails while opaque routes remain.
+On the Redmine 7.0.4 test environment without third-party plugins at tree `cade4de5e9f3ede10898e8dedc2b4c64fddb2863`, the export contains 464 route declarations: 462 controller routes and two opaque Rack endpoints (`/cable` and the Git-host delivery endpoint). The committed ledger records every declaration as Ruby-authoritative. It independently verifies each route ID against the exporter's seven-field identity calculation before accepting the export. This is a plugin-free reference, not proof of Python parity or of the 30-plugin compatibility target. Regenerate and review the ledger when Rails routes or pinned plugins change. `--require-fully-expanded` fails while opaque routes remain.
+
+The source-pin checker reads tracked XML owner guards without loading Ruby code. It verifies literal Rails-root source hashes, direct pins on imported map-defining guards, and the transitive guard graph. Unknown syntax, stale hashes, missing files, cycles, symlinks, and untracked paths fail closed. Gem-file hashes, runtime method owners, callbacks, middleware and behavioral parity remain covered by their existing guards and tests. The checker never rewrites a pin or approves Python ownership.
 
 When the unchanged Wiki Extensions plugin is installed, its named image route and project-scoped dynamic action route can both reach the public `emoticon` action. The inherited Redmine core filename guard covers the routed action regardless of whether its parameters came from a path, query, or form body. Re-export routes with the installed plugin set before asserting plugin-route coverage.
 
