@@ -964,12 +964,17 @@ class ProxyLimits:
             "request_seconds": 3600,
             "response_seconds": 7200,
         }
+        minimums = {
+            "header_count": 3,
+            "header_value_bytes": 29,
+            "header_total_bytes": 69,
+        }
         for name, ceiling in bounds.items():
             value = getattr(self, name)
             if (
                 isinstance(value, bool)
                 or not isinstance(value, int)
-                or not 1 <= value <= ceiling
+                or not minimums.get(name, 1) <= value <= ceiling
             ):
                 raise ValueError(f"Invalid Python front controller limit: {name}")
 
@@ -2656,6 +2661,8 @@ class PythonFrontController:
                         headers.append((b"date", formatdate(usegmt=True).encode("ascii")))
                     if (
                         len(headers) > self.limits.header_count
+                        or any(len(value) > self.limits.header_value_bytes
+                               for _, value in headers)
                         or sum(len(name) + len(value) for name, value in headers)
                         > self.limits.header_total_bytes
                     ):

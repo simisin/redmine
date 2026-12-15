@@ -1030,9 +1030,9 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
 
     def test_configurable_limits_and_upstream_framing_rejection(self):
         with patch.dict(
-            os.environ, {"REDMINE_PYTHON_FRONT_HEADER_COUNT": "2"}, clear=True
+            os.environ, {"REDMINE_PYTHON_FRONT_HEADER_COUNT": "3"}, clear=True
         ):
-            self.assertEqual(2, ProxyLimits.from_environment().header_count)
+            self.assertEqual(3, ProxyLimits.from_environment().header_count)
         with (
             patch.dict(
                 os.environ, {"REDMINE_PYTHON_FRONT_HEADER_COUNT": "0"}, clear=True
@@ -1053,6 +1053,68 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 self.front._response_headers(
                     [(header, b"first"), (header.title(), b"second")]
                 )
+
+    def test_minimum_header_limits_support_date_and_bounded_error(self):
+        for name, invalid, valid in (
+            ("header_count", 2, 3),
+            ("header_total_bytes", 68, 69),
+            ("header_value_bytes", 28, 29),
+        ):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, name):
+                    ProxyLimits(**{name: invalid})
+                with patch.dict(
+                    os.environ, {f"REDMINE_PYTHON_FRONT_{name.upper()}": str(invalid)},
+                    clear=True,
+                ), self.assertRaisesRegex(ValueError, name):
+                    ProxyLimits.from_environment()
+                with patch.dict(
+                    os.environ, {f"REDMINE_PYTHON_FRONT_{name.upper()}": str(valid)},
+                    clear=True,
+                ):
+                    self.assertEqual(valid, getattr(ProxyLimits.from_environment(), name))
+
+    async def test_minimum_header_limits_emit_one_bounded_start(self):
+        limits = ProxyLimits(
+            header_count=3, header_total_bytes=69, header_value_bytes=29,
+        )
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            limits=limits,
+        )
+        cases = (
+            ([(b"x", b"1")] * 3, 502),
+            ([(b"x", b"1" * 30)], 502),
+            ([(b"content-length", b"0"), (b"cache-control", b"no-store")], 200),
+        )
+        for headers, expected_status in cases:
+            with self.subTest(expected_status=expected_status, headers=headers):
+                async def fake_http(_scope, _receive, send):
+                    await send({"type": "http.response.start", "status": 200,
+                                "headers": headers})
+                    await send({"type": "http.response.body",
+                                "body": b"" if expected_status == 200 else b"private"})
+
+                with patch.object(front, "_http", fake_http):
+                    output = await self.request(front=front, method="GET", path=b"/issues",
+                                                query=b"", chunks=[b""])
+                self.assertEqual(["http.response.start", "http.response.body"],
+                                 [message["type"] for message in output])
+                self.assertEqual(expected_status, output[0]["status"])
+                emitted = output[0]["headers"]
+                self.assertLessEqual(len(emitted), 3)
+                self.assertLessEqual(sum(len(name) + len(value) for name, value in emitted), 69)
+                self.assertTrue(all(len(value) <= 29 for _, value in emitted))
+                dates = [value for name, value in emitted if name == b"date"]
+                self.assertEqual(1, len(dates))
+                self.assertEqual(29, len(dates[0]))
+                if expected_status == 502:
+                    self.assertEqual(3, len(emitted))
+                    self.assertEqual(69, sum(len(name) + len(value)
+                                             for name, value in emitted))
+                    self.assertEqual(b"", output[1]["body"])
+                else:
+                    self.assertEqual(b"", output[1]["body"])
 
     def test_upstream_reserves_final_date_header_budget(self):
         self.assertEqual(33, FALLBACK_DATE_FIELD_BYTES)
@@ -1287,6 +1349,24 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(1, len(dates))
                 self.assertIsNotNone(parsedate_to_datetime(dates[0].decode("ascii")))
                 self.assertFalse(any(name == b"server" for name, _ in fields))
+
+            current_front[0] = PythonFrontController(
+                puma_socket=self.socket_path, public_host="redmine.example.test",
+                limits=ProxyLimits(
+                    header_count=3, header_total_bytes=69, header_value_bytes=29,
+                ),
+            )
+            status, fields, body = await wire(b"/issues")
+            self.assertEqual(502, status)
+            self.assertEqual(b"", body)
+            self.assertIn((b"content-length", b"0"), fields)
+            self.assertIn((b"cache-control", b"no-store"), fields)
+            self.assertEqual(1, sum(name == b"date" for name, _ in fields))
+            application_fields = [(name, value) for name, value in fields
+                                  if name != b"connection"]
+            self.assertEqual(3, len(application_fields))
+            self.assertEqual(69, sum(len(name) + len(value)
+                                     for name, value in application_fields))
 
             status, fields, _body = await wire(b"", raw=b"NOT VALID\r\n\r\n")
             self.assertEqual(400, status)
