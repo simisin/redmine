@@ -358,7 +358,7 @@ class StateSocketIntegrationTest(unittest.TestCase):
 
         def hold(_role: str, _request: object) -> dict[str, object]:
             entered.set()
-            release.wait(5)
+            self.assertTrue(release.wait(60))
             return {"status": "ready"}
 
         service.dispatch.side_effect = hold
@@ -366,20 +366,22 @@ class StateSocketIntegrationTest(unittest.TestCase):
         first = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.addCleanup(first.close)
         first.settimeout(5)
-        first.connect(self.paths["worker"])
-        first.sendall(b'{"operation":"hold"}\n')
-        self.assertTrue(entered.wait(2))
-        second = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.addCleanup(second.close)
-        second.settimeout(5)
-        second.connect(self.paths["worker"])
-        second.sendall(b'{"operation":"hold"}\n')
         try:
-            self.assertEqual(b"", second.recv(1024))
-        except ConnectionResetError:
-            pass
-        release.set()
+            first.connect(self.paths["worker"])
+            first.sendall(b'{"operation":"hold"}\n')
+            self.assertTrue(entered.wait(5))
+            second = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(second.close)
+            second.settimeout(5)
+            second.connect(self.paths["worker"])
+            try:
+                self.assertEqual(b"", second.recv(1024))
+            except ConnectionResetError:
+                pass
+        finally:
+            release.set()
         self.assertEqual("ready", json.loads(first.recv(1024))["result"]["status"])
+        service.dispatch.assert_called_once_with("worker", {"operation": "hold"})
 
 
 class ReservationLedgerTest(unittest.TestCase):
