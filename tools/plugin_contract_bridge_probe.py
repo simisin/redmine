@@ -238,6 +238,21 @@ def _database_state(path: Path, deadline: float | None = None) -> tuple[int, str
     return count, issue[0], unauthorized, newest[0]
 
 
+def _database_observer(path: Path, deadline: float) -> sqlite3.Connection:
+    observer = sqlite3.connect(path, timeout=_duration(deadline, 5, "observer-deadline"),
+                               isolation_level=None)
+    observer.set_progress_handler(lambda: int(time.monotonic() >= deadline), 100)
+    return observer
+
+
+def _data_version(observer: sqlite3.Connection, deadline: float) -> int:
+    _duration(deadline, 5, "observer-deadline")
+    result = observer.execute("PRAGMA data_version").fetchone()
+    _duration(deadline, 5, "observer-deadline")
+    require(result is not None and isinstance(result[0], int), "observer-state")
+    return result[0]
+
+
 def _backup(source: Path, target: Path, deadline: float | None = None) -> None:
     timeout = _duration(deadline, 5, "backup-deadline")
     with closing(sqlite3.connect(source, timeout=timeout)) as origin, closing(
@@ -295,10 +310,13 @@ def require_loaded_fallback(native: httpx.Response, private: httpx.Response,
 
 def require_viewer_denial(direct: httpx.Response, front: httpx.Response,
                           before_direct: tuple, before_front: tuple,
-                          after_direct: tuple, after_front: tuple) -> None:
+                          after_direct: tuple, after_front: tuple,
+                          before_versions: tuple[int, int],
+                          after_versions: tuple[int, int]) -> None:
     require(direct.status_code == front.status_code == 403, "viewer-denial")
     require(before_direct == before_front == after_direct == after_front and
             after_direct[2] == 0, "viewer-no-write")
+    require(before_versions == after_versions, "viewer-no-database-write")
 
 
 class Probe:
@@ -742,12 +760,19 @@ async def differential(direct_socket: Path, front_socket: Path,
                                        _database_state(front_db, deadline))
         require(before_direct == before_front, "viewer-before-state")
         data = {"subject": "Unauthorized bridge change"}
-        dpatch = await _request(direct, "PATCH", ROUTE, deadline=deadline, data=data)
-        fpatch = await _request(front, "PATCH", ROUTE, deadline=deadline, data=data)
+        with closing(_database_observer(direct_db, deadline)) as direct_observer, \
+             closing(_database_observer(front_db, deadline)) as front_observer:
+            before_versions = (_data_version(direct_observer, deadline),
+                               _data_version(front_observer, deadline))
+            dpatch = await _request(direct, "PATCH", ROUTE, deadline=deadline, data=data)
+            fpatch = await _request(front, "PATCH", ROUTE, deadline=deadline, data=data)
+            after_versions = (_data_version(direct_observer, deadline),
+                              _data_version(front_observer, deadline))
         after_direct, after_front = (_database_state(direct_db, deadline),
                                      _database_state(front_db, deadline))
         require_viewer_denial(dpatch, fpatch, before_direct, before_front,
-                              after_direct, after_front)
+                              after_direct, after_front,
+                              before_versions, after_versions)
 
 
 def _owner_app(socket: Path, database: Path, token: bytes) -> PythonFrontController:
@@ -852,6 +877,23 @@ async def loaded_control(socket: Path, database: Path, positive_native: bytes,
     require_loaded_fallback(native, private, front)
     require(native.content == positive_native, "loaded-positive-native-difference")
     require(plugin_route.status_code in (302, 403), "loaded-plugin-route-missing")
+    before = _database_state(database, deadline)
+    hook_app, hook_front = _front_client(socket)
+    async with hook_front:
+        login = await _request(hook_front, "POST", "/login", deadline=deadline,
+                               data={"username": "jsmith", "password": "jsmith"})
+        require(login.status_code == 302, "loaded-hook-login")
+        created = await _request(hook_front, "POST", "/issues", deadline=deadline,
+                                 data={"project_id": "1", "issue[tracker_id]": "2",
+                                       "issue[subject]": "Final plugin hook contract",
+                                       "issue[description]": "Final boot hook probe"})
+    location = urlsplit(created.headers.get("location", ""))
+    require(created.status_code == 302 and location.path.startswith("/issues/") and
+            location.scheme in ("", "http", "https"), "loaded-hook-redirect")
+    after = _database_state(database, deadline)
+    require(after[0] == before[0] + 1 and after[1:3] == before[1:3] and
+            after[3] == "Changed by plugin hook", "loaded-hook-write")
+    require(hook_app.issue_status_owned_responses == 0, "loaded-hook-promotion")
 
 
 async def run_probe(probe: Probe) -> None:
@@ -898,17 +940,29 @@ def main(argv: list[str] | None = None) -> int:
         return _cleanup_worker(args.cleanup_worker, args.scratch) if args.scratch else 2
     if args.wal_keeper:
         return _wal_worker(args.scratch, args.database) if args.scratch and args.database else 2
-    source = args.source.resolve(strict=True)
-    lock_file = args.lock_file or source / "Gemfile.lock"
-    if not lock_file.is_file():
-        print("plugin-bridge: missing-lock-file", file=sys.stderr)
-        return 2
-    os.environ["TZ"] = "UTC"
-    if hasattr(time, "tzset"):
-        time.tzset()
     probe: Probe | None = None
     stage = "passed"
     try:
+        try:
+            source = args.source.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ProbeError("source-unavailable") from exc
+        require(source.is_dir() and os.access(source, os.R_OK | os.X_OK),
+                "source-unavailable")
+        lock_file = args.lock_file or source / "Gemfile.lock"
+        try:
+            lock_file = lock_file.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ProbeError("missing-lock-file") from exc
+        require(lock_file.is_file(), "missing-lock-file")
+        try:
+            with lock_file.open("rb"):
+                pass
+        except OSError as exc:
+            raise ProbeError("lock-file-unavailable") from exc
+        os.environ["TZ"] = "UTC"
+        if hasattr(time, "tzset"):
+            time.tzset()
         probe = Probe(source, lock_file, inject_wrong_token=args.inject_wrong_token)
         asyncio.run(asyncio.wait_for(
             run_probe(probe), timeout=_duration(probe.run_deadline, PROBE_SECONDS,

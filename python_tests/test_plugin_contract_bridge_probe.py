@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import io
 import json
 import os
 import shutil
@@ -14,7 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from pathlib import Path
 from unittest import mock
 
@@ -128,10 +129,42 @@ class OwnerControlsTest(unittest.TestCase):
         self.assertEqual(2, status)
         self.assertIn("owner-positive-promotion", output.call_args.args[0])
 
+    def test_source_and_lock_failures_emit_only_fixed_stages(self) -> None:
+        source = Path(__file__).resolve().parent.parent
+
+        def assert_stage(args: list[str], stage: str) -> None:
+            output = io.StringIO()
+            with redirect_stderr(output):
+                self.assertEqual(2, bridge.main(args))
+            self.assertEqual(f"plugin-bridge: {stage}\n", output.getvalue())
+
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / "absent"
+            lock = Path(directory) / "Gemfile.lock"
+            lock.write_bytes(b"test-only")
+            assert_stage(["--source", str(missing), "--lock-file", str(lock)],
+                         "source-unavailable")
+            with mock.patch.object(bridge.os, "access", return_value=False):
+                assert_stage(["--source", str(source), "--lock-file", str(lock)],
+                             "source-unavailable")
+            assert_stage(["--source", str(source), "--lock-file", str(missing)],
+                         "missing-lock-file")
+            original_open = Path.open
+
+            def deny_lock(path, *args, **kwargs):
+                if path == lock:
+                    raise PermissionError(errno.EACCES, "synthetic denial")
+                return original_open(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "open", deny_lock):
+                assert_stage(["--source", str(source), "--lock-file", str(lock)],
+                             "lock-file-unavailable")
+
     def test_viewer_denial_rejects_write_or_success_response(self) -> None:
         before = (10, "Original", 0, "Original")
         denied = _response(403, b"denied")
-        bridge.require_viewer_denial(denied, denied, before, before, before, before)
+        bridge.require_viewer_denial(denied, denied, before, before, before, before,
+                                     (1, 1), (1, 1))
         for response, after in (
             (_response(200, b"changed"), before),
             (denied, (10, "Changed", 0, "Changed")),
@@ -140,7 +173,61 @@ class OwnerControlsTest(unittest.TestCase):
             with self.subTest(status=response.status_code, after=after):
                 with self.assertRaises(bridge.ProbeError):
                     bridge.require_viewer_denial(denied, response, before, before,
-                                                 before, after)
+                                                 before, after, (1, 1), (1, 1))
+
+    def test_viewer_denial_rejects_unrelated_committed_write(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "viewer.sqlite3"
+            with closing(sqlite3.connect(database)) as writer:
+                writer.execute("CREATE TABLE audit (event TEXT)")
+                writer.commit()
+                with closing(bridge._database_observer(database,
+                             time.monotonic() + 5)) as observer:
+                    before_version = bridge._data_version(observer, time.monotonic() + 5)
+                    writer.execute("INSERT INTO audit VALUES ('unrelated write')")
+                    writer.commit()
+                    after_version = bridge._data_version(observer, time.monotonic() + 5)
+            self.assertNotEqual(before_version, after_version)
+            unchanged_issue = (10, "Original", 0, "Original")
+            denied = _response(403, b"denied")
+            with self.assertRaisesRegex(bridge.ProbeError,
+                                        "viewer-no-database-write"):
+                bridge.require_viewer_denial(
+                    denied, denied, unchanged_issue, unchanged_issue,
+                    unchanged_issue, unchanged_issue,
+                    (before_version, 1), (after_version, 1),
+                )
+
+    def test_final_loaded_boot_rejects_missing_hook_write(self) -> None:
+        class Client:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return None
+
+        native = _response(200, self.native.content)
+        login = _response(302, b"")
+        created = _response(302, b"")
+        created.headers["location"] = "/issues/11"
+        before = (10, "Original", 0, "Changed by plugin hook")
+        after = (11, "Original", 0, "Final plugin hook contract")
+        app = mock.Mock(issue_status_owned_responses=0)
+        with mock.patch.object(bridge, "_direct_client", return_value=Client()), \
+             mock.patch.object(bridge, "_front_client", return_value=(app, Client())), \
+             mock.patch.object(bridge, "_owner_app"), \
+             mock.patch.object(bridge, "_owner_front", new_callable=mock.AsyncMock,
+                               return_value=bridge.OwnerResult(200, native.content, (), 0)), \
+             mock.patch.object(bridge, "_request", new_callable=mock.AsyncMock,
+                               side_effect=[native, native, _response(403, b""),
+                                            login, created]) as request, \
+             mock.patch.object(bridge, "_database_state", side_effect=[before, after]):
+            with self.assertRaisesRegex(bridge.ProbeError, "loaded-hook-write"):
+                asyncio.run(bridge.loaded_control(Path("/tmp/unused.sock"),
+                                                  Path("/tmp/unused.sqlite3"),
+                                                  native.content,
+                                                  time.monotonic() + 5))
+        self.assertEqual(("POST", "/issues"), request.await_args_list[-1].args[1:3])
 
     def test_missing_plugin_route_fails_loaded_control(self) -> None:
         class Client:

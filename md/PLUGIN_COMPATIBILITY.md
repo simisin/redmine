@@ -75,11 +75,15 @@ python3 tools/plugin_contract_bridge_probe.py
 The probe creates a private disposable worktree and two independent SQLite
 copies. It compares an authorized plugin route write, a read-only member's
 403 denial without a write, and a plugin hook's persisted change to a core
-issue creation through direct Puma and the Python front. It then requires a
+issue creation through direct Puma and the Python front. A persistent SQLite
+`data_version` observer must remain unchanged across each denied request,
+including writes to tables outside the issue snapshot. It then requires a
 plugin-free Issue Status JSON request to receive Rails' private approval and
 one actual Python response promotion. The plugin-free boot must have no
 registered plugins and its fixture route must return 404. The same request with
 the fixture plugin loaded must return native Rails bytes with zero promotions.
+The final plugin-loaded Puma boot repeats core issue creation and verifies the
+persisted hook result through the Python front.
 A wrong owner token must fail the positive control; CI runs that real negative
 case as a separate check. All owned processes, sockets and databases are
 verified absent before a passing run. The probe caps response bodies at
