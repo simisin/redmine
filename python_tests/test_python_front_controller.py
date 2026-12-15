@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Exercise the opt-in front controller against a real private Unix backend."""
 
+import ast
 import asyncio
 import hashlib
 import json
 import os
+import re
 import socket
 import sqlite3
 import stat
@@ -16,6 +18,7 @@ import unittest
 from contextlib import closing
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -579,6 +582,295 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
 
         await (front or self.front)(scope, receive, send)
         return output
+
+    def assert_xml_fail_closed(self, output, request_count):
+        self.assertEqual(502, output[0]["status"])
+        self.assertFalse(
+            any(item.get("body", b"") for item in output[1:]),
+            "Unexpected XML owner error body",
+        )
+        headers = output[0]["headers"]
+        self.assertFalse(
+            any(name.startswith(b"x-redmine-python-") for name, _ in headers),
+            "Private XML owner header leaked",
+        )
+        self.assertTrue(
+            [value for name, value in headers if name == b"content-length"] == [b"0"],
+            "Unexpected XML owner error content length",
+        )
+        self.assertTrue(
+            [value for name, value in headers if name == b"cache-control"] == [b"no-store"],
+            "Unexpected XML owner error cache policy",
+        )
+        self.assertEqual(request_count, len(self.backend.requests))
+        self.assertTrue(
+            all(
+                any(name.startswith(b"x-redmine-python-") for name, _ in request["headers"])
+                for request in self.backend.requests
+            ),
+            "Unexpected ordinary XML replay",
+        )
+
+    def assert_xml_native_reply(self, output, status, body, request_count):
+        self.assertEqual(status, output[0]["status"])
+        self.assertTrue(
+            b"".join(item.get("body", b"") for item in output[1:]) == body,
+            "Unexpected native XML body",
+        )
+        self.assertEqual(request_count, len(self.backend.requests))
+        self.assertFalse(
+            any(name.startswith(b"x-redmine-python-") for name, _ in output[0]["headers"]),
+            "Private XML owner header leaked",
+        )
+        self.assertTrue(
+            all(
+                any(name.startswith(b"x-redmine-python-") for name, _ in request["headers"])
+                for request in self.backend.requests
+            ),
+            "Unexpected ordinary XML replay",
+        )
+
+    def test_xml_two_approval_inventory_requires_review_on_expansion(self):
+        source = (ROOT / "tools/python_front_controller.py").read_text()
+        tree = ast.parse(source)
+        methods = {
+            node.name: node for node in ast.walk(tree)
+            if isinstance(node, ast.AsyncFunctionDef) and node.name.endswith("_xml_reply")
+        }
+        expected = {
+            "_issue_status_xml_reply", "_tracker_xml_reply", "_roles_xml_reply",
+            "_queries_xml_reply", "_projects_xml_reply", "_project_detail_xml_reply",
+            "_news_detail_xml_reply", "_project_news_index_xml_reply",
+            "_news_global_index_xml_reply", "_project_versions_index_xml_reply",
+            "_project_files_index_xml_reply", "_project_documents_index_xml_reply",
+            "_document_detail_xml_reply", "_version_detail_xml_reply",
+            "_issue_relation_detail_xml_reply", "_issue_category_detail_xml_reply",
+            "_issue_categories_index_xml_reply", "_wiki_index_xml_reply",
+            "_role_detail_xml_reply", "_issue_priorities_xml_reply",
+            "_enumeration_xml_reply",
+        }
+        self.assertEqual(expected, set(methods))
+        pre_first_fallback = {
+            "_news_global_index_xml_reply", "_project_versions_index_xml_reply",
+            "_project_files_index_xml_reply", "_project_documents_index_xml_reply",
+            "_issue_category_detail_xml_reply", "_issue_categories_index_xml_reply",
+            "_wiki_index_xml_reply",
+        }
+        for name, node in methods.items():
+            with self.subTest(method=name):
+                body = ast.get_source_segment(source, node)
+                self.assertEqual(2, body.count("fetch(True)"))
+                self.assertEqual(1, source.count(f"await self.{name}("))
+                first = body.index("first_status, first_raw")
+                self.assertEqual(name in pre_first_fallback, "ordinary()" in body[:first])
+                self.assertNotIn("ordinary()", body[first:])
+                for phase in ("first", "second"):
+                    checks = [
+                        item for item in node.body if isinstance(item, ast.If)
+                        and ast.get_source_segment(source, item.test).replace(" ", "")
+                        == f"{phase}_status!=204"
+                    ]
+                    self.assertEqual(1, len(checks))
+                    result = checks[0].body
+                    self.assertEqual(1, len(result))
+                    self.assertIsInstance(result[0], ast.Return)
+                    value = result[0].value
+                    self.assertIsInstance(value, ast.Tuple)
+                    self.assertEqual(phase + "_status", value.elts[0].id)
+
+        expected_modes = {
+            name.removeprefix("_").removesuffix("_reply") + "_owner_mode"
+            for name in expected if name != "_enumeration_xml_reply"
+        } | {
+            "document_categories_xml_owner_mode",
+            "time_entry_activities_xml_owner_mode",
+        }
+        modes = set(re.findall(r"self\.([a-z0-9_]+xml_owner_mode)", source))
+        self.assertEqual(expected_modes, modes)
+        guards = {path.name for path in (ROOT / "lib/redmine").glob("*xml_owner_guard.rb")}
+        expected_guards = {
+            name.removesuffix("_owner_mode").replace("queries_xml", "queries_index_xml")
+            .replace("wiki_index_xml", "project_wiki_index_xml") + "_owner_guard.rb"
+            for name in expected_modes
+        }
+        self.assertEqual(expected_guards, guards)
+
+    async def test_xml_two_approval_behavior_matrix_for_every_owner_mode(self):
+        normal = [(b"host", b"redmine.example.test"),
+                  (b"accept-encoding", b"identity")]
+        admin = normal + [(b"x-redmine-api-key", b"a" * 40)]
+        routes = (
+            ("issue_status", "issue_status", b"/issue_statuses.xml", normal),
+            ("tracker", "tracker", b"/trackers.xml", normal),
+            ("roles", "roles", b"/roles.xml", normal),
+            ("queries", "queries", b"/queries.xml", normal),
+            ("projects", "projects", b"/projects.xml", normal),
+            ("project_detail", "project_detail", b"/projects/11.xml", normal),
+            ("news_detail", "news_detail", b"/news/11.xml", normal),
+            ("project_news_index", "project_news_index", b"/projects/1/news.xml", normal),
+            ("news_global_index", "news_global_index", b"/news.xml", normal),
+            ("project_versions_index", "project_versions_index",
+             b"/projects/versions-parity/versions.xml", normal),
+            ("project_files_index", "project_files_index", b"/projects/3/files.xml", normal),
+            ("project_documents_index", "project_documents_index",
+             b"/projects/3/documents.xml", normal),
+            ("document_detail", "document_detail", b"/documents/11.xml", admin),
+            ("version_detail", "version_detail", b"/versions/11.xml", admin),
+            ("issue_relation_detail", "issue_relation_detail", b"/relations/9.xml", admin),
+            ("issue_category_detail", "issue_category_detail",
+             b"/issue_categories/9.xml", normal),
+            ("issue_categories_index", "issue_categories_index",
+             b"/projects/3/issue_categories.xml", normal),
+            ("wiki_index", "wiki_index", b"/projects/ecookbook/wiki/index.xml", normal),
+            ("role_detail", "role_detail", b"/roles/3.xml", normal),
+        )
+        matrix_modes = {mode for mode, _renderer, _path, _headers in routes} | {
+            "issue_priorities", "document_categories", "time_entry_activities",
+        }
+        source = (ROOT / "tools/python_front_controller.py").read_text()
+        live_modes = {
+            mode.removesuffix("_xml_owner_mode")
+            for mode in re.findall(r"self\.([a-z0-9_]+xml_owner_mode)", source)
+        }
+        self.assertEqual(live_modes, matrix_modes)
+        original_directory = self.directory
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            for mode, renderer, path, headers in routes:
+                with tempfile.TemporaryDirectory() as case_directory:
+                    self.directory = SimpleNamespace(name=case_directory)
+                    _fixture, front, approval = getattr(
+                        self, f"prepare_{mode}_xml_owner"
+                    )()
+                    await self._check_xml_two_approval_behavior(
+                        mode, front, approval, path, headers, renderer,
+                    )
+
+            with tempfile.TemporaryDirectory() as case_directory:
+                self.directory = SimpleNamespace(name=case_directory)
+                _fixture, _token, front = self.prepare_issue_priorities_xml_owner()
+                approval = (204, self.issue_priorities_xml_approval_headers(), [b""])
+                await self._check_xml_two_approval_behavior(
+                    "issue_priorities", front, approval,
+                    b"/enumerations/issue_priorities.xml", normal, "issue_priorities",
+                )
+
+            for mode, path, prefix, domain, model, root, child, row in (
+                ("document_categories", DOCUMENT_CATEGORIES_XML_PATH,
+                 DOCUMENT_CATEGORIES_XML_PREFIX, "document-category-xml-v1",
+                 "DocumentCategory", "document_categories", "document_category",
+                 (2, 1, "Category", False, False)),
+                ("time_entry_activities", TIME_ENTRY_ACTIVITIES_XML_PATH,
+                 TIME_ENTRY_ACTIVITIES_XML_PREFIX, "time-entry-activity-xml-v1",
+                 "TimeEntryActivity", "time_entry_activities", "time_entry_activity",
+                 (4, 2, "Activity", True, True)),
+            ):
+                with tempfile.TemporaryDirectory() as case_directory:
+                    self.directory = SimpleNamespace(name=case_directory)
+                    _fixture, front, _category_token, _activity_token = (
+                        self.prepare_enumeration_xml_owners()
+                    )
+                    approval = (
+                        204, self.enumeration_xml_approval(
+                            prefix, domain, model, root, child, row,
+                        ), [b""],
+                    )
+                    await self._check_xml_two_approval_behavior(
+                        mode, front, approval, path, normal, mode,
+                    )
+        finally:
+            self.directory = original_directory
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+
+    async def _check_xml_two_approval_behavior(
+        self, mode, front, approval, path, headers, renderer,
+    ):
+        body = b"<native/>"
+        public_headers = [
+            (b"content-type", b"application/xml"),
+            (b"content-length", str(len(body)).encode("ascii")),
+            (b"cache-control", b"private"),
+            (b"x-frame-options", b"SAMEORIGIN"),
+        ]
+        sentinel = (200, [], [b"<unexpected-replay/>"])
+
+        async def request_with(*responses):
+            self.backend.requests.clear()
+            self.backend.scripted_responses = [*responses, sentinel]
+            return await self.request(
+                front=front, method="GET", path=path, query=b"",
+                chunks=[b""], headers=headers,
+            )
+
+        for status in (200, 401, 403, 404):
+            for prefixed in (False, True):
+                with self.subTest(mode=mode, phase="first-native",
+                                  status=status, prefixed=prefixed):
+                    native_headers = public_headers + (
+                        [(b"x-redmine-python-unexpected", b"synthetic")]
+                        if prefixed else []
+                    )
+                    output = await request_with((status, native_headers, [body]))
+                    self.assert_xml_native_reply(output, status, body, 1)
+                    self.assertEqual(1, len(self.backend.scripted_responses))
+                    self.assertIn((b"content-type", b"application/xml"),
+                                  output[0]["headers"])
+                    self.assertIn((b"cache-control", b"private"),
+                                  output[0]["headers"])
+                    self.assertIn((b"content-length", str(len(body)).encode("ascii")),
+                                  output[0]["headers"])
+                    self.assertIn((b"x-frame-options", b"SAMEORIGIN"),
+                                  output[0]["headers"])
+
+        for prefixed in (False, True):
+            with self.subTest(mode=mode, phase="second-native", prefixed=prefixed):
+                native_headers = public_headers + (
+                    [(b"x-redmine-python-unexpected", b"synthetic")]
+                    if prefixed else []
+                )
+                output = await request_with(approval, (403, native_headers, [body]))
+                self.assert_xml_native_reply(output, 403, body, 2)
+                self.assertEqual(1, len(self.backend.scripted_responses))
+                self.assertIn((b"content-type", b"application/xml"),
+                              output[0]["headers"])
+                self.assertIn((b"cache-control", b"private"),
+                              output[0]["headers"])
+                self.assertIn((b"content-length", str(len(body)).encode("ascii")),
+                              output[0]["headers"])
+                self.assertIn((b"x-frame-options", b"SAMEORIGIN"),
+                              output[0]["headers"])
+
+        with self.subTest(mode=mode, phase="first-ambiguous-204"):
+            output = await request_with(
+                (204, [(b"cache-control", b"private, no-store"),
+                       (b"content-length", b"0")], [b""])
+            )
+            self.assert_xml_fail_closed(output, 1)
+            self.assertEqual(1, len(self.backend.scripted_responses))
+
+        digest_headers = [
+            (name, b"0" * 64 if name.endswith(b"digest") else value)
+            for name, value in approval[1]
+        ]
+        self.assertNotEqual(approval[1], digest_headers)
+        with self.subTest(mode=mode, phase="second-digest-mismatch"):
+            output = await request_with(approval, (204, digest_headers, [b""]))
+            self.assert_xml_fail_closed(output, 2)
+            self.assertEqual(1, len(self.backend.scripted_responses))
+
+        with self.subTest(mode=mode, phase="post-first-read-timeout"):
+            with patch(f"python_front_controller.{renderer}_xml",
+                       side_effect=TimeoutError("synthetic renderer timeout")):
+                output = await request_with(approval)
+            self.assert_xml_fail_closed(output, 1)
+            self.assertEqual(1, len(self.backend.scripted_responses))
+        self.assertEqual(0, getattr(front, f"{mode}_xml_owned_responses"))
 
     async def test_forwards_encoded_path_streams_and_end_to_end_headers(self):
         headers = [
@@ -3223,7 +3515,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(front._issue_priorities_xml_approval(204, approval + [extra], b""))
         self.assertIsNone(front._issue_priorities_xml_approval(204, approval, b"effect"))
 
-    async def test_issue_priorities_xml_bad_second_approval_fetches_ordinary_rails(self):
+    async def test_issue_priorities_xml_bad_second_approval_fails_closed(self):
         _, _, front = self.prepare_issue_priorities_xml_owner()
         approval = self.issue_priorities_xml_approval_headers()
         ordinary = b"rails-fallback"
@@ -3238,13 +3530,10 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             query=b"", chunks=[b""],
             headers=[(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")],
         )
-        self.assertEqual(ordinary, b"".join(item.get("body", b"") for item in output[1:]))
-        self.assertEqual(3, len(self.backend.requests))
-        self.assertNotIn(ISSUE_PRIORITIES_XML_PREFLIGHT_HEADER,
-                         [name for name, _ in self.backend.requests[-1]["headers"]])
+        self.assert_xml_fail_closed(output, 2)
         self.assertEqual(0, front.issue_priorities_xml_owned_responses)
 
-    async def test_issue_priorities_xml_snapshot_unavailable_fetches_ordinary_rails(self):
+    async def test_issue_priorities_xml_snapshot_unavailable_fails_closed(self):
         database, _, front = self.prepare_issue_priorities_xml_owner()
         with sqlite3.connect(database) as connection:
             connection.execute("UPDATE settings SET value = '0' WHERE name = 'rest_api_enabled'")
@@ -3259,11 +3548,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             query=b"", chunks=[b""],
             headers=[(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")],
         )
-        self.assertEqual(200, output[0]["status"])
-        self.assertEqual(ordinary, b"".join(item.get("body", b"") for item in output[1:]))
-        self.assertEqual(2, len(self.backend.requests))
-        self.assertNotIn(ISSUE_PRIORITIES_XML_PREFLIGHT_HEADER,
-                         [name for name, _ in self.backend.requests[-1]["headers"]])
+        self.assert_xml_fail_closed(output, 1)
         self.assertEqual(0, front.issue_priorities_xml_owned_responses)
 
     def prepare_enumeration_xml_owners(self):
@@ -3344,7 +3629,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, front.document_categories_xml_owned_responses)
         self.assertEqual(1, front.time_entry_activities_xml_owned_responses)
 
-    async def test_enumeration_xml_malformed_second_approval_uses_ordinary_rails(self):
+    async def test_enumeration_xml_malformed_second_approval_fails_closed(self):
         _, front, _, _ = self.prepare_enumeration_xml_owners()
         approval = self.enumeration_xml_approval(
             DOCUMENT_CATEGORIES_XML_PREFIX, "document-category-xml-v1",
@@ -3364,13 +3649,10 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             headers=[(b"host", b"redmine.example.test"),
                      (b"accept-encoding", b"identity")],
         )
-        self.assertEqual(ordinary, b"".join(item.get("body", b"") for item in output[1:]))
-        self.assertEqual(3, len(self.backend.requests))
-        self.assertNotIn(DOCUMENT_CATEGORIES_XML_PREFIX + b"preflight",
-                         [name for name, _ in self.backend.requests[-1]["headers"]])
+        self.assert_xml_fail_closed(output, 2)
         self.assertEqual(0, front.document_categories_xml_owned_responses)
 
-    async def test_enumeration_xml_changed_digest_uses_ordinary_rails(self):
+    async def test_enumeration_xml_changed_digest_fails_closed(self):
         _, front, _, _ = self.prepare_enumeration_xml_owners()
         cases = (
             (DOCUMENT_CATEGORIES_XML_PATH, DOCUMENT_CATEGORIES_XML_PREFIX,
@@ -3398,10 +3680,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     headers=[(b"host", b"redmine.example.test"),
                              (b"accept-encoding", b"identity")],
                 )
-                self.assertEqual(ordinary, b"".join(item.get("body", b"") for item in output[1:]))
-                self.assertEqual(3, len(self.backend.requests))
-                self.assertNotIn(prefix + b"preflight",
-                                 [name for name, _ in self.backend.requests[-1]["headers"]])
+                self.assert_xml_fail_closed(output, 2)
         self.assertEqual(0, front.document_categories_xml_owned_responses)
         self.assertEqual(0, front.time_entry_activities_xml_owned_responses)
 
@@ -10384,15 +10663,14 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         for request in self.backend.requests:
             self.assertIn((ISSUE_STATUS_XML_PREFLIGHT_HEADER, front.issue_status_xml_owner_token), request["headers"])
 
-    async def test_issue_status_xml_owner_preserves_ordinary_204_and_plugin_fallback(self):
+    async def test_issue_status_xml_owner_rejects_ambiguous_204_and_preserves_plugin_native(self):
         _, front, approval = self.prepare_issue_status_xml_owner()
         ordinary_204 = (204, [(b"cache-control", b"no-store")], [b""])
         self.backend.scripted_responses = [ordinary_204]
         output = await self.request(
             front=front, method="GET", path=b"/issue_statuses.xml", query=b"", chunks=[b""],
         )
-        self.assertEqual(204, output[0]["status"])
-        self.assertEqual(1, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
         self.backend.requests.clear()
         self.backend.scripted_responses = [approval, ordinary_204]
         previous_tz = os.environ.get("TZ")
@@ -10408,8 +10686,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             else:
                 os.environ["TZ"] = previous_tz
             time.tzset()
-        self.assertEqual(204, output[0]["status"])
-        self.assertEqual(2, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 2)
         self.backend.requests.clear()
         plugin = (200, [(b"content-type", b"application/xml")], [b"<plugin/>"])
         self.backend.scripted_responses = [plugin]
@@ -10447,10 +10724,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             else:
                 os.environ["TZ"] = previous_tz
             time.tzset()
-        self.assertEqual(b"<fallback/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
-        self.assertNotIn(ISSUE_STATUS_XML_PREFLIGHT_HEADER,
-                         [name for name, _ in self.backend.requests[-1]["headers"]])
+        self.assert_xml_fail_closed(output, 1)
 
 
     def prepare_role_detail_xml_owner(self):
@@ -10561,14 +10835,11 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/roles/3.xml", query=b"",
             chunks=[b""], headers=self.roles_xml_headers(),
         )
-        self.assertEqual(b"<rails/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
 
-        self.assertNotIn(ROLE_DETAIL_XML_PREFLIGHT_HEADER,
-                         [name for name, _ in self.backend.requests[-1]["headers"]])
         self.assertEqual(0, front.role_detail_xml_owned_responses)
 
-    async def test_role_detail_xml_missing_stable_header_at_either_approval_falls_back(self):
+    async def test_role_detail_xml_missing_stable_header_at_either_approval_fails_closed(self):
         _, front, approval = self.prepare_role_detail_xml_owner()
         stable = (
             b"x-frame-options", b"x-xss-protection", b"x-content-type-options",
@@ -10594,10 +10865,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                             front=front, method="GET", path=b"/roles/3.xml", query=b"",
                             chunks=[b""], headers=self.roles_xml_headers(),
                         )
-                        self.assertEqual(b"<rails/>", output[1]["body"])
-                        self.assertEqual(position + 2, len(self.backend.requests))
-                        self.assertNotIn(ROLE_DETAIL_XML_PREFLIGHT_HEADER,
-                                         [name for name, _ in self.backend.requests[-1]["headers"]])
+                        self.assert_xml_fail_closed(output, position + 1)
                         self.assertEqual(0, front.role_detail_xml_owned_responses)
         finally:
             if previous_tz is None:
@@ -10636,7 +10904,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(1, len(self.backend.requests))
             self.assertEqual(0, front.role_detail_xml_owned_responses)
 
-    async def test_role_detail_xml_second_approval_preserves_ordinary_response_once(self):
+    async def test_role_detail_xml_second_approval_passes_native_once(self):
         _, front, approval = self.prepare_role_detail_xml_owner()
         previous_tz = os.environ.get("TZ")
         try:
@@ -10667,10 +10935,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 front=front, method="GET", path=b"/roles/3.xml", query=b"",
                 chunks=[b""], headers=self.roles_xml_headers(),
             )
-            self.assertEqual(b"<rails/>", output[1]["body"])
-            self.assertEqual(3, len(self.backend.requests))
-            self.assertNotIn(ROLE_DETAIL_XML_PREFLIGHT_HEADER,
-                             [name for name, _ in self.backend.requests[-1]["headers"]])
+            self.assert_xml_fail_closed(output, 2)
             self.assertEqual(0, front.role_detail_xml_owned_responses)
         finally:
             if previous_tz is None:
@@ -10875,10 +11140,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/roles.xml", query=b"", chunks=[b""],
             headers=self.roles_xml_headers(),
         )
-        self.assertEqual(b"<rails/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
-        self.assertNotIn(ROLES_XML_PREFLIGHT_HEADER,
-                         [name for name, _ in self.backend.requests[-1]["headers"]])
+        self.assert_xml_fail_closed(output, 1)
         self.backend.requests.clear()
         with closing(sqlite3.connect(database)) as db, db:
             db.execute("UPDATE roles SET name = 'Changed' WHERE id = 3")
@@ -10897,8 +11159,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             else:
                 os.environ["TZ"] = previous_tz
             time.tzset()
-        self.assertEqual(b"<fallback/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
         self.assertEqual(0, front.roles_xml_owned_responses)
         with closing(sqlite3.connect(database)) as db, db:
             db.execute("UPDATE roles SET name = 'A & <B>' WHERE id = 3")
@@ -10926,11 +11187,10 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             else:
                 os.environ["TZ"] = previous_tz
             time.tzset()
-        self.assertEqual(b"<rails/>", output[1]["body"])
-        self.assertEqual(3, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 2)
         self.assertEqual(0, front.roles_xml_owned_responses)
 
-    async def test_roles_xml_owner_retries_unmarked_204_as_ordinary_request(self):
+    async def test_roles_xml_owner_rejects_unmarked_204_without_replay(self):
         _, front, approval = self.prepare_roles_xml_owner()
         stripped = (
             204,
@@ -10960,17 +11220,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                         front=front, method="GET", path=b"/roles.xml", query=b"",
                         chunks=[b""], headers=self.roles_xml_headers(),
                     )
-                    self.assertEqual(200, output[0]["status"])
-                    self.assertEqual(b"<roles/>", output[1]["body"])
-                    self.assertEqual(ordinary_headers[:-1], [
-                        (name, value) for name, value in output[0]["headers"]
-                        if name != b"date"
-                    ])
-                    self.assertEqual(1, sum(
-                        name == b"date" for name, _ in output[0]["headers"]
-                    ))
-                    self.assertEqual(len(expected_marked), len(self.backend.requests))
-                    self.assertEqual(expected_marked, [
+                    self.assert_xml_fail_closed(output, len(expected_marked) - 1)
+                    self.assertEqual(expected_marked[:-1], [
                         (ROLES_XML_PREFLIGHT_HEADER, front.roles_xml_owner_token)
                         in request["headers"] for request in self.backend.requests
                     ])
@@ -11151,8 +11402,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/queries.xml", query=b"", chunks=[b""],
             headers=self.queries_xml_headers(),
         )
-        self.assertEqual(b"<rails/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
         self.backend.requests.clear()
         with closing(sqlite3.connect(database)) as db, db:
             db.execute("UPDATE queries SET name = 'Changed' WHERE id = 11")
@@ -11171,8 +11421,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             else:
                 os.environ["TZ"] = previous_tz
             time.tzset()
-        self.assertEqual(b"<fallback/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
         for headers in (
             [(b"host", b"redmine.example.test")],
             self.queries_xml_headers() + [(b"cookie", b"session=client")],
@@ -11206,9 +11455,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     front=front, method="GET", path=b"/queries.xml", query=b"",
                     chunks=[b""], headers=self.queries_xml_headers(),
                 )
-                self.assertEqual(200, output[0]["status"])
-                self.assertEqual(b"<rails/>", output[1]["body"])
-                self.assertEqual(count, len(self.backend.requests))
+                self.assert_xml_fail_closed(output, count - 1)
                 self.assertEqual(0, front.queries_xml_owned_responses)
         finally:
             if previous_tz is None:
@@ -11282,7 +11529,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         return database, front, approval
 
-    async def test_projects_xml_owner_uses_two_approvals_and_falls_back(self):
+    async def test_projects_xml_owner_uses_two_approvals_and_fails_closed_on_drift(self):
         database, front, approval = self.prepare_projects_xml_owner()
         headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
         self.backend.scripted_responses = [approval, approval]
@@ -11338,8 +11585,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             else:
                 os.environ["TZ"] = previous_tz
             time.tzset()
-        self.assertEqual(b"<rails/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
 
         self.backend.requests.clear()
         self.backend.scripted_responses = [approval, (200, [], [b"<handler-fallback/>"])]
@@ -11348,8 +11594,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 front=front, method="GET", path=b"/projects.xml", query=b"",
                 chunks=[b""], headers=headers,
             )
-        self.assertEqual(b"<handler-fallback/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
         self.assertFalse(any(name.startswith(b"x-redmine-python-")
                              for name, _ in output[0]["headers"]))
 
@@ -11409,7 +11654,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         return database, front, approval
 
-    async def test_project_detail_xml_uses_two_approvals_and_fallback(self):
+    async def test_project_detail_xml_uses_two_approvals_and_fails_closed_on_drift(self):
         database, front, approval = self.prepare_project_detail_xml_owner()
         headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
         self.backend.scripted_responses = [approval, approval]
@@ -11456,8 +11701,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 front=front, method="GET", path=b"/projects/11.xml", query=b"",
                 chunks=[b""], headers=headers,
             )
-        self.assertEqual(b"<rails/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
 
         os.environ["TZ"] = "UTC"
         time.tzset()
@@ -11474,9 +11718,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 front=front, method="GET", path=b"/projects/11.xml", query=b"",
                 chunks=[b""], headers=headers,
             )
-            self.assertEqual(200, output[0]["status"])
-            self.assertIn(output[1]["body"], {b"<stripped-first/>", b"<stripped-second/>"})
-            self.assertEqual(expected_requests, len(self.backend.requests))
+            self.assert_xml_fail_closed(output, expected_requests - 1)
             self.assertFalse(any(name.startswith(b"x-redmine-python-")
                                  for name, _ in output[0]["headers"]))
         if previous_tz is None:
@@ -11511,12 +11753,10 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             else:
                 os.environ["TZ"] = previous_tz
             time.tzset()
-        self.assertEqual(200, output[0]["status"])
-        self.assertEqual(b"<current-rails/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
         self.assertEqual(0, front.project_detail_xml_owned_responses)
 
-    async def test_project_detail_xml_race_categories_fall_back_once(self):
+    async def test_project_detail_xml_race_categories_fail_closed(self):
         mutations = {
             "visibility": "UPDATE projects SET is_public = 0 WHERE id = 11",
             "role": "UPDATE roles SET permissions = '--- [:view_project]' WHERE id = 9",
@@ -11549,9 +11789,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                             front=front, method="GET", path=b"/projects/11.xml", query=b"",
                             chunks=[b""], headers=headers,
                         )
-                    self.assertEqual(200, output[0]["status"])
-                    self.assertEqual(b"<current-rails/>", output[1]["body"])
-                    self.assertEqual(2, len(self.backend.requests))
+                    self.assert_xml_fail_closed(output, 1)
                     self.assertEqual(0, front.project_detail_xml_owned_responses)
         finally:
             if previous_tz is None:
@@ -11560,7 +11798,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 os.environ["TZ"] = previous_tz
             time.tzset()
 
-    async def test_project_detail_xml_file_replacement_during_read_falls_back(self):
+    async def test_project_detail_xml_file_replacement_during_read_fails_closed(self):
         database, front, approval = self.prepare_project_detail_xml_owner()
         self.backend.scripted_responses = [approval, (200, [], [b"<current-rails/>"])]
         headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
@@ -11592,9 +11830,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 os.environ["TZ"] = previous_tz
             time.tzset()
         self.assertEqual(2, calls)
-        self.assertEqual(200, output[0]["status"])
-        self.assertEqual(b"<current-rails/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
         self.assertEqual(0, front.project_detail_xml_owned_responses)
 
     async def test_project_detail_xml_refuses_missing_wal_sidecars(self):
@@ -11666,7 +11902,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 os.environ["TZ"] = previous_tz
             time.tzset()
 
-    async def test_project_detail_xml_wal_and_shm_file_changes_fall_back(self):
+    async def test_project_detail_xml_wal_and_shm_file_changes_fail_closed(self):
         headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
         previous_tz = os.environ.get("TZ")
         try:
@@ -11723,9 +11959,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                                 query=b"", chunks=[b""], headers=headers,
                             )
                     self.assertEqual(2, calls)
-                    self.assertEqual(200, output[0]["status"])
-                    self.assertEqual(b"<ordinary/>", output[1]["body"])
-                    self.assertEqual(2, len(self.backend.requests))
+                    self.assert_xml_fail_closed(output, 1)
                     self.assertEqual(0, front.project_detail_xml_owned_responses)
                     for suffix in ("-wal", "-shm", "-shm.target", "-shm.replacement"):
                         Path(f"{database}{suffix}").unlink(missing_ok=True)
@@ -11766,8 +12000,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     front=front, method="GET", path=b"/projects/11.xml", query=b"",
                     chunks=[b""], headers=headers,
                 )
-                self.assertEqual(b"<ordinary/>", output[1]["body"])
-                self.assertEqual(2, len(self.backend.requests))
+                self.assert_xml_fail_closed(output, 1)
 
         self.backend.requests.clear()
         self.backend.scripted_responses = [(200, [], [b"<plugin-native/>"])]
@@ -11857,24 +12090,37 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                           request["headers"])
             self.assertIn((b"accept-encoding", b"identity"), request["headers"])
 
-    async def test_tracker_xml_owner_passes_ordinary_responses_and_rejects_stale_rows(self):
+    async def test_tracker_xml_owner_passes_native_responses_and_rejects_stale_rows(self):
         database, front, approval = self.prepare_tracker_xml_owner()
         ordinary_204 = (204, [(b"cache-control", b"no-store")], [b""])
-        for scripted, expected_status in (
-            ([ordinary_204], 204),
-            ([approval, ordinary_204], 204),
-            ([(200, [(b"content-type", b"application/xml")], [b"<plugin/>"])], 200),
-        ):
-            expected_requests = len(scripted)
-            self.backend.requests.clear()
-            self.backend.scripted_responses = scripted
-            output = await self.request(
-                front=front, method="GET", path=b"/trackers.xml", query=b"", chunks=[b""],
-                headers=self.tracker_xml_headers(),
-            )
-            self.assertEqual(expected_status, output[0]["status"])
-            self.assertEqual(expected_requests, len(self.backend.requests))
-            self.assertEqual(0, front.tracker_xml_owned_responses)
+        previous_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            for scripted, expected_status in (
+                ([ordinary_204], 204),
+                ([approval, ordinary_204], 204),
+                ([(200, [(b"content-type", b"application/xml")], [b"<plugin/>"])], 200),
+            ):
+                expected_requests = len(scripted)
+                self.backend.requests.clear()
+                self.backend.scripted_responses = scripted
+                output = await self.request(
+                    front=front, method="GET", path=b"/trackers.xml", query=b"", chunks=[b""],
+                    headers=self.tracker_xml_headers(),
+                )
+                if expected_status == 204:
+                    self.assert_xml_fail_closed(output, expected_requests)
+                else:
+                    self.assertEqual(expected_status, output[0]["status"])
+                    self.assertEqual(expected_requests, len(self.backend.requests))
+                self.assertEqual(0, front.tracker_xml_owned_responses)
+        finally:
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
         with closing(sqlite3.connect(database)) as db, db:
             db.execute("UPDATE trackers SET name = 'Changed' WHERE id = 3")
         self.backend.requests.clear()
@@ -11893,10 +12139,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             else:
                 os.environ["TZ"] = previous_tz
             time.tzset()
-        self.assertEqual(b"<fallback/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
-        self.assertNotIn(TRACKER_XML_PREFLIGHT_HEADER,
-                         [name for name, _ in self.backend.requests[-1]["headers"]])
+        self.assert_xml_fail_closed(output, 1)
 
     async def test_tracker_xml_owner_rejects_compression_spoof_and_malformed_approval(self):
         _, front, approval = self.prepare_tracker_xml_owner()
@@ -11958,11 +12201,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             else:
                 os.environ["TZ"] = previous_tz
             time.tzset()
-        self.assertEqual(b"<rails/>", output[1]["body"])
-        self.assertEqual(3, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 2)
         self.assertEqual(0, front.tracker_xml_owned_responses)
-        self.assertNotIn(TRACKER_XML_PREFLIGHT_HEADER,
-                         [name for name, _ in self.backend.requests[-1]["headers"]])
 
 
     def prepare_news_detail_xml_owner(self):
@@ -12028,7 +12268,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         return database, front, approval
 
-    async def test_news_detail_xml_two_approvals_and_native_fallback(self):
+    async def test_news_detail_xml_two_approvals_and_native_dispatch(self):
         database, front, approval = self.prepare_news_detail_xml_owner()
         headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
         previous_tz = os.environ.get("TZ")
@@ -12069,8 +12309,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     front=front, method="GET", path=b"/news/11.xml", query=b"",
                     chunks=[b""], headers=headers,
                 )
-            self.assertEqual(b"<fallback/>", output[1]["body"])
-            self.assertEqual(2, len(self.backend.requests))
+            self.assert_xml_fail_closed(output, 1)
         finally:
             if previous_tz is None:
                 os.environ.pop("TZ", None)
@@ -12095,8 +12334,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 front=front, method="GET", path=b"/news/11.xml", query=b"",
                 chunks=[b""], headers=headers,
             )
-            self.assertEqual(b"<fallback/>", output[1]["body"])
-            self.assertEqual(3, len(self.backend.requests))
+            self.assert_xml_fail_closed(output, 2)
             self.assertEqual(0, front.news_detail_xml_owned_responses)
 
             self.backend.requests.clear()
@@ -12114,7 +12352,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 os.environ["TZ"] = previous_tz
             time.tzset()
 
-    async def test_news_detail_xml_database_races_fall_back_once(self):
+    async def test_news_detail_xml_database_races_fail_closed(self):
         changes = {
             "text": "UPDATE news SET title = 'changed' WHERE id = 11",
             "visibility": "UPDATE projects SET is_public = 0 WHERE id = 2",
@@ -12151,8 +12389,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                                 (b"accept-encoding", b"identity"),
                             ],
                         )
-                    self.assertEqual(b"<native/>", output[1]["body"])
-                    self.assertEqual(2, len(self.backend.requests))
+                    self.assert_xml_fail_closed(output, 1)
                     self.assertEqual(0, front.news_detail_xml_owned_responses)
         finally:
             if previous_tz is None:
@@ -12220,7 +12457,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 os.environ["TZ"] = previous_tz
             time.tzset()
 
-    async def test_news_detail_xml_file_replacement_falls_back(self):
+    async def test_news_detail_xml_file_replacement_fails_closed(self):
         database, front, approval = self.prepare_news_detail_xml_owner()
         self.backend.scripted_responses = [approval, (200, [], [b"<native/>"])]
         replacement = database.with_name("news_replacement.sqlite3")
@@ -12249,8 +12486,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     ],
                 )
             self.assertGreaterEqual(calls, 2)
-            self.assertEqual(b"<native/>", output[1]["body"])
-            self.assertEqual(2, len(self.backend.requests))
+            self.assert_xml_fail_closed(output, 1)
             self.assertEqual(0, front.news_detail_xml_owned_responses)
         finally:
             if previous_tz is None:
@@ -12259,7 +12495,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 os.environ["TZ"] = previous_tz
             time.tzset()
 
-    async def test_news_detail_xml_shm_replacement_falls_back(self):
+    async def test_news_detail_xml_shm_replacement_fails_closed(self):
         database, front, approval = self.prepare_news_detail_xml_owner()
         self.backend.scripted_responses = [approval, (200, [], [b"<native/>"])]
         previous_tz = os.environ.get("TZ")
@@ -12302,8 +12538,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotEqual(original, news_detail_xml_shm_fingerprint(
                     shm, time.monotonic() + 2,
                 ))
-                self.assertEqual(b"<native/>", output[1]["body"])
-                self.assertEqual(2, len(self.backend.requests))
+                self.assert_xml_fail_closed(output, 1)
                 self.assertEqual(0, front.news_detail_xml_owned_responses)
         finally:
             if previous_tz is None:
@@ -12369,7 +12604,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         return database, front, approval
 
-    async def test_project_versions_index_xml_two_approvals_and_fallback(self):
+    async def test_project_versions_index_xml_pre_first_native_and_post_first_fail_closed(self):
         database, front, approval = self.prepare_project_versions_index_xml_owner()
         headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
         previous_tz = os.environ.get("TZ")
@@ -12407,10 +12642,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 front=front, method="GET", path=b"/projects/versions-parity/versions.xml",
                 query=b"", chunks=[b""], headers=headers,
             )
-            self.assertEqual(b"<fallback/>", output[1]["body"])
-            self.assertEqual(3, len(self.backend.requests))
-            self.assertNotIn(PROJECT_VERSIONS_INDEX_XML_PREFLIGHT_HEADER,
-                             [name for name, _ in self.backend.requests[-1]["headers"]])
+            self.assert_xml_fail_closed(output, 2)
 
             self.backend.requests.clear()
             malicious = (
@@ -12421,10 +12653,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 front=front, method="GET", path=b"/projects/versions-parity/versions.xml",
                 query=b"", chunks=[b""], headers=headers,
             )
-            self.assertEqual(b"<fallback/>", output[1]["body"])
-            self.assertEqual(2, len(self.backend.requests))
-            self.assertNotIn(PROJECT_VERSIONS_INDEX_XML_PREFLIGHT_HEADER,
-                             [name for name, _ in self.backend.requests[-1]["headers"]])
+            self.assert_xml_fail_closed(output, 1)
         finally:
             if previous_tz is None:
                 os.environ.pop("TZ", None)
@@ -12553,7 +12782,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         return database, front, approval
 
-    async def test_project_files_index_xml_two_approvals_and_fallback(self):
+    async def test_project_files_index_xml_pre_first_native_and_post_first_fail_closed(self):
         database, front, approval = self.prepare_project_files_index_xml_owner()
         headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
         previous_tz = os.environ.get("TZ")
@@ -12588,8 +12817,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 front=front, method="GET", path=b"/projects/3/files.xml",
                 query=b"", chunks=[b""], headers=headers,
             )
-            self.assertEqual(b"<native/>", output[1]["body"])
-            self.assertEqual(3, len(self.backend.requests))
+            self.assert_xml_fail_closed(output, 2)
         finally:
             if previous_tz is None:
                 os.environ.pop("TZ", None)
@@ -12733,7 +12961,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         return fixture, front, approval
 
-    async def test_news_global_index_xml_two_approvals_and_fallback(self):
+    async def test_news_global_index_xml_two_approvals_and_native_second(self):
         fixture, front, approval = self.prepare_news_global_index_xml_owner()
         headers = [(b"host", b"redmine.example.test"),
                    (b"accept-encoding", b"identity")]
@@ -12765,10 +12993,26 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/news.xml",
             query=b"", chunks=[b""], headers=headers,
         )
-        self.assertEqual(b"<fallback/>", output[1]["body"])
-        self.assertEqual(3, len(self.backend.requests))
-        self.assertNotIn(NEWS_GLOBAL_INDEX_XML_PREFLIGHT_HEADER,
-                         [name for name, _ in self.backend.requests[-1]["headers"]])
+        self.assert_xml_fail_closed(output, 2)
+
+        self.backend.requests.clear()
+        native_observations = []
+        self.backend.http_callback = lambda _request: native_observations.append(1)
+        try:
+            self.backend.scripted_responses = [
+                approval,
+                (403, [(NEWS_GLOBAL_INDEX_XML_PREFLIGHT_HEADER, b"denied")], [b"private"]),
+                (200, [], [b"<unexpected-replay/>"]),
+            ]
+            output = await self.request(
+                front=front, method="GET", path=b"/news.xml",
+                query=b"", chunks=[b""], headers=headers,
+            )
+            self.assert_xml_native_reply(output, 403, b"private", 2)
+            self.assertEqual(2, len(native_observations))
+            self.assertEqual(1, len(self.backend.scripted_responses))
+        finally:
+            self.backend.http_callback = None
 
         for path, extra, query in (
             (b"/news.xml", [(b"cookie", b"synthetic=client")], b""),
@@ -12811,8 +13055,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/news.xml",
             query=b"", chunks=[b""], headers=headers,
         )
-        self.assertEqual(204, output[0]["status"])
-        self.assertEqual(1, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
 
         self.backend.requests.clear()
         self.backend.scripted_responses = [
@@ -12823,8 +13066,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/news.xml",
             query=b"", chunks=[b""], headers=headers,
         )
-        self.assertEqual(b"<fallback/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
 
     def prepare_project_news_index_xml_owner(self):
         database = Path(self.directory.name) / "project_news_index_xml.sqlite3"
@@ -12877,7 +13119,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         return database, front, approval
 
-    async def test_project_news_index_xml_two_approvals_and_fallback(self):
+    async def test_project_news_index_xml_two_approvals_and_fails_closed_on_drift(self):
         database, front, approval = self.prepare_project_news_index_xml_owner()
         headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
         previous_tz = os.environ.get("TZ")
@@ -12927,13 +13169,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 front=front, method="GET", path=b"/projects/1/news.xml",
                 query=b"", chunks=[b""], headers=headers,
             )
-            self.assertEqual(b"<fallback/>", output[1]["body"])
-            self.assertEqual(3, len(self.backend.requests))
+            self.assert_xml_fail_closed(output, 2)
             self.assertEqual(1, front.project_news_index_xml_owned_responses)
-            self.assertNotIn(
-                PROJECT_NEWS_INDEX_XML_PREFLIGHT_HEADER,
-                [name for name, _ in self.backend.requests[-1]["headers"]],
-            )
         finally:
             if previous_tz is None:
                 os.environ.pop("TZ", None)
@@ -12970,8 +13207,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/projects/1/news.xml",
             query=b"", chunks=[b""], headers=headers,
         )
-        self.assertEqual(b"<fallback/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
 
     def prepare_wiki_index_xml_owner(self):
         fixture = wiki_fixture.WikiIndexRouteTest("test_exact_page_and_stale_state")
@@ -13005,7 +13241,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         return fixture, front, approval
 
-    async def test_wiki_index_xml_two_approvals_and_fallback(self):
+    async def test_wiki_index_xml_pre_first_native_and_post_first_fail_closed(self):
         fixture, front, approval = self.prepare_wiki_index_xml_owner()
         headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
         self.backend.scripted_responses = [approval, approval]
@@ -13036,10 +13272,9 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/projects/ecookbook/wiki/index.xml",
             query=b"", chunks=[b""], headers=headers,
         )
-        self.assertEqual(b"<native/>", output[1]["body"])
-        self.assertEqual(3, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 2)
 
-    async def test_wiki_index_xml_second_non_204_retries_unmarked_rails(self):
+    async def test_wiki_index_xml_second_non_204_returns_native_without_replay(self):
         _fixture, front, approval = self.prepare_wiki_index_xml_owner()
         headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
         self.backend.scripted_responses = [
@@ -13051,17 +13286,13 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/projects/ecookbook/wiki/index.xml",
             query=b"", chunks=[b""], headers=headers,
         )
-        self.assertEqual(200, output[0]["status"])
-        self.assertEqual(b"<native/>", output[1]["body"])
-        self.assertEqual(3, len(self.backend.requests))
+        self.assertEqual(403, output[0]["status"])
+        self.assertEqual(b"private", output[1]["body"])
+        self.assertEqual(2, len(self.backend.requests))
         self.assertEqual(0, front.wiki_index_xml_owned_responses)
         self.assertIn(
             WIKI_INDEX_XML_PREFLIGHT_HEADER,
             [name for name, _ in self.backend.requests[1]["headers"]],
-        )
-        self.assertNotIn(
-            WIKI_INDEX_XML_PREFLIGHT_HEADER,
-            [name for name, _ in self.backend.requests[2]["headers"]],
         )
         self.assertFalse(any(
             name.startswith(b"x-redmine-python-") for name, _ in output[0]["headers"]
@@ -13138,7 +13369,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         return fixture, front, approval
 
-    async def test_project_documents_index_xml_two_approvals_and_retry(self):
+    async def test_project_documents_index_xml_two_approvals_and_native_second(self):
         fixture, front, approval = self.prepare_project_documents_index_xml_owner()
         headers = [(b"host", b"redmine.example.test"), (b"accept-encoding", b"identity")]
         self.backend.scripted_responses = [approval, approval]
@@ -13174,10 +13405,10 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     front=front, method="GET", path=b"/projects/3/documents.xml",
                     query=b"", chunks=[b""], headers=headers,
                 )
-                self.assertEqual(b"<native/>", output[1]["body"])
-                self.assertEqual(3, len(self.backend.requests))
-                self.assertNotIn(prefix + b"preflight",
-                                 [name for name, _ in self.backend.requests[2]["headers"]])
+                if second[0] == 204:
+                    self.assert_xml_fail_closed(output, 2)
+                else:
+                    self.assert_xml_native_reply(output, 403, b"private", 2)
                 self.assertEqual(1, front.project_documents_index_xml_owned_responses)
 
     def test_project_documents_index_xml_rejects_approval_header_drift(self):
@@ -13262,7 +13493,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         return fixture, front, approval
 
-    async def test_document_detail_xml_two_approvals_and_second_denial_retry(self):
+    async def test_document_detail_xml_two_approvals_and_second_denial_no_replay(self):
         fixture, front, approval = self.prepare_document_detail_xml_owner()
         headers = [(b"host", b"redmine.example.test"),
                    (b"accept-encoding", b"identity"),
@@ -13292,10 +13523,10 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     front=front, method="GET", path=b"/documents/11.xml",
                     query=b"", chunks=[b""], headers=headers,
                 )
-                self.assertEqual(b"<native/>", output[1]["body"])
-                self.assertEqual(3, len(self.backend.requests))
-                self.assertNotIn(prefix + b"preflight",
-                                 [name for name, _ in self.backend.requests[2]["headers"]])
+                if second[0] == 204:
+                    self.assert_xml_fail_closed(output, 2)
+                else:
+                    self.assert_xml_native_reply(output, 403, b"private", 2)
 
     async def test_document_detail_xml_first_marked_denial_is_forwarded_filtered(self):
         _fixture, front, _approval = self.prepare_document_detail_xml_owner()
@@ -13315,7 +13546,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, len(self.backend.requests))
         self.assertNotIn(private, [name for name, _ in output[0]["headers"]])
 
-    async def test_document_detail_xml_stale_snapshot_uses_ordinary_retry(self):
+    async def test_document_detail_xml_stale_snapshot_fails_closed(self):
         fixture, front, approval = self.prepare_document_detail_xml_owner()
         fixture.db.execute("UPDATE documents SET title='Changed' WHERE id=11")
         fixture.db.commit()
@@ -13327,11 +13558,10 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                      (b"accept-encoding", b"identity"),
                      (b"x-redmine-api-key", b"a" * 40)],
         )
-        self.assertEqual(b"<native/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
         self.assertEqual(0, front.document_detail_xml_owned_responses)
 
-    async def test_document_detail_xml_oversized_escaped_body_uses_ordinary_retry(self):
+    async def test_document_detail_xml_oversized_escaped_body_fails_closed(self):
         fixture, front, approval = self.prepare_document_detail_xml_owner()
         description = "&" * 16_384
         fixture.db.execute(
@@ -13352,11 +13582,10 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                      (b"accept-encoding", b"identity"),
                      (b"x-redmine-api-key", b"a" * 40)],
         )
-        self.assertEqual(b"<native/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
         self.assertEqual(0, front.document_detail_xml_owned_responses)
 
-    async def test_document_detail_xml_file_replacement_uses_ordinary_retry(self):
+    async def test_document_detail_xml_file_replacement_fails_closed(self):
         for suffix in ("", "-wal", "-shm"):
             with self.subTest(suffix=suffix):
                 fixture, front, approval = self.prepare_document_detail_xml_owner()
@@ -13389,11 +13618,10 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     )
                 self.assertEqual(2, calls)
                 self.assertNotEqual(original_inode, target.stat().st_ino)
-                self.assertEqual(b"<native/>", output[1]["body"])
-                self.assertEqual(2, len(self.backend.requests))
+                self.assert_xml_fail_closed(output, 1)
                 self.assertEqual(0, front.document_detail_xml_owned_responses)
 
-    async def test_document_detail_xml_expired_deadline_uses_ordinary_retry(self):
+    async def test_document_detail_xml_expired_deadline_fails_closed(self):
         _fixture, front, approval = self.prepare_document_detail_xml_owner()
         self.backend.scripted_responses = [approval, (200, [], [b"<native/>"])]
         with patch("python_document_detail_xml_route.READ_SECONDS", 0.0):
@@ -13404,8 +13632,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                          (b"accept-encoding", b"identity"),
                          (b"x-redmine-api-key", b"a" * 40)],
             )
-        self.assertEqual(b"<native/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
         self.assertEqual(0, front.document_detail_xml_owned_responses)
 
     def test_document_detail_xml_rejects_approval_header_drift(self):
@@ -13516,7 +13743,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         return fixture, front, approval
 
-    async def test_version_detail_xml_two_approvals_and_second_denial_retry(self):
+    async def test_version_detail_xml_two_approvals_and_second_denial_no_replay(self):
         fixture, front, approval = self.prepare_version_detail_xml_owner()
         headers = [(b"host", b"redmine.example.test"),
                    (b"accept-encoding", b"identity"),
@@ -13546,12 +13773,12 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     front=front, method="GET", path=b"/versions/11.xml",
                     query=b"", chunks=[b""], headers=headers,
                 )
-                self.assertEqual(b"<native/>", output[1]["body"])
-                self.assertEqual(3, len(self.backend.requests))
-                self.assertNotIn(prefix + b"preflight",
-                                 [name for name, _ in self.backend.requests[2]["headers"]])
+                if second[0] == 204:
+                    self.assert_xml_fail_closed(output, 2)
+                else:
+                    self.assert_xml_native_reply(output, 403, b"private", 2)
 
-    async def test_version_detail_xml_stale_snapshot_and_first_denial_fallback(self):
+    async def test_version_detail_xml_stale_snapshot_fails_closed_and_first_denial_native(self):
         fixture, front, approval = self.prepare_version_detail_xml_owner()
         headers = [(b"host", b"redmine.example.test"),
                    (b"accept-encoding", b"identity"),
@@ -13563,8 +13790,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/versions/11.xml",
             query=b"", chunks=[b""], headers=headers,
         )
-        self.assertEqual(b"<native/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
         self.assertEqual(0, front.version_detail_xml_owned_responses)
 
         self.backend.requests.clear()
@@ -13660,7 +13886,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         return fixture, front, approval
 
-    async def test_issue_relation_detail_xml_two_approvals_and_second_denial_retry(self):
+    async def test_issue_relation_detail_xml_two_approvals_and_second_denial_no_replay(self):
         fixture, front, approval = self.prepare_issue_relation_detail_xml_owner()
         headers = [(b"host", b"redmine.example.test"),
                    (b"accept-encoding", b"identity"),
@@ -13690,12 +13916,12 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     front=front, method="GET", path=b"/relations/9.xml",
                     query=b"", chunks=[b""], headers=headers,
                 )
-                self.assertEqual(b"<native/>", output[1]["body"])
-                self.assertEqual(3, len(self.backend.requests))
-                self.assertNotIn(prefix + b"preflight",
-                                 [name for name, _ in self.backend.requests[2]["headers"]])
+                if second[0] == 204:
+                    self.assert_xml_fail_closed(output, 2)
+                else:
+                    self.assert_xml_native_reply(output, 403, b"private", 2)
 
-    async def test_issue_relation_detail_xml_stale_snapshot_and_first_denial_fallback(self):
+    async def test_issue_relation_detail_xml_stale_snapshot_fails_closed_and_first_denial_native(self):
         fixture, front, approval = self.prepare_issue_relation_detail_xml_owner()
         headers = [(b"host", b"redmine.example.test"),
                    (b"accept-encoding", b"identity"),
@@ -13707,8 +13933,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/relations/9.xml",
             query=b"", chunks=[b""], headers=headers,
         )
-        self.assertEqual(b"<native/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
         self.assertEqual(0, front.issue_relation_detail_xml_owned_responses)
 
         self.backend.requests.clear()
@@ -13737,8 +13962,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/relations/9.xml",
             query=b"", chunks=[b""], headers=headers,
         )
-        self.assertEqual(204, output[0]["status"])
-        self.assertEqual(1, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
 
         self.backend.requests.clear()
         self.backend.scripted_responses = [approval, native]
@@ -13746,8 +13970,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/relations/9.xml",
             query=b"", chunks=[b""], headers=headers,
         )
-        self.assertEqual(204, output[0]["status"])
-        self.assertEqual(2, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 2)
         self.assertEqual(0, front.issue_relation_detail_xml_owned_responses)
 
     def test_issue_relation_detail_xml_rejects_approval_header_drift(self):
@@ -13832,7 +14055,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         return fixture, front, approval
 
-    async def test_issue_category_detail_xml_two_approvals_and_changed_second_retry(self):
+    async def test_issue_category_detail_xml_changed_second_fails_closed_and_native_denial(self):
         fixture, front, approval = self.prepare_issue_category_detail_xml_owner()
         headers = [(b"host", b"redmine.example.test"),
                    (b"accept-encoding", b"identity")]
@@ -13857,12 +14080,22 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/issue_categories/9.xml",
             query=b"", chunks=[b""], headers=headers,
         )
-        self.assertEqual(b"<native/>", output[1]["body"])
-        self.assertEqual(3, len(self.backend.requests))
-        self.assertNotIn(prefix + b"preflight",
-                         [name for name, _ in self.backend.requests[2]["headers"]])
+        self.assert_xml_fail_closed(output, 2)
 
-    async def test_issue_category_detail_xml_first_use_and_stale_snapshot_fallback(self):
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [
+            approval,
+            (403, [(prefix + b"preflight", b"denied")], [b"private"]),
+            (200, [], [b"<unexpected-replay/>"]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/issue_categories/9.xml",
+            query=b"", chunks=[b""], headers=headers,
+        )
+        self.assert_xml_native_reply(output, 403, b"private", 2)
+        self.assertEqual(1, len(self.backend.scripted_responses))
+
+    async def test_issue_category_detail_xml_first_use_native_and_stale_snapshot_fails_closed(self):
         fixture, front, approval = self.prepare_issue_category_detail_xml_owner()
         headers = [(b"host", b"redmine.example.test"),
                    (b"accept-encoding", b"identity")]
@@ -13898,8 +14131,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/issue_categories/9.xml",
             query=b"", chunks=[b""], headers=headers,
         )
-        self.assertEqual(b"<native/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
 
     async def test_issue_category_detail_xml_request_and_normal_204_gates(self):
         _fixture, front, approval = self.prepare_issue_category_detail_xml_owner()
@@ -13938,8 +14170,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 front=front, method="GET", path=b"/issue_categories/9.xml",
                 query=b"", chunks=[b""], headers=good,
             )
-            self.assertEqual(204, output[0]["status"])
-            self.assertEqual(count, len(self.backend.requests))
+            self.assert_xml_fail_closed(output, count)
 
     def test_issue_category_detail_xml_rejects_header_drift(self):
         _fixture, front, approval = self.prepare_issue_category_detail_xml_owner()
@@ -13984,7 +14215,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         )
         return fixture, front, approval
 
-    async def test_issue_categories_index_xml_two_approvals_and_changed_second_retry(self):
+    async def test_issue_categories_index_xml_changed_second_fails_closed_and_native_denial(self):
         fixture, front, approval = self.prepare_issue_categories_index_xml_owner()
         headers = [(b"host", b"redmine.example.test"),
                    (b"accept-encoding", b"identity")]
@@ -14009,12 +14240,22 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/projects/3/issue_categories.xml",
             query=b"", chunks=[b""], headers=headers,
         )
-        self.assertEqual(b"<native/>", output[1]["body"])
-        self.assertEqual(3, len(self.backend.requests))
-        self.assertNotIn(prefix + b"preflight",
-                         [name for name, _ in self.backend.requests[2]["headers"]])
+        self.assert_xml_fail_closed(output, 2)
 
-    async def test_issue_categories_index_xml_first_use_and_stale_snapshot_fallback(self):
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [
+            approval,
+            (403, [(prefix + b"preflight", b"denied")], [b"private"]),
+            (200, [], [b"<unexpected-replay/>"]),
+        ]
+        output = await self.request(
+            front=front, method="GET", path=b"/projects/3/issue_categories.xml",
+            query=b"", chunks=[b""], headers=headers,
+        )
+        self.assert_xml_native_reply(output, 403, b"private", 2)
+        self.assertEqual(1, len(self.backend.scripted_responses))
+
+    async def test_issue_categories_index_xml_first_use_native_and_stale_snapshot_fails_closed(self):
         fixture, front, approval = self.prepare_issue_categories_index_xml_owner()
         headers = [(b"host", b"redmine.example.test"),
                    (b"accept-encoding", b"identity")]
@@ -14050,8 +14291,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/projects/3/issue_categories.xml",
             query=b"", chunks=[b""], headers=headers,
         )
-        self.assertEqual(b"<native/>", output[1]["body"])
-        self.assertEqual(2, len(self.backend.requests))
+        self.assert_xml_fail_closed(output, 1)
 
     async def test_issue_categories_index_xml_request_and_normal_204_gates(self):
         _fixture, front, approval = self.prepare_issue_categories_index_xml_owner()
@@ -14090,8 +14330,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 front=front, method="GET", path=b"/projects/3/issue_categories.xml",
                 query=b"", chunks=[b""], headers=good,
             )
-            self.assertEqual(204, output[0]["status"])
-            self.assertEqual(count, len(self.backend.requests))
+            self.assert_xml_fail_closed(output, count)
 
     def test_issue_categories_index_xml_rejects_header_drift(self):
         _fixture, front, approval = self.prepare_issue_categories_index_xml_owner()
