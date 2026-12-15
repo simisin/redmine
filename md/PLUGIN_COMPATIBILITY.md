@@ -80,8 +80,10 @@ plugin-free Issue Status JSON request to receive Rails' private approval and
 one actual Python response promotion. The same request with the fixture plugin
 loaded must return native Rails bytes with zero promotions. A wrong owner token
 must fail the positive control. All owned processes, sockets and databases are
-removed after the run; a nonzero exit fails CI. Remove this CI step to roll
-back the additional gate.
+removed after the run. The probe caps response bodies at 256 KiB, applies one
+absolute five-minute execution deadline across Rails setup and HTTP checks,
+and fully redacts and scans private captured logs before cleanup. A nonzero
+exit fails CI. Remove this CI step to roll back the additional gate.
 
 This test uses the unchanged first-party fixture, SQLite and test-mode session
 and CSRF settings. Other database adapters retain their Rails matrix tests.

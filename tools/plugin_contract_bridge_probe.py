@@ -27,6 +27,7 @@ from python_front_controller import (
     ISSUE_STATUS_JSON_DIGEST_HEADER,
     ISSUE_STATUS_JSON_PREFLIGHT_HEADER,
     ISSUE_STATUS_JSON_PREFIX,
+    ProxyLimits,
     PythonFrontController,
 )
 
@@ -37,6 +38,13 @@ PLUGIN_DIRECTORY = "test/fixtures/plugin_contract_plugins"
 ROUTE = "/plugin_contract/issues/1"
 OWNER_PATH = "/issue_statuses.json"
 TIMEOUT = 20.0
+PROBE_SECONDS = 300.0
+MAX_RESPONSE_BYTES = 256 * 1024
+MAX_ASGI_EVENTS = 64
+MASK_BYTE = b"X"
+PROBE_LIMITS = ProxyLimits(request_bytes=64 * 1024,
+                           response_bytes=MAX_RESPONSE_BYTES,
+                           request_seconds=20, response_seconds=20)
 
 
 class ProbeError(RuntimeError):
@@ -56,6 +64,14 @@ def require(condition: bool, stage: str) -> None:
         raise ProbeError(stage)
 
 
+def _duration(deadline: float | None, limit: float, stage: str) -> float:
+    if deadline is None:
+        return limit
+    remaining = deadline - time.monotonic()
+    require(remaining > 0, stage)
+    return min(limit, remaining)
+
+
 def _private_file(path: Path, content: bytes) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
     with os.fdopen(fd, "wb") as stream:
@@ -64,11 +80,34 @@ def _private_file(path: Path, content: bytes) -> None:
 
 def _mode_600(path: Path) -> bool:
     details = path.lstat()
-    return stat.S_ISREG(details.st_mode) and stat.S_IMODE(details.st_mode) == 0o600
+    return (stat.S_ISREG(details.st_mode) and details.st_uid == os.geteuid()
+            and stat.S_IMODE(details.st_mode) == 0o600)
 
 
-def _database_state(path: Path) -> tuple[int, str, int, str]:
-    with closing(sqlite3.connect(path)) as database:
+def _scan_redacted(path: Path, expected_size: int) -> None:
+    """Accept only a same-size, fully redacted private copy."""
+    require(_mode_600(path) and path.stat().st_size == expected_size, "masked-log-mode")
+    with path.open("rb") as stream:
+        while chunk := stream.read(64 * 1024):
+            require(chunk.count(MASK_BYTE) == len(chunk), "masked-log-scan")
+
+
+def _redact_and_scan(raw: Path) -> None:
+    """Replace every raw byte before inspecting only the masked copy."""
+    require(_mode_600(raw), "raw-log-mode")
+    masked = raw.with_suffix(raw.suffix + ".masked")
+    fd = os.open(masked, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+    with raw.open("rb") as source, os.fdopen(fd, "wb") as target:
+        while chunk := source.read(64 * 1024):
+            target.write(MASK_BYTE * len(chunk))
+    _scan_redacted(masked, raw.stat().st_size)
+
+
+def _database_state(path: Path, deadline: float | None = None) -> tuple[int, str, int, str]:
+    with closing(sqlite3.connect(path, timeout=_duration(deadline, 5, "database-deadline"))) as database:
+        database.set_progress_handler(
+            lambda: int(deadline is not None and time.monotonic() >= deadline), 100,
+        )
         issue = database.execute("SELECT subject FROM issues WHERE id = 1").fetchone()
         count = database.execute("SELECT count(*) FROM issues").fetchone()[0]
         newest = database.execute("SELECT subject FROM issues ORDER BY id DESC LIMIT 1").fetchone()
@@ -79,9 +118,14 @@ def _database_state(path: Path) -> tuple[int, str, int, str]:
     return count, issue[0], unauthorized, newest[0]
 
 
-def _backup(source: Path, target: Path) -> None:
-    with closing(sqlite3.connect(source)) as origin, closing(sqlite3.connect(target)) as copy:
-        origin.backup(copy)
+def _backup(source: Path, target: Path, deadline: float | None = None) -> None:
+    timeout = _duration(deadline, 5, "backup-deadline")
+    with closing(sqlite3.connect(source, timeout=timeout)) as origin, closing(
+        sqlite3.connect(target, timeout=timeout)
+    ) as copy:
+        origin.backup(copy, pages=64, progress=lambda *_: _duration(
+            deadline, 5, "backup-deadline"
+        ))
         require(copy.execute("PRAGMA integrity_check").fetchone() == ("ok",), "backup-integrity")
         logins = {row[0] for row in copy.execute(
             "SELECT login FROM users WHERE login IN ('jsmith', 'someone')"
@@ -133,7 +177,10 @@ class Probe:
     def __init__(self, source: Path, lock_file: Path, *, inject_wrong_token: bool = False):
         self.source = source.resolve(strict=True)
         self.lock_file = lock_file.resolve(strict=True)
+        require(self.lock_file.is_file() and self.lock_file.stat().st_size <= 1024 * 1024,
+                "lock-file-size")
         self.inject_wrong_token = inject_wrong_token
+        self.deadline = time.monotonic() + PROBE_SECONDS
         self.temporary: tempfile.TemporaryDirectory[str] | None = None
         self.root: Path | None = None
         self.tree: Path | None = None
@@ -160,6 +207,7 @@ class Probe:
 
     def _run(self, name: str, command: list[str], *, env: dict[str, str] | None = None,
              cwd: Path | None = None, timeout: float = 180.0) -> None:
+        timeout = _duration(self.deadline, timeout, "whole-probe-deadline")
         with self._log(name) as output:
             try:
                 result = subprocess.run(command, cwd=cwd or self.worktree, env=env,
@@ -219,15 +267,17 @@ class Probe:
         require(_mode_600(database), "setup-database-mode")
         direct = self.tree / "db/bridge-direct.sqlite3"
         front = self.tree / "db/bridge-front.sqlite3"
-        _backup(database, direct)
-        _backup(database, front)
+        _backup(database, direct, self.deadline)
+        _backup(database, front, self.deadline)
         require(direct.stat().st_ino != front.stat().st_ino, "backup-identity")
-        require(_database_state(direct) == _database_state(front), "backup-state")
+        require(_database_state(direct, self.deadline) ==
+                _database_state(front, self.deadline), "backup-state")
         require(_mode_600(self.tree / "log/test.log"), "rails-log-mode")
         return direct, front
 
     def start_puma(self, name: str, database: Path, *, plugin: bool,
                    socket: Path) -> subprocess.Popen[bytes]:
+        _duration(self.deadline, 45, "whole-probe-deadline")
         require(not socket.exists(), "socket-stale")
         with self._log(name) as output:
             process = subprocess.Popen(
@@ -236,7 +286,9 @@ class Probe:
                 stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
             )
         self.processes.append(process)
-        deadline = time.monotonic() + 45
+        deadline = time.monotonic() + _duration(
+            self.deadline, 45, "whole-probe-deadline"
+        )
         while time.monotonic() < deadline:
             require(process.poll() is None, "puma-exited")
             if socket.exists():
@@ -251,7 +303,7 @@ class Probe:
             require(os.getpgid(process.pid) == process.pid, "process-group")
             os.killpg(process.pid, signal.SIGTERM)
             try:
-                process.wait(timeout=10)
+                process.wait(timeout=_duration(self.deadline, 10, "whole-probe-deadline"))
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait(timeout=5)
@@ -260,7 +312,9 @@ class Probe:
         require(process.poll() is not None and not socket.exists(), "puma-cleanup")
 
     def keep_wal(self, database: Path) -> None:
-        self.wal_keeper = sqlite3.connect(database)
+        self.wal_keeper = sqlite3.connect(
+            database, timeout=_duration(self.deadline, 5, "whole-probe-deadline"),
+        )
         self.wal_keeper.execute("PRAGMA journal_mode=WAL")
         self.wal_keeper.execute("BEGIN")
         self.wal_keeper.execute("SELECT count(*) FROM issue_statuses").fetchone()
@@ -290,22 +344,14 @@ class Probe:
         if self.tree is not None:
             rails_log = self.tree / "log/test.log"
             if rails_log.exists():
-                if not _mode_600(rails_log):
-                    failures.append("rails-log-mode")
                 try:
-                    _private_file(self.scratch / "rails-log.masked", b"[redacted]\n")
-                except OSError:
+                    _redact_and_scan(rails_log)
+                except (OSError, ProbeError):
                     failures.append("rails-log-mask")
         for path in self.logs:
             try:
-                if not _mode_600(path):
-                    failures.append("capture-log-mode")
-                # Whole-file redaction is fail-closed and needs no raw log inspection.
-                masked = path.with_suffix(".masked")
-                _private_file(masked, b"[redacted]\n")
-                if not _mode_600(masked) or masked.read_bytes() != b"[redacted]\n":
-                    failures.append("masked-log")
-            except OSError:
+                _redact_and_scan(path)
+            except (OSError, ProbeError):
                 failures.append("masked-log")
         if self.tree is not None and self.worktree_added:
             try:
@@ -326,6 +372,25 @@ class Probe:
             raise ProbeError("cleanup")
 
 
+async def _request(client: httpx.AsyncClient, method: str, path: str,
+                   *, deadline: float | None = None, **kwargs) -> httpx.Response:
+    """Read at most one bounded decoded HTTP response body."""
+    chunks: list[bytes] = []
+    size = 0
+    async with asyncio.timeout(_duration(deadline, TIMEOUT, "request-deadline")):
+        async with client.stream(method, path, **kwargs) as response:
+            length = response.headers.get("content-length")
+            if length is not None:
+                require(length.isdecimal() and int(length) <= MAX_RESPONSE_BYTES,
+                        "response-length")
+            async for chunk in response.aiter_bytes():
+                size += len(chunk)
+                require(size <= MAX_RESPONSE_BYTES, "response-body-limit")
+                chunks.append(chunk)
+            return httpx.Response(response.status_code, headers=response.headers.raw,
+                                  content=b"".join(chunks), request=response.request)
+
+
 def _direct_client(socket: Path) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=str(socket),
                               trust_env=False), base_url=f"http://{HOST}",
@@ -333,7 +398,8 @@ def _direct_client(socket: Path) -> httpx.AsyncClient:
 
 
 def _front_client(socket: Path) -> tuple[PythonFrontController, httpx.AsyncClient]:
-    app = PythonFrontController(puma_socket=socket, public_host=HOST)
+    app = PythonFrontController(puma_socket=socket, public_host=HOST,
+                                 limits=PROBE_LIMITS)
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                base_url=f"https://{HOST}", timeout=TIMEOUT,
                                follow_redirects=False, trust_env=False)
@@ -341,23 +407,27 @@ def _front_client(socket: Path) -> tuple[PythonFrontController, httpx.AsyncClien
 
 
 async def differential(direct_socket: Path, front_socket: Path,
-                       direct_db: Path, front_db: Path) -> None:
+                       direct_db: Path, front_db: Path, deadline: float) -> None:
     app, front = _front_client(front_socket)
     async with _direct_client(direct_socket) as direct, front:
-        dlogin = await direct.post("/login", data={"username": "jsmith", "password": "jsmith"})
-        flogin = await front.post("/login", data={"username": "jsmith", "password": "jsmith"})
+        dlogin = await _request(direct, "POST", "/login", deadline=deadline,
+                                data={"username": "jsmith", "password": "jsmith"})
+        flogin = await _request(front, "POST", "/login", deadline=deadline,
+                                data={"username": "jsmith", "password": "jsmith"})
         require(dlogin.status_code == flogin.status_code == 302, "authorized-login")
-        before_direct, before_front = _database_state(direct_db), _database_state(front_db)
+        before_direct, before_front = (_database_state(direct_db, deadline),
+                                       _database_state(front_db, deadline))
         require(before_direct == before_front, "authorized-before-state")
         data = {"subject": "Bridge differential route"}
-        dpatch = await direct.patch(ROUTE, data=data)
-        fpatch = await front.patch(ROUTE, data=data)
+        dpatch = await _request(direct, "PATCH", ROUTE, deadline=deadline, data=data)
+        fpatch = await _request(front, "PATCH", ROUTE, deadline=deadline, data=data)
         require(dpatch.status_code == fpatch.status_code == 200 and
                 dpatch.content == fpatch.content and
                 dpatch.headers.get("content-type") == fpatch.headers.get("content-type") and
                 "application/json" in dpatch.headers.get("content-type", ""),
                 "authorized-route")
-        after_direct, after_front = _database_state(direct_db), _database_state(front_db)
+        after_direct, after_front = (_database_state(direct_db, deadline),
+                                     _database_state(front_db, deadline))
         require(after_direct == after_front and
                 after_direct[1] == "Bridge differential route" and
                 after_direct[0] == before_direct[0], "authorized-write")
@@ -365,31 +435,38 @@ async def differential(direct_socket: Path, front_socket: Path,
         issue_data = {"project_id": "1", "issue[tracker_id]": "2",
                       "issue[subject]": "Plugin hook contract",
                       "issue[description]": "Bridge differential hook"}
-        dpost = await direct.post("/issues", data=issue_data)
-        fpost = await front.post("/issues", data=issue_data)
+        dpost = await _request(direct, "POST", "/issues", deadline=deadline,
+                               data=issue_data)
+        fpost = await _request(front, "POST", "/issues", deadline=deadline,
+                               data=issue_data)
         dlocation = urlsplit(dpost.headers.get("location", ""))
         flocation = urlsplit(fpost.headers.get("location", ""))
         require(dpost.status_code == fpost.status_code == 302 and
                 dlocation.path == flocation.path and dlocation.path.startswith("/issues/") and
                 dlocation.scheme in ("", "http", "https") and
                 flocation.scheme in ("", "http", "https"), "hook-redirect")
-        hook_direct, hook_front = _database_state(direct_db), _database_state(front_db)
+        hook_direct, hook_front = (_database_state(direct_db, deadline),
+                                   _database_state(front_db, deadline))
         require(hook_direct == hook_front and hook_direct[0] == after_direct[0] + 1 and
                 hook_direct[3] == "Changed by plugin hook", "hook-write")
     require(app.issue_status_owned_responses == 0, "plugin-route-promotion")
 
     _, front = _front_client(front_socket)
     async with _direct_client(direct_socket) as direct, front:
-        dlogin = await direct.post("/login", data={"username": "someone", "password": "foo"})
-        flogin = await front.post("/login", data={"username": "someone", "password": "foo"})
+        dlogin = await _request(direct, "POST", "/login", deadline=deadline,
+                                data={"username": "someone", "password": "foo"})
+        flogin = await _request(front, "POST", "/login", deadline=deadline,
+                                data={"username": "someone", "password": "foo"})
         require(dlogin.status_code == flogin.status_code == 302, "viewer-login")
-        before_direct, before_front = _database_state(direct_db), _database_state(front_db)
+        before_direct, before_front = (_database_state(direct_db, deadline),
+                                       _database_state(front_db, deadline))
         require(before_direct == before_front, "viewer-before-state")
         data = {"subject": "Unauthorized bridge change"}
-        dpatch = await direct.patch(ROUTE, data=data)
-        fpatch = await front.patch(ROUTE, data=data)
+        dpatch = await _request(direct, "PATCH", ROUTE, deadline=deadline, data=data)
+        fpatch = await _request(front, "PATCH", ROUTE, deadline=deadline, data=data)
         require(dpatch.status_code == fpatch.status_code == 403, "viewer-denial")
-        after_direct, after_front = _database_state(direct_db), _database_state(front_db)
+        after_direct, after_front = (_database_state(direct_db, deadline),
+                                     _database_state(front_db, deadline))
         require(after_direct == after_front == before_direct and after_direct[2] == 0,
                 "viewer-no-write")
 
@@ -398,28 +475,43 @@ def _owner_app(socket: Path, database: Path, token: bytes) -> PythonFrontControl
     return PythonFrontController(puma_socket=socket, public_host=HOST,
                                  issue_status_database=database,
                                  issue_status_owner_mode=True,
-                                 issue_status_owner_token=token)
+                                 issue_status_owner_token=token,
+                                 limits=PROBE_LIMITS)
 
 
-async def _owner_front(app: PythonFrontController) -> OwnerResult:
+async def _owner_front(app: PythonFrontController,
+                       deadline: float | None = None) -> OwnerResult:
     scope = {"type": "http", "scheme": "https", "root_path": "", "method": "GET",
              "raw_path": OWNER_PATH.encode(), "path": OWNER_PATH, "query_string": b"",
              "headers": [(b"host", HOST.encode()), (b"accept-encoding", b"identity")],
              "client": ("203.0.113.9", 1234)}
-    events: list[dict] = []
+    start: dict | None = None
+    body = bytearray()
+    events = 0
 
     async def receive() -> dict:
         return {"type": "http.request", "body": b"", "more_body": False}
 
     async def send(event: dict) -> None:
-        events.append(event)
+        nonlocal start, events
+        events += 1
+        require(events <= MAX_ASGI_EVENTS, "owner-asgi-events")
+        if event.get("type") == "http.response.start":
+            require(start is None and not body, "owner-asgi-start")
+            start = event
+        elif event.get("type") == "http.response.body":
+            chunk = event.get("body", b"")
+            require(start is not None and isinstance(chunk, bytes), "owner-asgi-body")
+            require(len(body) + len(chunk) <= MAX_RESPONSE_BYTES, "owner-body-limit")
+            body.extend(chunk)
+        else:
+            raise ProbeError("owner-asgi-event")
 
-    await app(scope, receive, send)
-    require(bool(events) and events[0].get("type") == "http.response.start",
-            "owner-front-start")
-    body = b"".join(event.get("body", b"") for event in events[1:])
-    return OwnerResult(events[0]["status"], body,
-                       tuple(events[0].get("headers", ())),
+    async with asyncio.timeout(_duration(deadline, TIMEOUT, "owner-front-deadline")):
+        await app(scope, receive, send)
+    require(start is not None, "owner-front-start")
+    return OwnerResult(start["status"], bytes(body),
+                       tuple(start.get("headers", ())),
                        app.issue_status_owned_responses)
 
 
@@ -433,18 +525,20 @@ def _owner_headers(token: bytes | None = None) -> dict[str, str]:
 
 
 async def owner_control(socket: Path, database: Path,
-                        *, inject_wrong_token: bool = False) -> bytes:
+                        *, deadline: float, inject_wrong_token: bool = False) -> bytes:
     app = _owner_app(socket, database, WRONG_TOKEN if inject_wrong_token else TOKEN)
     async with _direct_client(socket) as direct:
         # A bounded ordinary request warms Rails' anonymous and status caches.
         for _ in range(3):
-            native = await direct.get(OWNER_PATH, headers=_owner_headers())
-        private = await direct.get(OWNER_PATH, headers=_owner_headers(TOKEN))
-    front = await _owner_front(app)
+            native = await _request(direct, "GET", OWNER_PATH, deadline=deadline,
+                                    headers=_owner_headers())
+        private = await _request(direct, "GET", OWNER_PATH, deadline=deadline,
+                                 headers=_owner_headers(TOKEN))
+    front = await _owner_front(app, deadline)
     require_positive_owner_control(native, private, front)
 
     wrong = _owner_app(socket, database, WRONG_TOKEN)
-    wrong_front = await _owner_front(wrong)
+    wrong_front = await _owner_front(wrong, deadline)
     require(wrong_front.status == 200 and wrong_front.body == native.content and
             wrong_front.promotions == 0, "wrong-token-native-fallback")
     try:
@@ -456,13 +550,17 @@ async def owner_control(socket: Path, database: Path,
     return native.content
 
 
-async def loaded_control(socket: Path, database: Path, positive_native: bytes) -> None:
+async def loaded_control(socket: Path, database: Path, positive_native: bytes,
+                         deadline: float) -> None:
     app = _owner_app(socket, database, TOKEN)
     async with _direct_client(socket) as direct:
-        native = await direct.get(OWNER_PATH, headers=_owner_headers())
-        private = await direct.get(OWNER_PATH, headers=_owner_headers(TOKEN))
-        plugin_route = await direct.patch(ROUTE, data={"subject": "Anonymous denied"})
-    front = await _owner_front(app)
+        native = await _request(direct, "GET", OWNER_PATH, deadline=deadline,
+                                headers=_owner_headers())
+        private = await _request(direct, "GET", OWNER_PATH, deadline=deadline,
+                                 headers=_owner_headers(TOKEN))
+        plugin_route = await _request(direct, "PATCH", ROUTE, deadline=deadline,
+                                      data={"subject": "Anonymous denied"})
+    front = await _owner_front(app, deadline)
     require_loaded_fallback(native, private, front)
     require(native.content == positive_native, "loaded-positive-native-difference")
     require(plugin_route.status_code != 404, "loaded-plugin-route-missing")
@@ -478,17 +576,17 @@ async def run_probe(probe: Probe) -> None:
                                    socket=direct_socket)
     front_puma = probe.start_puma("puma-front", front_db, plugin=True,
                                   socket=front_socket)
-    await differential(direct_socket, front_socket, direct_db, front_db)
+    await differential(direct_socket, front_socket, direct_db, front_db, probe.deadline)
     probe.stop_puma(front_puma, front_socket)
     probe.keep_wal(front_db)
     plugin_free = probe.start_puma("puma-plugin-free", front_db, plugin=False,
                                     socket=front_socket)
-    positive_native = await owner_control(front_socket, front_db,
+    positive_native = await owner_control(front_socket, front_db, deadline=probe.deadline,
                                           inject_wrong_token=probe.inject_wrong_token)
     probe.stop_puma(plugin_free, front_socket)
     plugin_loaded = probe.start_puma("puma-plugin-loaded", front_db, plugin=True,
                                       socket=front_socket)
-    await loaded_control(front_socket, front_db, positive_native)
+    await loaded_control(front_socket, front_db, positive_native, probe.deadline)
     probe.stop_puma(plugin_loaded, front_socket)
     probe.stop_puma(direct_puma, direct_socket)
     require(_mode_600(probe.worktree / "log/test.log"), "rails-log-mode")
@@ -510,18 +608,23 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["TZ"] = "UTC"
     if hasattr(time, "tzset"):
         time.tzset()
-    probe = Probe(source, lock_file, inject_wrong_token=args.inject_wrong_token)
+    probe: Probe | None = None
     stage = "passed"
     try:
-        asyncio.run(asyncio.wait_for(run_probe(probe), timeout=300))
+        probe = Probe(source, lock_file, inject_wrong_token=args.inject_wrong_token)
+        asyncio.run(asyncio.wait_for(
+            run_probe(probe), timeout=_duration(probe.deadline, PROBE_SECONDS,
+                                                "whole-probe-deadline"),
+        ))
     except (ProbeError, OSError, sqlite3.Error, httpx.HTTPError,
             asyncio.TimeoutError, subprocess.SubprocessError) as exc:
         stage = exc.args[0] if isinstance(exc, ProbeError) else type(exc).__name__
     finally:
-        try:
-            probe.cleanup()
-        except (ProbeError, OSError, subprocess.SubprocessError):
-            stage = "cleanup"
+        if probe is not None:
+            try:
+                probe.cleanup()
+            except (ProbeError, OSError, subprocess.SubprocessError):
+                stage = "cleanup"
     print(f"plugin-bridge: {stage}", file=sys.stderr if stage != "passed" else sys.stdout)
     return 0 if stage == "passed" else 2
 

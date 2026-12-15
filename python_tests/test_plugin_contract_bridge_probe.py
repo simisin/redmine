@@ -7,6 +7,7 @@ import asyncio
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -112,6 +113,31 @@ class OwnerControlsTest(unittest.TestCase):
 
 
 class ScratchControlsTest(unittest.TestCase):
+    def test_http_response_is_bounded_before_buffering(self) -> None:
+        async def oversized(request):
+            return httpx.Response(200, content=b"X" * (bridge.MAX_RESPONSE_BYTES + 1))
+
+        async def exercise():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(oversized),
+                                         base_url="https://redmine.example.test") as client:
+                await bridge._request(client, "GET", "/too-large")
+
+        with self.assertRaises(bridge.ProbeError):
+            asyncio.run(exercise())
+
+    def test_asgi_response_is_bounded_before_buffering(self) -> None:
+        class Oversized:
+            issue_status_owned_responses = 0
+
+            async def __call__(self, scope, receive, send):
+                await receive()
+                await send({"type": "http.response.start", "status": 200, "headers": []})
+                await send({"type": "http.response.body",
+                            "body": b"X" * (bridge.MAX_RESPONSE_BYTES + 1)})
+
+        with self.assertRaises(bridge.ProbeError):
+            asyncio.run(bridge._owner_front(Oversized()))
+
     def test_backup_is_private_and_independent(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "source.sqlite3"
@@ -142,6 +168,29 @@ class ScratchControlsTest(unittest.TestCase):
             self.assertTrue(bridge._mode_600(Path(directory) / "stage.raw"))
             with self.assertRaises(FileExistsError):
                 probe._log("stage")
+
+    def test_real_log_bytes_are_fully_redacted_and_scanned(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            raw = Path(directory) / "stage.raw"
+            bridge._private_file(raw, b"synthetic private log line\n")
+            bridge._redact_and_scan(raw)
+            masked = raw.with_suffix(".raw.masked")
+            self.assertEqual(b"X" * raw.stat().st_size, masked.read_bytes())
+            masked.write_bytes(b"A" + b"X" * (raw.stat().st_size - 1))
+            with self.assertRaises(bridge.ProbeError):
+                bridge._scan_redacted(masked, raw.stat().st_size)
+
+    def test_expired_deadline_blocks_synchronous_subprocess(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            probe = bridge.Probe(Path(__file__).resolve().parent.parent,
+                                 Path(__file__).resolve())
+            probe.root = Path(directory)
+            probe.tree = Path(directory)
+            probe.deadline = time.monotonic() - 1
+            with mock.patch.object(bridge.subprocess, "run") as run:
+                with self.assertRaises(bridge.ProbeError):
+                    probe._run("late", ["true"])
+                run.assert_not_called()
 
 
 if __name__ == "__main__":
