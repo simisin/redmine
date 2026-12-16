@@ -11,6 +11,8 @@ if minimum_ruby_version && Gem::Version.new(RUBY_VERSION) < Gem::Version.new(min
 end
 
 gem 'rails', '8.1.4.1'
+# Update with the reviewed Rails JSON encoder profiles and their source hashes.
+gem 'json', '3.3.0', require: false
 gem 'rouge', '~> 5.0'
 gem 'mini_mime', '~> 1.1.0'
 gem "actionpack-xml_parser"
