@@ -20,6 +20,17 @@
 require_relative '../test_helper'
 
 class GanttsControllerTest < Redmine::ControllerTest
+  def test_html_chart_still_renders_issues_when_python_is_unavailable
+    previous = ENV['REDMINE_GANTT_PYTHON']
+    ENV['REDMINE_GANTT_PYTHON'] = '/missing/gantt/python'
+    Issue.find(2).update_columns(:start_date => User.current.today, :due_date => User.current.today + 3)
+    get(:show, :params => {:project_id => 1})
+    assert_response :success
+    assert_select '#task-todo-issue-2'
+  ensure
+    ENV['REDMINE_GANTT_PYTHON'] = previous
+  end
+
   def test_gantt_should_work
     i2 = Issue.find(2)
     i2.update_attribute(:due_date, 1.month.from_now)

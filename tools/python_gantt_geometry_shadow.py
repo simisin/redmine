@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Read-only parity shadow for a bounded Redmine Gantt coordinate projection."""
+"""Compute issue bar coordinates for a Rails-selected Gantt chart."""
 
 from __future__ import annotations
 
+import json
 import re
+import sys
 from datetime import date
 from fractions import Fraction
 from math import floor
 
 NANOSECONDS_PER_DAY = 86_400_000_000_000
 MAX_WINDOW_DAYS = 744
+MAX_ROWS = 1_000
+MAX_INPUT_BYTES = 64 * 1024
 DATE_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\Z", re.ASCII)
 GREGORIAN_CUTOVER = date(1582, 10, 15)
 
@@ -99,3 +103,45 @@ def gantt_coordinates(
                     coordinates["bar_late_end"] = window_days * zoom
 
     return coordinates
+
+
+def chart_coordinates(chart: object) -> list[dict[str, int] | None]:
+    """Keep each result in input order, leaving unsupported bars to Rails."""
+    if not isinstance(chart, dict) or chart.keys() != {
+        "date_from", "date_to", "today", "zoom", "rows",
+    }:
+        raise GanttGeometryUnavailable("Invalid Gantt chart")
+    rows = chart["rows"]
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_ROWS:
+        raise GanttGeometryUnavailable("Invalid Gantt batch size")
+    results = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 3:
+            raise GanttGeometryUnavailable("Invalid Gantt row")
+        try:
+            coords = gantt_coordinates(
+                date_from=chart["date_from"], date_to=chart["date_to"],
+                today=chart["today"], zoom=chart["zoom"],
+                start_date=row[0], end_date=row[1], progress=row[2],
+            )
+        except GanttGeometryUnavailable:
+            results.append(None)
+        else:
+            results.append(coords)
+    return results
+
+
+def main() -> int:
+    payload = sys.stdin.buffer.read(MAX_INPUT_BYTES + 1)
+    if len(payload) > MAX_INPUT_BYTES:
+        return 1
+    try:
+        results = chart_coordinates(json.loads(payload))
+    except (ValueError, RecursionError):
+        return 1
+    json.dump(results, sys.stdout, separators=(",", ":"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

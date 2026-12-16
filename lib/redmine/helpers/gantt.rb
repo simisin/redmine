@@ -17,6 +17,8 @@
 # along with this program; if not, write to the Free Software
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
+require_relative 'python_gantt_geometry'
+
 module Redmine
   module Helpers
     # Simple class to handle gantt chart data
@@ -227,6 +229,10 @@ module Redmine
         @lines = +'' unless options[:only] == :subjects || options[:only] == :selected_columns
         @columns[options[:column].name] = +'' if options[:only] == :selected_columns && @columns.has_key?(options[:column]) == false
         @number_of_rows = 0
+        if options[:format] == :html && ![:subjects, :selected_columns].include?(options[:only])
+          batch = PythonGanttGeometry.for_chart(self, options[:zoom] || 1)
+          options[:python_gantt_coordinates] = batch if batch
+        end
         begin
           Project.project_tree(projects) do |project, level|
             options[:indent] = indent + level * options[:indent_increment]
@@ -379,7 +385,10 @@ module Redmine
       def line(start_date, end_date, done_ratio, markers, label, options, object=nil)
         options[:zoom] ||= 1
         options[:g_width] ||= (self.date_to - self.date_from + 1) * options[:zoom]
-        coords = coordinates(start_date, end_date, done_ratio, options[:zoom])
+        if object.is_a?(Issue) && options[:python_gantt_coordinates]
+          coords = options[:python_gantt_coordinates][[start_date, end_date, done_ratio]]
+        end
+        coords ||= coordinates(start_date, end_date, done_ratio, options[:zoom])
         send :"#{options[:format]}_task", options, coords, markers, label, object
       end
 
