@@ -16,6 +16,7 @@ from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired,
 from python_core_projects import (
     PROJECT_PATH, InvalidProjectQuery, ProjectNotFound, ProjectQuery, ProjectUnavailable, read_projects,
 )
+from python_core_resources import RESOURCE_PATH, read_resource
 
 CATALOG = {
     ("/enumerations/" if root in ENUMERATIONS else "/") + root + "." + extension: (root, extension)
@@ -75,12 +76,13 @@ class PythonCore:
             return await respond(400)
         path = scope["path"]
         project = PROJECT_PATH.fullmatch(path)
-        if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not project
+        resource = RESOURCE_PATH.fullmatch(path)
+        if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not project and not resource
                 or scope.get("raw_path", path.encode()) != path.encode()):
             return await respond(404)
         if method not in ("GET", "HEAD"):
             return await respond(405, extra=((b"allow", b"GET, HEAD"),))
-        if (scope.get("query_string") and not project) or any(
+        if (scope.get("query_string") and not project and not resource) or any(
             key == b"transfer-encoding" or key == b"content-length" and value != b"0"
             for key, value in headers
         ):
@@ -118,13 +120,15 @@ class PythonCore:
                 if self.readers.locked():
                     return await respond(503)
                 async with self.readers:
+                    raw_query = scope.get("query_string", b"")
+                    nometa = any(k == b"x-redmine-nometa" for k, _ in headers)
                     if project:
-                        query = ProjectQuery.parse(
-                            project, scope.get("query_string", b""),
-                            any(k == b"x-redmine-nometa" for k, _ in headers),
-                        )
+                        query = ProjectQuery.parse(project, raw_query, nometa)
                         extension = query.format_name
                         body = await asyncio.to_thread(read_projects, self.database, query)
+                    elif resource:
+                        extension = resource["format"]
+                        body = await asyncio.to_thread(read_resource, self.database, resource, raw_query, nometa)
                     else:
                         root, extension = CATALOG[path]
                         body = await asyncio.to_thread(read_catalog, self.database, root, extension)

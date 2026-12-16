@@ -113,6 +113,35 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'native category and wiki reads match the Rails API' do
+    paths = %w[
+      /projects/1/issue_categories.json /projects/ecookbook/issue_categories.xml
+      /projects/ecookbook/issue_categories.json?nometa=1 /projects/1/issue_categories.xml?nometa=1
+      /issue_categories/1.json /issue_categories/1.xml /issue_categories/2.xml
+      /projects/ecookbook/wiki/index.xml /projects/1/wiki/index.json
+    ]
+    assert_catalog_parity(paths)
+    %w[/projects/2/issue_categories.json /issue_categories/3.xml /issue_categories/999999.json
+       /projects/999999/wiki/index.xml /projects/2/wiki/index.json].each do |path|
+      get path
+      assert_includes [401, 403, 404], response.status
+      assert_equal response.status, native_responses([path]).first['status'], path
+    end
+  end
+
+  test 'anonymous category and wiki reads follow project membership overrides' do
+    role = Role.generate!(:permissions => [:manage_categories])
+    member = Member.create!(:project => Project.find(1), :principal => Group.anonymous, :roles => [role])
+    assert_catalog_parity(%w[/projects/1/issue_categories.xml /issue_categories/1.json])
+    path = '/projects/1/wiki/index.xml'
+    get path
+    assert_response :unauthorized
+    assert_equal response.status, native_responses([path]).first['status']
+  ensure
+    member&.destroy!
+    role&.destroy!
+  end
+
   test 'anonymous catalog access follows the current login requirement' do
     Setting.login_required = '1'
     get '/trackers.json'

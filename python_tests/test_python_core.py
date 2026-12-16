@@ -81,6 +81,21 @@ CREATE TABLE projects_trackers(project_id INTEGER,tracker_id INTEGER);
 INSERT INTO projects_trackers VALUES(1,1);
 CREATE TABLE issue_categories(id INTEGER PRIMARY KEY,project_id INTEGER,name TEXT);
 INSERT INTO issue_categories VALUES(1,1,'Feature'),(2,2,'Unrelated');
+ALTER TABLE issue_categories ADD COLUMN assigned_to_id INTEGER;
+ALTER TABLE users ADD COLUMN firstname TEXT;
+ALTER TABLE users ADD COLUMN lastname TEXT;
+ALTER TABLE users ADD COLUMN login TEXT;
+INSERT INTO users VALUES(21,'User',1,0,'Test','User','test'),(22,'Group',1,0,NULL,'QA & Ops',NULL);
+UPDATE issue_categories SET assigned_to_id=21 WHERE id=1;
+INSERT INTO enabled_modules VALUES(3,1,'wiki'),(4,2,'issue_tracking');
+UPDATE roles SET permissions=permissions || '- :view_wiki_pages\n' WHERE id=5;
+CREATE TABLE wikis(id INTEGER PRIMARY KEY,project_id INTEGER);
+INSERT INTO wikis VALUES(1,1),(2,2);
+CREATE TABLE wiki_pages(id INTEGER PRIMARY KEY,wiki_id INTEGER,title TEXT,parent_id INTEGER,created_on TEXT);
+INSERT INTO wiki_pages VALUES(1,1,'Start & "help"',NULL,'2024-02-03'),(2,1,'abc',1,'2025-03-04'),
+    (3,2,'Hidden',NULL,'2022-01-01');
+CREATE TABLE wiki_contents(page_id INTEGER,version INTEGER,updated_on TEXT);
+INSERT INTO wiki_contents VALUES(1,1,'2025-01-01'),(2,3,'2025-04-01'),(3,1,'2025-02-01');
 ALTER TABLE enumerations ADD COLUMN parent_id INTEGER;
 UPDATE enumerations SET project_id=1, parent_id=1 WHERE id=2;
 """
@@ -160,7 +175,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             ("UPDATE settings SET value='0' WHERE name='rest_api_enabled'", 403),
             ("DELETE FROM settings", 403),
             ("INSERT INTO settings VALUES('login_required', '0')", 403),
-            ("INSERT INTO users VALUES(8,'AnonymousUser',0,0)", 503),
+            ("INSERT INTO users(id,type,status,admin) VALUES(8,'AnonymousUser',0,0)", 503),
             ("INSERT INTO schema_migrations VALUES('01-example')", 503),
             ("INSERT INTO settings VALUES('plugin_example','1')", 503),
             ("UPDATE issue_statuses SET position=1", 503),
@@ -224,7 +239,9 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 transport=httpx.AsyncHTTPTransport(uds=str(socket)), base_url="http://redmine.example"
             ) as client:
                 for path in ("/up", "/up.json", *CATALOG, "/projects.json?limit=1",
-                             "/projects.xml", "/projects/cookbook.json", "/projects/1.xml"):
+                             "/projects.xml", "/projects/cookbook.json", "/projects/1.xml",
+                             "/projects/cookbook/issue_categories.json", "/issue_categories/1.xml",
+                             "/projects/1/wiki/index.xml"):
                     response = await client.get(path)
                     self.assertEqual(200, response.status_code, path)
                     self.assertTrue(response.content)
@@ -312,6 +329,82 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(b"", result.content)
                     self.assertNotIn("etag", result.headers)
+
+    async def test_category_assignees_order_and_metadata(self):
+        with self.db:
+            self.db.execute("INSERT INTO issue_categories VALUES(3,1,'Alpha',22),(4,1,'No owner',NULL)")
+        url = "/projects/cookbook/issue_categories"
+        data = (await self.client.get(url + ".json")).json()
+        self.assertEqual(3, data["total_count"])
+        group, user, empty = data["issue_categories"]
+        self.assertEqual({"id": 22, "name": "QA & Ops"}, group["assigned_to"])
+        self.assertEqual({"id": 21, "name": "Test User"}, user["assigned_to"])
+        self.assertNotIn("assigned_to", empty)
+        self.assertEqual(user, (await self.client.get("/issue_categories/1.json")).json()["issue_category"])
+        xml = ElementTree.fromstring((await self.client.get(url + ".xml?nometa=1")).content)
+        self.assertEqual({"type": "array"}, xml.attrib)
+        self.assertEqual("QA & Ops", xml[0].find("assigned_to").get("name"))
+        response = await self.client.get(url + ".json", headers={"X-Redmine-Nometa": "1"})
+        self.assertNotIn("total_count", response.json())
+        with self.db:
+            self.db.execute("INSERT INTO settings VALUES('user_format','lastname_firstname')")
+        detail = (await self.client.get("/issue_categories/1.json")).json()["issue_category"]
+        self.assertEqual("User Test", detail["assigned_to"]["name"])
+        with self.db:
+            self.db.execute("UPDATE users SET type='Unsupported' WHERE id=21")
+        self.assertEqual(503, (await self.client.get(url + ".json")).status_code)
+        with self.db:
+            self.db.execute("UPDATE users SET type='User' WHERE id=21")
+        self.assertEqual(200, (await self.client.get(url + ".json")).status_code)
+
+    async def test_wiki_index_parent_order_and_consistency(self):
+        url = "/projects/1/wiki/index"
+        data = (await self.client.get(url + ".json")).json()
+        child, parent = data["wiki_pages"]
+        self.assertEqual("abc", child["title"])
+        self.assertEqual({"title": parent["title"]}, child["parent"])
+        self.assertEqual(3, child["version"])
+        self.assertEqual("2025-04-01T00:00:00Z", child["updated_on"])
+        root = ElementTree.fromstring((await self.client.get(url + ".xml")).content)
+        self.assertEqual(parent["title"], root[0].find("parent").get("title"))
+        with self.db:
+            self.db.execute("UPDATE wiki_pages SET parent_id=3 WHERE id=2")
+        invalid = await self.client.get(url + ".json")
+        self.assertEqual(503, invalid.status_code)
+        self.assertEqual(b"", invalid.content)
+        with self.db:
+            self.db.execute("UPDATE wiki_pages SET parent_id=1 WHERE id=2")
+            self.db.execute("INSERT INTO wiki_contents VALUES(2,4,'2025-05-01')")
+        self.assertEqual(503, (await self.client.get(url + ".xml")).status_code)
+
+    async def test_resource_authorization_precedes_conditional_reads(self):
+        paths = ["/projects/1/issue_categories.xml", "/issue_categories/1.json", "/projects/1/wiki/index.json"]
+        responses = [await self.client.get(path) for path in paths]
+        for path, response in zip(paths, responses):
+            cached = await self.client.get(path, headers={"If-None-Match": response.headers["etag"]})
+            self.assertEqual(304, cached.status_code)
+        with self.db:
+            self.db.execute("INSERT INTO members VALUES(1,13,1)")
+            self.db.execute("INSERT INTO member_roles VALUES(1,8)")
+        for path, response in zip(paths, responses):
+            denied = await self.client.get(path, headers={"If-None-Match": response.headers["etag"]})
+            self.assertEqual(401, denied.status_code)
+            self.assertNotIn("etag", denied.headers)
+            self.assertEqual(b"", denied.content)
+        with self.db:
+            self.db.execute("UPDATE roles SET permissions='--- [:manage_categories]' WHERE id=8")
+        self.assertEqual(200, (await self.client.get(paths[0])).status_code)
+        self.assertEqual(401, (await self.client.get(paths[2])).status_code)
+        with self.db:
+            self.db.execute("DELETE FROM enabled_modules WHERE project_id=1")
+        for path in paths:
+            self.assertEqual(403, (await self.client.get(path)).status_code)
+        for path, status in [
+            ("/projects/3/wiki/index.json", 404), ("/issue_categories/2.xml", 401),
+            ("/issue_categories/99.json", 404), ("/projects/1/wiki/index.json?include=attachments", 400),
+            ("/projects/1/issue_categories.json?limit=1", 400),
+        ]:
+            self.assertEqual(status, (await self.client.get(path)).status_code, path)
 
     async def test_project_changes_precede_revalidation(self):
         original = await self.client.get("/projects/cookbook.json")

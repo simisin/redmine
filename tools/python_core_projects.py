@@ -67,6 +67,20 @@ def _order(value: str) -> str:
     return ", ".join(order)
 
 
+def query_parameters(query: bytes, allowed: set[str]) -> dict[str, str]:
+    if len(query) > 2048:
+        raise InvalidProjectQuery
+    try:
+        pairs = parse_qsl(query.decode("ascii"), keep_blank_values=True, strict_parsing=True,
+                          max_num_fields=8, errors="strict")
+    except ValueError as error:
+        raise InvalidProjectQuery from error
+    params = dict(pairs)
+    if len(pairs) != len(params) or params.keys() - allowed:
+        raise InvalidProjectQuery
+    return params
+
+
 @dataclass(frozen=True)
 class ProjectQuery:
     key: str | None
@@ -80,18 +94,8 @@ class ProjectQuery:
 
     @classmethod
     def parse(cls, route: re.Match[str], query: bytes, nometa: bool) -> ProjectQuery:
-        if len(query) > 2048:
-            raise InvalidProjectQuery
-        try:
-            pairs = parse_qsl(query.decode("ascii"), keep_blank_values=True, strict_parsing=True,
-                              max_num_fields=8, errors="strict")
-        except ValueError as error:
-            raise InvalidProjectQuery from error
         key, fmt = route.groups()
-        params = dict(pairs)
-        allowed = INDEX_PARAMETERS if key is None else {"include"}
-        if len(pairs) != len(params) or params.keys() - allowed:
-            raise InvalidProjectQuery
+        params = query_parameters(query, INDEX_PARAMETERS if key is None else {"include"})
         includes = frozenset(v.strip() for v in params.get("include", "").split(",") if v.strip())
         if includes - ASSOCIATIONS.keys():
             raise InvalidProjectQuery
@@ -111,20 +115,31 @@ class ProjectQuery:
                    statuses, _order(params.get("sort", "")))
 
 
+def project_row(db: sqlite3.Connection, key: str) -> sqlite3.Row:
+    numeric = key.isdigit()
+    if numeric and int(key) > 2**63 - 1:
+        raise ProjectNotFound
+    column = "p.id" if numeric else "p.identifier"
+    matches = db.execute(SELECT + f" WHERE {column} = ? LIMIT 2", (key,)).fetchall()
+    if not matches:
+        raise ProjectNotFound
+    if len(matches) != 1:
+        raise ProjectUnavailable
+    return matches[0]
+
+
+def require_public(row: sqlite3.Row) -> None:
+    if row["status"] not in (1, 5):
+        raise ProjectUnavailable
+    if not _boolean(row["is_public"]):
+        raise LoginRequired
+
+
 def _select(db: sqlite3.Connection, query: ProjectQuery) -> tuple[list[sqlite3.Row], dict]:
     if query.key is not None:
-        numeric = query.key.isdigit()
-        if numeric and int(query.key) > 2**63 - 1:
-            raise ProjectNotFound
-        column = "p.id" if numeric else "p.identifier"
-        matches = db.execute(SELECT + f" WHERE {column} = ? LIMIT 2", (query.key,)).fetchall()
-        if not matches:
-            raise ProjectNotFound
-        if len(matches) != 1 or matches[0]["status"] not in (1, 5):
-            raise ProjectUnavailable
-        if not _boolean(matches[0]["is_public"]):
-            raise LoginRequired
-        return matches, {}
+        row = project_row(db, query.key)
+        require_public(row)
+        return [row], {}
 
     args = query.statuses
     marks = ",".join("?" for _ in args) or "NULL"
@@ -138,7 +153,7 @@ def _select(db: sqlite3.Connection, query: ProjectQuery) -> tuple[list[sqlite3.R
     return rows, metadata
 
 
-def _timestamp(value: str | None) -> str | None:
+def timestamp(value: str | None) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str) or len(value) > 40:
@@ -149,21 +164,28 @@ def _timestamp(value: str | None) -> str | None:
     return stamp.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def _assignee(db: sqlite3.Connection, identifier: int) -> dict | None:
-    person = db.execute("SELECT id, type, firstname, lastname, login FROM users WHERE id = ?",
-                        (_id(identifier),)).fetchone()
-    if person is None:
-        return None
+def assignees(db: sqlite3.Connection, ids: set[int]) -> dict[int, dict]:
+    if not ids:
+        return {}
+    setting = db.execute("SELECT value FROM settings WHERE name='user_format' LIMIT 2").fetchall()
+    if len(setting) > 1:
+        raise ValueError("Ambiguous user format")
+    fmt = setting[0][0] if setting else "firstname_lastname"
+    marks = ",".join("?" for _ in ids)
+    rows = db.execute(
+        f"SELECT id, type, firstname, lastname, login FROM users WHERE id IN ({marks})", tuple(ids),
+    ).fetchall()
+    return {row["id"]: _display_name(row, fmt) for row in rows}
+
+
+def _display_name(person: sqlite3.Row, fmt: str) -> dict:
+    identifier = _id(person["id"])
     last = _text(person["lastname"]) or ""
     if person["type"] == "Group":
         return {"id": identifier, "name": last}
     if person["type"] != "User":
         raise ValueError("Unsupported project assignee")
     first = _text(person["firstname"]) or ""
-    setting = db.execute("SELECT value FROM settings WHERE name='user_format' LIMIT 2").fetchall()
-    if len(setting) > 1:
-        raise ValueError("Ambiguous user format")
-    fmt = setting[0][0] if setting else "firstname_lastname"
     formats = {
         "firstname_lastname": f"{first} {last}",
         "firstname_lastinitial": f"{first} {last[:1]}.",
@@ -203,20 +225,21 @@ def _defaults(db: sqlite3.Connection, row: sqlite3.Row, item: dict) -> None:
             raise ValueError("Unsupported default version")
         item["default_version"] = _identity(version)
     if row["default_assigned_to_id"] is not None:
-        assignee = _assignee(db, row["default_assigned_to_id"])
+        identifier = _id(row["default_assigned_to_id"])
+        assignee = assignees(db, {identifier}).get(identifier)
         if assignee:
             item["default_assignee"] = assignee
 
 
-def _roles(db: sqlite3.Connection, ids: list[int]) -> dict[int, list[sqlite3.Row]]:
+def anonymous_roles(db: sqlite3.Connection, ids: list[int]) -> dict[int, list[sqlite3.Row]]:
     """Resolve the anonymous built-in role or each project's group override."""
-    builtin = db.execute("SELECT id, permissions, settings FROM roles WHERE builtin = 2 LIMIT 2").fetchall()
+    builtin = db.execute("SELECT id, builtin, permissions, settings FROM roles WHERE builtin = 2 LIMIT 2").fetchall()
     groups = db.execute("SELECT id FROM users WHERE type = 'GroupAnonymous' LIMIT 2").fetchall()
     if len(builtin) != 1 or len(groups) != 1:
         raise ValueError("Ambiguous anonymous role or group")
     marks = ",".join("?" for _ in ids)
     rows = db.execute(
-        "SELECT m.project_id, m.id AS membership, r.id, r.permissions, r.settings "
+        "SELECT m.project_id, m.id AS membership, r.id, r.builtin, r.permissions, r.settings "
         "FROM members m LEFT JOIN member_roles mr ON mr.member_id = m.id "
         "LEFT JOIN roles r ON r.id = mr.role_id "
         f"WHERE m.user_id = ? AND m.project_id IN ({marks}) LIMIT ?",
@@ -302,6 +325,21 @@ RELATED = {
 }
 
 
+def permissions_for(roles: list[sqlite3.Row], *, check_trackers: bool = False) -> set[str]:
+    # Redmine's Role::PermissionsAttributeCoder extracts Ruby symbol names.
+    permissions = set()
+    for role in roles:
+        raw = role["permissions"]
+        if raw is not None and not isinstance(raw, str):
+            raise ValueError("Unsupported role permissions")
+        granted = re.findall(r":([a-z0-9_]+)", raw or "")
+        if (check_trackers and "view_issues" in granted
+                and role["settings"] not in (None, "", "--- {}\n")):
+            raise ValueError("Tracker-specific permissions require Rails")
+        permissions.update(granted)
+    return permissions
+
+
 def _includes(db: sqlite3.Connection, items: dict, roles: dict, requested: frozenset[str]) -> None:
     if not requested:
         return
@@ -318,17 +356,9 @@ def _includes(db: sqlite3.Connection, items: dict, roles: dict, requested: froze
     allowed = defaultdict(list)
     for pid, item in items.items():
         enabled = {entry["name"] for entry in modules[pid]}
-        # Redmine's Role::PermissionsAttributeCoder extracts Ruby symbol names.
-        permissions = set()
-        for role in roles[pid]:
-            raw = role["permissions"]
-            if raw is not None and not isinstance(raw, str):
-                raise ValueError("Unsupported role permissions")
-            granted = re.findall(r":([a-z0-9_]+)", raw or "")
-            if ("trackers" in requested and "issue_tracking" in enabled and "view_issues" in granted
-                    and role["settings"] not in (None, "", "--- {}\n")):
-                raise ValueError("Tracker-specific permissions require Rails")
-            permissions.update(granted)
+        permissions = permissions_for(
+            roles[pid], check_trackers="trackers" in requested and "issue_tracking" in enabled,
+        )
         for name in ASSOCIATIONS:
             if name not in requested:
                 continue
@@ -373,13 +403,13 @@ def _projects(db: sqlite3.Connection, query: ProjectQuery) -> tuple[list[dict], 
         if query.key is not None:
             _defaults(db, row, item)
         items[item["id"]] = item
-    roles = _roles(db, list(items))
+    roles = anonymous_roles(db, list(items))
     _project_fields(db, items, roles)
     _includes(db, items, roles, query.include)
     for row in rows:
         item = items[row["id"]]
-        item["created_on"] = _timestamp(row["created_on"])
-        item["updated_on"] = _timestamp(row["updated_on"])
+        item["created_on"] = timestamp(row["created_on"])
+        item["updated_on"] = timestamp(row["updated_on"])
     return list(items.values()), metadata
 
 
