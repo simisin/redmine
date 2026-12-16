@@ -171,7 +171,7 @@ class Redmine::ApiTest::PythonIssueRelationsIndexXmlRouteTest < Redmine::ApiTest
         database = SQLite3::Database.new(path)
         begin
           database.execute('PRAGMA journal_mode=WAL')
-          File.unlink("#{path}-shm") if File.exist?("#{path}-shm")
+          FileUtils.rm_f("#{path}-shm")
           assert !File.exist?("#{path}-shm"), 'Synthetic SQLite SHM sidecar remains'
           assert_equal false, controller.send(:python_issue_relations_index_xml_database_ready?, path)
           config = Struct.new(:database).new(path)
