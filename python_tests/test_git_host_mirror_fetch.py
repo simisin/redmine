@@ -577,6 +577,8 @@ class GitHostMirrorFetchTest(unittest.TestCase):
                         if mode == "redirect":
                             self.send_response(302)
                             self.send_header("Location", f"https://127.0.0.1:{other.server_port}/repo.git/info/refs?service=git-upload-pack")
+                            # Complete the response before TLS close so older Git can follow it.
+                            self.send_header("Content-Length", "0")
                             self.end_headers()
                         elif self.path.startswith("/group/repo.git/info/refs"):
                             body = f"{self.server.test_sha}\trefs/heads/main\n".encode("ascii")
