@@ -192,6 +192,7 @@ from python_front_controller import (
     ISSUE_CATEGORY_DETAIL_CATEGORY_DIGEST_HEADER,
     ISSUE_CATEGORY_DETAIL_PROJECT_DIGEST_HEADER,
     ISSUE_PRIORITIES_PREFLIGHT_HEADER,
+    ISSUE_PRIORITIES_JSON_PATH,
     ISSUE_PRIORITIES_JSON_PREFIX,
     ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER,
     ISSUE_PRIORITIES_JSON_ANONYMOUS_ID_HEADER,
@@ -621,6 +622,506 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             ),
             "Unexpected ordinary XML replay",
         )
+
+    def assert_json_fail_closed(self, output, request_count, preflight_header):
+        self.assertEqual(502, output[0]["status"])
+        self.assertFalse(
+            any(item.get("body", b"") for item in output[1:]),
+            "Unexpected JSON owner error body",
+        )
+        headers = output[0]["headers"]
+        self.assertFalse(
+            any(name.startswith(b"x-redmine-python-") for name, _ in headers),
+            "Private JSON owner header leaked",
+        )
+        self.assertTrue(
+            [value for name, value in headers if name == b"content-length"] == [b"0"],
+            "Unexpected JSON owner error content length",
+        )
+        self.assertTrue(
+            [value for name, value in headers if name == b"cache-control"] == [b"no-store"],
+            "Unexpected JSON owner error cache policy",
+        )
+        self.assertEqual(request_count, len(self.backend.requests))
+        self.assertTrue(
+            all(preflight_header in {
+                name for name, _ in request["headers"]
+            } for request in self.backend.requests),
+            "Unexpected ordinary JSON replay",
+        )
+
+    @staticmethod
+    def dedicated_json_owner_modes():
+        return (
+            ("issue_status", b"/issue_statuses.json", "prepare_issue_status_owner",
+             "issue_status_approval_headers", ISSUE_STATUS_JSON_PREFLIGHT_HEADER,
+             ISSUE_STATUS_JSON_PREFIX, "issue_status_owned_responses"),
+            ("tracker", b"/trackers.json", "prepare_trackers_owner",
+             "tracker_json_approval_headers", TRACKER_JSON_PREFLIGHT_HEADER,
+             TRACKER_JSON_PREFIX, "trackers_owned_responses"),
+            ("issue_priorities", ISSUE_PRIORITIES_JSON_PATH, "prepare_issue_priorities_owner",
+             "issue_priorities_json_approval_headers", ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER,
+             ISSUE_PRIORITIES_JSON_PREFIX, "issue_priorities_owned_responses"),
+            ("time_entry_activities", TIME_ENTRY_ACTIVITIES_JSON_PATH,
+             "prepare_time_entry_activities_owner",
+             "time_entry_activities_json_approval_headers",
+             TIME_ENTRY_ACTIVITIES_JSON_PREFLIGHT_HEADER,
+             TIME_ENTRY_ACTIVITIES_JSON_PREFIX, "time_entry_activities_owned_responses"),
+            ("document_categories", DOCUMENT_CATEGORIES_JSON_PATH,
+             "prepare_document_categories_owner",
+             "document_categories_json_approval_headers",
+             DOCUMENT_CATEGORIES_JSON_PREFLIGHT_HEADER,
+             DOCUMENT_CATEGORIES_JSON_PREFIX, "document_categories_owned_responses"),
+        )
+
+    def test_dedicated_json_two_approval_inventory_requires_review_on_expansion(self):
+        source = (ROOT / "tools/python_front_controller.py").read_text()
+        tree = ast.parse(source)
+        expected = {
+            "_issue_status_json_reply": "ISSUE_STATUS_JSON_PREFLIGHT_HEADER",
+            "_tracker_json_reply": "TRACKER_JSON_PREFLIGHT_HEADER",
+            "_issue_priorities_json_reply": "ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER",
+            "_time_entry_activities_json_reply": "TIME_ENTRY_ACTIVITIES_JSON_PREFLIGHT_HEADER",
+            "_document_categories_json_reply": "DOCUMENT_CATEGORIES_JSON_PREFLIGHT_HEADER",
+        }
+        methods = {
+            node.name: node for node in ast.walk(tree)
+            if isinstance(node, ast.AsyncFunctionDef) and node.name.endswith("_json_reply")
+        }
+        self.assertEqual(set(expected), set(methods))
+        for name, preflight in expected.items():
+            with self.subTest(method=name):
+                method = methods[name]
+                calls = [node for node in ast.walk(method) if isinstance(node, ast.Call)]
+                fetches = [node for node in calls if isinstance(node.func, ast.Name)
+                           and node.func.id == "fetch"]
+                self.assertEqual(2, len(fetches))
+                self.assertTrue(all(
+                    len(node.args) == 1 and isinstance(node.args[0], ast.Constant)
+                    and node.args[0].value is True for node in fetches
+                ))
+                self.assertFalse(any(
+                    isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.name == "ordinary" for node in ast.walk(method)
+                ))
+                self.assertFalse(any(
+                    isinstance(node.func, ast.Name) and node.func.id == "ordinary"
+                    for node in calls
+                ))
+                sends = [node for node in calls if isinstance(node.func, ast.Attribute)
+                         and isinstance(node.func.value, ast.Name)
+                         and node.func.value.id == "client" and node.func.attr == "send"]
+                requests = [node for node in calls if isinstance(node.func, ast.Attribute)
+                            and isinstance(node.func.value, ast.Name)
+                            and node.func.value.id == "httpx" and node.func.attr == "Request"]
+                self.assertEqual(1, len(sends))
+                self.assertEqual(1, len(requests))
+                fetch_helper = next(node for node in method.body
+                                    if isinstance(node, ast.AsyncFunctionDef)
+                                    and node.name == "fetch")
+                self.assertIn(sends[0], list(ast.walk(fetch_helper)))
+                self.assertIn(requests[0], list(ast.walk(fetch_helper)))
+                self.assertIn(preflight, ast.get_source_segment(source, fetch_helper))
+                self.assertEqual(1, source.count("await self." + name + "("))
+
+    async def test_production_dedicated_json_candidates_use_ruby_once(self):
+        for (name, path, prepare, _, preflight, _, counter) in self.dedicated_json_owner_modes():
+            with self.subTest(mode=name):
+                _, _, token, admitted = getattr(self, prepare)()
+                front = _PythonFrontController(**admitted._test_init_kwargs)
+                self.assertFalse(front._owner_admitted())
+                self.backend.requests.clear()
+                self.backend.scripted_responses = []
+                self.backend.response_status = 200
+                self.backend.response_headers = [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", b"6"),
+                    (b"cache-control", b"private"),
+                    (b"x-frame-options", b"SAMEORIGIN"),
+                ]
+                self.backend.response_chunks = [b"native"]
+                observed = []
+                self.backend.http_callback = observed.append
+                output = await self.request(
+                    front=front, method="GET", path=path, query=b"", chunks=[b""],
+                    headers=[(b"host", b"redmine.example.test"),
+                             (b"accept-encoding", b"identity")],
+                )
+                self.assertFalse(
+                    any(token in value for _, value in output[0]["headers"])
+                    or any(token in item.get("body", b"") for item in output[1:]),
+                    "Owner token leaked",
+                )
+                self.assertEqual(200, output[0]["status"])
+                self.assertEqual(b"native", b"".join(
+                    item.get("body", b"") for item in output[1:]
+                ))
+                for header, value in self.backend.response_headers:
+                    self.assertEqual([value], [
+                        observed_value for observed_name, observed_value
+                        in output[0]["headers"] if observed_name == header
+                    ])
+                self.assertEqual(1, len(observed))
+                self.assertEqual(1, len(self.backend.requests))
+                self.assertFalse(any(
+                    header == preflight for header, _ in observed[0]["headers"]
+                ))
+                self.assertEqual(0, getattr(front, counter))
+                self.backend.http_callback = None
+
+    async def test_dedicated_json_native_response_matrix_preserves_bytes_and_headers(self):
+        native_body = b'{"native":true}'
+        stable_headers = [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(native_body)).encode()),
+            (b"cache-control", b"private"),
+            (b"etag", b'W/"native"'),
+            (b"x-frame-options", b"SAMEORIGIN"),
+        ]
+        for (name, path, prepare, approval, preflight, prefix, counter
+             ) in self.dedicated_json_owner_modes():
+            _, _, token, front = getattr(self, prepare)()
+            for phase in ("first", "second"):
+                for status in (200, 401, 403, 404):
+                    for variant, extra in (
+                        ("none", []),
+                        ("own", [(prefix + b"diagnostic", b"synthetic")]),
+                        ("unrelated", [(b"x-redmine-python-unrelated-probe", b"synthetic")]),
+                    ):
+                        with self.subTest(mode=name, phase=phase, status=status,
+                                          variant=variant):
+                            self.backend.requests.clear()
+                            native = (status, stable_headers + extra, [native_body])
+                            sentinel = (599, [], [b"unused"])
+                            self.backend.scripted_responses = (
+                                [(204, getattr(self, approval)(), [b""])]
+                                if phase == "second" else []
+                            ) + [native, sentinel]
+                            output = await self.request(
+                                front=front, method="GET", path=path, query=b"",
+                                chunks=[b""],
+                                headers=[(b"host", b"redmine.example.test"),
+                                         (b"accept-encoding", b"identity")],
+                            )
+                            self.assertFalse(
+                                any(token in value for _, value in output[0]["headers"])
+                                or any(token in item.get("body", b"") for item in output[1:]),
+                                "Owner token leaked",
+                            )
+                            self.assertEqual(status, output[0]["status"])
+                            self.assertEqual(native_body, b"".join(
+                                item.get("body", b"") for item in output[1:]
+                            ))
+                            self.assertFalse(any(
+                                header.startswith(b"x-redmine-python-")
+                                for header, _ in output[0]["headers"]
+                            ), "Private JSON response header leaked")
+                            for header, value in stable_headers:
+                                self.assertEqual([value], [
+                                    actual for name, actual in output[0]["headers"]
+                                    if name == header
+                                ])
+                            expected_requests = 1 if phase == "first" else 2
+                            self.assertEqual(expected_requests, len(self.backend.requests))
+                            self.assertTrue(all(
+                                [value for header, value in request["headers"]
+                                 if header == preflight] == [token]
+                                for request in self.backend.requests
+                            ), "Unexpected JSON preflight marker")
+                            self.assertEqual(1, len(self.backend.scripted_responses))
+                            self.assertEqual(0, getattr(front, counter))
+
+    async def test_dedicated_json_ambiguous_approvals_and_reads_never_replay(self):
+        renderers = {
+            "issue_status": "issue_status_approved_json",
+            "tracker": "tracker_approved_json",
+            "issue_priorities": "issue_priorities_approved_json",
+            "time_entry_activities": "time_entry_activities_approved_json",
+            "document_categories": "document_categories_approved_json",
+        }
+        for (name, path, prepare, approval, preflight, _prefix, counter
+             ) in self.dedicated_json_owner_modes():
+            _, _, _token, front = getattr(self, prepare)()
+            approved = (204, getattr(self, approval)(), [b""])
+            digest_drift = [
+                (header, b"0" * 64 if header.endswith(b"digest") else value)
+                for header, value in approved[1]
+            ]
+            cases = (
+                ("first-missing", [(204, [(b"cache-control", b"private, no-store")],
+                                     [b""])], 1),
+                ("first-duplicate", [(204, approved[1] + [(preflight, b"approved")],
+                                       [b""])], 1),
+                ("second-missing", [approved,
+                                    (204, [(b"cache-control", b"private, no-store")],
+                                     [b""])], 2),
+                ("second-digest-drift", [approved, (204, digest_drift, [b""])], 2),
+                ("first-invalid-public-length", [
+                    (200, [(b"content-length", b"invalid")], [b"native"])
+                ], 1),
+                ("second-invalid-public-length", [
+                    approved, (200, [(b"content-length", b"invalid")], [b"native"])
+                ], 2),
+            )
+            for label, responses, expected_requests in cases:
+                with self.subTest(mode=name, fault=label):
+                    self.backend.requests.clear()
+                    self.backend.scripted_responses = [
+                        *responses, (599, [], [b"unused"]),
+                    ]
+                    output = await self.request(
+                        front=front, method="GET", path=path, query=b"", chunks=[b""],
+                        headers=[(b"host", b"redmine.example.test"),
+                                 (b"accept-encoding", b"identity")],
+                    )
+                    self.assert_json_fail_closed(output, expected_requests, preflight)
+                    self.assertEqual(1, len(self.backend.scripted_responses))
+                    self.assertEqual(0, getattr(front, counter))
+
+            with self.subTest(mode=name, fault="post-first-renderer-error"):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [approved, (599, [], [b"unused"])]
+                with patch(f"python_front_controller.{renderers[name]}",
+                           side_effect=RuntimeError("synthetic renderer fault")):
+                    output = await self.request(
+                        front=front, method="GET", path=path, query=b"", chunks=[b""],
+                        headers=[(b"host", b"redmine.example.test"),
+                                 (b"accept-encoding", b"identity")],
+                    )
+                self.assert_json_fail_closed(output, 1, preflight)
+                self.assertEqual(1, len(self.backend.scripted_responses))
+                self.assertEqual(0, getattr(front, counter))
+
+    async def test_dedicated_json_marked_transport_and_framing_faults_never_replay(self):
+        original_send = httpx.AsyncClient.send
+        for (name, path, prepare, approval, preflight, _prefix, counter
+             ) in self.dedicated_json_owner_modes():
+            _, _, token, front = getattr(self, prepare)()
+            approved = (204, getattr(self, approval)(), [b""])
+            for phase in ("first", "second"):
+                for fault in ("transport", "timeout", "oversized-length",
+                              "oversized-body", "duplicate-length", "conflicting-framing"):
+                    with self.subTest(mode=name, phase=phase, fault=fault):
+                        self.backend.requests.clear()
+                        self.backend.scripted_responses = (
+                            [approved] if phase == "second" else []
+                        ) + [(599, [], [b"unused"])]
+                        send_count = 0
+                        marked_requests = []
+
+                        async def inject_marked_fault(client, request, *args, **kwargs):
+                            nonlocal send_count
+                            send_count += 1
+                            marked_requests.append(request)
+                            if send_count != (1 if phase == "first" else 2):
+                                return await original_send(client, request, *args, **kwargs)
+                            if fault == "transport":
+                                raise httpx.ReadError("synthetic marked transport error")
+                            if fault == "timeout":
+                                raise httpx.ReadTimeout("synthetic marked read timeout")
+                            if fault == "oversized-length":
+                                headers = [(b"content-length", str(
+                                    front.limits.response_bytes + 1,
+                                ).encode("ascii"))]
+                            elif fault == "oversized-body":
+                                headers = []
+                            elif fault == "duplicate-length":
+                                headers = [(b"content-length", b"1"),
+                                           (b"content-length", b"1")]
+                            else:
+                                headers = [(b"content-length", b"1"),
+                                           (b"transfer-encoding", b"chunked")]
+                            if fault == "oversized-body":
+                                return httpx.Response(
+                                    200, headers=headers,
+                                    stream=httpx.ByteStream(
+                                        b"x" * (front.limits.response_bytes + 1),
+                                    ), request=request,
+                                )
+                            return httpx.Response(
+                                200, headers=headers, content=b"x", request=request,
+                            )
+
+                        with patch.object(
+                            httpx.AsyncClient, "send", new=inject_marked_fault,
+                        ):
+                            output = await self.request(
+                                front=front, method="GET", path=path, query=b"",
+                                chunks=[b""], headers=[
+                                    (b"host", b"redmine.example.test"),
+                                    (b"accept-encoding", b"identity"),
+                                ],
+                            )
+                        self.assert_json_fail_closed(
+                            output, 0 if phase == "first" else 1, preflight,
+                        )
+                        self.assertEqual(1, len(self.backend.scripted_responses))
+                        self.assertEqual(0, getattr(front, counter))
+                        self.assertEqual(1 if phase == "first" else 2, send_count)
+                        self.assertTrue(all(
+                            [value for header, value in request.headers.raw
+                             if header.lower() == preflight] == [token]
+                            for request in marked_requests
+                        ), "Unexpected JSON preflight marker")
+
+            with self.subTest(mode=name, fault="insufficient-deadline"):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [approved, (599, [], [b"unused"])]
+                with patch("python_front_controller.SCALAR_MIN_READ_SECONDS", 999999):
+                    output = await self.request(
+                        front=front, method="GET", path=path, query=b"",
+                        chunks=[b""], headers=[
+                            (b"host", b"redmine.example.test"),
+                            (b"accept-encoding", b"identity"),
+                        ],
+                    )
+                self.assert_json_fail_closed(output, 1, preflight)
+                self.assertEqual(1, len(self.backend.scripted_responses))
+                self.assertEqual(0, getattr(front, counter))
+
+    async def test_dedicated_json_sqlite_snapshot_faults_never_replay(self):
+        modules = {
+            "issue_status": "python_issue_status_route",
+            "tracker": "python_trackers_route",
+            "issue_priorities": "python_issue_priorities_route",
+            "time_entry_activities": "python_time_entry_activities_route",
+            "document_categories": "python_document_categories_route",
+        }
+        request_headers = [(b"host", b"redmine.example.test"),
+                           (b"accept-encoding", b"identity")]
+        for (name, path, prepare, approval, preflight, _prefix, counter
+             ) in self.dedicated_json_owner_modes():
+            module = sys.modules[modules[name]]
+            original_sqlite_file = module._sqlite_file
+            previous_database_path = None
+            for fault in ("missing-wal", "missing-shm", "main-inode-swap",
+                          "wal-inode-swap", "shm-inode-swap", "stale-setting",
+                          "rollback-no-sidecars", "wal-unchanged"):
+                with self.subTest(mode=name, fault=fault):
+                    if previous_database_path is not None:
+                        for suffix in ("-wal", "-shm", ""):
+                            Path(f"{previous_database_path}{suffix}").unlink(
+                                missing_ok=True,
+                            )
+                    database_path, _original_body, token, front = getattr(self, prepare)()
+                    previous_database_path = database_path
+                    keeper = None
+                    if fault in {"missing-wal", "missing-shm", "wal-inode-swap",
+                                 "shm-inode-swap", "wal-unchanged"}:
+                        keeper = sqlite3.connect(database_path)
+                        self.assertEqual(
+                            "wal", keeper.execute("PRAGMA journal_mode=WAL").fetchone()[0],
+                        )
+                        keeper.execute("UPDATE settings SET value = value WHERE id = 1")
+                        keeper.commit()
+                        self.assertTrue(Path(f"{database_path}-wal").exists())
+                        self.assertTrue(Path(f"{database_path}-shm").exists())
+                    else:
+                        self.assertFalse(Path(f"{database_path}-wal").exists())
+                        self.assertFalse(Path(f"{database_path}-shm").exists())
+                    calls = 0
+                    replaced_inodes = None
+                    deleted_sidecar = False
+                    setting_changed = False
+
+                    def checked_file(path):
+                        nonlocal calls, replaced_inodes, deleted_sidecar, setting_changed
+                        calls += 1
+                        if fault == "stale-setting" and calls == 1:
+                            with closing(sqlite3.connect(path)) as database, database:
+                                database.execute(
+                                    "UPDATE settings SET value = '1' "
+                                    "WHERE name = 'login_required'"
+                                )
+                            setting_changed = True
+                        if fault in {"missing-wal", "missing-shm"} and calls == 1:
+                            suffix = "-wal" if fault == "missing-wal" else "-shm"
+                            Path(f"{path}{suffix}").unlink()
+                            deleted_sidecar = True
+                        if fault in {"main-inode-swap", "wal-inode-swap",
+                                     "shm-inode-swap"} and calls == 2:
+                            suffix = ("" if fault == "main-inode-swap" else
+                                      "-wal" if fault == "wal-inode-swap" else "-shm")
+                            target = Path(f"{path}{suffix}")
+                            before = target.stat().st_ino
+                            replacement = target.with_name(target.name + ".replacement")
+                            descriptor = os.open(
+                                replacement, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
+                            )
+                            with os.fdopen(descriptor, "wb") as output:
+                                output.write(target.read_bytes())
+                            os.replace(replacement, target)
+                            replaced_inodes = before, target.stat().st_ino
+                        return original_sqlite_file(path)
+
+                    self.backend.requests.clear()
+                    self.backend.scripted_responses = [
+                        (204, getattr(self, approval)(), [b""]),
+                        (204, getattr(self, approval)(), [b""]),
+                        (599, [], [b"unused"]),
+                    ]
+                    try:
+                        with patch.object(module, "_sqlite_file", side_effect=checked_file):
+                            output = await self.request(
+                                front=front, method="GET", path=path, query=b"",
+                                chunks=[b""], headers=request_headers,
+                            )
+                    finally:
+                        if keeper is not None:
+                            keeper.close()
+                    self.assertFalse(
+                        any(token in value for _, value in output[0]["headers"])
+                        or any(token in item.get("body", b"") for item in output[1:]),
+                        "Owner token leaked",
+                    )
+                    if fault in {"rollback-no-sidecars", "wal-unchanged"}:
+                        self.assertEqual(200, output[0]["status"])
+                        first_body = b"".join(
+                            item.get("body", b"") for item in output[1:]
+                        )
+                        self.assertIsInstance(json.loads(first_body), dict)
+                        self.assertEqual(2, len(self.backend.requests))
+                        self.assertEqual(1, getattr(front, counter))
+                        self.assertEqual(1, len(self.backend.scripted_responses))
+                        self.assertGreaterEqual(calls, 2)
+                        if fault == "rollback-no-sidecars":
+                            self.backend.requests.clear()
+                            self.backend.scripted_responses = [
+                                (204, getattr(self, approval)(), [b""]),
+                                (204, getattr(self, approval)(), [b""]),
+                                (599, [], [b"unused"]),
+                            ]
+                            second_output = await self.request(
+                                front=front, method="GET", path=path, query=b"",
+                                chunks=[b""], headers=request_headers,
+                            )
+                            self.assertFalse(
+                                any(token in value for _, value in second_output[0]["headers"])
+                                or any(token in item.get("body", b"")
+                                       for item in second_output[1:]),
+                                "Owner token leaked",
+                            )
+                            self.assertEqual(200, second_output[0]["status"])
+                            self.assertEqual(first_body, b"".join(
+                                item.get("body", b"") for item in second_output[1:]
+                            ))
+                            self.assertEqual(2, len(self.backend.requests))
+                            self.assertEqual(2, getattr(front, counter))
+                            self.assertEqual(1, len(self.backend.scripted_responses))
+                    else:
+                        self.assert_json_fail_closed(output, 1, preflight)
+                        self.assertEqual(2, len(self.backend.scripted_responses))
+                        self.assertEqual(0, getattr(front, counter))
+                        if fault in {"missing-wal", "missing-shm"}:
+                            self.assertTrue(deleted_sidecar)
+                            self.assertEqual(1, calls)
+                        if fault.endswith("inode-swap"):
+                            self.assertEqual(2, calls)
+                            self.assertIsNotNone(replaced_inodes)
+                            self.assertNotEqual(*replaced_inodes)
+                        if fault == "stale-setting":
+                            self.assertTrue(setting_changed)
+                            self.assertGreaterEqual(calls, 1)
 
     def assert_xml_native_reply(self, output, status, body, request_count):
         self.assertEqual(status, output[0]["status"])
@@ -2883,7 +3384,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, len(self.backend.requests))
         self.assertEqual(0, front.issue_status_owned_responses)
 
-    async def test_issue_status_owner_retries_normal_rails_after_sqlite_failure(self):
+    async def test_issue_status_owner_sqlite_failure_fails_closed(self):
         database_path, original_body, _, front = self.prepare_issue_status_owner()
         database_path.unlink()
         self.backend.scripted_responses = [
@@ -2894,15 +3395,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/issue_statuses.json",
             query=b"", chunks=[b""],
         )
-        self.assertEqual(200, output[0]["status"])
-        self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-        self.assertEqual(2, len(self.backend.requests))
-        self.assertIn(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, [
-            name for name, _ in self.backend.requests[0]["headers"]
-        ])
-        self.assertNotIn(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, [
-            name for name, _ in self.backend.requests[1]["headers"]
-        ])
+        self.assert_json_fail_closed(output, 1, ISSUE_STATUS_JSON_PREFLIGHT_HEADER)
+        self.assertEqual(1, len(self.backend.scripted_responses))
         self.assertEqual(0, front.issue_status_owned_responses)
         self.assertEqual(0, front.issue_status_promotions)
 
@@ -2931,7 +3425,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             name for name, _ in self.backend.requests[-1]["headers"]
         ])
 
-    async def test_issue_status_owner_retries_rails_without_approval_marker(self):
+    async def test_issue_status_owner_malformed_approval_fails_closed(self):
         _, original_body, _, front = self.prepare_issue_status_owner()
         for first_headers in (
             [(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, b"invalid")],
@@ -2947,15 +3441,11 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 front=front, method="GET", path=b"/issue_statuses.json",
                 query=b"", chunks=[b""],
             )
-            self.assertEqual(200, output[0]["status"])
-            self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-            self.assertEqual(2, len(self.backend.requests))
-            self.assertNotIn(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, [
-                name for name, _ in self.backend.requests[-1]["headers"]
-            ])
+            self.assert_json_fail_closed(output, 1, ISSUE_STATUS_JSON_PREFLIGHT_HEADER)
+            self.assertEqual(1, len(self.backend.scripted_responses))
         self.assertEqual(0, front.issue_status_owned_responses)
 
-    async def test_issue_status_owner_retries_rails_when_approval_headers_are_stripped(self):
+    async def test_issue_status_owner_stripped_approval_fails_closed(self):
         _, original_body, _, front = self.prepare_issue_status_owner()
         native_headers = [
             (b"content-type", b"application/json"),
@@ -2973,38 +3463,19 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     (204, [(b"cache-control", b"private, no-store")], [b""]),
                     (200, native_headers, [original_body]),
                 ))
-                expected_requests = len(responses)
+                expected_requests = 1 if position == "first" else 2
                 self.backend.scripted_responses = responses
                 output = await self.request(
                     front=front, method="GET", path=b"/issue_statuses.json",
                     query=b"", chunks=[b""],
                 )
-                self.assertEqual(200, output[0]["status"])
-                self.assertEqual(native_headers, [
-                    (name, value) for name, value in output[0]["headers"]
-                    if name != b"date"
-                ])
-                self.assertEqual(1, sum(
-                    name == b"date" for name, _ in output[0]["headers"]
-                ))
-                self.assertEqual(original_body, b"".join(
-                    item.get("body", b"") for item in output[1:]
-                ))
-                self.assertEqual(expected_requests, len(self.backend.requests))
-                for request in self.backend.requests[:-1]:
-                    self.assertIn(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, {
-                        name for name, _ in request["headers"]
-                    })
-                self.assertNotIn(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, {
-                    name for name, _ in self.backend.requests[-1]["headers"]
-                })
-                self.assertFalse(any(
-                    name.startswith(b"x-redmine-python-")
-                    for name, _ in output[0]["headers"]
-                ))
+                self.assert_json_fail_closed(
+                    output, expected_requests, ISSUE_STATUS_JSON_PREFLIGHT_HEADER
+                )
+                self.assertEqual(1, len(self.backend.scripted_responses))
                 self.assertEqual(0, front.issue_status_owned_responses)
 
-    async def test_issue_status_owner_retries_malformed_markerless_204(self):
+    async def test_issue_status_owner_malformed_markerless_204_fails_closed(self):
         _, original_body, _, front = self.prepare_issue_status_owner()
         native_headers = [(b"content-type", b"application/json")]
         for position in ("first", "second"):
@@ -3034,27 +3505,20 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     return responses.pop(0)
 
                 async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
-                    status, headers, body, owned = await front._issue_status_json_reply(
-                        client, httpx.URL("http://redmine.example.test/issue_statuses.json"),
-                        [(b"host", b"redmine.example.test")],
-                        asyncio.get_running_loop().time() + 5,
-                    )
-                self.assertEqual(200, status)
-                self.assertEqual(native_headers, headers)
-                self.assertEqual(original_body, body)
-                self.assertFalse(owned)
-                self.assertEqual(0, len(responses))
-                self.assertEqual(2 if position == "first" else 3, len(requests))
+                    with self.assertRaises(ProxyUpstreamError):
+                        await front._issue_status_json_reply(
+                            client, httpx.URL("http://redmine.example.test/issue_statuses.json"),
+                            [(b"host", b"redmine.example.test")],
+                            asyncio.get_running_loop().time() + 5,
+                        )
+                self.assertEqual(1, len(responses))
+                self.assertEqual(1 if position == "first" else 2, len(requests))
                 self.assertTrue(all(
                     ISSUE_STATUS_JSON_PREFLIGHT_HEADER in {
                         name for name, _ in request.headers.raw
                     }
-                    for request in requests[:-1]
+                    for request in requests
                 ))
-                self.assertNotIn(
-                    ISSUE_STATUS_JSON_PREFLIGHT_HEADER,
-                    {name for name, _ in requests[-1].headers.raw},
-                )
                 self.assertEqual(0, front.issue_status_owned_responses)
 
     async def test_issue_status_owner_rejects_changed_second_approval(self):
@@ -3072,12 +3536,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/issue_statuses.json",
             query=b"", chunks=[b""],
         )
-        self.assertEqual(200, output[0]["status"])
-        self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-        self.assertEqual(3, len(self.backend.requests))
-        self.assertNotIn(ISSUE_STATUS_JSON_PREFLIGHT_HEADER, [
-            name for name, _ in self.backend.requests[2]["headers"]
-        ])
+        self.assert_json_fail_closed(output, 2, ISSUE_STATUS_JSON_PREFLIGHT_HEADER)
+        self.assertEqual(1, len(self.backend.scripted_responses))
         self.assertEqual(0, front.issue_status_owned_responses)
         self.assertEqual(0, front.issue_status_promotions)
 
@@ -3356,7 +3816,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(0, front.trackers_promotions)
         self.assertEqual(0, front.trackers_owned_responses)
 
-    async def test_trackers_owner_retries_rails_on_database_or_approval_failure(self):
+    async def test_trackers_owner_database_or_approval_failure_fails_closed(self):
         database_path, original_body, _, front = self.prepare_trackers_owner()
         for failure in ("database", "malformed"):
             self.backend.requests.clear()
@@ -3373,11 +3833,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 front=front, method="GET", path=b"/trackers.json", query=b"", chunks=[b""],
                 headers=self.tracker_json_request_headers(),
             )
-            self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-            self.assertEqual(2, len(self.backend.requests))
-            self.assertNotIn(TRACKER_JSON_PREFLIGHT_HEADER, [
-                name for name, _ in self.backend.requests[1]["headers"]
-            ])
+            self.assert_json_fail_closed(output, 1, TRACKER_JSON_PREFLIGHT_HEADER)
+            self.assertEqual(1, len(self.backend.scripted_responses))
         self.assertEqual(0, front.trackers_owned_responses)
 
     async def test_trackers_owner_rejects_changed_second_approval(self):
@@ -3395,8 +3852,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/trackers.json", query=b"", chunks=[b""],
             headers=self.tracker_json_request_headers(),
         )
-        self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-        self.assertEqual(3, len(self.backend.requests))
+        self.assert_json_fail_closed(output, 2, TRACKER_JSON_PREFLIGHT_HEADER)
+        self.assertEqual(1, len(self.backend.scripted_responses))
         self.assertEqual(0, front.trackers_owned_responses)
         self.assertEqual(0, front.trackers_promotions)
 
@@ -3419,7 +3876,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(altered=altered, body=body):
                 self.assertIsNone(front._tracker_json_approval(204, altered, body))
 
-    async def test_trackers_owner_retries_rails_on_mixed_private_approval(self):
+    async def test_trackers_owner_mixed_private_approval_fails_closed(self):
         _, original_body, _, front = self.prepare_trackers_owner()
         for extra in (
             (TRACKERS_PREFLIGHT_HEADER, b"approved"),
@@ -3443,18 +3900,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                         headers=self.tracker_json_request_headers(),
                     )
                     reader.assert_not_called()
-                self.assertEqual(200, output[0]["status"])
-                self.assertEqual(original_body, b"".join(
-                    item.get("body", b"") for item in output[1:]
-                ))
-                self.assertFalse(any(
-                    name.startswith(b"x-redmine-python-")
-                    for name, _ in output[0]["headers"]
-                ))
-                self.assertEqual(2, len(self.backend.requests))
-                self.assertNotIn(TRACKER_JSON_PREFLIGHT_HEADER, [
-                    name for name, _ in self.backend.requests[1]["headers"]
-                ])
+                self.assert_json_fail_closed(output, 1, TRACKER_JSON_PREFLIGHT_HEADER)
+                self.assertEqual(1, len(self.backend.scripted_responses))
         self.assertEqual(0, front.trackers_owned_responses)
         self.assertEqual(0, front.trackers_promotions)
 
@@ -4060,7 +4507,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn((b"x-frame-options", b"SAMEORIGIN"), headers)
         self.assertFalse(any(name.startswith(b"x-redmine-python-") for name, _ in headers))
 
-    async def test_issue_priorities_owner_preserves_denial_and_retries_on_custom_fields(self):
+    async def test_issue_priorities_owner_preserves_denial_and_fails_closed_on_custom_fields(self):
         database_path, original_body, _, front = self.prepare_issue_priorities_owner()
         self.backend.response_status = 401
         self.backend.response_headers = [(b"content-length", b"6")]
@@ -4085,11 +4532,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/enumerations/issue_priorities.json",
             query=b"", chunks=[b""], headers=self.issue_priorities_json_request_headers(),
         )
-        self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-        self.assertEqual(2, len(self.backend.requests))
-        self.assertNotIn(ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER, [
-            name for name, _ in self.backend.requests[-1]["headers"]
-        ])
+        self.assert_json_fail_closed(output, 1, ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER)
+        self.assertEqual(1, len(self.backend.scripted_responses))
         self.assertEqual(0, front.issue_priorities_owned_responses)
 
     async def test_issue_priorities_owner_rejects_ineligible_request_and_bad_token(self):
@@ -4145,7 +4589,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(altered=altered, body=body):
                 self.assertIsNone(front._issue_priorities_json_approval(204, altered, body))
 
-    async def test_issue_priorities_owner_retries_ordinary_rails_on_changed_approval(self):
+    async def test_issue_priorities_owner_changed_approval_fails_closed(self):
         _, original_body, _, front = self.prepare_issue_priorities_owner()
         second = [
             (name, b"0" * 64 if name == ISSUE_PRIORITIES_JSON_DIGEST_HEADER else value)
@@ -4166,12 +4610,12 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 headers=self.issue_priorities_json_request_headers(),
             )
             shadow.assert_not_called()
-        self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-        self.assertEqual(3, len(self.backend.requests))
+        self.assert_json_fail_closed(output, 2, ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER)
+        self.assertEqual(1, len(self.backend.scripted_responses))
         self.assertEqual(0, front.issue_priorities_owned_responses)
         self.assertEqual(0, front.issue_priorities_promotions)
 
-    async def test_issue_priorities_owner_retries_on_malformed_second_approval(self):
+    async def test_issue_priorities_owner_malformed_second_approval_fails_closed(self):
         _, original_body, _, front = self.prepare_issue_priorities_owner()
         for second, body in (
             (self.issue_priorities_json_approval_headers() + [
@@ -4196,11 +4640,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     query=b"", chunks=[b""],
                     headers=self.issue_priorities_json_request_headers(),
                 )
-                self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-                self.assertEqual(3, len(self.backend.requests))
-                self.assertNotIn(ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER, [
-                    name for name, _ in self.backend.requests[-1]["headers"]
-                ])
+                self.assert_json_fail_closed(output, 2, ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER)
+                self.assertEqual(1, len(self.backend.scripted_responses))
         self.assertEqual(0, front.issue_priorities_owned_responses)
 
     async def test_issue_priorities_owner_preserves_unmarked_second_rails_response(self):
@@ -4219,7 +4660,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, len(self.backend.requests))
         self.assertEqual(0, front.issue_priorities_owned_responses)
 
-    async def test_issue_priorities_owner_retries_on_unrelated_private_fields(self):
+    async def test_issue_priorities_owner_unrelated_private_fields_fail_closed(self):
         _, original_body, _, front = self.prepare_issue_priorities_owner()
         for extra in (
             (ISSUE_PRIORITIES_PREFLIGHT_HEADER, b"approved"),
@@ -4237,11 +4678,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     query=b"", chunks=[b""],
                     headers=self.issue_priorities_json_request_headers(),
                 )
-                self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-                self.assertFalse(any(
-                    name.startswith(b"x-redmine-python-") for name, _ in output[0]["headers"]
-                ))
-                self.assertEqual(2, len(self.backend.requests))
+                self.assert_json_fail_closed(output, 1, ISSUE_PRIORITIES_JSON_PREFLIGHT_HEADER)
+                self.assertEqual(1, len(self.backend.scripted_responses))
         self.assertEqual(0, front.issue_priorities_owned_responses)
 
     def prepare_time_entry_activities_route(self):
@@ -4444,7 +4882,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn((b"x-frame-options", b"SAMEORIGIN"), headers)
         self.assertFalse(any(name.startswith(b"x-redmine-python-") for name, _ in headers))
 
-    async def test_time_entry_activities_owner_preserves_denial_and_retries_on_custom_fields(self):
+    async def test_time_entry_activities_owner_preserves_denial_and_fails_closed_on_custom_fields(self):
         database_path, original_body, _, front = self.prepare_time_entry_activities_owner()
         self.backend.response_status = 401
         self.backend.response_headers = [(b"content-length", b"6")]
@@ -4469,14 +4907,11 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/enumerations/time_entry_activities.json",
             query=b"", chunks=[b""], headers=self.time_entry_activities_json_request_headers(),
         )
-        self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-        self.assertEqual(2, len(self.backend.requests))
-        self.assertNotIn(TIME_ENTRY_ACTIVITIES_JSON_PREFLIGHT_HEADER, [
-            name for name, _ in self.backend.requests[-1]["headers"]
-        ])
+        self.assert_json_fail_closed(output, 1, TIME_ENTRY_ACTIVITIES_JSON_PREFLIGHT_HEADER)
+        self.assertEqual(1, len(self.backend.scripted_responses))
         self.assertEqual(0, front.time_entry_activities_owned_responses)
 
-    async def test_time_entry_activities_owner_read_timeout_retries_ordinary_rails(self):
+    async def test_time_entry_activities_owner_read_timeout_fails_closed(self):
         _, original_body, _, front = self.prepare_time_entry_activities_owner()
         self.backend.scripted_responses = [
             (204, self.time_entry_activities_json_approval_headers(), [b""]),
@@ -4503,17 +4938,10 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         finally:
             release.set()
         self.assertTrue(started.is_set())
-        self.assertEqual(200, output[0]["status"])
-        self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-        self.assertEqual(2, len(self.backend.requests))
-        self.assertNotIn(TIME_ENTRY_ACTIVITIES_JSON_PREFLIGHT_HEADER, [
-            name for name, _ in self.backend.requests[-1]["headers"]
-        ])
+        self.assert_json_fail_closed(output, 1, TIME_ENTRY_ACTIVITIES_JSON_PREFLIGHT_HEADER)
+        self.assertEqual(1, len(self.backend.scripted_responses))
         self.assertEqual(0, front.time_entry_activities_owned_responses)
         self.assertEqual(0, front.time_entry_activities_promotions)
-        self.assertFalse(any(
-            name.startswith(b"x-redmine-python-") for name, _ in output[0]["headers"]
-        ))
 
     async def test_time_entry_activities_owner_rejects_ineligible_request_and_bad_token(self):
         _, original_body, _, front = self.prepare_time_entry_activities_owner()
@@ -4568,7 +4996,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(altered=altered, body=body):
                 self.assertIsNone(front._time_entry_activities_json_approval(204, altered, body))
 
-    async def test_time_entry_activities_owner_retries_ordinary_rails_on_changed_approval(self):
+    async def test_time_entry_activities_owner_changed_approval_fails_closed(self):
         _, original_body, _, front = self.prepare_time_entry_activities_owner()
         second = [
             (name, b"0" * 64 if name == TIME_ENTRY_ACTIVITIES_JSON_DIGEST_HEADER else value)
@@ -4589,12 +5017,12 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 headers=self.time_entry_activities_json_request_headers(),
             )
             shadow.assert_not_called()
-        self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-        self.assertEqual(3, len(self.backend.requests))
+        self.assert_json_fail_closed(output, 2, TIME_ENTRY_ACTIVITIES_JSON_PREFLIGHT_HEADER)
+        self.assertEqual(1, len(self.backend.scripted_responses))
         self.assertEqual(0, front.time_entry_activities_owned_responses)
         self.assertEqual(0, front.time_entry_activities_promotions)
 
-    async def test_time_entry_activities_owner_retries_on_malformed_second_approval(self):
+    async def test_time_entry_activities_owner_malformed_second_approval_fails_closed(self):
         _, original_body, _, front = self.prepare_time_entry_activities_owner()
         for second, body in (
             (self.time_entry_activities_json_approval_headers() + [
@@ -4619,11 +5047,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     query=b"", chunks=[b""],
                     headers=self.time_entry_activities_json_request_headers(),
                 )
-                self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-                self.assertEqual(3, len(self.backend.requests))
-                self.assertNotIn(TIME_ENTRY_ACTIVITIES_JSON_PREFLIGHT_HEADER, [
-                    name for name, _ in self.backend.requests[-1]["headers"]
-                ])
+                self.assert_json_fail_closed(output, 2, TIME_ENTRY_ACTIVITIES_JSON_PREFLIGHT_HEADER)
+                self.assertEqual(1, len(self.backend.scripted_responses))
         self.assertEqual(0, front.time_entry_activities_owned_responses)
 
     async def test_time_entry_activities_owner_preserves_unmarked_second_rails_response(self):
@@ -4642,7 +5067,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, len(self.backend.requests))
         self.assertEqual(0, front.time_entry_activities_owned_responses)
 
-    async def test_time_entry_activities_owner_retries_on_unrelated_private_fields(self):
+    async def test_time_entry_activities_owner_unrelated_private_fields_fail_closed(self):
         _, original_body, _, front = self.prepare_time_entry_activities_owner()
         for extra in (
             (TIME_ENTRY_ACTIVITIES_PREFLIGHT_HEADER, b"approved"),
@@ -4660,11 +5085,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     query=b"", chunks=[b""],
                     headers=self.time_entry_activities_json_request_headers(),
                 )
-                self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-                self.assertFalse(any(
-                    name.startswith(b"x-redmine-python-") for name, _ in output[0]["headers"]
-                ))
-                self.assertEqual(2, len(self.backend.requests))
+                self.assert_json_fail_closed(output, 1, TIME_ENTRY_ACTIVITIES_JSON_PREFLIGHT_HEADER)
+                self.assertEqual(1, len(self.backend.scripted_responses))
         self.assertEqual(0, front.time_entry_activities_owned_responses)
 
     def test_time_entry_activities_owner_rejects_missing_database_and_reused_token(self):
@@ -4921,7 +5343,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn((b"x-frame-options", b"SAMEORIGIN"), headers)
         self.assertFalse(any(name.startswith(b"x-redmine-python-") for name, _ in headers))
 
-    async def test_document_categories_owner_preserves_denial_and_retries_on_custom_fields(self):
+    async def test_document_categories_owner_preserves_denial_and_fails_closed_on_custom_fields(self):
         database_path, original_body, _, front = self.prepare_document_categories_owner()
         self.backend.response_status = 401
         self.backend.response_headers = [(b"content-length", b"6")]
@@ -4946,11 +5368,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             front=front, method="GET", path=b"/enumerations/document_categories.json",
             query=b"", chunks=[b""], headers=self.document_categories_json_request_headers(),
         )
-        self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-        self.assertEqual(2, len(self.backend.requests))
-        self.assertNotIn(DOCUMENT_CATEGORIES_JSON_PREFLIGHT_HEADER, [
-            name for name, _ in self.backend.requests[-1]["headers"]
-        ])
+        self.assert_json_fail_closed(output, 1, DOCUMENT_CATEGORIES_JSON_PREFLIGHT_HEADER)
+        self.assertEqual(1, len(self.backend.scripted_responses))
         self.assertEqual(0, front.document_categories_owned_responses)
 
     async def test_document_categories_owner_rejects_ineligible_request_and_bad_token(self):
@@ -5006,7 +5425,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(altered=altered, body=body):
                 self.assertIsNone(front._document_categories_json_approval(204, altered, body))
 
-    async def test_document_categories_owner_retries_ordinary_rails_on_changed_approval(self):
+    async def test_document_categories_owner_changed_approval_fails_closed(self):
         _, original_body, _, front = self.prepare_document_categories_owner()
         second = [
             (name, b"0" * 64 if name == DOCUMENT_CATEGORIES_JSON_DIGEST_HEADER else value)
@@ -5027,12 +5446,12 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                 headers=self.document_categories_json_request_headers(),
             )
             shadow.assert_not_called()
-        self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-        self.assertEqual(3, len(self.backend.requests))
+        self.assert_json_fail_closed(output, 2, DOCUMENT_CATEGORIES_JSON_PREFLIGHT_HEADER)
+        self.assertEqual(1, len(self.backend.scripted_responses))
         self.assertEqual(0, front.document_categories_owned_responses)
         self.assertEqual(0, front.document_categories_promotions)
 
-    async def test_document_categories_owner_retries_on_malformed_second_approval(self):
+    async def test_document_categories_owner_malformed_second_approval_fails_closed(self):
         _, original_body, _, front = self.prepare_document_categories_owner()
         for second, body in (
             (self.document_categories_json_approval_headers() + [
@@ -5057,11 +5476,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     query=b"", chunks=[b""],
                     headers=self.document_categories_json_request_headers(),
                 )
-                self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-                self.assertEqual(3, len(self.backend.requests))
-                self.assertNotIn(DOCUMENT_CATEGORIES_JSON_PREFLIGHT_HEADER, [
-                    name for name, _ in self.backend.requests[-1]["headers"]
-                ])
+                self.assert_json_fail_closed(output, 2, DOCUMENT_CATEGORIES_JSON_PREFLIGHT_HEADER)
+                self.assertEqual(1, len(self.backend.scripted_responses))
         self.assertEqual(0, front.document_categories_owned_responses)
 
     async def test_document_categories_owner_preserves_unmarked_second_rails_response(self):
@@ -5080,7 +5496,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, len(self.backend.requests))
         self.assertEqual(0, front.document_categories_owned_responses)
 
-    async def test_document_categories_owner_retries_on_unrelated_private_fields(self):
+    async def test_document_categories_owner_unrelated_private_fields_fail_closed(self):
         _, original_body, _, front = self.prepare_document_categories_owner()
         for extra in (
             (DOCUMENT_CATEGORIES_PREFLIGHT_HEADER, b"approved"),
@@ -5098,11 +5514,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
                     query=b"", chunks=[b""],
                     headers=self.document_categories_json_request_headers(),
                 )
-                self.assertEqual(original_body, b"".join(item.get("body", b"") for item in output[1:]))
-                self.assertFalse(any(
-                    name.startswith(b"x-redmine-python-") for name, _ in output[0]["headers"]
-                ))
-                self.assertEqual(2, len(self.backend.requests))
+                self.assert_json_fail_closed(output, 1, DOCUMENT_CATEGORIES_JSON_PREFLIGHT_HEADER)
+                self.assertEqual(1, len(self.backend.scripted_responses))
         self.assertEqual(0, front.document_categories_owned_responses)
 
     def test_document_categories_owner_rejects_missing_database_and_reused_token(self):

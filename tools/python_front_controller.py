@@ -3276,24 +3276,20 @@ class PythonFrontController:
             finally:
                 await response.aclose()
 
-        async def ordinary():
-            status, _, headers, body = await fetch(False)
-            return status, headers, body, False
-
         first_status, first_raw, first_headers, first_body = await fetch(True)
-        if not any(name.lower().startswith(ISSUE_STATUS_JSON_PREFIX) for name, _ in first_raw):
-            if first_status == 204:
-                return await ordinary()
+        if first_status != 204:
             return first_status, first_headers, first_body, False
+        if not any(name.lower().startswith(ISSUE_STATUS_JSON_PREFIX) for name, _ in first_raw):
+            raise ProxyUpstreamError
         first = self._issue_status_json_approval(first_status, first_raw, first_body)
         if first is None:
-            return await ordinary()
+            raise ProxyUpstreamError
         read_budget = min(
             SCALAR_READ_SECONDS,
             deadline - asyncio.get_running_loop().time() - SCALAR_SEND_RESERVE_SECONDS,
         )
         if read_budget < SCALAR_MIN_READ_SECONDS:
-            return await ordinary()
+            raise ProxyUpstreamError
         try:
             body = await asyncio.wait_for(
                 asyncio.to_thread(
@@ -3302,17 +3298,17 @@ class PythonFrontController:
                     expected_digest=first[2],
                 ), timeout=read_budget,
             )
-        except (IssueStatusRouteUnavailable, TimeoutError):
-            return await ordinary()
+        except Exception as exc:
+            raise ProxyUpstreamError from exc
         second_status, second_raw, second_headers, second_body = await fetch(True)
-        if not any(name.lower().startswith(ISSUE_STATUS_JSON_PREFIX) for name, _ in second_raw):
-            if second_status == 204:
-                return await ordinary()
+        if second_status != 204:
             return second_status, second_headers, second_body, False
+        if not any(name.lower().startswith(ISSUE_STATUS_JSON_PREFIX) for name, _ in second_raw):
+            raise ProxyUpstreamError
         second = self._issue_status_json_approval(second_status, second_raw, second_body)
         headers = self._issue_status_json_headers(second_headers, body) if second == first else None
         if headers is None:
-            return await ordinary()
+            raise ProxyUpstreamError
         return 200, headers, body, True
 
     def _issue_status_xml_candidate(
@@ -6444,25 +6440,20 @@ class PythonFrontController:
             finally:
                 await response.aclose()
 
-        async def ordinary():
-            status, _, headers, body = await fetch(False)
-            return status, headers, body, False
-
-        try:
-            first_status, first_raw, first_headers, first_body = await fetch(True)
-        except ProxyUpstreamError:
-            return await ordinary()
-        if not any(name.lower().startswith(TRACKER_JSON_PREFIX) for name, _ in first_raw):
+        first_status, first_raw, first_headers, first_body = await fetch(True)
+        if first_status != 204:
             return first_status, first_headers, first_body, False
+        if not any(name.lower().startswith(TRACKER_JSON_PREFIX) for name, _ in first_raw):
+            raise ProxyUpstreamError
         first = self._tracker_json_approval(first_status, first_raw, first_body)
         if first is None:
-            return await ordinary()
+            raise ProxyUpstreamError
         read_budget = min(
             SCALAR_READ_SECONDS,
             deadline - asyncio.get_running_loop().time() - SCALAR_SEND_RESERVE_SECONDS,
         )
         if read_budget < SCALAR_MIN_READ_SECONDS:
-            return await ordinary()
+            raise ProxyUpstreamError
         try:
             body = await asyncio.wait_for(
                 asyncio.to_thread(
@@ -6471,18 +6462,17 @@ class PythonFrontController:
                     expected_digest=first[2],
                 ), timeout=read_budget,
             )
-        except (TrackersRouteUnavailable, TimeoutError):
-            return await ordinary()
-        try:
-            second_status, second_raw, second_headers, second_body = await fetch(True)
-        except ProxyUpstreamError:
-            return await ordinary()
-        if not any(name.lower().startswith(TRACKER_JSON_PREFIX) for name, _ in second_raw):
+        except Exception as exc:
+            raise ProxyUpstreamError from exc
+        second_status, second_raw, second_headers, second_body = await fetch(True)
+        if second_status != 204:
             return second_status, second_headers, second_body, False
+        if not any(name.lower().startswith(TRACKER_JSON_PREFIX) for name, _ in second_raw):
+            raise ProxyUpstreamError
         second = self._tracker_json_approval(second_status, second_raw, second_body)
         headers = self._tracker_json_headers(second_headers, body) if second == first else None
         if headers is None:
-            return await ordinary()
+            raise ProxyUpstreamError
         return 200, headers, body, True
 
     def _issue_priorities_xml_candidate(
@@ -6931,25 +6921,20 @@ class PythonFrontController:
             finally:
                 await response.aclose()
 
-        async def ordinary():
-            status, _, headers, body = await fetch(False)
-            return status, headers, body, False
-
-        try:
-            first_status, first_raw, first_headers, first_body = await fetch(True)
-        except ProxyUpstreamError:
-            return await ordinary()
-        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in first_raw):
+        first_status, first_raw, first_headers, first_body = await fetch(True)
+        if first_status != 204:
             return first_status, first_headers, first_body, False
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in first_raw):
+            raise ProxyUpstreamError
         first = self._issue_priorities_json_approval(first_status, first_raw, first_body)
         if first is None:
-            return await ordinary()
+            raise ProxyUpstreamError
         read_budget = min(
             SCALAR_READ_SECONDS,
             deadline - asyncio.get_running_loop().time() - SCALAR_SEND_RESERVE_SECONDS,
         )
         if read_budget < SCALAR_MIN_READ_SECONDS:
-            return await ordinary()
+            raise ProxyUpstreamError
         try:
             body = await asyncio.wait_for(
                 asyncio.to_thread(
@@ -6958,18 +6943,17 @@ class PythonFrontController:
                     expected_digest=first[2],
                 ), timeout=read_budget,
             )
-        except (IssuePrioritiesRouteUnavailable, TimeoutError):
-            return await ordinary()
-        try:
-            second_status, second_raw, second_headers, second_body = await fetch(True)
-        except ProxyUpstreamError:
-            return await ordinary()
-        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in second_raw):
+        except Exception as exc:
+            raise ProxyUpstreamError from exc
+        second_status, second_raw, second_headers, second_body = await fetch(True)
+        if second_status != 204:
             return second_status, second_headers, second_body, False
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in second_raw):
+            raise ProxyUpstreamError
         second = self._issue_priorities_json_approval(second_status, second_raw, second_body)
         headers = self._issue_priorities_json_headers(second_headers, body) if second == first else None
         if headers is None:
-            return await ordinary()
+            raise ProxyUpstreamError
         return 200, headers, body, True
 
     def _time_entry_activities_json_candidate(
@@ -7085,25 +7069,20 @@ class PythonFrontController:
             finally:
                 await response.aclose()
 
-        async def ordinary():
-            status, _, headers, body = await fetch(False)
-            return status, headers, body, False
-
-        try:
-            first_status, first_raw, first_headers, first_body = await fetch(True)
-        except ProxyUpstreamError:
-            return await ordinary()
-        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in first_raw):
+        first_status, first_raw, first_headers, first_body = await fetch(True)
+        if first_status != 204:
             return first_status, first_headers, first_body, False
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in first_raw):
+            raise ProxyUpstreamError
         first = self._time_entry_activities_json_approval(first_status, first_raw, first_body)
         if first is None:
-            return await ordinary()
+            raise ProxyUpstreamError
         read_budget = min(
             SCALAR_READ_SECONDS,
             deadline - asyncio.get_running_loop().time() - SCALAR_SEND_RESERVE_SECONDS,
         )
         if read_budget < SCALAR_MIN_READ_SECONDS:
-            return await ordinary()
+            raise ProxyUpstreamError
         try:
             body = await asyncio.wait_for(
                 asyncio.to_thread(
@@ -7112,18 +7091,17 @@ class PythonFrontController:
                     expected_digest=first[2],
                 ), timeout=read_budget,
             )
-        except (TimeEntryActivitiesRouteUnavailable, TimeoutError):
-            return await ordinary()
-        try:
-            second_status, second_raw, second_headers, second_body = await fetch(True)
-        except ProxyUpstreamError:
-            return await ordinary()
-        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in second_raw):
+        except Exception as exc:
+            raise ProxyUpstreamError from exc
+        second_status, second_raw, second_headers, second_body = await fetch(True)
+        if second_status != 204:
             return second_status, second_headers, second_body, False
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in second_raw):
+            raise ProxyUpstreamError
         second = self._time_entry_activities_json_approval(second_status, second_raw, second_body)
         headers = self._time_entry_activities_json_headers(second_headers, body) if second == first else None
         if headers is None:
-            return await ordinary()
+            raise ProxyUpstreamError
         return 200, headers, body, True
 
     def _document_categories_json_candidate(
@@ -7239,25 +7217,20 @@ class PythonFrontController:
             finally:
                 await response.aclose()
 
-        async def ordinary():
-            status, _, headers, body = await fetch(False)
-            return status, headers, body, False
-
-        try:
-            first_status, first_raw, first_headers, first_body = await fetch(True)
-        except ProxyUpstreamError:
-            return await ordinary()
-        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in first_raw):
+        first_status, first_raw, first_headers, first_body = await fetch(True)
+        if first_status != 204:
             return first_status, first_headers, first_body, False
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in first_raw):
+            raise ProxyUpstreamError
         first = self._document_categories_json_approval(first_status, first_raw, first_body)
         if first is None:
-            return await ordinary()
+            raise ProxyUpstreamError
         read_budget = min(
             SCALAR_READ_SECONDS,
             deadline - asyncio.get_running_loop().time() - SCALAR_SEND_RESERVE_SECONDS,
         )
         if read_budget < SCALAR_MIN_READ_SECONDS:
-            return await ordinary()
+            raise ProxyUpstreamError
         try:
             body = await asyncio.wait_for(
                 asyncio.to_thread(
@@ -7266,18 +7239,17 @@ class PythonFrontController:
                     expected_digest=first[2],
                 ), timeout=read_budget,
             )
-        except (DocumentCategoriesRouteUnavailable, TimeoutError):
-            return await ordinary()
-        try:
-            second_status, second_raw, second_headers, second_body = await fetch(True)
-        except ProxyUpstreamError:
-            return await ordinary()
-        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in second_raw):
+        except Exception as exc:
+            raise ProxyUpstreamError from exc
+        second_status, second_raw, second_headers, second_body = await fetch(True)
+        if second_status != 204:
             return second_status, second_headers, second_body, False
+        if not any(name.lower().startswith(b"x-redmine-python-") for name, _ in second_raw):
+            raise ProxyUpstreamError
         second = self._document_categories_json_approval(second_status, second_raw, second_body)
         headers = self._document_categories_json_headers(second_headers, body) if second == first else None
         if headers is None:
-            return await ordinary()
+            raise ProxyUpstreamError
         return 200, headers, body, True
 
     def _owned_json_request(
