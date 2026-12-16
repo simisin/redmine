@@ -55,6 +55,7 @@ HOSTS = {
     "azure_devops": "dev.azure.com",
 }
 PATH_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 AZURE_ORGANIZATION = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,47}[a-z0-9])?\Z")
 GIT_VERSION = re.compile(rb"git version ([0-9]+)\.([0-9]+)(?:\.[0-9]+)?(?:\n|\Z)")
 SAFE_LOCAL_CONFIG = {
@@ -95,9 +96,24 @@ def _safe_owned_file(path: Path, size_limit: int) -> bytes:
         raise SyncError("config_unavailable") from exc
 
 
-def _valid_remote(provider: str, remote: str) -> str:
-    """Accept only canonical, credential-free URLs on fixed public Git hosts."""
-    host = HOSTS.get(provider)
+def _valid_gitlab_instance_host(host: str) -> bool:
+    """Accept one canonical public-instance hostname before DNS resolution."""
+    return (
+        isinstance(host, str) and host.isascii() and 0 < len(host) <= 253
+        and host not in HOSTS.values() and "." in host and host == host.lower()
+        and not re.fullmatch(r"[0-9.]+", host)
+        and all(DNS_LABEL.fullmatch(label) and not label.startswith("xn--")
+                for label in host.split("."))
+    )
+
+
+def _valid_remote(provider: str, remote: str, *, instance_host: str | None = None) -> str:
+    """Accept only canonical, credential-free URLs on a bound public Git host."""
+    if instance_host is not None and (
+        provider != "gitlab" or not _valid_gitlab_instance_host(instance_host)
+    ):
+        raise SyncError("remote_unsafe")
+    host = instance_host if instance_host is not None else HOSTS.get(provider)
     if (
         not host or not isinstance(remote, str) or len(remote) > 512
         or not remote.isascii() or any(ord(character) < 33 or ord(character) > 126 for character in remote)
@@ -136,16 +152,17 @@ def _valid_remote(provider: str, remote: str) -> str:
     return host
 
 
-def read_config(path: Path) -> tuple[Path, str, str, str]:
+def read_config(path: Path, *, public_gitlab: bool = False) -> tuple[Path, str, str, str]:
     """Load one trusted operator binding; no webhook field becomes a URL."""
     raw = _safe_owned_file(path, MAX_CONFIG_BYTES)
     if len(raw) > MAX_CONFIG_BYTES:
         raise SyncError("config_unavailable")
     payload = _json_object(raw, "config_unavailable")
-    if (
-        set(payload) != {"version", "mirror", "provider", "remote_url", "ref"}
-        or type(payload["version"]) is not int or payload["version"] != 1
-    ):
+    keys = {"version", "mirror", "provider", "remote_url", "ref"}
+    version = 2 if public_gitlab else 1
+    if public_gitlab:
+        keys.add("provider_instance")
+    if set(payload) != keys or type(payload["version"]) is not int or payload["version"] != version:
         raise SyncError("config_unavailable")
     mirror = payload["mirror"]
     provider = payload["provider"]
@@ -157,7 +174,12 @@ def read_config(path: Path) -> tuple[Path, str, str, str]:
         or not isinstance(provider, str) or not isinstance(remote, str)
     ):
         raise SyncError("config_unavailable")
-    _valid_remote(provider, remote)
+    if public_gitlab:
+        if provider != "gitlab" or not isinstance(payload["provider_instance"], str):
+            raise SyncError("config_unavailable")
+        _valid_remote(provider, remote, instance_host=payload["provider_instance"])
+    else:
+        _valid_remote(provider, remote)
     try:
         return _absolute_unsymlinked(Path(mirror)), provider, remote, ref
     except SyncError as exc:
@@ -268,6 +290,47 @@ def _public_ipv4(host: str) -> str:
     if not values or len(values) > 64 or not all(value.is_global for value in values):
         raise SyncError("remote_unsafe")
     return str(sorted(values)[0])
+
+
+def _public_instance_ipv4(host: str) -> str:
+    """Inspect both address families before pinning one public IPv4."""
+    program = (
+        "import json,socket,sys\n"
+        "rows=socket.getaddrinfo(sys.argv[1],443,socket.AF_UNSPEC,"
+        "socket.SOCK_STREAM,socket.IPPROTO_TCP,0)\n"
+        "print(json.dumps([[row[0],row[4][0]] for row in rows]))\n"
+    )
+    try:
+        code, output = run_bounded(
+            ["/usr/bin/python3", "-I", "-S", "-c", program, host],
+            timeout=5, output_limit=8192, memory_limit=128 * 1024**2,
+            failure_code="remote_unavailable", env=_fetch_environment(),
+        )
+        if code != 0:
+            raise SyncError("remote_unavailable")
+        if len(output) > 8192:
+            raise SyncError("remote_unsafe")
+        rows = json.loads(output)
+        if not isinstance(rows, list) or not 0 < len(rows) <= 64:
+            raise SyncError("remote_unsafe")
+        addresses: list[ipaddress.IPv4Address] = []
+        for row in rows:
+            if not isinstance(row, list) or len(row) != 2 or type(row[0]) is not int or not isinstance(row[1], str):
+                raise SyncError("remote_unsafe")
+            family, literal = row
+            if family not in {socket.AF_INET, socket.AF_INET6}:
+                raise SyncError("remote_unsafe")
+            address = ipaddress.ip_address(literal)
+            if (address.version != (4 if family == socket.AF_INET else 6)
+                    or not address.is_global or address.is_multicast or address.is_reserved):
+                raise SyncError("remote_unsafe")
+            if isinstance(address, ipaddress.IPv4Address):
+                addresses.append(address)
+        if not addresses:
+            raise SyncError("remote_unsafe")
+        return str(sorted(addresses)[0])
+    except (UnicodeDecodeError, ValueError, TypeError) as exc:
+        raise SyncError("remote_unavailable") from exc
 
 
 def _clear_fetch_head(mirror: Path) -> None:
@@ -387,17 +450,27 @@ def fetch_and_advance(
     existing_head_required: bool = False,
     expected_mirror: tuple[Path, int, int] | None = None,
     expected_fetch_binding: tuple[Path, str, str, str] | None = None,
+    public_gitlab: bool = False,
 ) -> bool:
     """Fetch a configured branch and advance only a safe local head."""
     if not isinstance(expected_sha, str) or not SHA.fullmatch(expected_sha):
         raise SyncError("commit_missing")
-    binding = read_config(config_path)
+    if public_gitlab and (
+        credential_config is not None or existing_head_required
+        or expected_mirror is not None or expected_fetch_binding is not None
+    ):
+        raise SyncError("config_unavailable")
+    binding = read_config(config_path, public_gitlab=public_gitlab)
+    if public_gitlab:
+        expected_fetch_binding = binding
     if expected_fetch_binding is not None and binding != expected_fetch_binding:
         raise SyncError("config_unavailable")
     mirror, provider, remote, ref = binding
     if expected_mirror is not None and mirror != expected_mirror[0]:
         raise SyncError("mirror_unavailable")
-    host = _valid_remote(provider, remote)
+    host = _valid_remote(
+        provider, remote, instance_host=urlsplit(remote).netloc if public_gitlab else None,
+    )
     credential = None
     if credential_config is not None:
         try:
@@ -409,7 +482,9 @@ def fetch_and_advance(
     _require_git_version()
     git = LocalGit()
     with mirror_import_lock(mirror):
-        if expected_fetch_binding is not None and read_config(config_path) != expected_fetch_binding:
+        if expected_fetch_binding is not None and read_config(
+            config_path, public_gitlab=public_gitlab,
+        ) != expected_fetch_binding:
             raise SyncError("config_unavailable")
         mirror_identity = _mirror_binding(mirror)
         if expected_mirror is not None and mirror_identity != expected_mirror:
@@ -426,7 +501,7 @@ def fetch_and_advance(
             current = None
         if current == expected_sha:
             return False
-        address = _public_ipv4(host)
+        address = _public_instance_ipv4(host) if public_gitlab else _public_ipv4(host)
         fetched_tip = _fetch_objects(mirror, remote, ref, host, address, credential)
         _require_expected_on_fetched_branch(mirror, expected_sha, fetched_tip, git)
         if credential is not None:
@@ -436,9 +511,13 @@ def fetch_and_advance(
                 raise SyncError(str(exc)) from exc
             if fresh != credential:
                 raise SyncError("credential_unavailable")
+        if public_gitlab and _mirror_binding(mirror) != mirror_identity:
+            raise SyncError("mirror_unavailable")
         if expected_mirror is not None and _mirror_binding(mirror) != expected_mirror:
             raise SyncError("mirror_unavailable")
-        if expected_fetch_binding is not None and read_config(config_path) != expected_fetch_binding:
+        if expected_fetch_binding is not None and read_config(
+            config_path, public_gitlab=public_gitlab,
+        ) != expected_fetch_binding:
             raise SyncError("config_unavailable")
         if current is None:
             if fetched_tip != expected_sha:
@@ -668,8 +747,11 @@ def main(*, private_bootstrap: bool = False) -> int:
     parser.add_argument("--expected-sha")
     parser.add_argument("--credential-config", type=Path)
     parser.add_argument("--serve-config", type=Path)
+    parser.add_argument("--public-gitlab", action="store_true")
     args = parser.parse_args()
     try:
+        if args.public_gitlab and (private_bootstrap or args.credential_config is not None or args.serve_config is not None):
+            raise SyncError("config_unavailable")
         if args.serve_config is not None:
             if not private_bootstrap or any(value is not None for value in (
                 args.config, args.expected_sha, args.credential_config,
@@ -681,7 +763,10 @@ def main(*, private_bootstrap: bool = False) -> int:
             raise SyncError("config_unavailable")
         if args.credential_config is not None and not private_bootstrap:
             raise SyncError("helper_unavailable")
-        updated = fetch_and_advance(args.config, args.expected_sha, credential_config=args.credential_config)
+        updated = fetch_and_advance(
+            args.config, args.expected_sha, credential_config=args.credential_config,
+            public_gitlab=args.public_gitlab,
+        )
     except (OSError, SyncError) as exc:
         code = exc.code if isinstance(exc, SyncError) else "mirror_unavailable"
         print(f"Mirror fetch refused: {code}", file=sys.stderr)
