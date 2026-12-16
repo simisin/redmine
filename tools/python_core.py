@@ -13,6 +13,9 @@ from pathlib import Path
 from typing import Any
 
 from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired, read_catalog
+from python_core_projects import (
+    PROJECT_PATH, InvalidProjectQuery, ProjectNotFound, ProjectQuery, ProjectUnavailable, read_projects,
+)
 
 CATALOG = {
     ("/enumerations/" if root in ENUMERATIONS else "/") + root + "." + extension: (root, extension)
@@ -71,12 +74,13 @@ class PythonCore:
         if [v.lower() for k, v in headers if k == b"host"] != [self.host]:
             return await respond(400)
         path = scope["path"]
-        if (scope.get("root_path") or path not in CATALOG and path not in HEALTH
+        project = PROJECT_PATH.fullmatch(path)
+        if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not project
                 or scope.get("raw_path", path.encode()) != path.encode()):
             return await respond(404)
         if method not in ("GET", "HEAD"):
             return await respond(405, extra=((b"allow", b"GET, HEAD"),))
-        if scope.get("query_string") or any(
+        if (scope.get("query_string") and not project) or any(
             key == b"transfer-encoding" or key == b"content-length" and value != b"0"
             for key, value in headers
         ):
@@ -110,12 +114,26 @@ class PythonCore:
         else:
             if any(k in CREDENTIAL_HEADERS for k, _ in headers):
                 return await respond(403)
-            root, extension = CATALOG[path]
             try:
                 if self.readers.locked():
                     return await respond(503)
                 async with self.readers:
-                    body = await asyncio.to_thread(read_catalog, self.database, root, extension)
+                    if project:
+                        query = ProjectQuery.parse(
+                            project, scope.get("query_string", b""),
+                            any(k == b"x-redmine-nometa" for k, _ in headers),
+                        )
+                        extension = query.format_name
+                        body = await asyncio.to_thread(read_projects, self.database, query)
+                    else:
+                        root, extension = CATALOG[path]
+                        body = await asyncio.to_thread(read_catalog, self.database, root, extension)
+            except InvalidProjectQuery:
+                return await respond(400)
+            except ProjectNotFound:
+                return await respond(404)
+            except ProjectUnavailable:
+                return await respond(403)
             except LoginRequired:
                 return await respond(401, extra=((b"www-authenticate", b'Basic realm="Redmine API"'),))
             except ApiDisabled:

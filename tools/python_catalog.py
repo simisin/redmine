@@ -7,7 +7,7 @@ import json
 import sqlite3
 import time
 from collections.abc import Iterable, Iterator
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from python_project_route import _sqlite_file
@@ -151,19 +151,22 @@ def _enumerations(db: sqlite3.Connection, model: str) -> list[dict]:
         values.setdefault(key, []).append(_text(row["value"]))
 
     for item in items:
-        item["custom_fields"] = []
-        for field in fields:
-            entry = _identity(field)
-            selected = values.get((item["id"], entry["id"]), [])
-            if _boolean(field["multiple"]):
-                entry["multiple"] = True
-                entry["value"] = [v for v in selected if v and v.strip()]
-            elif len(selected) > 1:
-                raise ValueError("Duplicate single-valued field")
-            else:
-                entry["value"] = selected[0] if selected else None
-            item["custom_fields"].append(entry)
+        item["custom_fields"] = [
+            custom_field(field, values.get((item["id"], field["id"]), [])) for field in fields
+        ]
     return items
+
+
+def custom_field(field: sqlite3.Row, selected: list[str | None]) -> dict:
+    entry = _identity(field)
+    if _boolean(field["multiple"]):
+        entry["multiple"] = True
+        entry["value"] = [v for v in selected if v and v.strip()]
+    elif len(selected) > 1:
+        raise ValueError("Duplicate single-valued field")
+    else:
+        entry["value"] = selected[0] if selected else None
+    return entry
 
 
 def _tag(name: str, value: object) -> str:
@@ -178,42 +181,66 @@ def _attributes(item: dict) -> str:
     return f'id="{item["id"]}" name="{_escape_attribute(item["name"])}"'
 
 
-def _xml(root: str, items: list[dict]) -> Iterator[str]:
-    child = ITEM_NAMES[root]
-    yield f'<?xml version="1.0" encoding="UTF-8"?><{root} type="array">'
-    for item in items:
-        yield f"<{child}>"
-        for name, value in item.items():
-            if name == "default_status":
-                yield f"<default_status {_attributes(value)}/>"
-            elif name == "enabled_standard_fields":
-                yield '<enabled_standard_fields type="array">'
-                yield from (_tag("field", field) for field in value)
-                yield "</enabled_standard_fields>"
-            elif name == "custom_fields":
-                yield '<custom_fields type="array">'
-                for field in value:
-                    attrs = _attributes(field)
-                    if field.get("multiple"):
-                        yield f'<custom_field {attrs} multiple="true"><value type="array">'
-                        yield from (_tag("value", element) for element in field["value"])
-                        yield "</value>"
-                    else:
-                        yield f"<custom_field {attrs}>"
-                        yield _tag("value", field["value"])
-                    yield "</custom_field>"
-                yield "</custom_fields>"
-            else:
-                yield _tag(name, value)
-        yield f"</{child}>"
+ASSOCIATIONS = {
+    "trackers": "tracker",
+    "issue_categories": "issue_category",
+    "time_entry_activities": "time_entry_activity",
+    "enabled_modules": "enabled_module",
+    "issue_custom_fields": "custom_field",
+}
+
+
+def _xml_fields(item: dict) -> Iterator[str]:
+    for name, value in item.items():
+        if isinstance(value, dict):
+            yield f"<{name} {_attributes(value)}/>"
+        elif name in ASSOCIATIONS:
+            yield f'<{name} type="array">'
+            for relation in value:
+                yield f"<{ASSOCIATIONS[name]} {_attributes(relation)}/>"
+            yield f"</{name}>"
+        elif name == "enabled_standard_fields":
+            yield '<enabled_standard_fields type="array">'
+            yield from (_tag("field", field) for field in value)
+            yield "</enabled_standard_fields>"
+        elif name == "custom_fields":
+            yield '<custom_fields type="array">'
+            for field in value:
+                attrs = _attributes(field)
+                if field.get("multiple"):
+                    yield f'<custom_field {attrs} multiple="true"><value type="array">'
+                    yield from (_tag("value", element) for element in field["value"])
+                    yield "</value>"
+                else:
+                    yield f"<custom_field {attrs}>"
+                    yield _tag("value", field["value"])
+                yield "</custom_field>"
+            yield "</custom_fields>"
+        else:
+            yield _tag(name, value)
+
+
+def _xml(root: str, items: list[dict] | dict, metadata: dict) -> Iterator[str]:
+    yield '<?xml version="1.0" encoding="UTF-8"?>'
+    if isinstance(items, dict):
+        yield f"<{root}>"
+        yield from _xml_fields(items)
+    else:
+        child = "project" if root == "projects" else ITEM_NAMES[root]
+        attrs = "".join(f' {name}="{value}"' for name, value in metadata.items())
+        yield f'<{root}{attrs} type="array">'
+        for item in items:
+            yield f"<{child}>"
+            yield from _xml_fields(item)
+            yield f"</{child}>"
     yield f"</{root}>"
 
 
-def _json(root: str, items: list[dict]) -> Iterator[str]:
+def _json(root: str, items: list[dict] | dict, metadata: dict) -> Iterator[str]:
     encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     # ActiveSupport escapes HTML delimiters and JavaScript line separators.
     escapes = {ord(c): f"\\u{ord(c):04x}" for c in "&<>\u2028\u2029"}
-    for chunk in encoder.iterencode({root: items}):
+    for chunk in encoder.iterencode({root: items, **metadata}):
         yield chunk.translate(escapes)
 
 
@@ -227,10 +254,14 @@ def _encode(chunks: Iterable[str]) -> bytes:
     return bytes(body)
 
 
-def read_catalog(path: Path, root: str, format_name: str) -> bytes:
-    """Return a complete document only after checking the policy in the same read transaction."""
-    if root not in ITEM_NAMES or format_name not in ("json", "xml"):
-        raise ValueError("Unknown catalog")
+def document(root: str, items: list[dict] | dict, format_name: str, **metadata: int) -> bytes:
+    encoder = _xml if format_name == "xml" else _json
+    return _encode(encoder(root, items, metadata))
+
+
+@contextmanager
+def public_snapshot(path: Path) -> Iterator[sqlite3.Connection]:
+    """Keep the anonymous policy, selection, associations and totals in one snapshot."""
     if any(entry.name != "README" or not entry.is_file() for entry in PLUGIN_DIR.iterdir()):
         raise ValueError("Plugins require the Rails runtime")
     identity = _sqlite_file(path)
@@ -244,12 +275,20 @@ def read_catalog(path: Path, root: str, format_name: str) -> bytes:
         db.execute("PRAGMA trusted_schema = OFF")
         db.execute("BEGIN")
         _public_access(db)
+        yield db
+    if _sqlite_file(path) != identity:
+        raise ValueError("Database changed during read")
+
+
+def read_catalog(path: Path, root: str, format_name: str) -> bytes:
+    """Return a complete document only after checking the policy in the same read transaction."""
+    if root not in ITEM_NAMES or format_name not in ("json", "xml"):
+        raise ValueError("Unknown catalog")
+    with public_snapshot(path) as db:
         if root == "issue_statuses":
             items = _statuses(db)
         elif root == "trackers":
             items = _trackers(db)
         else:
             items = _enumerations(db, ENUMERATIONS[root])
-    if _sqlite_file(path) != identity:
-        raise ValueError("Database changed during read")
-    return _encode(_xml(root, items) if format_name == "xml" else _json(root, items))
+    return document(root, items, format_name)
