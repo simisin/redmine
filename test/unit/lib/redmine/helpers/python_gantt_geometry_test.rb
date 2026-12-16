@@ -62,6 +62,21 @@ class Redmine::Helpers::PythonGanttGeometryTest < ActiveSupport::TestCase
     end
   end
 
+  test 'incomplete calendars discard the entire batch' do
+    @chart.date_from = Date.new(2024, 2, 1)
+    @chart.date_to = Date.new(2024, 2, 29)
+    @chart.issues = []
+    grid = nil
+    assert_equal({}, Geometry.for_chart(@chart, 16, months: 1) {|value| grid = value})
+    assert_equal [448, 29, 4], grid['days'].last
+    [grid.merge('months' => []), grid.merge('weeks' => [[1, 463, 1]]),
+     grid.merge('days' => grid['days'].drop(1)), grid.merge('today' => 464),
+     grid.merge('previous' => [2024, 13]), grid.merge('next' => [2024, '3'])].each do |bad|
+      Geometry.stubs(:run).returns(JSON.generate(:bars => [], :calendar => bad))
+      assert_nil Geometry.for_chart(@chart, 16, months: 1) {flunk 'Invalid calendar supplied'}
+    end
+  end
+
   test 'worker timeout terminates the process and returns control to Rails' do
     Dir.mktmpdir do |dir|
       path = File.join(dir, 'slow-worker')

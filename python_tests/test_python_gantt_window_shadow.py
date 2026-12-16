@@ -3,13 +3,40 @@
 
 import sys
 import unittest
+from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from python_gantt_window_shadow import GanttWindowUnavailable, gantt_window
+from python_gantt_window_shadow import GanttWindowUnavailable, calendar_grid, gantt_window
 
 
 class GanttWindowShadowTest(unittest.TestCase):
+    def test_grid_uses_iso_weeks_and_clips_both_ends(self) -> None:
+        grid = calendar_grid(first=date(2021, 1, 1), last=date(2021, 2, 28),
+                             today=date(2021, 1, 1), months=2, scale=16)
+        self.assertEqual(grid["weeks"][:2], [[0, 47, 0], [48, 111, 1]])
+        self.assertEqual(grid["months"], [[0, 495, 2021, 1], [496, 447, 2021, 2]])
+        self.assertEqual(grid["days"][-1], [928, 28, 7])
+        self.assertEqual(grid["today"], 15)
+        self.assertEqual(grid["previous"], [2020, 11])
+        self.assertEqual(grid["next"], [2021, 3])
+        grid = calendar_grid(first=date(2024, 12, 1), last=date(2024, 12, 31),
+                             today=date(2025, 1, 1), months=1, scale=4)
+        self.assertEqual(grid["weeks"][-1], [116, 7, 1])
+        self.assertEqual(grid["days"], [])
+        self.assertIsNone(grid["today"])
+
+    def test_grid_hides_weeks_at_minimum_zoom_and_handles_leap_day(self) -> None:
+        values = dict(first=date(2024, 2, 1), last=date(2024, 2, 29),
+                      today=date(2024, 2, 29), months=1)
+        grid = calendar_grid(**values, scale=2)
+        self.assertEqual(grid["weeks"], [])
+        self.assertEqual(grid["today"], 57)
+        self.assertEqual(calendar_grid(**values, scale=8)["days"][-1], [224, 29, 4])
+        for scale in (1, 3, True, 16.0, 32):
+            with self.assertRaises(GanttWindowUnavailable):
+                calendar_grid(**values, scale=scale)
+
     def test_leap_month_and_navigation(self) -> None:
         self.assertEqual(gantt_window(year=2024, month=2, months=1, zoom=2), {
             "date_from": "2024-02-01",

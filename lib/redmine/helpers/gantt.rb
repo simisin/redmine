@@ -109,15 +109,48 @@ module Redmine
       end
 
       def params_previous
-        common_params.merge({:year => (date_from << months).year,
-                             :month => (date_from << months).month,
-                             :zoom => zoom, :months => months})
+        year, month = @python_calendar ? @python_calendar['previous'] : (date_from << months).then {|d| [d.year, d.month]}
+        common_params.merge(:year => year, :month => month, :zoom => zoom, :months => months)
       end
 
       def params_next
-        common_params.merge({:year => (date_from >> months).year,
-                             :month => (date_from >> months).month,
-                             :zoom => zoom, :months => months})
+        year, month = @python_calendar ? @python_calendar['next'] : (date_from >> months).then {|d| [d.year, d.month]}
+        common_params.merge(:year => year, :month => month, :zoom => zoom, :months => months)
+      end
+
+      def month_cells(scale)
+        return @python_calendar['months'] if @python_calendar && scale == 2**zoom
+
+        Array.new(months) do |index|
+          first = date_from >> index
+          [(first - date_from).to_i * scale, ((first >> 1) - first).to_i * scale - 1, first.year, first.month]
+        end
+      end
+
+      def week_cells(scale)
+        return @python_calendar['weeks'] if @python_calendar && scale == 2**zoom
+
+        cells = []
+        gap = (8 - date_from.cwday) % 7
+        cells << [0, gap * scale - 1, 0] if gap.positive?
+        (date_from + gap).step(date_to, 7) do |monday|
+          width = [7, (date_to - monday + 1).to_i].min * scale - 1
+          cells << [(monday - date_from).to_i * scale, width, monday.cweek]
+        end
+        cells
+      end
+
+      def day_cells(scale)
+        return @python_calendar['days'] if @python_calendar && scale == 2**zoom
+
+        (date_from..date_to).each_with_index.map {|day, i| [i * scale, day.day, day.cwday]}
+      end
+
+      def today_position(scale)
+        return @python_calendar['today'] if @python_calendar && scale == 2**zoom
+
+        today = User.current.today
+        (today - date_from + 1).to_i * scale - 1 if today.between?(date_from, date_to)
       end
 
       # Returns the number of rows that will be rendered on the Gantt chart
@@ -229,9 +262,16 @@ module Redmine
         @lines = +'' unless options[:only] == :subjects || options[:only] == :selected_columns
         @columns[options[:column].name] = +'' if options[:only] == :selected_columns && @columns.has_key?(options[:column]) == false
         @number_of_rows = 0
-        if options[:format] == :html && ![:subjects, :selected_columns].include?(options[:only])
-          batch = PythonGanttGeometry.for_chart(self, options[:zoom] || 1)
-          options[:python_gantt_coordinates] = batch if batch
+        unless [:subjects, :selected_columns].include?(options[:only])
+          @python_calendar = nil
+          if options[:format] == :html
+            scale = options[:zoom] || 1
+            period = @months if !options[:only] && scale == 2**@zoom
+            batch = PythonGanttGeometry.for_chart(self, scale, months: period) do |calendar|
+              @python_calendar = calendar
+            end
+            options[:python_gantt_coordinates] = batch if batch
+          end
         end
         begin
           Project.project_tree(projects) do |project, level|

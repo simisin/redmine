@@ -20,6 +20,32 @@
 require_relative '../test_helper'
 
 class GanttsControllerTest < Redmine::ControllerTest
+  def test_calendar_headers_and_navigation_match_with_python_enabled
+    previous = ENV.delete('REDMINE_GANTT_PYTHON')
+    today = User.current.today
+    params = {:project_id => 1, :year => today.year, :month => today.month, :months => 2, :zoom => 4}
+    snapshot = lambda do
+      get(:show, :params => params.dup)
+      assert_response :success
+      page = Nokogiri::HTML(response.body)
+      assert page.at_css('#today_line')
+      assert_equal 2, page.css('#gantt_area .gantt_hdr a').size
+      page.css('#gantt_area .gantt_hdr, #today_line, .pagination a').map do |element|
+        [element['class'], element['style'], element.text.strip, element['href'], element.at_css('a')&.[]('href')]
+      end
+    end
+    native = snapshot.call
+    ENV['REDMINE_GANTT_PYTHON'] = '/usr/bin/python3'
+    assert_equal native, snapshot.call
+    chart = @controller.instance_variable_get(:@gantt)
+    calendar = chart.instance_variable_get(:@python_calendar)
+    assert_not_nil calendar
+    assert_same calendar['months'], chart.month_cells(16)
+    assert_same calendar['days'], chart.day_cells(16)
+  ensure
+    ENV['REDMINE_GANTT_PYTHON'] = previous
+  end
+
   def test_html_chart_still_renders_issues_when_python_is_unavailable
     previous = ENV['REDMINE_GANTT_PYTHON']
     ENV['REDMINE_GANTT_PYTHON'] = '/missing/gantt/python'
