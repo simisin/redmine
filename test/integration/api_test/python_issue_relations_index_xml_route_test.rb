@@ -40,9 +40,11 @@ class Redmine::ApiTest::PythonIssueRelationsIndexXmlRouteTest < Redmine::ApiTest
     @admin = User.find(1)
     @api_key = SecureRandom.hex(20)
     @token_id = Token.maximum(:id).to_i + 1_100_000
+    # The Rails test clock is frozen at suite startup; the Python child uses wall time.
+    token_time = Time.at(Process.clock_gettime(Process::CLOCK_REALTIME)).utc
     Token.insert_all!([{id: @token_id, user_id: @admin.id, action: 'api',
-                        value: @api_key, created_on: Time.now.utc,
-                        updated_on: Time.now.utc}])
+                        value: @api_key, created_on: token_time,
+                        updated_on: token_time}])
     @first_id = IssueRelation.maximum(:id).to_i + 1_100_000
     IssueRelation.insert_all!([
                                 {id: @first_id, issue_from_id: 1, issue_to_id: 2,
