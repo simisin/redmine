@@ -3,13 +3,58 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
 import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from python_gantt_geometry_shadow import GanttGeometryUnavailable, gantt_coordinates
+from python_gantt_geometry_shadow import (
+    MAX_INPUT_BYTES, MAX_ROWS, GanttGeometryUnavailable, chart_coordinates, gantt_coordinates,
+)
+
+
+class ChartCoordinatesTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.chart = {
+            "date_from": "2026-02-01", "date_to": "2026-02-28",
+            "today": "2026-02-15", "zoom": 4,
+            "rows": [["2026-02-10", "2026-02-10", 0],
+                     ["2026-02-10", "2026-02-10", True],
+                     ["2026-01-10", "2026-03-01", None]],
+        }
+
+    def run_worker(self, payload: bytes) -> subprocess.CompletedProcess:
+        script = Path(__file__).resolve().parents[1] / "tools/python_gantt_geometry_shadow.py"
+        return subprocess.run(
+            [sys.executable, "-I", "-S", "-B", script],
+            input=payload, capture_output=True, timeout=5,
+        )
+
+    def test_batch_keeps_unsupported_rows_in_place(self) -> None:
+        result = self.run_worker(json.dumps(self.chart).encode())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [
+            {"start": 36, "bar_start": 36, "end": 40, "bar_end": 40, "bar_late_end": 40},
+            None, {"bar_start": 0, "bar_end": 112},
+        ])
+
+    def test_batch_limits_and_shape(self) -> None:
+        row = self.chart["rows"][0]
+        batch = dict(self.chart, rows=[row] * MAX_ROWS)
+        result = self.run_worker(json.dumps(batch).encode())
+        self.assertEqual(len(json.loads(result.stdout)), MAX_ROWS)
+        for rows in ([], [row] * (MAX_ROWS + 1), [row, []], {}, None):
+            with self.assertRaises(GanttGeometryUnavailable):
+                chart_coordinates(dict(self.chart, rows=rows))
+        with self.assertRaises(GanttGeometryUnavailable):
+            chart_coordinates(dict(self.chart, subject="unexpected"))
+        for payload in (b"{", b" " * MAX_INPUT_BYTES + json.dumps(self.chart).encode()):
+            result = self.run_worker(payload)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"")
 
 
 class GanttGeometryShadowTest(unittest.TestCase):

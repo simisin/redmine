@@ -264,6 +264,41 @@ class Redmine::Helpers::GanttHelperTest < Redmine::HelperTest
     assert_select "div.tooltip", /#{@issue.subject}/
   end
 
+  test "HTML lines use Python issue coordinates with the same rendered output" do
+    previous = ENV.delete('REDMINE_GANTT_PYTHON')
+    create_gantt
+    @project.enabled_module_names = [:issue_tracking]
+    issue = Issue.generate!(:project => @project, :start_date => today - 3, :due_date => today + 2,
+                            :done_ratio => 30)
+    expected = @gantt.lines(:zoom => 4)
+    assert_includes expected, "task-todo-issue-#{issue.id}"
+    create_gantt(@project)
+    calls = []
+    original = @gantt.method(:coordinates)
+    @gantt.define_singleton_method(:coordinates) do |*args|
+      calls << args
+      original.call(*args)
+    end
+    ENV['REDMINE_GANTT_PYTHON'] = '/usr/bin/python3'
+    assert_equal expected, @gantt.lines(:zoom => 4)
+    assert_not_includes calls, [issue.start_date, issue.due_date, issue.done_ratio, 4]
+    assert_not_empty calls, 'Project bars must still use Rails'
+  ensure
+    ENV['REDMINE_GANTT_PYTHON'] = previous
+  end
+
+  test "plugin charts keep the original render options" do
+    previous = ENV['REDMINE_GANTT_PYTHON']
+    ENV['REDMINE_GANTT_PYTHON'] = '/usr/bin/python3'
+    create_gantt
+    Redmine::PluginLoader.stubs(:directories).returns([Object.new])
+    Redmine::Helpers::PythonGanttGeometry.expects(:run).never
+    @gantt.expects(:render_end).with {|options| !options.key?(:python_gantt_coordinates)}
+    @gantt.lines
+  ensure
+    ENV['REDMINE_GANTT_PYTHON'] = previous
+  end
+
   test "#selected_column_content" do
     create_gantt
     issue = Issue.generate!
