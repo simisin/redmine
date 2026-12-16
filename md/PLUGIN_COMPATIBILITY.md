@@ -80,13 +80,17 @@ issue creation through direct Puma and the Python front. A persistent SQLite
 `data_version` observer must remain unchanged across each denied request,
 including writes to tables outside the issue snapshot. It then requires a
 plugin-free Issue Status JSON request to receive Rails' private approval and
-one actual Python response promotion. The plugin-free boot must have no
+one Python response promotion through a test-only front subclass. The standard
+production front is checked separately with the same eligible request on the
+same Puma boot and database; it must make one unmarked Ruby request and return
+native bytes with zero Python promotions. The plugin-free boot must have no
 registered plugins and its fixture route must return 404. The same request with
 the fixture plugin loaded must return native Rails bytes with zero promotions.
 The final plugin-loaded Puma boot repeats core issue creation and verifies the
 persisted hook result through the Python front.
-A wrong owner token must fail the positive control; CI runs that real negative
-case as a separate check. All owned processes, sockets and databases are
+A wrong owner token must fail the test-only positive control; CI runs that real
+negative case as a separate check. This probe does not certify production
+Python owner promotion. All owned processes, sockets and databases are
 verified absent before a passing run. The probe caps response bodies at
 256 KiB and reserves 60 seconds of a five-minute budget for cleanup. It runs
 Rails, Git and cleanup commands in owned process groups, and fully redacts and

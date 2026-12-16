@@ -39,8 +39,8 @@ module Redmine
       'lib/redmine/views/builders/structure.rb' =>
         '33fd36e7993d53b0adff93b1c65790befeb625bfbe372a79adb75499bb88981b',
       'lib/redmine/views/builders/xml.rb' => 'a8d09c813a45635fe6730f96f2884107ba14a1c10d07beee4baae70368463273',
-      'lib/redmine/news_detail_xml_owner_guard.rb' => '7541d7629d8ae7a00d64a8d04e4661d146dddfc855ed7c0053b237f306662003',
-      'tools/python_front_controller.py' => '1be8613c66b8b162c6b13a67d047a93959259ff14e8b0170514a7ec6453b7fb0',
+      'lib/redmine/news_detail_xml_owner_guard.rb' => '223fb44f86a8df32970f3f21dcfe7f17bb51a70d1769be6c3a8f6580d8351212',
+      'tools/python_front_controller.py' => 'a9df5305e782a0802b8c63d27b4c8cf70638dec29a5fe0a07c49f856b34b4ad0',
       'tools/python_project_versions_index_xml_route.py' => '1edf825361e6f026aaa97d2e5aac20504976ac23fa4f9ce329260313c0e5fad8',
       'tools/python_project_news_index_xml_route.py' => 'f5b0bd8c9bc6e3df5c0de8c3abc83fbe48b19e7699649c6b4ca85f5654d8107c',
       'tools/python_news_detail_xml_route.py' => '668a8c8043b50b3d4f577cb52912227fe9d7a027a70476d8d3f5563f34d355f5',

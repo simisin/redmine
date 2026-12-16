@@ -3120,6 +3120,9 @@ class PythonFrontController:
         ):
             raise OSError("Puma socket and parent must be private and process-owned")
 
+    def _owner_admitted(self) -> bool:
+        return False
+
     @staticmethod
     async def _slot(semaphore: asyncio.Semaphore) -> None:
         try:
@@ -8154,6 +8157,20 @@ class PythonFrontController:
             owner_route = self._owned_json_request(
                 method, target, first_chunk, more, headers
             )
+            if not self._owner_admitted():
+                json_owner_candidate = tracker_json_candidate = None
+                issue_priorities_xml_candidate = enumeration_xml_candidate = None
+                issue_priorities_json_candidate = time_entry_activities_json_candidate = None
+                document_categories_json_candidate = xml_owner_candidate = None
+                tracker_xml_candidate = roles_xml_candidate = queries_xml_candidate = None
+                projects_xml_candidate = project_detail_xml_candidate = None
+                news_detail_xml_candidate = project_news_index_xml_candidate = None
+                news_global_index_xml_candidate = project_versions_index_xml_candidate = None
+                project_files_index_xml_candidate = project_documents_index_xml_candidate = None
+                document_detail_xml_candidate = version_detail_xml_candidate = None
+                issue_relation_detail_xml_candidate = issue_category_detail_xml_candidate = None
+                issue_categories_index_xml_candidate = wiki_index_xml_candidate = None
+                role_detail_xml_candidate = owner_route = None
             if owner_route is not None and owner_route.kind == "news_global_index" and any(
                 name.lower().startswith(NEWS_GLOBAL_INDEX_HEADER_PREFIX)
                 for name, _ in scope.get("headers", ())

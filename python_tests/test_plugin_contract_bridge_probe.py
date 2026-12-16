@@ -49,6 +49,30 @@ class OwnerControlsTest(unittest.TestCase):
         self.private = _response(204, b"", private=True)
         self.front = bridge.OwnerResult(200, self.native.content, (), 1)
 
+    def test_test_only_override_does_not_change_production_admission(self) -> None:
+        self.assertFalse(bridge.PythonFrontController._owner_admitted(None))
+        self.assertTrue(bridge._TestOnlyOwnerFront._owner_admitted(None))
+        production_source = (Path(__file__).resolve().parent.parent /
+                             "tools/python_front_controller.py").read_text()
+        self.assertNotIn("plugin_contract_bridge_probe", production_source)
+        self.assertEqual(("GET", bridge.OWNER_PATH, "https", b"identity", b""),
+                         (bridge.OWNER_REQUEST.method, bridge.OWNER_REQUEST.path,
+                          bridge.OWNER_REQUEST.scheme,
+                          bridge.OWNER_REQUEST.accept_encoding,
+                          bridge.OWNER_REQUEST.body))
+
+    def test_request_observer_delegates_without_rewriting_response(self) -> None:
+        class Native(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request):
+                return httpx.Response(200, content=b"native", request=request)
+
+        observed = []
+        transport = bridge._ObservedUdsTransport(Native(), observed)
+        request = httpx.Request("GET", "http://redmine.example.test/issue_statuses.json")
+        response = asyncio.run(transport.handle_async_request(request))
+        self.assertEqual((200, b"native"), (response.status_code, response.content))
+        self.assertEqual([("GET", b"/issue_statuses.json", (b"host",), False)], observed)
+
     def test_positive_requires_real_private_approval_and_one_promotion(self) -> None:
         bridge.require_positive_owner_control(self.native, self.private, self.front)
 
