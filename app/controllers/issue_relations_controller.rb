@@ -163,6 +163,53 @@ class IssueRelationsController < ApplicationController
     Digest::SHA256.hexdigest(encoded)
   end
 
+  def python_issue_relations_index_xml_database_ready?(database = nil)
+    database ||= File.expand_path(ActiveRecord::Base.connection_db_config.database, Rails.root)
+    components = database.split(File::SEPARATOR).drop(1)
+    current = File::SEPARATOR
+    components.each_with_index do |component, index|
+      current = File.join(current, component)
+      metadata = File.lstat(current)
+      return false if metadata.symlink? || (index < components.length - 1 && !metadata.directory?)
+    end
+    parent = File.lstat(File.dirname(database))
+    return false unless parent.directory? && [0, Process.euid].include?(parent.uid) &&
+                        parent.mode & 0o022 == 0
+
+    files = [[database, 128 * 1024 * 1024],
+             ["#{database}-wal", 32 * 1024 * 1024],
+             ["#{database}-shm", 32 * 1024 * 1024]]
+    return false unless files.all? do |path, maximum|
+      metadata = File.lstat(path)
+      next false unless metadata.file? && metadata.uid == Process.euid &&
+                        metadata.nlink == 1 && metadata.mode & 0o022 == 0 &&
+                        metadata.size <= maximum
+
+      File.open(path, File::RDONLY | File::NOFOLLOW) do |file|
+        opened = file.stat
+        [opened.dev, opened.ino, opened.uid, opened.gid,
+         opened.mode, opened.nlink, opened.size] ==
+          [metadata.dev, metadata.ino, metadata.uid, metadata.gid,
+           metadata.mode, metadata.nlink, metadata.size]
+      end
+    end
+
+    File.open(database, File::RDONLY | File::NOFOLLOW) do |file|
+      named = File.lstat(database)
+      opened = file.stat
+      return false unless [named.dev, named.ino, named.uid, named.gid,
+                           named.mode, named.nlink, named.size] ==
+                          [opened.dev, opened.ino, opened.uid, opened.gid,
+                           opened.mode, opened.nlink, opened.size]
+
+      header = file.read(20)
+      header&.byteslice(0, 16) == "SQLite format 3\0" &&
+        header.byteslice(18, 2) == "\x02\x02".b
+    end
+  rescue IOError, SystemCallError, TypeError, ArgumentError, NameError
+    false
+  end
+
   def python_issue_relations_index_xml_preflight?
     token = ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATIONS_INDEX_XML_OWNER_TOKEN']
     marker = request.headers['X-Redmine-Python-Issue-Relations-Index-Xml-Preflight']
@@ -213,6 +260,7 @@ class IssueRelationsController < ApplicationController
     return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i) &&
                         ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero? &&
                         Rails.application.config.session_store == ActionDispatch::Session::CookieStore &&
+                        python_issue_relations_index_xml_database_ready? &&
                         Redmine::IssueRelationsIndexXmlOwnerGuard.current?(self)
     return false unless @python_issue_relations_index_xml_sql_wrote == false &&
                         request.session.to_hash == @python_issue_relations_index_xml_session_before

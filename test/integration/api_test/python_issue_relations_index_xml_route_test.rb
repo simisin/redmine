@@ -26,6 +26,11 @@ class Redmine::ApiTest::PythonIssueRelationsIndexXmlRouteTest < Redmine::ApiTest
     ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATIONS_INDEX_XML_OWNER_TOKEN'] = OWNER_TOKEN
     ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATIONS_INDEX_XML_PUBLIC_HOST'] = PUBLIC_HOST
     ENV['TZ'] = 'UTC'
+    if ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+      database = File.expand_path(ActiveRecord::Base.connection_db_config.database, Rails.root)
+      @sqlite_keeper = SQLite3::Database.new(database)
+      @sqlite_keeper.execute('PRAGMA journal_mode')
+    end
     User.current = nil
     Redmine::PluginLoader.stubs(:directories).returns([])
     Redmine::Plugin.stubs(:registered_plugins).returns({})
@@ -55,6 +60,7 @@ class Redmine::ApiTest::PythonIssueRelationsIndexXmlRouteTest < Redmine::ApiTest
     Redmine::Hook.clear_listeners
     @hook_classes&.each {|klass| Redmine::Hook.add_listener(klass)}
     @saved_env&.each {|key, value| value.nil? ? ENV.delete(key) : ENV[key] = value}
+    @sqlite_keeper&.close
     User.current = nil
     super
   end
@@ -151,6 +157,32 @@ class Redmine::ApiTest::PythonIssueRelationsIndexXmlRouteTest < Redmine::ApiTest
       Redmine::PluginLoader.stubs(:directories).returns(['synthetic-plugin'])
       _status, headers, = rack_request
       assert_nil header(headers, OWNER_HEADER)
+    end
+  end
+
+  test 'missing SQLite WAL sidecar keeps the first request native' do
+    skip 'The relation XML owner supports SQLite only' unless
+      ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+
+    with_settings(:rest_api_enabled => '1') do
+      controller = IssueRelationsController.new
+      Dir.mktmpdir('relation-index-xml-db-') do |directory|
+        path = File.join(directory, 'missing-sidecar.sqlite3')
+        database = SQLite3::Database.new(path)
+        begin
+          database.execute('PRAGMA journal_mode=WAL')
+          File.unlink("#{path}-shm") if File.exist?("#{path}-shm")
+          assert !File.exist?("#{path}-shm"), 'Synthetic SQLite SHM sidecar remains'
+          assert_equal false, controller.send(:python_issue_relations_index_xml_database_ready?, path)
+          config = Struct.new(:database).new(path)
+          ActiveRecord::Base.stubs(:connection_db_config).returns(config)
+          status, headers, = rack_request
+          assert_equal 200, status
+          assert_nil header(headers, OWNER_HEADER)
+        ensure
+          database.close
+        end
+      end
     end
   end
 

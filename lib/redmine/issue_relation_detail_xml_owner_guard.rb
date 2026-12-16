@@ -10,7 +10,7 @@ module Redmine
   module IssueRelationDetailXmlOwnerGuard
     SOURCE_SHA256 = Redmine::VersionDetailXmlOwnerGuard::SOURCE_SHA256.merge(
       'lib/redmine/version_detail_xml_owner_guard.rb' => '381a11eaf49731437c688acfe9b6492cb1f5dca6c0d51843d6bf040602e3d27b',
-      'app/controllers/issue_relations_controller.rb' => '8e95d316fe4cf0532d50cf3b4528d6f88246dea635cfce5c9acf182301e585ae',
+      'app/controllers/issue_relations_controller.rb' => 'fec8b4d009ede3bed30575b3d839ecb8fd6f724f80653e6e760377fd3722c981',
       'app/models/issue.rb' => '50f3ba9711f1fe084bacefe8731837d07ce51adcd4cc31fd3ba474a98136eee8',
       'app/models/issue_relation.rb' => 'e7235f316241b3ff6b2e1793d33cc854386a92164dbc0ea6b2d5e83cac078e90',
       'app/views/issue_relations/show.api.rsb' => 'd02737b24dbe25ee2eb4ed9bac2d4dcfbe77edcb1e17f4acea40470a1158f37c', # gitleaks:allow -- public source SHA-256
