@@ -261,6 +261,9 @@ class Redmine::ApiTest::PythonIssueRelationsIndexXmlRouteTest < Redmine::ApiTest
   end
 
   test 'a project preference write after approval removes private marker' do
+    skip 'The relation XML owner supports SQLite only' unless
+      ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i)
+
     with_settings(:rest_api_enabled => '1') do
       original = @admin.pref[:recently_used_project_ids]
       begin
