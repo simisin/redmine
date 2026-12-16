@@ -409,6 +409,7 @@ import test_python_project_documents_index_xml_route as documents_xml_fixture
 import test_python_document_detail_xml_route as document_detail_xml_fixture
 import test_python_version_detail_xml_route as version_detail_xml_fixture
 import test_python_issue_relation_detail_xml_route as issue_relation_detail_xml_fixture
+import test_python_issue_relations_index_xml_route as issue_relations_index_xml_fixture
 import test_python_issue_category_detail_xml_route as issue_category_detail_xml_fixture
 import test_python_issue_categories_index_xml_route as issue_categories_index_xml_fixture
 import test_python_news_global_index_xml_route as news_global_index_xml_fixture
@@ -1156,7 +1157,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             "_news_global_index_xml_reply", "_project_versions_index_xml_reply",
             "_project_files_index_xml_reply", "_project_documents_index_xml_reply",
             "_document_detail_xml_reply", "_version_detail_xml_reply",
-            "_issue_relation_detail_xml_reply", "_issue_category_detail_xml_reply",
+            "_issue_relation_detail_xml_reply", "_issue_relations_index_xml_reply",
+            "_issue_category_detail_xml_reply",
             "_issue_categories_index_xml_reply", "_wiki_index_xml_reply",
             "_role_detail_xml_reply", "_issue_priorities_xml_reply",
             "_enumeration_xml_reply",
@@ -1229,6 +1231,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             ("document_detail", "document_detail", b"/documents/11.xml", admin),
             ("version_detail", "version_detail", b"/versions/11.xml", admin),
             ("issue_relation_detail", "issue_relation_detail", b"/relations/9.xml", admin),
+            ("issue_relations_index", "issue_relations_index",
+             b"/issues/9/relations.xml", admin),
             ("issue_category_detail", "issue_category_detail",
              b"/issue_categories/9.xml", normal),
             ("issue_categories_index", "issue_categories_index",
@@ -3200,7 +3204,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             "_news_global_index_xml_reply", "_project_versions_index_xml_reply",
             "_project_files_index_xml_reply", "_project_documents_index_xml_reply",
             "_document_detail_xml_reply", "_version_detail_xml_reply",
-            "_issue_relation_detail_xml_reply", "_issue_category_detail_xml_reply",
+            "_issue_relation_detail_xml_reply", "_issue_relations_index_xml_reply",
+            "_issue_category_detail_xml_reply",
             "_issue_categories_index_xml_reply", "_wiki_index_xml_reply",
             "_role_detail_xml_reply", "_issue_priorities_xml_reply",
             "_enumeration_xml_reply", "_issue_status_json_reply", "_tracker_json_reply",
@@ -3285,8 +3290,8 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
             if owner == "client":
                 self.assertNotIn(attribute, direct_verbs)
         self.assertEqual([("httpx", None)], imports)
-        self.assertEqual(31, request_calls)
-        self.assertEqual(31, send_calls)
+        self.assertEqual(32, request_calls)
+        self.assertEqual(32, send_calls)
         self.assertEqual(2, websocket_sends)
         self.assertEqual(Counter({"AsyncClient": 1, "AsyncHTTPTransport": 1}),
                          constructors)
@@ -14509,6 +14514,110 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b"<native/>", output[1]["body"])
         self.assertEqual(1, len(self.backend.requests))
         self.assertEqual(0, front.version_detail_xml_owned_responses)
+
+    def prepare_issue_relations_index_xml_owner(self):
+        fixture = issue_relations_index_xml_fixture.IssueRelationsIndexXmlRouteTest(
+            "test_native_order_reverse_endpoint_null_delay_and_empty"
+        )
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        front = PythonFrontController(
+            puma_socket=self.socket_path, public_host="redmine.example.test",
+            issue_relations_index_xml_database=fixture.path,
+            issue_relations_index_xml_owner_mode=True,
+            issue_relations_index_xml_owner_token=b"synthetic-issue-relations-index-xml-token-test-only",
+            issue_relations_index_xml_public_host="redmine.example.test",
+        )
+        prefix = b"x-redmine-python-issue-relations-index-xml-"
+        approval = (
+            204,
+            [(prefix + b"preflight", b"approved"),
+             (prefix + b"issue-id", b"9"),
+             (prefix + b"project-id", b"3"),
+             (prefix + b"admin-id", b"5"),
+             (prefix + b"token-id", b"6"),
+             (prefix + b"digest", issue_relations_index_xml_fixture._digest(
+                 fixture.values()).encode("ascii")),
+             (b"cache-control", b"private, no-store"),
+             (b"content-length", b"0"),
+             (b"x-frame-options", b"SAMEORIGIN"),
+             (b"x-content-type-options", b"nosniff"),
+             (b"x-download-options", b"noopen"),
+             (b"x-permitted-cross-domain-policies", b"none"),
+             (b"x-xss-protection", b"1; mode=block"),
+             (b"referrer-policy", b"strict-origin-when-cross-origin")],
+            [b""],
+        )
+        return fixture, front, approval
+
+    async def test_issue_relations_index_xml_two_approvals_and_native_fallback(self):
+        fixture, front, approval = self.prepare_issue_relations_index_xml_owner()
+        headers = [(b"host", b"redmine.example.test"),
+                   (b"accept-encoding", b"identity"),
+                   (b"x-redmine-api-key", b"a" * 40)]
+        path = b"/issues/9/relations.xml"
+
+        self.backend.scripted_responses = [approval, approval]
+        output = await self.request(front=front, method="GET", path=path,
+                                    query=b"", chunks=[b""], headers=headers)
+        self.assertEqual(200, output[0]["status"])
+        self.assertEqual(fixture.render(), b"".join(
+            item.get("body", b"") for item in output[1:]))
+        self.assertEqual(2, len(self.backend.requests))
+        self.assertEqual(1, front.issue_relations_index_xml_owned_responses)
+        self.assertFalse(any(name.startswith(b"x-redmine-python-")
+                             for name, _ in output[0]["headers"]))
+
+        for response in (
+            (403, [(b"content-type", b"text/plain")], [b"denied"]),
+            (204, [(b"cache-control", b"private, no-store")], [b""]),
+        ):
+            with self.subTest(status=response[0]):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [approval, response]
+                output = await self.request(front=front, method="GET", path=path,
+                                            query=b"", chunks=[b""], headers=headers)
+                if response[0] == 403:
+                    self.assert_xml_native_reply(output, 403, b"denied", 2)
+                else:
+                    self.assert_xml_fail_closed(output, 2)
+
+        front._test_admitted = False
+        self.backend.requests.clear()
+        self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+        output = await self.request(front=front, method="GET", path=path,
+                                    query=b"", chunks=[b""], headers=headers)
+        self.assertEqual(b"<native/>", output[1]["body"])
+        self.assertEqual(1, len(self.backend.requests))
+        self.assertFalse(any(name.startswith(b"x-redmine-python-")
+                             for name, _ in self.backend.requests[0]["headers"]))
+
+    async def test_issue_relations_index_xml_request_gates_keep_native_rails(self):
+        _fixture, front, _approval = self.prepare_issue_relations_index_xml_owner()
+        good = [(b"host", b"redmine.example.test"),
+                (b"accept-encoding", b"identity"),
+                (b"x-redmine-api-key", b"a" * 40)]
+        cases = (
+            (b"/issues/09/relations.xml", b"", good),
+            (b"/issues/9/relations.xml", b"key=synthetic", good),
+            (b"/issues/9/relations.xml", b"", good + [(b"authorization", b"Basic synthetic")]),
+            (b"/issues/9/relations.xml", b"", good + [(b"cookie", b"synthetic=1")]),
+            (b"/issues/9/relations.xml", b"", good + [(b"x-redmine-switch-user", b"admin")]),
+            (b"/issues/9/relations.xml", b"", good + [(b"if-schedule-tag-match", b"x")]),
+            (b"/issues/9/relations.xml", b"", good + [(b"transfer-encoding", b"chunked")]),
+            (b"/issues/9/relations.xml", b"", good + [(b"content-length", b"00")]),
+            (b"/issues/9/relations.xml", b"", good + [(b"x-redmine-api-key", b"b" * 40)]),
+        )
+        for path, query, headers in cases:
+            with self.subTest(path=path, query=query):
+                self.backend.requests.clear()
+                self.backend.scripted_responses = [(200, [], [b"<native/>"])]
+                output = await self.request(front=front, method="GET", path=path,
+                                            query=query, chunks=[b""], headers=headers)
+                self.assertEqual(b"<native/>", output[1]["body"])
+                self.assertEqual(1, len(self.backend.requests))
+                self.assertFalse(any(name.startswith(b"x-redmine-python-")
+                                     for name, _ in self.backend.requests[0]["headers"]))
 
     def prepare_issue_relation_detail_xml_owner(self):
         fixture = issue_relation_detail_xml_fixture.IssueRelationDetailXmlRouteTest(

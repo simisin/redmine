@@ -9,8 +9,8 @@ require 'redmine/views/builders/xml'
 module Redmine
   module IssueRelationDetailXmlOwnerGuard
     SOURCE_SHA256 = Redmine::VersionDetailXmlOwnerGuard::SOURCE_SHA256.merge(
-      'lib/redmine/version_detail_xml_owner_guard.rb' => '90516e02b3b9ebb6ba96330b028ecf855e11ff6ec6640db0063039ba2db0e374',
-      'app/controllers/issue_relations_controller.rb' => '1884251413573cf6da161df822b5224a7a31fa3286cdbd9023117d92c8441cca',
+      'lib/redmine/version_detail_xml_owner_guard.rb' => '381a11eaf49731437c688acfe9b6492cb1f5dca6c0d51843d6bf040602e3d27b',
+      'app/controllers/issue_relations_controller.rb' => 'fec8b4d009ede3bed30575b3d839ecb8fd6f724f80653e6e760377fd3722c981',
       'app/models/issue.rb' => '50f3ba9711f1fe084bacefe8731837d07ce51adcd4cc31fd3ba474a98136eee8',
       'app/models/issue_relation.rb' => 'e7235f316241b3ff6b2e1793d33cc854386a92164dbc0ea6b2d5e83cac078e90',
       'app/views/issue_relations/show.api.rsb' => 'd02737b24dbe25ee2eb4ed9bac2d4dcfbe77edcb1e17f4acea40470a1158f37c', # gitleaks:allow -- public source SHA-256
@@ -18,6 +18,7 @@ module Redmine
     ).freeze
 
     EXPECTED_CALLBACKS = [
+      ["around", "track_python_issue_relations_index_xml_sql", [["AbstractController::Callbacks::ActionFilter", ["track_python_issue_relations_index_xml_sql"], "only", ["index"]]], []],
       ["around", "track_python_issue_relation_detail_xml_sql", [["AbstractController::Callbacks::ActionFilter", ["track_python_issue_relation_detail_xml_sql"], "only", ["show"]]], []],
       ["before", "guard_wiki_extensions_emoticon", [], []],
       ["around", "track_python_users_detail_sql", [], []],
