@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Standalone ASGI entry point for the plugin-free Redmine Python core."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import sqlite3
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired, read_catalog
+
+CATALOG = {
+    ("/enumerations/" if root in ENUMERATIONS else "/") + root + "." + extension: (root, extension)
+    for root in ITEM_NAMES for extension in ("json", "xml")
+}
+HEALTH = {"/up", "/up.html", "/up.json"}
+CACHE = b"max-age=0, private, must-revalidate"
+HTML_UP = b'<!DOCTYPE html><html><body style="background-color: green"></body></html>'
+CREDENTIAL_HEADERS = {
+    b"authorization", b"cookie", b"x-redmine-api-key", b"x-redmine-switch-user",
+    b"proxy-authorization",
+}
+
+
+class PythonCore:
+    """Serve native reads without a Rails application, private approvals or proxy requests."""
+
+    def __init__(self, database: Path, public_host: str):
+        if not database.is_absolute():
+            raise ValueError("A full database path is required")
+        if not public_host or not public_host.isascii() or any(
+            char.isspace() or char in "/?#@," for char in public_host
+        ):
+            raise ValueError("Invalid public host")
+        self.database = database
+        self.host = public_host.lower().encode("ascii")
+        self.readers = asyncio.Semaphore(8)
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            while True:
+                event = await receive()
+                if event["type"] == "lifespan.startup":
+                    await send({"type": "lifespan.startup.complete"})
+                elif event["type"] == "lifespan.shutdown":
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+        elif scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+        elif scope["type"] == "http":
+            await self._http(scope, receive, send)
+
+    async def _http(self, scope: dict, receive: Any, send: Any) -> None:
+        method = scope["method"]
+
+        async def respond(status: int, body: bytes = b"", extra: tuple = ()) -> None:
+            headers = list(extra)
+            if status != 304:
+                headers.append((b"content-length", str(len(body)).encode("ascii")))
+            if status >= 400:
+                headers.append((b"cache-control", b"no-store"))
+            await send({"type": "http.response.start", "status": status, "headers": headers})
+            await send({"type": "http.response.body", "body": b"" if method == "HEAD" else body})
+
+        headers = [(key.lower(), value) for key, value in scope["headers"]]
+        if [v.lower() for k, v in headers if k == b"host"] != [self.host]:
+            return await respond(400)
+        path = scope["path"]
+        if (scope.get("root_path") or path not in CATALOG and path not in HEALTH
+                or scope.get("raw_path", path.encode()) != path.encode()):
+            return await respond(404)
+        if method not in ("GET", "HEAD"):
+            return await respond(405, extra=((b"allow", b"GET, HEAD"),))
+        if scope.get("query_string") or any(
+            key == b"transfer-encoding" or key == b"content-length" and value != b"0"
+            for key, value in headers
+        ):
+            return await respond(400)
+        # An empty request may still arrive in multiple ASGI events.
+        try:
+            async with asyncio.timeout(5):
+                for _ in range(16):
+                    event = await receive()
+                    if event["type"] == "http.disconnect":
+                        return
+                    if event["type"] != "http.request" or event.get("body"):
+                        return await respond(400)
+                    if not event.get("more_body"):
+                        break
+                else:
+                    return await respond(400)
+        except TimeoutError:
+            return await respond(408)
+
+        if path in HEALTH:
+            wants_json = path == "/up.json" or (
+                path == "/up" and any(k == b"accept" and v == b"application/json" for k, v in headers)
+            )
+            if wants_json:
+                now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                body = json.dumps({"status": "up", "timestamp": now}, separators=(",", ":")).encode()
+                media = b"application/json"
+            else:
+                body, media = HTML_UP, b"text/html"
+        else:
+            if any(k in CREDENTIAL_HEADERS for k, _ in headers):
+                return await respond(403)
+            root, extension = CATALOG[path]
+            try:
+                if self.readers.locked():
+                    return await respond(503)
+                async with self.readers:
+                    body = await asyncio.to_thread(read_catalog, self.database, root, extension)
+            except LoginRequired:
+                return await respond(401, extra=((b"www-authenticate", b'Basic realm="Redmine API"'),))
+            except ApiDisabled:
+                return await respond(403)
+            except (OSError, sqlite3.Error, ValueError, RuntimeError, OverflowError):
+                return await respond(503)
+            media = b"application/" + extension.encode("ascii")
+
+        digest = hashlib.sha256(body).hexdigest()[:32].encode("ascii")
+        tag = b'"' + digest + b'"'
+        cache_headers = ((b"cache-control", CACHE), (b"etag", b"W/" + tag))
+        if any(
+            validator.strip() in (b"*", tag, b"W/" + tag)
+            for key, value in headers if key == b"if-none-match" for validator in value.split(b",")
+        ):
+            return await respond(304, extra=cache_headers)
+        await respond(200, body, cache_headers + (
+            (b"content-type", media + b"; charset=utf-8"),
+            (b"x-content-type-options", b"nosniff"),
+            (b"x-frame-options", b"SAMEORIGIN"),
+        ))
+
+
+def create_app() -> PythonCore:
+    """Configure the standalone service explicitly, independently of the Rails front."""
+    return PythonCore(
+        database=Path(os.environ["REDMINE_PYTHON_CORE_SQLITE_DB"]),
+        public_host=os.environ["REDMINE_PYTHON_CORE_PUBLIC_HOST"],
+    )
