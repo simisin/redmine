@@ -19,7 +19,7 @@ module Redmine
       'config/routes.rb' => '345f9869e4307b5766cd63e8c71b2b2c7f2c317ba04e9c81e557432478a85709',
       'lib/redmine/plugin_loader.rb' => '2985dd12a247836c7f33fe486441cf6716f0cf07c0d8f2c7d993ef2d25699ac2',
       'lib/redmine/plugin.rb' => '72445250fc4dd92761d783d815047755192a5c99f2602628caaed666d204fee4',
-      'lib/redmine/tracker_xml_owner_guard.rb' => 'aa4e434f38b5ddd605e97d34611150c4f0ec53c25a31f7dc49ea18c419c73169'
+      'lib/redmine/tracker_xml_owner_guard.rb' => 'ccb22f5f9695369cd8b1ff178d0b94e06dadb56f5081e77954440a43618bf664'
     }.freeze
     EXPECTED_CALLBACKS = [
       [:around, :track_python_role_detail_xml_sql],

@@ -180,6 +180,31 @@ class Redmine::ApiTest::PythonTrackerXmlRouteTest < Redmine::ApiTest::Base
     assert_not Redmine::TrackerXmlOwnerGuard.current?(controller)
   end
 
+  test 'tracker XML middleware profiles accept only their exact Rails environment' do
+    guard = Redmine::TrackerXmlOwnerGuard
+    test_names = guard::EXPECTED_MIDDLEWARE_NAMES
+    production_names = guard::EXPECTED_PRODUCTION_MIDDLEWARE_NAMES
+    assert_equal 25, test_names.length
+    assert_equal 22, production_names.length
+    assert_equal test_names - %w[
+      Propshaft::Server ActiveSupport::Cache::Strategy::LocalCache
+      ActionDispatch::ActionableExceptions
+    ], production_names
+    assert guard.middleware_profile_matches?('test', test_names)
+    assert guard.middleware_profile_matches?('production', production_names)
+    assert_not guard.middleware_profile_matches?('test', production_names)
+    assert_not guard.middleware_profile_matches?('production', test_names)
+    assert_not guard.middleware_profile_matches?('development', production_names)
+    assert_not guard.middleware_profile_matches?('', production_names)
+    assert_not guard.middleware_profile_matches?('production', production_names + ['Extra'])
+    assert_not guard.middleware_profile_matches?('production', production_names[0...-1])
+    assert_not guard.middleware_profile_matches?('production', production_names + [production_names.last])
+    reordered = production_names.dup
+    reordered[0], reordered[1] = reordered[1], reordered[0]
+    assert_not guard.middleware_profile_matches?('production', reordered)
+    assert_not guard.middleware_profile_matches?('production', production_names.join(','))
+  end
+
   test 'changed Rack ContentLength source rejects the owner guard' do
     source = File.join(Gem.loaded_specs.fetch('rack').full_gem_path, 'lib/rack/content_length.rb')
     assert_guard_rejects_changed_source(source)

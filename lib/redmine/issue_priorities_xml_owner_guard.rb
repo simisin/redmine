@@ -14,7 +14,7 @@ module Redmine
       'config/initializers/inflections.rb' => 'a7355bed3b2b87186405c433cd1aa0c78b0d2746c570193bf65e2a0acf389366',
       'app/views/enumerations/index.api.rsb' => 'd4070c8a3a4ea9702e73a12dc991a4c8a7aac96278b33265134031d1fbdc24ba',
       'lib/redmine/views/builders/xml.rb' => 'a8d09c813a45635fe6730f96f2884107ba14a1c10d07beee4baae70368463273',
-      'lib/redmine/role_detail_xml_owner_guard.rb' => 'a2ad9332d13ca4272674093f80e49698f7a5ef9f8f8cff94fb97d576833c23e2'
+      'lib/redmine/role_detail_xml_owner_guard.rb' => '641118557eaff48bd144deba3e55444ff6d23cc5b88908396a3da92821528f7c'
     }.freeze
     INFLECTOR_SHA256 = {
       'lib/active_support/core_ext/string/inflections.rb' => 'a268ec6e21c007b775f1cc9c9a28d219e3ea3987e84963c791038b9bbe3dd283',

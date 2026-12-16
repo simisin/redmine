@@ -9,7 +9,7 @@ require 'redmine/views/builders/xml'
 module Redmine
   module IssueRelationsIndexXmlOwnerGuard
     SOURCE_SHA256 = Redmine::IssueRelationDetailXmlOwnerGuard::SOURCE_SHA256.merge(
-      'lib/redmine/issue_relation_detail_xml_owner_guard.rb' => 'f1daa8c5187c2ad558d4349f45e2db019f9ade98a3e9413bd825a9e25032ceb4',
+      'lib/redmine/issue_relation_detail_xml_owner_guard.rb' => '39f82079d4591171a4dc84dae82fd455f184cf24ac4e5f3a46a0d32c2666091c',
       'app/views/issue_relations/index.api.rsb' => '8a2c0924bbf34e51f2fad323f625d2fffd16e0c740c56c4aa82aa6ba308de308', # gitleaks:allow -- public source SHA-256
       'tools/python_issue_relations_index_xml_route.py' => 'e241ad3788625ffc9219143d6a4882a09876ef32445376a955d8347b8c7fce2e'
     ).freeze

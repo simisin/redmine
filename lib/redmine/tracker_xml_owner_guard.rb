@@ -47,6 +47,16 @@ module Redmine
       ActionDispatch::ContentSecurityPolicy::Middleware Rack::Head Rack::ConditionalGet
       Rack::ETag Rack::TempfileReaper
     ].freeze
+    EXPECTED_PRODUCTION_MIDDLEWARE_NAMES = %w[
+      Redmine::GitHost::BodyGate Redmine::GitHost::TrustedIngress Rack::ContentLength
+      Rack::Sendfile ActionDispatch::Static ActionDispatch::Executor
+      Rack::Runtime Rack::MethodOverride ActionDispatch::RequestId
+      ActionDispatch::RemoteIp Rails::Rack::Logger ActionDispatch::ShowExceptions
+      ActionDispatch::DebugExceptions ActionDispatch::Callbacks ActionDispatch::Cookies
+      ActionDispatch::Session::CookieStore ActionDispatch::Flash
+      ActionDispatch::ContentSecurityPolicy::Middleware Rack::Head Rack::ConditionalGet
+      Rack::ETag Rack::TempfileReaper
+    ].freeze
     EXPECTED_RESPONSE_MIDDLEWARE = [
       ['Rack::ContentLength', [], true],
       ['Rack::Head', [], true],
@@ -80,6 +90,15 @@ module Redmine
       [:before, :require_admin],
       [:before, :require_admin_or_api_request]
     ].freeze
+
+    def self.middleware_profile_matches?(environment, names)
+      expected = case environment
+                 when 'test' then EXPECTED_MIDDLEWARE_NAMES
+                 when 'production' then EXPECTED_PRODUCTION_MIDDLEWARE_NAMES
+                 else return false
+                 end
+      names.instance_of?(Array) && names == expected
+    end
 
     def self.current?(controller)
       controller_file = Rails.root.join('app/controllers/trackers_controller.rb').to_s
@@ -153,8 +172,14 @@ module Redmine
       end
 
       middleware_stack = Rails.application.middleware.to_a
-      return false unless middleware_stack.map {|middleware| middleware.klass.name} ==
-                          EXPECTED_MIDDLEWARE_NAMES
+      profile_method = method(:middleware_profile_matches?)
+      return false unless profile_method.owner == singleton_class &&
+                          profile_method.source_location&.first ==
+                            Rails.root.join('lib/redmine/tracker_xml_owner_guard.rb').to_s &&
+                          middleware_profile_matches?(
+                            Rails.env.to_s,
+                            middleware_stack.map {|middleware| middleware.klass.name}
+                          )
 
       transformers = middleware_stack.filter_map do |middleware|
         name = middleware.klass.name
