@@ -15,6 +15,8 @@ The final architecture has a Python ASGI application as the public core. A priva
 - `/enumerations/issue_priorities`
 - `/enumerations/document_categories`
 - `/enumerations/time_entry_activities`
+- `/projects`
+- `/projects/{id-or-identifier}`
 
 Use a plugin-free Redmine SQLite database under the application account. Start with a disposable copy in a private directory. The application requires both `rest_api_enabled=1` and `login_required=0` as explicit rows in `settings` and a single anonymous principal. Preserve the database and its WAL sidecars as a consistent set when using WAL mode. A private local example using Python 3.11 or newer follows.
 
@@ -35,7 +37,11 @@ wait "$core_pid"
 
 `/up`, `/up.html` and `/up.json` report the Python process state. Verify a catalog request separately to check database availability. The catalog reads policy and rows in the same read-only transaction and checks policy again on each conditional request. It includes shared inactive entries, visible enumeration custom fields, tracker field selections and linked default statuses. The current limits are 256 rows, 2,048 custom values, 4 KiB per text value and 1 MiB per encoded document.
 
-The standalone app rejects credentials, cookies, queries, writes and unsupported input. A disabled or unspecified API policy returns 403. Required login returns 401 when the API is enabled. Unexpected plugin entries, plugin migration records, plugin settings or unavailable data prevent catalog reads. Keep the Rails application for authenticated, customized or plugin-backed installations. No automatic traffic switch occurs. The default front's route ledger still tracks Rails ownership.
+The project index defaults to active public projects in tree order. For example, `/projects.json?status=1%7C5&limit=10&page=2` returns the second page of active and closed projects. Use `status=5` for closed projects. Redmine treats `status=*` as a literal and returns an empty list. The default page size is 25 and the maximum is 100. An explicit `offset` takes precedence over `page`. Use `nometa=1` or the `X-Redmine-Nometa` header to omit pagination metadata. The `sort` parameter accepts up to three comma-separated fields with optional `:asc` or `:desc` suffixes. Supported fields are `name`, `status`, `short_description`, `homepage`, `identifier`, `is_public`, `created_on` and `updated_on`.
+
+Both project routes accept a comma-separated `include` list of `trackers`, `issue_categories`, `time_entry_activities`, `enabled_modules` and `issue_custom_fields`. Python resolves the anonymous group's roles, visible project fields and enabled modules for each project in the same snapshot. Detail responses include the default assignee and version when configured. A default version must belong to a visible project and be shared with the requested project if owned elsewhere. Unsupported tracker permission settings or unresolved default versions return 503. Timestamps without a time zone are interpreted as UTC.
+
+The standalone app rejects credentials, cookies, writes and unsupported input. Only the project routes accept query parameters. Unsupported filters and duplicate parameters return 400. A disabled or unspecified API policy returns 403. Required login returns 401 when the API is enabled. Unexpected plugin entries, plugin migration records, plugin settings or unavailable data prevent database reads. Keep the Rails application for authenticated, customized or plugin-backed installations. No automatic traffic switch occurs. The default front's route ledger still tracks Rails ownership.
 
 Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI interface and real Uvicorn socket. With a disposable SQLite Rails test database, run `bundle exec rails test test/integration/api_test/python_core_test.rb` to compare response bytes, content types, cache policy and ETags against Redmine.
 

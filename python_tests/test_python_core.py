@@ -56,6 +56,33 @@ INSERT INTO custom_values VALUES
     (1,'Enumeration',1,10,'1'),(2,'Enumeration',1,11,'Hidden value'),
     (3,'Enumeration',1,12,'alpha'),(4,'Enumeration',1,12,' '),(5,'Enumeration',1,12,'beta'),
     (6,'Issue',1,10,'Unrelated');
+INSERT INTO users VALUES(13,'GroupAnonymous',1,0);
+CREATE TABLE roles(id INTEGER PRIMARY KEY,builtin INTEGER,permissions TEXT,settings TEXT);
+INSERT INTO roles VALUES(5,2,'---\n- :view_issues\n- :view_time_entries\n',NULL),(8,0,'--- []',NULL);
+CREATE TABLE members(id INTEGER PRIMARY KEY,user_id INTEGER,project_id INTEGER);
+CREATE TABLE member_roles(member_id INTEGER,role_id INTEGER);
+CREATE TABLE projects(
+    id INTEGER PRIMARY KEY,identifier TEXT,name TEXT,is_public INTEGER,status INTEGER,
+    parent_id INTEGER,lft INTEGER,inherit_members INTEGER DEFAULT 0,homepage TEXT,description TEXT,
+    default_version_id INTEGER,default_assigned_to_id INTEGER,
+    created_on TEXT DEFAULT '2023-01-01 10:11:12.111',updated_on TEXT DEFAULT '2025-12-31 23:59:59'
+);
+INSERT INTO projects(id,identifier,name,is_public,status,parent_id,lft) VALUES
+    (1,'cookbook','Cookbook',1,1,NULL,1),(2,'private','Internal',0,1,NULL,7),
+    (3,'docs','Public docs',1,1,2,8),(4,'closed','Closed',1,5,NULL,10),
+    (5,'archive','Archive',1,9,NULL,12),(6,'nested','Child',1,1,1,2);
+CREATE TABLE custom_fields_roles(custom_field_id INTEGER,role_id INTEGER);
+INSERT INTO custom_fields VALUES(14,1,'ProjectCustomField','Role field',0,0);
+INSERT INTO custom_fields_roles VALUES(14,8);
+INSERT INTO custom_values VALUES(7,'Project',1,14,'For group only');
+CREATE TABLE enabled_modules(id INTEGER PRIMARY KEY,project_id INTEGER,name TEXT);
+INSERT INTO enabled_modules VALUES(1,1,'issue_tracking'),(2,1,'time_tracking');
+CREATE TABLE projects_trackers(project_id INTEGER,tracker_id INTEGER);
+INSERT INTO projects_trackers VALUES(1,1);
+CREATE TABLE issue_categories(id INTEGER PRIMARY KEY,project_id INTEGER,name TEXT);
+INSERT INTO issue_categories VALUES(1,1,'Feature'),(2,2,'Unrelated');
+ALTER TABLE enumerations ADD COLUMN parent_id INTEGER;
+UPDATE enumerations SET project_id=1, parent_id=1 WHERE id=2;
 """
 
 
@@ -149,7 +176,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("etag", response.headers)
 
     async def test_requests_outside_the_native_api(self):
-        for path, code in [("/projects.json", 404), ("/trackers.json?limit=1", 400)]:
+        for path, code in [("/unhandled.json", 404), ("/trackers.json?limit=1", 400)]:
             self.assertEqual(code, (await self.client.get(path)).status_code)
         self.assertEqual(405, (await self.client.post("/trackers.json")).status_code)
         self.assertEqual(400, (await self.client.get("/up", headers={"host": "other.example"})).status_code)
@@ -196,7 +223,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             async with httpx.AsyncClient(
                 transport=httpx.AsyncHTTPTransport(uds=str(socket)), base_url="http://redmine.example"
             ) as client:
-                for path in ("/up", "/up.json", *CATALOG):
+                for path in ("/up", "/up.json", *CATALOG, "/projects.json?limit=1",
+                             "/projects.xml", "/projects/cookbook.json", "/projects/1.xml"):
                     response = await client.get(path)
                     self.assertEqual(200, response.status_code, path)
                     self.assertTrue(response.content)
@@ -206,6 +234,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 with self.db:
                     self.db.execute("UPDATE settings SET value='1' WHERE name='login_required'")
                 self.assertEqual(401, (await client.get("/trackers.json")).status_code)
+                self.assertEqual(401, (await client.get("/projects.json")).status_code)
         finally:
             if process.returncode is None:
                 process.terminate()
@@ -219,6 +248,90 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         responses = await asyncio.gather(*(self.client.get("/trackers.json") for _ in range(6)))
         self.assertEqual([200] * 6, [r.status_code for r in responses])
         self.assertEqual(1, len({r.content for r in responses}))
+
+    async def test_project_tree_visibility_pagination_and_formats(self):
+        data = (await self.client.get("/projects.json")).json()
+        self.assertEqual([1, 6, 3], [p["id"] for p in data["projects"]])
+        self.assertEqual(3, data["total_count"])
+        self.assertEqual(25, data["limit"])
+        self.assertEqual({"name": "Cookbook", "id": 1}, data["projects"][1]["parent"])
+        self.assertNotIn("parent", data["projects"][2])
+        self.assertEqual("2023-01-01T10:11:12Z", data["projects"][0]["created_on"])
+        page = (await self.client.get("/projects.json?limit=1&page=2")).json()
+        self.assertEqual(1, page["offset"])
+        self.assertEqual([data["projects"][1]], page["projects"])
+        page = (await self.client.get("/projects.json?offset=2&page=1&limit=500")).json()
+        self.assertEqual(100, page["limit"])
+        self.assertEqual([data["projects"][2]], page["projects"])
+        response = await self.client.get("/projects.xml?status=1%7C5", headers={"X-Redmine-Nometa": "1"})
+        root = ElementTree.fromstring(response.content)
+        self.assertEqual({"type": "array"}, root.attrib)
+        self.assertEqual(["1", "6", "3", "4"], [p.findtext("id") for p in root])
+        self.assertEqual([], (await self.client.get("/projects.json?status=*")).json()["projects"])
+        for key, expected in (("private", 401), ("archive", 403), ("closed", 200), ("other", 404)):
+            self.assertEqual(expected, (await self.client.get(f"/projects/{key}.json")).status_code)
+
+    async def test_project_permissions_and_custom_values_are_per_project(self):
+        url = "/projects/1.json?include=trackers,issue_categories,time_entry_activities,enabled_modules"
+        project = (await self.client.get(url)).json()["project"]
+        self.assertEqual([{"id": 1, "name": "Bug"}], project["trackers"])
+        self.assertEqual([{"id": 1, "name": "Feature"}], project["issue_categories"])
+        self.assertEqual([{"id": 2, "name": "Project override"}], project["time_entry_activities"])
+        self.assertNotIn("custom_fields", project)
+        with self.db:
+            self.db.execute("INSERT INTO members VALUES(1,13,1)")
+            self.db.execute("INSERT INTO member_roles VALUES(1,8)")
+        changed = (await self.client.get(url)).json()["project"]
+        for key in ("trackers", "issue_categories", "time_entry_activities"):
+            self.assertNotIn(key, changed)
+        self.assertEqual(project["enabled_modules"], changed["enabled_modules"])
+        self.assertEqual("For group only", changed["custom_fields"][0]["value"])
+        self.assertNotIn("custom_fields", (await self.client.get("/projects/3.json")).json()["project"])
+
+    async def test_default_version_respects_project_visibility_and_sharing(self):
+        self.db.executescript("""
+            ALTER TABLE projects ADD COLUMN rgt INTEGER;
+            UPDATE projects SET rgt = CASE WHEN id=1 THEN 6 ELSE lft+1 END;
+            CREATE TABLE versions(id INTEGER PRIMARY KEY, project_id INTEGER, sharing TEXT, name TEXT);
+            INSERT INTO versions VALUES(9,1,'none','Next');
+            UPDATE projects SET default_version_id=9 WHERE id=6;
+        """)
+        url = "/projects/nested.json"
+        for owner, sharing, status in (
+            (6, "none", 200), (1, "none", 503), (1, "descendants", 200), (1, "tree", 200),
+            (1, "hierarchy", 200), (4, "tree", 503), (4, "system", 200),
+            (2, "system", 503), (5, "system", 503),
+        ):
+            with self.subTest(owner=owner, sharing=sharing):
+                with self.db:
+                    self.db.execute("UPDATE versions SET project_id=?, sharing=?", (owner, sharing))
+                result = await self.client.get(url)
+                self.assertEqual(status, result.status_code)
+                if status == 200:
+                    self.assertEqual({"id": 9, "name": "Next"}, result.json()["project"]["default_version"])
+                else:
+                    self.assertEqual(b"", result.content)
+                    self.assertNotIn("etag", result.headers)
+
+    async def test_project_changes_precede_revalidation(self):
+        original = await self.client.get("/projects/cookbook.json")
+        self.assertEqual(original.content, (await self.client.get("/projects/1.json")).content)
+        headers = {"If-None-Match": original.headers["etag"]}
+        self.assertEqual(304, (await self.client.get("/projects/1.json", headers=headers)).status_code)
+        with self.db:
+            self.db.execute("UPDATE projects SET is_public=0 WHERE id=1")
+        rejected = await self.client.get("/projects/1.json", headers=headers)
+        self.assertEqual(401, rejected.status_code)
+        self.assertNotIn("etag", rejected.headers)
+        self.assertEqual(b"", rejected.content)
+        self.assertNotIn("Cookbook", (await self.client.get("/projects.json")).text)
+
+    async def test_unsupported_project_queries_are_not_silently_ignored(self):
+        for query in ("query_id=4", "page=a", "limit=2&limit=1", "include=users", "sort=unknown",
+                      "sort=name:other", "status=9", "limit=99999999999999999999999"):
+            result = await self.client.get("/projects.json?" + query)
+            self.assertEqual(400, result.status_code, query)
+            self.assertEqual(b"", result.content)
 
     async def test_encoded_size_limit_never_returns_a_partial_document(self):
         for path in ("/issue_statuses.json", "/issue_statuses.xml"):

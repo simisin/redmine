@@ -56,6 +56,63 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     [field, hidden].compact.each(&:destroy!)
   end
 
+  test 'native projects match Rails tree order, pagination, identifiers and includes' do
+    paths = %w[
+      /projects.json /projects.xml /projects/1.json /projects/ecookbook.xml
+      /projects/3.json /projects/subproject1.xml /projects/project6.json /projects/6.xml
+      /projects.json?limit=2&page=2 /projects.xml?offset=2&limit=1
+      /projects.json?nometa=1&sort=name:desc /projects.xml?nometa=1&limit=1000
+      /projects.xml?offset=999 /projects.json?offset=-1&limit=0
+    ]
+    includes = 'trackers,issue_categories,time_entry_activities,enabled_modules,issue_custom_fields'
+    %w[/projects.json /projects.xml /projects/1.xml /projects/ecookbook.json].each do |path|
+      paths << "#{path}?include=#{includes}"
+    end
+    assert_catalog_parity(paths)
+  end
+
+  test 'project status, defaults and anonymous permissions match Rails' do
+    project = Project.find(1)
+    original = project.attributes.slice('status', 'default_version_id', 'default_assigned_to_id')
+    project.update_columns(:status => 5, :default_version_id => project.versions.first.id,
+                           :default_assigned_to_id => User.find(2).id)
+    paths = %w[
+      /projects.json /projects.xml?status=5 /projects.json?status=* /projects/1.json /projects/ecookbook.xml
+      /projects.xml?status=1%7C5 /projects.json?status=!1 /projects.json?status=%3D5
+    ]
+    assert_catalog_parity(paths)
+    project.update_columns(:status => 9)
+    %w[/projects/1.json /projects/onlinestore.xml /projects/999999.json].each do |path|
+      get path
+      assert_equal response.status, native_responses([path]).first['status'], path
+    end
+  ensure
+    project.update_columns(original) if original
+  end
+
+  test 'project fields and includes respect role grants' do
+    project = Project.find(1)
+    field = ProjectCustomField.find(3)
+    original_visible = field.visible
+    field.update_column(:visible, false)
+    role = Role.generate!(:permissions => [])
+    field.roles << role
+    member = Member.create!(:project => project, :principal => Group.anonymous, :roles => [role])
+    paths = %w[/projects/1.json?include=trackers,issue_categories,time_entry_activities,enabled_modules
+               /projects/1.xml?include=issue_custom_fields /projects/subproject1.json]
+    assert_catalog_parity(paths)
+    get paths.first
+    entry = response.parsed_body.fetch('project')
+    assert_not entry.key?('trackers')
+    assert_not entry.key?('time_entry_activities')
+    assert_equal 'Stable', entry.fetch('custom_fields').first.fetch('value')
+  ensure
+    member&.destroy!
+    field.roles.delete(role) if field && role
+    field.update_column(:visible, original_visible) if field
+    role&.destroy!
+  end
+
   test 'anonymous catalog access follows the current login requirement' do
     Setting.login_required = '1'
     get '/trackers.json'
@@ -95,13 +152,15 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       async def run():
           app = PythonCore(Path(sys.argv[2]), "www.example.com")
           output = []
-          for path in sys.argv[3:]:
+          for target in sys.argv[3:]:
+              path, _, query = target.partition("?")
               messages = []
               async def receive():
                   return {"type": "http.request"}
               async def send(event):
                   messages.append(event)
               await app({"type": "http", "path": path, "raw_path": path.encode(),
+                         "query_string": query.encode(),
                          "method": "GET", "headers": [(b"host", b"www.example.com")]}, receive, send)
               start, response = messages
               output.append(dict(status=start["status"], body=response["body"].decode(),
