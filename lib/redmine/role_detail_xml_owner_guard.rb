@@ -10,7 +10,7 @@ module Redmine
     CONTROLLER_SHA256 = 'a28590284596ee7a17be656877e031f6aab71c4f821da2c074e7e792acfe5418'
     SOURCE_SHA256 = {
       'app/views/roles/show.api.rsb' => '7677bb038ae30e74084c28d22f32b4ee1a269af4d4ae9e5d29fd2963485c6519', # gitleaks:allow -- public source SHA-256
-      'lib/redmine/roles_xml_owner_guard.rb' => 'deefb8abb9788fdf292ae5093531db0160fa127215cf4b7f52cd1a306edba927'
+      'lib/redmine/roles_xml_owner_guard.rb' => 'f75012443c2bb49f909e224d770babe1a3c5a8a57fa65bfb47cf160298ae5aa0'
     }.freeze
     GEM_SOURCE_SHA256 = {
       'lib/action_controller/metal/head.rb' => 'e9e816eb46a110fa1e2fc4a94d669c64389b6290d55b9b824a2d028d37f2f361',
