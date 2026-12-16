@@ -20,11 +20,13 @@
 require 'digest'
 require 'ipaddr'
 require 'redmine/issue_relation_detail_xml_owner_guard'
+require 'redmine/issue_relations_index_xml_owner_guard'
 
 class IssueRelationsController < ApplicationController
   helper :issues
 
   prepend_around_action :track_python_issue_relation_detail_xml_sql, :only => :show
+  prepend_around_action :track_python_issue_relations_index_xml_sql, :only => :index
 
   before_action :find_issue, :authorize, :only => [:index, :create]
   before_action :find_relation, :only => [:show, :destroy]
@@ -35,6 +37,7 @@ class IssueRelationsController < ApplicationController
     return if api_request? && python_issue_relations_preflight?
 
     @relations = @issue.relations.select {|r| r.other_issue(@issue)&.visible?}
+    return if request.format.xml? && python_issue_relations_index_xml_preflight?
 
     respond_to do |format|
       format.html {head :ok}
@@ -108,6 +111,202 @@ class IssueRelationsController < ApplicationController
   end
 
   private
+
+  def python_issue_relations_index_xml_candidate_request?
+    action_name == 'index' && request.get? && request.format.xml? &&
+      request.path.match?(/\A\/issues\/[1-9][0-9]{0,18}\/relations\.xml\z/) &&
+      !request.headers['X-Redmine-Python-Issue-Relations-Index-Xml-Preflight'].nil?
+  end
+
+  def track_python_issue_relations_index_xml_sql
+    return yield unless python_issue_relations_index_xml_candidate_request?
+
+    @python_issue_relations_index_xml_sql_wrote = false
+    @python_issue_relations_index_xml_session_before = request.session.to_hash.deep_dup
+    request_thread = Thread.current
+    subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+      next unless Thread.current == request_thread
+
+      sql = payload[:sql].to_s.lstrip
+      readonly_select = /\ASELECT\b/i.match?(sql) && !/;|--|\/\*|\*\//.match?(sql)
+      @python_issue_relations_index_xml_sql_wrote = true unless readonly_select
+    end
+    begin
+      yield
+      if @python_issue_relations_index_xml_approved &&
+         (@python_issue_relations_index_xml_sql_wrote ||
+          request.session.to_hash != @python_issue_relations_index_xml_session_before)
+        response.headers.keys.grep(/\AX-Redmine-Python-Issue-Relations-Index-Xml-/i).each do |name|
+          response.headers.delete(name)
+        end
+      end
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+  end
+
+  def python_issue_relations_index_xml_digest(values)
+    encoded = "redmine.issue.relations.index.xml.approval.v1\0".b
+    encoded << [values.length].pack('n')
+    values.each do |value|
+      kind, raw = case value
+                  when nil then ['N', ''.b]
+                  when Integer
+                    return nil unless value.between?(-(2**63 - 1), 2**63 - 1)
+
+                    ['I', value.to_s.b]
+                  when String then ['S', value.encode(Encoding::UTF_8).b]
+                  else return nil
+                  end
+      encoded << kind << [raw.bytesize].pack('N') << raw
+    end
+    Digest::SHA256.hexdigest(encoded)
+  end
+
+  def python_issue_relations_index_xml_preflight?
+    token = ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATIONS_INDEX_XML_OWNER_TOKEN']
+    marker = request.headers['X-Redmine-Python-Issue-Relations-Index-Xml-Preflight']
+    return false unless ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATIONS_INDEX_XML_OWNER'] == '1' &&
+                        token&.match?(/\A[A-Za-z0-9_-]{32,128}\z/) && marker.is_a?(String) &&
+                        ActiveSupport::SecurityUtils.secure_compare(token, marker)
+    return false unless request.get? && request.format.xml? && request.query_string.empty? &&
+                        [nil, '0'].include?(request.env['CONTENT_LENGTH']) &&
+                        request.headers['Accept-Encoding'] == 'identity' &&
+                        request.env.keys.grep(/\AHTTP_X_REDMINE_PYTHON_/).sort == %w[
+                          HTTP_X_REDMINE_PYTHON_ISSUE_RELATIONS_INDEX_XML_PREFLIGHT
+                        ]
+    return false if request.env.keys.any? {|name| name.start_with?('HTTP_IF_')} ||
+                    %w[HTTP_TRANSFER_ENCODING HTTP_EXPECT HTTP_CONTENT_ENCODING].any? do |name|
+                      request.env.key?(name)
+                    end
+
+    issue_id = params[:issue_id]
+    return false unless issue_id.is_a?(String) && issue_id.match?(/\A[1-9][0-9]{0,18}\z/) &&
+                        @issue.instance_of?(Issue) && @issue.id.to_s == issue_id &&
+                        @project.instance_of?(Project) &&
+                        request.path == "/issues/#{issue_id}/relations.xml"
+
+    forbidden = %w[Authorization Proxy-Authorization Cookie X-Redmine-Switch-User
+                   X-Auth-Request-User X-Remote-User Remote-User API-Key X-API-Key
+                   X-Auth-Token X-Access-Token Forwarded X-Real-IP X-Original-URL
+                   X-Rewrite-URL X-Redmine-Nometa Range]
+    return false if forbidden.any? {|name| request.env.key?("HTTP_#{name.upcase.tr('-', '_')}")}
+    return false unless request.env.keys.grep(/\AHTTP_X_FORWARDED_/).sort == %w[
+      HTTP_X_FORWARDED_FOR HTTP_X_FORWARDED_HOST HTTP_X_FORWARDED_PORT HTTP_X_FORWARDED_PROTO
+    ]
+
+    api_key = request.headers['X-Redmine-API-Key']
+    return false unless api_key.is_a?(String) && api_key.match?(/\A[0-9a-f]{40}\z/) &&
+                        request.env['HTTP_X_REDMINE_API_KEY'] == api_key
+
+    user = User.current
+    api_token = Token.find_token('api', api_key)
+    return false unless user.instance_of?(User) && user.persisted? && user.active? &&
+                        user.admin? && user.oauth_scope.nil? && api_token&.user == user &&
+                        api_token.updated_on && api_token.updated_on > 55.seconds.ago
+
+    project = @project
+    return false unless @issue.project_id == project.id && !@issue.is_private? &&
+                        project.active? && project.is_public? && project.parent_id.nil? &&
+                        project.module_enabled?(:issue_tracking) &&
+                        user.allowed_to?(:view_issues, project) && Setting.rest_api_enabled?
+    return false unless ActiveRecord::Base.connection.adapter_name.match?(/sqlite/i) &&
+                        ENV['TZ'] == 'UTC' && Time.now.utc_offset.zero? &&
+                        Rails.application.config.session_store == ActionDispatch::Session::CookieStore &&
+                        Redmine::IssueRelationsIndexXmlOwnerGuard.current?(self)
+    return false unless @python_issue_relations_index_xml_sql_wrote == false &&
+                        request.session.to_hash == @python_issue_relations_index_xml_session_before
+
+    host = ENV['REDMINE_PYTHON_FRONT_ISSUE_RELATIONS_INDEX_XML_PUBLIC_HOST'].to_s
+    return false unless host.match?(/\A[a-z0-9.-]+(?::[0-9]{1,5})?\z/i) &&
+                        request.get_header('HTTP_HOST') == host &&
+                        request.get_header('HTTP_X_FORWARDED_HOST') == host &&
+                        request.get_header('HTTP_X_FORWARDED_PROTO') == 'https' &&
+                        request.get_header('HTTP_X_FORWARDED_PORT') ==
+                          (host.split(':', 2)[1] || '443') && request.base_url == "https://#{host}"
+
+    peer = request.get_header('HTTP_X_FORWARDED_FOR').to_s
+    return false unless peer.bytesize.between?(3, 45) && !peer.match?(/[\s,]/) &&
+                        IPAddr.new(peer).to_s == peer
+
+    if (body = request.body)
+      return false unless body.respond_to?(:pos) && body.respond_to?(:seek)
+
+      position = body.pos
+      begin
+        body.rewind
+        return false unless body.read(1).to_s.empty?
+      ensure
+        body.seek(position)
+      end
+    end
+
+    raw_relations = @issue.relations.to_a
+    return false unless @relations.instance_of?(Array) &&
+                        raw_relations.length == @relations.length &&
+                        raw_relations.length <= 256 &&
+                        raw_relations.map(&:id) == @relations.map(&:id)
+
+    ids = [@issue.id, project.id, user.id, api_token.id]
+    return false unless ids.all? {|id| id.instance_of?(Integer) && id.between?(1, 2**63 - 1)}
+
+    module_rows = EnabledModule.unscoped.where(:project_id => project.id,
+                                               :name => 'issue_tracking').limit(2).pluck(:id, :name)
+    return false unless module_rows.length == 1 &&
+                        module_rows.first[0].instance_of?(Integer) &&
+                        module_rows.first[0].between?(1, 2**63 - 1) &&
+                        module_rows.first[1] == 'issue_tracking'
+
+    rest = Setting.unscoped.where(:name => 'rest_api_enabled').limit(2).pluck(:value)
+    return false unless rest == ['1']
+
+    values = ['redmine.issue.relations.index.xml.approval.v1', @issue.id,
+              project.id, user.id, api_token.id, api_token.updated_on.utc.iso8601(6),
+              rest.first, user.type, user.status, user.admin? ? 1 : 0,
+              project.status, project.is_public? ? 1 : 0, project.parent_id,
+              module_rows.first[0], module_rows.first[1],
+              @issue.project_id, @issue.is_private? ? 1 : 0, raw_relations.length]
+    raw_relations.each do |relation|
+      return false unless relation.instance_of?(IssueRelation) &&
+                          relation.id.instance_of?(Integer) && relation.id.between?(1, 2**63 - 1) &&
+                          IssueRelation::TYPES.key?(relation.relation_type) &&
+                          (relation.delay.nil? ||
+                           (relation.delay.instance_of?(Integer) &&
+                            relation.delay.between?(-(2**63 - 1), 2**63 - 1)))
+
+      source, target = relation.issue_from, relation.issue_to
+      return false unless source.instance_of?(Issue) && target.instance_of?(Issue) &&
+                          source.id != target.id &&
+                          [source.id, target.id].include?(@issue.id) &&
+                          source.project_id == project.id && target.project_id == project.id &&
+                          !source.is_private? && !target.is_private? &&
+                          relation.other_issue(@issue)&.visible?(user)
+
+      values.push(relation.id, source.id, target.id,
+                  relation.relation_type, relation.delay,
+                  source.project_id, source.is_private? ? 1 : 0,
+                  target.project_id, target.is_private? ? 1 : 0)
+    end
+    return false unless @python_issue_relations_index_xml_sql_wrote == false &&
+                        request.session.to_hash == @python_issue_relations_index_xml_session_before
+
+    digest = python_issue_relations_index_xml_digest(values)
+    return false unless digest
+
+    head :no_content,
+         'Cache-Control' => 'private, no-store',
+         'X-Redmine-Python-Issue-Relations-Index-Xml-Preflight' => 'approved',
+         'X-Redmine-Python-Issue-Relations-Index-Xml-Issue-ID' => @issue.id.to_s,
+         'X-Redmine-Python-Issue-Relations-Index-Xml-Project-ID' => project.id.to_s,
+         'X-Redmine-Python-Issue-Relations-Index-Xml-Admin-ID' => user.id.to_s,
+         'X-Redmine-Python-Issue-Relations-Index-Xml-Token-ID' => api_token.id.to_s,
+         'X-Redmine-Python-Issue-Relations-Index-Xml-Digest' => digest
+    @python_issue_relations_index_xml_approved = true
+    true
+  rescue ArgumentError, EncodingError, TypeError, IOError, SystemCallError,
+         ActiveRecord::ActiveRecordError
+    false
+  end
 
   def python_issue_relation_detail_xml_candidate_request?
     action_name == 'show' && request.get? && request.format.xml? &&
