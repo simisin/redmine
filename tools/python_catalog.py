@@ -1,0 +1,255 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Read and encode Redmine's public issue metadata from a single SQLite snapshot."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from collections.abc import Iterable, Iterator
+from contextlib import closing
+from pathlib import Path
+
+from python_project_route import _sqlite_file
+from python_tracker_xml_route import _escape_attribute, _escape_text, _text
+from python_trackers_route import _core_fields, _id
+
+MAX_ROWS = 256
+MAX_VALUES = 2048
+MAX_BODY = 1024 * 1024
+READ_SECONDS = 0.5
+ENUMERATIONS = {
+    "issue_priorities": "IssuePriority",
+    "document_categories": "DocumentCategory",
+    "time_entry_activities": "TimeEntryActivity",
+}
+ITEM_NAMES = {
+    "issue_statuses": "issue_status",
+    "trackers": "tracker",
+    "issue_priorities": "issue_priority",
+    "document_categories": "document_category",
+    "time_entry_activities": "time_entry_activity",
+}
+PLUGIN_DIR = Path(__file__).resolve().parents[1] / "plugins"
+
+
+class LoginRequired(Exception):
+    """The installation requires user authentication."""
+
+
+class ApiDisabled(Exception):
+    """The operator has not enabled public API access."""
+
+
+def _public_access(db: sqlite3.Connection) -> None:
+    if db.execute("SELECT 1 FROM schema_migrations WHERE version LIKE '%-%' LIMIT 1").fetchone():
+        raise ValueError("Plugin migrations require the Rails runtime")
+    if db.execute("SELECT 1 FROM settings WHERE name GLOB 'plugin_*' LIMIT 1").fetchone():
+        raise ValueError("Plugin settings require the Rails runtime")
+    settings = db.execute(
+        "SELECT name, value FROM settings WHERE name IN ('rest_api_enabled', 'login_required') "
+        "ORDER BY name LIMIT 3"
+    ).fetchall()
+    if len(settings) != 2 or [row["name"] for row in settings] != ["login_required", "rest_api_enabled"]:
+        raise ApiDisabled
+    if settings[1]["value"] != "1":
+        raise ApiDisabled
+    if settings[0]["value"] != "0":
+        raise LoginRequired
+    users = db.execute(
+        "SELECT id, status, admin FROM users WHERE type = 'AnonymousUser' LIMIT 2"
+    ).fetchall()
+    if len(users) != 1 or users[0]["status"] != 0 or users[0]["admin"] != 0:
+        raise ValueError("Missing or unsupported anonymous user")
+    _id(users[0]["id"])
+
+
+def _boolean(value: object) -> bool:
+    if type(value) is not int or value not in (0, 1):
+        raise ValueError("Unexpected database flag")
+    return bool(value)
+
+
+def _ordered(rows: sqlite3.Cursor, limit: int = MAX_ROWS):
+    previous = -1
+    for index, row in enumerate(rows):
+        position = row["position"]
+        if index >= limit or type(position) is not int or position <= previous:
+            raise ValueError("Unbounded or ambiguous list")
+        previous = position
+        yield row
+
+
+def _identity(row: sqlite3.Row) -> dict:
+    return {"id": _id(row["id"]), "name": _text(row["name"], required=True)}
+
+
+def _statuses(db: sqlite3.Connection) -> list[dict]:
+    rows = db.execute(
+        "SELECT id, name, position, is_closed, description "
+        "FROM issue_statuses ORDER BY position LIMIT ?", (MAX_ROWS + 1,),
+    )
+    return [
+        {**_identity(row), "is_closed": _boolean(row["is_closed"]),
+         "description": _text(row["description"])}
+        for row in _ordered(rows)
+    ]
+
+
+def _trackers(db: sqlite3.Connection) -> list[dict]:
+    rows = db.execute(
+        "SELECT t.id, t.name, t.position, t.description, t.fields_bits, "
+        "s.id AS status_id, s.name AS status_name FROM trackers t "
+        "LEFT JOIN issue_statuses s ON t.default_status_id = s.id ORDER BY t.position LIMIT ?",
+        (MAX_ROWS + 1,),
+    )
+    trackers = []
+    for row in _ordered(rows):
+        tracker = _identity(row)
+        if row["status_id"] is not None:
+            tracker["default_status"] = {
+                "id": _id(row["status_id"]), "name": _text(row["status_name"], required=True),
+            }
+        tracker["description"] = _text(row["description"])
+        tracker["enabled_standard_fields"] = _core_fields(row["fields_bits"])
+        trackers.append(tracker)
+    return trackers
+
+
+def _enumerations(db: sqlite3.Connection, model: str) -> list[dict]:
+    rows = db.execute(
+        "SELECT id, name, position, is_default, active FROM enumerations "
+        "WHERE type = ? AND project_id IS NULL ORDER BY position LIMIT ?", (model, MAX_ROWS + 1),
+    )
+    items = [
+        {**_identity(row), "is_default": _boolean(row["is_default"]), "active": _boolean(row["active"])}
+        for row in _ordered(rows)
+    ]
+    field_type = model + "CustomField"
+    fields = list(_ordered(db.execute(
+        "SELECT id, name, position, multiple FROM custom_fields "
+        "WHERE type = ? AND visible = 1 ORDER BY position LIMIT ?", (field_type, MAX_ROWS + 1),
+    )))
+    if not fields or not items:
+        return items
+    if len(fields) * len(items) > MAX_VALUES:
+        raise ValueError("Too many enumeration fields")
+
+    values: dict[tuple[int, int], list[str | None]] = {}
+    rows = db.execute(
+        "SELECT v.customized_id, v.custom_field_id, v.value FROM custom_values v "
+        "JOIN custom_fields f ON f.id = v.custom_field_id "
+        "JOIN enumerations e ON e.id = v.customized_id "
+        "WHERE v.customized_type = 'Enumeration' AND f.type = ? AND f.visible = 1 "
+        "AND e.type = ? AND e.project_id IS NULL ORDER BY v.id LIMIT ?",
+        (field_type, model, MAX_VALUES + 1),
+    )
+    for index, row in enumerate(rows):
+        if index >= MAX_VALUES:
+            raise ValueError("Too many custom values")
+        key = row["customized_id"], row["custom_field_id"]
+        values.setdefault(key, []).append(_text(row["value"]))
+
+    for item in items:
+        item["custom_fields"] = []
+        for field in fields:
+            entry = _identity(field)
+            selected = values.get((item["id"], entry["id"]), [])
+            if _boolean(field["multiple"]):
+                entry["multiple"] = True
+                entry["value"] = [v for v in selected if v and v.strip()]
+            elif len(selected) > 1:
+                raise ValueError("Duplicate single-valued field")
+            else:
+                entry["value"] = selected[0] if selected else None
+            item["custom_fields"].append(entry)
+    return items
+
+
+def _tag(name: str, value: object) -> str:
+    if value is None:
+        return f"<{name}/>"
+    if isinstance(value, bool):
+        value = "true" if value else "false"
+    return f"<{name}>{_escape_text(str(value))}</{name}>"
+
+
+def _attributes(item: dict) -> str:
+    return f'id="{item["id"]}" name="{_escape_attribute(item["name"])}"'
+
+
+def _xml(root: str, items: list[dict]) -> Iterator[str]:
+    child = ITEM_NAMES[root]
+    yield f'<?xml version="1.0" encoding="UTF-8"?><{root} type="array">'
+    for item in items:
+        yield f"<{child}>"
+        for name, value in item.items():
+            if name == "default_status":
+                yield f"<default_status {_attributes(value)}/>"
+            elif name == "enabled_standard_fields":
+                yield '<enabled_standard_fields type="array">'
+                yield from (_tag("field", field) for field in value)
+                yield "</enabled_standard_fields>"
+            elif name == "custom_fields":
+                yield '<custom_fields type="array">'
+                for field in value:
+                    attrs = _attributes(field)
+                    if field.get("multiple"):
+                        yield f'<custom_field {attrs} multiple="true"><value type="array">'
+                        yield from (_tag("value", element) for element in field["value"])
+                        yield "</value>"
+                    else:
+                        yield f"<custom_field {attrs}>"
+                        yield _tag("value", field["value"])
+                    yield "</custom_field>"
+                yield "</custom_fields>"
+            else:
+                yield _tag(name, value)
+        yield f"</{child}>"
+    yield f"</{root}>"
+
+
+def _json(root: str, items: list[dict]) -> Iterator[str]:
+    encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    # ActiveSupport escapes HTML delimiters and JavaScript line separators.
+    escapes = {ord(c): f"\\u{ord(c):04x}" for c in "&<>\u2028\u2029"}
+    for chunk in encoder.iterencode({root: items}):
+        yield chunk.translate(escapes)
+
+
+def _encode(chunks: Iterable[str]) -> bytes:
+    body = bytearray()
+    for chunk in chunks:
+        encoded = chunk.encode("utf-8")
+        if len(body) + len(encoded) > MAX_BODY:
+            raise ValueError("Catalog response exceeds the size limit")
+        body.extend(encoded)
+    return bytes(body)
+
+
+def read_catalog(path: Path, root: str, format_name: str) -> bytes:
+    """Return a complete document only after checking the policy in the same read transaction."""
+    if root not in ITEM_NAMES or format_name not in ("json", "xml"):
+        raise ValueError("Unknown catalog")
+    if any(entry.name != "README" or not entry.is_file() for entry in PLUGIN_DIR.iterdir()):
+        raise ValueError("Plugins require the Rails runtime")
+    identity = _sqlite_file(path)
+    deadline = time.monotonic() + READ_SECONDS
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&cache=private", uri=True,
+                                 timeout=READ_SECONDS)) as db:
+        db.row_factory = sqlite3.Row
+        db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 64 * 1024)
+        db.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
+        db.execute("PRAGMA query_only = ON")
+        db.execute("PRAGMA trusted_schema = OFF")
+        db.execute("BEGIN")
+        _public_access(db)
+        if root == "issue_statuses":
+            items = _statuses(db)
+        elif root == "trackers":
+            items = _trackers(db)
+        else:
+            items = _enumerations(db, ENUMERATIONS[root])
+    if _sqlite_file(path) != identity:
+        raise ValueError("Database changed during read")
+    return _encode(_xml(root, items) if format_name == "xml" else _json(root, items))

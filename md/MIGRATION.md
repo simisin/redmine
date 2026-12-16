@@ -6,6 +6,39 @@ The official Redmine 7.0.4 source and GPL-2.0-or-later license are the reference
 
 The final architecture has a Python ASGI application as the public core. A private Ruby/Rails compatibility process remains available for unchanged Ruby plugins, their routes, hooks, Active Record extensions, and views. Routes move to Python only after differential tests cover success, denial, side effects, and plugin extensions. The Ruby process cannot be removed while unchanged Ruby plugins are required. A Python route that cannot preserve plugin behavior remains on the Ruby path until its compatibility bridge passes the same tests.
 
+## Standalone Python core
+
+`tools/python_core.py` runs independently of Ruby, Puma and the compatibility front. It serves GET and HEAD for the following paths, each with an explicit `.json` or `.xml` suffix.
+
+- `/issue_statuses`
+- `/trackers`
+- `/enumerations/issue_priorities`
+- `/enumerations/document_categories`
+- `/enumerations/time_entry_activities`
+
+Use a plugin-free Redmine SQLite database under the application account. Start with a disposable copy in a private directory. The application requires both `rest_api_enabled=1` and `login_required=0` as explicit rows in `settings` and a single anonymous principal. Preserve the database and its WAL sidecars as a consistent set when using WAL mode. A private local example using Python 3.11 or newer follows.
+
+```sh
+python3 -m pip install -r requirements-python-front-controller.txt
+umask 077
+runtime_dir="$(mktemp -d)"
+export REDMINE_PYTHON_CORE_SQLITE_DB=/absolute/path/to/redmine.sqlite3
+export REDMINE_PYTHON_CORE_PUBLIC_HOST=redmine.example
+python3 -m uvicorn --app-dir tools python_core:create_app --factory \
+  --uds "$runtime_dir/core.sock" --no-proxy-headers --no-access-log --ws none &
+core_pid=$!
+curl --fail --retry 5 --retry-delay 1 --retry-all-errors \
+  --unix-socket "$runtime_dir/core.sock" http://redmine.example/trackers.json
+kill "$core_pid"
+wait "$core_pid"
+```
+
+`/up`, `/up.html` and `/up.json` report the Python process state. Verify a catalog request separately to check database availability. The catalog reads policy and rows in the same read-only transaction and checks policy again on each conditional request. It includes shared inactive entries, visible enumeration custom fields, tracker field selections and linked default statuses. The current limits are 256 rows, 2,048 custom values, 4 KiB per text value and 1 MiB per encoded document.
+
+The standalone app rejects credentials, cookies, queries, writes and unsupported input. A disabled or unspecified API policy returns 403. Required login returns 401 when the API is enabled. Unexpected plugin entries, plugin migration records, plugin settings or unavailable data prevent catalog reads. Keep the Rails application for authenticated, customized or plugin-backed installations. No automatic traffic switch occurs. The default front's route ledger still tracks Rails ownership.
+
+Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI interface and real Uvicorn socket. With a disposable SQLite Rails test database, run `bundle exec rails test test/integration/api_test/python_core_test.rb` to compare response bytes, content types, cache policy and ETags against Redmine.
+
 ## Current admission and XML replay semantics
 
 The standard front currently serves every public owner route through one ordinary unmarked Rails request. Legacy owner flags and tokens do not enable production Python promotion; native Rails responses, including a 204, pass through once. The owner rules below are historical test-only protocol requirements and future admission criteria, not production enablement instructions.

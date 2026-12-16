@@ -4,7 +4,7 @@ This GPL-2.0-or-later derivative uses [official Redmine 7.0.4](https://www.redmi
 
 ## Current status
 
-- **Core:** Rails serves every public route. Private Python owner promotion is available only in test fixtures until trusted admission is implemented. The front still supports Rails-first comparisons, and Ruby remains necessary for unchanged plugins. Full Python/data parity and compatibility with 30 unchanged plugins, including marker-aware behavior, are unverified.
+- The [standalone Python core](md/MIGRATION.md#standalone-python-core) serves five anonymous JSON/XML catalogs from plugin-free SQLite and a health check without Ruby. The default application still routes through Rails. Full data parity and compatibility with 30 unchanged Ruby plugins remain unverified.
 - **Project work:** Scrum and Kanban, WIP limits on ordinary issue saves, Gantt improvements, and selected [RedMica](https://github.com/redmica/redmica) features are available. Direct SQL and unverified plugin writes remain outside the WIP guard. UI modernization remains incomplete.
 - **Git hosts:** Authenticated webhooks cover GitHub, GitLab Cloud, Bitbucket Cloud, Azure DevOps, and bound GitLab Self-Managed instances. An opt-in manual fetch can advance a public GitLab Self-Managed single-branch mirror to a verified expected commit; private and automatic fetch remain cloud-only. Automated signed-push import requires a matching checkpoint, operator service, and scheduler. Bounded PR/MR audits remain nonauthoritative. Full missed-webhook synchronization remains unfinished.
 
