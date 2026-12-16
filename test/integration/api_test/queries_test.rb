@@ -111,6 +111,9 @@ class Redmine::ApiTest::QueriesTest < Redmine::ApiTest::Base
       writes = []
       subscriber = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
         sql = payload[:sql].to_s.lstrip
+        # Trilogy initializes a connection with a single session SET statement.
+        next if /\ASET[ \t]+@@SESSION\.sql_mode[ \t]*=/i.match?(sql) && !sql.include?(';')
+
         writes << sql unless /\ASELECT\b/i.match?(sql)
       end
       begin
