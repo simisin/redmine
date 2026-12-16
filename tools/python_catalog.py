@@ -178,6 +178,8 @@ def _tag(name: str, value: object) -> str:
 
 
 def _attributes(item: dict) -> str:
+    if item.keys() == {"title"}:
+        return f'title="{_escape_attribute(item["title"])}"'
     return f'id="{item["id"]}" name="{_escape_attribute(item["name"])}"'
 
 
@@ -220,13 +222,18 @@ def _xml_fields(item: dict) -> Iterator[str]:
             yield _tag(name, value)
 
 
+COLLECTION_ITEMS = {
+    **ITEM_NAMES, "projects": "project", "issue_categories": "issue_category", "wiki_pages": "wiki_page",
+}
+
+
 def _xml(root: str, items: list[dict] | dict, metadata: dict) -> Iterator[str]:
     yield '<?xml version="1.0" encoding="UTF-8"?>'
     if isinstance(items, dict):
         yield f"<{root}>"
         yield from _xml_fields(items)
     else:
-        child = "project" if root == "projects" else ITEM_NAMES[root]
+        child = COLLECTION_ITEMS[root]
         attrs = "".join(f' {name}="{value}"' for name, value in metadata.items())
         yield f'<{root}{attrs} type="array">'
         for item in items:
