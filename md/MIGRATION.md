@@ -25,15 +25,17 @@ Python dependency audit rule: keep `requirements-python-front-controller.txt` re
 
 Gantt query control rule: keep each collapsible Filters and Options legend's native `type="button"` target, its `aria-controls` link to the direct panel, and `aria-expanded` synchronized with the visible panel and icon. When changing this UI or its shared toggle helper, check new and saved query states, Tab/Enter/Space, visible focus, and a narrow viewport in a real browser; preserve the behavior of other legacy fieldsets.
 
-### Optional Python Gantt issue bars
+### Optional Python Gantt calendar and issue bars
 
 Set `REDMINE_GANTT_PYTHON=/usr/bin/python3` to an absolute Python 3 executable path in the Rails environment and restart Rails. Unset it and restart to restore the default Ruby calculation. Rails still owns the Gantt route, permissions, issue selection, HTML, project and version bars, PDF and PNG. If any plugin directory or registered plugin is present, Rails computes all bars and preserves the original render options.
 
-Each eligible HTML render starts at most one isolated standard-library Python process. Charts with more than 1,000 selected issues stay in Ruby. The worker receives only the chart dates, user-local date, pixel scale and distinct visible issue date and progress tuples. Reuse a result only for an exact tuple in the same render. Missing dates, unloaded associations and unsupported rows use Ruby. Worker failure, invalid batch output or a two-second communication timeout also falls back to Ruby. Measure process startup costs on the target host before enabling this option.
+Each eligible HTML render starts at most one isolated standard-library Python process. Charts with more than 1,000 selected issues stay in Ruby. The worker receives only chart dates, month count, user-local date, pixel scale and distinct visible issue date and progress tuples. Reuse a result only for an exact tuple in the same render. Missing dates, unloaded associations and unsupported rows use Ruby. Worker failure, invalid batch output or a two-second communication timeout also falls back to Ruby. Measure process startup costs on the target host before enabling this option.
 
 Keep `tools/python_gantt_geometry_shadow.py` aligned with `Gantt#coordinates` for canonical dates from 1582-10-15 onward, windows up to 744 days, zoom 1–16 and optional integer progress 0–100. Compare Ruby fractional-day rounding, clipped and late bars, and the complete rendered lines after any geometry change.
 
-Gantt window shadow rule: compare explicit year, month, duration, and zoom values with the real Rails Gantt helper before using the Python month-window calculation in a route. Its reviewed profile is years 1585–9997, durations 1–24 months, and zoom 1–4; unsupported values stay on Rails. This read-only calculation does not transfer user preferences, query selection, authorization, plugins, or HTML/PDF/PNG rendering to Python.
+For full HTML charts starting in years 1585–9997 and spanning 1–24 whole months, the same worker calculates month, ISO week and day cells, the current date marker and adjacent month ranges. Empty charts also receive a grid. Display zoom levels 1–4 use 2, 4, 8 and 16 pixels per day respectively. Keep localized labels, non-working days, query parameters and links in Rails. Use native calendar calculations for other windows and scales.
+
+After a calendar change, compare the Python grid against Ruby at all zoom levels across leap days and ISO year boundaries. Check rendered headers, navigation links, the current date marker and a second render with Python disabled. Keep the combined reply within 160 KiB for 24 months and 1,000 issue bars.
 
 Scrum sprint action rule: compose each repeated History, Edit, or lifecycle action's accessible name from its own visible label and the uniquely identified visible sprint name. Keep ARIA IDs numeric, sprint names escaped, and existing permission, route, PATCH, and CSRF behavior intact. Check computed names, Tab focus, and a narrow viewport in a real browser when changing these controls.
 

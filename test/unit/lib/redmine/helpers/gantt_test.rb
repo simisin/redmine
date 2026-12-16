@@ -287,6 +287,26 @@ class Redmine::Helpers::GanttHelperTest < Redmine::HelperTest
     ENV['REDMINE_GANTT_PYTHON'] = previous
   end
 
+  test "calendar coordinates are scoped to the render and pixel scale" do
+    previous = ENV['REDMINE_GANTT_PYTHON']
+    ENV['REDMINE_GANTT_PYTHON'] = '/usr/bin/python3'
+    create_gantt(Project.generate!, :year => 2024, :month => 2, :months => 1, :zoom => 4,
+                 :date_from => Date.new(2024, 2, 1), :date_to => Date.new(2024, 2, 29))
+    @gantt.render(:zoom => 16)
+    assert_not_nil @gantt.instance_variable_get(:@python_calendar)
+    assert_equal [[0, 463, 2024, 2]], @gantt.month_cells(16)
+    assert_equal [[0, 231, 2024, 2]], @gantt.month_cells(8)
+    assert_equal [224, 29, 4], @gantt.day_cells(8).last
+    assert_equal [0, 31, 0], @gantt.week_cells(8).first
+
+    ENV.delete('REDMINE_GANTT_PYTHON')
+    @gantt.render(:zoom => 16)
+    assert_nil @gantt.instance_variable_get(:@python_calendar)
+    assert_equal [[0, 463, 2024, 2]], @gantt.month_cells(16)
+  ensure
+    ENV['REDMINE_GANTT_PYTHON'] = previous
+  end
+
   test "plugin charts keep the original render options" do
     previous = ENV['REDMINE_GANTT_PYTHON']
     ENV['REDMINE_GANTT_PYTHON'] = '/usr/bin/python3'

@@ -56,6 +56,28 @@ class ChartCoordinatesTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(result.stdout, b"")
 
+    def test_calendar_and_bars_share_one_bounded_reply(self) -> None:
+        chart = dict(self.chart, months=1, rows=[])
+        result = self.run_worker(json.dumps(chart).encode())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        response = json.loads(result.stdout)
+        self.assertEqual(response["bars"], [])
+        self.assertEqual(response["calendar"]["months"], [[0, 111, 2026, 2]])
+        self.assertEqual(response["calendar"]["today"], 59)
+        chart.update(date_from="2024-01-01", date_to="2025-12-31", zoom=16, months=24,
+                     rows=[["2024-01-01", "2025-12-31", 1]] * MAX_ROWS)
+        result = self.run_worker(json.dumps(chart).encode())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(len(result.stdout), 160 * 1024)
+        response = json.loads(result.stdout)
+        self.assertEqual(len(response["bars"]), MAX_ROWS)
+        self.assertEqual(len(response["calendar"]["days"]), 731)
+        self.assertIsNone(response["calendar"]["today"])
+        chart["months"] = 23
+        result = self.run_worker(json.dumps(chart).encode())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+
 
 class GanttGeometryShadowTest(unittest.TestCase):
     def coordinates(self, **overrides: object) -> dict[str, int]:

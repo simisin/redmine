@@ -9,6 +9,13 @@ import sys
 from datetime import date
 from fractions import Fraction
 from math import floor
+from pathlib import Path
+
+if __name__ == "__main__":
+    # Isolated Python omits the script directory from the import path.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from python_gantt_window_shadow import calendar_grid
 
 NANOSECONDS_PER_DAY = 86_400_000_000_000
 MAX_WINDOW_DAYS = 744
@@ -131,12 +138,28 @@ def chart_coordinates(chart: object) -> list[dict[str, int] | None]:
     return results
 
 
+def render_chart(chart: object) -> list | dict:
+    """Compute a calendar and issue bars together for full HTML renders."""
+    if not isinstance(chart, dict) or "months" not in chart:
+        return chart_coordinates(chart)
+    if chart.keys() != {"date_from", "date_to", "today", "zoom", "months", "rows"}:
+        raise GanttGeometryUnavailable("Invalid calendar request")
+    bars = {key: value for key, value in chart.items() if key != "months"}
+    return {
+        "calendar": calendar_grid(
+            first=_date(chart["date_from"]), last=_date(chart["date_to"]),
+            today=_date(chart["today"]), months=chart["months"], scale=chart["zoom"],
+        ),
+        "bars": [] if bars["rows"] == [] else chart_coordinates(bars),
+    }
+
+
 def main() -> int:
     payload = sys.stdin.buffer.read(MAX_INPUT_BYTES + 1)
     if len(payload) > MAX_INPUT_BYTES:
         return 1
     try:
-        results = chart_coordinates(json.loads(payload))
+        results = render_chart(json.loads(payload))
     except (ValueError, RecursionError):
         return 1
     json.dump(results, sys.stdout, separators=(",", ":"))

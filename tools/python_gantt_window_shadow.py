@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Read-only parity shadow for bounded Redmine Gantt month navigation."""
+"""Calendar layout and month navigation for bounded Redmine Gantt charts."""
 
 from __future__ import annotations
 
@@ -36,4 +36,47 @@ def gantt_window(*, year: int, month: int, months: int, zoom: int) -> dict:
                      "months": months, "zoom": zoom},
         "next": {"year": following.year, "month": following.month,
                  "months": months, "zoom": zoom},
+    }
+
+
+def calendar_grid(*, first: date, last: date, today: date, months: int, scale: int) -> dict:
+    """Return numeric cells only. Rails supplies translated labels and links."""
+    if type(scale) is not int or scale not in (2, 4, 8, 16):
+        raise GanttWindowUnavailable("Invalid pixels per day")
+    window = gantt_window(
+        year=first.year, month=first.month, months=months, zoom=scale.bit_length() - 1,
+    )
+    if first.isoformat() != window["date_from"] or last.isoformat() != window["date_to"]:
+        raise GanttWindowUnavailable("Calendar must cover complete months")
+
+    month_cells = []
+    for index in range(months):
+        start = _month_start(first.year, first.month, index)
+        end = _month_start(first.year, first.month, index + 1)
+        month_cells.append([
+            (start - first).days * scale, (end - start).days * scale - 1,
+            start.year, start.month,
+        ])
+
+    week_cells = []
+    if scale >= 4:
+        # The initial partial week is an unlabelled cell. Full weeks start on Monday.
+        gap = (-first.weekday()) % 7
+        if gap:
+            week_cells.append([0, gap * scale - 1, 0])
+        for offset in range(gap, (last - first).days + 1, 7):
+            monday = first + timedelta(days=offset)
+            width = min(7, (last - monday).days + 1) * scale - 1
+            week_cells.append([offset * scale, width, monday.isocalendar().week])
+
+    day_cells = []
+    if scale >= 8:
+        for offset in range((last - first).days + 1):
+            day = first + timedelta(days=offset)
+            day_cells.append([offset * scale, day.day, day.isoweekday()])
+    return {
+        "months": month_cells, "weeks": week_cells, "days": day_cells,
+        "today": ((today - first).days + 1) * scale - 1 if first <= today <= last else None,
+        "previous": [window["previous"]["year"], window["previous"]["month"]],
+        "next": [window["next"]["year"], window["next"]["month"]],
     }

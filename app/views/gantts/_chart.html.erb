@@ -111,60 +111,41 @@
         %>
         <%= content_tag(:div, '&nbsp;'.html_safe, style: months_header_style, class: "gantt_hdr gantt_header_background") %>
 
-        <% month_f = gantt.date_from %>
-        <% left = 0 %>
         <% months_height = (show_weeks ? header_height : header_height + g_height) %>
-        <% gantt.months.times do %>
-          <% width = (((month_f >> 1) - month_f) * zoom - 1).to_i %>
+        <% gantt.month_cells(zoom).each do |left, width, year, month| %>
           <% month_style = +"inset-inline-start: #{left}px;" %>
           <% month_style << "width: #{width}px;" %>
           <% month_style << "height: #{months_height}px;" %>
           <%= content_tag(:div, style: month_style, class: "gantt_hdr") do %>
-            <%= link_to "#{month_f.year}-#{month_f.month}",
-                        gantt.params.merge(year: month_f.year, month: month_f.month),
-                        title: "#{month_name(month_f.month)} #{month_f.year}" %>
+            <%= link_to "#{year}-#{month}",
+                        gantt.params.merge(year: year, month: month),
+                        title: "#{month_name(month)} #{year}" %>
           <% end %>
-          <% left += width + 1 %>
-          <% month_f = month_f >> 1 %>
         <% end %>
 
         <% if show_weeks %>
-          <% left = 0 %>
           <% weeks_height = (show_days ? header_height - 1 : header_height - 1 + g_height) %>
-          <% if gantt.date_from.cwday == 1 %>
-            <% week_f = gantt.date_from %>
-          <% else %>
-            <% week_f = gantt.date_from + (7 - gantt.date_from.cwday + 1) %>
-            <% width = (7 - gantt.date_from.cwday + 1) * zoom - 1 %>
-            <% gap_style = +"inset-inline-start: #{left}px;" %>
-            <% gap_style << "inset-block-start: 19px;" %>
-            <% gap_style << "width: #{width}px;" %>
-            <% gap_style << "height: #{weeks_height}px;" %>
-            <%= content_tag(:div, '&nbsp;'.html_safe, style: gap_style, class: "gantt_hdr") %>
-            <% left += width + 1 %>
-          <% end %>
-          <% while week_f <= gantt.date_to %>
-            <% width = ((week_f + 6 <= gantt.date_to) ? 7 * zoom - 1 : (gantt.date_to - week_f + 1) * zoom - 1).to_i %>
+          <% gantt.week_cells(zoom).each do |left, width, week| %>
             <% week_style = +"inset-inline-start: #{left}px;" %>
             <% week_style << "inset-block-start: 19px;" %>
             <% week_style << "width: #{width}px;" %>
             <% week_style << "height: #{weeks_height}px;" %>
-            <%= content_tag(:div, style: week_style, class: "gantt_hdr") do %>
-              <%= content_tag(:small) do %>
-                <%= week_f.cweek if width >= 16 %>
+            <% if week.zero? %>
+              <%= content_tag(:div, '&nbsp;'.html_safe, style: week_style, class: "gantt_hdr") %>
+            <% else %>
+              <%= content_tag(:div, style: week_style, class: "gantt_hdr") do %>
+                <%= content_tag(:small) do %>
+                  <%= week if width >= 16 %>
+                <% end %>
               <% end %>
             <% end %>
-            <% left += width + 1 %>
-            <% week_f += 7 %>
           <% end %>
         <% end %>
 
+        <% days = gantt.day_cells(zoom) if show_days %>
         <% if show_day_num %>
-          <% left = 0 %>
           <% days_height = g_height + header_height * 2 - 1 %>
-          <% wday = gantt.date_from.cwday %>
-          <% day_num = gantt.date_from %>
-          <% (gantt.date_to - gantt.date_from + 1).to_i.times do %>
+          <% days.each do |left, day, wday| %>
             <% width = zoom - 1 %>
             <% day_style = +"inset-inline-start:#{left}px;" %>
             <% day_style << "inset-block-start:37px;" %>
@@ -174,20 +155,15 @@
             <% day_classes = +"gantt_hdr" %>
             <% day_classes << " nwday" if gantt.non_working_week_days.include?(wday) %>
             <%= content_tag(:div, style: day_style, class: day_classes) do %>
-              <%= day_num.day %>
+              <%= day %>
             <% end %>
-            <% left += width + 1 %>
-            <% day_num += 1 %>
-            <% wday += 1 %>
-            <% wday = 1 if wday > 7 %>
           <% end %>
         <% end %>
 
         <% if show_days %>
-          <% left = 0 %>
           <% days_height = g_height + header_height - 1 %>
           <% days_top = (show_day_num ? 55 : 37) %>
-          <% (gantt.date_from..gantt.date_to).each do |g_date| %>
+          <% days.each do |left, _day, wday| %>
             <% width = zoom - 1 %>
             <% day_style = +"inset-inline-start: #{left}px;" %>
             <% day_style << "inset-block-start: #{days_top}px;" %>
@@ -195,11 +171,10 @@
             <% day_style << "height: #{days_height}px;" %>
             <% day_style << "font-size:0.7em;" %>
             <% day_classes = +"gantt_hdr" %>
-            <% day_classes << " nwday" if gantt.non_working_week_days.include?(g_date.cwday) %>
+            <% day_classes << " nwday" if gantt.non_working_week_days.include?(wday) %>
             <%= content_tag(:div, style: day_style, class: day_classes) do %>
-              <%= day_letter(g_date.cwday) %>
+              <%= day_letter(wday) %>
             <% end %>
-            <% left += width + 1 %>
           <% end %>
         <% end %>
 
@@ -208,8 +183,8 @@
           <%= gantt.lines.html_safe %>
         <% end %>
 
-        <% if User.current.today >= gantt.date_from && User.current.today <= gantt.date_to %>
-          <% today_left = (((User.current.today - gantt.date_from + 1) * zoom).floor - 1).to_i %>
+        <% today_left = gantt.today_position(zoom) %>
+        <% if today_left %>
           <% today_style = +"position: absolute;" %>
           <% today_style << "height: #{g_height}px;" %>
           <% today_style << "inset-block-start: #{headers_height + 1}px;" %>
