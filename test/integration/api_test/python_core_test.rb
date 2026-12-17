@@ -250,6 +250,53 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'native issues match Rails optional associations and empty arrays' do
+    paths = %w[
+      /issues.json?include=relations,attachments /issues.xml?include=attachments,relations
+      /projects/ecookbook/issues.xml?limit=2&include=relations,attachments
+      /issues/1.json?include=journals,relations,children,attachments /issues/1.xml?include=journals
+      /issues/2.xml?include=journals,relations,attachments /issues/2.json?include=journals,attachments,relations
+      /issues/3.json?include=attachments /issues/3.xml?include=attachments,relations
+    ]
+    assert_catalog_parity(paths)
+  end
+
+  test 'native issue children match visible Rails branches' do
+    issue = Issue.generate_with_descendants!(:project_id => 1)
+    child = issue.children.first
+    paths = %W[/issues/#{issue.id}.json?include=children /issues/#{issue.id}.xml?include=children]
+    assert_catalog_parity(paths)
+    child.update_column(:is_private, true)
+    assert_catalog_parity(paths)
+    assert_not_includes response.body, 'Child11'
+  ensure
+    issue&.reload&.destroy!
+  end
+
+  test 'native issue attachment links match Rails filename encoding' do
+    attachment = Attachment.find(1)
+    original = attachment.filename
+    attachment.update_column(:filename, 'status #1 & 日本語.txt')
+    assert_catalog_parity(%w[/issues/3.json?include=attachments /issues/3.xml?include=attachments])
+  ensure
+    attachment.update_column(:filename, original) if original
+  end
+
+  test 'native issue includes respect private journals and relation endpoints' do
+    journal = Journal.find(2)
+    target = Issue.find(3)
+    private_notes = journal.private_notes
+    private_issue = target.is_private
+    journal.update_column(:private_notes, true)
+    target.update_column(:is_private, true)
+    paths = %w[/issues/1.json?include=journals /issues/1.xml?include=journals
+               /issues.json?include=relations /issues/2.xml?include=relations]
+    assert_catalog_parity(paths)
+  ensure
+    journal.update_column(:private_notes, private_notes) if journal
+    target.update_column(:is_private, private_issue) if target
+  end
+
   test 'anonymous catalog access follows the current login requirement' do
     Setting.login_required = '1'
     get '/trackers.json'
@@ -287,9 +334,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       from python_core import PythonCore
 
       async def run():
-          app = PythonCore(Path(sys.argv[2]), "www.example.com")
+          app = PythonCore(Path(sys.argv[2]), "www.example.com", thumbnails=sys.argv[3])
           output = []
-          for target in sys.argv[3:]:
+          for target in sys.argv[4:]:
               path, _, query = target.partition("?")
               messages = []
               async def receive():
@@ -306,8 +353,12 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
 
       asyncio.run(run())
     PYTHON
+    thumbnails = 'none'
+    if paths.any? {|path| path.include?('attachments')} && Redmine::Thumbnail.convert_available?
+      thumbnails = Redmine::Thumbnail.gs_available? ? 'images_and_pdf' : 'images'
+    end
     output, error, status = Open3.capture3(
-      'python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s, database.to_s, *paths
+      'python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s, database.to_s, thumbnails, *paths
     )
     assert status.success?, error.lines.last
     JSON.parse(output)
