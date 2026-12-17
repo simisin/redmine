@@ -12,12 +12,13 @@ from python_core_projects import (
     ProjectNotFound, ProjectUnavailable, anonymous_roles, assignees, permissions_for,
     project_row, query_parameters, require_public, timestamp,
 )
+from python_core_versions import read_versions
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
 RESOURCE_PATH = re.compile(
-    r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/(?P<index>issue_categories|wiki/index)"
-    r"|/issue_categories/(?P<category>[0-9]{1,19}))\.(?P<format>json|xml)"
+    r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/(?P<index>issue_categories|wiki/index|versions)"
+    r"|/issue_categories/(?P<category>[0-9]{1,19})|/versions/(?P<version>[0-9]{1,19}))\.(?P<format>json|xml)"
 )
 
 
@@ -103,15 +104,19 @@ def _categories(db: sqlite3.Connection, key: str | None, category: str | None) -
 
 def read_resource(path: Path, route: re.Match[str], query: bytes, nometa: bool) -> bytes:
     fmt = route["format"]
-    params = query_parameters(query, {"nometa"} if route["index"] == "issue_categories" else set())
+    has_count = route["index"] in ("issue_categories", "versions")
+    params = query_parameters(query, {"nometa"} if has_count else set())
+    versions = route["index"] == "versions" or route["version"] is not None
     with public_snapshot(path) as db:
-        if route["index"] == "wiki/index":
+        if versions:
+            items = read_versions(db, route["key"], route["version"])
+        elif route["index"] == "wiki/index":
             items = _wiki_pages(db, project_row(db, route["key"]))
         else:
             items = _categories(db, route["key"], route["category"])
     if route["index"] == "wiki/index":
         return document("wiki_pages", items, fmt)
-    if route["category"] is not None:
-        return document("issue_category", items[0], fmt)
+    if not has_count:
+        return document("version" if versions else "issue_category", items[0], fmt)
     metadata = {} if nometa or params.get("nometa", "").strip() else {"total_count": len(items)}
-    return document("issue_categories", items, fmt, **metadata)
+    return document(route["index"], items, fmt, **metadata)

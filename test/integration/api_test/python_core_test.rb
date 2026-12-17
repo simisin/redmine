@@ -142,6 +142,72 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'native version lists and details match Rails sharing and time totals' do
+    paths = %w[
+      /projects/1/versions.json /projects/ecookbook/versions.xml
+      /projects/1/versions.xml?nometa=1 /projects/subproject1/versions.json?nometa=1
+      /versions/1.json /versions/1.xml /versions/2.json /versions/3.xml /versions/4.json
+    ]
+    assert_catalog_parity(paths)
+    get '/projects/1/versions.json'
+    ids = response.parsed_body.fetch('versions').pluck('id')
+    assert_includes ids, 7
+    assert_not_includes ids, 5
+    %w[/projects/2/versions.json /versions/7.xml /versions/5.json /versions/999999.xml].each do |path|
+      get path
+      assert_includes [401, 403, 404], response.status
+      assert_equal response.status, native_responses([path]).first['status'], path
+    end
+  end
+
+  test 'shared version lists distinguish scheduled deletion from archival' do
+    owner = Project.find(2)
+    original = owner.status
+    [Project::STATUS_SCHEDULED_FOR_DELETION, Project::STATUS_ARCHIVED].each do |status|
+      owner.update_column(:status, status)
+      assert_catalog_parity(%w[/projects/1/versions.xml /projects/1/versions.json])
+      ids = response.parsed_body.fetch('versions').pluck('id')
+      assert_equal status == Project::STATUS_SCHEDULED_FOR_DELETION, ids.include?(7)
+    end
+  ensure
+    owner.update_column(:status, original) if original
+  end
+
+  test 'version estimates follow issue visibility while logged hours span the version' do
+    issue = Issue.find(1)
+    original = issue.attributes.slice('fixed_version_id', 'is_private', 'estimated_hours')
+    issue.update_columns(:fixed_version_id => 1, :is_private => false, :estimated_hours => 3.25)
+    paths = %w[/versions/1.xml /versions/1.json]
+    assert_catalog_parity(paths)
+    before = response.parsed_body.fetch('version')
+    assert_operator before.fetch('spent_hours'), :>, 0
+    issue.update_column(:is_private, true)
+    assert_catalog_parity(paths)
+    after = response.parsed_body.fetch('version')
+    assert_equal before.fetch('spent_hours'), after.fetch('spent_hours')
+    assert_in_delta 3.25, before.fetch('estimated_hours') - after.fetch('estimated_hours')
+  ensure
+    issue.update_columns(original) if original
+  end
+
+  test 'native version custom fields use owner roles and time totals require permission' do
+    role = Role.generate!(:permissions => [:view_issues])
+    member = Member.create!(:project => Project.find(1), :principal => Group.anonymous, :roles => [role])
+    field = VersionCustomField.generate!(:visible => false, :field_format => 'string')
+    field.roles << role
+    CustomValue.create!(:customized => Version.find(1), :custom_field => field, :value => 'A & B')
+    CustomValue.create!(:customized => Version.find(7), :custom_field => field, :value => 'hidden item')
+    assert_catalog_parity(%w[/projects/1/versions.json /projects/1/versions.xml /versions/1.xml /versions/1.json])
+    entry = response.parsed_body.fetch('version')
+    assert_not entry.key?('spent_hours')
+    assert_not entry.key?('estimated_hours')
+    assert_equal 'A & B', entry.fetch('custom_fields').find {|item| item['id'] == field.id}.fetch('value')
+  ensure
+    field&.destroy!
+    member&.destroy!
+    role&.destroy!
+  end
+
   test 'anonymous catalog access follows the current login requirement' do
     Setting.login_required = '1'
     get '/trackers.json'
