@@ -17,6 +17,7 @@ from python_core_projects import (
     PROJECT_PATH, InvalidProjectQuery, ProjectNotFound, ProjectQuery, ProjectUnavailable, read_projects,
 )
 from python_core_resources import RESOURCE_PATH, read_resource
+from python_core_issues import ISSUE_PATH, read_issues
 
 CATALOG = {
     ("/enumerations/" if root in ENUMERATIONS else "/") + root + "." + extension: (root, extension)
@@ -77,12 +78,14 @@ class PythonCore:
         path = scope["path"]
         project = PROJECT_PATH.fullmatch(path)
         resource = RESOURCE_PATH.fullmatch(path)
-        if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not project and not resource
+        issue = ISSUE_PATH.fullmatch(path)
+        dynamic = project or resource or issue
+        if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
                 or scope.get("raw_path", path.encode()) != path.encode()):
             return await respond(404)
         if method not in ("GET", "HEAD"):
             return await respond(405, extra=((b"allow", b"GET, HEAD"),))
-        if (scope.get("query_string") and not project and not resource) or any(
+        if (scope.get("query_string") and not dynamic) or any(
             key == b"transfer-encoding" or key == b"content-length" and value != b"0"
             for key, value in headers
         ):
@@ -126,9 +129,10 @@ class PythonCore:
                         query = ProjectQuery.parse(project, raw_query, nometa)
                         extension = query.format_name
                         body = await asyncio.to_thread(read_projects, self.database, query)
-                    elif resource:
-                        extension = resource["format"]
-                        body = await asyncio.to_thread(read_resource, self.database, resource, raw_query, nometa)
+                    elif dynamic:
+                        extension = dynamic["format"]
+                        reader = read_issues if issue else read_resource
+                        body = await asyncio.to_thread(reader, self.database, dynamic, raw_query, nometa)
                     else:
                         root, extension = CATALOG[path]
                         body = await asyncio.to_thread(read_catalog, self.database, root, extension)
