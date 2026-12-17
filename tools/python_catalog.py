@@ -180,7 +180,12 @@ def _tag(name: str, value: object) -> str:
 def _attributes(item: dict) -> str:
     if item.keys() == {"title"}:
         return f'title="{_escape_attribute(item["title"])}"'
-    return f'id="{item["id"]}" name="{_escape_attribute(item["name"])}"'
+    attrs = f'id="{item["id"]}"'
+    if "name" in item:
+        attrs += f' name="{_escape_attribute(item["name"])}"'
+    if "is_closed" in item:
+        attrs += f' is_closed="{str(item["is_closed"]).lower()}"'
+    return attrs
 
 
 ASSOCIATIONS = {
@@ -224,7 +229,7 @@ def _xml_fields(item: dict) -> Iterator[str]:
 
 COLLECTION_ITEMS = {
     **ITEM_NAMES, "projects": "project", "issue_categories": "issue_category", "wiki_pages": "wiki_page",
-    "versions": "version",
+    "versions": "version", "issues": "issue",
 }
 
 

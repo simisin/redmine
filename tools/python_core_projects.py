@@ -81,6 +81,16 @@ def query_parameters(query: bytes, allowed: set[str]) -> dict[str, str]:
     return params
 
 
+def pagination(params: dict[str, str]) -> tuple[int, int]:
+    limit = _number(params.get("limit", "25"))
+    limit = min(limit, 100) if limit > 0 else 25
+    if params.get("offset"):
+        offset = max(0, _number(params["offset"]))
+    else:
+        offset = max(0, _number(params.get("page", "1")) - 1) * limit
+    return offset, limit
+
+
 @dataclass(frozen=True)
 class ProjectQuery:
     key: str | None
@@ -105,12 +115,7 @@ class ProjectQuery:
             raise InvalidProjectQuery
         values = status.lstrip("!=").split("|")
         statuses = tuple(code for code in (1, 5) if (str(code) in values) != status.startswith("!"))
-        limit = _number(params.get("limit", "25"))
-        limit = min(limit, 100) if limit > 0 else 25
-        if params.get("offset"):
-            offset = max(0, _number(params["offset"]))
-        else:
-            offset = max(0, _number(params.get("page", "1")) - 1) * limit
+        offset, limit = pagination(params)
         return cls(key, fmt, includes, offset, limit, nometa or bool(params.get("nometa", "").strip()),
                    statuses, _order(params.get("sort", "")))
 
@@ -282,14 +287,24 @@ def add_custom_fields(db: sqlite3.Connection, model: str, items: dict, roles_by_
             raise ValueError("Too many field roles")
         field_roles[field_id].add(role_id)
 
+    marks = ",".join("?" for _ in items)
+    applicable = set()
+    if model == "Issue":
+        applicable = set(map(tuple, db.execute(
+            "SELECT i.id, f.id FROM issues i JOIN custom_fields f ON f.type = 'IssueCustomField' "
+            f"WHERE i.id IN ({marks}) AND EXISTS (SELECT 1 FROM custom_fields_trackers ct "
+            "WHERE ct.tracker_id = i.tracker_id AND ct.custom_field_id = f.id) "
+            "AND (f.is_for_all = 1 OR EXISTS (SELECT 1 FROM custom_fields_projects cp "
+            "WHERE cp.project_id = i.project_id AND cp.custom_field_id = f.id))", tuple(items),
+        )))
     visible = {}
     for item_id in items:
         role_ids = {_id(role["id"]) for role in roles_by_item[item_id]}
         visible[item_id] = {
             field["id"]: field for field in fields
-            if _boolean(field["visible"]) or role_ids & field_roles[field["id"]]
+            if (model != "Issue" or (item_id, field["id"]) in applicable)
+            and (_boolean(field["visible"]) or role_ids & field_roles[field["id"]])
         }
-    marks = ",".join("?" for _ in items)
     values = defaultdict(list)
     rows = db.execute(
         "SELECT customized_id, custom_field_id, value FROM custom_values "

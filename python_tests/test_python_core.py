@@ -113,6 +113,34 @@ CREATE TABLE issues(id INTEGER PRIMARY KEY,project_id INTEGER,fixed_version_id I
 INSERT INTO issues VALUES(1,1,9,0,2.5),(2,1,9,1,30),(3,2,9,0,20),(4,6,9,0,1.5),(5,1,13,0,5);
 CREATE TABLE time_entries(issue_id INTEGER,hours REAL);
 INSERT INTO time_entries VALUES(1,1.25),(2,0.25),(5,20);
+ALTER TABLE time_entries ADD COLUMN project_id INTEGER DEFAULT 1;
+ALTER TABLE roles ADD COLUMN time_entries_visibility TEXT DEFAULT 'all';
+ALTER TABLE issue_statuses ADD COLUMN default_done_ratio INTEGER;
+ALTER TABLE custom_fields ADD COLUMN is_for_all INTEGER DEFAULT 0;
+CREATE TABLE custom_fields_trackers(custom_field_id INTEGER,tracker_id INTEGER);
+CREATE TABLE custom_fields_projects(custom_field_id INTEGER,project_id INTEGER);
+ALTER TABLE issues ADD COLUMN status_id INTEGER DEFAULT 2;
+ALTER TABLE issues ADD COLUMN tracker_id INTEGER DEFAULT 1;
+ALTER TABLE issues ADD COLUMN priority_id INTEGER DEFAULT 8;
+INSERT INTO enumerations VALUES(8,1,'IssuePriority',NULL,'Normal',1,1,NULL);
+ALTER TABLE issues ADD COLUMN author_id INTEGER DEFAULT 21;
+ALTER TABLE issues ADD COLUMN assigned_to_id INTEGER;
+ALTER TABLE issues ADD COLUMN parent_id INTEGER;
+ALTER TABLE issues ADD COLUMN category_id INTEGER;
+ALTER TABLE issues ADD COLUMN root_id INTEGER;
+ALTER TABLE issues ADD COLUMN lft INTEGER DEFAULT 1;
+ALTER TABLE issues ADD COLUMN rgt INTEGER DEFAULT 2;
+ALTER TABLE issues ADD COLUMN subject TEXT DEFAULT 'Lunch & dinner';
+ALTER TABLE issues ADD COLUMN description TEXT;
+ALTER TABLE issues ADD COLUMN start_date TEXT;
+ALTER TABLE issues ADD COLUMN due_date TEXT;
+ALTER TABLE issues ADD COLUMN done_ratio INTEGER DEFAULT 0;
+ALTER TABLE issues ADD COLUMN created_on TEXT DEFAULT '2025-01-01';
+ALTER TABLE issues ADD COLUMN updated_on TEXT DEFAULT '2025-02-01';
+ALTER TABLE issues ADD COLUMN closed_on TEXT;
+UPDATE issues SET root_id=id;
+UPDATE issues SET tracker_id=2, status_id=1, assigned_to_id=22, category_id=1 WHERE id=5;
+UPDATE issue_statuses SET default_done_ratio=100 WHERE id=1;
 """
 
 
@@ -256,7 +284,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 for path in ("/up", "/up.json", *CATALOG, "/projects.json?limit=1",
                              "/projects.xml", "/projects/cookbook.json", "/projects/1.xml",
                              "/projects/cookbook/issue_categories.json", "/issue_categories/1.xml",
-                             "/projects/1/wiki/index.xml", "/projects/cookbook/versions.json", "/versions/9.xml"):
+                             "/projects/1/wiki/index.xml", "/projects/cookbook/versions.json", "/versions/9.xml",
+                             "/issues.json", "/issues/1.xml", "/projects/cookbook/issues.xml?status_id=*"):
                     response = await client.get(path)
                     self.assertEqual(200, response.status_code, path)
                     self.assertTrue(response.content)
@@ -340,11 +369,108 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(b"", result.content)
                     self.assertNotIn("etag", result.headers)
 
+    async def test_issue_scope_filters_and_pagination(self):
+        initial = (await self.client.get("/issues.json")).json()
+        self.assertEqual([1], [i["id"] for i in initial["issues"]])
+        self.assertEqual(1, initial["total_count"])
+        with self.db:
+            self.db.execute("INSERT INTO enabled_modules VALUES(5,6,'issue_tracking')")
+            self.db.execute("INSERT INTO settings VALUES('issue_done_ratio','issue_status')")
+        path = "/projects/cookbook/issues.json?status_id=*"
+        data = (await self.client.get(path + "&limit=1&page=2")).json()
+        self.assertEqual((3, 1, 1), (data["total_count"], data["offset"], data["limit"]))
+        self.assertEqual(4, data["issues"][0]["id"])
+        data = (await self.client.get(path + "&subproject_id=!*&sort=id:asc")).json()
+        self.assertEqual([1, 5], [i["id"] for i in data["issues"]])
+        self.assertEqual(100, data["issues"][1]["done_ratio"])
+        self.assertEqual("QA & Ops", data["issues"][1]["assigned_to"]["name"])
+        xml = await self.client.get("/issues.xml?status_id=closed&tracker_id=2&nometa=1")
+        root = ElementTree.fromstring(xml.content)
+        self.assertEqual({"type": "array"}, root.attrib)
+        self.assertEqual("true", root.find("issue/status").get("is_closed"))
+        with self.db:
+            self.db.execute("INSERT INTO settings VALUES('display_subprojects_issues','0')")
+        self.assertEqual(2, (await self.client.get(path)).json()["total_count"])
+        for url, status in [
+            ("/issues/2.json", 401), ("/issues/3.xml", 401), ("/issues/999.xml", 404),
+            ("/issues.json?query_id=2", 400), ("/issues.json?sort=user", 400),
+            ("/issues/1.xml?include=journals", 400), ("/issues.json?tracker_id=1&tracker_id=2", 400),
+            ("/projects/1/issues.json?project_id=6", 400), ("/issues.json?status_id=other", 400),
+        ]:
+            self.assertEqual(status, (await self.client.get(url)).status_code, url)
+
+    async def test_issue_grants_precede_counts_fields_and_conditional_reads(self):
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,position,type,name,visible,multiple,is_for_all) VALUES
+              (30,1,'IssueCustomField','Tracker field',1,0,1),(31,2,'IssueCustomField','Project field',0,0,0),
+              (32,3,'IssueCustomField','Hidden field',1,0,0);
+            INSERT INTO custom_fields_trackers VALUES(30,1),(31,1),(32,1);
+            INSERT INTO custom_fields_projects VALUES(31,1),(32,6);
+            INSERT INTO custom_fields_roles VALUES(31,8);
+            INSERT INTO custom_values VALUES(8,'Issue',1,31,'Special');
+        """)
+        old = await self.client.get("/issues/1.json")
+        self.assertEqual([30], [f["id"] for f in old.json()["issue"]["custom_fields"]])
+        with self.db:
+            self.db.execute("INSERT INTO members VALUES(1,13,1)")
+            self.db.execute("INSERT INTO member_roles VALUES(1,8)")
+        headers = {"If-None-Match": old.headers["etag"]}
+        denied = await self.client.get("/issues/1.json", headers=headers)
+        self.assertEqual(401, denied.status_code)
+        self.assertNotIn("etag", denied.headers)
+        with self.db:
+            self.db.execute("UPDATE roles SET permissions='--- [:view_issues]', settings=? WHERE id=8",
+                            ("---\npermissions_all_trackers:\n  view_issues: '0'\n"
+                             "permissions_tracker_ids:\n  view_issues:\n  - 1\n",))
+        data = (await self.client.get("/issues.json?status_id=*")).json()
+        self.assertEqual(1, data["total_count"])
+        self.assertNotIn("spent_hours", data["issues"][0])
+        self.assertEqual("Special", data["issues"][0]["custom_fields"][1]["value"])
+        self.assertEqual(401, (await self.client.get("/issues/5.json")).status_code)
+        with self.db:
+            self.db.execute("INSERT INTO roles VALUES(9,0,'--- [:view_issues]',?,'all')",
+                            ("---\npermissions_all_trackers:\n  view_issues: '0'\n"
+                             "permissions_tracker_ids:\n  view_issues:\n  - '2'\n",))
+            self.db.execute("INSERT INTO member_roles VALUES(1,9)")
+        allowed = await self.client.get("/issues.json?status_id=*")
+        self.assertEqual([5, 1], [i["id"] for i in allowed.json()["issues"]])
+        with self.db:
+            self.db.execute("UPDATE roles SET settings='unsupported' WHERE id=8")
+        self.assertEqual(503, (await self.client.get("/issues.json")).status_code)
+
+    async def test_inconsistent_issue_metadata_never_returns_a_partial_page(self):
+        with self.db:
+            self.db.execute("UPDATE issue_statuses SET name=NULL WHERE id=2")
+        rejected = await self.client.get("/issues.json?status_id=*")
+        self.assertEqual(503, rejected.status_code)
+        self.assertEqual(b"", rejected.content)
+        with self.db:
+            self.db.execute("UPDATE issue_statuses SET name='Open' WHERE id=2")
+            self.db.execute("UPDATE issues SET lft=NULL WHERE id=1")
+        self.assertEqual(503, (await self.client.get("/issues/1.xml")).status_code)
+
+    async def test_issue_subtree_totals_use_independent_visibility_scopes(self):
+        self.db.executescript("""
+            UPDATE issues SET rgt=6 WHERE id=1;
+            UPDATE issues SET parent_id=1, root_id=1, lft=2, rgt=3 WHERE id=2;
+            UPDATE issues SET parent_id=1, root_id=1, lft=4, rgt=5 WHERE id=5;
+        """)
+        issue = (await self.client.get("/issues/1.json")).json()["issue"]
+        self.assertEqual(7.5, issue["total_estimated_hours"])
+        self.assertEqual(1.25, issue["spent_hours"])
+        self.assertEqual(21.5, issue["total_spent_hours"])
+        child = ElementTree.fromstring((await self.client.get("/issues/5.xml")).content)
+        self.assertEqual({"id": "1"}, child.find("parent").attrib)
+        with self.db:
+            self.db.execute("UPDATE roles SET time_entries_visibility='own'")
+        issue = (await self.client.get("/issues/1.json")).json()["issue"]
+        self.assertEqual(0.0, issue["total_spent_hours"])
+
     async def test_version_list_uses_destination_sharing_and_owner_field_permissions(self):
         self.db.executescript("""
             INSERT INTO enabled_modules VALUES(5,6,'issue_tracking');
-            INSERT INTO custom_fields VALUES(21,1,'VersionCustomField','Public',1,1),
-                                            (22,2,'VersionCustomField','Restricted',0,0);
+            INSERT INTO custom_fields VALUES(21,1,'VersionCustomField','Public',1,1,0),
+                                            (22,2,'VersionCustomField','Restricted',0,0,0);
             INSERT INTO custom_fields_roles VALUES(22,5);
             INSERT INTO custom_values VALUES(8,'Version',9,21,'A&B'),(9,'Version',9,21,'Beta'),
                 (10,'Version',10,22,'Private owner field'),(11,'Version',13,22,'Override field');

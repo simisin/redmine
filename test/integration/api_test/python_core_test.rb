@@ -208,6 +208,48 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'native issue lists and details match Rails fields and paging' do
+    paths = %w[
+      /issues.json /issues.xml /issues/1.json /issues/2.xml /issues/5.json
+      /projects/1/issues.json /projects/ecookbook/issues.xml
+      /issues.json?project_id=1&status_id=* /projects/1/issues.json?subproject_id=!*
+      /issues.xml?status_id=closed /issues.json?status_id=open&tracker_id=1
+      /issues.xml?limit=2&offset=1&nometa=1 /issues.json?limit=3&page=2&sort=id:asc
+      /issues.json?status_id=1%7C2&sort=priority:desc,subject /issues.xml?assigned_to_id=!*
+      /issues.json?issue_id=1,2,4 /issues.xml?status_id=*&fixed_version_id=2
+    ]
+    assert_catalog_parity(paths)
+    %w[/issues/4.xml /issues/999999.json /projects/2/issues.json /projects/999999/issues.xml].each do |path|
+      get path
+      assert_includes [401, 403, 404], response.status
+      assert_equal response.status, native_responses([path]).first['status'], path
+    end
+  end
+
+  test 'native issue visibility follows private issues and role tracker restrictions' do
+    issue = Issue.find(1)
+    original = issue.is_private
+    issue.update_column(:is_private, true)
+    role = Role.generate!(:permissions => [:view_issues])
+    role.set_permission_trackers(:view_issues, [1])
+    role.save!
+    member = Member.create!(:project => Project.find(1), :principal => Group.anonymous, :roles => [role])
+    paths = %w[/issues.json /projects/1/issues.xml?status_id=* /projects/1/issues.json?subproject_id=!*]
+    assert_catalog_parity(paths)
+    response.parsed_body.fetch('issues').each do |entry|
+      assert_equal 1, entry.fetch('tracker').fetch('id')
+      assert_not entry.key?('spent_hours')
+      assert_not_equal 1, entry.fetch('id')
+    end
+    get '/issues/1.json'
+    assert_response :unauthorized
+    assert_equal response.status, native_responses(['/issues/1.json']).first['status']
+  ensure
+    issue.update_column(:is_private, original) if issue
+    member&.destroy!
+    role&.destroy!
+  end
+
   test 'anonymous catalog access follows the current login requirement' do
     Setting.login_required = '1'
     get '/trackers.json'
