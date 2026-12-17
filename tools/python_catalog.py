@@ -197,10 +197,38 @@ ASSOCIATIONS = {
 }
 
 
+ISSUE_ARRAYS = {
+    "attachments": ("attachment", ()),
+    "children": ("issue", ("id",)),
+    "journals": ("journal", ("id",)),
+    "details": ("detail", ("property", "name")),
+    "relations": ("relation", ("id", "issue_id", "issue_to_id", "relation_type", "delay")),
+}
+
+
+def _issue_array(name: str, entries: list[dict]) -> Iterator[str]:
+    child, attributes = ISSUE_ARRAYS[name]
+    yield f'<{name} type="array">'
+    for entry in entries:
+        attrs = "".join(
+            f' {key}="{_escape_attribute(str(entry[key])) if entry[key] is not None else ""}"'
+            for key in attributes
+        )
+        if name == "relations":
+            yield f"<{child}{attrs}/>"
+        else:
+            yield f"<{child}{attrs}>"
+            yield from _xml_fields({k: v for k, v in entry.items() if k not in attributes})
+            yield f"</{child}>"
+    yield f"</{name}>"
+
+
 def _xml_fields(item: dict) -> Iterator[str]:
     for name, value in item.items():
         if isinstance(value, dict):
             yield f"<{name} {_attributes(value)}/>"
+        elif name in ISSUE_ARRAYS:
+            yield from _issue_array(name, value)
         elif name in ASSOCIATIONS:
             yield f'<{name} type="array">'
             for relation in value:

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from python_catalog import MAX_ROWS, MAX_VALUES, LoginRequired, _boolean, document, public_snapshot
+from python_core_issue_includes import add_includes, issue_includes
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, anonymous_roles,
     assignees, pagination, permissions_for, project_row, query_parameters, require_public, timestamp,
@@ -286,9 +287,11 @@ def _items(db, rows, access, settings):
     return list(items.values())
 
 
-def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool) -> bytes:
+def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
+                origin: str, thumbnails: str) -> bytes:
     detail = route["id"]
-    params = query_parameters(query, set() if detail else PARAMS)
+    params = query_parameters(query, {"include"} if detail else PARAMS | {"include"})
+    requested = issue_includes(params.pop("include", ""), bool(detail))
     if (route["key"] and "project_id" in params) or params.get("project_id") == "":
         raise InvalidProjectQuery
     offset, limit = pagination(params)
@@ -321,6 +324,8 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool) ->
         if detail and not rows:
             raise LoginRequired
         items = _items(db, rows, access, settings)
+        if items and requested:
+            add_includes(db, access, items, requested, bool(detail), origin, thumbnails)
     if detail:
         return document("issue", items[0], route["format"])
     return document("issues", items, route["format"], **metadata)

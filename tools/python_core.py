@@ -35,15 +35,22 @@ CREDENTIAL_HEADERS = {
 class PythonCore:
     """Serve native reads without a Rails application, private approvals or proxy requests."""
 
-    def __init__(self, database: Path, public_host: str):
+    def __init__(self, database: Path, public_host: str, *, thumbnails: str = "none",
+                 public_scheme: str | None = None):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
-            char.isspace() or char in "/?#@," for char in public_host
+            not char.isprintable() or char.isspace() or char in "/?#@,\\" for char in public_host
         ):
             raise ValueError("Invalid public host")
         self.database = database
         self.host = public_host.lower().encode("ascii")
+        if public_scheme not in (None, "http", "https"):
+            raise ValueError("Invalid public scheme")
+        self.public_scheme = public_scheme
+        if thumbnails not in ("none", "images", "images_and_pdf"):
+            raise ValueError("Invalid attachment thumbnail mode")
+        self.thumbnails = thumbnails
         self.readers = asyncio.Semaphore(8)
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
@@ -129,10 +136,18 @@ class PythonCore:
                         query = ProjectQuery.parse(project, raw_query, nometa)
                         extension = query.format_name
                         body = await asyncio.to_thread(read_projects, self.database, query)
-                    elif dynamic:
-                        extension = dynamic["format"]
-                        reader = read_issues if issue else read_resource
-                        body = await asyncio.to_thread(reader, self.database, dynamic, raw_query, nometa)
+                    elif issue:
+                        extension = issue["format"]
+                        scheme = self.public_scheme or scope.get("scheme", "http")
+                        if scheme not in ("http", "https"):
+                            return await respond(400)
+                        origin = f"{scheme}://{self.host.decode('ascii')}"
+                        body = await asyncio.to_thread(
+                            read_issues, self.database, issue, raw_query, nometa, origin, self.thumbnails,
+                        )
+                    elif resource:
+                        extension = resource["format"]
+                        body = await asyncio.to_thread(read_resource, self.database, resource, raw_query, nometa)
                     else:
                         root, extension = CATALOG[path]
                         body = await asyncio.to_thread(read_catalog, self.database, root, extension)
@@ -170,4 +185,6 @@ def create_app() -> PythonCore:
     return PythonCore(
         database=Path(os.environ["REDMINE_PYTHON_CORE_SQLITE_DB"]),
         public_host=os.environ["REDMINE_PYTHON_CORE_PUBLIC_HOST"],
+        public_scheme=os.environ.get("REDMINE_PYTHON_CORE_PUBLIC_SCHEME"),
+        thumbnails=os.environ.get("REDMINE_PYTHON_CORE_THUMBNAILS", "none"),
     )

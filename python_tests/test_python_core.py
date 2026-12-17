@@ -144,6 +144,32 @@ UPDATE issue_statuses SET default_done_ratio=100 WHERE id=1;
 """
 
 
+ISSUE_INCLUDES = """
+CREATE TABLE issue_relations(id INTEGER PRIMARY KEY, issue_from_id INTEGER, issue_to_id INTEGER,
+                             relation_type TEXT, delay INTEGER);
+INSERT INTO issue_relations VALUES(1,1,2,'blocks',NULL),(2,3,1,'relates',NULL),(3,5,1,'precedes',2);
+CREATE TABLE attachments(id INTEGER PRIMARY KEY, container_type TEXT, container_id INTEGER, filename TEXT,
+                         filesize INTEGER, content_type TEXT, description TEXT, author_id INTEGER, created_on TEXT);
+INSERT INTO attachments VALUES(1,'Issue',1,'a b#日.png',41,'image/png','A & B',21,'2025-02-02'),
+    (2,'Issue',1,'info.pdf',20,'application/pdf',NULL,21,'2025-02-01'),
+    (3,'Document',1,'unrelated.txt',10,NULL,NULL,21,'2025-01-01');
+CREATE TABLE journals(id INTEGER PRIMARY KEY, journalized_type TEXT, journalized_id INTEGER,
+                      user_id INTEGER, notes TEXT, created_on TEXT, updated_on TEXT,
+                      updated_by_id INTEGER, private_notes INTEGER);
+INSERT INTO journals VALUES(1,'Issue',1,21,'Public','2025-01-02','2025-02-01',21,0),
+    (2,'Issue',1,21,'Private note','2025-01-01','2025-01-01',NULL,1),
+    (3,'Issue',1,21,'','2025-01-03','2025-01-03',NULL,0),
+    (4,'Issue',1,21,'','2025-01-04','2025-01-04',NULL,0);
+CREATE TABLE journal_details(id INTEGER PRIMARY KEY, journal_id INTEGER, property TEXT, prop_key TEXT,
+                             old_value TEXT, value TEXT);
+INSERT INTO journal_details VALUES(1,1,'attr','status_id','1','2'),(2,1,'relation','blocks',NULL,'2'),
+    (3,1,'relation','relates','3',NULL),(4,3,'cf','51',NULL,'Restricted change'),
+    (5,4,'relation','precedes','5',NULL);
+INSERT INTO custom_fields VALUES(51,5,'IssueCustomField','Restricted',0,0,1);
+INSERT INTO custom_fields_trackers VALUES(51,1);
+"""
+
+
 class CoreTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -265,6 +291,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["lifespan.startup.complete", "lifespan.shutdown.complete"], sent)
 
     async def test_standalone_uvicorn_without_a_ruby_runtime(self):
+        self.db.executescript(ISSUE_INCLUDES)
         socket = self.path.parent / "core.sock"
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "uvicorn", "--app-dir", str(Path(__file__).resolve().parents[1] / "tools"),
@@ -285,7 +312,9 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                              "/projects.xml", "/projects/cookbook.json", "/projects/1.xml",
                              "/projects/cookbook/issue_categories.json", "/issue_categories/1.xml",
                              "/projects/1/wiki/index.xml", "/projects/cookbook/versions.json", "/versions/9.xml",
-                             "/issues.json", "/issues/1.xml", "/projects/cookbook/issues.xml?status_id=*"):
+                             "/issues.json", "/issues/1.xml", "/projects/cookbook/issues.xml?status_id=*",
+                             "/issues/1.xml?include=journals,relations,children,attachments",
+                             "/issues.json?include=attachments,relations"):
                     response = await client.get(path)
                     self.assertEqual(200, response.status_code, path)
                     self.assertTrue(response.content)
@@ -394,7 +423,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         for url, status in [
             ("/issues/2.json", 401), ("/issues/3.xml", 401), ("/issues/999.xml", 404),
             ("/issues.json?query_id=2", 400), ("/issues.json?sort=user", 400),
-            ("/issues/1.xml?include=journals", 400), ("/issues.json?tracker_id=1&tracker_id=2", 400),
+            ("/issues.xml?include=journals", 400), ("/issues.json?tracker_id=1&tracker_id=2", 400),
+            ("/issues/1.json?include=unknown", 400), ("/issues.json?include=children", 400),
             ("/projects/1/issues.json?project_id=6", 400), ("/issues.json?status_id=other", 400),
         ]:
             self.assertEqual(status, (await self.client.get(url)).status_code, url)
@@ -448,6 +478,102 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.db.execute("UPDATE issue_statuses SET name='Open' WHERE id=2")
             self.db.execute("UPDATE issues SET lft=NULL WHERE id=1")
         self.assertEqual(503, (await self.client.get("/issues/1.xml")).status_code)
+
+    async def test_issue_relation_visibility_and_journal_details_follow_live_policy(self):
+        self.db.executescript(ISSUE_INCLUDES)
+        url = "/issues/1.json?include=journals,relations"
+        original = await self.client.get(url)
+        issue = original.json()["issue"]
+        self.assertEqual([3], [rel["id"] for rel in issue["relations"]])
+        self.assertEqual(2, issue["relations"][0]["delay"])
+        self.assertEqual([1, 4], [entry["id"] for entry in issue["journals"]])
+        self.assertEqual(["status_id"], [d["name"] for d in issue["journals"][0]["details"]])
+        self.assertNotIn("Private note", original.text)
+        self.assertNotIn("Restricted change", original.text)
+        with self.db:
+            self.db.execute("UPDATE issues SET is_private=1 WHERE id=5")
+        changed = await self.client.get(url, headers={"If-None-Match": original.headers["etag"]})
+        self.assertEqual(200, changed.status_code)
+        self.assertNotIn("relations", changed.json()["issue"])
+        self.assertEqual([1], [j["id"] for j in changed.json()["issue"]["journals"]])
+        listed = await self.client.get("/issues.json?include=relations")
+        self.assertEqual([], listed.json()["issues"][0]["relations"])
+        with self.db:
+            self.db.execute("UPDATE roles SET permissions=permissions || '- :view_private_notes' WHERE id=5")
+            self.db.execute("INSERT INTO custom_fields_roles VALUES(51,5)")
+        updated = (await self.client.get(url)).json()["issue"]["journals"]
+        self.assertEqual([2, 1, 3], [j["id"] for j in updated])
+        self.assertTrue(updated[0]["private_notes"])
+        self.assertEqual("Restricted change", updated[-1]["details"][0]["new_value"])
+
+    async def test_issue_attachments_use_configured_host_and_thumbnail_mode(self):
+        self.db.executescript(ISSUE_INCLUDES)
+        url = "/issues/1.json?include=attachments"
+        pdf, image = (await self.client.get(url)).json()["issue"]["attachments"]
+        self.assertNotIn("thumbnail_url", pdf)
+        self.assertNotIn("thumbnail_url", image)
+        self.assertEqual("https://redmine.example/attachments/download/1/a%20b%23%E6%97%A5.png",
+                         image["content_url"])
+        self.assertEqual("Test User", image["author"]["name"])
+        for mode, expected in (("images", [1]), ("images_and_pdf", [2, 1])):
+            app = PythonCore(self.path, "redmine.example", thumbnails=mode)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                         base_url="https://redmine.example") as client:
+                xml = await client.get("/issues/1.xml?include=attachments")
+                files = ElementTree.fromstring(xml.content).find("attachments")
+                self.assertEqual(expected, [int(f.findtext("id")) for f in files if f.findtext("thumbnail_url")])
+        with self.db:
+            self.db.execute("UPDATE attachments SET filename='other/name' WHERE id=1")
+        self.assertEqual(503, (await self.client.get(url)).status_code)
+        self.assertEqual(200, (await self.client.get("/issues/1.json")).status_code)
+
+    async def test_issue_attachments_respect_public_scheme_on_a_local_socket(self):
+        self.db.executescript(ISSUE_INCLUDES)
+        with patch.dict(os.environ, {"REDMINE_PYTHON_CORE_SQLITE_DB": str(self.path),
+                                    "REDMINE_PYTHON_CORE_PUBLIC_HOST": "redmine.example",
+                                    "REDMINE_PYTHON_CORE_PUBLIC_SCHEME": "https",
+                                    "REDMINE_PYTHON_CORE_THUMBNAILS": "images"}):
+            app = create_app()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://redmine.example") as client:
+            result = await client.get("/issues/1.json?include=attachments")
+        image = result.json()["issue"]["attachments"][1]
+        self.assertTrue(image["content_url"].startswith("https://redmine.example/"))
+        self.assertEqual("https://redmine.example/attachments/thumbnail/1", image["thumbnail_url"])
+        with self.assertRaises(ValueError):
+            PythonCore(self.path, "redmine.example", public_scheme="unsupported")
+
+    async def test_issue_journal_rejects_invalid_text_and_recovers(self):
+        self.db.executescript(ISSUE_INCLUDES)
+        url = "/issues/1.xml?include=journals"
+        with self.db:
+            self.db.execute("UPDATE journals SET notes=x'0102' WHERE id=1")
+        rejected = await self.client.get(url)
+        self.assertEqual(503, rejected.status_code)
+        self.assertEqual(b"", rejected.content)
+        with self.db:
+            self.db.execute("UPDATE journals SET notes='Recovered' WHERE id=1")
+        self.assertIn("Recovered", (await self.client.get(url)).text)
+
+    async def test_issue_children_stop_at_hidden_ancestors_and_obey_limits(self):
+        self.db.executescript("""
+            UPDATE issues SET rgt=8 WHERE id=1;
+            UPDATE issues SET root_id=1, parent_id=1, lft=2, rgt=5 WHERE id=2;
+            UPDATE issues SET root_id=1, parent_id=2, lft=3, rgt=4 WHERE id=5;
+            INSERT INTO issues(id,root_id,parent_id,project_id,is_private,lft,rgt) VALUES(6,1,1,1,0,6,7);
+        """)
+        url = "/issues/1.json?include=children"
+        visible = (await self.client.get(url)).json()["issue"]["children"]
+        self.assertEqual([6], [child["id"] for child in visible])
+        self.assertNotIn("children", visible[0])
+        with self.db:
+            self.db.execute("UPDATE issues SET is_private=0 WHERE id=2")
+        tree = (await self.client.get(url)).json()["issue"]["children"]
+        self.assertEqual(5, tree[0]["children"][0]["id"])
+        with patch("python_core_issue_includes.MAX_DEPTH", 1):
+            rejected = await self.client.get(url)
+            self.assertEqual(503, rejected.status_code)
+            self.assertEqual(b"", rejected.content)
 
     async def test_issue_subtree_totals_use_independent_visibility_scopes(self):
         self.db.executescript("""
