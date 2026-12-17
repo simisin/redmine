@@ -98,6 +98,21 @@ CREATE TABLE wiki_contents(page_id INTEGER,version INTEGER,updated_on TEXT);
 INSERT INTO wiki_contents VALUES(1,1,'2025-01-01'),(2,3,'2025-04-01'),(3,1,'2025-02-01');
 ALTER TABLE enumerations ADD COLUMN parent_id INTEGER;
 UPDATE enumerations SET project_id=1, parent_id=1 WHERE id=2;
+ALTER TABLE projects ADD COLUMN rgt INTEGER;
+UPDATE projects SET rgt = CASE WHEN id=1 THEN 6 WHEN id=2 THEN 9 ELSE lft+1 END;
+CREATE TABLE versions(
+    id INTEGER PRIMARY KEY, project_id INTEGER, sharing TEXT, name TEXT,
+    description TEXT, status TEXT DEFAULT 'open', effective_date TEXT, wiki_page_title TEXT,
+    created_on TEXT DEFAULT '2025-01-01',updated_on TEXT DEFAULT '2025-02-01'
+);
+INSERT INTO versions(id, project_id, sharing, name) VALUES
+    (9,1,'none','Next'),(10,2,'system','Shared'),(11,2,'none','Private'),
+    (12,5,'system','Archived'),(13,6,'hierarchy','Child release'),(14,4,'tree','Other tree');
+CREATE TABLE issues(id INTEGER PRIMARY KEY,project_id INTEGER,fixed_version_id INTEGER,
+                    is_private INTEGER,estimated_hours REAL);
+INSERT INTO issues VALUES(1,1,9,0,2.5),(2,1,9,1,30),(3,2,9,0,20),(4,6,9,0,1.5),(5,1,13,0,5);
+CREATE TABLE time_entries(issue_id INTEGER,hours REAL);
+INSERT INTO time_entries VALUES(1,1.25),(2,0.25),(5,20);
 """
 
 
@@ -241,7 +256,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 for path in ("/up", "/up.json", *CATALOG, "/projects.json?limit=1",
                              "/projects.xml", "/projects/cookbook.json", "/projects/1.xml",
                              "/projects/cookbook/issue_categories.json", "/issue_categories/1.xml",
-                             "/projects/1/wiki/index.xml"):
+                             "/projects/1/wiki/index.xml", "/projects/cookbook/versions.json", "/versions/9.xml"):
                     response = await client.get(path)
                     self.assertEqual(200, response.status_code, path)
                     self.assertTrue(response.content)
@@ -306,13 +321,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("custom_fields", (await self.client.get("/projects/3.json")).json()["project"])
 
     async def test_default_version_respects_project_visibility_and_sharing(self):
-        self.db.executescript("""
-            ALTER TABLE projects ADD COLUMN rgt INTEGER;
-            UPDATE projects SET rgt = CASE WHEN id=1 THEN 6 ELSE lft+1 END;
-            CREATE TABLE versions(id INTEGER PRIMARY KEY, project_id INTEGER, sharing TEXT, name TEXT);
-            INSERT INTO versions VALUES(9,1,'none','Next');
-            UPDATE projects SET default_version_id=9 WHERE id=6;
-        """)
+        with self.db:
+            self.db.execute("UPDATE projects SET default_version_id=9 WHERE id=6")
         url = "/projects/nested.json"
         for owner, sharing, status in (
             (6, "none", 200), (1, "none", 503), (1, "descendants", 200), (1, "tree", 200),
@@ -321,7 +331,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(owner=owner, sharing=sharing):
                 with self.db:
-                    self.db.execute("UPDATE versions SET project_id=?, sharing=?", (owner, sharing))
+                    self.db.execute("UPDATE versions SET project_id=?, sharing=? WHERE id=9", (owner, sharing))
                 result = await self.client.get(url)
                 self.assertEqual(status, result.status_code)
                 if status == 200:
@@ -329,6 +339,73 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(b"", result.content)
                     self.assertNotIn("etag", result.headers)
+
+    async def test_version_list_uses_destination_sharing_and_owner_field_permissions(self):
+        self.db.executescript("""
+            INSERT INTO enabled_modules VALUES(5,6,'issue_tracking');
+            INSERT INTO custom_fields VALUES(21,1,'VersionCustomField','Public',1,1),
+                                            (22,2,'VersionCustomField','Restricted',0,0);
+            INSERT INTO custom_fields_roles VALUES(22,5);
+            INSERT INTO custom_values VALUES(8,'Version',9,21,'A&B'),(9,'Version',9,21,'Beta'),
+                (10,'Version',10,22,'Private owner field'),(11,'Version',13,22,'Override field');
+            INSERT INTO members VALUES(2,13,6);
+            INSERT INTO member_roles VALUES(2,8);
+        """)
+        path = "/projects/cookbook/versions"
+        response = await self.client.get(path + ".json")
+        data = response.json()
+        self.assertEqual(3, data["total_count"])
+        self.assertEqual([9, 10, 13], [v["id"] for v in data["versions"]])
+        local, shared, child = data["versions"]
+        self.assertEqual(["A&B", "Beta"], local["custom_fields"][0]["value"])
+        self.assertEqual([21, 22], [f["id"] for f in local["custom_fields"]])
+        for other in (shared, child):
+            self.assertEqual([21], [f["id"] for f in other["custom_fields"]])
+        self.assertNotIn("estimated_hours", local)
+        root = ElementTree.fromstring((await self.client.get(path + ".xml?nometa=1")).content)
+        self.assertEqual({"type": "array"}, root.attrib)
+        self.assertEqual(["version"] * 3, [v.tag for v in root])
+        self.assertEqual(401, (await self.client.get("/versions/10.xml")).status_code)
+        with self.db:
+            self.db.execute("UPDATE versions SET sharing='none' WHERE id=10")
+        changed = await self.client.get(path + ".json", headers={"If-None-Match": response.headers["etag"]})
+        self.assertEqual([9, 13], [v["id"] for v in changed.json()["versions"]])
+
+    async def test_version_detail_estimates_and_time_permission(self):
+        url = "/versions/9.json"
+        first = (await self.client.get(url)).json()["version"]
+        self.assertEqual(2.5, first["estimated_hours"])
+        self.assertEqual(1.5, first["spent_hours"])
+        with self.db:
+            self.db.execute("INSERT INTO enabled_modules VALUES(5,6,'issue_tracking')")
+        self.assertEqual(4.0, (await self.client.get(url)).json()["version"]["estimated_hours"])
+        with self.db:
+            self.db.execute("INSERT INTO members VALUES(2,13,6)")
+            self.db.execute("INSERT INTO member_roles VALUES(2,8)")
+        self.assertEqual(first, (await self.client.get(url)).json()["version"])
+        with self.db:
+            self.db.execute("DELETE FROM enabled_modules WHERE name='time_tracking'")
+        restricted = await self.client.get(url)
+        self.assertNotIn("estimated_hours", restricted.json()["version"])
+        self.assertNotIn("spent_hours", restricted.json()["version"])
+        with self.db:
+            self.db.execute("UPDATE roles SET permissions='--- [:manage_categories]'")
+        denied = await self.client.get(url, headers={"If-None-Match": restricted.headers["etag"]})
+        self.assertEqual(401, denied.status_code)
+        self.assertNotIn("etag", denied.headers)
+
+    async def test_version_errors_and_size_limits(self):
+        for url, code in [
+            ("/versions/12.xml", 403), ("/projects/nested/versions.json", 403),
+            ("/versions/9999.json", 404), ("/projects/nonexistent/versions.json", 404),
+            ("/versions/9.xml?nometa=1", 400), ("/projects/1/versions.json?limit=1", 400),
+        ]:
+            self.assertEqual(code, (await self.client.get(url)).status_code, url)
+        with patch("python_core_versions.MAX_ROWS", 2):
+            self.assertEqual(503, (await self.client.get("/projects/1/versions.json")).status_code)
+        with self.db:
+            self.db.execute("UPDATE versions SET effective_date='2025-02-30' WHERE id=9")
+        self.assertEqual(503, (await self.client.get("/versions/9.xml")).status_code)
 
     async def test_category_assignees_order_and_metadata(self):
         with self.db:

@@ -224,6 +224,7 @@ def _xml_fields(item: dict) -> Iterator[str]:
 
 COLLECTION_ITEMS = {
     **ITEM_NAMES, "projects": "project", "issue_categories": "issue_category", "wiki_pages": "wiki_page",
+    "versions": "version",
 }
 
 

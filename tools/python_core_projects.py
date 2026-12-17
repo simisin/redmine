@@ -202,24 +202,27 @@ def _display_name(person: sqlite3.Row, fmt: str) -> dict:
     return {"id": identifier, "name": _text(formats[fmt], required=True)}
 
 
+# Project#shared_versions applies these sharing modes to a destination project.
+VERSION_SHARING = """
+AND (owner.id = target.id OR v.sharing = 'system'
+  OR (v.sharing IN ('hierarchy', 'descendants')
+      AND owner.lft < target.lft AND owner.rgt > target.rgt)
+  OR (v.sharing = 'hierarchy' AND owner.lft > target.lft AND owner.rgt < target.rgt)
+  OR (v.sharing = 'tree' AND EXISTS (
+      SELECT 1 FROM projects root WHERE root.parent_id IS NULL
+      AND root.lft <= target.lft AND root.rgt >= target.rgt
+      AND root.lft <= owner.lft AND root.rgt >= owner.rgt)))
+"""
+
+
 def _defaults(db: sqlite3.Connection, row: sqlite3.Row, item: dict) -> None:
     if row["default_version_id"] is not None:
         # Apply Project#shared_versions within the visible project tree.
         version = db.execute(
-            """
-            SELECT v.id, v.name FROM versions v
-            JOIN projects owner ON owner.id = v.project_id
-            JOIN projects target ON target.id = ?
-            WHERE v.id = ? AND owner.is_public = 1 AND owner.status IN (1, 5)
-            AND (owner.id = target.id OR v.sharing = 'system'
-              OR (v.sharing IN ('hierarchy', 'descendants')
-                  AND owner.lft < target.lft AND owner.rgt > target.rgt)
-              OR (v.sharing = 'hierarchy' AND owner.lft > target.lft AND owner.rgt < target.rgt)
-              OR (v.sharing = 'tree' AND EXISTS (
-                  SELECT 1 FROM projects root WHERE root.parent_id IS NULL
-                  AND root.lft <= target.lft AND root.rgt >= target.rgt
-                  AND root.lft <= owner.lft AND root.rgt >= owner.rgt)))
-            """, (row["id"], _id(row["default_version_id"])),
+            "SELECT v.id, v.name FROM versions v JOIN projects owner ON owner.id = v.project_id "
+            "JOIN projects target ON target.id = ? "
+            "WHERE v.id = ? AND owner.is_public = 1 AND owner.status IN (1, 5) "
+            + VERSION_SHARING, (row["id"], _id(row["default_version_id"])),
         ).fetchone()
         if version is None:
             raise ValueError("Unsupported default version")
@@ -256,46 +259,52 @@ def anonymous_roles(db: sqlite3.Connection, ids: list[int]) -> dict[int, list[sq
     return {pid: overrides.get(pid, builtin) for pid in ids}
 
 
-def _project_fields(db: sqlite3.Connection, items: dict, roles: dict) -> None:
+def add_custom_fields(db: sqlite3.Connection, model: str, items: dict, roles_by_item: dict) -> None:
+    """Apply field grants in the owning project of each record."""
+    if not items:
+        return
+    field_type = model + "CustomField"
     fields = db.execute(
-        "SELECT id, name, multiple, visible FROM custom_fields WHERE type='ProjectCustomField' "
-        "ORDER BY position LIMIT ?", (MAX_ROWS + 1,),
+        "SELECT id, name, multiple, visible FROM custom_fields WHERE type=? "
+        "ORDER BY position LIMIT ?", (field_type, MAX_ROWS + 1,),
     ).fetchall()
     if not fields:
         return
     if len(fields) > MAX_ROWS or len(fields) * len(items) > MAX_VALUES:
-        raise ValueError("Too many project fields")
+        raise ValueError("Too many custom fields")
     field_roles = defaultdict(set)
     for index, (field_id, role_id) in enumerate(db.execute(
         "SELECT custom_field_id, role_id FROM custom_fields_roles cr "
-        "JOIN custom_fields f ON f.id = cr.custom_field_id WHERE f.type='ProjectCustomField' LIMIT ?",
-        (MAX_VALUES + 1,),
-    )):
+        "JOIN custom_fields f ON f.id = cr.custom_field_id WHERE f.type=? LIMIT ?",
+        (field_type, MAX_VALUES + 1,),
+    ).fetchall()):
         if index >= MAX_VALUES:
             raise ValueError("Too many field roles")
         field_roles[field_id].add(role_id)
 
     visible = {}
-    for pid in items:
-        role_ids = {_id(role["id"]) for role in roles[pid]}
-        visible[pid] = {field["id"]: field for field in fields if
-                        _boolean(field["visible"]) or role_ids & field_roles[field["id"]]}
+    for item_id in items:
+        role_ids = {_id(role["id"]) for role in roles_by_item[item_id]}
+        visible[item_id] = {
+            field["id"]: field for field in fields
+            if _boolean(field["visible"]) or role_ids & field_roles[field["id"]]
+        }
     marks = ",".join("?" for _ in items)
     values = defaultdict(list)
     rows = db.execute(
         "SELECT customized_id, custom_field_id, value FROM custom_values "
-        f"WHERE customized_type='Project' AND customized_id IN ({marks}) ORDER BY id LIMIT ?",
-        (*items, MAX_VALUES + 1),
-    )
-    for index, (pid, field_id, value) in enumerate(rows):
+        f"WHERE customized_type=? AND customized_id IN ({marks}) ORDER BY id LIMIT ?",
+        (model, *items, MAX_VALUES + 1),
+    ).fetchall()
+    for index, (item_id, field_id, value) in enumerate(rows):
         if index >= MAX_VALUES:
-            raise ValueError("Too many project values")
-        if field_id in visible[pid]:
-            values[pid, field_id].append(_text(value))
-    for pid, item in items.items():
-        if visible[pid]:
+            raise ValueError("Too many custom values")
+        if field_id in visible[item_id]:
+            values[item_id, field_id].append(_text(value))
+    for item_id, item in items.items():
+        if visible[item_id]:
             item["custom_fields"] = [
-                custom_field(field, values[pid, field_id]) for field_id, field in visible[pid].items()
+                custom_field(field, values[item_id, field_id]) for field_id, field in visible[item_id].items()
             ]
 
 
@@ -404,7 +413,7 @@ def _projects(db: sqlite3.Connection, query: ProjectQuery) -> tuple[list[dict], 
             _defaults(db, row, item)
         items[item["id"]] = item
     roles = anonymous_roles(db, list(items))
-    _project_fields(db, items, roles)
+    add_custom_fields(db, "Project", items, roles)
     _includes(db, items, roles, query.include)
     for row in rows:
         item = items[row["id"]]

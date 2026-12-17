@@ -20,6 +20,8 @@ The final architecture has a Python ASGI application as the public core. A priva
 - `/projects/{id-or-identifier}/issue_categories`
 - `/issue_categories/{id}`
 - `/projects/{id-or-identifier}/wiki/index`
+- `/projects/{id-or-identifier}/versions`
+- `/versions/{id}`
 
 Use a plugin-free Redmine SQLite database under the application account. Start with a disposable copy in a private directory. The application requires both `rest_api_enabled=1` and `login_required=0` as explicit rows in `settings` and a single anonymous principal. Preserve the database and its WAL sidecars as a consistent set when using WAL mode. A private local example using Python 3.11 or newer follows.
 
@@ -46,7 +48,11 @@ Both project routes accept a comma-separated `include` list of `trackers`, `issu
 
 Category reads require issue tracking and permission to view issues or manage categories. The category list includes a total unless suppressed with `nometa=1` or `X-Redmine-Nometa`. The wiki index requires the wiki module and permission to view wiki pages. It returns page titles, parent titles, versions, project references and timestamps. Each list is limited to 256 entries. Oversized lists and ambiguous wiki records return 503 without a partial response.
 
-The standalone app rejects credentials, cookies, writes and unsupported input. Only project lists, project details and category lists accept query parameters. Unsupported filters and duplicate parameters return 400. A disabled or unspecified API policy returns 403. Required login returns 401 when the API is enabled. Unexpected plugin entries, plugin migration records, plugin settings or unavailable data prevent database reads. Keep the Rails application for authenticated, customized or plugin-backed installations. No automatic traffic switch occurs. The default front's route ledger still tracks Rails ownership.
+Version lists require issue tracking and permission to view issues in the requested project. They include local and shared versions, up to 256 entries. Use `nometa=1` or `X-Redmine-Nometa` to omit the count. As in Redmine, a system-wide version can appear with its owner's name and ID even when the owner is private or scheduled for deletion. Archiving the owner removes the shared entry. The owner's roles determine custom field visibility.
+
+Version details require direct access to the owning project and permission to view its issues. Only viewers with time entry access there receive hour totals. Estimated hours cover visible issues. Spent hours include all time entries linked to issues in the version, including private issues. Unsupported tracker restrictions or more than 256 projects to evaluate for estimates return 503.
+
+The standalone app rejects credentials, cookies, writes and unsupported input. Only project lists, project details, version lists and category lists accept query parameters. Unsupported filters and duplicate parameters return 400. A disabled or unspecified API policy returns 403. Required login returns 401 when the API is enabled. Unexpected plugin entries, plugin migration records, plugin settings or unavailable data prevent database reads. Keep the Rails application for authenticated, customized or plugin-backed installations. No automatic traffic switch occurs. The default front's route ledger still tracks Rails ownership.
 
 Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI interface and real Uvicorn socket. With a disposable SQLite Rails test database, run `bundle exec rails test test/integration/api_test/python_core_test.rb` to compare response bytes, content types, cache policy and ETags against Redmine.
 
@@ -54,7 +60,7 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-The next candidate is the project version list. Compare `Project#shared_versions` with the standalone default version lookup, including system-wide versions owned by private projects. Define and test visibility and custom field behavior before serving lists. Version details also need issue visibility and time totals. Keep default traffic on Rails through these comparisons.
+The next candidate is the issue list. Reuse the project visibility checks from version estimates and compare private issues, tracker restrictions, status filters, pagination and field visibility against Rails. Keep default traffic on Rails through these comparisons.
 
 Full data compatibility still requires representative database and attachment migration tests. Track unchanged Ruby extensions in [plugin compatibility](PLUGIN_COMPATIBILITY.md). The remaining work includes authenticated routes, writes, background operations, the remaining RedMica and UI features, Gantt and agile parity, Git host reconciliation after missed events, and compatible dependency updates.
 
