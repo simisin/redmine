@@ -167,6 +167,15 @@ INSERT INTO journal_details VALUES(1,1,'attr','status_id','1','2'),(2,1,'relatio
     (5,4,'relation','precedes','5',NULL);
 INSERT INTO custom_fields VALUES(51,5,'IssueCustomField','Restricted',0,0,1);
 INSERT INTO custom_fields_trackers VALUES(51,1);
+CREATE TABLE watchers(id INTEGER PRIMARY KEY, watchable_type TEXT, watchable_id INTEGER, user_id INTEGER);
+INSERT INTO watchers VALUES(1,'Issue',1,22),(2,'Message',1,21),(3,'Issue',1,21);
+CREATE TABLE repositories(id INTEGER PRIMARY KEY, project_id INTEGER);
+CREATE TABLE changesets(id INTEGER PRIMARY KEY, repository_id INTEGER, revision TEXT, user_id INTEGER,
+                        comments TEXT, committed_on TEXT);
+CREATE TABLE changesets_issues(changeset_id INTEGER, issue_id INTEGER);
+CREATE TABLE groups_users(group_id INTEGER, user_id INTEGER);
+CREATE TABLE workflows(type TEXT, role_id INTEGER, tracker_id INTEGER, old_status_id INTEGER,
+                       new_status_id INTEGER, author INTEGER, assignee INTEGER);
 """
 
 
@@ -314,6 +323,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                              "/projects/1/wiki/index.xml", "/projects/cookbook/versions.json", "/versions/9.xml",
                              "/issues.json", "/issues/1.xml", "/projects/cookbook/issues.xml?status_id=*",
                              "/issues/1.xml?include=journals,relations,children,attachments",
+                             "/issues/1.json?include=watchers,changesets,allowed_statuses",
                              "/issues.json?include=attachments,relations"):
                     response = await client.get(path)
                     self.assertEqual(200, response.status_code, path)
@@ -478,6 +488,97 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.db.execute("UPDATE issue_statuses SET name='Open' WHERE id=2")
             self.db.execute("UPDATE issues SET lft=NULL WHERE id=1")
         self.assertEqual(503, (await self.client.get("/issues/1.xml")).status_code)
+
+    async def test_changesets_use_the_repository_project_and_live_grants(self):
+        self.db.executescript(ISSUE_INCLUDES + """
+            UPDATE roles SET permissions=permissions || '- :view_changesets' WHERE id=5;
+            INSERT INTO enabled_modules VALUES(5,2,'repository'),(6,3,'repository'),
+                (7,4,'repository'),(8,5,'repository');
+            INSERT INTO repositories VALUES(1,1),(2,2),(3,3),(4,4),(5,5);
+            INSERT INTO changesets VALUES
+                (1,1,'1',21,'Disabled','2025-01-01'),(2,2,'2',21,'Private','2025-01-01'),
+                (3,3,'abc&def',21,'Public <&>','2025-01-02'),(4,4,'4',NULL,NULL,'2025-01-01'),
+                (5,5,'5',21,'Archived','2025-01-01'),(6,3,'6',21,'Last','2025-01-02'),
+                (7,3,'7',21,'Unrelated','2025-01-01');
+            INSERT INTO changesets_issues VALUES(6,1),(5,1),(4,1),(3,1),(2,1),(1,1),(7,5);
+        """)
+        url = "/issues/1.json?include=changesets"
+        result = await self.client.get(url)
+        entries = result.json()["issue"]["changesets"]
+        self.assertEqual(["4", "abc&def", "6"], [e["revision"] for e in entries])
+        self.assertNotIn("user", entries[0])
+        self.assertEqual({"id": 21, "name": "Test User"}, entries[1]["user"])
+        self.assertEqual("2025-01-02T00:00:00Z", entries[1]["committed_on"])
+        xml = await self.client.get("/issues/1.xml?include=changesets")
+        self.assertIn('revision="abc&amp;def"', xml.text)
+        self.assertIn("Public &lt;&amp;&gt;", xml.text)
+        with self.db:
+            self.db.execute("INSERT INTO members VALUES(1,13,3)")
+            self.db.execute("INSERT INTO member_roles VALUES(1,8)")
+        changed = await self.client.get(url, headers={"If-None-Match": result.headers["etag"]})
+        self.assertEqual(200, changed.status_code)
+        self.assertEqual(["4"], [e["revision"] for e in changed.json()["issue"]["changesets"]])
+
+    async def test_watchers_require_a_grant_and_preserve_principal_order(self):
+        self.db.executescript(ISSUE_INCLUDES)
+        url = "/issues/1.json?include=watchers"
+        self.assertNotIn("watchers", (await self.client.get(url)).json()["issue"])
+        with self.db:
+            self.db.execute("UPDATE roles SET permissions=permissions || '- :view_issue_watchers' WHERE id=5")
+        watchers = (await self.client.get(url)).json()["issue"]["watchers"]
+        self.assertEqual([{"id": 22, "name": "QA & Ops"}, {"id": 21, "name": "Test User"}], watchers)
+        empty = await self.client.get("/issues/5.json?include=watchers")
+        self.assertEqual([], empty.json()["issue"]["watchers"])
+        with self.db:
+            self.db.executemany("INSERT INTO watchers VALUES(?,'Issue',1,21)", [(i,) for i in range(4, 259)])
+        self.assertEqual(503, (await self.client.get(url)).status_code)
+        for name in ("watchers", "changesets", "allowed_statuses"):
+            self.assertEqual(400, (await self.client.get("/issues.json?include=" + name)).status_code)
+
+    async def test_status_transitions_respect_roles_tracker_actor_and_current_status(self):
+        self.db.executescript(ISSUE_INCLUDES + """
+            INSERT INTO workflows VALUES('WorkflowTransition',5,1,2,1,0,1),
+                ('WorkflowTransition',5,1,2,1,1,0),('WorkflowTransition',5,2,2,1,0,0),
+                ('WorkflowTransition',5,1,1,1,0,0),('WorkflowTransition',8,1,2,1,0,0),
+                ('WorkflowPermission',5,1,2,1,0,0);
+            UPDATE issues SET assigned_to_id=22 WHERE id=1;
+            INSERT INTO groups_users VALUES(22,6);
+        """)
+        url = "/issues/1.json?include=allowed_statuses"
+        self.assertEqual([], (await self.client.get(url)).json()["issue"]["allowed_statuses"])
+        with self.db:
+            self.db.execute("UPDATE roles SET permissions=permissions || '- :add_issues' WHERE id=5")
+        statuses = (await self.client.get(url)).json()["issue"]["allowed_statuses"]
+        self.assertEqual([2, 1], [s["id"] for s in statuses])
+        self.assertEqual({"id": 1, "name": "Closed", "is_closed": True}, statuses[1])
+        with self.db:
+            self.db.execute("DELETE FROM groups_users")
+        self.assertEqual([], (await self.client.get(url)).json()["issue"]["allowed_statuses"])
+
+    async def test_status_constraints_include_hidden_blockers_descendants_and_ancestors(self):
+        self.db.executescript(ISSUE_INCLUDES + """
+            UPDATE roles SET permissions=permissions || '- :edit_issues' WHERE id=5;
+            INSERT INTO workflows VALUES('WorkflowTransition',5,1,2,1,0,0),('WorkflowTransition',5,1,2,1,0,0);
+            INSERT INTO issue_relations VALUES(4,2,1,'blocks',NULL);
+        """)
+
+        async def status_ids():
+            result = await self.client.get("/issues/1.json?include=allowed_statuses")
+            return [s["id"] for s in result.json()["issue"]["allowed_statuses"]]
+
+        self.assertEqual([2], await status_ids())
+        with self.db:
+            self.db.execute("UPDATE issues SET status_id=1 WHERE id=2")
+        self.assertEqual([2, 1], await status_ids())
+        with self.db:
+            self.db.execute("DELETE FROM issue_relations")
+            self.db.execute("UPDATE issues SET rgt=4 WHERE id=1")
+            self.db.execute("UPDATE issues SET root_id=1, parent_id=1, lft=2, rgt=3, status_id=2 WHERE id=2")
+        self.assertEqual([2], await status_ids())
+        with self.db:
+            self.db.execute("UPDATE issues SET root_id=2,parent_id=NULL,lft=1,rgt=4,status_id=1 WHERE id=2")
+            self.db.execute("UPDATE issues SET root_id=2,parent_id=2,lft=2,rgt=3 WHERE id=1")
+        self.assertEqual([1], await status_ids())
 
     async def test_issue_relation_visibility_and_journal_details_follow_live_policy(self):
         self.db.executescript(ISSUE_INCLUDES)

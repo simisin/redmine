@@ -194,12 +194,15 @@ ASSOCIATIONS = {
     "time_entry_activities": "time_entry_activity",
     "enabled_modules": "enabled_module",
     "issue_custom_fields": "custom_field",
+    "watchers": "user",
+    "allowed_statuses": "status",
 }
 
 
 ISSUE_ARRAYS = {
     "attachments": ("attachment", ()),
     "children": ("issue", ("id",)),
+    "changesets": ("changeset", ("revision",)),
     "journals": ("journal", ("id",)),
     "details": ("detail", ("property", "name")),
     "relations": ("relation", ("id", "issue_id", "issue_to_id", "relation_type", "delay")),

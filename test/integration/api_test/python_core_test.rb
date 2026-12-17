@@ -297,6 +297,47 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     target.update_column(:is_private, private_issue) if target
   end
 
+  test 'native changesets follow repository permissions independently of the issue' do
+    issue = Issue.find(1)
+    changeset = Changeset.generate!(:repository => Repository.find(10), :user_id => 3,
+                                    :comments => 'Public revision <&>')
+    issue.changesets << changeset
+    paths = %w[/issues/1.xml?include=changesets,journals /issues/1.json?include=changesets,watchers,allowed_statuses]
+    assert_catalog_parity(paths)
+    assert_includes response.parsed_body.fetch('issue').fetch('changesets').pluck('comments'), 'Public revision <&>'
+    role = Role.generate!(:permissions => [:view_issues])
+    member = Member.create!(:project => issue.project, :principal => Group.anonymous, :roles => [role])
+    assert_catalog_parity(paths)
+    assert_empty response.parsed_body.fetch('issue').fetch('changesets')
+  ensure
+    member&.destroy!
+    role&.destroy!
+    changeset&.destroy!
+  end
+
+  test 'native watchers and status transitions match anonymous project roles' do
+    issue = Issue.find(2)
+    paths = %w[/issues/2.xml?include=allowed_statuses,watchers /issues/2.json?include=watchers,allowed_statuses]
+    assert_catalog_parity(paths)
+    assert_not response.parsed_body.fetch('issue').key?('watchers')
+    assert_empty response.parsed_body.fetch('issue').fetch('allowed_statuses')
+    role = Role.generate!(:permissions => [:view_issues, :view_issue_watchers, :edit_issues])
+    member = Member.create!(:project => issue.project, :principal => Group.anonymous, :roles => [role])
+    transition = WorkflowTransition.create!(:role => role, :tracker => issue.tracker,
+                                            :old_status => issue.status, :new_status => IssueStatus.find(5))
+    assert_catalog_parity(paths)
+    result = response.parsed_body.fetch('issue')
+    assert_equal [1, 3], result.fetch('watchers').pluck('id').sort
+    assert_includes result.fetch('allowed_statuses').pluck('id'), 5
+    transition.update_column(:author, true)
+    assert_catalog_parity(paths)
+    assert_empty response.parsed_body.fetch('issue').fetch('allowed_statuses')
+  ensure
+    transition&.destroy!
+    member&.destroy!
+    role&.destroy!
+  end
+
   test 'anonymous catalog access follows the current login requirement' do
     Setting.login_required = '1'
     get '/trackers.json'

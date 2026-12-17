@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import quote
 
 from python_catalog import MAX_ROWS, MAX_VALUES, _boolean
-from python_core_projects import InvalidProjectQuery, assignees, permissions_for, timestamp
+from python_core_projects import InvalidProjectQuery, anonymous_roles, assignees, permissions_for, timestamp
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
@@ -27,7 +27,7 @@ IMAGE_TYPES = {"avif", "bmp", "gif", "jpg", "jpe", "jpeg", "png", "webp"}
 def issue_includes(value: str, detail: bool) -> set[str]:
     allowed = {"attachments", "relations"}
     if detail:
-        allowed.update(("children", "journals"))
+        allowed.update(("children", "changesets", "journals", "watchers", "allowed_statuses"))
     requested = {part.strip() for part in value.split(",") if part.strip()}
     if requested - allowed:
         raise InvalidProjectQuery
@@ -138,6 +138,91 @@ def _attachments(db: sqlite3.Connection, items: dict, origin: str, thumbnails: s
         items[row["container_id"]]["attachments"].append(attachment)
 
 
+def _changesets(db: sqlite3.Connection, item: dict) -> None:
+    # A linked repository may belong to a project without issue tracking.
+    owners = _rows(db, """
+        SELECT DISTINCT p.id FROM changesets_issues link
+        JOIN changesets c ON c.id=link.changeset_id
+        JOIN repositories r ON r.id=c.repository_id JOIN projects p ON p.id=r.project_id
+        JOIN enabled_modules m ON m.project_id=p.id AND m.name='repository'
+        WHERE link.issue_id=? AND p.is_public=1 AND p.status IN (1,5)
+    """, (item["id"],))
+    roles = anonymous_roles(db, [_id(row["id"]) for row in owners])
+    allowed = [pid for pid, grants in roles.items() if "view_changesets" in permissions_for(grants)]
+    item["changesets"] = []
+    if not allowed:
+        return
+    rows = _rows(db, f"""
+        SELECT c.revision, c.comments, c.committed_on, c.user_id FROM changesets_issues link
+        JOIN changesets c ON c.id=link.changeset_id JOIN repositories r ON r.id=c.repository_id
+        WHERE link.issue_id=? AND r.project_id IN ({','.join('?' for _ in allowed)})
+        ORDER BY c.committed_on, c.id
+    """, (item["id"], *allowed))
+    users = assignees(db, {_id(r["user_id"]) for r in rows if r["user_id"] is not None})
+    for row in rows:
+        entry = {"revision": _text(row["revision"], required=True)}
+        if row["user_id"] in users:
+            entry["user"] = users[row["user_id"]]
+        entry.update(comments=_text(row["comments"]), committed_on=timestamp(row["committed_on"]))
+        item["changesets"].append(entry)
+
+
+def _watchers(db: sqlite3.Connection, roles: list, item: dict) -> None:
+    if "view_issue_watchers" not in permissions_for(roles):
+        return
+    rows = _rows(db, """
+        SELECT u.id FROM watchers w JOIN users u ON u.id=w.user_id
+        WHERE w.watchable_type='Issue' AND w.watchable_id=? ORDER BY w.id
+    """, (item["id"],))
+    users = assignees(db, {_id(row["id"]) for row in rows})
+    item["watchers"] = [users[row["id"]] for row in rows]
+
+
+def _allowed_statuses(db: sqlite3.Connection, roles: list, item: dict) -> None:
+    role_ids = [_id(r["id"]) for r in roles if permissions_for([r]) & {"add_issues", "edit_issues"}]
+    item["allowed_statuses"] = []
+    if not role_ids:
+        return
+    rows = _rows(db, f"""
+        WITH targets AS (
+            SELECT w.new_status_id FROM workflows w JOIN issues i ON i.id=?
+            JOIN users actor ON actor.type='AnonymousUser'
+            JOIN issue_statuses s ON s.id=w.new_status_id
+            WHERE w.type='WorkflowTransition' AND w.role_id IN ({','.join('?' for _ in role_ids)})
+              AND w.tracker_id=i.tracker_id AND w.old_status_id=i.status_id
+              AND ((w.author=0 AND w.assignee=0) OR (w.author=1 AND i.author_id=actor.id)
+                OR (w.assignee=1 AND (i.assigned_to_id=actor.id OR EXISTS (
+                    SELECT 1 FROM groups_users g WHERE g.group_id=i.assigned_to_id AND g.user_id=actor.id))))
+        )
+        SELECT id, name, is_closed FROM issue_statuses
+        WHERE id IN (SELECT new_status_id FROM targets) OR (id=? AND EXISTS (SELECT 1 FROM targets))
+        ORDER BY position, id
+    """, (item["id"], *role_ids, item["status"]["id"]))
+    if not rows:
+        return
+    # Rails checks the entire tree and all blockers, including hidden issues.
+    constraints = db.execute("""
+        SELECT EXISTS (
+            SELECT 1 FROM issues d JOIN issue_statuses s ON s.id=d.status_id
+            WHERE d.root_id=i.root_id AND d.lft>i.lft AND d.rgt<i.rgt AND s.is_closed=0
+        ) OR EXISTS (
+            SELECT 1 FROM issue_relations r JOIN issues b ON b.id=r.issue_from_id
+            JOIN issue_statuses s ON s.id=b.status_id
+            WHERE r.issue_to_id=i.id AND r.relation_type='blocks' AND s.is_closed=0
+        ) AS cannot_close, EXISTS (
+            SELECT 1 FROM issues a JOIN issue_statuses s ON s.id=a.status_id
+            WHERE a.root_id=i.root_id AND a.lft<i.lft AND a.rgt>i.rgt AND s.is_closed=1
+        ) AS cannot_reopen FROM issues i WHERE i.id=?
+    """, (item["id"],)).fetchone()
+    for row in rows:
+        closed = _boolean(row["is_closed"])
+        if constraints["cannot_close" if closed else "cannot_reopen"]:
+            continue
+        item["allowed_statuses"].append({
+            "id": _id(row["id"]), "name": _text(row["name"], required=True), "is_closed": closed,
+        })
+
+
 def _journal_details(db: sqlite3.Connection, access: Access, roles: list, journals: list) -> dict:
     details = defaultdict(list)
     if not journals:
@@ -200,5 +285,11 @@ def add_includes(db: sqlite3.Connection, access: Access, page: list[dict], reque
         _attachments(db, items, origin, thumbnails)
     if "relations" in requested:
         _relations(db, access, items, detail)
+    if "changesets" in requested:
+        _changesets(db, page[0])
     if "journals" in requested:
         _journals(db, access, page[0])
+    if "watchers" in requested:
+        _watchers(db, access.roles[page[0]["project"]["id"]], page[0])
+    if "allowed_statuses" in requested:
+        _allowed_statuses(db, access.roles[page[0]["project"]["id"]], page[0])

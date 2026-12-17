@@ -61,9 +61,15 @@ Issue filters include `status_id` (open, closed, `*` or numeric IDs), `tracker_i
 
 Issue counts and rows exclude private issues and honor anonymous role and tracker grants. The core evaluates up to 256 public projects with issue or time tracking enabled. It accepts the two tracker maps written by `Role#set_permission_trackers` and returns 503 for unsupported role settings. Custom fields must apply to the project and tracker and be visible to the viewer. Subtree estimates use visible issues. Logged hours use time entry visibility independently. Keep Rails for saved queries, authenticated access and writes.
 
-Issue lists accept `include=attachments,relations`. Issue details also accept `children` and `journals`, for example `/issues/1.xml?include=children,journals,relations,attachments`. Both ends of a relation must be visible. Children follow tree order and require a visible path from the requested issue. Journals follow creation time and ID. Private notes require `view_private_notes`. The core filters custom field and relation changes and omits journals with no visible changes or notes.
+Issue lists accept `include=attachments,relations`. Issue details also accept `children`, `journals`, `changesets`, `watchers` and `allowed_statuses`. For example, request `/issues/1.xml?include=changesets,watchers,allowed_statuses` to inspect linked revisions, subscribers and workflow options.
 
-A page can include up to 256 attachments and 2,048 relation entries. A detail request can read up to 256 issues in the subtree including the root, 32 descendant levels, 256 journals and 2,048 journal details. Exceeding a limit returns 503 without a partial response.
+- Both ends of a relation must be visible. Children follow tree order and require a visible path from the requested issue.
+- Journals follow creation time and ID. Private notes require `view_private_notes`. The core filters custom field and relation changes and omits journals with no visible changes or notes.
+- Changesets follow commit time and ID. Each repository must belong to an active or closed public project with its repository module enabled and `view_changesets` granted there. A repository can belong to a different project from the issue.
+- The core omits `watchers` without `view_issue_watchers` in the issue project. With that permission, an issue with no watchers returns an empty array.
+- Allowed statuses follow workflow transitions for roles with `add_issues` or `edit_issues`. The current status appears only when a transition matches. Open descendants or blockers prevent closure. Closed ancestors prevent reopening. These constraints apply even when the related issues are hidden. The endpoint only reports options and cannot change the status.
+
+A page can include up to 256 attachments and 2,048 relation entries. A detail request can read up to 256 issues in the subtree including the root, 32 descendant levels, 256 journals and 2,048 journal details. Linked repository projects, visible changesets, watchers and candidate statuses each have a limit of 256. Exceeding a limit returns 503 without a partial response. The name formatter supports ordinary users and groups. Keep requests that need localized anonymous author names on Rails.
 
 Python returns attachment metadata. Route downloads and thumbnails to Rails. Links use `REDMINE_PYTHON_CORE_PUBLIC_HOST` and the ASGI request scheme. Set `REDMINE_PYTHON_CORE_PUBLIC_SCHEME` to `https` when TLS terminates at the proxy. The override accepts `http` or `https`. Match `REDMINE_PYTHON_CORE_THUMBNAILS` to the serving application's capabilities. Use `none` (default) to omit thumbnail links, `images` for ImageMagick or `images_and_pdf` when Ghostscript also supports PDF and Illustrator thumbnails.
 
@@ -75,7 +81,7 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, compare issue detail requests for `changesets`, `watchers` and `allowed_statuses` against Rails. Check repository access, watcher visibility and workflow permissions before adding these collections. Keep default traffic on Rails through these comparisons.
+Next, compare anonymous author names across issue details, journals and attachments. Check the default language, forced anonymous language and request language against Rails. Then compare saved issue queries and their visibility rules. Keep default traffic on Rails through these comparisons.
 
 Full data compatibility still requires representative database and attachment migration tests. Track unchanged Ruby extensions in [plugin compatibility](PLUGIN_COMPATIBILITY.md). The remaining work includes authenticated routes, writes, background operations, the remaining RedMica and UI features, Gantt and agile parity, Git host reconciliation after missed events, and compatible dependency updates.
 
