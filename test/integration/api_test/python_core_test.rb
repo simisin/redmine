@@ -338,6 +338,61 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'anonymous names follow request language and site defaults across issue associations' do
+    issue = Issue.find(1)
+    journal = Journal.find(2)
+    attachment = Attachment.find(1)
+    authors = [issue.author_id, journal.user_id, attachment.author_id]
+    anonymous = User.anonymous.id
+    issue.update_column(:author_id, anonymous)
+    journal.update_column(:user_id, anonymous)
+    attachment.update_column(:author_id, anonymous)
+    paths = %w[/issues/1.json?include=journals /issues/3.xml?include=attachments /issues.xml?issue_id=1]
+    with_settings(:default_language => 'fr', :force_default_language_for_anonymous => '0') do
+      assert_catalog_parity(paths)
+      assert_catalog_parity(paths, 'en;q=0.4, ja-JP;q=0.9')
+      assert_includes response.body, '匿名ユーザー'
+      assert_catalog_parity(paths, 'zh-TW')
+      assert_catalog_parity(paths, 'xx, en;q=0.5')
+    end
+    with_settings(:default_language => 'de', :force_default_language_for_anonymous => '1') do
+      assert_catalog_parity(paths, 'ja')
+      assert_includes response.body, 'Anonym'
+    end
+  ensure
+    if authors
+      issue.update_column(:author_id, authors[0])
+      journal.update_column(:user_id, authors[1])
+      attachment.update_column(:author_id, authors[2])
+    end
+  end
+
+  test 'native saved query indexes follow grants and pagination' do
+    paths = %w[/queries.json /queries.xml /queries.xml?limit=2&page=2 /queries.json?offset=1&nometa=1
+               /queries.json?type=IssueQuery /queries.xml?type=TimeEntryQuery]
+    assert_catalog_parity(paths)
+    role = Role.generate!(:permissions => [:view_time_entries])
+    member = Member.create!(:project => Project.find(1), :principal => Group.anonymous, :roles => [role])
+    assert_catalog_parity(paths)
+  ensure
+    member&.destroy!
+    role&.destroy!
+  end
+
+  test 'native issue indexes apply public saved filters and sort criteria' do
+    query = IssueQuery.generate!(:project_id => 1, :visibility => Query::VISIBILITY_PUBLIC,
+                                 :filters => {'tracker_id' => {:operator => '=', :values => %w[1 2]}},
+                                 :sort_criteria => [%w[id asc]])
+    paths = %W[
+      /issues.json?query_id=4 /issues.xml?query_id=5&limit=3 /projects/1/issues.xml?query_id=4
+      /projects/ecookbook/issues.json?query_id=#{query.id} /issues.xml?query_id=#{query.id}&project_id=1
+      /projects/1/issues.json?query_id=#{query.id}&sort=id:desc&offset=1&limit=2
+    ]
+    assert_catalog_parity(paths)
+  ensure
+    query&.destroy!
+  end
+
   test 'anonymous catalog access follows the current login requirement' do
     Setting.login_required = '1'
     get '/trackers.json'
@@ -350,11 +405,11 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
 
   private
 
-  def assert_catalog_parity(paths)
-    results = native_responses(paths)
+  def assert_catalog_parity(paths, language = nil)
+    results = native_responses(paths, language)
     assert_equal paths.size, results.size
     paths.zip(results).each do |path, result|
-      get path
+      get path, :headers => (language ? {'Accept-Language' => language} : {})
       assert_response :success
       assert_equal 200, result['status'], path
       assert_equal response.body.b, result['body'].b, path
@@ -366,7 +421,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
-  def native_responses(paths)
+  def native_responses(paths, language = nil)
     database = Rails.root.join(ActiveRecord::Base.connection_db_config.database)
     script = <<~PYTHON
       import asyncio, json, sys
@@ -377,7 +432,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       async def run():
           app = PythonCore(Path(sys.argv[2]), "www.example.com", thumbnails=sys.argv[3])
           output = []
-          for target in sys.argv[4:]:
+          headers = [(b"host", b"www.example.com")]
+          if sys.argv[4]:
+              headers.append((b"accept-language", sys.argv[4].encode()))
+          for target in sys.argv[5:]:
               path, _, query = target.partition("?")
               messages = []
               async def receive():
@@ -386,7 +444,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   messages.append(event)
               await app({"type": "http", "path": path, "raw_path": path.encode(),
                          "query_string": query.encode(),
-                         "method": "GET", "headers": [(b"host", b"www.example.com")]}, receive, send)
+                         "method": "GET", "headers": headers}, receive, send)
               start, response = messages
               output.append(dict(status=start["status"], body=response["body"].decode(),
                                  headers={k.decode(): v.decode() for k, v in start["headers"]}))
@@ -399,7 +457,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       thumbnails = Redmine::Thumbnail.gs_available? ? 'images_and_pdf' : 'images'
     end
     output, error, status = Open3.capture3(
-      'python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s, database.to_s, thumbnails, *paths
+      'python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s, database.to_s,
+      thumbnails, language.to_s, *paths
     )
     assert status.success?, error.lines.last
     JSON.parse(output)

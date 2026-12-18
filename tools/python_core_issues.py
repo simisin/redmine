@@ -7,10 +7,13 @@ import math
 import re
 import sqlite3
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from python_catalog import MAX_ROWS, MAX_VALUES, LoginRequired, _boolean, document, public_snapshot
 from python_core_issue_includes import add_includes, issue_includes
+from python_core_locale import anonymous_name
+from python_core_queries import query_page, saved_issue_query
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, anonymous_roles,
     assignees, pagination, permissions_for, project_row, query_parameters, require_public, timestamp,
@@ -24,7 +27,7 @@ ISSUE_PATH = re.compile(
     r"\.(?P<format>json|xml)"
 )
 FILTERS = {"status_id", "tracker_id", "priority_id", "author_id", "assigned_to_id", "fixed_version_id"}
-PARAMS = FILTERS | {"project_id", "subproject_id", "issue_id", "sort", "page", "offset", "limit", "nometa"}
+PARAMS = FILTERS | {"project_id", "subproject_id", "issue_id", "sort", "page", "offset", "limit", "nometa", "query_id"}
 SORTS = {
     "id": "i.id", "subject": "i.subject", "project": "p.name", "tracker": "tr.position",
     "status": "s.position", "priority": "pr.position", "created_on": "i.created_on",
@@ -218,6 +221,7 @@ def _scope(db, key, params, access, settings, clauses, args):
         args.extend((pid, pid))
     else:
         raise InvalidProjectQuery
+    return pid
 
 
 def _totals(db, rows, access):
@@ -251,9 +255,9 @@ def _hours(value):
     return float(value) if value is not None else None
 
 
-def _items(db, rows, access, settings):
+def _items(db, rows, access, settings, resolve):
     estimates, times = _totals(db, rows, access)
-    people = assignees(db, {_id(r[k]) for r in rows for k in ("author_id", "assigned_to_id") if r[k]})
+    people = resolve({_id(r[k]) for r in rows for k in ("author_id", "assigned_to_id") if r[k]})
     items = {}
     for row in rows:
         iid = _id(row["id"])
@@ -287,19 +291,33 @@ def _items(db, rows, access, settings):
     return list(items.values())
 
 
+def read_queries(path: Path, extension: str, query: bytes, nometa: bool) -> bytes:
+    params = query_parameters(query, {"type", "page", "offset", "limit", "nometa"})
+    kind = params.get("type", "IssueQuery")
+    if kind not in {"IssueQuery", "TimeEntryQuery"}:
+        raise InvalidProjectQuery
+    with public_snapshot(path) as db:
+        access = _access(db)
+        projects = set(access.trackers) if kind == "IssueQuery" else access.show_hours
+        items, metadata = query_page(db, params, projects, nometa)
+    return document("queries", items, extension, **metadata)
+
+
 def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
-                origin: str, thumbnails: str) -> bytes:
+                origin: str, thumbnails: str, language: bytes = b"") -> bytes:
     detail = route["id"]
     params = query_parameters(query, {"include"} if detail else PARAMS | {"include"})
     requested = issue_includes(params.pop("include", ""), bool(detail))
     if (route["key"] and "project_id" in params) or params.get("project_id") == "":
         raise InvalidProjectQuery
     offset, limit = pagination(params)
-    order = _sort(params.get("sort", "id:desc"))
+    if "query_id" in params and params.keys() & (FILTERS | {"issue_id", "subproject_id"}):
+        raise InvalidProjectQuery
     metadata = {}
     with public_snapshot(path) as db:
         policy = db.execute(
-            "SELECT name, value FROM settings WHERE name IN ('display_subprojects_issues','issue_done_ratio') LIMIT 3"
+            "SELECT name, value FROM settings WHERE name IN ('display_subprojects_issues','issue_done_ratio',"
+            "'default_language','force_default_language_for_anonymous') LIMIT 5"
         ).fetchall()
         settings = dict(policy)
         if len(settings) != len(policy):
@@ -313,8 +331,13 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             clauses.append("i.id=?")
             args.append(int(detail))
         else:
-            _scope(db, route["key"] or params.get("project_id"), params, access, settings, clauses, args)
+            key = route["key"] or params.get("project_id")
+            project_id = _scope(db, key, params, access, settings, clauses, args)
+            if "query_id" in params:
+                saved = saved_issue_query(db, params["query_id"], project_id)
+                params = {**saved, **params}
             _filter(params, clauses, args)
+        order = _sort(params.get("sort", "id:desc"))
         where = " WHERE " + " AND ".join(clauses)
         if not (detail or nometa or params.get("nometa", "").strip()):
             total = db.execute("SELECT count(*)" + BASE + where, args).fetchone()[0]
@@ -323,9 +346,10 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                           (*args, limit, offset)).fetchall()
         if detail and not rows:
             raise LoginRequired
-        items = _items(db, rows, access, settings)
+        resolve = partial(assignees, db, anonymous=anonymous_name(settings, language))
+        items = _items(db, rows, access, settings, resolve)
         if items and requested:
-            add_includes(db, access, items, requested, bool(detail), origin, thumbnails)
+            add_includes(db, access, items, requested, bool(detail), origin, thumbnails, resolve)
     if detail:
         return document("issue", items[0], route["format"])
     return document("issues", items, route["format"], **metadata)
