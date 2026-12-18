@@ -188,12 +188,15 @@ def _attributes(item: dict) -> str:
     return attrs
 
 
-ASSOCIATIONS = {
+PROJECT_ASSOCIATIONS = {
     "trackers": "tracker",
     "issue_categories": "issue_category",
     "time_entry_activities": "time_entry_activity",
     "enabled_modules": "enabled_module",
     "issue_custom_fields": "custom_field",
+}
+ASSOCIATIONS = {
+    **PROJECT_ASSOCIATIONS,
     "watchers": "user",
     "allowed_statuses": "status",
 }
@@ -260,7 +263,7 @@ def _xml_fields(item: dict) -> Iterator[str]:
 
 COLLECTION_ITEMS = {
     **ITEM_NAMES, "projects": "project", "issue_categories": "issue_category", "wiki_pages": "wiki_page",
-    "versions": "version", "issues": "issue",
+    "versions": "version", "issues": "issue", "queries": "query",
 }
 
 

@@ -5,17 +5,19 @@ from __future__ import annotations
 
 import sqlite3
 from collections import defaultdict
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
 from python_catalog import MAX_ROWS, MAX_VALUES, _boolean
-from python_core_projects import InvalidProjectQuery, anonymous_roles, assignees, permissions_for, timestamp
+from python_core_projects import InvalidProjectQuery, anonymous_roles, permissions_for, timestamp
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
 if TYPE_CHECKING:
     from python_core_issues import Access
 
+ResolveNames = Callable[[set[int]], dict[int, dict]]
 MAX_DEPTH = 32
 RELATION_TYPES = (
     "relates", "duplicates", "duplicated", "blocks", "blocked", "precedes", "follows",
@@ -105,14 +107,14 @@ def _children(db: sqlite3.Connection, access: Access, item: dict) -> None:
             parents[identifier] = node["children"], depth + 1, left, right
 
 
-def _attachments(db: sqlite3.Connection, items: dict, origin: str, thumbnails: str) -> None:
+def _attachments(db: sqlite3.Connection, items: dict, origin: str, thumbnails: str, resolve: ResolveNames) -> None:
     marks = ",".join("?" for _ in items)
     rows = _rows(db, f"""
         SELECT id, container_id, filename, filesize, content_type, description, author_id, created_on
         FROM attachments WHERE container_type='Issue' AND container_id IN ({marks})
         ORDER BY created_on, id
     """, tuple(items))
-    authors = assignees(db, {_id(r["author_id"]) for r in rows if r["author_id"] is not None})
+    authors = resolve({_id(r["author_id"]) for r in rows if r["author_id"] is not None})
     for item in items.values():
         item["attachments"] = []
     for row in rows:
@@ -138,7 +140,7 @@ def _attachments(db: sqlite3.Connection, items: dict, origin: str, thumbnails: s
         items[row["container_id"]]["attachments"].append(attachment)
 
 
-def _changesets(db: sqlite3.Connection, item: dict) -> None:
+def _changesets(db: sqlite3.Connection, item: dict, resolve: ResolveNames) -> None:
     # A linked repository may belong to a project without issue tracking.
     owners = _rows(db, """
         SELECT DISTINCT p.id FROM changesets_issues link
@@ -158,7 +160,7 @@ def _changesets(db: sqlite3.Connection, item: dict) -> None:
         WHERE link.issue_id=? AND r.project_id IN ({','.join('?' for _ in allowed)})
         ORDER BY c.committed_on, c.id
     """, (item["id"], *allowed))
-    users = assignees(db, {_id(r["user_id"]) for r in rows if r["user_id"] is not None})
+    users = resolve({_id(r["user_id"]) for r in rows if r["user_id"] is not None})
     for row in rows:
         entry = {"revision": _text(row["revision"], required=True)}
         if row["user_id"] in users:
@@ -167,14 +169,14 @@ def _changesets(db: sqlite3.Connection, item: dict) -> None:
         item["changesets"].append(entry)
 
 
-def _watchers(db: sqlite3.Connection, roles: list, item: dict) -> None:
+def _watchers(db: sqlite3.Connection, roles: list, item: dict, resolve: ResolveNames) -> None:
     if "view_issue_watchers" not in permissions_for(roles):
         return
     rows = _rows(db, """
         SELECT u.id FROM watchers w JOIN users u ON u.id=w.user_id
         WHERE w.watchable_type='Issue' AND w.watchable_id=? ORDER BY w.id
     """, (item["id"],))
-    users = assignees(db, {_id(row["id"]) for row in rows})
+    users = resolve({_id(row["id"]) for row in rows})
     item["watchers"] = [users[row["id"]] for row in rows]
 
 
@@ -250,7 +252,7 @@ def _journal_details(db: sqlite3.Connection, access: Access, roles: list, journa
     return details
 
 
-def _journals(db: sqlite3.Connection, access: Access, item: dict) -> None:
+def _journals(db: sqlite3.Connection, access: Access, item: dict, resolve: ResolveNames) -> None:
     roles = access.roles[item["project"]["id"]]
     can_read_private = "view_private_notes" in permissions_for(roles)
     journals = _rows(db, """
@@ -261,7 +263,7 @@ def _journals(db: sqlite3.Connection, access: Access, item: dict) -> None:
     """, (item["id"], can_read_private))
     details = _journal_details(db, access, roles, journals)
     journals = [r for r in journals if (_text(r["notes"]) or "").strip() or details[r["id"]]]
-    users = assignees(db, {_id(r[k]) for r in journals for k in ("user_id", "updated_by_id") if r[k]})
+    users = resolve({_id(r[k]) for r in journals for k in ("user_id", "updated_by_id") if r[k]})
     item["journals"] = []
     for row in journals:
         journal = {"id": _id(row["id"])}
@@ -276,20 +278,20 @@ def _journals(db: sqlite3.Connection, access: Access, item: dict) -> None:
 
 
 def add_includes(db: sqlite3.Connection, access: Access, page: list[dict], requested: set[str],
-                 detail: bool, origin: str, thumbnails: str) -> None:
+                 detail: bool, origin: str, thumbnails: str, resolve: ResolveNames) -> None:
     """Match the field order in the Rails index and show templates."""
     items = {item["id"]: item for item in page}
     if "children" in requested:
         _children(db, access, page[0])
     if "attachments" in requested:
-        _attachments(db, items, origin, thumbnails)
+        _attachments(db, items, origin, thumbnails, resolve)
     if "relations" in requested:
         _relations(db, access, items, detail)
     if "changesets" in requested:
-        _changesets(db, page[0])
+        _changesets(db, page[0], resolve)
     if "journals" in requested:
-        _journals(db, access, page[0])
+        _journals(db, access, page[0], resolve)
     if "watchers" in requested:
-        _watchers(db, access.roles[page[0]["project"]["id"]], page[0])
+        _watchers(db, access.roles[page[0]["project"]["id"]], page[0], resolve)
     if "allowed_statuses" in requested:
         _allowed_statuses(db, access.roles[page[0]["project"]["id"]], page[0])

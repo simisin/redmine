@@ -24,6 +24,15 @@ CREATE TABLE settings(name TEXT,value TEXT);
 INSERT INTO settings VALUES('login_required','0'),('rest_api_enabled','1');
 CREATE TABLE users(id INTEGER PRIMARY KEY,type TEXT,status INTEGER,admin INTEGER);
 INSERT INTO users VALUES(6,'AnonymousUser',0,0);
+CREATE TABLE queries(id INTEGER PRIMARY KEY, type TEXT, name TEXT, visibility INTEGER, project_id INTEGER,
+                     filters TEXT, sort_criteria TEXT, group_by TEXT);
+INSERT INTO queries(id,type,name,visibility,project_id) VALUES
+    (1,'IssueQuery','Project & public',2,1),(2,'IssueQuery','Private query',0,NULL),
+    (3,'IssueQuery','Private project',2,2),(4,'IssueQuery','Global',2,NULL),
+    (5,'IssueQuery','Role only',1,1),(6,'TimeEntryQuery','Time',2,1),
+    (7,'IssueQuery','Module disabled',2,3),(8,'IssueQuery','Archived',2,5);
+UPDATE queries SET filters='---\ntracker_id:\n  :values:\n  - "2"\n  :operator: "="\n' WHERE id=4;
+UPDATE queries SET filters='---\nstatus_id:\n  :operator: o\n  :values:\n  - ""\n' WHERE id=1;
 CREATE TABLE issue_statuses(
     id INTEGER PRIMARY KEY,position INTEGER,name TEXT,is_closed INTEGER,description TEXT
 );
@@ -324,6 +333,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                              "/issues.json", "/issues/1.xml", "/projects/cookbook/issues.xml?status_id=*",
                              "/issues/1.xml?include=journals,relations,children,attachments",
                              "/issues/1.json?include=watchers,changesets,allowed_statuses",
+                             "/queries.xml", "/queries.json?type=TimeEntryQuery", "/issues.json?query_id=4",
                              "/issues.json?include=attachments,relations"):
                     response = await client.get(path)
                     self.assertEqual(200, response.status_code, path)
@@ -432,12 +442,90 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, (await self.client.get(path)).json()["total_count"])
         for url, status in [
             ("/issues/2.json", 401), ("/issues/3.xml", 401), ("/issues/999.xml", 404),
-            ("/issues.json?query_id=2", 400), ("/issues.json?sort=user", 400),
+            ("/issues.json?query_id=2", 404), ("/issues.json?sort=user", 400),
             ("/issues.xml?include=journals", 400), ("/issues.json?tracker_id=1&tracker_id=2", 400),
             ("/issues/1.json?include=unknown", 400), ("/issues.json?include=children", 400),
             ("/projects/1/issues.json?project_id=6", 400), ("/issues.json?status_id=other", 400),
         ]:
             self.assertEqual(status, (await self.client.get(url)).status_code, url)
+
+    async def test_localized_names_are_request_scoped_and_revalidated(self):
+        self.db.executescript(ISSUE_INCLUDES + """
+            UPDATE issues SET author_id=6 WHERE id=1;
+            UPDATE journals SET user_id=6,updated_by_id=6 WHERE id=1;
+            UPDATE attachments SET author_id=6 WHERE id=1;
+            INSERT INTO settings VALUES('default_language','fr'),('force_default_language_for_anonymous','0');
+        """)
+        path = "/issues/1.json?include=journals,attachments"
+        variants = {"ja-JP": "匿名ユーザー", "zh-tw": "匿名用戶", "xx,ja;q=0.4": "Anonyme",
+                    "fr;q=0.1, en-GB;q=0.7": "Anonymous", "de,ja": "Anonym"}
+        responses = await asyncio.gather(*(self.client.get(path, headers={"Accept-Language": lang})
+                                           for lang in variants))
+        for result, name in zip(responses, variants.values()):
+            self.assertEqual("Accept-Language", result.headers["vary"])
+            issue = result.json()["issue"]
+            for person in (issue["author"], issue["journals"][0]["user"], issue["journals"][0]["updated_by"],
+                           issue["attachments"][1]["author"]):
+                self.assertEqual({"id": 6, "name": name}, person)
+        headers = {"Accept-Language": "ja", "If-None-Match": responses[0].headers["etag"]}
+        cached = await self.client.get(path, headers=headers)
+        self.assertEqual(304, cached.status_code)
+        self.assertEqual("Accept-Language", cached.headers["vary"])
+        with self.db:
+            self.db.execute("UPDATE settings SET value='1' WHERE name='force_default_language_for_anonymous'")
+        changed = await self.client.get(path, headers=headers)
+        self.assertEqual(200, changed.status_code)
+        self.assertEqual("Anonyme", changed.json()["issue"]["author"]["name"])
+
+    async def test_bundled_anonymous_names_are_available(self):
+        from python_core_locale import LOCALES, anonymous_name
+        self.assertIn("en", LOCALES)
+        for language in LOCALES:
+            self.assertTrue(anonymous_name({"default_language": language}, b""), language)
+
+    async def test_saved_query_visibility_before_paging_and_revalidation(self):
+        original = await self.client.get("/queries.json")
+        self.assertEqual([4, 1], [q["id"] for q in original.json()["queries"]])
+        self.assertEqual(2, original.json()["total_count"])
+        page = await self.client.get("/queries.xml?limit=1&page=2")
+        self.assertIn('<queries total_count="2" offset="1" limit="1"', page.text)
+        self.assertIn("Project &amp; public", page.text)
+        times = await self.client.get("/queries.json?type=TimeEntryQuery", headers={"X-Redmine-Nometa": "1"})
+        self.assertEqual({"queries": [{"id": 6, "name": "Time", "is_public": True, "project_id": 1}]}, times.json())
+        with self.db:
+            self.db.execute("INSERT INTO members VALUES(1,13,1)")
+            self.db.execute("INSERT INTO member_roles VALUES(1,8)")
+        changed = await self.client.get("/queries.json", headers={"If-None-Match": original.headers["etag"]})
+        self.assertEqual(200, changed.status_code)
+        self.assertEqual([4], [q["id"] for q in changed.json()["queries"]])
+        self.assertEqual([], (await self.client.get("/queries.json?type=TimeEntryQuery")).json()["queries"])
+
+    async def test_saved_query_execution_respects_scope_and_rejects_unsupported_definitions(self):
+        path = "/issues.json?query_id=4"
+        response = await self.client.get(path)
+        self.assertEqual([5], [r["id"] for r in response.json()["issues"]])
+        scoped = await self.client.get("/projects/cookbook/issues.json?query_id=1")
+        self.assertEqual([1], [r["id"] for r in scoped.json()["issues"]])
+        for rejected, status in [
+            ("/issues.json?query_id=1", 404), ("/projects/1/issues.xml?query_id=5", 404),
+            ("/issues.xml?query_id=3&project_id=1", 404), ("/issues.json?query_id=6", 404),
+            (path + "&tracker_id=1", 400), (path + "&query_id=4", 400),
+            ("/queries.json?type=Unknown", 400), ("/queries.xml?limit=1&limit=1", 400),
+        ]:
+            self.assertEqual(status, (await self.client.get(rejected)).status_code, rejected)
+        with self.db:
+            self.db.execute("UPDATE queries SET filters=?,sort_criteria=? WHERE id=4",
+                            ("--- {}\n", "---\n- - id\n  - asc\n"))
+        changed = await self.client.get(path, headers={"If-None-Match": response.headers["etag"]})
+        self.assertEqual([1, 5], [r["id"] for r in changed.json()["issues"]])
+        for filters, group in [("--- {}\n", "tracker"), ("---\ncf_1:\n  :operator: o\n", None),
+                               ("---\nstatus_id:\n  :operator: o\n  :values:\n", None),
+                               ("---\npriority_id:\n  :operator: =\n", None), ("---\n", None)]:
+            with self.db:
+                self.db.execute("UPDATE queries SET filters=?,group_by=? WHERE id=4", (filters, group))
+            unavailable = await self.client.get(path)
+            self.assertEqual(503, unavailable.status_code)
+            self.assertEqual(b"", unavailable.content)
 
     async def test_issue_grants_precede_counts_fields_and_conditional_reads(self):
         self.db.executescript("""
@@ -851,7 +939,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_unsupported_project_queries_are_not_silently_ignored(self):
         for query in ("query_id=4", "page=a", "limit=2&limit=1", "include=users", "sort=unknown",
-                      "sort=name:other", "status=9", "limit=99999999999999999999999"):
+                      "include=watchers", "include=allowed_statuses", "sort=name:other", "status=9",
+                      "limit=99999999999999999999999"):
             result = await self.client.get("/projects.json?" + query)
             self.assertEqual(400, result.status_code, query)
             self.assertEqual(b"", result.content)

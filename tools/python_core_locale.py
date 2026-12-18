@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Resolve anonymous issue author labels from the bundled Redmine locales."""
+
+from __future__ import annotations
+
+import json
+import re
+from functools import lru_cache
+from pathlib import Path
+
+from python_core_projects import InvalidProjectQuery
+from python_tracker_xml_route import _text
+
+LOCALES = {path.stem.lower(): path for path in (Path(__file__).resolve().parents[1] / "config/locales").glob("*.yml")}
+
+
+@lru_cache(maxsize=128)
+def _label(locale: str) -> str:
+    # Only the single-line plain and double-quoted labels used in the distribution.
+    labels = re.findall(r"^  label_user_anonymous: (.+)$", LOCALES[locale].read_text(encoding="utf-8"), re.M)
+    if len(labels) != 1:
+        raise ValueError("Missing or ambiguous anonymous label")
+    value = labels[0].strip()
+    if value.startswith('"'):
+        value = json.loads(value)
+    elif not value or not value[0].isalpha() or "#" in value:
+        raise ValueError("Unsupported anonymous label")
+    return _text(value, required=True)
+
+
+def anonymous_name(settings: dict, header: bytes) -> str:
+    default = settings.get("default_language", "en")
+    forced = settings.get("force_default_language_for_anonymous", "0")
+    if not isinstance(default, str) or forced not in ("0", "1"):
+        raise ValueError("Invalid language settings")
+    locale = default.lower()
+    if header and forced == "0":
+        if len(header) > 2048 or not header.isascii():
+            raise InvalidProjectQuery
+        # Rails tries only the highest-weight tag, then its base, then the default.
+        preferred, best = "", -1.0
+        for part in re.split(r",\s*", header.decode("ascii")):
+            match = re.fullmatch(r"([^\s,]+?)(?:;\s*q=(\d+(?:\.\d+)?))?", part)
+            if match:
+                weight = float(match[2] or 1)
+                if weight > best:
+                    preferred, best = match[1].lower(), weight
+        for candidate in (preferred, preferred.partition("-")[0]):
+            if candidate in LOCALES:
+                locale = candidate
+                break
+    if locale not in LOCALES:
+        raise ValueError("Unsupported default language")
+    return _label(locale)

@@ -17,7 +17,8 @@ from python_core_projects import (
     PROJECT_PATH, InvalidProjectQuery, ProjectNotFound, ProjectQuery, ProjectUnavailable, read_projects,
 )
 from python_core_resources import RESOURCE_PATH, read_resource
-from python_core_issues import ISSUE_PATH, read_issues
+from python_core_issues import ISSUE_PATH, read_issues, read_queries
+from python_core_queries import QUERY_PATH
 
 CATALOG = {
     ("/enumerations/" if root in ENUMERATIONS else "/") + root + "." + extension: (root, extension)
@@ -86,7 +87,8 @@ class PythonCore:
         project = PROJECT_PATH.fullmatch(path)
         resource = RESOURCE_PATH.fullmatch(path)
         issue = ISSUE_PATH.fullmatch(path)
-        dynamic = project or resource or issue
+        queries = QUERY_PATH.fullmatch(path)
+        dynamic = project or resource or issue or queries
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
                 or scope.get("raw_path", path.encode()) != path.encode()):
             return await respond(404)
@@ -136,14 +138,18 @@ class PythonCore:
                         query = ProjectQuery.parse(project, raw_query, nometa)
                         extension = query.format_name
                         body = await asyncio.to_thread(read_projects, self.database, query)
+                    elif queries:
+                        extension = queries[1]
+                        body = await asyncio.to_thread(read_queries, self.database, extension, raw_query, nometa)
                     elif issue:
                         extension = issue["format"]
                         scheme = self.public_scheme or scope.get("scheme", "http")
                         if scheme not in ("http", "https"):
                             return await respond(400)
                         origin = f"{scheme}://{self.host.decode('ascii')}"
+                        language = b",".join(v for k, v in headers if k == b"accept-language")
                         body = await asyncio.to_thread(
-                            read_issues, self.database, issue, raw_query, nometa, origin, self.thumbnails,
+                            read_issues, self.database, issue, raw_query, nometa, origin, self.thumbnails, language,
                         )
                     elif resource:
                         extension = resource["format"]
@@ -168,6 +174,8 @@ class PythonCore:
         digest = hashlib.sha256(body).hexdigest()[:32].encode("ascii")
         tag = b'"' + digest + b'"'
         cache_headers = ((b"cache-control", CACHE), (b"etag", b"W/" + tag))
+        if issue:
+            cache_headers += ((b"vary", b"Accept-Language"),)
         if any(
             validator.strip() in (b"*", tag, b"W/" + tag)
             for key, value in headers if key == b"if-none-match" for validator in value.split(b",")

@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl
 
 from python_catalog import (
-    ASSOCIATIONS, MAX_ROWS, MAX_VALUES, LoginRequired, _boolean, _identity,
+    PROJECT_ASSOCIATIONS, MAX_ROWS, MAX_VALUES, LoginRequired, _boolean, _identity,
     custom_field, document, public_snapshot,
 )
 from python_tracker_xml_route import _text
@@ -107,7 +107,7 @@ class ProjectQuery:
         key, fmt = route.groups()
         params = query_parameters(query, INDEX_PARAMETERS if key is None else {"include"})
         includes = frozenset(v.strip() for v in params.get("include", "").split(",") if v.strip())
-        if includes - ASSOCIATIONS.keys():
+        if includes - PROJECT_ASSOCIATIONS.keys():
             raise InvalidProjectQuery
         # Redmine's list filter treats '*' as a literal. Multiple values use '|'.
         status = params.get("status", "1")
@@ -169,7 +169,7 @@ def timestamp(value: str | None) -> str | None:
     return stamp.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def assignees(db: sqlite3.Connection, ids: set[int]) -> dict[int, dict]:
+def assignees(db: sqlite3.Connection, ids: set[int], *, anonymous: str | None = None) -> dict[int, dict]:
     if not ids:
         return {}
     setting = db.execute("SELECT value FROM settings WHERE name='user_format' LIMIT 2").fetchall()
@@ -180,11 +180,13 @@ def assignees(db: sqlite3.Connection, ids: set[int]) -> dict[int, dict]:
     rows = db.execute(
         f"SELECT id, type, firstname, lastname, login FROM users WHERE id IN ({marks})", tuple(ids),
     ).fetchall()
-    return {row["id"]: _display_name(row, fmt) for row in rows}
+    return {row["id"]: _display_name(row, fmt, anonymous) for row in rows}
 
 
-def _display_name(person: sqlite3.Row, fmt: str) -> dict:
+def _display_name(person: sqlite3.Row, fmt: str, anonymous: str | None = None) -> dict:
     identifier = _id(person["id"])
+    if person["type"] == "AnonymousUser" and anonymous is not None:
+        return {"id": identifier, "name": anonymous}
     last = _text(person["lastname"]) or ""
     if person["type"] == "Group":
         return {"id": identifier, "name": last}
@@ -383,7 +385,7 @@ def _includes(db: sqlite3.Connection, items: dict, roles: dict, requested: froze
         permissions = permissions_for(
             roles[pid], check_trackers="trackers" in requested and "issue_tracking" in enabled,
         )
-        for name in ASSOCIATIONS:
+        for name in PROJECT_ASSOCIATIONS:
             if name not in requested:
                 continue
             if name == "enabled_modules":
