@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired, read_catalog
+from python_core_account import ACCOUNT_MODES, ACCOUNT_PATH, InvalidCredential, read_account
 from python_core_attachment_detail import ATTACHMENT_PATH, read_attachment
 from python_core_documents import DOCUMENT_PATH, read_documents
 from python_core_projects import (
@@ -48,7 +49,7 @@ class PythonCore:
 
     def __init__(self, database: Path, public_host: str, *, thumbnails: str = "none",
                  public_scheme: str | None = None, files: Path | None = None,
-                 avatar_server: str = DEFAULT_AVATAR_SERVER):
+                 avatar_server: str = DEFAULT_AVATAR_SERVER, account_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -60,6 +61,9 @@ class PythonCore:
         if public_scheme not in (None, "http", "https"):
             raise ValueError("Invalid public scheme")
         self.public_scheme = public_scheme
+        if account_mode not in ACCOUNT_MODES:
+            raise ValueError("Invalid account mode")
+        self.account_mode = account_mode
         if thumbnails not in ("none", "images", "images_and_pdf"):
             raise ValueError("Invalid attachment thumbnail mode")
         self.thumbnails = thumbnails
@@ -111,6 +115,7 @@ class PythonCore:
         membership = MEMBERSHIP_PATH.fullmatch(path)
         role = ROLE_PATH.fullmatch(path)
         user = USER_PATH.fullmatch(path)
+        account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
         time_entry = TIME_PATH.fullmatch(path)
         # Readers that build absolute URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (NEWS_PATH, read_news),
@@ -119,7 +124,7 @@ class PythonCore:
             linked = pattern.fullmatch(path)
             if linked:
                 break
-        dynamic = project or resource or queries or time_entry or linked or relation or membership or role or user
+        dynamic = project or resource or queries or time_entry or linked or relation or membership or role or user or account
         raw = scope.get("raw_path", path.encode())
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
                 or raw != path.encode() and not (linked and reader is read_wiki and raw == encoded_wiki_path(linked))):
@@ -158,8 +163,15 @@ class PythonCore:
             else:
                 body, media = HTML_UP, b"text/html"
         else:
-            if any(k in CREDENTIAL_HEADERS for k, _ in headers):
-                return await respond(403)
+            credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
+            if credentials:
+                supported = {b"authorization"}
+                if self.account_mode == "oauth+api-key":
+                    supported.add(b"x-redmine-api-key")
+                if (self.account_mode == "off" or not (account or user and user["id"])
+                        or (self.public_scheme or scope.get("scheme")) != "https"
+                        or len(credentials) != 1 or credentials[0][0] not in supported):
+                    return await respond(403)
             try:
                 if self.readers.locked():
                     return await respond(503)
@@ -167,7 +179,14 @@ class PythonCore:
                     raw_query = scope.get("query_string", b"")
                     nometa = any(k == b"x-redmine-nometa" for k, _ in headers)
                     language = b",".join(v for k, v in headers if k == b"accept-language")
-                    if project:
+                    if credentials or account:
+                        route = account or user
+                        extension = route["format"]
+                        body = await asyncio.to_thread(
+                            read_account, self.database, route, raw_query, self.avatar_server,
+                            credentials[0] if credentials else None,
+                        )
+                    elif project:
                         query = ProjectQuery.parse(project, raw_query, nometa)
                         extension = query.format_name
                         body = await asyncio.to_thread(read_projects, self.database, query)
@@ -210,11 +229,20 @@ class PythonCore:
                 return await respond(403)
             except LoginRequired:
                 return await respond(401, extra=((b"www-authenticate", b'Basic realm="Redmine API"'),))
+            except InvalidCredential:
+                return await respond(401)
             except ApiDisabled:
                 return await respond(403)
             except (OSError, sqlite3.Error, ValueError, RuntimeError, OverflowError):
                 return await respond(503)
             media = b"application/" + extension.encode("ascii")
+            if credentials:
+                return await respond(200, body, (
+                    (b"content-type", media + b"; charset=utf-8"),
+                    (b"cache-control", b"private, no-store"),
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"x-frame-options", b"SAMEORIGIN"),
+                ))
 
         digest = hashlib.sha256(body).hexdigest()[:32].encode("ascii")
         tag = b'"' + digest + b'"'
@@ -243,4 +271,5 @@ def create_app() -> PythonCore:
         public_scheme=os.environ.get("REDMINE_PYTHON_CORE_PUBLIC_SCHEME"),
         thumbnails=os.environ.get("REDMINE_PYTHON_CORE_THUMBNAILS", "none"),
         avatar_server=os.environ.get("REDMINE_PYTHON_CORE_AVATAR_SERVER", DEFAULT_AVATAR_SERVER),
+        account_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_MODE", "off"),
     )

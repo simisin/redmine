@@ -122,6 +122,64 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'native account reads match OAuth scopes and respect revocation' do
+    user = User.generate!
+    member = User.add_to_project(user, Project.find(2))
+    Rails.logger.silence do
+      application = Doorkeeper::Application.create!(
+        :name => 'Account Test', :redirect_uri => 'http://localhost/callback', :scopes => 'view_members view_issues'
+      )
+      begin
+        %w[view_issues view_members].each do |scope|
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => user.id, :scopes => scope, :expires_in => 7200
+          )
+          headers = {'Authorization' => "Bearer #{token.plaintext_token}"}
+          with_settings(:login_required => '1') do
+            assert_account_parity(user, headers)
+          end
+          assert_not Token.exists?(:user_id => user.id, :action => 'api')
+          token.revoke
+          assert_account_denied(headers, 401)
+        end
+      ensure
+        Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+        application.destroy!
+      end
+    end
+  ensure
+    member&.destroy!
+    user&.destroy!
+  end
+
+  test 'native account reads match API key usage and administrator includes' do
+    user = User.generate!
+    group = Group.generate!
+    group.users << user
+    member = User.add_to_project(user, Project.find(2))
+    Rails.logger.silence do
+      token = Token.create!(:user => user, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      token.update_column(:updated_on, 2.minutes.ago)
+      start = Time.current
+      assert_account_parity(user, headers)
+      used = token.reload.updated_on
+      assert_operator used, :>=, start.change(:usec => 0)
+      user.update_columns(:admin => true, :auth_source_id => 1)
+      assert_account_parity(user, headers)
+      assert_equal used, token.reload.updated_on
+      user.update_column(:status, User::STATUS_LOCKED)
+      assert_account_denied(headers, 401)
+      with_settings(:rest_api_enabled => '0') do
+        assert_account_denied(headers, 403)
+      end
+    end
+  ensure
+    member&.destroy!
+    group&.destroy!
+    user&.destroy!
+  end
+
   test 'native profiles match public user fields and membership grants' do
     assert_catalog_parity(
       %w[/users/1.json /users/2.xml /users/3.json /users/2.json?include=memberships
@@ -1166,20 +1224,60 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
-  def native_responses(paths, language = nil)
+  def assert_account_parity(user, headers)
+    paths = %W[/my/account.json /my/account.xml /users/current.json /users/#{user.id}.xml
+               /users/current.xml?include=memberships,groups,auth_source
+               /users/#{user.id}.json?include=memberships,groups,auth_source]
+    paths.zip(native_responses(paths, :account_headers => headers)).each do |path, result|
+      get path, :headers => headers
+      assert_equal 200, response.status, path
+      assert_equal 200, result['status'], path
+      assert_equal Digest::SHA256.hexdigest(response.body), result['digest'], path
+      assert_equal response.headers['Content-Type'], result['headers']['content-type'], path
+      assert_equal response.body.bytesize.to_s, result['headers']['content-length'], path
+      assert_equal 'private, no-store', result['headers']['cache-control']
+      assert_not result['headers'].key?('etag')
+    end
+  end
+
+  def assert_account_denied(headers, expected)
+    paths = %w[/my/account.json /users/current.xml]
+    paths.zip(native_responses(paths, :account_headers => headers)).each do |path, result|
+      get path, :headers => headers
+      assert_equal expected, response.status, path
+      assert_equal expected, result['status'], path
+      assert_equal '0', result['headers']['content-length']
+    end
+  end
+
+  def native_responses(paths, language = nil, account_headers: nil)
     database = Rails.root.join(ActiveRecord::Base.connection_db_config.database)
     script = <<~PYTHON
-      import asyncio, json, sys
+      import asyncio, hashlib, json, sqlite3, sys, tempfile
+      from contextlib import closing
       from pathlib import Path
       from urllib.parse import unquote
       sys.path.insert(0, sys.argv[1])
       from python_core import PythonCore
 
-      async def run():
-          app = PythonCore(Path(sys.argv[2]), "www.example.com", thumbnails=sys.argv[3],
-                           files=Path(sys.argv[5]), avatar_server=sys.argv[6])
+      async def run(directory):
+          account = json.load(sys.stdin)
+          database = Path(sys.argv[2])
+          if account and "X-Redmine-API-Key" in account:
+              # Token use writes must not change the shared Rails fixture database.
+              snapshot = Path(directory).resolve() / "account.sqlite3"
+              with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as source:
+                  with closing(sqlite3.connect(snapshot)) as target:
+                      source.backup(target)
+                      target.execute("PRAGMA journal_mode=DELETE")
+              database = snapshot
+          app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3],
+                           files=Path(sys.argv[5]), avatar_server=sys.argv[6],
+                           account_mode="oauth+api-key" if account else "off")
           output = []
           headers = [(b"host", b"www.example.com")]
+          if account:
+              headers.extend((k.lower().encode(), v.encode()) for k, v in account.items())
           if sys.argv[4]:
               headers.append((b"accept-language", sys.argv[4].encode()))
           for target in sys.argv[7:]:
@@ -1191,13 +1289,18 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   messages.append(event)
               await app({"type": "http", "path": unquote(path), "raw_path": path.encode(),
                          "query_string": query.encode(),
-                         "method": "GET", "headers": headers}, receive, send)
+                         "scheme": "https" if account else "http", "method": "GET", "headers": headers}, receive, send)
               start, response = messages
-              output.append(dict(status=start["status"], body=response["body"].decode(),
-                                 headers={k.decode(): v.decode() for k, v in start["headers"]}))
+              result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
+              if account:
+                  result["digest"] = hashlib.sha256(response["body"]).hexdigest()
+              else:
+                  result["body"] = response["body"].decode()
+              output.append(result)
           print(json.dumps(output))
 
-      asyncio.run(run())
+      with tempfile.TemporaryDirectory() as directory:
+          asyncio.run(run(directory))
     PYTHON
     thumbnails = 'none'
     if paths.any? {|path| path.include?('attachments') || path.include?('/files.')} && Redmine::Thumbnail.convert_available?
@@ -1206,7 +1309,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     output, error, status = Open3.capture3(
       'python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s, database.to_s,
       thumbnails, language.to_s, File.expand_path(Attachment.storage_path),
-      Redmine::Configuration['avatar_server_url'], *paths
+      Redmine::Configuration['avatar_server_url'], *paths, :stdin_data => JSON.generate(account_headers)
     )
     assert status.success?, error.lines.last
     JSON.parse(output)

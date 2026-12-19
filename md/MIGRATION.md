@@ -49,7 +49,7 @@ The final architecture has a Python ASGI application as the public core. A priva
 - `/projects/{id-or-identifier}/files`
 - `/attachments/{id}`
 
-Use a plugin-free Redmine SQLite database under the application account. Start with a disposable copy in a private directory. The application requires both `rest_api_enabled=1` and `login_required=0` as explicit rows in `settings` and a single anonymous principal. Preserve the database and its WAL sidecars as a consistent set when using WAL mode. A private local example using Python 3.11 or newer follows.
+Use a plugin-free Redmine SQLite database under the application account. Start with a disposable copy in a private directory. Public reads require both `rest_api_enabled=1` and `login_required=0` as explicit rows in `settings` and a single anonymous principal. Preserve the database and its WAL sidecars as a consistent set when using WAL mode. A private local example using Python 3.11 or newer follows.
 
 ```sh
 python3 -m pip install -r requirements-python-front-controller.txt
@@ -158,7 +158,20 @@ The detail route accepts no query parameters. It checks the issue, document, new
 
 Python returns attachment metadata. Route downloads and thumbnails to Rails. Links use `REDMINE_PYTHON_CORE_PUBLIC_HOST` and the ASGI request scheme. Set `REDMINE_PYTHON_CORE_PUBLIC_SCHEME` to `https` when TLS terminates at the proxy. The override accepts `http` or `https`. Match `REDMINE_PYTHON_CORE_THUMBNAILS` to the serving application's capabilities. Use `none` (default) to omit thumbnail links, `images` for ImageMagick or `images_and_pdf` when Ghostscript also supports PDF and Illustrator thumbnails.
 
-The standalone app rejects credentials, cookies, writes and unsupported input. Wiki pages, user profiles, issue, news, document, time entry and project lists and details, project membership and file lists, saved query lists, version lists and category lists accept query parameters. Unsupported filters and duplicate parameters return 400. A disabled or unspecified API policy returns 403. Required login returns 401 when the API is enabled. Unexpected plugin entries, plugin migration records, plugin settings or unavailable data prevent database reads. Keep the Rails application for authenticated, customized or plugin-backed installations. No automatic traffic switch occurs. The default front's route ledger still tracks Rails ownership.
+Public readers reject credentials, cookies, writes and unsupported input. Wiki pages, user profiles, issue, news, document, time entry and project lists and details, project membership and file lists, saved query lists, version lists and category lists accept query parameters. Unsupported filters and duplicate parameters return 400. A disabled or unspecified API policy returns 403. Required login returns 401 when the API is enabled. Unexpected plugin entries, plugin migration records, plugin settings or unavailable data prevent database reads. Keep customized and plugin-backed installations on Rails. No automatic traffic switch occurs. The default front's route ledger still tracks Rails ownership.
+
+### Authenticated account reads
+
+Set `REDMINE_PYTHON_CORE_ACCOUNT_MODE` before starting the standalone process. The default is `off`. Both enabled modes support GET and HEAD on `/my/account`, `/users/current` and `/users/{own-numeric-id}` with a `.json` or `.xml` suffix. The REST API must be enabled. Login may be required. Use HTTPS directly or set `REDMINE_PYTHON_CORE_PUBLIC_SCHEME=https` only behind a trusted TLS terminator on a private socket.
+
+- `oauth` accepts one `Authorization` header with a Bearer token. Python checks the Doorkeeper token hash, application, owner, expiry, revocation and active user in a read-only transaction. OAuth responses never issue or return a permanent API key, including on administrator profiles.
+- `oauth+api-key` also accepts one `X-Redmine-API-Key` header. Successful key requests return the presented key and update only its `tokens.updated_on` value at most once per minute. This mode requires a writable database for key requests.
+
+Keep credentials and response bodies out of logs. Responses use `private, no-store` without validators. Leave cookies, Basic authentication, delegation, other users' authenticated profiles and account changes on Rails. Requests with multiple credentials are rejected.
+
+The account route takes no query parameters. Profiles accept `include=memberships,groups,auth_source`. Memberships can include private and closed projects. Ordinary OAuth callers need `view_members` for memberships. Groups and authentication sources require administrator privileges, which also require the `admin` scope for OAuth.
+
+The standalone process serializes SQLite snapshots because closing a separate file descriptor during a header check can release process locks. Contention can return 503. WAL key tracking requires Python's SQLite module to expose `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` so the short-lived writer preserves the sidecars. Otherwise key requests return 503 before writing. Use rollback journaling on a disposable copy or use OAuth for read-only testing.
 
 ### Public search
 
@@ -172,13 +185,13 @@ Apply visibility before counting or paging. Rank events by whole seconds, then d
 
 ### Verification
 
-Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI interface and real Uvicorn socket. With a disposable SQLite Rails test database, run `bundle exec rails test test/integration/api_test/python_core_test.rb` to compare response bytes, content types, cache policy and ETags against Redmine.
+Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI interface and real Uvicorn socket. With a disposable SQLite Rails test database, run `bundle exec rails test test/integration/api_test/python_core_test.rb` to compare response bytes, content types and public cache validators against Redmine. Compare private responses by digest and test their cache policy separately. Run Python key tracking against a database backup so the writer cannot change shared Rails fixtures or remove their WAL files.
 
 ## Resuming the migration
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, compare authenticated account reads with Rails using disposable users. Establish how the Python core can verify the caller and enforce account status, API policy and field visibility before serving current-user details. Keep credentials out of logs and fixtures under version control. Keep authenticated traffic on Rails until the implementation and differential tests pass.
+Next, compare authenticated project lists and details with Rails. Cover private projects, direct and inherited roles, closed projects, OAuth scopes, field visibility and pagination using disposable users. Keep default traffic on Rails while verifying each route.
 
 Full data compatibility still requires representative database and attachment migration tests. Track unchanged Ruby extensions in [plugin compatibility](PLUGIN_COMPATIBILITY.md). The remaining work includes authenticated routes, writes, background operations, the remaining RedMica and UI features, Gantt and agile parity, Git host reconciliation after missed events, and compatible dependency updates.
 
