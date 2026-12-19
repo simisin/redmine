@@ -32,6 +32,7 @@ from python_core_queries import QUERY_PATH
 from python_core_search import SEARCH_PATH, read_search
 from python_core_time_entries import TIME_PATH, read_time_entries
 from python_core_users import DEFAULT_AVATAR_SERVER, USER_PATH, read_user, read_user_index
+from python_core_watchers import MAX_BODY as WATCHER_LIMIT, WATCHER_PATH, change_watchers
 from python_core_wiki import WIKI_PATH, WikiRedirect, encoded_wiki_path, read_wiki
 
 CATALOG = {
@@ -70,7 +71,7 @@ class PythonCore:
                  wiki_mode: str = "off", news_mode: str = "off", document_mode: str = "off",
                  file_mode: str = "off", attachment_mode: str = "off", search_mode: str = "off",
                  catalog_mode: str = "off", user_index_mode: str = "off", custom_field_mode: str = "off",
-                 profile_mode: str = "off"):
+                 profile_mode: str = "off", watcher_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -85,11 +86,12 @@ class PythonCore:
         modes = (account_mode, project_mode, issue_mode, time_entry_mode, query_mode,
                  membership_mode, role_mode, group_mode, relation_mode, category_mode, version_mode,
                  wiki_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
-                 catalog_mode, user_index_mode, custom_field_mode, profile_mode)
+                 catalog_mode, user_index_mode, custom_field_mode, profile_mode, watcher_mode)
         if any(mode not in AUTH_MODES for mode in modes):
             raise ValueError("Invalid authentication mode")
         self.account_mode = account_mode
         self.profile_mode = profile_mode
+        self.watcher_mode = watcher_mode
         self.project_mode = project_mode
         self.issue_mode = issue_mode
         self.time_entry_mode = time_entry_mode
@@ -142,7 +144,7 @@ class PythonCore:
 
         async def respond(status: int, body: bytes = b"", extra: tuple = ()) -> None:
             headers = list(extra)
-            if status != 304:
+            if status not in (204, 304):
                 headers.append((b"content-length", str(len(body)).encode("ascii")))
             if status >= 400:
                 headers.append((b"cache-control", b"no-store"))
@@ -163,6 +165,7 @@ class PythonCore:
         user = USER_PATH.fullmatch(path)
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
+        watcher = WATCHER_PATH.fullmatch(path) if self.watcher_mode != "off" else None
         time_entry = TIME_PATH.fullmatch(path)
         # Readers that build absolute URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (NEWS_PATH, read_news),
@@ -172,33 +175,50 @@ class PythonCore:
             if linked:
                 break
         dynamic = (project or resource or queries or time_entry or linked or relation or membership
-                   or role or group or user or account or fields)
+                   or role or group or user or account or fields or watcher)
         raw = scope.get("raw_path", path.encode())
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
                 or raw != path.encode() and not (linked and reader is read_wiki and raw == encoded_wiki_path(linked))):
             return await respond(404)
-        if method not in ("GET", "HEAD"):
+        length = 0
+        if watcher:
+            allowed = "DELETE" if watcher["user"] else "POST"
+            if method != allowed:
+                return await respond(405, extra=((b"allow", allowed.encode()),))
+            if method == "POST":
+                lengths = [v for k, v in headers if k == b"content-length"]
+                if len(lengths) != 1 or not 1 <= len(lengths[0]) <= 4 or not lengths[0].isdigit():
+                    return await respond(400)
+                length = int(lengths[0])
+                if not 1 <= length <= WATCHER_LIMIT:
+                    return await respond(400)
+        elif method not in ("GET", "HEAD"):
             return await respond(405, extra=((b"allow", b"GET, HEAD"),))
-        if (scope.get("query_string") and (not dynamic or fields)) or any(
-            key == b"transfer-encoding" or key == b"content-length" and value != b"0"
+        if (scope.get("query_string") and (not dynamic or fields or watcher)) or any(
+            key == b"transfer-encoding" or key == b"content-length" and value != str(length).encode()
             for key, value in headers
         ):
             return await respond(400)
-        # An empty request may still arrive in multiple ASGI events.
+        # Complete the bounded request before acquiring a database lock.
+        payload = bytearray()
         try:
             async with asyncio.timeout(5):
                 for _ in range(16):
                     event = await receive()
                     if event["type"] == "http.disconnect":
                         return
-                    if event["type"] != "http.request" or event.get("body"):
+                    chunk = event.get("body", b"")
+                    if event["type"] != "http.request" or len(payload) + len(chunk) > length:
                         return await respond(400)
+                    payload.extend(chunk)
                     if not event.get("more_body"):
                         break
                 else:
                     return await respond(400)
         except TimeoutError:
             return await respond(408)
+        if len(payload) != length:
+            return await respond(400)
 
         if path in HEALTH:
             wants_json = path == "/up.json" or (
@@ -212,13 +232,17 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
+            if watcher and not credentials:
+                return await respond(401)
             allow_other = False
             if credentials:
                 if (self.public_scheme or scope.get("scheme")) != "https" or len(credentials) != 1:
                     return await respond(403)
                 header = credentials[0][0]
                 mode = "off"
-                if project:
+                if watcher:
+                    mode = self.watcher_mode
+                elif project:
                     mode = self.project_mode
                 elif linked and reader is read_issues:
                     mode = self.issue_mode
@@ -268,6 +292,11 @@ class PythonCore:
                     nometa = any(k == b"x-redmine-nometa" for k, _ in headers)
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
+                    if watcher:
+                        status = await asyncio.to_thread(
+                            change_watchers, self.database, watcher, credential, headers, bytes(payload),
+                        )
+                        return await respond(status, extra=((b"cache-control", b"private, no-store"),) if status == 204 else ())
                     if project:
                         query = ProjectQuery.parse(project, raw_query, nometa)
                         extension = query.format_name
@@ -381,6 +410,7 @@ def create_app() -> PythonCore:
         avatar_server=os.environ.get("REDMINE_PYTHON_CORE_AVATAR_SERVER", DEFAULT_AVATAR_SERVER),
         account_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_MODE", "off"),
         profile_mode=os.environ.get("REDMINE_PYTHON_CORE_PROFILE_MODE", "off"),
+        watcher_mode=os.environ.get("REDMINE_PYTHON_CORE_WATCHER_MODE", "off"),
         project_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_MODE", "off"),
         issue_mode=os.environ.get("REDMINE_PYTHON_CORE_ISSUE_MODE", "off"),
         time_entry_mode=os.environ.get("REDMINE_PYTHON_CORE_TIME_ENTRY_MODE", "off"),

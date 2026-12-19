@@ -224,6 +224,17 @@ Use `me` with author, assignee, watcher and journal user filters. Assignee and w
 
 Users can read their own private notes. Reading other private notes requires `view_private_notes`. Apply the same rule to journal searches. Check linked changesets in their repository project. Test workflow transitions with both credential modes because the SQLite authorizer for key tracking requires direct joins in the status lookup.
 
+### Issue watcher writes
+
+Set `REDMINE_PYTHON_CORE_WATCHER_MODE` to `oauth` or `oauth+api-key` independently of the read switches. The default is `off`. Apply the [account transport rules](#authenticated-account-reads) and use a writable, plugin-free SQLite database. Both modes require checkpoint control for WAL writes. These routes require one valid credential and never fall back to anonymous access.
+
+- POST to `/issues/{id}/watchers.json` or `.xml` with `{"user_id":3}` or `{"watcher":{"user_ids":[3,4]}}`. A nested single `user_id`, a URL-encoded form or a `<watcher>` XML document also works. Send one explicit Content-Length, UTF-8 and up to 100 positive IDs in 8 KiB. Keep query strings, chunked uploads and other parameter shapes on Rails.
+- DELETE `/issues/{id}/watchers/{user_id}.json` or `.xml` with an empty body. An unknown principal returns 404. Removing an absent subscription for an existing principal succeeds.
+
+The caller needs access to the issue in an active project and the corresponding `add_issue_watchers` or `delete_issue_watchers` permission. OAuth must also grant the relevant permissions including `view_issues`. The administrator override requires an administrator account and, for OAuth, the `admin` scope. Additions skip duplicates, invisible or inactive principals, special groups and users who cannot see the issue. Successful requests return 204.
+
+Use one immediate transaction for authorization, watcher rows and API key usage. The Redmine schema relies on model-level uniqueness, so concurrent Python additions must serialize the existence check and insert. A failed batch or key update rolls back the entire change. Keep each route on one writer during evaluation.
+
 ### Relations, categories and versions
 
 Each switch defaults to `off` independently of issue and project reads. Choose `oauth` or `oauth+api-key` for GET and HEAD in JSON and XML. Follow the [account transport requirements](#authenticated-account-reads) and [project key usage rules](#authenticated-project-reads).
@@ -297,15 +308,15 @@ Apply tracker and issue privacy grants together before matching text or attachme
 
 ### Verification
 
-Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI interface and real Uvicorn socket. With a disposable SQLite Rails test database, run `bundle exec rails test test/integration/api_test/python_core_test.rb` to compare response bytes, content types and public cache validators against Redmine. Compare private responses by digest and test their cache policy separately. Run Python key tracking against a database backup so the writer cannot change shared Rails fixtures or remove their WAL files.
+Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI interface and real Uvicorn socket. With a disposable SQLite Rails test database, run `bundle exec rails test test/integration/api_test/python_core_test.rb` to compare response bytes, content types and public cache validators against Redmine. Compare private responses by digest and test their cache policy separately. Use an isolated SQLite backup for both OAuth and API key writes. Compare watcher rows after every operation, including denials and repeated requests. Check rollback and concurrent additions separately.
 
 ## Resuming the migration
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, migrate the issue watcher POST and DELETE APIs. Compare issue visibility, watcher eligibility, OAuth grants, duplicate additions, removals and resulting database changes against Rails on disposable fixtures. Verify rollback and concurrent writes separately from token usage tracking. Keep default traffic on Rails while verifying each route.
+Next, migrate issue category creation. Compare project permissions, OAuth grants, assignable principals, validation errors, response headers and stored records against Rails on disposable fixtures. Keep default traffic on Rails while verifying each route.
 
-Plan temporary disk usage and list disposable outputs before starting. After each merge, verify the public main commit, its tree and CI results. Measure the disposable outputs and record the free space after cleanup. Check the disposable worktree for local changes, unexpected files and active processes before removing it and its generated databases, sidecars and test logs. Keep shared runtimes, reusable test inputs and uncommitted work so cleanup cannot disrupt the next run.
+Plan temporary disk usage and list disposable outputs before starting. After each merge, verify the public main commit, its tree and CI results. Measure disposable outputs with `du -sk` and record free space separately with `df -h` before and after cleanup. Include private database copies from write tests and check that their WAL and SHM files are gone after removal. Check the disposable worktree for local changes, unexpected files and active processes before removing it and its generated databases, sidecars and test logs. Keep shared runtimes, reusable test inputs and uncommitted work so cleanup cannot disrupt the next run.
 
 Full data compatibility still requires representative database and attachment migration tests. Track unchanged Ruby extensions in [plugin compatibility](PLUGIN_COMPATIBILITY.md). The remaining work includes authenticated routes, writes, background operations, the remaining RedMica and UI features, Gantt and agile parity, Git host reconciliation after missed events, and compatible dependency updates.
 

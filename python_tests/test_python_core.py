@@ -1541,6 +1541,111 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return oauth, key
 
+    def _watcher_credentials(self):
+        credentials = self._issue_credentials()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :add_issue_watchers\n- :delete_issue_watchers\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='view_issues add_issue_watchers delete_issue_watchers';
+            DELETE FROM watchers WHERE watchable_type='Issue';
+        """)
+        return credentials
+
+    def _watchers(self):
+        return self.db.execute("SELECT watchable_type,watchable_id,user_id FROM watchers ORDER BY 1,2,3").fetchall()
+
+    async def test_watcher_writes_require_separate_grants_and_issue_visibility(self):
+        oauth, key = self._watcher_credentials()
+        path = "/issues/1/watchers.json"
+        async with self._account_client("off", watcher_mode="oauth+api-key") as client:
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues delete_issue_watchers';")
+            self.assertEqual(403, (await client.post(path, headers=oauth, json={"user_id": 21})).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='add_issue_watchers';")
+            self.assertEqual(403, (await client.post(path, headers=oauth, json={"user_id": 21})).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues add_issue_watchers';")
+            self.assertEqual(403, (await client.delete("/issues/1/watchers/21.xml", headers=oauth)).status_code)
+            for issue in (2, 99999):
+                response = await client.post(f"/issues/{issue}/watchers.json", headers=key, json={"user_id": 21})
+                self.assertEqual(403, response.status_code)
+            self.assertIsNotNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=9;")
+            self.assertEqual(403, (await client.post(path, headers=oauth, json={"user_id": 21})).status_code)
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21; UPDATE projects SET status=5 WHERE id=1;")
+            self.assertEqual(403, (await client.post(path, headers=key, json={"user_id": 21})).status_code)
+            self.db.executescript("UPDATE projects SET status=1 WHERE id=1; DELETE FROM enabled_modules;")
+            self.assertEqual(403, (await client.post(path, headers=key, json={"user_id": 21})).status_code)
+            self.assertEqual([("Message", 1, 21)], self._watchers())
+
+    async def test_watcher_batches_eligibility_duplicates_and_removal(self):
+        oauth, key = self._watcher_credentials()
+        self.db.executescript("""
+            INSERT INTO users(id,type,status,admin) VALUES(24,'User',3,0),(25,'User',1,0);
+            UPDATE issues SET assigned_to_id=22 WHERE id=2;
+        """)
+        path = "/issues/2/watchers.json"
+        async with self._account_client("off", watcher_mode="oauth+api-key") as client:
+            response = await client.post(path, headers=oauth, json={"watcher": {"user_ids": [21, 22, 22, 13, 24, 25, 99]}})
+            self.assertEqual(204, response.status_code)
+            self.assertEqual(b"", response.content)
+            self.assertNotIn("content-length", response.headers)
+            self.assertIn("no-store", response.headers["cache-control"])
+            self.assertNotIn("etag", response.headers)
+            self.assertIsNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            self.assertEqual([("Issue", 2, 21), ("Issue", 2, 22), ("Message", 1, 21)], self._watchers())
+            responses = await asyncio.gather(*(client.post(path, headers=key, data={"user_id": "23"}) for _ in range(5)))
+            self.assertEqual([204] * 5, [r.status_code for r in responses])
+            self.assertEqual(1, self._watchers().count(("Issue", 2, 23)))
+            for uid in (21, 21, 22, 23):
+                self.assertEqual(204, (await client.delete(f"/issues/2/watchers/{uid}.xml", headers=oauth)).status_code)
+            self.assertEqual(404, (await client.delete("/issues/2/watchers/999.xml", headers=key)).status_code)
+            self.db.executescript("UPDATE roles SET users_visibility='members_of_visible_projects' WHERE id IN (8,9);")
+            xml = b'<watcher><user_ids type="array"><user_id>21</user_id><user_id>23</user_id></user_ids></watcher>'
+            headers = {**oauth, "Content-Type": "application/xml"}
+            self.assertEqual(204, (await client.post(path, headers=headers, content=xml)).status_code)
+            self.assertEqual([("Issue", 2, 21), ("Message", 1, 21)], self._watchers())
+
+    async def test_watcher_batch_and_key_usage_roll_back_together(self):
+        oauth, key = self._watcher_credentials()
+        path = "/issues/1/watchers.json"
+        async with self._account_client("off", watcher_mode="oauth+api-key") as client:
+            self.db.executescript("""
+                CREATE UNIQUE INDEX fail_second ON watchers(watchable_type,watchable_id);
+            """)
+            request = {"watcher": {"user_ids": [21, 22]}}
+            self.assertEqual(503, (await client.post(path, headers=oauth, json=request)).status_code)
+            self.assertEqual([("Message", 1, 21)], self._watchers())
+            self.db.executescript("""
+                DROP INDEX fail_second;
+                CREATE TRIGGER extra AFTER UPDATE ON tokens BEGIN UPDATE users SET admin=1 WHERE id=21; END;
+            """)
+            self.assertEqual(503, (await client.post(path, headers=key, json=request)).status_code)
+            self.assertEqual([("Message", 1, 21)], self._watchers())
+            self.assertIsNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            self.assertEqual(0, self.db.execute("SELECT admin FROM users WHERE id=21").fetchone()[0])
+
+    async def test_watcher_request_limits_and_opt_in(self):
+        oauth, key = self._watcher_credentials()
+        path = "/issues/1/watchers.json"
+        args = {"headers": oauth, "json": {"user_id": 21}}
+        self.assertEqual(404, (await self.client.post(path, **args)).status_code)
+        async with self._account_client(scheme="http", watcher_mode="oauth") as client:
+            self.assertEqual(403, (await client.post(path, **args)).status_code)
+        async with self._account_client(watcher_mode="oauth") as client:
+            self.assertEqual(405, (await client.get(path, headers=oauth)).status_code)
+            self.assertEqual(400, (await client.post(path + "?user_id=21", **args)).status_code)
+            self.assertEqual(401, (await client.post(path, json={"user_id": 21})).status_code)
+            for headers in (key, {**oauth, **key}, {**oauth, "Cookie": "a=b"}):
+                self.assertEqual(403, (await client.post(path, headers=headers, json={"user_id": 21})).status_code)
+            for value in (True, None, 0, -1, "x", 2**63, [21]):
+                self.assertEqual(400, (await client.post(path, headers=oauth, json={"user_id": value})).status_code)
+            for media, body in (("text/plain", b"user_id=21"), ("application/json", b'{"user_id":1,"user_id":2}'),
+                                ("application/xml", b"<watcher>"), ("application/json", b" " * 8193),
+                                ("application/x-www-form-urlencoded", b"user_id=21&user_id=22")):
+                result = await client.post(path, headers={**oauth, "Content-Type": media}, content=body)
+                self.assertEqual(400, result.status_code)
+            self.assertEqual(400, (await client.post(path, headers={**oauth, "Content-Length": "99"},
+                                                     json={"user_id": 21})).status_code)
+            self.assertEqual([("Message", 1, 21)], self._watchers())
+
     async def test_authenticated_relation_endpoints_and_management_scope(self):
         oauth, key = self._issue_credentials()
         path = "/issues/1/relations.json"
@@ -2133,6 +2238,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                  "REDMINE_PYTHON_CORE_PUBLIC_SCHEME": "https", "REDMINE_PYTHON_CORE_ACCOUNT_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_PROJECT_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_ISSUE_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_WATCHER_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_TIME_ENTRY_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_QUERY_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_MEMBERSHIP_MODE": "oauth+api-key",
@@ -2194,6 +2300,11 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("api_key", result.json()["user"])
                 self.assertEqual(200, (await client.head("/users/23.xml", headers=key)).status_code)
                 self.db.executescript("UPDATE tokens SET user_id=23;")
+                added = await client.post("/issues/1/watchers.json", headers=key, json={"user_id": 23})
+                self.assertEqual(204, added.status_code)
+                self.assertIn(("Issue", 1, 23), self._watchers())
+                self.assertEqual(204, (await client.delete("/issues/1/watchers/23.xml", headers=key)).status_code)
+                self.assertNotIn(("Issue", 1, 23), self._watchers())
                 self.assertEqual(200, (await client.get("/users.xml?status=*", headers=key)).status_code)
                 self.assertEqual(200, (await client.head("/users.json", headers=key)).status_code)
                 self.assertEqual(200, (await client.get("/custom_fields.json", headers=key)).status_code)

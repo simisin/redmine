@@ -8,6 +8,7 @@ import sqlite3
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager
+from functools import partial
 from pathlib import Path
 from threading import Lock
 
@@ -332,27 +333,32 @@ def document(root: str, items: list[dict] | dict, format_name: str, **metadata: 
     return _encode(encoder(root, items, metadata))
 
 
-def _token_authorizer(action: int, table: str, column: str, database: str, source: str | None) -> int:
+def _authorize(action: int, table: str, column: str, database: str, source: str | None, *,
+               record_token_use: bool, watcher_action: int | None) -> int:
     if source is None and (
         action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_TRANSACTION)
-        or (action == sqlite3.SQLITE_UPDATE and (database, table, column) == ("main", "tokens", "updated_on"))
+        or (record_token_use and action == sqlite3.SQLITE_UPDATE
+            and (database, table, column) == ("main", "tokens", "updated_on"))
+        or (action == watcher_action and action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_DELETE)
+            and (database, table) == ("main", "watchers"))
     ):
         return sqlite3.SQLITE_OK
     return sqlite3.SQLITE_DENY
 
 
 @contextmanager
-def _snapshot(path: Path, *, anonymous: bool, record_token_use: bool) -> Iterator[sqlite3.Connection]:
+def _snapshot(path: Path, *, anonymous: bool, record_token_use: bool,
+              watcher_action: int | None = None) -> Iterator[sqlite3.Connection]:
     if any(entry.name != "README" or not entry.is_file() for entry in PLUGIN_DIR.iterdir()):
         raise ValueError("Plugins require the Rails runtime")
     if not _file_guard.acquire(timeout=READ_SECONDS):
         raise ValueError("Database is busy")
     try:
         identity = _sqlite_file(path)
-        wal_writer = record_token_use and len(identity) > 1
+        wal_writer = (record_token_use or watcher_action is not None) and len(identity) > 1
         if wal_writer and _keep_wal is None:
-            raise ValueError("WAL token tracking requires SQLite checkpoint control")
-        with _transaction(path, record_token_use, wal_writer) as db:
+            raise ValueError("WAL writes require SQLite checkpoint control")
+        with _transaction(path, record_token_use, wal_writer, watcher_action) as db:
             _api_access(db, anonymous=anonymous)
             yield db
         if _sqlite_file(path) != identity:
@@ -362,26 +368,28 @@ def _snapshot(path: Path, *, anonymous: bool, record_token_use: bool) -> Iterato
 
 
 @contextmanager
-def _transaction(path: Path, record_token_use: bool, wal_writer: bool) -> Iterator[sqlite3.Connection]:
+def _transaction(path: Path, record_token_use: bool, wal_writer: bool,
+                 watcher_action: int | None) -> Iterator[sqlite3.Connection]:
     deadline = time.monotonic() + READ_SECONDS
-    mode = "rw" if record_token_use else "ro"
+    writer = record_token_use or watcher_action is not None
+    mode = "rw" if writer else "ro"
     with closing(sqlite3.connect(path.as_uri() + f"?mode={mode}&cache=private", uri=True,
                                  timeout=READ_SECONDS)) as db:
         db.row_factory = sqlite3.Row
         db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 64 * 1024)
         db.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
         db.execute("PRAGMA trusted_schema = OFF")
-        if record_token_use:
+        if writer:
             # A short-lived writer must not remove the WAL files used by the next request.
             if wal_writer:
                 db.setconfig(_keep_wal, True)
-            db.set_authorizer(_token_authorizer)
+            db.set_authorizer(partial(_authorize, record_token_use=record_token_use, watcher_action=watcher_action))
             db.execute("BEGIN IMMEDIATE")
         else:
             db.execute("PRAGMA query_only = ON")
             db.execute("BEGIN")
         yield db
-        if record_token_use:
+        if writer:
             db.commit()
 
 
@@ -390,9 +398,9 @@ def public_snapshot(path: Path):
     return _snapshot(path, anonymous=True, record_token_use=False)
 
 
-def account_snapshot(path: Path, *, record_token_use: bool):
-    """Allow only token usage tracking for authenticated API-key requests."""
-    return _snapshot(path, anonymous=False, record_token_use=record_token_use)
+def account_snapshot(path: Path, *, record_token_use: bool, watcher_action: int | None = None):
+    """Limit authenticated writes to key usage and the requested watcher operation."""
+    return _snapshot(path, anonymous=False, record_token_use=record_token_use, watcher_action=watcher_action)
 
 
 def catalog_document(db: sqlite3.Connection, root: str, format_name: str) -> bytes:

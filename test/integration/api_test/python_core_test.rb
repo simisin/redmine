@@ -27,6 +27,70 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     super
   end
 
+  test 'issue watcher writes match Rails for users, groups, duplicates and unavailable records' do
+    https!
+    user = User.generate!
+    group = Group.generate!
+    role = Role.generate!(:permissions => [:view_issues, :add_issue_watchers, :delete_issue_watchers],
+                          :users_visibility => 'all')
+    member = User.add_to_project(user, Project.find(1), role)
+    steps = [
+      ['/issues/1/watchers.json', {:user_id => user.id}, 204],
+      ['/issues/1/watchers.xml', {:watcher => {:user_ids => [group.id, user.id, group.id, 999999]}}, 204],
+      ["/issues/1/watchers/#{user.id}.xml", nil, 204],
+      ["/issues/1/watchers/#{user.id}.json", nil, 204],
+      ['/issues/1/watchers/999999.json', nil, 404],
+      ["/issues/1/watchers/#{group.id}.xml", nil, 204],
+      ['/issues/999999/watchers.json', {:user_id => user.id}, 403]
+    ]
+    token = nil
+    Rails.logger.silence do
+      token = Token.create!(:user => user, :action => 'api')
+      assert_watcher_parity(steps, {'X-Redmine-API-Key' => token.value})
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    member&.destroy!
+    user&.destroy!
+    group&.destroy!
+    role&.destroy!
+  end
+
+  test 'issue watcher writes require the matching OAuth grants' do
+    https!
+    user = User.generate!
+    role = Role.generate!(:permissions => [:view_issues, :add_issue_watchers, :delete_issue_watchers])
+    member = User.add_to_project(user, Project.find(1), role)
+    Rails.logger.silence do
+      scopes = 'view_issues add_issue_watchers delete_issue_watchers'
+      application = Doorkeeper::Application.create!(
+        :name => 'Watch Test', :redirect_uri => 'http://localhost/callback', :scopes => scopes
+      )
+      begin
+        ['view_issues', scopes].each do |scope|
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => user.id, :scopes => scope, :expires_in => 7200
+          )
+          expected = scope == scopes ? 204 : 403
+          steps = [
+            ['/issues/1/watchers.json', {:watcher => {:user_id => user.id}}, expected],
+            ["/issues/1/watchers/#{user.id}.xml", nil, expected]
+          ]
+          assert_watcher_parity(steps, {'Authorization' => "Bearer #{token.plaintext_token}"})
+        end
+      ensure
+        Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+        application.destroy!
+      end
+    end
+  ensure
+    https!(false)
+    member&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
   test 'standalone Python matches Rails for all public catalog representations' do
     paths = CATALOG.product(%w[json xml]).map {|name, format| "#{name}.#{format}"}
     assert_catalog_parity(paths)
@@ -2214,7 +2278,23 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
-  def native_responses(paths, language = nil, auth_headers: nil)
+  def assert_watcher_parity(steps, headers)
+    results = native_responses(steps.map(&:first), :auth_headers => headers, :writes => steps.map(&:second))
+    steps.zip(results).each do |(path, body, expected), result|
+      if body
+        post path, :params => JSON.generate(body), :headers => headers.merge('CONTENT_TYPE' => 'application/json')
+      else
+        delete path, :headers => headers
+      end
+      assert_equal expected, response.status, path
+      assert_equal response.status, result['status'], path
+      assert_equal Digest::SHA256.hexdigest(response.body), result['digest'], path
+      assert_equal Watcher.where(:watchable_type => 'Issue').order(:watchable_id, :user_id).pluck(:watchable_id, :user_id),
+                   result['watchers'], path
+    end
+  end
+
+  def native_responses(paths, language = nil, auth_headers: nil, writes: nil)
     database = Rails.root.join(ActiveRecord::Base.connection_db_config.database)
     script = <<~PYTHON
       import asyncio, hashlib, json, sqlite3, sys, tempfile
@@ -2225,10 +2305,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       from python_core import PythonCore
 
       async def run(directory):
-          credentials = json.load(sys.stdin)
+          credentials, writes = json.load(sys.stdin)
           database = Path(sys.argv[2])
-          if credentials and "X-Redmine-API-Key" in credentials:
-              # Token use writes must not change the shared Rails fixture database.
+          if writes or credentials and "X-Redmine-API-Key" in credentials:
+              # Native writes must not change the shared Rails fixture database.
               snapshot = Path(directory).resolve() / "account.sqlite3"
               with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as source:
                   with closing(sqlite3.connect(snapshot)) as target:
@@ -2238,7 +2318,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           mode = "oauth+api-key" if credentials else "off"
           app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3],
                            files=Path(sys.argv[5]), avatar_server=sys.argv[6],
-                           account_mode=mode, profile_mode=mode, project_mode=mode, issue_mode=mode,
+                           account_mode=mode, profile_mode=mode, project_mode=mode, issue_mode=mode, watcher_mode=mode,
                            time_entry_mode=mode, query_mode=mode, membership_mode=mode, role_mode=mode, group_mode=mode,
                            relation_mode=mode, category_mode=mode, version_mode=mode,
                            wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
@@ -2249,18 +2329,32 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               headers.extend((k.lower().encode(), v.encode()) for k, v in credentials.items())
           if sys.argv[4]:
               headers.append((b"accept-language", sys.argv[4].encode()))
-          for target in sys.argv[7:]:
+          for index, target in enumerate(sys.argv[7:]):
               path, _, query = target.partition("?")
+              request_headers = headers.copy()
+              method, body = "GET", b""
+              if writes:
+                  method = "DELETE" if writes[index] is None else "POST"
+                  if method == "POST":
+                      body = json.dumps(writes[index]).encode()
+                      request_headers.extend([(b"content-type", b"application/json"),
+                                              (b"content-length", str(len(body)).encode())])
               messages = []
               async def receive():
-                  return {"type": "http.request"}
+                  return {"type": "http.request", "body": body}
               async def send(event):
                   messages.append(event)
               await app({"type": "http", "path": unquote(path), "raw_path": path.encode(),
                          "query_string": query.encode(),
-                         "scheme": "https" if credentials else "http", "method": "GET", "headers": headers}, receive, send)
+                         "scheme": "https" if credentials else "http", "method": method,
+                         "headers": request_headers}, receive, send)
               start, response = messages
               result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
+              if writes:
+                  with closing(sqlite3.connect(database)) as db:
+                      result["watchers"] = db.execute(
+                          "SELECT watchable_id,user_id FROM watchers WHERE watchable_type='Issue' ORDER BY 1,2"
+                      ).fetchall()
               if credentials:
                   result["digest"] = hashlib.sha256(response["body"]).hexdigest()
               else:
@@ -2278,7 +2372,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     output, error, status = Open3.capture3(
       'python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s, database.to_s,
       thumbnails, language.to_s, File.expand_path(Attachment.storage_path),
-      Redmine::Configuration['avatar_server_url'], *paths, :stdin_data => JSON.generate(auth_headers)
+      Redmine::Configuration['avatar_server_url'], *paths, :stdin_data => JSON.generate([auth_headers, writes])
     )
     assert status.success?, error.lines.last
     JSON.parse(output)
