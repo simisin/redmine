@@ -56,6 +56,116 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     [field, hidden].compact.each(&:destroy!)
   end
 
+  test 'native group details follow principal visibility and visible memberships' do
+    project = Project.find(1)
+    group = Group.find(10)
+    membership = User.add_to_project(group, project, Role.find(2))
+    paths = %w[/groups/10.json /groups/10.xml?include=users,memberships /groups/11.json?include=memberships
+               /groups/12.xml?include=users /groups/13.json?include=memberships]
+    assert_catalog_parity(paths)
+    with_settings(:user_format => 'lastname_comma_firstname') { assert_catalog_parity(paths) }
+  ensure
+    membership&.destroy!
+  end
+
+  test 'authenticated directory reads preserve private grants and localized membership names' do
+    https!
+    user = User.generate!(:language => 'ja')
+    project = Project.find(5)
+    original = project.status
+    group = Group.generate!
+    group.users << user
+    role = Role.generate!(:permissions => [], :users_visibility => 'all')
+    override = User.add_to_project(Group.non_member, Project.find(1), role)
+    field = GroupCustomField.generate!(:name => 'Team code', :field_format => 'string', :visible => true)
+    hidden = GroupCustomField.generate!(:name => 'Internal', :field_format => 'string', :visible => false)
+    group.custom_field_values = {field.id => 'Team & role', hidden.id => 'hidden item'}
+    group.save!
+    public_paths = %W[/projects/ecookbook/memberships.json /memberships/#{override.id}.xml
+                      /roles.json /roles/4.xml /roles/#{role.id}.json /groups/10.json?include=users,memberships
+                      /groups/#{group.id}.xml?include=memberships,users]
+    private_paths = %w[/projects/private-child/memberships.json /projects/5/memberships.xml?limit=2&page=2
+                       /memberships/6.xml /memberships/7.json]
+    token = nil
+    membership = nil
+    Rails.logger.silence do
+      token = Token.create!(:user => user, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      assert_authenticated_parity(public_paths, headers)
+      assert_authenticated_denial(private_paths + %w[/groups.json], headers, 403)
+      assert_authenticated_denial(%w[/memberships/999999.xml /roles/999999.json /groups/999999.xml], headers, 404)
+      membership = User.add_to_project(group, project, role)
+      with_settings(:login_required => '1') { assert_authenticated_parity(public_paths + private_paths, headers) }
+      project.update_column(:status, Project::STATUS_CLOSED)
+      assert_authenticated_parity(private_paths, headers)
+      membership.destroy!
+      assert_authenticated_denial(private_paths, headers, 403)
+      user.update_column(:admin, true)
+      catalogs = %w[/groups.json /groups.xml?builtin=1 /groups/12.json?include=users,memberships]
+      assert_authenticated_parity(public_paths + private_paths + catalogs, headers)
+      project.update_column(:status, Project::STATUS_ARCHIVED)
+      assert_authenticated_denial(private_paths, headers, 403)
+      token.destroy!
+      with_settings(:login_required => '1') { assert_authenticated_denial(public_paths, headers, 401) }
+    end
+  ensure
+    https!(false)
+    project.update_column(:status, original) if original
+    token&.destroy! unless token&.destroyed?
+    membership&.destroy! unless membership&.destroyed?
+    override&.destroy!
+    group&.destroy!
+    user&.destroy!
+    role&.destroy!
+    hidden&.destroy!
+    field&.destroy!
+  end
+
+  test 'authenticated directory scopes distinguish group visibility from member access' do
+    https!
+    user = User.generate!
+    project = Project.find(5)
+    role = Role.generate!(:permissions => [], :users_visibility => 'members_of_visible_projects')
+    membership = User.add_to_project(user, project, role)
+    members = %w[/projects/1/memberships.xml /projects/5/memberships.json /memberships/7.xml]
+    groups = %w[/groups/10.xml?include=memberships,users /groups/10.json?include=memberships]
+    roles = %w[/roles.json /roles/5.xml]
+    Rails.logger.silence do
+      application = Doorkeeper::Application.create!(
+        :name => 'Directory test', :redirect_uri => 'http://localhost/callback', :scopes => 'view_project view_members'
+      )
+      begin
+        ['view_project', 'view_members', 'view_project view_members'].each do |scope|
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => user.id, :scopes => scope, :expires_in => 7200
+          )
+          headers = {'Authorization' => "Bearer #{token.plaintext_token}"}
+          assert_authenticated_parity(roles, headers)
+          if scope.include?('view_members')
+            assert_authenticated_parity(members, headers)
+          else
+            assert_authenticated_denial(members, headers, 403)
+          end
+          if scope.include?('view_project')
+            assert_authenticated_parity(groups, headers)
+          else
+            assert_authenticated_denial(groups, headers, 404)
+          end
+          token.revoke
+          assert_authenticated_denial(members + groups + roles, headers, 401)
+        end
+      ensure
+        Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+        application.destroy!
+      end
+    end
+  ensure
+    https!(false)
+    membership&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
   test 'native membership reads include locked users and follow Rails project access' do
     paths = %w[
       /projects/ecookbook/memberships.json /projects/1/memberships.xml
@@ -109,6 +219,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
 
   test 'native roles match givable roles and ordered permissions including built-ins' do
     assert_catalog_parity(%w[/roles.json /roles.xml /roles/1.xml /roles/2.json /roles/4.json /roles/5.xml])
+    assert_catalog_parity(%w[/roles/4.xml /roles/5.json], 'ja')
     role = Role.generate!(:permissions => [], :name => 'Research & Operations')
     paths = %W[/roles/#{role.id}.json /roles/#{role.id}.xml]
     assert_catalog_parity(paths)
@@ -1572,7 +1683,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3],
                            files=Path(sys.argv[5]), avatar_server=sys.argv[6],
                            account_mode=mode, project_mode=mode, issue_mode=mode,
-                           time_entry_mode=mode, query_mode=mode)
+                           time_entry_mode=mode, query_mode=mode, membership_mode=mode, role_mode=mode, group_mode=mode)
           output = []
           headers = [(b"host", b"www.example.com")]
           if credentials:

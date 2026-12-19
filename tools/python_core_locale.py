@@ -38,6 +38,15 @@ def language_settings(db: sqlite3.Connection) -> dict:
     return settings
 
 
+def caller_language(db: sqlite3.Connection, uid: int | None, settings: dict) -> dict:
+    """Prefer a supported account language over the request and site defaults."""
+    if uid is not None:
+        preferred = _text(db.execute("SELECT language FROM users WHERE id=?", (uid,)).fetchone()[0])
+        if preferred and preferred.lower() in LOCALES:
+            return dict(settings, default_language=preferred, force_default_language_for_anonymous="1")
+    return settings
+
+
 def anonymous_locale(settings: dict, header: bytes) -> str:
     default = settings.get("default_language", "en")
     forced = settings.get("force_default_language_for_anonymous", "0")

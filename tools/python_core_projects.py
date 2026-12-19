@@ -171,18 +171,26 @@ def require_public(row: sqlite3.Row) -> None:
         raise LoginRequired
 
 
-def _select(db: sqlite3.Connection, query: ProjectQuery, caller: Caller | None) -> tuple[list[sqlite3.Row], dict]:
-    visible, grants = project_visibility("p", caller)
-    if query.key is not None:
-        row = project_row(db, query.key, caller)
-        if caller is None:
-            require_public(row)
-        elif row["status"] not in (1, 5) or not db.execute(
+def visible_project(db: sqlite3.Connection, key: str, caller: Caller | None,
+                    permission: str = "view_project") -> sqlite3.Row:
+    """Resolve a project for a public read permission independent of project modules."""
+    row = project_row(db, key, caller)
+    if caller is None:
+        require_public(row)
+    else:
+        visible, grants = project_visibility("p", caller, permission)
+        if row["status"] not in (1, 5) or not db.execute(
             f"SELECT 1 FROM projects p WHERE p.id=? AND {visible}", (row["id"], *grants),
         ).fetchone():
             raise ProjectUnavailable
-        return [row], {}
+    return row
 
+
+def _select(db: sqlite3.Connection, query: ProjectQuery, caller: Caller | None) -> tuple[list[sqlite3.Row], dict]:
+    if query.key is not None:
+        return [visible_project(db, query.key, caller)], {}
+
+    visible, grants = project_visibility("p", caller)
     args = grants + query.statuses
     marks = ",".join("?" for _ in query.statuses) or "NULL"
     where = f" WHERE {visible} AND p.status IN ({marks})"
@@ -361,8 +369,8 @@ def add_custom_fields(db: sqlite3.Connection, model: str, items: dict, roles_by_
             and (admin or _boolean(field["visible"]) or role_ids & field_roles[field["id"]])
         }
     values = defaultdict(list)
-    # User custom fields are stored against the Principal base class.
-    owner_type = "Principal" if model == "User" else model
+    # User and group custom fields are stored against the Principal base class.
+    owner_type = "Principal" if model in ("User", "Group") else model
     rows = db.execute(
         "SELECT customized_id, custom_field_id, value FROM custom_values "
         f"WHERE customized_type=? AND customized_id IN ({marks}) ORDER BY id LIMIT ?",

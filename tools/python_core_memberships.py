@@ -7,10 +7,10 @@ import re
 import sqlite3
 from pathlib import Path
 
-from python_catalog import MAX_ROWS, MAX_VALUES, _boolean, _identity, document, public_snapshot
-from python_core_locale import principal_label
+from python_catalog import MAX_ROWS, MAX_VALUES, _boolean, _identity, document
+from python_core_locale import anonymous_locale, caller_language, label, language_settings, principal_label
 from python_core_projects import (
-    InvalidProjectQuery, ProjectNotFound, display_name, pagination, project_row, query_parameters, require_public,
+    InvalidProjectQuery, ProjectNotFound, display_name, pagination, query_parameters, resource_snapshot, visible_project,
 )
 from python_roles_route import MAX_PERMISSION_RAW_BYTES, MAX_PERMISSIONS, PERMISSION_PATTERN
 from python_tracker_xml_route import _text
@@ -54,7 +54,7 @@ def add_member_roles(db: sqlite3.Connection, items: dict[int, dict]) -> None:
 
 
 def _members(db: sqlite3.Connection, project: dict, identifier: int | None,
-             offset: int, limit: int, language: bytes) -> list[dict]:
+             offset: int, limit: int, language: bytes, uid: int | None) -> list[dict]:
     condition = "m.project_id=?"
     args = [project["id"]]
     if identifier is not None:
@@ -75,6 +75,7 @@ def _members(db: sqlite3.Connection, project: dict, identifier: int | None,
     settings = dict(policy)
     if len(settings) != len(policy):
         raise ValueError("Ambiguous membership display settings")
+    settings = caller_language(db, uid, settings)
     items = {}
     for row in rows:
         mid = _id(row["membership_id"])
@@ -90,12 +91,13 @@ def _members(db: sqlite3.Connection, project: dict, identifier: int | None,
     return list(items.values())
 
 
-def read_memberships(path: Path, route: re.Match[str], query: bytes, nometa: bool, language: bytes) -> bytes:
+def read_memberships(path: Path, route: re.Match[str], query: bytes, nometa: bool, language: bytes,
+                     credential: tuple[bytes, bytes] | None = None) -> bytes:
     detail = route["id"]
     params = query_parameters(query, set() if detail else {"offset", "page", "limit", "nometa"})
     offset, limit = pagination(params)
     metadata = {}
-    with public_snapshot(path) as db:
+    with resource_snapshot(path, credential) as (db, caller):
         key = route["key"]
         identifier = None
         if detail:
@@ -104,24 +106,25 @@ def read_memberships(path: Path, route: re.Match[str], query: bytes, nometa: boo
             if owner is None:
                 raise ProjectNotFound
             key = str(_id(owner["project_id"]))
-        project = project_row(db, key)
-        # view_members is a public read permission, independent of project modules.
-        require_public(project)
+        project = visible_project(db, key, caller, "view_members")
         if not detail and not (nometa or params.get("nometa", "").strip()):
             total = db.execute("SELECT count(*) FROM members WHERE project_id=?", (project["id"],)).fetchone()[0]
             metadata = {"total_count": total, "offset": offset, "limit": limit}
-        items = _members(db, _identity(project), identifier, offset, limit, language)
-    if detail:
-        if len(items) != 1:
-            raise ValueError("Inconsistent membership lookup")
-        return document("membership", items[0], route["format"])
-    return document("memberships", items, route["format"], **metadata)
+        uid = caller.user["id"] if caller else None
+        items = _members(db, _identity(project), identifier, offset, limit, language, uid)
+        if detail:
+            if len(items) != 1:
+                raise ValueError("Inconsistent membership lookup")
+            return document("membership", items[0], route["format"])
+        return document("memberships", items, route["format"], **metadata)
 
 
-def read_roles(path: Path, route: re.Match[str], query: bytes) -> bytes:
+def read_roles(path: Path, route: re.Match[str], query: bytes,
+               credential: tuple[bytes, bytes] | None = None, language: bytes = b"") -> bytes:
     if query:
         raise InvalidProjectQuery
-    with public_snapshot(path) as db:
+    # RolesController accepts API reads without a project or administrator grant.
+    with resource_snapshot(path, credential) as (db, caller):
         if not route["id"]:
             rows = db.execute(
                 "SELECT id, name FROM roles WHERE builtin=0 ORDER BY position, id LIMIT ?", (MAX_ROWS + 1,),
@@ -130,12 +133,17 @@ def read_roles(path: Path, route: re.Match[str], query: bytes) -> bytes:
                 raise ValueError("Too many roles")
             return document("roles", [_identity(row) for row in rows], route["format"])
         row = db.execute("""
-            SELECT id, name, assignable, issues_visibility, time_entries_visibility, users_visibility, permissions
+            SELECT id, name, builtin, assignable, issues_visibility, time_entries_visibility, users_visibility, permissions
             FROM roles WHERE id=?
         """, (_identifier(route["id"]),)).fetchone()
         if row is None:
             raise ProjectNotFound
         item = _identity(row)
+        if row["builtin"] in (1, 2):
+            uid = caller.user["id"] if caller else None
+            settings = caller_language(db, uid, language_settings(db))
+            key = "label_role_non_member" if row["builtin"] == 1 else "label_role_anonymous"
+            item["name"] = label(anonymous_locale(settings, language), key)
         item["assignable"] = None if row["assignable"] is None else _boolean(row["assignable"])
         for name in ("issues_visibility", "time_entries_visibility", "users_visibility"):
             item[name] = _text(row[name])

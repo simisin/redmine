@@ -211,6 +211,7 @@ ASSOCIATIONS = {
     "allowed_statuses": "status",
     "roles": "role",
     "groups": "group",
+    "users": "user",
 }
 
 
@@ -285,7 +286,7 @@ COLLECTION_ITEMS = {
     **ITEM_NAMES, "projects": "project", "issue_categories": "issue_category", "wiki_pages": "wiki_page",
     "versions": "version", "issues": "issue", "queries": "query", "time_entries": "time_entry",
     "news": "news", "documents": "document", "files": "file", "relations": "relation",
-    "memberships": "membership", "roles": "role", "results": "result",
+    "memberships": "membership", "roles": "role", "groups": "group", "results": "result",
 }
 
 
