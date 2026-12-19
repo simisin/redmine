@@ -156,7 +156,7 @@ def _filters(value: str) -> tuple[dict[str, str], dict[str, tuple[str, list[str]
     return result, conditions
 
 
-def saved_sort(value: str | None, default: str) -> str:
+def saved_sort(value: str | None, default: str, *, user_query: bool = False) -> str:
     if value in (None, "--- []\n"):
         return default
     lines = _lines(value)
@@ -164,7 +164,9 @@ def saved_sort(value: str | None, default: str) -> str:
         raise ValueError("Unsupported saved sort")
     terms = []
     for field, direction in zip(lines[::2], lines[1::2]):
-        if not re.fullmatch(r"- - (?:[a-z_]+|cf_[1-9][0-9]{0,17})", field) or direction not in ("  - asc", "  - desc"):
+        valid = (re.fullmatch(r"- - (?:[a-z_]+|cf_[1-9][0-9]{0,17})", field)
+                 or user_query and field == "- - auth_source.name")
+        if not valid or direction not in ("  - asc", "  - desc"):
             raise ValueError("Invalid saved sort")
         terms.append(field[4:] + ":" + direction[4:])
     return ",".join(terms)

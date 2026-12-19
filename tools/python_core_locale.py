@@ -41,8 +41,15 @@ def language_settings(db: sqlite3.Connection) -> dict:
 
 
 def caller_language(db: sqlite3.Connection, uid: int | None, settings: dict) -> dict:
-    """Prefer a supported account language over the request and site defaults."""
+    """Apply the site override before the account language and request preferences."""
     if uid is not None:
+        override = db.execute(
+            "SELECT value FROM settings WHERE name='force_default_language_for_loggedin' LIMIT 2"
+        ).fetchall()
+        if len(override) > 1 or override and override[0][0] not in ("0", "1"):
+            raise ValueError("Invalid signed-in language policy")
+        if override and override[0][0] == "1":
+            return dict(settings, force_default_language_for_anonymous="1")
         preferred = _text(db.execute("SELECT language FROM users WHERE id=?", (uid,)).fetchone()[0])
         if preferred and preferred.lower() in LOCALES:
             return dict(settings, default_language=preferred, force_default_language_for_anonymous="1")

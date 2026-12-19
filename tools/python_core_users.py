@@ -16,7 +16,7 @@ from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, pagination, project_visibility,
     query_parameters, resource_snapshot, timestamp,
 )
-from python_core_text import text_match
+from python_core_user_query import INDEX_PARAMETERS, user_query
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
@@ -141,63 +141,19 @@ def _profile(row: sqlite3.Row, avatar_server: str, avatar: str | None, address: 
     return item
 
 
-def _index_order(sort: str) -> str:
-    columns = {"login", "firstname", "lastname", "admin", "status", "created_on", "updated_on",
-               "last_login_on", "passwd_changed_on"}
-    terms = []
-    for term in sort.split(","):
-        key, _, direction = term.partition(":")
-        if key not in columns or direction not in ("", "asc", "desc") or len(terms) >= 3:
-            raise InvalidProjectQuery
-        terms.append("u." + key + (" DESC" if direction == "desc" else " ASC"))
-    return ", ".join(terms)
-
-
-def _index_filter(params: dict[str, str]) -> tuple[str, list]:
-    where = " FROM users u WHERE u.type='User' AND u.status<>0"
-    args = []
-    status = params.get("status", "1")
-    if status != "*":
-        if not re.fullmatch(r"[123](?:[|][123]){0,2}", status):
-            raise InvalidProjectQuery
-        args.extend(int(value) for value in status.split("|"))
-        where += " AND u.status IN (" + ",".join("?" for _ in args) + ")"
-    if "admin" in params:
-        if params["admin"] not in ("0", "1"):
-            raise InvalidProjectQuery
-        where += " AND u.admin=?"
-        args.append(int(params["admin"]))
-    if "group_id" in params:
-        if not re.fullmatch(r"[1-9][0-9]{0,18}", params["group_id"]) or int(params["group_id"]) > 2**63 - 1:
-            raise InvalidProjectQuery
-        where += " AND EXISTS (SELECT 1 FROM groups_users g WHERE g.user_id=u.id AND g.group_id=?)"
-        args.append(int(params["group_id"]))
-    name = params.get("name", "")
-    if name.strip():
-        if "\0" in name:
-            raise InvalidProjectQuery
-        matches = [text_match(column, "~", [name], args) for column in ("u.login", "u.firstname", "u.lastname")]
-        address = text_match("e.address", "~", [name], args)
-        matches.append(f"EXISTS (SELECT 1 FROM email_addresses e WHERE e.user_id=u.id AND {address})")
-        where += " AND (" + " OR ".join(matches) + ")"
-    return where, args
-
-
 def read_user_index(path: Path, extension: str, query: bytes, nometa: bool, avatar_server: str,
-                    credential: tuple[bytes, bytes]) -> bytes:
+                    credential: tuple[bytes, bytes], language: bytes) -> bytes:
     """Render an administrator's page without fetching passwords or API keys."""
     with resource_snapshot(path, credential) as (db, caller):
         if not caller:
             raise LoginRequired
         if not caller.admin:
             raise ProjectUnavailable
-        allowed = {"status", "name", "group_id", "admin", "sort", "include", "limit", "offset", "page", "nometa"}
-        params = query_parameters(query, allowed, max_fields=len(allowed))
+        params = query_parameters(query, INDEX_PARAMETERS, max_fields=len(INDEX_PARAMETERS))
         if params.get("include", "") not in ("", "auth_source"):
             raise InvalidProjectQuery
         offset, limit = pagination(params)
-        order = _index_order(params.get("sort", "login"))
-        where, args = _index_filter(params)
+        where, args, order = user_query(db, caller, params, language)
         metadata = {}
         if not (nometa or params.get("nometa", "").strip()):
             total = db.execute("SELECT count(*)" + where, args).fetchone()[0]
@@ -241,25 +197,55 @@ def _index_items(db: sqlite3.Connection, rows: list[sqlite3.Row], avatar_server:
     return list(items.values())
 
 
+def admin_includes(db: sqlite3.Connection, user: sqlite3.Row, includes: set[str], item: dict) -> None:
+    if "auth_source" in includes and user["auth_source_id"] is not None:
+        source = db.execute("SELECT id,name FROM auth_sources WHERE id=?", (user["auth_source_id"],)).fetchone()
+        if source:
+            item["auth_source"] = _identity(source)
+    if "groups" in includes:
+        groups = db.execute("""
+            SELECT g.id,g.lastname AS name FROM groups_users gu JOIN users g ON g.id=gu.group_id
+            WHERE gu.user_id=? AND g.type='Group' ORDER BY g.id LIMIT ?
+        """, (user["id"], MAX_ROWS + 1)).fetchall()
+        if len(groups) > MAX_ROWS:
+            raise ValueError("Too many account groups")
+        item["groups"] = [_identity(group) for group in groups]
+
+
+def profile_document(db: sqlite3.Connection, uid: int, caller: Caller | None, includes: set[str],
+                     avatar_server: str, extension: str) -> bytes:
+    """Read a visible profile without loading or issuing the subject's credentials."""
+    if not 0 < uid <= 2**63 - 1 or not principal_visible(db, uid, caller):
+        raise ProjectNotFound
+    admin = bool(caller and caller.admin)
+    columns = "id,type,login,firstname,lastname,created_on,updated_on,last_login_on,passwd_changed_on"
+    if admin:
+        columns += ",admin,status,twofa_scheme,auth_source_id"
+        condition = "type IN ('User','AnonymousUser')"
+    else:
+        condition = "type='User' AND status=1"
+    row = db.execute(f"SELECT {columns} FROM users WHERE id=? AND {condition}", (uid,)).fetchone()
+    if row is None:
+        raise ProjectNotFound
+    if admin:
+        _, avatar = _mail_policy(db, None)
+        address = default_address(db, uid) if row["type"] == "User" else None
+        item = _profile(row, avatar_server, avatar, address, admin=_boolean(row["admin"]), show_mail=True)
+        item.update(twofa_scheme=_text(row["twofa_scheme"]), status=row["status"])
+    else:
+        item = profile_fields(db, row, avatar_server)
+    if row["type"] == "User":
+        add_custom_fields(db, "User", {uid: item}, {uid: []})
+    if admin:
+        admin_includes(db, row, includes, item)
+    if "memberships" in includes:
+        item["memberships"] = memberships(db, uid, caller)
+    return document("user", item, extension)
+
+
 def read_user(path: Path, route: re.Match[str], query: bytes, avatar_server: str) -> bytes:
     includes = profile_includes(query)
     with public_snapshot(path) as db:
         if route["id"] in (None, "current"):
             raise LoginRequired
-        uid = int(route["id"])
-        if not 0 < uid <= 2**63 - 1:
-            raise ProjectNotFound
-        if not principal_visible(db, uid, None):
-            raise ProjectNotFound
-        row = db.execute("""
-            SELECT id, login, firstname, lastname, created_on, updated_on, last_login_on, passwd_changed_on
-            FROM users WHERE id=? AND type='User' AND status=1
-        """, (uid,)).fetchone()
-        if row is None:
-            raise ProjectNotFound
-        item = profile_fields(db, row, avatar_server)
-        add_custom_fields(db, "User", {uid: item}, {uid: []})
-        # Groups and authentication sources are restricted to administrators.
-        if "memberships" in includes:
-            item["memberships"] = memberships(db, uid)
-        return document("user", item, route["format"])
+        return profile_document(db, int(route["id"]), None, includes, avatar_server, route["format"])

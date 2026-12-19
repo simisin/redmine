@@ -97,6 +97,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
         assert_authenticated_parity(paths, headers)
         user.update_column(:language, 'fr')
         assert_authenticated_parity(paths, headers)
+        with_settings(:force_default_language_for_loggedin => '1', :default_language => 'en') do
+          assert_authenticated_parity(paths, headers)
+        end
         token.destroy!
         assert_authenticated_denial(paths, headers, 401)
       end
@@ -399,6 +402,134 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     member&.destroy!
     group&.destroy!
     user&.destroy!
+  end
+
+  test 'authenticated profiles follow private membership, mail preferences and administrator grants' do
+    https!
+    user = User.generate!
+    target = User.generate!
+    group = Group.generate!
+    group.users << target
+    target.update_columns(:auth_source_id => 1, :twofa_scheme => 'totp')
+    target.pref.update!(:hide_mail => true)
+    project = Project.find(5)
+    original = project.status
+    role = Role.generate!(:permissions => [], :users_visibility => 'members_of_visible_projects')
+    owner = User.add_to_project(target, project)
+    member = User.add_to_project(user, Project.find(1), role)
+    shared = nil
+    paths = %W[/users/#{target.id}.json?include=groups,auth_source,memberships /users/#{target.id}.xml?include=memberships]
+    Rails.logger.silence do
+      token = Token.create!(:user => user, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      assert_authenticated_denial(paths, headers, 404)
+      shared = User.add_to_project(user, project, role)
+      assert_authenticated_parity(paths, headers)
+      target.pref.update!(:hide_mail => false)
+      project.update_column(:status, Project::STATUS_CLOSED)
+      with_settings(:gravatar_enabled => '1') { assert_authenticated_parity(paths, headers) }
+      project.update_column(:status, Project::STATUS_ARCHIVED)
+      assert_authenticated_denial(paths, headers, 404)
+      project.update_column(:status, original)
+      target.update_column(:status, User::STATUS_LOCKED)
+      assert_authenticated_denial(paths, headers, 404)
+      user.update_column(:admin, true)
+      assert_admin_profile_parity(paths + %w[/users/6.json /users/6.xml], headers)
+      target.update_column(:status, User::STATUS_REGISTERED)
+      assert_admin_profile_parity(paths, headers)
+      assert_not Token.exists?(:user_id => target.id, :action => 'api')
+      token.destroy!
+      with_settings(:login_required => '1') { assert_authenticated_denial(paths, headers, 401) }
+    end
+  ensure
+    https!(false)
+    project.update_column(:status, original) if original
+    shared&.destroy!
+    owner&.destroy!
+    member&.destroy!
+    role&.destroy!
+    group&.destroy!
+    target&.destroy!
+    user&.destroy!
+  end
+
+  test 'authenticated profiles distinguish OAuth project, membership and administrator access' do
+    https!
+    user = User.generate!(:admin => true)
+    target = User.generate!
+    project = Project.find(5)
+    role = Role.generate!(:permissions => [], :users_visibility => 'members_of_visible_projects')
+    member = User.add_to_project(user, project, role)
+    owner = User.add_to_project(target, project)
+    paths = %W[/users/#{target.id}.json?include=memberships /users/#{target.id}.xml?include=groups,memberships]
+    Rails.logger.silence do
+      application = Doorkeeper::Application.create!(
+        :name => 'Profile test', :redirect_uri => 'http://localhost/callback', :scopes => 'view_project view_members admin'
+      )
+      begin
+        ['view_members', 'view_project', 'view_project view_members', 'admin'].each do |scope|
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => user.id, :scopes => scope, :expires_in => 7200
+          )
+          headers = {'Authorization' => "Bearer #{token.plaintext_token}"}
+          case scope
+          when 'view_members'
+            assert_authenticated_denial(paths, headers, 404)
+          when 'admin'
+            assert_admin_profile_parity(paths, headers)
+          else
+            assert_authenticated_parity(paths, headers)
+          end
+          token.revoke
+          assert_authenticated_denial(paths, headers, 401)
+        end
+      ensure
+        Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+        application.destroy!
+      end
+    end
+  ensure
+    https!(false)
+    owner&.destroy!
+    member&.destroy!
+    role&.destroy!
+    target&.destroy!
+    user&.destroy!
+  end
+
+  test 'authenticated user queries match Rails filters, sorting and saved queries' do
+    https!
+    admin = User.generate!(:admin => true)
+    admin.update_columns(:auth_source_id => 1, :twofa_scheme => 'totp')
+    query = UserQuery.new(:name => 'Filtered directory', :user => admin)
+    query.filters = {'admin' => {:operator => '=', :values => ['0']}}
+    query.sort_criteria = [['auth_source.name', 'desc'], ['login', 'desc']]
+    query.save!
+    paths = %w[/users.json?login=%5Ejsm /users.xml?login=!jsmith /users.json?firstname=~John
+               /users.xml?lastname=%24ith /users.json?mail=~somenet /users.xml?mail=!~somenet
+               /users.json?mail=!* /users.xml?is_member_of_group=10 /users.json?is_member_of_group=!10
+               /users.xml?is_member_of_group=* /users.json?is_member_of_group=!*
+               /users.xml?auth_source_id=* /users.json?auth_source_id=!1 /users.json?twofa_scheme=totp
+               /users.xml?status=!3 /users.json?admin=!1 /users.xml?sort=mail:desc,login
+               /users.json?sort=auth_source.name:desc,login /users.xml?sort=twofa_scheme,login
+               /users.json?created_on=%3C%3D2010-01-01 /users.xml?last_login_on=!*
+               /users.json?created_on=w /users.xml?created_on=lw /users.json?created_on=l2w]
+    paths += %W[/users.json?query_id=#{query.id} /users.xml?query_id=#{query.id}&sort=login
+                /users.json?query_id=#{query.id}&name=jsmith /users.xml?query_id=#{query.id}&group_id=10]
+    Rails.logger.silence do
+      token = Token.create!(:user => admin, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      assert_authenticated_parity(paths, headers)
+      assert_authenticated_denial(%w[/users.json?query_id=999999 /users.xml?query_id=1], headers, 404)
+      admin.update_columns(:language => 'fr', :last_login_on => Time.current.beginning_of_week(:sunday).noon)
+      with_settings(:force_default_language_for_loggedin => '1', :default_language => 'en') do
+        assert_authenticated_parity(%w[/users.xml?last_login_on=w /users.json?last_login_on=lw], headers)
+      end
+    end
+  ensure
+    https!(false)
+    query&.destroy!
+    admin&.destroy!
   end
 
   test 'native profiles match public user fields and membership grants' do
@@ -2046,14 +2177,25 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     assert_authenticated_parity(paths, headers)
   end
 
+  def assert_admin_profile_parity(paths, headers)
+    # Rails would create a permanent key here. Use a placeholder and compare every other byte.
+    User.any_instance.stubs(:api_key).returns('synthetic-profile-marker')
+    assert_authenticated_parity(paths, headers) do |body|
+      expected = body.sub(/,"api_key":"synthetic-profile-marker"|<api_key>synthetic-profile-marker<\/api_key>/, '')
+      assert_operator expected.bytesize, :<, body.bytesize
+      expected
+    end
+  end
+
   def assert_authenticated_parity(paths, headers)
     paths.zip(native_responses(paths, :auth_headers => headers)).each do |path, result|
       get path, :headers => headers
       assert_equal 200, response.status, path
       assert_equal 200, result['status'], path
-      assert_equal Digest::SHA256.hexdigest(response.body), result['digest'], path
+      expected = block_given? ? yield(response.body) : response.body
+      assert_equal Digest::SHA256.hexdigest(expected), result['digest'], path
       assert_equal response.headers['Content-Type'], result['headers']['content-type'], path
-      assert_equal response.body.bytesize.to_s, result['headers']['content-length'], path
+      assert_equal expected.bytesize.to_s, result['headers']['content-length'], path
       assert_equal 'private, no-store', result['headers']['cache-control']
       assert_not result['headers'].key?('etag')
     end
@@ -2096,7 +2238,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           mode = "oauth+api-key" if credentials else "off"
           app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3],
                            files=Path(sys.argv[5]), avatar_server=sys.argv[6],
-                           account_mode=mode, project_mode=mode, issue_mode=mode,
+                           account_mode=mode, profile_mode=mode, project_mode=mode, issue_mode=mode,
                            time_entry_mode=mode, query_mode=mode, membership_mode=mode, role_mode=mode, group_mode=mode,
                            relation_mode=mode, category_mode=mode, version_mode=mode,
                            wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,

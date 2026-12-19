@@ -52,6 +52,11 @@ def read_catalog(path: Path, root: str, extension: str, credential: tuple[bytes,
         return catalog_document(db, root, extension)
 
 
+def _accepts(mode: str, header: bytes) -> bool:
+    return mode != "off" and (header == b"authorization" or
+                              mode == "oauth+api-key" and header == b"x-redmine-api-key")
+
+
 class PythonCore:
     """Serve native reads without a Rails application, private approvals or proxy requests."""
 
@@ -64,7 +69,8 @@ class PythonCore:
                  relation_mode: str = "off", category_mode: str = "off", version_mode: str = "off",
                  wiki_mode: str = "off", news_mode: str = "off", document_mode: str = "off",
                  file_mode: str = "off", attachment_mode: str = "off", search_mode: str = "off",
-                 catalog_mode: str = "off", user_index_mode: str = "off", custom_field_mode: str = "off"):
+                 catalog_mode: str = "off", user_index_mode: str = "off", custom_field_mode: str = "off",
+                 profile_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -79,10 +85,11 @@ class PythonCore:
         modes = (account_mode, project_mode, issue_mode, time_entry_mode, query_mode,
                  membership_mode, role_mode, group_mode, relation_mode, category_mode, version_mode,
                  wiki_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
-                 catalog_mode, user_index_mode, custom_field_mode)
+                 catalog_mode, user_index_mode, custom_field_mode, profile_mode)
         if any(mode not in AUTH_MODES for mode in modes):
             raise ValueError("Invalid authentication mode")
         self.account_mode = account_mode
+        self.profile_mode = profile_mode
         self.project_mode = project_mode
         self.issue_mode = issue_mode
         self.time_entry_mode = time_entry_mode
@@ -205,7 +212,11 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
+            allow_other = False
             if credentials:
+                if (self.public_scheme or scope.get("scheme")) != "https" or len(credentials) != 1:
+                    return await respond(403)
+                header = credentials[0][0]
                 mode = "off"
                 if project:
                     mode = self.project_mode
@@ -239,18 +250,15 @@ class PythonCore:
                     mode = self.group_mode
                 elif account or user and user["id"]:
                     mode = self.account_mode
+                    if user and user["id"] != "current":
+                        allow_other = _accepts(self.profile_mode, header)
                 elif user:
                     mode = self.user_index_mode
                 elif fields:
                     mode = self.custom_field_mode
                 elif path in CATALOG:
                     mode = self.catalog_mode
-                supported = {b"authorization"}
-                if mode == "oauth+api-key":
-                    supported.add(b"x-redmine-api-key")
-                if (mode == "off"
-                        or (self.public_scheme or scope.get("scheme")) != "https"
-                        or len(credentials) != 1 or credentials[0][0] not in supported):
+                if not allow_other and not _accepts(mode, header):
                     return await respond(403)
             try:
                 if self.readers.locked():
@@ -270,13 +278,16 @@ class PythonCore:
                     elif user and not user["id"] and credentials:
                         extension = user["format"]
                         body = await asyncio.to_thread(
-                            read_user_index, self.database, extension, raw_query, nometa, self.avatar_server, credential,
+                            read_user_index, self.database, extension, raw_query, nometa, self.avatar_server,
+                            credential, language,
                         )
                     elif account or (user and credentials):
                         route = account or user
                         extension = route["format"]
                         body = await asyncio.to_thread(
                             read_account, self.database, route, raw_query, self.avatar_server, credential,
+                            allow_self=bool(credential and _accepts(self.account_mode, credential[0])),
+                            allow_other=allow_other,
                         )
                     elif queries:
                         extension = queries[1]
@@ -369,6 +380,7 @@ def create_app() -> PythonCore:
         thumbnails=os.environ.get("REDMINE_PYTHON_CORE_THUMBNAILS", "none"),
         avatar_server=os.environ.get("REDMINE_PYTHON_CORE_AVATAR_SERVER", DEFAULT_AVATAR_SERVER),
         account_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_MODE", "off"),
+        profile_mode=os.environ.get("REDMINE_PYTHON_CORE_PROFILE_MODE", "off"),
         project_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_MODE", "off"),
         issue_mode=os.environ.get("REDMINE_PYTHON_CORE_ISSUE_MODE", "off"),
         time_entry_mode=os.environ.get("REDMINE_PYTHON_CORE_TIME_ENTRY_MODE", "off"),

@@ -1129,11 +1129,156 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({"users"}, result.json().keys())
                 self.assertEqual(24, result.json()["users"][0]["id"])
             for query in ("status=4", "status=1&status=3", "group_id=-1", "sort=password", "include=groups",
-                          "query_id=2", "admin=true", "name=%00"):
+                          "query_id=0", "admin=true", "name=%00"):
                 self.assertEqual(400, (await client.get("/users.json?" + query, headers=key)).status_code, query)
             self.db.executescript("UPDATE users SET status=3 WHERE id=23;")
             for headers in (key, oauth):
                 self.assertEqual(401, (await client.get("/users.xml", headers=headers)).status_code)
+
+    async def test_authenticated_profiles_separate_numeric_self_and_directory_permissions(self):
+        oauth, key = self._account_credentials()
+        target = "/users/23.json?include=groups,memberships,auth_source"
+        mine = "/users/21.json"
+        with self.assertRaises(ValueError):
+            self._account_client(profile_mode="on")
+        async with self._account_client(mode="oauth", profile_mode="oauth+api-key") as client:
+            self.assertEqual(403, (await client.get(mine, headers=key)).status_code)
+            self.assertEqual(403, (await client.get("/users/current.xml", headers=key)).status_code)
+            self.assertEqual(200, (await client.get(mine, headers=oauth)).status_code)
+            self.assertEqual(200, (await client.head(target, headers=key)).status_code)
+        async with self._account_client(profile_mode="oauth") as client:
+            self.assertEqual(403, (await client.get(target, headers=key)).status_code)
+            self.assertEqual(200, (await client.get(mine, headers=key)).status_code)
+        async with self._account_client("off", profile_mode="oauth+api-key") as client:
+            for headers in (oauth, key):
+                for path in (mine, "/users/current.json", "/users.json"):
+                    self.assertEqual(403, (await client.get(path, headers=headers)).status_code)
+                result = await client.get(target, headers={**headers, "If-None-Match": "*"})
+                self.assertEqual(200, result.status_code)
+                self.assertEqual("private, no-store", result.headers["cache-control"])
+                self.assertNotIn("etag", result.headers)
+                data = result.json()["user"]
+                for name in ("mail", "api_key", "admin", "twofa_scheme", "status", "auth_source", "groups"):
+                    self.assertNotIn(name, data)
+                self.assertEqual([8] if headers is key else [], [m["id"] for m in data["memberships"]])
+            self.db.executescript("""
+                UPDATE roles SET users_visibility='members_of_visible_projects' WHERE builtin=0;
+                UPDATE oauth_access_tokens SET scopes='view_members';
+                UPDATE tokens SET updated_on=NULL;
+            """)
+            self.assertEqual(404, (await client.get(target, headers=oauth)).status_code)
+            self.assertEqual(404, (await client.get("/users/99999.json", headers=key)).status_code)
+            self.assertIsNotNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_project';")
+            self.assertEqual([], (await client.get(target, headers=oauth)).json()["user"]["memberships"])
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_project view_members';")
+            self.assertEqual(8, (await client.get(target, headers=oauth)).json()["user"]["memberships"][0]["id"])
+            self.db.executescript("UPDATE projects SET status=5 WHERE id=2;")
+            self.assertEqual(200, (await client.get(target, headers=key)).status_code)
+            self.db.executescript("UPDATE projects SET status=9 WHERE id=2;")
+            self.assertEqual(404, (await client.get(target, headers=key)).status_code)
+            self.db.executescript("DELETE FROM tokens; DELETE FROM oauth_access_tokens;")
+            self.assertEqual(200, (await client.get(target, headers=key)).status_code)
+            self.assertEqual(401, (await client.get(target, headers=oauth)).status_code)
+            self.db.executescript("UPDATE settings SET value='1' WHERE name='login_required';")
+            self.assertEqual(401, (await client.get(target, headers=key)).status_code)
+
+    async def test_authenticated_profiles_admin_metadata_without_subject_keys(self):
+        oauth, key = self._account_credentials()
+        self.db.executescript("""
+            CREATE TABLE groups_users(group_id INTEGER,user_id INTEGER);
+            INSERT INTO groups_users VALUES(22,21);
+            UPDATE users SET status=3,auth_source_id=1,twofa_scheme='totp' WHERE id=21;
+            UPDATE tokens SET user_id=23;
+            UPDATE oauth_access_tokens SET resource_owner_id=23;
+        """)
+        path = "/users/21.{}?include=memberships,groups,auth_source"
+        async with self._account_client("off", profile_mode="oauth+api-key") as client:
+            self.assertEqual(404, (await client.get(path.format("json"), headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='admin';")
+            for headers in (oauth, key):
+                result = await client.get(path.format("json"), headers=headers)
+                self.assertEqual(200, result.status_code)
+                item = result.json()["user"]
+                self.assertEqual(3, item["status"])
+                self.assertFalse(item["admin"])
+                self.assertEqual("Test@example.test", item["mail"])
+                self.assertEqual("totp", item["twofa_scheme"])
+                self.assertEqual({"id": 1, "name": "Directory"}, item["auth_source"])
+                self.assertEqual([{"id": 22, "name": "QA & Ops"}], item["groups"])
+                self.assertEqual([1, 5, 6], [m["id"] for m in item["memberships"]])
+                self.assertEqual([41], [f["id"] for f in item["custom_fields"]])
+                self.assertNotIn("api_key", item)
+                xml = await client.get(path.format("xml"), headers=headers)
+                self.assertNotIn(b"api_key", xml.content)
+                self.assertEqual(200, xml.status_code)
+                self.assertEqual(404, (await client.get("/users/22.json", headers=headers)).status_code)
+                self.assertEqual(404, (await client.get("/users/9223372036854775808.json", headers=headers)).status_code)
+            self.assertEqual(0, self.db.execute("SELECT count(*) FROM tokens WHERE user_id=21").fetchone()[0])
+            self.db.executescript("UPDATE tokens SET updated_on=NULL;")
+            with patch("python_catalog.MAX_BODY", 1):
+                self.assertEqual(503, (await client.get(path.format("xml"), headers=key)).status_code)
+            self.assertIsNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+
+    async def test_authenticated_user_query_filters_and_saved_sort(self):
+        _, key = self._account_credentials()
+        self.db.executescript("""
+            ALTER TABLE user_preferences ADD COLUMN time_zone TEXT;
+            CREATE TABLE groups_users(group_id INTEGER,user_id INTEGER);
+            INSERT INTO groups_users VALUES(22,21);
+            UPDATE users SET auth_source_id=1,twofa_scheme='totp' WHERE id=21;
+            UPDATE tokens SET user_id=23;
+            INSERT INTO users(id,type,status,admin,login,created_on) VALUES(24,'User',3,0,'locked','2010-01-01');
+            INSERT INTO queries(id,type,name,visibility,user_id,filters,sort_criteria)
+                VALUES(9,'UserQuery','Global',0,21,'---\nadmin:\n  :operator: "="\n  :values:\n  - "0"\n',
+                       '---\n- - login\n  - desc\n');
+        """)
+        async with self._account_client("off", user_index_mode="oauth+api-key") as client:
+            for query, expected in (
+                ("login=%5Ete", [21]), ("login=!other", [21]), ("lastname=~user", [23, 21]),
+                ("firstname=%24est", [21]), ("mail=~other", [21]), ("mail=!*", [23]),
+                ("is_member_of_group=!*", [23]), ("is_member_of_group=!22", [23]),
+                ("is_member_of_group=*", [21]), ("auth_source_id=1", [21]), ("auth_source_id=!1", [23]),
+                ("status=!1", [24]), ("admin=!0", [23]), ("twofa_scheme=totp", [21]),
+                ("sort=auth_source.name:desc", [21, 23]), ("sort=mail:desc", [21, 23]),
+                ("status=*&created_on=%3C%3D2011-01-01", [24]), ("last_login_on=!*", [23, 21]),
+                ("query_id=9", [21, 24]), ("query_id=9&sort=login", [24, 21]),
+                ("query_id=9&group_id=22", [21]), ("query_id=9&name=locked", [24]),
+            ):
+                result = await client.get("/users.json?" + query, headers=key)
+                self.assertEqual(200, result.status_code, query)
+                self.assertEqual(expected, [r["id"] for r in result.json()["users"]], query)
+                self.assertEqual(len(expected), result.json()["total_count"], query)
+            for query in ("query_id=2", "query_id=999"):
+                self.assertEqual(404, (await client.get("/users.json?" + query, headers=key)).status_code)
+            for query in ("query_id=9&status=*", "login=~", "created_on=2026-02-30", "auth_source_id=-1",
+                          "is_member_of_group=0", "admin=1%7C0", "sort=mail,mail", "sort=unknown"):
+                self.assertEqual(400, (await client.get("/users.xml?" + query, headers=key)).status_code, query)
+            self.db.executescript("""
+                INSERT INTO settings VALUES('twofa','0');
+                INSERT INTO user_preferences(user_id,time_zone) VALUES(23,'Tokyo');
+                UPDATE queries SET filters='---\nunsupported:\n  :operator: "="\n  :values:\n  - "1"\n' WHERE id=9;
+            """)
+            for query in ("twofa_scheme=*", "sort=twofa_scheme", "created_on=t", "query_id=9"):
+                self.assertEqual(400, (await client.get("/users.json?" + query, headers=key)).status_code)
+
+    async def test_authenticated_user_query_obeys_forced_week_start(self):
+        _, key = self._account_credentials()
+        self.db.executescript("""
+            ALTER TABLE user_preferences ADD COLUMN time_zone TEXT;
+            UPDATE users SET admin=1,language='fr',last_login_on='2026-12-20 12:00:00' WHERE id=21;
+            INSERT INTO settings VALUES('default_language','en'),('force_default_language_for_loggedin','0');
+        """)
+        async with self._account_client(user_index_mode="oauth+api-key") as client:
+            with patch("python_core_user_query.datetime") as clock:
+                clock.now.return_value.date.return_value = date(2026, 12, 21)
+                for forced, expected in (("0", []), ("1", [21])):
+                    with self.db:
+                        self.db.execute("UPDATE settings SET value=? WHERE name='force_default_language_for_loggedin'",
+                                        (forced,))
+                    result = await client.get("/users.json?last_login_on=w", headers={**key, "Accept-Language": "fr"})
+                    self.assertEqual(200, result.status_code)
+                    self.assertEqual(expected, [u["id"] for u in result.json()["users"]])
 
     def _add_project_content(self):
         self.db.executescript(DOCUMENTS + NEWS + WIKI_CONTENT + """
@@ -2004,6 +2149,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                  "REDMINE_PYTHON_CORE_SEARCH_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_CATALOG_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_USER_INDEX_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_PROFILE_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_CUSTOM_FIELD_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_FILES": str(files),
                  "REDMINE_PYTHON_CORE_PUBLIC_HOST": "redmine.example"},
@@ -2043,6 +2189,10 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(200, (await client.get(path, headers=oauth)).status_code, path)
                     self.assertEqual(200, (await client.head(path, headers=key)).status_code, path)
                 self.assertEqual(403, (await client.get("/users.json", headers=oauth)).status_code)
+                result = await client.get("/users/23.json?include=memberships", headers=oauth)
+                self.assertEqual(200, result.status_code)
+                self.assertNotIn("api_key", result.json()["user"])
+                self.assertEqual(200, (await client.head("/users/23.xml", headers=key)).status_code)
                 self.db.executescript("UPDATE tokens SET user_id=23;")
                 self.assertEqual(200, (await client.get("/users.xml?status=*", headers=key)).status_code)
                 self.assertEqual(200, (await client.head("/users.json", headers=key)).status_code)
@@ -2085,6 +2235,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(401, (await client.get("/issues.json", headers=oauth)).status_code)
                 self.assertEqual(401, (await client.head("/projects/2.json", headers=key)).status_code)
                 self.assertEqual(401, (await client.get("/users/current.xml", headers=oauth)).status_code)
+                self.assertEqual(401, (await client.get("/users/23.json", headers=key)).status_code)
                 self.assertEqual(401, (await client.head("/my/account.json", headers=key)).status_code)
         finally:
             if process.returncode is None:
