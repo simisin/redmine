@@ -51,7 +51,8 @@ class PythonCore:
     def __init__(self, database: Path, public_host: str, *, thumbnails: str = "none",
                  public_scheme: str | None = None, files: Path | None = None,
                  avatar_server: str = DEFAULT_AVATAR_SERVER, account_mode: str = "off",
-                 project_mode: str = "off", issue_mode: str = "off"):
+                 project_mode: str = "off", issue_mode: str = "off",
+                 time_entry_mode: str = "off", query_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -63,11 +64,13 @@ class PythonCore:
         if public_scheme not in (None, "http", "https"):
             raise ValueError("Invalid public scheme")
         self.public_scheme = public_scheme
-        if any(mode not in AUTH_MODES for mode in (account_mode, project_mode, issue_mode)):
+        if any(mode not in AUTH_MODES for mode in (account_mode, project_mode, issue_mode, time_entry_mode, query_mode)):
             raise ValueError("Invalid authentication mode")
         self.account_mode = account_mode
         self.project_mode = project_mode
         self.issue_mode = issue_mode
+        self.time_entry_mode = time_entry_mode
+        self.query_mode = query_mode
         if thumbnails not in ("none", "images", "images_and_pdf"):
             raise ValueError("Invalid attachment thumbnail mode")
         self.thumbnails = thumbnails
@@ -174,6 +177,10 @@ class PythonCore:
                     mode = self.project_mode
                 elif linked and reader is read_issues:
                     mode = self.issue_mode
+                elif time_entry:
+                    mode = self.time_entry_mode
+                elif queries:
+                    mode = self.query_mode
                 elif account or user and user["id"]:
                     mode = self.account_mode
                 supported = {b"authorization"}
@@ -190,22 +197,20 @@ class PythonCore:
                     raw_query = scope.get("query_string", b"")
                     nometa = any(k == b"x-redmine-nometa" for k, _ in headers)
                     language = b",".join(v for k, v in headers if k == b"accept-language")
+                    credential = credentials[0] if credentials else None
                     if project:
                         query = ProjectQuery.parse(project, raw_query, nometa)
                         extension = query.format_name
-                        body = await asyncio.to_thread(
-                            read_projects, self.database, query, credentials[0] if credentials else None,
-                        )
+                        body = await asyncio.to_thread(read_projects, self.database, query, credential)
                     elif account or (user and credentials):
                         route = account or user
                         extension = route["format"]
                         body = await asyncio.to_thread(
-                            read_account, self.database, route, raw_query, self.avatar_server,
-                            credentials[0] if credentials else None,
+                            read_account, self.database, route, raw_query, self.avatar_server, credential,
                         )
                     elif queries:
                         extension = queries[1]
-                        body = await asyncio.to_thread(read_queries, self.database, extension, raw_query, nometa)
+                        body = await asyncio.to_thread(read_queries, self.database, extension, raw_query, nometa, credential)
                     elif user:
                         extension = user["format"]
                         body = await asyncio.to_thread(read_user, self.database, user, raw_query, self.avatar_server)
@@ -213,18 +218,24 @@ class PythonCore:
                         route, handler = (relation, read_relations) if relation else (role, read_roles)
                         extension = route["format"]
                         body = await asyncio.to_thread(handler, self.database, route, raw_query)
-                    elif time_entry or membership:
-                        route, handler = (time_entry, read_time_entries) if time_entry else (membership, read_memberships)
-                        extension = route["format"]
-                        body = await asyncio.to_thread(handler, self.database, route, raw_query, nometa, language)
+                    elif time_entry:
+                        extension = time_entry["format"]
+                        body = await asyncio.to_thread(
+                            read_time_entries, self.database, time_entry, raw_query, nometa, language, credential,
+                        )
+                    elif membership:
+                        extension = membership["format"]
+                        body = await asyncio.to_thread(
+                            read_memberships, self.database, membership, raw_query, nometa, language,
+                        )
                     elif linked:
                         extension = linked["format"]
                         scheme = self.public_scheme or scope.get("scheme", "http")
                         if scheme not in ("http", "https"):
                             return await respond(400)
                         origin = f"{scheme}://{self.host.decode('ascii')}"
-                        if credentials:
-                            reader = partial(reader, credential=credentials[0])
+                        if credential:
+                            reader = partial(reader, credential=credential)
                         body = await asyncio.to_thread(
                             reader, self.database, linked, raw_query, nometa, origin, self.thumbnails, language,
                         )
@@ -289,4 +300,6 @@ def create_app() -> PythonCore:
         account_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_MODE", "off"),
         project_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_MODE", "off"),
         issue_mode=os.environ.get("REDMINE_PYTHON_CORE_ISSUE_MODE", "off"),
+        time_entry_mode=os.environ.get("REDMINE_PYTHON_CORE_TIME_ENTRY_MODE", "off"),
+        query_mode=os.environ.get("REDMINE_PYTHON_CORE_QUERY_MODE", "off"),
     )

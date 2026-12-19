@@ -29,18 +29,32 @@ class SavedIssueQuery:
     group_by: str | None
 
 
-def query_page(db: sqlite3.Connection, params: dict, projects: set[int], nometa: bool) -> tuple[list, dict]:
+def query_page(db: sqlite3.Connection, params: dict, projects: set[int], nometa: bool,
+               caller: Caller | None) -> tuple[list, dict]:
     offset, limit = pagination(params)
     marks = ",".join("?" for _ in projects) or "NULL"
-    where = f" FROM queries WHERE type=? AND visibility=2 AND (project_id IS NULL OR project_id IN ({marks}))"
-    args = (params.get("type", "IssueQuery"), *projects)
+    where = f" FROM queries q WHERE q.type=? AND (q.project_id IS NULL OR q.project_id IN ({marks}))"
+    args = [params.get("type", "IssueQuery"), *projects]
+    # Query.visible excludes other users' private queries even for administrators.
+    if not caller:
+        where += " AND q.visibility=2"
+    elif caller.admin:
+        where += " AND (q.visibility<>0 OR q.user_id=?)"
+        args.append(caller.user["id"])
+    else:
+        where += """ AND (q.visibility=2 OR q.user_id=? OR (q.visibility=1 AND EXISTS (
+            SELECT 1 FROM queries_roles qr JOIN member_roles mr ON mr.role_id=qr.role_id
+            JOIN members m ON m.id=mr.member_id JOIN projects p ON p.id=m.project_id
+            WHERE qr.query_id=q.id AND m.user_id=? AND p.status<>9
+            AND (q.project_id IS NULL OR q.project_id=m.project_id))))"""
+        args.extend([caller.user["id"]] * 2)
     metadata = {}
     if not (nometa or params.get("nometa", "").strip()):
         total = db.execute("SELECT count(*)" + where, args).fetchone()[0]
         metadata = {"total_count": total, "offset": offset, "limit": limit}
-    rows = db.execute("SELECT id, name, project_id" + where + " ORDER BY name, id LIMIT ? OFFSET ?",
+    rows = db.execute("SELECT id, name, project_id, visibility" + where + " ORDER BY name, id LIMIT ? OFFSET ?",
                       (*args, limit, offset))
-    items = [{"id": _id(r["id"]), "name": _text(r["name"], required=True), "is_public": True,
+    items = [{"id": _id(r["id"]), "name": _text(r["name"], required=True), "is_public": r["visibility"] != 0,
               "project_id": _id(r["project_id"]) if r["project_id"] is not None else None} for r in rows]
     return items, metadata
 
@@ -75,7 +89,8 @@ def saved_filters(value: str, *, time_entries: bool = False) -> dict[str, tuple[
     line = next(lines, None)
     while line is not None:
         field = line.removesuffix(":")
-        if line != field + ":" or field in filters or not re.fullmatch(r"[a-z_][a-z0-9_]*", field):
+        membership = time_entries and field in ("user.group", "user.role")
+        if line != field + ":" or field in filters or not (membership or re.fullmatch(r"[a-z_][a-z0-9_]*", field)):
             raise ValueError("Malformed or duplicate saved filter")
         line = next(lines, None)
         operator, values = None, None
@@ -161,25 +176,19 @@ def _query_id(identifier: str) -> int:
     return int(identifier)
 
 
-def public_query(db: sqlite3.Connection, kind: str, identifier: str, project_id: int | None) -> sqlite3.Row:
+def saved_query(db: sqlite3.Connection, kind: str, identifier: str, project_id: int | None,
+                caller: Caller | None, roles: dict) -> sqlite3.Row:
+    """Check Query#visible? when applying a saved query to an authorized project or global list."""
     row = db.execute("""
-        SELECT filters, sort_criteria, group_by FROM queries
-        WHERE type=? AND id=? AND visibility=2 AND (project_id IS NULL OR project_id=?)
+        SELECT id, project_id, user_id, visibility, filters, sort_criteria, group_by FROM queries
+        WHERE type=? AND id=? AND (project_id IS NULL OR project_id=?)
     """, (kind, _query_id(identifier), project_id)).fetchone()
     if row is None:
         raise ProjectNotFound
-    return row
-
-
-def _caller_query(db, identifier, project_id, caller, roles):
-    row = db.execute("""
-        SELECT id, project_id, user_id, visibility, filters, sort_criteria, group_by FROM queries
-        WHERE type='IssueQuery' AND id=? AND (project_id IS NULL OR project_id=?)
-    """, (_query_id(identifier), project_id)).fetchone()
-    if row is None:
-        raise ProjectNotFound
-    if caller.admin or row["visibility"] == 2:
+    if row["visibility"] == 2 or (caller and caller.admin):
         return row
+    if not caller:
+        raise ProjectNotFound
     uid = caller.user["id"]
     if row["visibility"] == 0 and row["user_id"] == uid:
         return row
@@ -202,8 +211,7 @@ def _caller_query(db, identifier, project_id, caller, roles):
 
 def saved_issue_query(db: sqlite3.Connection, identifier: str, project_id: int | None,
                       caller: Caller | None, roles: dict) -> SavedIssueQuery:
-    row = (_caller_query(db, identifier, project_id, caller, roles) if caller
-           else public_query(db, "IssueQuery", identifier, project_id))
+    row = saved_query(db, "IssueQuery", identifier, project_id, caller, roles)
     params, conditions = _filters(row["filters"])
     params["sort"] = saved_sort(row["sort_criteria"], "id:desc")
     return SavedIssueQuery(params, conditions, _text(row["group_by"]) or None)

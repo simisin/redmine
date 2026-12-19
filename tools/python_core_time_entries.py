@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Anonymous time entry reads on a Redmine SQLite snapshot."""
+"""Time entry reads on a caller-specific Redmine SQLite snapshot."""
 
 from __future__ import annotations
 
@@ -10,13 +10,13 @@ from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
-from python_catalog import LoginRequired, document, public_snapshot
-from python_core_issues import apply_subprojects, project_access, project_scope
-from python_core_locale import anonymous_name
+from python_catalog import LoginRequired, document
+from python_core_issues import Access, apply_subprojects, project_access, project_scope
 from python_core_projects import (
-    InvalidProjectQuery, ProjectNotFound, add_custom_fields, assignees, pagination, query_parameters, timestamp,
+    InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, pagination, query_parameters,
+    resource_snapshot, timestamp,
 )
-from python_core_queries import public_query, saved_filters, saved_sort
+from python_core_queries import saved_filters, saved_query, saved_sort
 from python_core_ranges import range_condition, short_filter
 from python_core_text import text_expression, text_match
 from python_tracker_xml_route import _text
@@ -27,7 +27,7 @@ TIME_PATH = re.compile(
     r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/time_entries|/time_entries(?:/(?P<id>[0-9]{1,19}))?)"
     r"\.(?P<format>json|xml)"
 )
-FILTERS = {"user_id", "author_id", "activity_id", "issue_id", "spent_on", "hours", "comments"}
+FILTERS = {"user_id", "author_id", "user.group", "user.role", "activity_id", "issue_id", "spent_on", "hours", "comments"}
 DIRECT = FILTERS | {"subproject_id", "from", "to"}
 PARAMS = DIRECT | {"project_id", "sort", "page", "offset", "limit", "nometa", "query_id"}
 DEFAULT_SORT = "spent_on:desc"
@@ -93,7 +93,28 @@ def _expression(field: str, raw: str) -> tuple[str, list[str]]:
     return short_filter({"spent_on": "date_past", "hours": "hour"}.get(field, "list"), raw)
 
 
-def _condition(field: str, op: str, values: list[str], args: list) -> str:
+def _membership(field: str, op: str, values: list[str], args: list) -> str:
+    if field == "user.role":
+        source = "members m"
+        predicate = "m.user_id=t.user_id AND m.project_id=t.project_id"
+        if op in ("=", "!"):
+            source += " JOIN member_roles mr ON mr.member_id=m.id"
+        column = "mr.role_id"
+    else:
+        source = "groups_users g JOIN users u_group ON u_group.id=g.group_id"
+        predicate = "g.user_id=t.user_id AND u_group.type='Group'"
+        column = "g.group_id"
+    if op in ("=", "!") and values and all(re.fullmatch(r"[1-9][0-9]{0,17}", v) for v in values):
+        predicate += f" AND {column} IN ({','.join('?' for _ in values)})"
+        args.extend(map(int, values))
+    elif op not in ("*", "!*") or values != [""]:
+        raise ValueError("Invalid time entry membership filter")
+    return ("NOT " if op.startswith("!") else "") + f"EXISTS (SELECT 1 FROM {source} WHERE {predicate})"
+
+
+def _condition(field: str, op: str, values: list[str], args: list, uid: int | None) -> str:
+    if field in ("user.role", "user.group"):
+        return _membership(field, op, values, args)
     if field == "comments":
         return text_match("t.comments", op, values, args)
     if field in ("spent_on", "hours"):
@@ -112,7 +133,7 @@ def _condition(field: str, op: str, values: list[str], args: list) -> str:
     ids = []
     for value in values:
         if field in ("user_id", "author_id") and value == "me":
-            ids.append(0)
+            ids.append(uid or 0)
         elif re.fullmatch(r"[1-9][0-9]{0,17}", value):
             ids.append(int(value))
         else:
@@ -129,9 +150,9 @@ def _condition(field: str, op: str, values: list[str], args: list) -> str:
     return f"t.{field} IN ({marks})"
 
 
-def _apply_list_query(db, project_id, params, settings, clauses, args) -> str:
+def _apply_list_query(db, project_id, params, settings, clauses, args, access: Access) -> str:
     if "query_id" in params:
-        row = public_query(db, "TimeEntryQuery", params["query_id"], project_id)
+        row = saved_query(db, "TimeEntryQuery", params["query_id"], project_id, access.caller, access.roles)
         filters = saved_filters(row["filters"], time_entries=True)
         if filters.keys() - FILTERS - {"project_id", "subproject_id"}:
             raise ValueError("Unsupported saved time entry filter")
@@ -141,7 +162,7 @@ def _apply_list_query(db, project_id, params, settings, clauses, args) -> str:
                 raise ValueError("Unsupported saved subtree")
             params = {**params, "subproject_id": op}
         for field, expression in filters.items():
-            clauses.append(_condition(field, *expression, args))
+            clauses.append(_condition(field, *expression, args, access.uid))
         group = _text(row["group_by"]) or None
         try:
             order = _order(saved_sort(row["sort_criteria"], DEFAULT_SORT), group, settings)
@@ -158,7 +179,7 @@ def _apply_list_query(db, project_id, params, settings, clauses, args) -> str:
                 op = "><" if len(values) == 2 else (">=" if "from" in params else "<=")
                 filters["spent_on"] = (op, values)
             for field, expression in filters.items():
-                clauses.append(_condition(field, *expression, args))
+                clauses.append(_condition(field, *expression, args, access.uid))
         except (ValueError, OverflowError) as error:
             raise InvalidProjectQuery from error
     apply_subprojects(project_id, params, settings, clauses, args)
@@ -189,7 +210,8 @@ def _entry(row: sqlite3.Row, people: dict) -> dict:
     return item
 
 
-def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bool, language: bytes) -> bytes:
+def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bool, language: bytes,
+                      credential: tuple[bytes, bytes] | None = None) -> bytes:
     detail = route["id"]
     params = query_parameters(query, set() if detail else PARAMS)
     if (route["key"] and "project_id" in params) or params.get("project_id") == "":
@@ -198,7 +220,7 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
     if "query_id" in params and params.keys() & DIRECT:
         raise InvalidProjectQuery
     metadata = {}
-    with public_snapshot(path) as db:
+    with resource_snapshot(path, credential) as (db, caller):
         policy = db.execute(
             "SELECT name,value FROM settings WHERE name IN ('default_language','user_format',"
             "'force_default_language_for_anonymous','display_subprojects_issues') LIMIT 5"
@@ -206,10 +228,9 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
         settings = dict(policy)
         if len(settings) != len(policy):
             raise ValueError("Ambiguous time entry settings")
-        access = project_access(db, time_only=True)
-        args = list(access.time_projects)
-        marks = ",".join("?" for _ in args) or "NULL"
-        clauses = [f"t.project_id IN ({marks})"]
+        access = project_access(db, time_only=True, caller=caller)
+        scope, args = access.time_scope()
+        clauses = [scope]
         if detail:
             if int(detail) > 2**63 - 1 or not db.execute("SELECT 1 FROM time_entries WHERE id=?", (detail,)).fetchone():
                 raise ProjectNotFound
@@ -219,7 +240,7 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
         else:
             key = route["key"] or params.get("project_id")
             project_id = project_scope(db, key, access, time_entries=True)
-            order = _apply_list_query(db, project_id, params, settings, clauses, args)
+            order = _apply_list_query(db, project_id, params, settings, clauses, args, access)
         where = BASE + " WHERE " + " AND ".join(clauses)
         if not (detail or nometa or params.get("nometa", "").strip()):
             count = db.execute("SELECT count(*)" + where, args).fetchone()[0]
@@ -227,11 +248,12 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
         rows = db.execute(COLUMNS + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
                           (*args, limit, offset)).fetchall()
         if detail and not rows:
-            raise LoginRequired
-        people = assignees(db, {_id(row["user_id"]) for row in rows}, anonymous=anonymous_name(settings, language))
+            raise ProjectUnavailable if caller else LoginRequired
+        resolve = access.resolve_names(db, settings, language)
+        people = resolve({_id(row["user_id"]) for row in rows})
         items = {row["id"]: _entry(row, people) for row in rows}
         roles = {row["id"]: access.roles[row["project_id"]] for row in rows}
-        add_custom_fields(db, "TimeEntry", items, roles)
-    if detail:
-        return document("time_entry", items[int(detail)], route["format"])
-    return document("time_entries", list(items.values()), route["format"], **metadata)
+        add_custom_fields(db, "TimeEntry", items, roles, admin=access.admin)
+        if detail:
+            return document("time_entry", items[int(detail)], route["format"])
+        return document("time_entries", list(items.values()), route["format"], **metadata)

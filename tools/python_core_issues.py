@@ -89,6 +89,23 @@ class Access:
             and permission in permissions_for(self.roles[pid])
         )
 
+    def time_scope(self) -> tuple[str, list[int]]:
+        """Use the same grant for rows, counts and issue hour totals."""
+        scope = f"t.project_id IN ({_marks(self.time_projects)})"
+        args = list(self.time_projects)
+        own = self.show_hours - self.time_projects
+        if own and self.uid is not None:
+            scope += f" OR (t.project_id IN ({_marks(own)}) AND t.user_id=?)"
+            args.extend((*own, self.uid))
+        return f"({scope})", args
+
+    def resolve_names(self, db, settings, language):
+        if self.caller:
+            preferred = _text(db.execute("SELECT language FROM users WHERE id=?", (self.uid,)).fetchone()[0])
+            if preferred and preferred.lower() in LOCALES:
+                settings.update(default_language=preferred, force_default_language_for_anonymous="1")
+        return partial(assignees, db, anonymous=anonymous_name(settings, language))
+
     def grant_issues(self, pid: int, role: sqlite3.Row, visibility: str = "public") -> None:
         # Never combine a broad privacy grant with another role's tracker IDs.
         ids = tracker_ids(role["settings"])
@@ -351,16 +368,11 @@ def _totals(db, rows, access):
         ))
     timed = [r["id"] for r in rows if r["project_id"] in access.show_hours]
     if timed and (access.time_projects or access.caller):
-        scope = f"t.project_id IN ({_marks(access.time_projects)})"
-        args = [*timed, *access.time_projects]
-        own = access.show_hours - access.time_projects
-        if own and access.caller:
-            scope += f" OR (t.project_id IN ({_marks(own)}) AND t.user_id=?)"
-            args.extend((*own, access.uid))
+        scope, args = access.time_scope()
         results = db.execute(
             "SELECT parent.id, total(CASE WHEN i.id=parent.id THEN t.hours END), total(t.hours)" +
             DESCENDANTS + " JOIN time_entries t ON t.issue_id=i.id "
-            f"WHERE parent.id IN ({_marks(timed)}) AND ({scope}) GROUP BY parent.id", args,
+            f"WHERE parent.id IN ({_marks(timed)}) AND {scope} GROUP BY parent.id", (*timed, *args),
         )
         times = {key: (direct, total) for key, direct, total in results}
     return estimates, times
@@ -452,16 +464,17 @@ def read_relations(path: Path, route: re.Match[str], query: bytes) -> bytes:
         return document("relation", relation_item(row), route["format"])
 
 
-def read_queries(path: Path, extension: str, query: bytes, nometa: bool) -> bytes:
+def read_queries(path: Path, extension: str, query: bytes, nometa: bool,
+                 credential: tuple[bytes, bytes] | None = None) -> bytes:
     params = query_parameters(query, {"type", "page", "offset", "limit", "nometa"})
     kind = params.get("type", "IssueQuery")
     if kind not in {"IssueQuery", "TimeEntryQuery"}:
         raise InvalidProjectQuery
-    with public_snapshot(path) as db:
-        access = project_access(db)
+    with resource_snapshot(path, credential) as (db, caller):
+        access = project_access(db, time_only=kind == "TimeEntryQuery", caller=caller)
         projects = set(access.trackers) if kind == "IssueQuery" else access.show_hours
-        items, metadata = query_page(db, params, projects, nometa)
-    return document("queries", items, extension, **metadata)
+        items, metadata = query_page(db, params, projects, nometa, caller)
+        return document("queries", items, extension, **metadata)
 
 
 def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
@@ -520,11 +533,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                           (*args, *order_args, limit, offset)).fetchall()
         if detail and not rows:
             raise ProjectUnavailable if caller else LoginRequired
-        if caller:
-            preferred = _text(db.execute("SELECT language FROM users WHERE id=?", (access.uid,)).fetchone()[0])
-            if preferred and preferred.lower() in LOCALES:
-                settings.update(default_language=preferred, force_default_language_for_anonymous="1")
-        resolve = partial(assignees, db, anonymous=anonymous_name(settings, language))
+        resolve = access.resolve_names(db, settings, language)
         items = _items(db, rows, access, settings, resolve)
         if items and requested:
             add_includes(db, access, items, requested, bool(detail), origin, thumbnails, resolve)
