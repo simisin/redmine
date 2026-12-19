@@ -63,11 +63,55 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
-  test 'authenticated user index needs both administrator privileges and OAuth scope' do
+  test 'authenticated custom fields match Rails choices, roles and project associations' do
+    https!
+    fields = []
+    user = User.generate!
+    paths = %w[/custom_fields.json /custom_fields.xml]
+    Rails.logger.silence do
+      token = Token.create!(:user => user, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      assert_authenticated_denial(paths, headers, 403)
+      user.update_columns(:admin => true, :language => 'ja')
+      assert_authenticated_parity(paths, headers)
+      fields << IssueCustomField.generate!(
+        :field_format => 'list', :multiple => true, :is_for_all => false,
+        :project_ids => [3, 1], :tracker_ids => [2, 1], :visible => false, :role_ids => [2, 1],
+        :possible_values => ["A & <B>", "a: 'b'", "001", "Yes", "例", "wrapped " * 15,
+                             "release \u{1F642}", '\\U0001F642', "a\u2028b", "alpha\t   beta " * 12]
+      )
+      fields << IssueCustomField.generate!(
+        :field_format => 'date', :default_value_mode => 'date_offset', :default_value => '-3'
+      )
+      fields << IssueCustomField.generate!(:field_format => 'enumeration')
+      fields.last.enumerations.create!(:name => 'First & second')
+      fields.last.enumerations.create!(:name => 'Inactive', :active => false)
+      fields.last.enumerations.create!(:name => 'Last')
+      fields << IssueCustomField.generate!(:field_format => 'user')
+      fields << IssueCustomField.generate!(:field_format => 'version')
+      fields << IssueCustomField.generate!(:field_format => 'version', :version_status => %w[closed locked])
+      [ProjectCustomField, TimeEntryCustomField, VersionCustomField, UserCustomField].each do |klass|
+        fields << klass.generate!(:visible => false, :role_ids => [1, 2])
+      end
+      with_settings(:login_required => '1') do
+        assert_authenticated_parity(paths, headers)
+        user.update_column(:language, 'fr')
+        assert_authenticated_parity(paths, headers)
+        token.destroy!
+        assert_authenticated_denial(paths, headers, 401)
+      end
+    end
+  ensure
+    https!(false)
+    fields&.reverse_each(&:destroy!)
+    user&.destroy!
+  end
+
+  test 'authenticated user index and custom fields need both administrator privileges and OAuth scope' do
     https!
     user = User.generate!
     catalogs = %w[/issue_statuses.xml /trackers.json /enumerations/issue_priorities.json]
-    users = %w[/users.json?include=auth_source /users.xml?status=*&limit=2]
+    restricted = %w[/users.json?include=auth_source /users.xml?status=*&limit=2 /custom_fields.json /custom_fields.xml]
     Rails.logger.silence do
       application = Doorkeeper::Application.create!(
         :name => 'Catalog test', :redirect_uri => 'http://localhost/callback', :scopes => 'admin view_issues'
@@ -81,12 +125,12 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           headers = {'Authorization' => "Bearer #{token.plaintext_token}"}
           assert_authenticated_parity(catalogs, headers)
           if admin && scope == 'admin'
-            assert_authenticated_parity(users, headers)
+            assert_authenticated_parity(restricted, headers)
           else
-            assert_authenticated_denial(users, headers, 403)
+            assert_authenticated_denial(restricted, headers, 403)
           end
           token.revoke
-          assert_authenticated_denial(catalogs + users, headers, 401)
+          assert_authenticated_denial(catalogs + restricted, headers, 401)
         end
       ensure
         Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
@@ -2056,7 +2100,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            time_entry_mode=mode, query_mode=mode, membership_mode=mode, role_mode=mode, group_mode=mode,
                            relation_mode=mode, category_mode=mode, version_mode=mode,
                            wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
-                           search_mode=mode, catalog_mode=mode, user_index_mode=mode)
+                           search_mode=mode, catalog_mode=mode, user_index_mode=mode, custom_field_mode=mode)
           output = []
           headers = [(b"host", b"www.example.com")]
           if credentials:

@@ -207,6 +207,7 @@ PROJECT_ASSOCIATIONS = {
 }
 ASSOCIATIONS = {
     **PROJECT_ASSOCIATIONS,
+    "projects": "project",
     "watchers": "user",
     "allowed_statuses": "status",
     "roles": "role",
@@ -216,6 +217,7 @@ ASSOCIATIONS = {
 
 
 NESTED_ARRAYS = {
+    "possible_values": ("possible_value", ()),
     "memberships": ("membership", ()),
     "attachments": ("attachment", ()),
     "comments": ("comment", ("id",)),
@@ -283,6 +285,7 @@ def _xml_fields(item: dict) -> Iterator[str]:
 
 
 COLLECTION_ITEMS = {
+    "custom_fields": "custom_field",
     **ITEM_NAMES, "projects": "project", "issue_categories": "issue_category", "wiki_pages": "wiki_page",
     "versions": "version", "issues": "issue", "queries": "query", "time_entries": "time_entry",
     "news": "news", "documents": "document", "files": "file", "relations": "relation",

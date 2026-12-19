@@ -921,6 +921,134 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         app = PythonCore(self.path, "redmine.example", account_mode=mode, **options)
         return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=f"{scheme}://redmine.example")
 
+    def _field_schema(self):
+        self.db.executescript("""
+            ALTER TABLE custom_fields ADD COLUMN description TEXT;
+            ALTER TABLE custom_fields ADD COLUMN field_format TEXT DEFAULT 'string';
+            ALTER TABLE custom_fields ADD COLUMN regexp TEXT;
+            ALTER TABLE custom_fields ADD COLUMN min_length INTEGER;
+            ALTER TABLE custom_fields ADD COLUMN max_length INTEGER;
+            ALTER TABLE custom_fields ADD COLUMN is_required INTEGER;
+            ALTER TABLE custom_fields ADD COLUMN is_filter INTEGER;
+            ALTER TABLE custom_fields ADD COLUMN searchable INTEGER;
+            ALTER TABLE custom_fields ADD COLUMN default_value TEXT;
+            ALTER TABLE custom_fields ADD COLUMN format_store TEXT;
+            ALTER TABLE custom_fields ADD COLUMN editable INTEGER DEFAULT 1;
+            ALTER TABLE custom_fields ADD COLUMN possible_values TEXT;
+            CREATE TABLE custom_field_enumerations(id INTEGER,custom_field_id INTEGER,position INTEGER,
+                                                    active INTEGER,name TEXT);
+        """)
+
+    def _field_definitions(self):
+        self._field_schema()
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,type,name,field_format,visible) VALUES
+                (101,'IssueCustomField','List','list',0),
+                (102,'TimeEntryCustomField','Offset','date',1),
+                (103,'VersionCustomField','Options','enumeration',1),
+                (104,'UserCustomField','Enabled','bool',0),
+                (105,'IssueCustomField','Releases','version',1),
+                (106,'IssueCustomField','Due date','date',1),
+                (107,'CustomField','Base','string',1);
+            INSERT INTO custom_fields_projects VALUES(101,2),(101,1);
+            INSERT INTO custom_fields_trackers VALUES(101,2),(101,1);
+            INSERT INTO custom_fields_roles VALUES(101,9),(101,8),(104,8);
+            INSERT INTO custom_field_enumerations VALUES(7,103,2,1,'Last'),(8,103,1,1,'First'),(9,103,3,0,'Hidden');
+            UPDATE custom_fields SET possible_values='---\n- green\n- ''it''''s''\n- !binary |-\n  Y2Fmw6k=\n'
+                WHERE id=101;
+            UPDATE custom_fields SET default_value='-2',format_store='---\ndefault_value_mode: date_offset\n'
+                WHERE id=102;
+            INSERT INTO versions(id,project_id,name,sharing,status,effective_date) VALUES
+                (15,1,'Beta','system','open','2027-05-01'), (16,1,'Alpha','system','closed','2027-01-15'),
+                (17,1,'Unscheduled','system','open',NULL), (18,4,'First','system','open','2027-04-01');
+            INSERT INTO enabled_modules VALUES(10,4,'issue_tracking'),(11,5,'issue_tracking');
+        """)
+
+    async def test_authenticated_custom_fields_authorization_and_choices(self):
+        oauth, key = self._account_credentials()
+        self._field_definitions()
+        path = "/custom_fields.json"
+        with self.assertRaises(ValueError):
+            PythonCore(self.path, "redmine.example", custom_field_mode="enabled")
+        async with self._account_client(user_index_mode="oauth+api-key") as client:
+            self.assertEqual(404, (await client.get(path, headers=key)).status_code)
+        async with self._account_client(custom_field_mode="oauth") as client:
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+        async with self._account_client(mode="off", custom_field_mode="oauth+api-key") as client:
+            self.assertEqual(401, (await client.get(path)).status_code)
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            self.assertIsNotNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            self.db.executescript("UPDATE users SET admin=1, language='ja' WHERE id=21;")
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='admin';")
+            for headers in (oauth, key):
+                response = await client.get(path, headers={**headers, "Accept-Language": "de", "If-None-Match": "*"})
+                self.assertEqual(200, response.status_code)
+                self.assertEqual("private, no-store", response.headers["cache-control"])
+                self.assertNotIn("etag", response.headers)
+                fields = {f["id"]: f for f in response.json()["custom_fields"]}
+                field = fields[101]
+                self.assertFalse(field["visible"])
+                self.assertIsNone(field["searchable"])
+                self.assertFalse(field["is_required"])
+                self.assertEqual(["green", "it's", "café"], [v["value"] for v in field["possible_values"]])
+                self.assertEqual([1, 2], [p["id"] for p in field["projects"]])
+                self.assertEqual([1, 2], [t["id"] for t in field["trackers"]])
+                self.assertEqual([8, 9], [r["id"] for r in field["roles"]])
+                self.assertEqual("time_entry", fields[102]["customized_type"])
+                self.assertEqual("-2", fields[102]["default_value"])
+                self.assertEqual("date_offset", fields[102]["default_value_mode"])
+                self.assertEqual([], fields[102]["roles"])
+                self.assertEqual([{"value": "8", "label": "First"}, {"value": "7", "label": "Last"}],
+                                 fields[103]["possible_values"])
+                self.assertNotIn("roles", fields[104])
+                self.assertEqual(["はい", "いいえ"], [v["label"] for v in fields[104]["possible_values"]])
+                self.assertEqual(["16", "18", "15", "10", "17"], [v["value"] for v in fields[105]["possible_values"]])
+                self.assertEqual("fixed_date", fields[106]["default_value_mode"])
+                self.assertNotIn("customized_type", fields[107])
+            self.db.executescript("UPDATE custom_fields SET format_store='---\nversion_status:\n- open\n' WHERE id=105;")
+            response = await client.get("/custom_fields.xml", headers=key)
+            xml = ElementTree.fromstring(response.content)
+            values = xml.findall("./custom_field[id='105']/possible_values/possible_value/value")
+            self.assertEqual(["18", "15", "10", "17"], [v.text for v in values])
+            head = await client.head("/custom_fields.xml", headers=oauth)
+            self.assertEqual(b"", head.content)
+            self.assertEqual(str(len(response.content)), head.headers["content-length"])
+            self.assertEqual(400, (await client.get(path + "?limit=1", headers=key)).status_code)
+            self.assertEqual(403, (await client.get("/users.xml", headers=key)).status_code)
+            self.assertEqual(403, (await client.get(path, headers={**oauth, **key})).status_code)
+            self.db.executescript("DELETE FROM tokens; DELETE FROM oauth_access_tokens;")
+            for headers in (oauth, key):
+                self.assertEqual(401, (await client.get(path, headers=headers)).status_code)
+
+    async def test_custom_fields_preserve_psych_unicode_and_wrapping(self):
+        _, key = self._account_credentials()
+        self._field_definitions()
+        raw = ('---\n- "release \\U0001F642"\n- "\\\\U0001F642"\n'
+               '- "first\\Lsecond\\Pthird"\n- "left\n  \\   right"\n')
+        with self.db:
+            self.db.execute("UPDATE users SET admin=1 WHERE id=21")
+            self.db.execute("UPDATE custom_fields SET possible_values=? WHERE id=101", (raw,))
+        async with self._account_client(custom_field_mode="oauth+api-key") as client:
+            response = await client.get("/custom_fields.json", headers=key)
+            field = next(f for f in response.json()["custom_fields"] if f["id"] == 101)
+            self.assertEqual(["release \U0001f642", "\\U0001F642", "first\u2028second\u2029third", "left    right"],
+                             [v["value"] for v in field["possible_values"]])
+
+    async def test_custom_fields_reject_unsupported_stored_values_without_recording_use(self):
+        _, key = self._account_credentials()
+        self._field_definitions()
+        self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
+        async with self._account_client(custom_field_mode="oauth+api-key") as client:
+            for raw in ("---\n- *reference\n", "---\n- !binary |\n  ??\n", "---\n- !ruby/object:Test {}\n",
+                        "---\n- " + "x" * 4097):
+                with self.db:
+                    self.db.execute("UPDATE custom_fields SET possible_values=? WHERE id=101", (raw,))
+                response = await client.get("/custom_fields.json", headers=key)
+                self.assertEqual(503, response.status_code)
+                self.assertEqual(b"", response.content)
+                self.assertIsNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+
     async def test_authenticated_catalog_policy_and_visibility(self):
         oauth, key = self._account_credentials()
         for name in ("catalog_mode", "user_index_mode"):
@@ -1845,8 +1973,9 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
     async def test_standalone_uvicorn_without_a_ruby_runtime(self):
         files = self._attachment_storage()
         oauth, key = self._account_credentials()
+        self._field_schema()
         self.db.executescript("""
-            ALTER TABLE custom_fields ADD COLUMN searchable INTEGER DEFAULT 1;
+            UPDATE custom_fields SET searchable=1;
             DELETE FROM members WHERE user_id=13;
             UPDATE roles SET permissions=permissions || '- :manage_issue_relations\n' WHERE id=5;
         """)
@@ -1875,6 +2004,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                  "REDMINE_PYTHON_CORE_SEARCH_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_CATALOG_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_USER_INDEX_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_CUSTOM_FIELD_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_FILES": str(files),
                  "REDMINE_PYTHON_CORE_PUBLIC_HOST": "redmine.example"},
         )
@@ -1916,6 +2046,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.db.executescript("UPDATE tokens SET user_id=23;")
                 self.assertEqual(200, (await client.get("/users.xml?status=*", headers=key)).status_code)
                 self.assertEqual(200, (await client.head("/users.json", headers=key)).status_code)
+                self.assertEqual(200, (await client.get("/custom_fields.json", headers=key)).status_code)
+                self.assertEqual(200, (await client.head("/custom_fields.xml", headers=key)).status_code)
                 self.db.executescript("UPDATE tokens SET user_id=21;")
                 self.assertEqual(401, (await client.get("/projects.json")).status_code)
                 self.assertEqual(200, (await client.get("/users/current.xml", headers=oauth)).status_code)
