@@ -8,6 +8,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 from xml.etree import ElementTree
@@ -541,6 +542,86 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             unavailable = await self.client.get(path)
             self.assertEqual(503, unavailable.status_code)
             self.assertEqual(b"", unavailable.content)
+
+    async def test_issue_number_and_hour_ranges(self):
+        for expression, ids in [
+            ("estimated_hours=2:30", [1]), ("estimated_hours=2h30", [1]),
+            ("estimated_hours=150m", [1]), ("estimated_hours=2,5", [1]),
+            ("estimated_hours=2.500009", [1]), ("estimated_hours=2.50002", []),
+            ("estimated_hours=%3E%3C2.5%7C5", [5, 1]), ("estimated_hours=%3E=5", [5]),
+            ("done_ratio=0,25", [5, 1]), ("done_ratio=%3C=0", [5, 1]),
+        ]:
+            result = await self.client.get("/issues.json?status_id=*&" + expression)
+            self.assertEqual(200, result.status_code, expression)
+            self.assertEqual(ids, [i["id"] for i in result.json()["issues"]], expression)
+        for invalid in ("done_ratio=1.5", "estimated_hours=NaN", "estimated_hours=><1",
+                        "created_on=2025-02-29", "start_date=><2025-01-01", "due_date=t-xyz",
+                        "due_date=t&query_id=4", "cf_60=5&query_id=4"):
+            self.assertEqual(400, (await self.client.get("/issues.json?" + invalid)).status_code, invalid)
+        for path in ("/issues/1.xml", "/queries.xml", "/projects.json"):
+            self.assertEqual(400, (await self.client.get(path + "?cf_60=Linux")).status_code)
+
+    async def test_custom_number_and_date_ranges_use_field_scope(self):
+        self.db.executescript(SAVED_FIELDS + """
+            INSERT INTO custom_fields VALUES(70,3,'IssueCustomField','Count',1,0,1,'int',1),
+                (71,4,'IssueCustomField','Weight',1,0,1,'float',1),
+                (72,5,'IssueCustomField','Target',1,0,1,'date',1);
+            INSERT INTO custom_fields_trackers VALUES(70,1),(71,1),(72,1);
+            INSERT INTO custom_values VALUES(30,'Issue',1,70,'10'),(31,'Issue',7,70,'2'),
+                (32,'Issue',8,70,''),(33,'Issue',1,71,'-2.500001'),(34,'Issue',7,71,'-2.50002'),
+                (35,'Issue',8,71,''),(36,'Issue',1,72,'2024-02-29'),(37,'Issue',7,72,'2024-03-01'),
+                (38,'Issue',8,72,''),(39,'Issue',5,70,'12');
+        """)
+        for name, expression, ids in [
+            ("cf_70", "2,10", [7, 1]), ("cf_70", ">=10", [1]), ("cf_70", "<=2", [7]),
+            ("cf_70", "!*", [8, 4]), ("cf_71", "-2.5", [1]), ("cf_71", "><-3|-2", [7, 1]),
+            ("cf_72", "2024-02-29", [1]), ("cf_72", "><2024-02-29|2024-03-01", [7, 1]),
+            ("cf_72", "<=2024-02-29", [1]), ("cf_72", "*", [7, 1]), ("cf_60", "Mac OS", [1]),
+        ]:
+            response = await self.client.get("/issues.json", params={name: expression, "status_id": "*"})
+            self.assertEqual(200, response.status_code, expression)
+            self.assertEqual(ids, [i["id"] for i in response.json()["issues"]], expression)
+        filters = "---\ncf_70:\n  :operator: '><'\n  :values:\n  - '2'\n  - '10'\n"
+        with self.db:
+            self.db.execute("UPDATE queries SET filters=?,group_by='cf_70' WHERE id=4", (filters,))
+        page = await self.client.get("/issues.json?query_id=4")
+        self.assertEqual([7, 1], [i["id"] for i in page.json()["issues"]])
+        with self.db:
+            self.db.execute("UPDATE custom_fields SET visible=0 WHERE id=70")
+            self.db.execute("UPDATE custom_fields SET field_format='string' WHERE id=61")
+        self.assertEqual(400, (await self.client.get("/issues.xml?cf_70=2")).status_code)
+        self.assertEqual(503, (await self.client.get("/issues.xml?query_id=4")).status_code)
+        for op in ("~", "!~", "*~", "^", "$"):
+            self.assertEqual(400, (await self.client.get("/issues.xml?cf_61=" + op + "X")).status_code)
+
+    async def test_relative_ranges_cover_leap_day_and_month_boundaries(self):
+        from python_core_ranges import _days
+        today = date(2024, 3, 1)
+        leap = date(2024, 2, 29)
+        self.assertEqual((leap, leap), _days("ld", [""], today))
+        self.assertEqual((date(2024, 2, 1), leap), _days("lm", [""], today))
+        self.assertEqual((leap, today), _days("><t-", ["1"], today))
+        self.assertEqual((today, date(2024, 3, 4)), _days("><t+", ["3"], today))
+        self.assertEqual((date(2025, 1, 1), date(2025, 1, 31)), _days("nm", [""], date(2024, 12, 31)))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX timezone rules required")
+    async def test_timestamp_range_keeps_local_storage_boundaries_across_dst(self):
+        script = """
+import sys
+from datetime import date
+sys.path.insert(0, 'tools')
+from python_core_ranges import range_condition
+args = []
+range_condition('date_past', 'i.created_on', '=', ['2024-03-10'], args, date.today())
+print(*args, sep='|')
+"""
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-S", "-c", script, stdout=asyncio.subprocess.PIPE,
+            env={**os.environ, "TZ": "EST5EDT,M3.2.0,M11.1.0"},
+        )
+        output, _ = await process.communicate()
+        self.assertEqual(0, process.returncode)
+        self.assertEqual(b"2024-03-09 23:59:59.999999|2024-03-10 23:59:59.999999", output.strip())
 
     async def test_saved_groups_precede_sort_and_paging(self):
         self.db.executescript(SAVED_FIELDS)

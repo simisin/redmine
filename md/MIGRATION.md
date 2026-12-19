@@ -68,11 +68,15 @@ Pass `query_id` to an issue list to run a public saved issue query. A project qu
 
 The reader accepts simple Redmine filter lists with numeric inclusion or exclusion for status, tracker, priority, author and assignee. It also supports open, closed and all statuses, assigned and unassigned issues, and up to three supported sort keys. Private, role-restricted and out-of-scope query IDs return 404. Unsupported stored filter encodings return 503 without partial results.
 
-A grouped saved query returns a flat issue list. The group key sorts first, before pagination. Its first explicit direction wins. Otherwise priority defaults to descending and the other supported groups default to ascending. Group by project, tracker, status, priority, category, start date, due date, done ratio or a public single-valued list, boolean or date issue field. For example, `/issues.json?query_id=6&sort=id:asc,tracker:desc` orders a tracker-grouped search by descending tracker position and then ascending issue ID.
+A grouped saved query returns a flat issue list. The group key sorts first, before pagination. Its first explicit direction wins. Otherwise priority defaults to descending and the other supported groups default to ascending. Group by project, tracker, status, priority, category, start date, due date, done ratio or a public single-valued list, boolean, integer or date issue field. For example, `/issues.json?query_id=6&sort=id:asc,tracker:desc` orders a tracker-grouped search by descending tracker position and then ascending issue ID.
 
-A saved query can use up to 16 public, filterable list, string or boolean issue fields with up to 100 literal values per filter. Equality matches any selected value. Exclusion removes the entire issue if any value matches. Presence and absence checks distinguish blank or missing values from fields outside the issue's project or tracker. Grouping by a custom field excludes issues where it does not apply, including from the total count. Applicable issues without a value remain in the blank group.
+A saved query can use up to 16 public, filterable issue fields with up to 100 literal values per filter. For direct requests, use a field ID such as `cf_1=MySQL`. Supported formats are list, string, boolean, integer, float and date. For list, string and boolean fields, equality matches any selected value. Exclusion removes the entire issue if any value matches. Presence and absence checks distinguish blank or missing values from fields outside the issue's project or tracker. Grouping by a custom field excludes issues where it does not apply, including from the total count. Applicable issues without a value remain in the blank group.
 
-Keep restricted fields, numeric comparisons, relative dates, unsupported grouping keys and time entry query execution on Rails.
+Issue lists and saved searches accept comparisons on `done_ratio`, `estimated_hours`, `start_date`, `due_date`, `created_on`, `updated_on`, `closed_on` and supported numeric and date custom fields. Use `=`, `>=`, `<=` or `><` for an inclusive range. Separate range endpoints with `|`. Use `*` and `!*` to test presence and absence. Float and hour equality use a tolerance of 0.00001. Examples include `/issues.json?estimated_hours=2:30` and `/issues.xml?due_date=%3E%3C2026-01-01%7C2026-01-31`.
+
+Date filters use whole local calendar days, matching this repository's Active Record local storage setting. Run Python and Rails in the same time zone. Use `t`, `ld` and `nd` for today, yesterday and tomorrow, `m`, `lm` and `nm` for monthly periods, or `y` for this year. For example, `/issues.json?updated_on=%3E%3Ct-7` includes the last seven days and today. Encode positive offsets with `%2B`. Creation, update and closure timestamps do not accept future relative operators.
+
+Unavailable fields and unsupported direct conditions return 400. Keep restricted fields, week filters, explicit time-of-day bounds, unsupported grouping keys and time entry query execution on Rails.
 
 Issue lists accept `include=attachments,relations`. Issue details also accept `children`, `journals`, `changesets`, `watchers` and `allowed_statuses`. For example, request `/issues/1.xml?include=changesets,watchers,allowed_statuses` to inspect linked revisions, subscribers and workflow options.
 
@@ -96,7 +100,7 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, compare numeric custom field filters and date ranges against Rails. Check decimal precision, missing values and time zone boundaries before adding these operators. Keep default traffic on Rails through these comparisons.
+Next, compare text searches in issue subjects, descriptions, journal notes and custom fields against Rails. Verify tokenization, wildcard handling and private note visibility. Keep default traffic on Rails through these comparisons.
 
 Full data compatibility still requires representative database and attachment migration tests. Track unchanged Ruby extensions in [plugin compatibility](PLUGIN_COMPATIBILITY.md). The remaining work includes authenticated routes, writes, background operations, the remaining RedMica and UI features, Gantt and agile parity, Git host reconciliation after missed events, and compatible dependency updates.
 
