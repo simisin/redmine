@@ -13,7 +13,8 @@ from pathlib import Path
 from python_catalog import MAX_ROWS, MAX_VALUES, LoginRequired, _boolean, document, public_snapshot
 from python_core_issue_includes import add_includes, issue_includes
 from python_core_locale import anonymous_name
-from python_core_queries import GROUP_VALUE, apply_custom_fields, query_page, saved_issue_query
+from python_core_queries import CUSTOM_FIELD, apply_conditions, custom_group, query_page, saved_issue_query
+from python_core_ranges import RANGE_FIELDS
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, anonymous_roles,
     assignees, pagination, permissions_for, project_row, query_parameters, require_public, timestamp,
@@ -147,7 +148,7 @@ def _access(db: sqlite3.Connection) -> Access:
     return access
 
 
-def _sort(raw: str, group: str | None, group_field_id: int | None) -> tuple[str, list]:
+def _sort(raw: str, group: str | None, group_field: tuple[str, int] | None) -> tuple[str, list]:
     terms = raw.split(",")
     if len(terms) > 3:
         raise InvalidProjectQuery
@@ -167,9 +168,9 @@ def _sort(raw: str, group: str | None, group_field_id: int | None) -> tuple[str,
     if group:
         if group in GROUPS:
             expression = SORTS[group]
-        elif group_field_id is not None:
-            expression = GROUP_VALUE
-            bindings.append(group_field_id)
+        elif group_field is not None:
+            expression, field_id = group_field
+            bindings.append(field_id)
         else:
             raise ValueError("Unsupported grouping column")
         default = " DESC" if group == "priority" else " ASC"
@@ -324,15 +325,17 @@ def read_queries(path: Path, extension: str, query: bytes, nometa: bool) -> byte
 def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 origin: str, thumbnails: str, language: bytes = b"") -> bytes:
     detail = route["id"]
-    params = query_parameters(query, {"include"} if detail else PARAMS | {"include"})
+    allowed = {"include"} if detail else PARAMS | {"include"} | RANGE_FIELDS.keys()
+    params = query_parameters(query, allowed, extra=None if detail else CUSTOM_FIELD)
+    direct = {k: v for k, v in params.items() if k in RANGE_FIELDS or CUSTOM_FIELD.fullmatch(k)}
     requested = issue_includes(params.pop("include", ""), bool(detail))
     if (route["key"] and "project_id" in params) or params.get("project_id") == "":
         raise InvalidProjectQuery
     offset, limit = pagination(params)
-    if "query_id" in params and params.keys() & (FILTERS | {"issue_id", "subproject_id"}):
+    if "query_id" in params and (direct or params.keys() & (FILTERS | {"issue_id", "subproject_id"})):
         raise InvalidProjectQuery
     metadata = {}
-    group = group_field_id = None
+    group = group_field = None
     with public_snapshot(path) as db:
         policy = db.execute(
             "SELECT name, value FROM settings WHERE name IN ('display_subprojects_issues','issue_done_ratio',"
@@ -356,9 +359,15 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 saved = saved_issue_query(db, params["query_id"], project_id)
                 params = {**saved.params, **params}
                 group = saved.group_by
-                group_field_id = apply_custom_fields(db, saved, project_id, clauses, args)
+                apply_conditions(db, saved.conditions, project_id, clauses, args)
+                group_field = custom_group(db, group, project_id, clauses, args)
+            elif direct:
+                try:
+                    apply_conditions(db, direct, project_id, clauses, args)
+                except (ValueError, OverflowError) as error:
+                    raise InvalidProjectQuery from error
             _filter(params, clauses, args)
-        order, order_args = _sort(params.get("sort", "id:desc"), group, group_field_id)
+        order, order_args = _sort(params.get("sort", "id:desc"), group, group_field)
         where = " WHERE " + " AND ".join(clauses)
         if not (detail or nometa or params.get("nometa", "").strip()):
             total = db.execute("SELECT count(*)" + BASE + where, args).fetchone()[0]

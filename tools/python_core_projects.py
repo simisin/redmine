@@ -67,7 +67,7 @@ def _order(value: str) -> str:
     return ", ".join(order)
 
 
-def query_parameters(query: bytes, allowed: set[str]) -> dict[str, str]:
+def query_parameters(query: bytes, allowed: set[str], *, extra: re.Pattern | None = None) -> dict[str, str]:
     if len(query) > 2048:
         raise InvalidProjectQuery
     try:
@@ -76,7 +76,8 @@ def query_parameters(query: bytes, allowed: set[str]) -> dict[str, str]:
     except ValueError as error:
         raise InvalidProjectQuery from error
     params = dict(pairs)
-    if len(pairs) != len(params) or params.keys() - allowed:
+    unknown = params.keys() - allowed
+    if len(pairs) != len(params) or any(extra is None or not extra.fullmatch(name) for name in unknown):
         raise InvalidProjectQuery
     return params
 

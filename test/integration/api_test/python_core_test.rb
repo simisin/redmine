@@ -457,6 +457,50 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     field&.destroy!
   end
 
+  test 'native issue date and number filters match Rails short expressions' do
+    paths = %w[
+      /issues.json?done_ratio=0,10&status_id=* /issues.xml?estimated_hours=1:00
+      /issues.xml?estimated_hours=%3E%3C1%7C3 /issues.json?estimated_hours=%3C%3D2.5
+      /issues.json?created_on=%3E%3C2006-01-01%7C2006-12-31 /issues.xml?updated_on=%3E%3D2006-01-01
+      /issues.json?closed_on=!* /issues.xml?start_date=lm /issues.json?due_date=%3E%3Ct-30
+      /projects/1/issues.xml?cf_1=MySQL /issues.json?cf_2=125 /projects/1/issues.xml?cf_9=!*
+    ]
+    assert_catalog_parity(paths)
+    assert_equal 400, native_responses(['/issues.xml?cf_8=2009-12-01']).first.fetch('status')
+  end
+
+  test 'native saved ranges match integer order, decimal tolerance and date boundaries' do
+    fields = %w[int float date].map do |format|
+      IssueCustomField.generate!(:field_format => format, :is_filter => true)
+    end
+    [['10', '2'], ['-2.500001', '-2.50002'], ['2024-02-29', '2024-03-01']].each_with_index do |values, index|
+      values.each_with_index do |value, offset|
+        CustomValue.create!(:customized => Issue.find(offset + 1), :custom_field => fields[index], :value => value)
+      end
+    end
+    number, weight, target = fields.map {|field| "cf_#{field.id}"}
+    assert_catalog_parity(["/issues.xml?#{target}=2024-02-29", "/issues.json?#{target}=%3E%3D2024-03-01"])
+    query = IssueQuery.generate!(:project_id => 1, :visibility => Query::VISIBILITY_PUBLIC, :group_by => number)
+    paths = %W[/projects/1/issues.xml?query_id=#{query.id} /projects/1/issues.json?query_id=#{query.id}]
+    [
+      [number, '><', %w[2 10], [2, 1]],
+      [weight, '=', ['-2.5'], [1]],
+      [weight, '<=', ['-2.50001'], [2]],
+      [target, '><', %w[2024-02-29 2024-03-01], [2, 1]],
+      [target, '>=', ['2024-03-01'], [2]]
+    ].each do |name, operator, values, expected|
+      query.update!(:filters => {name => {:operator => operator, :values => values}})
+      assert_catalog_parity(paths)
+      assert_equal expected, response.parsed_body.fetch('issues').pluck('id')
+    end
+    query.update!(:filters => {'done_ratio' => {:operator => '>=', :values => ['0']},
+                               'created_on' => {:operator => '<=', :values => ['2025-12-31']}})
+    assert_catalog_parity(paths)
+  ensure
+    query&.destroy!
+    fields&.each(&:destroy!)
+  end
+
   test 'anonymous catalog access follows the current login requirement' do
     Setting.login_required = '1'
     get '/trackers.json'

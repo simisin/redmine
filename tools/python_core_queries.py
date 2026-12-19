@@ -7,8 +7,10 @@ import json
 import re
 import sqlite3
 from dataclasses import dataclass
+from datetime import date
 
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, pagination
+from python_core_ranges import RANGE_FIELDS, range_condition, short_filter
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
@@ -20,7 +22,7 @@ ID_FILTERS = {"status_id", "tracker_id", "priority_id", "author_id", "assigned_t
 @dataclass
 class SavedIssueQuery:
     params: dict[str, str]
-    custom_filters: dict[str, tuple[str, list[str]]]
+    conditions: dict[str, tuple[str, list[str]]]
     group_by: str | None
 
 
@@ -56,7 +58,7 @@ def _scalar(raw: str) -> str:
         return _text(json.loads(raw), required=False)
     if re.fullmatch(r"'(?:[^']|'')*'", raw):
         return raw[1:-1].replace("''", "'")
-    if re.fullmatch(r"[\w][\w ./@+'()-]*", raw):
+    if re.fullmatch(r"[\w+-][\w .,:/@+'()-]*", raw):
         return raw
     raise ValueError("Unsupported saved filter scalar")
 
@@ -65,17 +67,17 @@ def _filters(value: str) -> tuple[dict[str, str], dict[str, tuple[str, list[str]
     if value == "--- {}\n":
         return {"status_id": "*"}, {}
     result = {}
-    custom = {}
+    conditions = {}
     lines = iter(_lines(value))
     line = next(lines, None)
     while line is not None:
         field = line.removesuffix(":")
-        if line != field + ":" or field in result or field in custom:
+        if line != field + ":" or field in result or field in conditions:
             raise ValueError("Malformed or duplicate saved issue filter")
         is_custom = CUSTOM_FIELD.fullmatch(field) is not None
-        if is_custom and len(custom) >= 16:
+        if is_custom and sum(key.startswith("cf_") for key in conditions) >= 16:
             raise ValueError("Too many custom filters")
-        if not is_custom and field not in ID_FILTERS:
+        if not is_custom and field not in ID_FILTERS and field not in RANGE_FIELDS:
             raise ValueError("Unsupported saved issue filter")
         line = next(lines, None)
         operator, values = None, None
@@ -85,12 +87,12 @@ def _filters(value: str) -> tuple[dict[str, str], dict[str, tuple[str, list[str]
                 line = next(lines, None)
                 while line and line.startswith("  - "):
                     scalar = _scalar(line[4:])
-                    if len(values) >= 100 or not is_custom and not re.fullmatch(r"[0-9]{0,18}", scalar):
+                    if len(values) >= 100 or field in ID_FILTERS and not re.fullmatch(r"[0-9]{0,18}", scalar):
                         raise ValueError("Unsupported saved filter value")
                     values.append(scalar)
                     line = next(lines, None)
             elif line and operator is None:
-                match = re.fullmatch(r"""  :operator: (['"]?)([oc=!*]|!\*)\1""", line)
+                match = re.fullmatch(r"""  :operator: (['"]?)([a-z=!*<>+-]{1,4})\1""", line)
                 if not match:
                     raise ValueError("Unsupported saved filter operator")
                 operator = match[2]
@@ -99,10 +101,8 @@ def _filters(value: str) -> tuple[dict[str, str], dict[str, tuple[str, list[str]
                 raise ValueError("Incomplete saved filter")
         if not values:
             raise ValueError("Missing saved filter values")
-        if is_custom:
-            if operator not in {"=", "!", "*", "!*"} or (operator in {"=", "!"} and not all(values)):
-                raise ValueError("Unsupported custom field operator")
-            custom[field] = (operator, values)
+        if is_custom or field in RANGE_FIELDS:
+            conditions[field] = (operator, values)
         elif field == "status_id" and operator in {"o", "c", "*"}:
             result[field] = operator
         elif field == "assigned_to_id" and operator in {"*", "!*"}:
@@ -113,7 +113,7 @@ def _filters(value: str) -> tuple[dict[str, str], dict[str, tuple[str, list[str]
             raise ValueError("Unsupported saved filter combination")
     # A stored query without a status filter includes closed issues too.
     result.setdefault("status_id", "*")
-    return result, custom
+    return result, conditions
 
 
 def _sort_terms(value: str | None) -> str:
@@ -139,9 +139,9 @@ def saved_issue_query(db: sqlite3.Connection, identifier: str, project_id: int |
     """, (int(identifier), project_id)).fetchone()
     if row is None:
         raise ProjectNotFound
-    params, custom = _filters(row["filters"])
+    params, conditions = _filters(row["filters"])
     params["sort"] = _sort_terms(row["sort_criteria"])
-    return SavedIssueQuery(params, custom, _text(row["group_by"]) or None)
+    return SavedIssueQuery(params, conditions, _text(row["group_by"]) or None)
 
 
 def _field(db: sqlite3.Connection, name: str, project_id: int | None) -> sqlite3.Row:
@@ -176,29 +176,43 @@ GROUP_VALUE = """COALESCE((SELECT v.value FROM custom_values v WHERE v.customize
     AND v.customized_id=i.id AND v.custom_field_id=? ORDER BY v.id DESC LIMIT 1), '')"""
 
 
-def apply_custom_fields(db: sqlite3.Connection, saved: SavedIssueQuery, project_id: int | None,
-                        clauses: list, args: list) -> int | None:
-    for name, (operator, values) in saved.custom_filters.items():
+def apply_conditions(db: sqlite3.Connection, conditions: dict, project_id: int | None,
+                     clauses: list, args: list) -> None:
+    today = date.today()
+    for name, expression in conditions.items():
+        if name in RANGE_FIELDS:
+            kind = RANGE_FIELDS[name]
+            operator, values = short_filter(kind, expression) if isinstance(expression, str) else expression
+            clauses.append(range_condition(kind, "i." + name, operator, values, args, today))
+            continue
         field = _field(db, name, project_id)
-        if field["is_filter"] != 1 or field["field_format"] not in ("list", "string", "bool"):
+        kind = field["field_format"]
+        if field["is_filter"] != 1 or kind not in ("list", "string", "bool", "int", "float", "date"):
             raise ValueError("Unsupported custom field filter")
+        operator, values = short_filter(kind, expression) if isinstance(expression, str) else expression
         args.append(field["id"])
-        if operator == "*":
-            condition = "v.value IS NOT NULL AND v.value<>''"
-        elif operator == "!*":
-            condition = "v.value IS NULL OR v.value=''"
-        else:
+        if kind in ("int", "float", "date") or operator in ("*", "!*"):
+            condition = range_condition(kind, "v.value", operator, values, args, today, custom=True)
+        elif operator in ("=", "!") and all(values):
             condition = "v.value IN (" + ",".join("?" for _ in values) + ")"
             args.extend(values)
+        else:
+            raise ValueError("Unsupported custom field comparison")
         # Exclude an issue if any of its values matches an excluded value.
         prefix = "NOT " if operator == "!" else ""
         clauses.append(f"{prefix}EXISTS (SELECT 1 {FIELD_VALUES} AND ({condition}))")
-    if not saved.group_by or not CUSTOM_FIELD.fullmatch(saved.group_by):
+
+
+def custom_group(db: sqlite3.Connection, group: str | None, project_id: int | None,
+                 clauses: list, args: list) -> tuple[str, int] | None:
+    if not group or not CUSTOM_FIELD.fullmatch(group):
         return None
-    field = _field(db, saved.group_by, project_id)
-    if field["multiple"] != 0 or field["field_format"] not in ("list", "bool", "date"):
+    field = _field(db, group, project_id)
+    if field["multiple"] != 0 or field["field_format"] not in ("list", "bool", "date", "int"):
         raise ValueError("Unsupported custom field group")
     # Rails excludes inapplicable issues even when the group has a blank bucket.
     clauses.append(f"EXISTS (SELECT 1 FROM custom_fields f {FIELD_SCOPE})")
     args.append(field["id"])
-    return field["id"]
+    if field["field_format"] == "int":
+        return f"CAST(NULLIF({GROUP_VALUE}, '') AS decimal(30,3))", field["id"]
+    return GROUP_VALUE, field["id"]
