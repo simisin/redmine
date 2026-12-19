@@ -4,7 +4,7 @@ This GPL-2.0-or-later derivative uses [official Redmine 7.0.4](https://www.redmi
 
 ## Current status
 
-- The [standalone Python core](md/MIGRATION.md#standalone-python-core) serves 38 public JSON/XML read paths and [optional authenticated reads](md/MIGRATION.md#authenticated-account-reads) for accounts, projects, issues, time entries and saved queries on plugin-free SQLite. Rails handles default traffic. Full data compatibility and support for 30 unchanged Ruby plugins remain unverified.
+- The [standalone Python core](md/MIGRATION.md#standalone-python-core) serves 39 public JSON/XML read paths and [optional authenticated reads](md/MIGRATION.md#authenticated-account-reads) for accounts, projects, issues, time entries, saved queries and [members, roles and groups](md/MIGRATION.md#members-roles-and-groups) on plugin-free SQLite. Rails handles default traffic. Full data compatibility and support for 30 unchanged Ruby plugins remain unverified.
 - **Project work:** Scrum and Kanban, WIP limits on ordinary issue saves, Gantt improvements, and selected [RedMica](https://github.com/redmica/redmica) features are available. Direct SQL and unverified plugin writes remain outside the WIP guard. UI modernization remains incomplete.
 - **Git hosts:** Authenticated webhooks cover GitHub, GitLab Cloud, Bitbucket Cloud, Azure DevOps, and bound GitLab Self-Managed instances. An opt-in manual fetch can advance a public GitLab Self-Managed single-branch mirror to a verified expected commit; private and automatic fetch remain cloud-only. Automated signed-push import requires a matching checkpoint, operator service, and scheduler. Bounded PR/MR audits remain nonauthoritative. Full missed-webhook synchronization remains unfinished.
 

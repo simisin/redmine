@@ -13,7 +13,7 @@ from pathlib import Path
 from python_catalog import MAX_ROWS, MAX_VALUES, LoginRequired, _boolean, document, public_snapshot
 from python_core_auth import Caller
 from python_core_issue_includes import add_includes, issue_includes, relation_item, relations_for
-from python_core_locale import LOCALES, anonymous_name
+from python_core_locale import anonymous_name, caller_language
 from python_core_queries import CONDITIONS, CUSTOM_FIELD, apply_conditions, custom_group, query_page, saved_issue_query
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, project_roles,
@@ -100,10 +100,7 @@ class Access:
         return f"({scope})", args
 
     def resolve_names(self, db, settings, language):
-        if self.caller:
-            preferred = _text(db.execute("SELECT language FROM users WHERE id=?", (self.uid,)).fetchone()[0])
-            if preferred and preferred.lower() in LOCALES:
-                settings.update(default_language=preferred, force_default_language_for_anonymous="1")
+        settings = caller_language(db, self.uid, settings)
         return partial(assignees, db, anonymous=anonymous_name(settings, language))
 
     def grant_issues(self, pid: int, role: sqlite3.Row, visibility: str = "public") -> None:

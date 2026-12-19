@@ -917,10 +917,151 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         return {"Authorization": "Bearer " + bearer}, {"X-Redmine-API-Key": key}
 
     def _account_client(self, mode="oauth+api-key", scheme="https", *, project_mode="off", issue_mode="off",
-                        time_entry_mode="off", query_mode="off"):
+                        time_entry_mode="off", query_mode="off", membership_mode="off", role_mode="off", group_mode="off"):
         app = PythonCore(self.path, "redmine.example", account_mode=mode, project_mode=project_mode,
-                         issue_mode=issue_mode, time_entry_mode=time_entry_mode, query_mode=query_mode)
+                         issue_mode=issue_mode, time_entry_mode=time_entry_mode, query_mode=query_mode,
+                         membership_mode=membership_mode, role_mode=role_mode, group_mode=group_mode)
         return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=f"{scheme}://redmine.example")
+
+    async def test_authenticated_memberships_recheck_scope_inherited_access_and_locale(self):
+        oauth, key = self._account_credentials()
+        self.db.executescript("""
+            UPDATE settings SET value='1' WHERE name='login_required';
+            UPDATE users SET language='ja' WHERE id=21;
+            UPDATE member_roles SET inherited_from=1 WHERE member_id=5;
+            UPDATE users SET status=3 WHERE id=23;
+        """)
+        private = "/projects/private/memberships.json"
+        async with self._account_client("off", membership_mode="oauth+api-key") as client:
+            for path in (private, "/memberships/5.xml", "/projects/1/memberships.json"):
+                self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_members';")
+            page = await client.get(private + "?page=2&limit=1", headers=oauth)
+            self.assertEqual(200, page.status_code)
+            self.assertEqual("private, no-store", page.headers["cache-control"])
+            self.assertNotIn("etag", page.headers)
+            self.assertEqual(2, page.json()["total_count"])
+            self.assertEqual(23, page.json()["memberships"][0]["user"]["id"])
+            entry = (await client.get("/memberships/5.json", headers=key)).json()["membership"]
+            self.assertTrue(entry["roles"][0]["inherited"])
+            self.assertEqual(200, (await client.head("/memberships/5.xml", headers=oauth)).status_code)
+            localized = await client.get("/memberships/4.json", headers={**key, "Accept-Language": "fr"})
+            self.assertEqual("非メンバー", localized.json()["membership"]["group_non_member"]["name"])
+            self.db.executescript("UPDATE projects SET status=5 WHERE id=2;")
+            self.assertEqual(200, (await client.get(private, headers=oauth)).status_code)
+            self.db.executescript("DELETE FROM member_roles WHERE member_id=5;")
+            for path in (private, "/memberships/8.json"):
+                self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
+            self.assertEqual(403, (await client.get(private, headers=oauth)).status_code)
+            self.assertEqual(200, (await client.get(private, headers=key)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='admin';")
+            self.assertEqual(200, (await client.get(private, headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get("/memberships/7.json", headers=oauth)).status_code)
+            self.assertEqual(404, (await client.get("/memberships/999.xml", headers=key)).status_code)
+
+    def _group_credentials(self):
+        credentials = self._account_credentials()
+        self.db.executescript("""
+            UPDATE users SET lastname='GroupAnonymous' WHERE id=13;
+            CREATE TABLE groups_users(group_id INTEGER,user_id INTEGER);
+            INSERT INTO groups_users VALUES(22,21),(22,23);
+            INSERT INTO members VALUES(9,22,2),(10,22,5);
+            INSERT INTO member_roles VALUES(9,9,11,NULL),(10,9,12,NULL);
+            INSERT INTO custom_fields(id,position,type,name,visible,multiple) VALUES
+                (43,1,'GroupCustomField','Code',1,0),(44,2,'GroupCustomField','Hidden',0,0);
+            INSERT INTO custom_values VALUES(85,'Principal',22,43,'team'),(86,'Principal',22,44,'hidden item');
+        """)
+        return credentials
+
+    async def test_group_visibility_and_project_associations_are_independent(self):
+        oauth, key = self._group_credentials()
+        url = "/groups/22.json?include=users,memberships"
+        public = await self.client.get(url)
+        self.assertEqual(200, public.status_code)
+        data = public.json()["group"]
+        self.assertEqual([21, 23], [u["id"] for u in data["users"]])
+        self.assertEqual([2], [m["id"] for m in data["memberships"]])
+        self.assertEqual(["team"], [f["value"] for f in data["custom_fields"]])
+        self.assertEqual(401, (await self.client.get("/groups.json")).status_code)
+        async with self._account_client("off", group_mode="oauth+api-key") as client:
+            self.assertEqual(403, (await client.get("/groups.xml", headers=key)).status_code)
+            self.assertEqual([], (await client.get(url, headers=oauth)).json()["group"]["memberships"])
+            item = (await client.get(url, headers=key)).json()["group"]
+            self.assertEqual([2, 9], [m["id"] for m in item["memberships"]])
+            self.db.executescript("""
+                UPDATE roles SET users_visibility='members_of_visible_projects' WHERE id IN (8,9);
+                UPDATE oauth_access_tokens SET scopes='view_members';
+            """)
+            self.assertEqual(404, (await client.get(url, headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_project';")
+            self.assertEqual([], (await client.get(url, headers=oauth)).json()["group"]["memberships"])
+            self.db.executescript("DELETE FROM members WHERE user_id=21; UPDATE projects SET is_public=0 WHERE id=1;")
+            self.db.executescript("UPDATE roles SET users_visibility='members_of_visible_projects' WHERE builtin IN (1,2);")
+            self.assertEqual(404, (await client.get(url, headers=key)).status_code)
+            conditional = await client.get(url, headers={"If-None-Match": public.headers["etag"]})
+            self.assertEqual(404, conditional.status_code)
+            self.assertNotIn("etag", conditional.headers)
+
+    async def test_group_admin_catalog_builtins_and_limits(self):
+        oauth, key = self._group_credentials()
+        self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
+        async with self._account_client(group_mode="oauth+api-key") as client:
+            self.assertEqual(403, (await client.get("/groups.json", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='admin';")
+            normal = (await client.get("/groups.json", headers=oauth)).json()["groups"]
+            self.assertEqual([22], [g["id"] for g in normal])
+            catalog = await client.get("/groups.json?builtin=1", headers=key)
+            self.assertNotIn(b"hidden item", catalog.content)
+            self.assertEqual([*normal, {"id": 13, "name": "GroupAnonymous", "builtin": "anonymous"},
+                              {"id": 14, "name": "GroupNonMember", "builtin": "non_member"}], catalog.json()["groups"])
+            builtin = await client.get("/groups/13.xml?include=users,memberships", headers=oauth)
+            root = ElementTree.fromstring(builtin.content)
+            self.assertIsNone(root.find("users"))
+            self.assertIsNotNone(root.find("memberships"))
+            for url, status in [("/groups/21.xml", 404), ("/groups/0.json", 404), ("/groups/999.json", 404),
+                                ("/groups/22.xml?include=bad", 400), ("/groups.json?builtin=2", 400)]:
+                self.assertEqual(status, (await client.get(url, headers=key)).status_code)
+            with self.db:
+                self.db.executemany("INSERT INTO users(id,type,status,lastname) VALUES(?,'Group',1,?)",
+                                    [(i, str(i)) for i in range(100, 357)])
+            oversized = await client.get("/groups.json", headers=key)
+            self.assertEqual(503, oversized.status_code)
+            self.assertFalse(oversized.content)
+
+    async def test_directory_modes_key_tracking_and_revalidation(self):
+        oauth, key = self._group_credentials()
+        paths = ("/roles/9.xml", "/memberships/2.json", "/groups/22.xml")
+        async with self._account_client(project_mode="oauth+api-key") as client:
+            for path in paths:
+                self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+        async with self._account_client("off", role_mode="oauth") as client:
+            self.assertEqual(403, (await client.get(paths[0], headers=key)).status_code)
+            self.assertEqual(200, (await client.get(paths[0], headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get(paths[2], headers=oauth)).status_code)
+        async with self._account_client("off", membership_mode="oauth+api-key", group_mode="oauth+api-key",
+                                        role_mode="oauth+api-key") as client:
+            self.db.executescript("UPDATE roles SET permissions=x'ff' WHERE id=9;")
+            self.assertEqual(503, (await client.get(paths[0], headers=key)).status_code)
+            self.assertIsNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            self.assertEqual(404, (await client.get("/roles/999.xml", headers=key)).status_code)
+            self.assertIsNotNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            self.db.executescript("UPDATE roles SET permissions='--- []' WHERE id=9;")
+            for path in paths:
+                result = await client.head(path, headers={**key, "If-None-Match": "*"})
+                self.assertEqual(200, result.status_code)
+                self.assertEqual("private, no-store", result.headers["cache-control"])
+                self.assertNotIn("etag", result.headers)
+                self.assertFalse(result.content)
+                self.assertEqual(403, (await client.get(path, headers={**key, **oauth})).status_code)
+            self.db.executescript("DELETE FROM tokens; UPDATE oauth_access_tokens SET revoked_at=datetime('now');")
+            self.assertEqual(401, (await client.get("/memberships/5.json", headers=key)).status_code)
+            for path in paths:
+                self.assertEqual(401, (await client.get(path, headers=oauth)).status_code)
+                self.assertEqual(200, (await client.get(path, headers=key)).status_code)
+            self.db.executescript("UPDATE settings SET value='1' WHERE name='login_required';")
+            for path in paths:
+                self.assertEqual(401, (await client.get(path, headers=key)).status_code)
 
     def _issue_credentials(self):
         oauth, key = self._account_credentials()
@@ -1451,6 +1592,9 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                  "REDMINE_PYTHON_CORE_ISSUE_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_TIME_ENTRY_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_QUERY_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_MEMBERSHIP_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_ROLE_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_GROUP_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_FILES": str(files),
                  "REDMINE_PYTHON_CORE_PUBLIC_HOST": "redmine.example"},
         )
@@ -1499,6 +1643,9 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(200, (await client.get("/time_entries/1.json", headers=oauth)).status_code)
                 self.assertEqual(200, (await client.head("/projects/1/time_entries.xml", headers=key)).status_code)
                 self.assertEqual(200, (await client.get("/queries.xml?type=TimeEntryQuery", headers=key)).status_code)
+                self.assertEqual(200, (await client.get("/groups/22.json?include=users", headers=key)).status_code)
+                self.assertEqual(200, (await client.head("/memberships/5.xml", headers=key)).status_code)
+                self.assertEqual(200, (await client.get("/roles/9.xml", headers=oauth)).status_code)
                 self.db.executescript("DELETE FROM tokens; DELETE FROM oauth_access_tokens;")
                 self.assertEqual(401, (await client.get("/time_entries.json", headers=oauth)).status_code)
                 self.assertEqual(401, (await client.head("/queries.xml", headers=key)).status_code)
@@ -1843,6 +1990,11 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([9, 8], [r["id"] for r in roles])
         self.assertEqual({"id", "name"}, roles[0].keys())
         self.assertFalse((await self.client.get("/roles/5.json")).json()["role"]["assignable"])
+        original = await self.client.get("/roles/5.json")
+        self.assertEqual("Accept-Language", original.headers["vary"])
+        localized = await self.client.get("/roles/5.json", headers={"Accept-Language": "ja",
+                                                                     "If-None-Match": original.headers["etag"]})
+        self.assertEqual("匿名ユーザー", localized.json()["role"]["name"])
         xml = ElementTree.fromstring((await self.client.get("/roles/9.xml")).content)
         self.assertEqual(["view_issues", "edit_issues", "view_issues"],
                          [x.text for x in xml.findall("permissions/permission")])

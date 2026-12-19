@@ -10,8 +10,11 @@ from pathlib import Path
 from urllib.parse import quote_plus
 
 from python_catalog import MAX_ROWS, LoginRequired, _boolean, _identity, document, public_snapshot
+from python_core_auth import Caller
 from python_core_memberships import add_member_roles
-from python_core_projects import InvalidProjectQuery, ProjectNotFound, add_custom_fields, query_parameters, timestamp
+from python_core_projects import (
+    InvalidProjectQuery, ProjectNotFound, add_custom_fields, project_visibility, query_parameters, timestamp,
+)
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
@@ -19,38 +22,47 @@ USER_PATH = re.compile(r"/users(?:/(?P<id>current|[0-9]{1,19}))?\.(?P<format>jso
 DEFAULT_AVATAR_SERVER = "https://www.gravatar.com"
 
 
-def _all_users_visible(db: sqlite3.Connection) -> bool:
-    # Principal.visible uses the anonymous user's own memberships, not the
-    # project-specific permissions of the built-in anonymous group.
+def principal_visible(db: sqlite3.Connection, identifier: int, caller: Caller | None) -> bool:
+    """Check Principal.visible for active users and groups."""
+    if caller and (caller.admin or caller.user["id"] == identifier):
+        return True
+    # Principal.visible consults personal memberships before the built-in role.
+    uid = caller.user["id"] if caller else None
     direct = db.execute("""
         SELECT count(*), max(r.users_visibility='all')
-        FROM users u JOIN members m ON m.user_id=u.id
+        FROM members m
         JOIN projects p ON p.id=m.project_id AND p.status<>9
         LEFT JOIN member_roles mr ON mr.member_id=m.id
         LEFT JOIN roles r ON r.id=mr.role_id
-        WHERE u.type='AnonymousUser'
-    """).fetchone()
+        WHERE m.user_id=coalesce(?, (SELECT id FROM users WHERE type='AnonymousUser'))
+    """, (uid,)).fetchone()
     if direct[0]:
-        return direct[1] == 1
-    roles = db.execute("SELECT users_visibility FROM roles WHERE builtin=2 LIMIT 2").fetchall()
-    if len(roles) != 1 or roles[0][0] not in ("all", "members_of_visible_projects"):
-        raise ValueError("Invalid anonymous user visibility")
-    return roles[0][0] == "all"
+        if direct[1] == 1:
+            return True
+    else:
+        roles = db.execute("SELECT users_visibility FROM roles WHERE builtin=? LIMIT 2", (1 if caller else 2,)).fetchall()
+        if len(roles) != 1 or roles[0][0] not in ("all", "members_of_visible_projects"):
+            raise ValueError("Invalid principal visibility")
+        if roles[0][0] == "all":
+            return True
+    visible, args = project_visibility("p", caller)
+    return db.execute(f"""
+        SELECT 1 FROM members m JOIN projects p ON p.id=m.project_id
+        WHERE m.user_id=? AND p.status IN (1,5) AND {visible} LIMIT 1
+    """, (identifier, *args)).fetchone() is not None
 
 
-def memberships(db: sqlite3.Connection, user_id: int, *, own: bool = False, admin: bool = False) -> list[dict]:
-    # Own private memberships require a role granting the public view_members permission.
-    visible = "p.is_public=1"
-    if admin:
-        visible = "1"
-    elif own:
-        visible = """EXISTS (SELECT 1 FROM member_roles mr JOIN roles r ON r.id=mr.role_id
-                             WHERE mr.member_id=m.id)"""
+def memberships(db: sqlite3.Connection, user_id: int, caller: Caller | None = None) -> list[dict]:
+    visible, args = project_visibility("p", caller, "view_members")
+    if caller and not caller.admin and user_id == caller.user["id"]:
+        # The current user's membership replaces the non-member role even on public projects.
+        visible += """ AND EXISTS (SELECT 1 FROM member_roles mr JOIN roles r ON r.id=mr.role_id
+                                   WHERE mr.member_id=m.id)"""
     rows = db.execute(f"""
         SELECT m.id AS membership_id, p.id, p.name FROM members m JOIN projects p ON p.id=m.project_id
         WHERE m.user_id=? AND {visible} AND p.status IN (1,5)
         ORDER BY m.id LIMIT ?
-    """, (user_id, MAX_ROWS + 1)).fetchall()
+    """, (user_id, *args, MAX_ROWS + 1)).fetchall()
     if len(rows) > MAX_ROWS:
         raise ValueError("Too many visible memberships")
     items = {}
@@ -128,10 +140,7 @@ def read_user(path: Path, route: re.Match[str], query: bytes, avatar_server: str
         uid = int(route["id"])
         if not 0 < uid <= 2**63 - 1:
             raise ProjectNotFound
-        if not _all_users_visible(db) and not db.execute("""
-            SELECT 1 FROM members m JOIN projects p ON p.id=m.project_id
-            WHERE m.user_id=? AND p.is_public=1 AND p.status IN (1,5) LIMIT 1
-        """, (uid,)).fetchone():
+        if not principal_visible(db, uid, None):
             raise ProjectNotFound
         row = db.execute("""
             SELECT id, login, firstname, lastname, created_on, updated_on, last_login_on, passwd_changed_on

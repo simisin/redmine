@@ -21,6 +21,7 @@ The final architecture has a Python ASGI application as the public core. A priva
 - `/memberships/{id}`
 - `/roles`
 - `/roles/{id}`
+- `/groups/{id}`
 - `/users/{id}`
 - `/search`
 - `/projects/{id-or-identifier}/search`
@@ -175,7 +176,7 @@ The standalone process serializes SQLite snapshots because closing a separate fi
 
 ### Authenticated project reads
 
-Set `REDMINE_PYTHON_CORE_PROJECT_MODE` independently of account reads. It defaults to `off`. Use `oauth` or `oauth+api-key` with the same HTTPS, REST, header, cache and SQLite requirements as [account reads](#authenticated-account-reads). This switch covers GET and HEAD on `/projects` and `/projects/{id-or-identifier}` in JSON and XML. Nested issue and time entry lists have separate switches. Keep other authenticated nested resources on Rails.
+Set `REDMINE_PYTHON_CORE_PROJECT_MODE` independently of account reads. It defaults to `off`. Use `oauth` or `oauth+api-key` with the same HTTPS, REST, header, cache and SQLite requirements as [account reads](#authenticated-account-reads). This switch covers GET and HEAD on `/projects` and `/projects/{id-or-identifier}` in JSON and XML. Nested issue, time entry and membership lists have separate switches. Keep other authenticated nested resources on Rails.
 
 Apply visibility before pagination and totals. A private project requires a direct or inherited member role or administrator access. Check the parent independently before returning its ID and name. For a public project, personal roles take precedence over a non-member group override and then the built-in non-member role. Archived projects are excluded. Administrators see hidden project fields but disabled modules still limit includes.
 
@@ -204,6 +205,20 @@ Apply `view_time_entries` within active and closed projects. The same predicate 
 
 Follow Rails' separate checks for listing and applying queries. Lists include global and permitted project queries subject to ownership and sharing. Role sharing in the list requires a matching membership outside archived projects, scoped to the query's project when present. Administrators can execute other users' private queries by ID, but those queries stay out of their lists. A signed-in user receives 403 for a denied query and 404 for a missing or out-of-scope ID. Keep unsupported query types, time reports and writes on Rails.
 
+### Members, roles and groups
+
+Each switch defaults to `off`. Use `oauth` or `oauth+api-key` with the [account transport requirements](#authenticated-account-reads) and [project key usage rules](#authenticated-project-reads). All endpoints support GET and HEAD in JSON and XML.
+
+| Switch | Paths | Access |
+| --- | --- | --- |
+| `REDMINE_PYTHON_CORE_MEMBERSHIP_MODE` | `/projects/{id-or-identifier}/memberships`, `/memberships/{id}` | Check `view_members` on the owning project before counting or listing members. A direct or inherited role grants access to a private project. Administrators can also read private projects. Archived projects return 403. |
+| `REDMINE_PYTHON_CORE_ROLE_MODE` | `/roles`, `/roles/{id}` | Rails permits API reads without an administrator or project grant. Built-in role names and special group labels on memberships use the account language when supported, then the usual request and site language rules. |
+| `REDMINE_PYTHON_CORE_GROUP_MODE` | `/groups`, `/groups/{id}` | Only administrators can list groups. OAuth administrators need the `admin` scope. Use `builtin=1` on the index to include both built-in groups. |
+
+Anonymous group details follow the same visibility rules as public user profiles. For a signed-in viewer, check the viewer's roles outside archived projects, falling back to the non-member role when the viewer has no such memberships. A viewer with restricted user visibility needs a visible project containing the group. An invisible group returns 404.
+
+Use `/groups/10.json?include=users,memberships` to request users and project associations. Project visibility for finding a group and `view_members` for listing its memberships are separate checks. A visible group can therefore have an empty membership list. Built-in groups retain their stored names and omit the users array. Ordinary groups expose visible custom fields from `Principal` values. Each list of groups, users or memberships is limited to 256 rows. Oversized results return 503 without a partial body.
+
 ### Public search
 
 Use `/search.json?q=recipe` for global search or `/projects/ecookbook/search.xml?q=recipe&scope=subprojects` to include descendants. A project in the path takes precedence over the `id` parameter. Check access to that project before expanding the scope with `scope=all`. The anonymous user has no bookmarks. The reader checks up to 256 public active or closed projects in the selected scope.
@@ -222,7 +237,7 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, migrate authenticated project memberships and role reads. Compare private projects, member and group visibility, inherited roles, scoped permissions and pagination against Rails with disposable users. Keep default traffic on Rails while verifying each route.
+Next, migrate authenticated issue relations, issue categories and versions. Compare access to both ends of each relation, closed and private projects, shared versions, tracker restrictions and time visibility against Rails with disposable users. Keep default traffic on Rails while verifying each route.
 
 After each merge, verify the public main commit, its tree and CI results. Check the disposable worktree for local changes, unexpected files and active processes before removing it and its generated databases, sidecars and test logs. Keep shared runtimes, reusable test inputs and uncommitted work so cleanup cannot disrupt the next run.
 

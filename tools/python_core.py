@@ -19,6 +19,7 @@ from python_core_account import ACCOUNT_PATH, read_account
 from python_core_auth import AUTH_MODES, InvalidCredential
 from python_core_attachment_detail import ATTACHMENT_PATH, read_attachment
 from python_core_documents import DOCUMENT_PATH, read_documents
+from python_core_groups import GROUP_PATH, read_groups
 from python_core_projects import (
     PROJECT_PATH, InvalidProjectQuery, ProjectNotFound, ProjectQuery, ProjectUnavailable, read_projects,
 )
@@ -52,7 +53,8 @@ class PythonCore:
                  public_scheme: str | None = None, files: Path | None = None,
                  avatar_server: str = DEFAULT_AVATAR_SERVER, account_mode: str = "off",
                  project_mode: str = "off", issue_mode: str = "off",
-                 time_entry_mode: str = "off", query_mode: str = "off"):
+                 time_entry_mode: str = "off", query_mode: str = "off",
+                 membership_mode: str = "off", role_mode: str = "off", group_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -64,13 +66,18 @@ class PythonCore:
         if public_scheme not in (None, "http", "https"):
             raise ValueError("Invalid public scheme")
         self.public_scheme = public_scheme
-        if any(mode not in AUTH_MODES for mode in (account_mode, project_mode, issue_mode, time_entry_mode, query_mode)):
+        modes = (account_mode, project_mode, issue_mode, time_entry_mode, query_mode,
+                 membership_mode, role_mode, group_mode)
+        if any(mode not in AUTH_MODES for mode in modes):
             raise ValueError("Invalid authentication mode")
         self.account_mode = account_mode
         self.project_mode = project_mode
         self.issue_mode = issue_mode
         self.time_entry_mode = time_entry_mode
         self.query_mode = query_mode
+        self.membership_mode = membership_mode
+        self.role_mode = role_mode
+        self.group_mode = group_mode
         if thumbnails not in ("none", "images", "images_and_pdf"):
             raise ValueError("Invalid attachment thumbnail mode")
         self.thumbnails = thumbnails
@@ -121,6 +128,7 @@ class PythonCore:
         relation = RELATION_PATH.fullmatch(path)
         membership = MEMBERSHIP_PATH.fullmatch(path)
         role = ROLE_PATH.fullmatch(path)
+        group = GROUP_PATH.fullmatch(path)
         user = USER_PATH.fullmatch(path)
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
         time_entry = TIME_PATH.fullmatch(path)
@@ -131,7 +139,8 @@ class PythonCore:
             linked = pattern.fullmatch(path)
             if linked:
                 break
-        dynamic = project or resource or queries or time_entry or linked or relation or membership or role or user or account
+        dynamic = (project or resource or queries or time_entry or linked or relation or membership
+                   or role or group or user or account)
         raw = scope.get("raw_path", path.encode())
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
                 or raw != path.encode() and not (linked and reader is read_wiki and raw == encoded_wiki_path(linked))):
@@ -181,6 +190,12 @@ class PythonCore:
                     mode = self.time_entry_mode
                 elif queries:
                     mode = self.query_mode
+                elif membership:
+                    mode = self.membership_mode
+                elif role:
+                    mode = self.role_mode
+                elif group:
+                    mode = self.group_mode
                 elif account or user and user["id"]:
                     mode = self.account_mode
                 supported = {b"authorization"}
@@ -214,19 +229,20 @@ class PythonCore:
                     elif user:
                         extension = user["format"]
                         body = await asyncio.to_thread(read_user, self.database, user, raw_query, self.avatar_server)
-                    elif relation or role:
-                        route, handler = (relation, read_relations) if relation else (role, read_roles)
+                    elif relation:
+                        extension = relation["format"]
+                        body = await asyncio.to_thread(read_relations, self.database, relation, raw_query)
+                    elif group:
+                        extension = group["format"]
+                        body = await asyncio.to_thread(read_groups, self.database, group, raw_query, credential)
+                    elif role:
+                        extension = role["format"]
+                        body = await asyncio.to_thread(read_roles, self.database, role, raw_query, credential, language)
+                    elif time_entry or membership:
+                        route, handler = (time_entry, read_time_entries) if time_entry else (membership, read_memberships)
                         extension = route["format"]
-                        body = await asyncio.to_thread(handler, self.database, route, raw_query)
-                    elif time_entry:
-                        extension = time_entry["format"]
                         body = await asyncio.to_thread(
-                            read_time_entries, self.database, time_entry, raw_query, nometa, language, credential,
-                        )
-                    elif membership:
-                        extension = membership["format"]
-                        body = await asyncio.to_thread(
-                            read_memberships, self.database, membership, raw_query, nometa, language,
+                            handler, self.database, route, raw_query, nometa, language, credential,
                         )
                     elif linked:
                         extension = linked["format"]
@@ -273,7 +289,7 @@ class PythonCore:
         digest = hashlib.sha256(body).hexdigest()[:32].encode("ascii")
         tag = b'"' + digest + b'"'
         cache_headers = ((b"cache-control", CACHE), (b"etag", b"W/" + tag))
-        if linked or time_entry or membership:
+        if linked or time_entry or membership or (role and role["id"]):
             cache_headers += ((b"vary", b"Accept-Language"),)
         if any(
             validator.strip() in (b"*", tag, b"W/" + tag)
@@ -302,4 +318,7 @@ def create_app() -> PythonCore:
         issue_mode=os.environ.get("REDMINE_PYTHON_CORE_ISSUE_MODE", "off"),
         time_entry_mode=os.environ.get("REDMINE_PYTHON_CORE_TIME_ENTRY_MODE", "off"),
         query_mode=os.environ.get("REDMINE_PYTHON_CORE_QUERY_MODE", "off"),
+        membership_mode=os.environ.get("REDMINE_PYTHON_CORE_MEMBERSHIP_MODE", "off"),
+        role_mode=os.environ.get("REDMINE_PYTHON_CORE_ROLE_MODE", "off"),
+        group_mode=os.environ.get("REDMINE_PYTHON_CORE_GROUP_MODE", "off"),
     )

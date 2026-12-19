@@ -65,6 +65,5 @@ def read_account(path: Path, route: re.Match[str], query: bytes, avatar_server: 
         if admin:
             _admin_includes(db, user, includes, item)
         if "memberships" in includes:
-            allowed = caller.permits_scope("view_members")
-            item["memberships"] = memberships(db, uid, own=True, admin=admin) if allowed else []
+            item["memberships"] = memberships(db, uid, caller)
         return document("user", item, route["format"])
