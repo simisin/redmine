@@ -311,7 +311,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.db.executescript(TIME_ENTRIES)
         for path, status in [
             ("/time_entries/5.xml", 401), ("/time_entries/6.json", 401), ("/time_entries/999.json", 404),
-            ("/time_entries/1.xml?limit=1", 400), ("/time_entries.xml?query_id=6", 400),
+            ("/time_entries/1.xml?limit=1", 400), ("/time_entries.xml?query_id=6", 404),
             ("/time_entries.json?hours=NaN", 400), ("/time_entries.json?sort=missing", 400),
             ("/time_entries.json?issue_id=1|2", 400), ("/time_entries.json?activity_id=*", 400),
             ("/projects/1/time_entries.json?project_id=2", 400), ("/time_entries.xml?subproject_id=*", 400),
@@ -322,6 +322,56 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         with self.db:
             self.db.execute("UPDATE time_entries SET spent_on='invalid' WHERE id=1")
         self.assertEqual(503, (await self.client.get("/time_entries.xml")).status_code)
+
+    async def test_saved_time_entry_scopes_and_revalidation(self):
+        self.db.executescript(TIME_ENTRIES)
+        path = "/projects/1/time_entries.json?query_id=6"
+        filters = "---\nsubproject_id:\n  :operator: '!*'\n  :values: []\nuser_id:\n  :values:\n  - me\n  :operator: '='\n"
+        with self.db:
+            self.db.execute("UPDATE queries SET filters=? WHERE id=6", (filters,))
+        result = await self.client.get(path)
+        self.assertEqual([], result.json()["time_entries"])
+        cached = {"If-None-Match": result.headers["etag"]}
+        with self.db:
+            self.db.execute("UPDATE queries SET filters=? WHERE id=6", (filters.replace("  - me", "  - '21'"),))
+        changed = await self.client.get(path, headers=cached)
+        self.assertEqual([1], [r["id"] for r in changed.json()["time_entries"]])
+        for query, status in [
+            (path + "&from=2025-01-01", 400), (path + "&user_id=21", 400), (path + "&sort=unknown", 400),
+            ("/time_entries.xml?query_id=4", 404), ("/time_entries.json?query_id=6&project_id=nested", 404),
+            ("/time_entries.xml?query_id=0", 400), ("/time_entries.json?from=2025-02-30", 400),
+        ]:
+            self.assertEqual(status, (await self.client.get(query)).status_code, query)
+        with self.db:
+            self.db.execute("UPDATE queries SET visibility=1 WHERE id=6")
+        self.assertEqual(404, (await self.client.get(path, headers=cached)).status_code)
+        with self.db:
+            self.db.execute("UPDATE queries SET visibility=2 WHERE id=6")
+            self.db.execute("UPDATE roles SET permissions='--- []' WHERE id=5")
+        self.assertEqual(401, (await self.client.get(path, headers=cached)).status_code)
+
+    async def test_saved_time_entry_order_filters_and_unsupported_queries(self):
+        self.db.executescript(TIME_ENTRIES)
+        path = "/time_entries.json?query_id=6"
+        filters = "---\nproject_id:\n  :operator: '!'\n  :values:\n  - '4'\nhours:\n  :operator: '>='\n  :values:\n  - '0:15'\n"
+        with self.db:
+            self.db.execute("UPDATE queries SET project_id=NULL,filters=?,group_by='activity',sort_criteria=? WHERE id=6",
+                            (filters, "---\n- - hours\n  - asc\n"))
+        page = (await self.client.get(path + "&limit=1&offset=1")).json()
+        self.assertEqual((3, 1), (page["total_count"], page["time_entries"][0]["id"]))
+        ordered = (await self.client.get(path + "&sort=hours:desc,activity:desc")).json()
+        self.assertEqual([3, 1, 2], [r["id"] for r in ordered["time_entries"]])
+        for invalid in ("---\nuser_id:\n  :operator: '='\n  :values: []\n", filters + filters,
+                        "---\ncomments:\n  :operator: '!*'\n  :values: []\n",
+                        "---\nspent_on:\n  :operator: t\n  :values: []\n",
+                        "---\nspent_on:\n  :operator: '*'\n  :values:\n",
+                        filters.replace("hours:", "unknown:"), filters.replace("0:15", "invalid")):
+            with self.db:
+                self.db.execute("UPDATE queries SET filters=? WHERE id=6", (invalid,))
+            self.assertEqual(503, (await self.client.get(path)).status_code)
+        with self.db:
+            self.db.execute("UPDATE queries SET filters=?,group_by='unknown' WHERE id=6", (filters,))
+        self.assertEqual(503, (await self.client.get(path)).status_code)
 
     async def test_every_catalog_is_read_only_and_supports_head_and_revalidation(self):
         before = self.path.read_bytes()

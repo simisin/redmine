@@ -383,6 +383,42 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     assert_catalog_parity(paths)
   end
 
+  test 'native saved time entry queries preserve scope, filters and group order' do
+    query = TimeEntryQuery.generate!(
+      :visibility => Query::VISIBILITY_PUBLIC, :group_by => 'activity',
+      :filters => {'hours' => {:operator => '>=', :values => ['1:00']},
+                   'activity_id' => {:operator => '=', :values => %w[9 10]}},
+      :sort_criteria => [%w[hours asc]]
+    )
+    paths = %W[
+      /projects/ecookbook/time_entries.xml?query_id=10
+      /time_entries.json?query_id=10&project_id=1
+      /time_entries.json?query_id=#{query.id} /projects/1/time_entries.xml?query_id=#{query.id}
+      /time_entries.xml?query_id=#{query.id}&sort=hours,activity:desc&limit=2&offset=1
+    ]
+    assert_catalog_parity(paths)
+    query.update!(:group_by => 'spent_on', :filters => {'spent_on' => {:operator => '*', :values => []}})
+    assert_catalog_parity(paths)
+    query.update!(:group_by => 'user', :filters => {'comments' => {:operator => '!~', :values => ['missing']}})
+    with_settings(:user_format => 'lastname_firstname') { assert_catalog_parity(paths) }
+    query.update!(:project_id => 1, :group_by => 'project',
+                  :filters => {'subproject_id' => {:operator => '!*', :values => ['']}})
+    assert_catalog_parity(["/projects/1/time_entries.xml?query_id=#{query.id}"])
+  ensure
+    query&.destroy!
+  end
+
+  test 'native time entry date shortcuts and user order match Rails' do
+    paths = %w[
+      /time_entries.json?from=2007-03-23 /time_entries.xml?to=2007-03-23
+      /time_entries.xml?from=2007-03-12&to=2007-03-23
+      /time_entries.json?sort=user:desc /time_entries.xml?sort=author,hours:desc
+      /time_entries.json?user_id=me
+    ]
+    assert_catalog_parity(paths)
+    with_settings(:user_format => 'username') { assert_catalog_parity(paths) }
+  end
+
   test 'time entry access is independent of issue visibility and respects field roles' do
     entry = TimeEntry.find(1)
     original = entry.attributes.slice('hours', 'user_id')

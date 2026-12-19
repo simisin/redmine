@@ -11,11 +11,12 @@ from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
 from python_catalog import LoginRequired, document, public_snapshot
-from python_core_issues import project_access, project_scope
+from python_core_issues import apply_subprojects, project_access, project_scope
 from python_core_locale import anonymous_name
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, add_custom_fields, assignees, pagination, query_parameters, timestamp,
 )
+from python_core_queries import public_query, saved_filters, saved_sort
 from python_core_ranges import range_condition, short_filter
 from python_core_text import text_expression, text_match
 from python_tracker_xml_route import _text
@@ -27,7 +28,10 @@ TIME_PATH = re.compile(
     r"\.(?P<format>json|xml)"
 )
 FILTERS = {"user_id", "author_id", "activity_id", "issue_id", "spent_on", "hours", "comments"}
-PARAMS = FILTERS | {"project_id", "subproject_id", "sort", "page", "offset", "limit", "nometa"}
+DIRECT = FILTERS | {"subproject_id", "from", "to"}
+PARAMS = DIRECT | {"project_id", "sort", "page", "offset", "limit", "nometa", "query_id"}
+DEFAULT_SORT = "spent_on:desc"
+GROUPS = {"project", "activity", "spent_on", "user"}
 SORTS = {
     "project": ("p.name",), "spent_on": ("t.spent_on", "t.created_on"), "created_on": ("t.created_on",),
     "hours": ("t.hours",), "activity": ("a.position",),
@@ -45,40 +49,74 @@ COLUMNS = """
 """
 
 
-def _order(value: str) -> str:
+def _user_order(fmt: str | None) -> tuple[str, ...]:
+    if fmt == "username":
+        return ("u.login", "u.id")
+    if fmt in ("firstname", "lastname"):
+        return ("u." + fmt, "u.id")
+    if fmt in ("lastname_firstname", "lastnamefirstname", "lastname_comma_firstname"):
+        return ("u.lastname", "u.firstname", "u.id")
+    return ("u.firstname", "u.lastname", "u.id")
+
+
+def _order(value: str, group: str | None, settings: dict) -> str:
     terms = value.split(",")
     if len(terms) > 3:
         raise InvalidProjectQuery
+    if group and group not in GROUPS:
+        raise ValueError("Unsupported time entry group")
+    # TimeEntryQuery uses the joined user for both its user and author sort columns.
+    user = _user_order(settings.get("user_format"))
+    sorts = {**SORTS, "user": user, "author": user}
     columns = []
+    group_direction = None
     for term in terms:
         field, sep, direction = term.partition(":")
-        if field not in SORTS or (sep and direction not in ("asc", "desc")):
+        if field not in sorts or (sep and direction not in ("asc", "desc")):
             raise InvalidProjectQuery
         suffix = " DESC" if direction == "desc" else " ASC"
-        columns.extend(column + suffix for column in SORTS[field])
+        if group == field:
+            group_direction = group_direction or suffix
+        else:
+            columns.extend(column + suffix for column in sorts[field])
+    if group:
+        suffix = group_direction or (" DESC" if group == "spent_on" else " ASC")
+        columns[:0] = [column + suffix for column in sorts[group]]
     return ", ".join([*columns, "t.id ASC"])
 
 
-def _condition(field: str, raw: str, args: list) -> str:
+def _expression(field: str, raw: str) -> tuple[str, list[str]]:
     if field == "comments":
-        return text_match("t.comments", *text_expression(raw, "text"), args)
+        return text_expression(raw, "text")
+    if field == "issue_id" and raw.startswith("~"):
+        return "~", [raw[1:]]
+    return short_filter({"spent_on": "date_past", "hours": "hour"}.get(field, "list"), raw)
+
+
+def _condition(field: str, op: str, values: list[str], args: list) -> str:
+    if field == "comments":
+        return text_match("t.comments", op, values, args)
     if field in ("spent_on", "hours"):
         kind = "date_past" if field == "spent_on" else "hour"
-        return range_condition(kind, "t." + field, *short_filter(kind, raw), args, date.today())
-    if field == "issue_id" and raw.startswith("~"):
-        if not re.fullmatch(r"~[1-9][0-9]{0,17}", raw):
-            raise InvalidProjectQuery
-        args.append(int(raw[1:]))
+        return range_condition(kind, "t." + field, op, values, args, date.today())
+    if field == "issue_id" and op == "~":
+        if len(values) != 1 or not re.fullmatch(r"[1-9][0-9]{0,17}", values[0]):
+            raise ValueError("Invalid issue subtree")
+        args.append(int(values[0]))
         return ("EXISTS (SELECT 1 FROM issues root WHERE root.id=? AND i.root_id=root.root_id "
                 "AND i.lft>=root.lft AND i.rgt<=root.rgt)")
-    op, values = short_filter("list", raw)
-    if op in ("*", "!*") and field != "activity_id" and values == [""]:
+    if op in ("*", "!*") and field in ("user_id", "author_id", "issue_id") and values == [""]:
         return "t." + field + (" IS NULL" if op == "!*" else " IS NOT NULL")
     if op not in ("=", "!") or field == "issue_id" and (op != "=" or len(values) != 1):
-        raise InvalidProjectQuery
-    if not all(re.fullmatch(r"[1-9][0-9]{0,17}", value) for value in values):
-        raise InvalidProjectQuery
-    ids = list(map(int, values))
+        raise ValueError("Unsupported time entry comparison")
+    ids = []
+    for value in values:
+        if field in ("user_id", "author_id") and value == "me":
+            ids.append(0)
+        elif re.fullmatch(r"[1-9][0-9]{0,17}", value):
+            ids.append(int(value))
+        else:
+            raise ValueError("Invalid time entry filter ID")
     marks = ",".join("?" for _ in ids)
     args.extend(ids)
     if field == "activity_id":
@@ -89,6 +127,42 @@ def _condition(field: str, raw: str, args: list) -> str:
     if op == "!":
         return f"(t.{field} IS NULL OR t.{field} NOT IN ({marks}))"
     return f"t.{field} IN ({marks})"
+
+
+def _apply_list_query(db, project_id, params, settings, clauses, args) -> str:
+    if "query_id" in params:
+        row = public_query(db, "TimeEntryQuery", params["query_id"], project_id)
+        filters = saved_filters(row["filters"], time_entries=True)
+        if filters.keys() - FILTERS - {"project_id", "subproject_id"}:
+            raise ValueError("Unsupported saved time entry filter")
+        if "subproject_id" in filters:
+            op, values = filters.pop("subproject_id")
+            if project_id is None or op not in ("*", "!*") or values != [""]:
+                raise ValueError("Unsupported saved subtree")
+            params = {**params, "subproject_id": op}
+        for field, expression in filters.items():
+            clauses.append(_condition(field, *expression, args))
+        group = _text(row["group_by"]) or None
+        try:
+            order = _order(saved_sort(row["sort_criteria"], DEFAULT_SORT), group, settings)
+        except InvalidProjectQuery as error:
+            raise ValueError("Unsupported saved time entry sort") from error
+        if "sort" in params:
+            order = _order(params["sort"], group, settings)
+    else:
+        order = _order(params.get("sort", DEFAULT_SORT), None, settings)
+        try:
+            filters = {field: _expression(field, params[field]) for field in params.keys() & FILTERS}
+            if "from" in params or "to" in params:
+                values = [params[key] for key in ("from", "to") if key in params]
+                op = "><" if len(values) == 2 else (">=" if "from" in params else "<=")
+                filters["spent_on"] = (op, values)
+            for field, expression in filters.items():
+                clauses.append(_condition(field, *expression, args))
+        except (ValueError, OverflowError) as error:
+            raise InvalidProjectQuery from error
+    apply_subprojects(project_id, params, settings, clauses, args)
+    return order
 
 
 def _entry(row: sqlite3.Row, people: dict) -> dict:
@@ -121,12 +195,13 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
     if (route["key"] and "project_id" in params) or params.get("project_id") == "":
         raise InvalidProjectQuery
     offset, limit = pagination(params)
-    order = _order(params.get("sort", "spent_on:desc"))
+    if "query_id" in params and params.keys() & DIRECT:
+        raise InvalidProjectQuery
     metadata = {}
     with public_snapshot(path) as db:
         policy = db.execute(
-            "SELECT name,value FROM settings WHERE name IN ('default_language',"
-            "'force_default_language_for_anonymous','display_subprojects_issues') LIMIT 4"
+            "SELECT name,value FROM settings WHERE name IN ('default_language','user_format',"
+            "'force_default_language_for_anonymous','display_subprojects_issues') LIMIT 5"
         ).fetchall()
         settings = dict(policy)
         if len(settings) != len(policy):
@@ -140,14 +215,11 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
                 raise ProjectNotFound
             clauses.append("t.id=?")
             args.append(int(detail))
+            order = "t.id"
         else:
             key = route["key"] or params.get("project_id")
-            project_scope(db, key, params, access, settings, clauses, args, time_entries=True)
-            try:
-                for field in params.keys() & FILTERS:
-                    clauses.append(_condition(field, params[field], args))
-            except (ValueError, OverflowError) as error:
-                raise InvalidProjectQuery from error
+            project_id = project_scope(db, key, access, time_entries=True)
+            order = _apply_list_query(db, project_id, params, settings, clauses, args)
         where = BASE + " WHERE " + " AND ".join(clauses)
         if not (detail or nometa or params.get("nometa", "").strip()):
             count = db.execute("SELECT count(*)" + where, args).fetchone()[0]

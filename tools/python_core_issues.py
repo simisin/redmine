@@ -209,13 +209,11 @@ def _filter(params: dict, clauses: list, args: list) -> None:
         args.extend(map(int, ids))
 
 
-def project_scope(db, key, params, access, settings, clauses, args, *, time_entries=False):
+def project_scope(db, key, access, *, time_entries=False):
     permission = "view_time_entries" if time_entries else "view_issues"
     module = "time_tracking" if time_entries else "issue_tracking"
     projects = access.show_hours if time_entries else access.trackers
     if not key:
-        if "subproject_id" in params:
-            raise InvalidProjectQuery
         builtin = db.execute("SELECT permissions FROM roles WHERE builtin=2").fetchone()
         if permission not in permissions_for([builtin]):
             raise LoginRequired
@@ -233,6 +231,14 @@ def project_scope(db, key, params, access, settings, clauses, args, *, time_entr
     require_public(project)
     if pid not in projects:
         raise LoginRequired
+    return pid
+
+
+def apply_subprojects(pid, params, settings, clauses, args):
+    if pid is None:
+        if "subproject_id" in params:
+            raise InvalidProjectQuery
+        return
     sub = params.get("subproject_id", "*" if settings.get("display_subprojects_issues", "1") == "1" else "!*")
     if sub == "!*":
         clauses.append("p.id=?")
@@ -243,7 +249,6 @@ def project_scope(db, key, params, access, settings, clauses, args, *, time_entr
         args.extend((pid, pid))
     else:
         raise InvalidProjectQuery
-    return pid
 
 
 def _totals(db, rows, access):
@@ -357,7 +362,8 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             args.append(int(detail))
         else:
             key = route["key"] or params.get("project_id")
-            project_id = project_scope(db, key, params, access, settings, clauses, args)
+            project_id = project_scope(db, key, access)
+            apply_subprojects(project_id, params, settings, clauses, args)
             if "query_id" in params:
                 saved = saved_issue_query(db, params["query_id"], project_id)
                 params = {**saved.params, **params}

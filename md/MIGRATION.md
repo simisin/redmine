@@ -69,9 +69,13 @@ Time entry lists and details require time tracking in an active or closed public
 
 Use `/time_entries.json?project_id=1&activity_id=9` for work logged under an activity and its project overrides. Project scope, subprojects, pagination and metadata suppression work as on issue lists. Use `user_id` for the person who spent the time and `author_id` for the person who recorded it. These fields and `activity_id` accept numeric alternatives separated by `|` and exclusions prefixed with `!`. Use `issue_id=1` for one issue, `issue_id=~1` for its whole subtree, or `issue_id=!*` for entries without an issue.
 
-Filter by `spent_on`, `hours` and `comments` with the date, duration and text operators below. For example, `/projects/1/time_entries.xml?hours=%3E%3D1:30` returns entries of at least 90 minutes. Sort by up to three keys from `project`, `spent_on`, `created_on`, `activity` and `hours`. The default order is descending spent date, descending creation time and ascending ID. Returned hours are rounded to two decimal places. Keep time reports and writes on Rails.
+Filter by `spent_on`, `hours` and `comments` with the date, duration and text operators below. For example, `/projects/1/time_entries.xml?hours=%3E%3D1:30` returns entries of at least 90 minutes. Use `from` and `to` for inclusive spent date bounds, such as `/time_entries.json?from=2026-01-01&to=2026-01-31`. Sort by up to three keys from `project`, `spent_on`, `created_on`, `activity`, `user`, `author` and `hours`. Both user and author sorting follow the joined user and the site name format, matching Redmine. The default order is descending spent date, descending creation time and ascending ID. Returned hours are rounded to two decimal places. Keep time reports and writes on Rails.
 
 Use `/queries.json` or `/queries.xml` to list public saved issue queries by name. Set `type=TimeEntryQuery` to list saved time entry queries. The list includes global queries and queries from public projects where the anonymous viewer has access to the relevant module. Pagination and metadata suppression work as on issue lists.
+
+Use `/projects/1/time_entries.xml?query_id=10` to run a public saved time entry query. Global queries also work on `/time_entries.json`. Project queries require the matching project scope. The reader accepts the time entry filters above, numeric project inclusion and exclusion, and project subtree switches. For anonymous requests, `me` resolves to zero in user and author filters. A grouped query sorts by project, activity, user or spent date before paging the flat list. The group key defaults to ascending except for spent date, which defaults to descending. Override the order with `sort`.
+
+Combining a saved time query with direct filters returns 400. Private, role-restricted, wrong-type and out-of-scope query IDs return 404. Unsupported stored filters, groups and sorts return 503. Keep saved queries involving custom fields or issue attributes on Rails.
 
 Pass `query_id` to an issue list to run a public saved issue query. A project query requires the matching project path or `project_id`. Global queries work in either scope. A saved query without a status filter includes closed issues. You can override the sort order and set pagination or includes. Combining `query_id` with ad hoc filters returns 400.
 
@@ -91,7 +95,7 @@ Issue lists and saved searches accept comparisons on `done_ratio`, `estimated_ho
 
 Date filters use whole local calendar days, matching this repository's Active Record local storage setting. Run Python and Rails in the same time zone. Use `t`, `ld` and `nd` for today, yesterday and tomorrow, `m`, `lm` and `nm` for monthly periods, or `y` for this year. For example, `/issues.json?updated_on=%3E%3Ct-7` includes the last seven days and today. Encode positive offsets with `%2B`. Creation, update and closure timestamps do not accept future relative operators.
 
-Unavailable fields and unsupported direct conditions return 400. Keep restricted fields, week filters, explicit time-of-day bounds, unsupported grouping keys and time entry query execution on Rails.
+Unavailable fields and unsupported direct conditions return 400. Keep restricted fields, week filters, explicit time-of-day bounds, unsupported grouping keys and advanced time entry queries on Rails.
 
 Issue lists accept `include=attachments,relations`. Issue details also accept `children`, `journals`, `changesets`, `watchers` and `allowed_statuses`. For example, request `/issues/1.xml?include=changesets,watchers,allowed_statuses` to inspect linked revisions, subscribers and workflow options.
 
@@ -115,7 +119,7 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, support public saved time entry queries on the standalone time entry lists. Compare project scope, stored filters, grouping, sorting and permission changes against Rails with disposable data. Keep default traffic on Rails through these comparisons.
+Next, compare public news lists and details with Rails. Verify project scope, news module permissions, author names, pagination and comment visibility before adding each route. Keep default traffic on Rails through these comparisons.
 
 Full data compatibility still requires representative database and attachment migration tests. Track unchanged Ruby extensions in [plugin compatibility](PLUGIN_COMPATIBILITY.md). The remaining work includes authenticated routes, writes, background operations, the remaining RedMica and UI features, Gantt and agile parity, Git host reconciliation after missed events, and compatible dependency updates.
 
