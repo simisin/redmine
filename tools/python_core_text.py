@@ -86,7 +86,7 @@ def text_match(column: str, operator: str, values: list[str], args: list) -> str
     return "(" + joiner.join(clauses) + ")"
 
 
-def journal_scope(roles: dict, args: list, caller: Caller | None = None) -> str:
+def journal_scope(roles: dict, args: list, caller: Caller | None = None, *, include_own: bool = True) -> str:
     projects = []
     if not caller or caller.permits_scope("view_private_notes"):
         projects = [pid for pid, grants in roles.items()
@@ -95,7 +95,7 @@ def journal_scope(roles: dict, args: list, caller: Caller | None = None) -> str:
     if projects:
         private = " OR i.project_id IN (" + ",".join("?" for _ in projects) + ")"
         args.extend(projects)
-    if caller:
+    if caller and include_own:
         private += " OR j.user_id=?"
         args.append(caller.user["id"])
     return ("FROM journals j WHERE j.journalized_type='Issue' AND j.journalized_id=i.id "

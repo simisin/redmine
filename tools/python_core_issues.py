@@ -157,7 +157,17 @@ def project_access(db: sqlite3.Connection, *, time_only: bool = False, caller: C
     ).fetchall()
     if len(projects) > MAX_ROWS:
         raise ValueError("Too many projects for visibility checks")
-    roles = project_roles(db, [_id(p["id"]) for p in projects], caller)
+    return access_for_projects(
+        db, [_id(p["id"]) for p in projects], caller,
+        issue_projects={p["id"] for p in projects if p["issues"]},
+        time_projects={p["id"] for p in projects if p["hours"]},
+    )
+
+
+def access_for_projects(db: sqlite3.Connection, projects: list[int], caller: Caller | None,
+                        *, issue_projects: set[int], time_projects: set[int]) -> Access:
+    """Apply role policies to a bounded set of projects already visible to this caller."""
+    roles = project_roles(db, projects, caller)
     role_ids = {_id(r["id"]) for entries in roles.values() for r in entries}
     column = "issues_visibility" if caller else "'public'"
     policies = {r[0]: (r[1], r[2]) for r in db.execute(
@@ -165,12 +175,11 @@ def project_access(db: sqlite3.Connection, *, time_only: bool = False, caller: C
         tuple(role_ids),
     )}
     access = Access(roles, {}, set(), set(), caller)
-    for project in projects:
-        pid = project["id"]
+    for pid in projects:
         if access.admin:
-            if project["issues"]:
+            if pid in issue_projects:
                 access.trackers[pid] = {"all": None}
-            if project["hours"]:
+            if pid in time_projects:
                 access.show_hours.add(pid)
                 access.time_projects.add(pid)
             continue
@@ -179,13 +188,13 @@ def project_access(db: sqlite3.Connection, *, time_only: bool = False, caller: C
             if caller and caller.scopes is not None:
                 grants.intersection_update(caller.scopes)
             issues, hours = policies[role["id"]]
-            if project["hours"] and "view_time_entries" in grants:
+            if pid in time_projects and "view_time_entries" in grants:
                 if hours not in ("all", "own"):
                     raise ValueError("Invalid time visibility")
                 access.show_hours.add(pid)
                 if hours == "all":
                     access.time_projects.add(pid)
-            if project["issues"] and "view_issues" in grants:
+            if pid in issue_projects and "view_issues" in grants:
                 if caller and issues not in ("all", "default", "own"):
                     raise ValueError("Invalid issue visibility")
                 access.grant_issues(pid, role, issues)

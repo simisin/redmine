@@ -1786,6 +1786,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                  "REDMINE_PYTHON_CORE_DOCUMENT_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_FILE_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_ATTACHMENT_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_SEARCH_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_FILES": str(files),
                  "REDMINE_PYTHON_CORE_PUBLIC_HOST": "redmine.example"},
         )
@@ -1841,7 +1842,9 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(200, (await client.head("/memberships/5.xml", headers=key)).status_code)
                 self.assertEqual(200, (await client.get("/roles/9.xml", headers=oauth)).status_code)
                 self._add_project_content()
-                for path in ("/projects/1/wiki/index.xml", "/projects/1/wiki.json", "/news.json",
+                self.db.executescript("UPDATE oauth_access_tokens SET scopes=scopes || ' search_project';")
+                for path in ("/search.json?q=lunch&issues=1", "/projects/1/search.xml?q=info.pdf&attachments=only",
+                             "/projects/1/wiki/index.xml", "/projects/1/wiki.json", "/news.json",
                              "/documents/1.xml?include=attachments", "/projects/1/files.json", "/attachments/1.xml"):
                     response = await client.get(path, headers={**oauth, "If-None-Match": "*"})
                     self.assertEqual(200, response.status_code, path)
@@ -1996,6 +1999,113 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(label(language, key), language)
             for kind in ("GroupAnonymous", "GroupNonMember"):
                 self.assertTrue(principal_label({"default_language": language}, b"", kind), language)
+
+    def _search_credentials(self):
+        oauth, key = self._account_credentials()
+        self.db.executescript(SEARCH + """
+            UPDATE settings SET value='1' WHERE name='login_required';
+            UPDATE users SET language='ja' WHERE id=21;
+            UPDATE member_roles SET role_id=9 WHERE member_id=5;
+            UPDATE member_roles SET role_id=8 WHERE member_id=6;
+            UPDATE roles SET permissions=permissions || '- :view_wiki_pages\n- :view_news\n- :view_documents\n- :view_changesets\n- :view_messages\n' WHERE id=9;
+            INSERT INTO user_preferences VALUES(21,1,'---\n:bookmarked_project_ids: "2,5,6"\n');
+            UPDATE issues SET author_id=23 WHERE id IN (2,3,5);
+            UPDATE issues SET description='needle' WHERE id=4;
+            UPDATE roles SET permissions='---\n- :view_issues\n' WHERE builtin=1;
+        """)
+        return oauth, key
+
+    async def test_authenticated_search_permissions_and_type_selection(self):
+        oauth, key = self._search_credentials()
+        path = "/search.json?q=needle"
+        async with self._account_client(issue_mode="oauth+api-key", project_mode="oauth+api-key") as client:
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+        async with self._account_client("off", search_mode="oauth") as client:
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            self.assertEqual(403, (await client.get("/search.json", headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='search_project';")
+            self.assertEqual(0, (await client.get(path, headers=oauth)).json()["total_count"])
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='search_project view_issues';")
+            response = await client.get(path + "&limit=2", headers={**oauth, "If-None-Match": "*"})
+            self.assertEqual("private, no-store", response.headers["cache-control"])
+            self.assertNotIn("etag", response.headers)
+            self.assertEqual(4, response.json()["total_count"])
+            self.assertEqual([5, 4], [r["id"] for r in response.json()["results"]])
+            page = await client.get(path + "&limit=2&page=2", headers=oauth)
+            self.assertEqual([3, 1], [r["id"] for r in page.json()["results"]])
+            self.assertEqual(0, (await client.get(path + "&news=1", headers=oauth)).json()["total_count"])
+            local = await client.get("/projects/1" + path + "&news=1", headers=oauth)
+            self.assertEqual(2, local.json()["total_count"])
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='search_project view_project';")
+            project = (await client.get(path, headers={**oauth, "Accept-Language": "en"})).json()
+            self.assertEqual(["プロジェクト: Cookbook"], [r["title"] for r in project["results"]])
+            self.db.executescript("UPDATE oauth_access_tokens SET revoked_at=datetime('now');")
+            self.assertEqual(401, (await client.head(path, headers=oauth)).status_code)
+
+    async def test_authenticated_search_project_scopes_and_bookmarks(self):
+        _, key = self._search_credentials()
+        path = "/search.json?q=needle&issues=1"
+        async with self._account_client("off", search_mode="oauth+api-key") as client:
+            async def ids(scope, prefix=""):
+                response = await client.get(prefix + path + "&scope=" + scope, headers=key)
+                self.assertEqual(200, response.status_code, scope)
+                return [r["id"] for r in response.json()["results"]]
+
+            self.assertEqual([5, 3, 1], await ids("my_projects"))
+            self.assertEqual([5, 4, 1], await ids("subprojects", "/projects/cookbook"))
+            self.assertEqual([4, 3], await ids("bookmarks", "/projects/1"))
+            self.assertIsNotNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            self.db.executescript("DELETE FROM member_roles WHERE member_id=5;")
+            self.assertEqual([4], await ids("bookmarks"))
+            self.assertEqual(403, (await client.get("/projects/private" + path + "&scope=all", headers=key)).status_code)
+            for value, expected in (("'1'", [5, 1]), ("1,6", [5, 4, 1]), ("''", [])):
+                with self.db:
+                    self.db.execute("UPDATE user_preferences SET others=?", ("---\n:bookmarked_project_ids: " + value,))
+                self.assertEqual(expected, await ids("bookmarks"))
+            self.db.executescript("UPDATE user_preferences SET others='---\n:bookmarked_project_ids: [1,2]';")
+            self.assertEqual(503, (await client.get(path + "&scope=bookmarks", headers=key)).status_code)
+            self.assertEqual([5, 4, 1], await ids("all"))
+            self.db.executescript("DELETE FROM tokens;")
+            self.assertEqual(401, (await client.get(path, headers=key)).status_code)
+
+    async def test_authenticated_search_issue_privacy_notes_fields_and_attachments(self):
+        oauth, key = self._search_credentials()
+        self.db.executescript("""
+            UPDATE oauth_access_tokens SET scopes='search_project view_issues';
+            UPDATE roles SET permissions=permissions || '- :view_private_notes\n',issues_visibility='own' WHERE id=9;
+            UPDATE roles SET permissions='---\n- :view_issues\n', issues_visibility='all',
+              settings='---\npermissions_all_trackers:\n  view_issues: ''0''\npermissions_tracker_ids:\n  view_issues:\n  - 2\n'
+              WHERE id=8;
+            INSERT INTO custom_values VALUES(93,'Issue',1,51,'Restricted');
+            INSERT INTO custom_fields_roles VALUES(51,9);
+            UPDATE attachments SET container_id=2 WHERE id=2;
+        """)
+        async with self._account_client("off", search_mode="oauth+api-key") as client:
+            async def ids(term, headers):
+                result = await client.get("/search.json?issues=1&q=" + term, headers=headers)
+                self.assertEqual(200, result.status_code, term)
+                return [r["id"] for r in result.json()["results"]]
+
+            self.assertEqual([5, 4, 1], await ids("needle", oauth))
+            self.db.executescript("UPDATE roles SET permissions='--- []' WHERE builtin=1;")
+            self.assertEqual([5, 1], await ids("needle", oauth))
+            self.assertEqual([], await ids("Private+note", oauth))
+            self.assertEqual([1], await ids("Private+note", key))
+            self.assertEqual([1], await ids("Restricted", oauth))
+            self.assertEqual([], await ids("info.pdf&attachments=only", key))
+            self.db.executescript("""
+                DELETE FROM custom_fields_roles WHERE custom_field_id=51;
+                INSERT INTO groups_users VALUES(22,21);
+                UPDATE issues SET assigned_to_id=22 WHERE id=2;
+            """)
+            self.assertEqual([2], await ids("info.pdf&attachments=only", key))
+            self.assertEqual([], await ids("Restricted", key))
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
+            self.assertEqual([1], await ids("Restricted", key))
+            self.assertEqual([], await ids("Restricted", oauth))
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='admin';")
+            self.assertEqual([5, 4, 3, 2, 1], await ids("needle", oauth))
 
     async def test_search_all_types_order_pagination_and_urls(self):
         self.db.executescript(SEARCH)

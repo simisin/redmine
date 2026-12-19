@@ -398,6 +398,116 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     journal.update_columns(original) if original
   end
 
+  test 'authenticated search filters private projects, bookmarks and localized events before paging' do
+    https!
+    user = User.generate!(:language => 'ja')
+    user.pref[:bookmarked_project_ids] = '2,3'
+    user.pref.save!
+    role = Role.generate!(:permissions => [:view_issues, :view_news, :view_documents, :view_wiki_pages,
+                                           :view_messages, :view_changesets], :issues_visibility => 'default')
+    member = User.add_to_project(user, Project.find(1), role)
+    paths = %w[/search.xml /search.json?q=x /search.json?q=recipe /search.xml?q=ecookbook
+               /search.json?q=project&scope=my_projects /search.xml?q=project&scope=bookmarks
+               /search.json?q=project&limit=2&offset=1 /search.xml?q=project&limit=1&offset=999
+               /projects/1/search.xml?q=subproject&scope=subprojects /projects/ecookbook/search.json?q=recipe
+               /search.json?q=logo.gif&attachments=only /search.xml?q=project_file.zip&attachments=1
+               /search.json?q=private&news=1]
+    private_paths = %w[/projects/2/search.json?q=project /projects/onlinestore/search.xml?q=recipe&scope=all
+                       /search.json?id=2&q=private&scope=bookmarks]
+    Rails.logger.silence do
+      token = Token.create!(:user => user, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      assert_authenticated_parity(paths, headers)
+      assert_authenticated_denial(private_paths, headers, 403)
+      assert_authenticated_denial(%w[/projects/999999/search.json?q=recipe], headers, 404)
+      private_member = User.add_to_project(user, Project.find(2), role)
+      begin
+        assert_authenticated_parity(paths + private_paths, headers)
+        assert_includes response.parsed_body.fetch('results').pluck('type'), 'news'
+        user.pref[:bookmarked_project_ids] = '2'
+        user.pref.save!
+        assert_authenticated_parity(%w[/search.json?q=private&news=1&scope=bookmarks], headers)
+        assert_equal [3], response.parsed_body.fetch('results').pluck('id')
+      ensure
+        private_member.destroy!
+      end
+      assert_authenticated_parity(%w[/search.json?q=private&news=1&scope=bookmarks], headers)
+      assert_equal 0, response.parsed_body.fetch('total_count')
+      user.update_column(:admin, true)
+      assert_authenticated_parity(paths + private_paths, headers)
+      token.destroy!
+      with_settings(:login_required => '1') {assert_authenticated_denial(paths.first(3), headers, 401)}
+    end
+  ensure
+    https!(false)
+    member&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
+  test 'authenticated search checks OAuth scopes, restricted fields and private notes by their author' do
+    https!
+    user = User.generate!
+    role = Role.generate!(:permissions => [:view_issues, :view_private_notes], :issues_visibility => 'default')
+    role.set_permission_trackers(:view_issues, [1])
+    role.save!
+    member = User.add_to_project(user, Project.find(1), role)
+    issue = Issue.find(1)
+    saved = issue.attributes.slice('is_private', 'assigned_to_id')
+    issue.update_columns(:is_private => true, :assigned_to_id => user.id)
+    journal = Journal.generate!(:journalized => issue, :user => user, :notes => 'AuthorSearchNote', :private_notes => true)
+    field = IssueCustomField.generate!(:searchable => true)
+    field.roles << role
+    field.update_column(:visible, false)
+    CustomValue.create!(:customized => issue, :custom_field => field, :value => 'RoleSearchField')
+    paths = %w[/search.json?q=recipe /search.xml?q=ingredients&issues=1 /search.json?q=ecookbook&projects=1
+               /projects/1/search.xml?q=recipe&news=1 /search.json?q=RoleSearchField&issues=1
+               /search.json?q=AuthorSearchNote&issues=1]
+    full = 'search_project view_project view_issues view_private_notes'
+    Rails.logger.silence do
+      application = Doorkeeper::Application.create!(
+        :name => 'Search Test', :redirect_uri => 'http://localhost/callback', :scopes => full
+      )
+      begin
+        ['view_issues', 'search_project view_project', 'search_project view_issues', full].each do |scope|
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => user.id, :scopes => scope, :expires_in => 7200
+          )
+          headers = {'Authorization' => "Bearer #{token.plaintext_token}"}
+          if scope == 'view_issues'
+            assert_authenticated_denial(paths + %w[/search.xml], headers, 403)
+          else
+            assert_authenticated_parity(paths, headers)
+            assert_equal(scope == full ? 1 : 0, response.parsed_body.fetch('total_count'))
+            if scope == full
+              assert_authenticated_parity([paths[-2]], headers)
+              assert_equal [1], response.parsed_body.fetch('results').pluck('id')
+              field.roles.clear
+              assert_authenticated_parity([paths[-2]], headers)
+              assert_equal 0, response.parsed_body.fetch('total_count')
+              issue.update_column(:assigned_to_id, nil)
+              assert_authenticated_parity([paths.last], headers)
+              assert_equal 0, response.parsed_body.fetch('total_count')
+            end
+          end
+          token.revoke
+          assert_authenticated_denial(paths.first(2), headers, 401)
+        end
+      ensure
+        Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+        application.destroy!
+      end
+    end
+  ensure
+    https!(false)
+    issue.update_columns(saved) if saved
+    journal&.destroy!
+    field&.destroy!
+    member&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
   test 'authenticated project reads match inherited roles and principal changes' do
     user = User.generate!
     group = Group.generate!
@@ -1879,7 +1989,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            account_mode=mode, project_mode=mode, issue_mode=mode,
                            time_entry_mode=mode, query_mode=mode, membership_mode=mode, role_mode=mode, group_mode=mode,
                            relation_mode=mode, category_mode=mode, version_mode=mode,
-                           wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode)
+                           wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
+                           search_mode=mode)
           output = []
           headers = [(b"host", b"www.example.com")]
           if credentials:

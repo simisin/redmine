@@ -245,15 +245,25 @@ Anonymous group details follow the same visibility rules as public user profiles
 
 Use `/groups/10.json?include=users,memberships` to request users and project associations. Project visibility for finding a group and `view_members` for listing its memberships are separate checks. A visible group can therefore have an empty membership list. Built-in groups retain their stored names and omit the users array. Ordinary groups expose visible custom fields from `Principal` values. Each list of groups, users or memberships is limited to 256 rows. Oversized results return 503 without a partial body.
 
-### Public search
+### Global and project search
 
-Use `/search.json?q=recipe` for global search or `/projects/ecookbook/search.xml?q=recipe&scope=subprojects` to include descendants. A project in the path takes precedence over the `id` parameter. Check access to that project before expanding the scope with `scope=all`. The anonymous user has no bookmarks. The reader checks up to 256 public active or closed projects in the selected scope.
+Use `/search.json?q=recipe` for global search or `/projects/ecookbook/search.xml?q=recipe&scope=subprojects` to include descendants. A project in the path takes precedence over the `id` parameter. Check access to that project before expanding the scope with `scope=all`. The anonymous user has no bookmarks. The reader checks up to 256 active or closed projects visible to the caller in the selected scope.
 
 Select types with `issues=1`, `news=1`, `documents=1`, `changesets=1`, `wiki_pages=1`, `messages=1` or `projects=1`. The default includes all available types. A single-project search excludes project records. Use `open_issues=1` to exclude closed issues and `titles_only=1` to search the first column of each type. Use `attachments=1` to include attachment names and descriptions or `attachments=only` to search them exclusively.
 
 Search keeps the first five distinct eligible terms and supports quoted phrases. A single Han character qualifies. Without an eligible term the JSON count is null and the XML count is empty. All terms must match by default. Send an empty `all_words=` for any term. Match notes, custom values and attachments separately so unrelated rows cannot satisfy one phrase or combine to satisfy all terms.
 
-Apply visibility before counting or paging. Rank events by whole seconds, then descending ID, then search type registration order. Use `limit` with `offset` or `page` across the combined results. Use `nometa=1` or `X-Redmine-Nometa` to omit pagination metadata. The reader loads descriptions of up to 48 KiB for the selected page. Event links use the configured public origin. Localized titles vary by `Accept-Language`. The API returns plain event text. HTML highlighting stays on Rails.
+Apply visibility before counting or paging. Rank events by whole seconds, then descending ID, then search type registration order. Use `limit` with `offset` or `page` across the combined results. Use `nometa=1` or `X-Redmine-Nometa` to omit pagination metadata. The reader loads descriptions of up to 48 KiB for the selected page. Event links use the configured public origin. A supported account language takes precedence over `Accept-Language` for localized titles. The API returns plain event text. HTML highlighting stays on Rails.
+
+### Authenticated search
+
+Set `REDMINE_PYTHON_CORE_SEARCH_MODE` to `oauth` or `oauth+api-key` for GET and HEAD on `/search` and `/projects/{id-or-identifier}/search` in JSON and XML. The default is `off`, independent of the other readers. Follow the [account transport requirements](#authenticated-account-reads) and [project key usage rules](#authenticated-project-reads).
+
+OAuth callers need `search_project` to search and the corresponding read scope for each result type. For example, `search_project view_issues` can return issues. Project records require `view_project`. Administrators need the `admin` scope to use administrator privileges. A single-project search removes unavailable types before applying type filters. When no requested type remains, Rails searches all available types in that project.
+
+Use `scope=my_projects` for memberships or `scope=bookmarks` for saved projects. The reader accepts up to 2,048 comma-separated IDs in the Redmine bookmark preference. It checks current visibility even when a saved ID refers to a former membership. Unsupported bookmark values return 503.
+
+Apply tracker and issue privacy grants together before matching text or attachment names. Search checks `view_private_notes` even for the author of a private note. Issue detail and issue query filters retain their own rules. Restricted searchable fields require an applicable membership role or administrator access. Counts cover all visible hits even when the requested page is empty.
 
 ### Verification
 
@@ -263,7 +273,7 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, migrate authenticated global and project search. Compare project scopes, bookmarks, private issues and notes, attachments, localized labels, totals and pagination against Rails with disposable users. Then cover remaining catalog and administrative reads before moving write operations. Keep default traffic on Rails while verifying each route.
+Next, migrate authenticated catalog reads for issue statuses, trackers and enumerations. Compare OAuth scopes, shared and inactive entries, custom field visibility, administrator grants and key usage against Rails. Follow with administrative reads and write operations. Keep default traffic on Rails while verifying each route.
 
 Plan temporary disk usage and list disposable outputs before starting. After each merge, verify the public main commit, its tree and CI results. Measure the disposable outputs and record the free space after cleanup. Check the disposable worktree for local changes, unexpected files and active processes before removing it and its generated databases, sidecars and test logs. Keep shared runtimes, reusable test inputs and uncommitted work so cleanup cannot disrupt the next run.
 
