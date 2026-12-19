@@ -112,15 +112,16 @@ class Access:
         return "i.is_private=0 AND (" + " OR ".join(clauses) + ")", args
 
 
-def _access(db: sqlite3.Connection) -> Access:
+def project_access(db: sqlite3.Connection, *, time_only: bool = False) -> Access:
+    modules = ("time_tracking",) if time_only else ("issue_tracking", "time_tracking")
     projects = db.execute(
-        """SELECT p.id, max(m.name='issue_tracking') AS issues, max(m.name='time_tracking') AS hours
+        f"""SELECT p.id, max(m.name='issue_tracking') AS issues, max(m.name='time_tracking') AS hours
            FROM projects p JOIN enabled_modules m ON m.project_id=p.id
-           WHERE p.is_public=1 AND p.status IN (1,5) AND m.name IN ('issue_tracking','time_tracking')
-           GROUP BY p.id LIMIT ?""", (MAX_ROWS + 1,),
+           WHERE p.is_public=1 AND p.status IN (1,5) AND m.name IN ({_marks(modules)})
+           GROUP BY p.id LIMIT ?""", (*modules, MAX_ROWS + 1),
     ).fetchall()
     if len(projects) > MAX_ROWS:
-        raise ValueError("Too many projects for issue visibility")
+        raise ValueError("Too many projects for visibility checks")
     roles = anonymous_roles(db, [_id(p["id"]) for p in projects])
     role_ids = {_id(r["id"]) for entries in roles.values() for r in entries}
     all_time = {row[0] for row in db.execute(
@@ -208,12 +209,15 @@ def _filter(params: dict, clauses: list, args: list) -> None:
         args.extend(map(int, ids))
 
 
-def _scope(db, key, params, access, settings, clauses, args):
+def project_scope(db, key, params, access, settings, clauses, args, *, time_entries=False):
+    permission = "view_time_entries" if time_entries else "view_issues"
+    module = "time_tracking" if time_entries else "issue_tracking"
+    projects = access.show_hours if time_entries else access.trackers
     if not key:
         if "subproject_id" in params:
             raise InvalidProjectQuery
         builtin = db.execute("SELECT permissions FROM roles WHERE builtin=2").fetchone()
-        if "view_issues" not in permissions_for([builtin]):
+        if permission not in permissions_for([builtin]):
             raise LoginRequired
         return
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", key):
@@ -223,15 +227,15 @@ def _scope(db, key, params, access, settings, clauses, args):
     except ProjectNotFound as error:
         raise LoginRequired from error
     pid = project["id"]
-    if not db.execute("SELECT 1 FROM enabled_modules WHERE project_id=? AND name='issue_tracking'",
-                      (pid,)).fetchone():
+    if not db.execute("SELECT 1 FROM enabled_modules WHERE project_id=? AND name=?",
+                      (pid, module)).fetchone():
         raise ProjectUnavailable
     require_public(project)
-    if pid not in access.trackers:
+    if pid not in projects:
         raise LoginRequired
     sub = params.get("subproject_id", "*" if settings.get("display_subprojects_issues", "1") == "1" else "!*")
     if sub == "!*":
-        clauses.append("i.project_id=?")
+        clauses.append("p.id=?")
         args.append(pid)
     elif sub == "*":
         clauses.append("p.lft >= (SELECT lft FROM projects WHERE id=?) AND "
@@ -315,7 +319,7 @@ def read_queries(path: Path, extension: str, query: bytes, nometa: bool) -> byte
     if kind not in {"IssueQuery", "TimeEntryQuery"}:
         raise InvalidProjectQuery
     with public_snapshot(path) as db:
-        access = _access(db)
+        access = project_access(db)
         projects = set(access.trackers) if kind == "IssueQuery" else access.show_hours
         items, metadata = query_page(db, params, projects, nometa)
     return document("queries", items, extension, **metadata)
@@ -343,7 +347,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         settings = dict(policy)
         if len(settings) != len(policy):
             raise ValueError("Ambiguous issue settings")
-        access = _access(db)
+        access = project_access(db)
         visible, args = access.visible()
         clauses = [visible]
         if detail:
@@ -353,7 +357,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             args.append(int(detail))
         else:
             key = route["key"] or params.get("project_id")
-            project_id = _scope(db, key, params, access, settings, clauses, args)
+            project_id = project_scope(db, key, params, access, settings, clauses, args)
             if "query_id" in params:
                 saved = saved_issue_query(db, params["query_id"], project_id)
                 params = {**saved.params, **params}

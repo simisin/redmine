@@ -367,6 +367,56 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'native time entries match Rails lists, projects, filters and details' do
+    paths = %w[
+      /time_entries.json /time_entries.xml /time_entries/1.json /time_entries/4.xml
+      /time_entries.xml?limit=2&page=2 /time_entries.json?offset=1&nometa=1
+      /projects/ecookbook/time_entries.json /projects/1/time_entries.xml?subproject_id=!*
+      /time_entries.json?project_id=1&subproject_id=* /time_entries.xml?issue_id=1
+      /time_entries.json?issue_id=~1 /time_entries.xml?issue_id=!*
+      /time_entries.json?activity_id=9 /time_entries.xml?activity_id=!9
+      /time_entries.json?user_id=1%7C2&author_id=!2 /time_entries.xml?comments=~hours
+      /time_entries.json?hours=4:15 /time_entries.xml?hours=%3E%3D4
+      /time_entries.json?spent_on=2007-03-23 /time_entries.xml?spent_on=%3E%3C2007-03-12%7C2007-03-23
+      /time_entries.json?sort=activity,hours:desc /time_entries.xml?sort=project,spent_on
+    ]
+    assert_catalog_parity(paths)
+  end
+
+  test 'time entry access is independent of issue visibility and respects field roles' do
+    entry = TimeEntry.find(1)
+    original = entry.attributes.slice('hours', 'user_id')
+    issue = entry.issue
+    private_before = issue.is_private?
+    issue.update_column(:is_private, true)
+    entry.update_columns(:hours => 1.125, :user_id => User.anonymous.id)
+    role = Role.generate!(:permissions => [:view_time_entries], :time_entries_visibility => 'all')
+    field = TimeEntryCustomField.create!(:name => 'Work code', :field_format => 'string',
+                                         :visible => false, :role_ids => [role.id])
+    CustomValue.create!(:customized => entry, :custom_field => field, :value => 'Task & test')
+    paths = %w[/time_entries.xml?issue_id=1 /time_entries/1.xml /time_entries/1.json]
+    assert_catalog_parity(paths, 'ja')
+    assert_not_includes response.body, 'Work code'
+    member = Member.create!(:project => entry.project, :principal => Group.anonymous, :roles => [role])
+    assert_catalog_parity(paths, 'ja')
+    result = response.parsed_body.fetch('time_entry')
+    assert_equal({'id' => 1}, result.fetch('issue'))
+    assert_equal 1.13, result.fetch('hours')
+    assert_includes result.fetch('custom_fields').pluck('name'), 'Work code'
+    role.update!(:time_entries_visibility => 'own')
+    assert_catalog_parity(%w[/projects/1/time_entries.json?subproject_id=!*])
+    assert_empty response.parsed_body.fetch('time_entries')
+    get '/time_entries/2.json'
+    assert_response :unauthorized
+    assert_equal 401, native_responses(['/time_entries/2.json']).first['status']
+  ensure
+    field&.destroy!
+    member&.destroy!
+    role&.destroy!
+    entry.update_columns(original) if original
+    issue.update_column(:is_private, private_before) unless private_before.nil?
+  end
+
   test 'native saved query indexes follow grants and pagination' do
     paths = %w[/queries.json /queries.xml /queries.xml?limit=2&page=2 /queries.json?offset=1&nometa=1
                /queries.json?type=IssueQuery /queries.xml?type=TimeEntryQuery]

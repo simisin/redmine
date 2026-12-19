@@ -26,6 +26,9 @@ The final architecture has a Python ASGI application as the public core. A priva
 - `/issues`
 - `/projects/{id-or-identifier}/issues`
 - `/issues/{id}`
+- `/time_entries`
+- `/projects/{id-or-identifier}/time_entries`
+- `/time_entries/{id}`
 
 Use a plugin-free Redmine SQLite database under the application account. Start with a disposable copy in a private directory. The application requires both `rest_api_enabled=1` and `login_required=0` as explicit rows in `settings` and a single anonymous principal. Preserve the database and its WAL sidecars as a consistent set when using WAL mode. A private local example using Python 3.11 or newer follows.
 
@@ -62,6 +65,12 @@ Issue filters include `status_id` (open, closed, `*` or numeric IDs), `tracker_i
 
 Issue counts and rows exclude private issues and honor anonymous role and tracker grants. The core evaluates up to 256 public projects with issue or time tracking enabled. It accepts the two tracker maps written by `Role#set_permission_trackers` and returns 503 for unsupported role settings. Custom fields must apply to the project and tracker and be visible to the viewer. Subtree estimates use visible issues. Logged hours use time entry visibility independently. Keep Rails for authenticated access and writes.
 
+Time entry lists and details require time tracking in an active or closed public project. The same anonymous role must grant `view_time_entries` and visibility of all entries. An own-only role grants no anonymous rows, even for details assigned to the shared anonymous account. Rails can allow that detail. Time entry custom fields follow project role grants. As in Redmine, the response can contain the ID of a private issue linked to a visible time entry. It includes no issue title or description.
+
+Use `/time_entries.json?project_id=1&activity_id=9` for work logged under an activity and its project overrides. Project scope, subprojects, pagination and metadata suppression work as on issue lists. Use `user_id` for the person who spent the time and `author_id` for the person who recorded it. These fields and `activity_id` accept numeric alternatives separated by `|` and exclusions prefixed with `!`. Use `issue_id=1` for one issue, `issue_id=~1` for its whole subtree, or `issue_id=!*` for entries without an issue.
+
+Filter by `spent_on`, `hours` and `comments` with the date, duration and text operators below. For example, `/projects/1/time_entries.xml?hours=%3E%3D1:30` returns entries of at least 90 minutes. Sort by up to three keys from `project`, `spent_on`, `created_on`, `activity` and `hours`. The default order is descending spent date, descending creation time and ascending ID. Returned hours are rounded to two decimal places. Keep time reports and writes on Rails.
+
 Use `/queries.json` or `/queries.xml` to list public saved issue queries by name. Set `type=TimeEntryQuery` to list saved time entry queries. The list includes global queries and queries from public projects where the anonymous viewer has access to the relevant module. Pagination and metadata suppression work as on issue lists.
 
 Pass `query_id` to an issue list to run a public saved issue query. A project query requires the matching project path or `project_id`. Global queries work in either scope. A saved query without a status filter includes closed issues. You can override the sort order and set pagination or includes. Combining `query_id` with ad hoc filters returns 400.
@@ -94,11 +103,11 @@ Issue lists accept `include=attachments,relations`. Issue details also accept `c
 
 A page can include up to 256 attachments and 2,048 relation entries. A detail request can read up to 256 issues in the subtree including the root, 32 descendant levels, 256 journals and 2,048 journal details. Linked repository projects, visible changesets, watchers and candidate statuses each have a limit of 256. Exceeding a limit returns 503 without a partial response.
 
-Issue responses use the bundled Redmine translations in `config/locales` for anonymous names, including journal and attachment authors. Keep this directory with the standalone reader. Unless `force_default_language_for_anonymous` is enabled, the reader tries the highest-weight `Accept-Language` tag and its base language before using `default_language` (English if unset). Issue responses include `Vary: Accept-Language` on both 200 and 304 responses. Restart the reader after updating the bundled translations.
+Issue and time entry responses use the bundled Redmine translations in `config/locales` for anonymous names, including journal and attachment authors. Keep this directory with the standalone reader. Unless `force_default_language_for_anonymous` is enabled, the reader tries the highest-weight `Accept-Language` tag and its base language before using `default_language` (English if unset). Issue and time entry responses include `Vary: Accept-Language` on both 200 and 304 responses. Restart the reader after updating the bundled translations.
 
 Python returns attachment metadata. Route downloads and thumbnails to Rails. Links use `REDMINE_PYTHON_CORE_PUBLIC_HOST` and the ASGI request scheme. Set `REDMINE_PYTHON_CORE_PUBLIC_SCHEME` to `https` when TLS terminates at the proxy. The override accepts `http` or `https`. Match `REDMINE_PYTHON_CORE_THUMBNAILS` to the serving application's capabilities. Use `none` (default) to omit thumbnail links, `images` for ImageMagick or `images_and_pdf` when Ghostscript also supports PDF and Illustrator thumbnails.
 
-The standalone app rejects credentials, cookies, writes and unsupported input. Issue and project lists and details, saved query lists, version lists and category lists accept query parameters. Unsupported filters and duplicate parameters return 400. A disabled or unspecified API policy returns 403. Required login returns 401 when the API is enabled. Unexpected plugin entries, plugin migration records, plugin settings or unavailable data prevent database reads. Keep the Rails application for authenticated, customized or plugin-backed installations. No automatic traffic switch occurs. The default front's route ledger still tracks Rails ownership.
+The standalone app rejects credentials, cookies, writes and unsupported input. Issue, time entry and project lists and details, saved query lists, version lists and category lists accept query parameters. Unsupported filters and duplicate parameters return 400. A disabled or unspecified API policy returns 403. Required login returns 401 when the API is enabled. Unexpected plugin entries, plugin migration records, plugin settings or unavailable data prevent database reads. Keep the Rails application for authenticated, customized or plugin-backed installations. No automatic traffic switch occurs. The default front's route ledger still tracks Rails ownership.
 
 Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI interface and real Uvicorn socket. With a disposable SQLite Rails test database, run `bundle exec rails test test/integration/api_test/python_core_test.rb` to compare response bytes, content types, cache policy and ETags against Redmine.
 
@@ -106,7 +115,7 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, compare standalone time entry details and lists against Rails. Check project access, issue visibility, time entry role settings, custom fields and pagination with disposable data. Keep default traffic on Rails through these comparisons.
+Next, support public saved time entry queries on the standalone time entry lists. Compare project scope, stored filters, grouping, sorting and permission changes against Rails with disposable data. Keep default traffic on Rails through these comparisons.
 
 Full data compatibility still requires representative database and attachment migration tests. Track unchanged Ruby extensions in [plugin compatibility](PLUGIN_COMPATIBILITY.md). The remaining work includes authenticated routes, writes, background operations, the remaining RedMica and UI features, Gantt and agile parity, Git host reconciliation after missed events, and compatible dependency updates.
 
