@@ -67,7 +67,7 @@ kill "$core_pid"
 wait "$core_pid"
 ```
 
-`/up`, `/up.html` and `/up.json` report the Python process state. Verify a catalog request separately to check database availability. The catalog reads policy and rows in the same read-only transaction and checks policy again on each conditional request. It includes shared inactive entries, visible enumeration custom fields, tracker field selections and linked default statuses. The current limits are 256 rows, 2,048 custom values, 4 KiB per text value and 1 MiB per encoded document.
+`/up`, `/up.html` and `/up.json` report the Python process state. Verify a catalog request separately to check database availability. The anonymous catalog reads policy and rows in the same read-only transaction and checks policy again on each conditional request. It includes shared inactive entries, visible enumeration custom fields, tracker field selections and linked default statuses. The current limits are 256 rows, 2,048 custom values, 4 KiB per text value and 1 MiB per encoded document.
 
 The project index defaults to active projects visible to the caller in tree order. Filter by numeric IDs with `id=1%7C5` or exclude IDs with `id=!1%7C5`. Use `is_public=0` for private projects or `is_public=1` for public projects. For example, `/projects.json?status=1%7C5&limit=10&page=2` returns the second page of active and closed projects. Use `status=5` for closed projects. Redmine treats `status=*` as a literal and returns an empty list. The default page size is 25 and the maximum is 100. An explicit `offset` takes precedence over `page`. Use `nometa=1` or the `X-Redmine-Nometa` header to omit pagination metadata. The `sort` parameter accepts up to three comma-separated fields with optional `:asc` or `:desc` suffixes. Supported fields are `name`, `status`, `short_description`, `homepage`, `identifier`, `is_public`, `created_on` and `updated_on`.
 
@@ -77,7 +77,7 @@ Public project memberships follow the built-in `view_members` read permission fo
 
 The role list returns up to 256 non-built-in roles in position order. Role details also accept built-in role IDs and expose the stored permission order, assignability and visibility settings. A detail supports up to 256 permissions in 16 KiB of stored data. Role routes and individual memberships accept no query parameters.
 
-User profiles require an active account visible to the anonymous user. A locked account can appear on a project membership list even though its profile returns 404. Check profile visibility independently on each request, including conditional reads. Use `include=memberships` for up to 256 visible public projects and 2,048 role assignments. The anonymous response omits groups, authentication sources and administrative fields. The user list and current profile require login.
+User profiles require an active account visible to the anonymous user. A locked account can appear on a project membership list even though its profile returns 404. Check profile visibility independently on each request, including conditional reads. Use `include=memberships` for up to 256 visible public projects and 2,048 role assignments. The anonymous response omits groups, authentication sources and administrative fields. The user list requires administrator access. The current profile requires login.
 
 Read public user custom fields from `Principal` values. If a preference is missing, use `default_users_hide_mail` without creating a row. With Gravatar enabled, Rails includes an avatar URL derived from the default address even when the address itself is hidden. Python constructs this URL locally. Set `REDMINE_PYTHON_CORE_AVATAR_SERVER` to match the Rails `avatar_server_url` if it differs from `https://www.gravatar.com`.
 
@@ -173,6 +173,15 @@ Keep credentials and response bodies out of logs. Responses use `private, no-sto
 The account route takes no query parameters. Profiles accept `include=memberships,groups,auth_source`. Memberships can include private and closed projects. Ordinary OAuth callers need `view_members` for memberships. Groups and authentication sources require administrator privileges, which also require the `admin` scope for OAuth.
 
 The standalone process serializes SQLite snapshots because closing a separate file descriptor during a header check can release process locks. Contention can return 503. WAL key tracking requires Python's SQLite module to expose `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` so the short-lived writer preserves the sidecars. Otherwise key requests return 503 before writing. Use rollback journaling on a disposable copy or use OAuth for read-only testing.
+
+### Authenticated catalogs and user list
+
+Both switches default to `off`. Enable each independently with `oauth` or `oauth+api-key` under the [account transport and credential rules](#authenticated-account-reads). These GET and HEAD routes accept JSON and XML suffixes. Responses to requests with credentials use `private, no-store` and omit API keys and cache validators.
+
+- `REDMINE_PYTHON_CORE_CATALOG_MODE` covers `/issue_statuses`, `/trackers` and the three `/enumerations/` lists above. They accept no query parameters. Rails allows API callers without an administrator scope. Shared inactive entries remain visible and project overrides stay out of the list. Hidden enumeration values stay hidden for administrators too. An unknown API key falls back to the current anonymous policy.
+- `REDMINE_PYTHON_CORE_USER_INDEX_MODE` covers `/users`. The caller must be an administrator and OAuth also requires the `admin` scope. The list includes each user's default mail address regardless of profile privacy, so keep this grant separate from self-service reads. Only visible user custom fields are returned. Use `include=auth_source` to add the authentication source.
+
+The user list defaults to active accounts ordered by login. Filter by `status` (1, 2, 3, pipe-separated combinations or `*`), `admin` (0 or 1), `group_id` or `name`. Name searches include secondary email addresses. Use `limit` (default 25, maximum 100), `offset`, `page` and `nometa` for pagination. Supply up to three comma-separated `sort` terms with optional `:asc` or `:desc`. Supported columns are `login`, `firstname`, `lastname`, `admin`, `status`, `created_on`, `updated_on`, `last_login_on` and `passwd_changed_on`. Keep saved queries and other filters on Rails. Python rejects unsupported parameters with HTTP 400.
 
 ### Authenticated project reads
 
@@ -273,7 +282,7 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, migrate authenticated catalog reads for issue statuses, trackers and enumerations. Compare OAuth scopes, shared and inactive entries, custom field visibility, administrator grants and key usage against Rails. Follow with administrative reads and write operations. Keep default traffic on Rails while verifying each route.
+Next, migrate administrator reads of custom field definitions. Compare possible values, roles, project and tracker associations and date defaults against Rails. Extend user queries and authenticated profiles before migrating write operations. Keep default traffic on Rails while verifying each route.
 
 Plan temporary disk usage and list disposable outputs before starting. After each merge, verify the public main commit, its tree and CI results. Measure the disposable outputs and record the free space after cleanup. Check the disposable worktree for local changes, unexpected files and active processes before removing it and its generated databases, sidecars and test logs. Keep shared runtimes, reusable test inputs and uncommitted work so cleanup cannot disrupt the next run.
 
