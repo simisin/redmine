@@ -18,7 +18,7 @@ from python_core_projects import (
     PROJECT_PATH, InvalidProjectQuery, ProjectNotFound, ProjectQuery, ProjectUnavailable, read_projects,
 )
 from python_core_resources import RESOURCE_PATH, read_resource
-from python_core_issues import ISSUE_PATH, read_issues, read_queries
+from python_core_issues import ISSUE_PATH, RELATION_PATH, read_issues, read_queries, read_relations
 from python_core_news import NEWS_PATH, read_news
 from python_core_queries import QUERY_PATH
 from python_core_time_entries import TIME_PATH, read_time_entries
@@ -91,6 +91,7 @@ class PythonCore:
         project = PROJECT_PATH.fullmatch(path)
         resource = RESOURCE_PATH.fullmatch(path)
         queries = QUERY_PATH.fullmatch(path)
+        relation = RELATION_PATH.fullmatch(path)
         time_entry = TIME_PATH.fullmatch(path)
         # Readers that build attachment URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (NEWS_PATH, read_news),
@@ -98,7 +99,7 @@ class PythonCore:
             linked = pattern.fullmatch(path)
             if linked:
                 break
-        dynamic = project or resource or queries or time_entry or linked
+        dynamic = project or resource or queries or time_entry or linked or relation
         raw = scope.get("raw_path", path.encode())
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
                 or raw != path.encode() and not (linked and reader is read_wiki and raw == encoded_wiki_path(linked))):
@@ -153,6 +154,9 @@ class PythonCore:
                     elif queries:
                         extension = queries[1]
                         body = await asyncio.to_thread(read_queries, self.database, extension, raw_query, nometa)
+                    elif relation:
+                        extension = relation["format"]
+                        body = await asyncio.to_thread(read_relations, self.database, relation, raw_query)
                     elif time_entry:
                         extension = time_entry["format"]
                         body = await asyncio.to_thread(

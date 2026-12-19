@@ -721,7 +721,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["lifespan.startup.complete", "lifespan.shutdown.complete"], sent)
 
     async def test_standalone_uvicorn_without_a_ruby_runtime(self):
-        self.db.executescript(ISSUE_INCLUDES)
+        self.db.executescript(ISSUE_INCLUDES + "UPDATE roles SET permissions=permissions || '- :manage_issue_relations\n' WHERE id=5;")
         socket = self.path.parent / "core.sock"
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "uvicorn", "--app-dir", str(Path(__file__).resolve().parents[1] / "tools"),
@@ -743,6 +743,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                              "/projects/cookbook/issue_categories.json", "/issue_categories/1.xml",
                              "/projects/1/wiki/index.xml", "/projects/cookbook/versions.json", "/versions/9.xml",
                              "/issues.json", "/issues/1.xml", "/projects/cookbook/issues.xml?status_id=*",
+                             "/issues/1/relations.json", "/relations/3.xml",
                              "/issues/1.xml?include=journals,relations,children,attachments",
                              "/issues/1.json?include=watchers,changesets,allowed_statuses",
                              "/queries.xml", "/queries.json?type=TimeEntryQuery", "/issues.json?query_id=4",
@@ -1305,6 +1306,79 @@ print(*args, sep='|')
             self.db.execute("UPDATE issues SET root_id=2,parent_id=NULL,lft=1,rgt=4,status_id=1 WHERE id=2")
             self.db.execute("UPDATE issues SET root_id=2,parent_id=2,lft=2,rgt=3 WHERE id=1")
         self.assertEqual([1], await status_ids())
+
+    async def test_relation_lists_and_details_share_direction_and_order_with_issues(self):
+        self.db.executescript(ISSUE_INCLUDES + """
+            UPDATE roles SET permissions=permissions || '- :manage_issue_relations\n' WHERE id=5;
+            UPDATE issues SET is_private=0 WHERE id=2;
+            INSERT INTO enabled_modules VALUES(5,6,'issue_tracking');
+            INSERT INTO issue_relations VALUES(4,4,1,'relates',NULL),(5,1,5,'precedes',-1);
+        """)
+        url = "/issues/1/relations"
+        result = (await self.client.get(url + ".json")).json()
+        entries = result["relations"]
+        self.assertEqual({"relations"}, set(result))
+        self.assertEqual([4, 1, 3, 5], [entry["id"] for entry in entries])
+        self.assertEqual({"id": 4, "issue_id": 4, "issue_to_id": 1, "relation_type": "relates", "delay": None},
+                         entries[0])
+        self.assertEqual(-1, entries[-1]["delay"])
+        included = (await self.client.get("/issues/1.json?include=relations")).json()["issue"]
+        self.assertEqual(entries, included["relations"])
+        self.assertEqual(entries[0], (await self.client.get("/relations/4.json")).json()["relation"])
+        xml = ElementTree.fromstring((await self.client.get(url + ".xml")).content)
+        self.assertEqual({"type": "array"}, xml.attrib)
+        self.assertEqual("4", xml.findtext("relation/issue_id"))
+        self.assertEqual("", xml.findtext("relation/delay"))
+        self.assertEqual("-1", xml[-1].findtext("delay"))
+        self.assertEqual(404, (await self.client.get("/relations/999.json")).status_code)
+        self.assertEqual(404, (await self.client.get("/issues/999/relations.xml")).status_code)
+        self.assertEqual(404, (await self.client.get("/relations/9223372036854775808.json")).status_code)
+        self.assertEqual(400, (await self.client.get(url + ".json?limit=1")).status_code)
+        self.assertEqual(405, (await self.client.delete("/relations/3.json")).status_code)
+        self.assertEqual(405, (await self.client.post(url + ".xml")).status_code)
+
+    async def test_relation_permissions_and_endpoints_are_rechecked_before_etag(self):
+        self.db.executescript(ISSUE_INCLUDES)
+        url = "/issues/1/relations.json"
+        self.assertEqual(401, (await self.client.get(url)).status_code)
+        self.assertEqual(401, (await self.client.get("/relations/1.xml")).status_code)
+        self.assertEqual(401, (await self.client.get("/relations/2.xml")).status_code)
+        detail = await self.client.get("/relations/3.json")
+        self.assertEqual(200, detail.status_code)
+        with self.db:
+            self.db.execute("UPDATE roles SET permissions=permissions || '- :manage_issue_relations\n' WHERE id=5")
+        listing = await self.client.get(url)
+        self.assertEqual([detail.json()["relation"]], listing.json()["relations"])
+        headers = {"If-None-Match": listing.headers["etag"]}
+        self.assertEqual(304, (await self.client.get(url, headers=headers)).status_code)
+        with self.db:
+            self.db.execute("UPDATE issues SET is_private=1 WHERE id=5")
+        self.assertEqual({"relations": []}, (await self.client.get(url, headers=headers)).json())
+        denied = await self.client.get("/relations/3.json", headers={"If-None-Match": detail.headers["etag"]})
+        self.assertEqual(401, denied.status_code)
+        self.assertNotIn("etag", denied.headers)
+        with self.db:
+            self.db.execute("UPDATE issues SET is_private=0 WHERE id=5")
+            self.db.execute("UPDATE projects SET status=5 WHERE id=1")
+        self.assertEqual(403, (await self.client.get(url, headers=headers)).status_code)
+        self.assertEqual(200, (await self.client.get("/relations/3.json")).status_code)
+        with self.db:
+            self.db.execute("DELETE FROM enabled_modules WHERE name='issue_tracking'")
+        self.assertEqual(401, (await self.client.get(url)).status_code)
+        self.assertEqual(401, (await self.client.get("/relations/3.json")).status_code)
+
+    async def test_relation_data_validation_does_not_return_a_partial_list(self):
+        self.db.executescript(ISSUE_INCLUDES + """
+            UPDATE roles SET permissions=permissions || '- :manage_issue_relations\n' WHERE id=5;
+            UPDATE issues SET is_private=0 WHERE id=2;
+        """)
+        for kind, delay in [("unknown", None), ("precedes", "invalid")]:
+            with self.db:
+                self.db.execute("UPDATE issue_relations SET relation_type=?, delay=? WHERE id=3", (kind, delay))
+            for path in ("/issues/1/relations.json", "/relations/3.xml", "/issues/1.xml?include=relations"):
+                response = await self.client.get(path)
+                self.assertEqual(503, response.status_code)
+                self.assertEqual(b"", response.content)
 
     async def test_issue_relation_visibility_and_journal_details_follow_live_policy(self):
         self.db.executescript(ISSUE_INCLUDES)
