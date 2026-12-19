@@ -11,12 +11,14 @@ from datetime import date
 
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, pagination
 from python_core_ranges import RANGE_FIELDS, range_condition, short_filter
+from python_core_text import JOURNAL_USERS, MATCH, TEXT_FIELDS, issue_text, text_expression, text_match
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
 QUERY_PATH = re.compile(r"/queries\.(json|xml)")
 CUSTOM_FIELD = re.compile(r"cf_([1-9][0-9]{0,17})")
 ID_FILTERS = {"status_id", "tracker_id", "priority_id", "author_id", "assigned_to_id"}
+CONDITIONS = TEXT_FIELDS | JOURNAL_USERS | RANGE_FIELDS.keys()
 
 
 @dataclass
@@ -58,7 +60,7 @@ def _scalar(raw: str) -> str:
         return _text(json.loads(raw), required=False)
     if re.fullmatch(r"'(?:[^']|'')*'", raw):
         return raw[1:-1].replace("''", "'")
-    if re.fullmatch(r"[\w+-][\w .,:/@+'()-]*", raw):
+    if re.fullmatch(r"[\w+-][\w .,:/@+'()%&-]*", raw):
         return raw
     raise ValueError("Unsupported saved filter scalar")
 
@@ -77,7 +79,7 @@ def _filters(value: str) -> tuple[dict[str, str], dict[str, tuple[str, list[str]
         is_custom = CUSTOM_FIELD.fullmatch(field) is not None
         if is_custom and sum(key.startswith("cf_") for key in conditions) >= 16:
             raise ValueError("Too many custom filters")
-        if not is_custom and field not in ID_FILTERS and field not in RANGE_FIELDS:
+        if not is_custom and field not in ID_FILTERS and field not in CONDITIONS:
             raise ValueError("Unsupported saved issue filter")
         line = next(lines, None)
         operator, values = None, None
@@ -92,7 +94,7 @@ def _filters(value: str) -> tuple[dict[str, str], dict[str, tuple[str, list[str]
                     values.append(scalar)
                     line = next(lines, None)
             elif line and operator is None:
-                match = re.fullmatch(r"""  :operator: (['"]?)([a-z=!*<>+-]{1,4})\1""", line)
+                match = re.fullmatch(r"""  :operator: (['"]?)([a-z=!*<>+~^$-]{1,4})\1""", line)
                 if not match:
                     raise ValueError("Unsupported saved filter operator")
                 operator = match[2]
@@ -101,7 +103,7 @@ def _filters(value: str) -> tuple[dict[str, str], dict[str, tuple[str, list[str]
                 raise ValueError("Incomplete saved filter")
         if not values:
             raise ValueError("Missing saved filter values")
-        if is_custom or field in RANGE_FIELDS:
+        if is_custom or field in CONDITIONS:
             conditions[field] = (operator, values)
         elif field == "status_id" and operator in {"o", "c", "*"}:
             result[field] = operator
@@ -176,10 +178,13 @@ GROUP_VALUE = """COALESCE((SELECT v.value FROM custom_values v WHERE v.customize
     AND v.customized_id=i.id AND v.custom_field_id=? ORDER BY v.id DESC LIMIT 1), '')"""
 
 
-def apply_conditions(db: sqlite3.Connection, conditions: dict, project_id: int | None,
+def apply_conditions(db: sqlite3.Connection, conditions: dict, project_id: int | None, roles: dict,
                      clauses: list, args: list) -> None:
     today = date.today()
     for name, expression in conditions.items():
+        if name in TEXT_FIELDS or name in JOURNAL_USERS:
+            clauses.append(issue_text(name, expression, roles, args))
+            continue
         if name in RANGE_FIELDS:
             kind = RANGE_FIELDS[name]
             operator, values = short_filter(kind, expression) if isinstance(expression, str) else expression
@@ -187,11 +192,19 @@ def apply_conditions(db: sqlite3.Connection, conditions: dict, project_id: int |
             continue
         field = _field(db, name, project_id)
         kind = field["field_format"]
-        if field["is_filter"] != 1 or kind not in ("list", "string", "bool", "int", "float", "date"):
+        if field["is_filter"] != 1 or kind not in ("list", "string", "text", "bool", "int", "float", "date"):
             raise ValueError("Unsupported custom field filter")
-        operator, values = short_filter(kind, expression) if isinstance(expression, str) else expression
+        if isinstance(expression, str):
+            expression = text_expression(expression, kind) if kind in ("string", "text") else short_filter(kind, expression)
+        operator, values = expression
+        if not 1 <= len(values) <= 100:
+            raise ValueError("Invalid custom field value count")
         args.append(field["id"])
-        if kind in ("int", "float", "date") or operator in ("*", "!*"):
+        if kind in ("string", "text") and operator in MATCH:
+            condition = text_match("v.value", operator, values, args)
+            if operator == "!~":
+                condition += " OR v.value IS NULL"
+        elif kind in ("int", "float", "date") or operator in ("*", "!*"):
             condition = range_condition(kind, "v.value", operator, values, args, today, custom=True)
         elif operator in ("=", "!") and all(values):
             condition = "v.value IN (" + ",".join("?" for _ in values) + ")"
