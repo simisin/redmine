@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired, read_catalog
 from python_core_attachment_detail import ATTACHMENT_PATH, read_attachment
@@ -25,6 +26,7 @@ from python_core_memberships import MEMBERSHIP_PATH, ROLE_PATH, read_memberships
 from python_core_news import NEWS_PATH, read_news
 from python_core_queries import QUERY_PATH
 from python_core_time_entries import TIME_PATH, read_time_entries
+from python_core_users import DEFAULT_AVATAR_SERVER, USER_PATH, read_user
 from python_core_wiki import WIKI_PATH, WikiRedirect, encoded_wiki_path, read_wiki
 
 CATALOG = {
@@ -44,7 +46,8 @@ class PythonCore:
     """Serve native reads without a Rails application, private approvals or proxy requests."""
 
     def __init__(self, database: Path, public_host: str, *, thumbnails: str = "none",
-                 public_scheme: str | None = None, files: Path | None = None):
+                 public_scheme: str | None = None, files: Path | None = None,
+                 avatar_server: str = DEFAULT_AVATAR_SERVER):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -62,6 +65,12 @@ class PythonCore:
         if files is not None and (not files.is_absolute() or ".." in files.parts or files == files.parent):
             raise ValueError("An absolute attachment directory is required")
         self.attachment_reader = partial(read_attachment, files=files)
+        origin = urlsplit(avatar_server)
+        if origin.scheme not in ("http", "https") or not origin.hostname or origin.port == 0 or any(
+            c.isspace() or not c.isprintable() or c in "?#@\\" for c in avatar_server
+        ):
+            raise ValueError("Invalid avatar server URL")
+        self.avatar_server = avatar_server
         self.readers = asyncio.Semaphore(8)
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
@@ -100,6 +109,7 @@ class PythonCore:
         relation = RELATION_PATH.fullmatch(path)
         membership = MEMBERSHIP_PATH.fullmatch(path)
         role = ROLE_PATH.fullmatch(path)
+        user = USER_PATH.fullmatch(path)
         time_entry = TIME_PATH.fullmatch(path)
         # Readers that build attachment URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (NEWS_PATH, read_news),
@@ -108,7 +118,7 @@ class PythonCore:
             linked = pattern.fullmatch(path)
             if linked:
                 break
-        dynamic = project or resource or queries or time_entry or linked or relation or membership or role
+        dynamic = project or resource or queries or time_entry or linked or relation or membership or role or user
         raw = scope.get("raw_path", path.encode())
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
                 or raw != path.encode() and not (linked and reader is read_wiki and raw == encoded_wiki_path(linked))):
@@ -163,6 +173,9 @@ class PythonCore:
                     elif queries:
                         extension = queries[1]
                         body = await asyncio.to_thread(read_queries, self.database, extension, raw_query, nometa)
+                    elif user:
+                        extension = user["format"]
+                        body = await asyncio.to_thread(read_user, self.database, user, raw_query, self.avatar_server)
                     elif relation or role:
                         route, handler = (relation, read_relations) if relation else (role, read_roles)
                         extension = route["format"]
@@ -228,4 +241,5 @@ def create_app() -> PythonCore:
         public_host=os.environ["REDMINE_PYTHON_CORE_PUBLIC_HOST"],
         public_scheme=os.environ.get("REDMINE_PYTHON_CORE_PUBLIC_SCHEME"),
         thumbnails=os.environ.get("REDMINE_PYTHON_CORE_THUMBNAILS", "none"),
+        avatar_server=os.environ.get("REDMINE_PYTHON_CORE_AVATAR_SERVER", DEFAULT_AVATAR_SERVER),
     )

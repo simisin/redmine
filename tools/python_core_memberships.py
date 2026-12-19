@@ -34,7 +34,9 @@ def _identifier(value: str) -> int:
     return identifier
 
 
-def _member_roles(db: sqlite3.Connection, items: dict[int, dict]) -> None:
+def add_member_roles(db: sqlite3.Connection, items: dict[int, dict]) -> None:
+    if not items:
+        return
     marks = ",".join("?" for _ in items)
     # Rails iterates member_roles, preserving distinct grants of the same role.
     rows = db.execute(f"""
@@ -84,7 +86,7 @@ def _members(db: sqlite3.Connection, project: dict, identifier: int | None,
         else:
             principal = {"id": _id(row["id"]), "name": principal_label(settings, language, kind)}
         items[mid] = {"id": mid, "project": project, PRINCIPALS[kind]: principal, "roles": []}
-    _member_roles(db, items)
+    add_member_roles(db, items)
     return list(items.values())
 
 

@@ -309,10 +309,12 @@ def add_custom_fields(db: sqlite3.Connection, model: str, items: dict, roles_by_
             and (_boolean(field["visible"]) or role_ids & field_roles[field["id"]])
         }
     values = defaultdict(list)
+    # User custom fields are stored against the Principal base class.
+    owner_type = "Principal" if model == "User" else model
     rows = db.execute(
         "SELECT customized_id, custom_field_id, value FROM custom_values "
         f"WHERE customized_type=? AND customized_id IN ({marks}) ORDER BY id LIMIT ?",
-        (model, *items, MAX_VALUES + 1),
+        (owner_type, *items, MAX_VALUES + 1),
     ).fetchall()
     for index, (item_id, field_id, value) in enumerate(rows):
         if index >= MAX_VALUES:

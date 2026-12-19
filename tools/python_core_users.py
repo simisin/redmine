@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Public Redmine user profiles from one read-only SQLite snapshot."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import sqlite3
+from pathlib import Path
+from urllib.parse import quote_plus
+
+from python_catalog import MAX_ROWS, LoginRequired, _boolean, _identity, document, public_snapshot
+from python_core_memberships import add_member_roles
+from python_core_projects import InvalidProjectQuery, ProjectNotFound, add_custom_fields, query_parameters, timestamp
+from python_tracker_xml_route import _text
+from python_trackers_route import _id
+
+USER_PATH = re.compile(r"/users(?:/(?P<id>current|[0-9]{1,19}))?\.(?P<format>json|xml)")
+DEFAULT_AVATAR_SERVER = "https://www.gravatar.com"
+
+
+def _all_users_visible(db: sqlite3.Connection) -> bool:
+    # Principal.visible uses the anonymous user's own memberships, not the
+    # project-specific permissions of the built-in anonymous group.
+    direct = db.execute("""
+        SELECT count(*), max(r.users_visibility='all')
+        FROM users u JOIN members m ON m.user_id=u.id
+        JOIN projects p ON p.id=m.project_id AND p.status<>9
+        LEFT JOIN member_roles mr ON mr.member_id=m.id
+        LEFT JOIN roles r ON r.id=mr.role_id
+        WHERE u.type='AnonymousUser'
+    """).fetchone()
+    if direct[0]:
+        return direct[1] == 1
+    roles = db.execute("SELECT users_visibility FROM roles WHERE builtin=2 LIMIT 2").fetchall()
+    if len(roles) != 1 or roles[0][0] not in ("all", "members_of_visible_projects"):
+        raise ValueError("Invalid anonymous user visibility")
+    return roles[0][0] == "all"
+
+
+def _memberships(db: sqlite3.Connection, user_id: int) -> list[dict]:
+    rows = db.execute("""
+        SELECT m.id AS membership_id, p.id, p.name FROM members m JOIN projects p ON p.id=m.project_id
+        WHERE m.user_id=? AND p.is_public=1 AND p.status IN (1,5)
+        ORDER BY m.id LIMIT ?
+    """, (user_id, MAX_ROWS + 1)).fetchall()
+    if len(rows) > MAX_ROWS:
+        raise ValueError("Too many visible memberships")
+    items = {}
+    for row in rows:
+        mid = _id(row["membership_id"])
+        items[mid] = {"id": mid, "project": _identity(row), "roles": []}
+    add_member_roles(db, items)
+    return list(items.values())
+
+
+def _mail_policy(db: sqlite3.Connection, user_id: int) -> tuple[bool, str | None]:
+    rows = db.execute("""
+        SELECT name, value FROM settings
+        WHERE name IN ('default_users_hide_mail','gravatar_enabled','gravatar_default') LIMIT 4
+    """).fetchall()
+    settings = dict(rows)
+    if len(rows) != len(settings) or settings.get("default_users_hide_mail", "1") not in ("0", "1") or (
+        settings.get("gravatar_enabled", "0") not in ("0", "1")
+    ):
+        raise ValueError("Invalid user profile settings")
+    prefs = db.execute("SELECT hide_mail FROM user_preferences WHERE user_id=? LIMIT 2", (user_id,)).fetchall()
+    if len(prefs) > 1:
+        raise ValueError("Ambiguous user preferences")
+    hidden = _boolean(prefs[0][0]) if prefs else settings.get("default_users_hide_mail", "1") == "1"
+    avatar = None
+    if settings.get("gravatar_enabled") == "1":
+        avatar = _text(settings.get("gravatar_default", "identicon"))
+        if avatar is None:
+            raise ValueError("Missing default avatar")
+    return hidden, avatar
+
+
+def read_user(path: Path, route: re.Match[str], query: bytes, avatar_server: str) -> bytes:
+    params = query_parameters(query, {"include"})
+    includes = {value.strip() for value in params.get("include", "").split(",") if value.strip()}
+    if includes - {"memberships", "groups", "auth_source"}:
+        raise InvalidProjectQuery
+    with public_snapshot(path) as db:
+        if route["id"] in (None, "current"):
+            raise LoginRequired
+        uid = int(route["id"])
+        if not 0 < uid <= 2**63 - 1:
+            raise ProjectNotFound
+        if not _all_users_visible(db) and not db.execute("""
+            SELECT 1 FROM members m JOIN projects p ON p.id=m.project_id
+            WHERE m.user_id=? AND p.is_public=1 AND p.status IN (1,5) LIMIT 1
+        """, (uid,)).fetchone():
+            raise ProjectNotFound
+        row = db.execute("""
+            SELECT id, login, firstname, lastname, created_on, updated_on, last_login_on, passwd_changed_on
+            FROM users WHERE id=? AND type='User' AND status=1
+        """, (uid,)).fetchone()
+        if row is None:
+            raise ProjectNotFound
+        item = {"id": uid, "login": _text(row["login"]), "firstname": _text(row["firstname"]),
+                "lastname": _text(row["lastname"])}
+        hidden, avatar = _mail_policy(db, uid)
+        address = None
+        if not hidden or avatar is not None:
+            addresses = db.execute(
+                "SELECT address FROM email_addresses WHERE user_id=? AND is_default=1 LIMIT 2", (uid,),
+            ).fetchall()
+            if len(addresses) > 1:
+                raise ValueError("Ambiguous default email address")
+            address = _text(addresses[0][0]) if addresses else None
+        if not hidden:
+            item["mail"] = address
+        for key in ("created_on", "updated_on", "last_login_on", "passwd_changed_on"):
+            item[key] = timestamp(row[key] or None)
+        if avatar is not None and address is not None:
+            digest = hashlib.sha256(address.encode("utf-8")).hexdigest()
+            item["avatar_url"] = f"{avatar_server}/avatar/{digest}?default={quote_plus(avatar)}"
+        add_custom_fields(db, "User", {uid: item}, {uid: []})
+        # Groups and authentication sources are restricted to administrators.
+        if "memberships" in includes:
+            item["memberships"] = _memberships(db, uid)
+        return document("user", item, route["format"])

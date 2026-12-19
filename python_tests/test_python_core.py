@@ -175,6 +175,24 @@ INSERT INTO member_roles VALUES(1,8,3,1),(1,9,2,NULL),(2,8,1,NULL),(1,8,4,5),(3,
 """
 
 
+USER_PROFILES = """
+ALTER TABLE users ADD COLUMN created_on TEXT DEFAULT '2020-01-02 03:04:05.123';
+ALTER TABLE users ADD COLUMN updated_on TEXT;
+ALTER TABLE users ADD COLUMN last_login_on TEXT;
+ALTER TABLE users ADD COLUMN passwd_changed_on TEXT;
+UPDATE users SET status=1 WHERE id=21;
+INSERT INTO users(id,type,status,admin,firstname,lastname,login) VALUES(23,'User',1,1,'Other','User','other');
+INSERT INTO members VALUES(8,23,2);
+CREATE TABLE user_preferences(user_id INTEGER,hide_mail INTEGER);
+CREATE TABLE email_addresses(user_id INTEGER,is_default INTEGER,address TEXT);
+INSERT INTO email_addresses VALUES(21,0,'other@example.test'),(21,1,'Test@example.test');
+INSERT INTO custom_fields(id,position,type,name,visible,multiple) VALUES
+    (41,1,'UserCustomField','Skills',1,1),(42,2,'UserCustomField','Private',0,0);
+INSERT INTO custom_values VALUES(81,'Principal',21,41,'A'),(82,'Principal',21,41,'B'),
+    (83,'Principal',21,42,'hidden item'),(84,'User',21,41,'unrelated');
+"""
+
+
 DOCUMENTS = """
 CREATE TABLE documents(id INTEGER PRIMARY KEY,project_id INTEGER,category_id INTEGER,
     title TEXT,description TEXT,created_on TEXT);
@@ -848,7 +866,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_standalone_uvicorn_without_a_ruby_runtime(self):
         files = self._attachment_storage()
-        self.db.executescript(MEMBERSHIPS + """
+        self.db.executescript(MEMBERSHIPS + USER_PROFILES + """
             DELETE FROM members WHERE user_id=13;
             UPDATE roles SET permissions=permissions || '- :manage_issue_relations\n' WHERE id=5;
         """)
@@ -877,6 +895,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                              "/issues/1/relations.json", "/relations/3.xml",
                              "/attachments/1.json", "/attachments/2.xml",
                              "/projects/cookbook/memberships.xml", "/memberships/2.json", "/roles/5.xml", "/roles.json",
+                             "/users/21.json?include=memberships", "/users/21.xml",
                              "/issues/1.xml?include=journals,relations,children,attachments",
                              "/issues/1.json?include=watchers,changesets,allowed_statuses",
                              "/queries.xml", "/queries.json?type=TimeEntryQuery", "/issues.json?query_id=4",
@@ -1030,6 +1049,66 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(anonymous_name({"default_language": language}, b""), language)
             for kind in ("GroupAnonymous", "GroupNonMember"):
                 self.assertTrue(principal_label({"default_language": language}, b"", kind), language)
+
+    async def test_user_profiles_and_public_memberships(self):
+        self.db.executescript(MEMBERSHIPS + USER_PROFILES)
+        profile = (await self.client.get("/users/21.json?include=groups,auth_source")).json()["user"]
+        self.assertEqual({
+            "id": 21, "login": "test", "firstname": "Test", "lastname": "User",
+            "created_on": "2020-01-02T03:04:05Z", "updated_on": None, "last_login_on": None,
+            "passwd_changed_on": None,
+            "custom_fields": [{"id": 41, "name": "Skills", "multiple": True, "value": ["A", "B"]}],
+        }, profile)
+        path = "/users/21.{}?include=memberships"
+        memberships = (await self.client.get(path.format("json"))).json()["user"]["memberships"]
+        self.assertEqual([1, 6], [m["id"] for m in memberships])
+        self.assertEqual({"id": 4, "name": "Closed"}, memberships[1]["project"])
+        self.assertEqual([9, 8, 8], [r["id"] for r in memberships[0]["roles"]])
+        xml = ElementTree.fromstring((await self.client.get(path.format("xml"))).content)
+        roles = xml.findall("memberships/membership/roles/role")
+        self.assertEqual([None, "true", "true"], [r.get("inherited") for r in roles])
+        self.assertEqual(0, self.db.execute("SELECT count(*) FROM user_preferences").fetchone()[0])
+
+    async def test_profile_policy_changes_precede_etag_revalidation(self):
+        self.db.executescript(MEMBERSHIPS + USER_PROFILES)
+        path = "/users/23.json"
+        original = await self.client.get(path)
+        self.assertNotIn("admin", original.json()["user"])
+        headers = {"If-None-Match": original.headers["etag"]}
+        self.assertEqual(304, (await self.client.get(path, headers=headers)).status_code)
+        self.db.executescript("UPDATE roles SET users_visibility='members_of_visible_projects' WHERE builtin=2;")
+        self.assertEqual(200, (await self.client.get("/users/21.json")).status_code)
+        self.db.executescript("UPDATE users SET status=3 WHERE id=21;")
+        for target, status in [
+            (path, 404), ("/users/21.xml", 404), ("/users/22.json", 404), ("/users/6.json", 404),
+            ("/users/999.json", 404), ("/users.json", 401), ("/users/current.xml", 401),
+            ("/users/21.json?include=unknown", 400), ("/users/9223372036854775808.xml", 404),
+        ]:
+            denied = await self.client.get(target, headers=headers)
+            self.assertEqual(status, denied.status_code, target)
+            self.assertNotIn("etag", denied.headers)
+
+    async def test_profile_default_address_preferences_and_avatars(self):
+        self.db.executescript(MEMBERSHIPS + USER_PROFILES + """
+            INSERT INTO settings VALUES('default_users_hide_mail','0'),('gravatar_enabled','1'),
+                ('gravatar_default','a + b');
+        """)
+        path = "/users/21.json"
+        avatar = "https://avatars.example.test/path"
+        app = PythonCore(self.path, "redmine.example", avatar_server=avatar)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://redmine.example") as client:
+            public = await client.get(path)
+            self.assertEqual("Test@example.test", public.json()["user"]["mail"])
+            self.db.executescript("INSERT INTO user_preferences VALUES(21,1);")
+            hidden = await client.get(path, headers={"If-None-Match": public.headers["etag"]})
+            digest = hashlib.sha256(b"Test@example.test").hexdigest()
+            self.assertEqual(f"{avatar}/avatar/{digest}?default=a+%2B+b", hidden.json()["user"]["avatar_url"])
+            self.assertNotIn("mail", hidden.json()["user"])
+            self.db.executescript("UPDATE email_addresses SET is_default=1;")
+            self.assertEqual(503, (await client.get(path)).status_code)
+        for invalid in ("file:///tmp", "https://", "https://host:99999", "https://user@host", "https://host?x"):
+            with self.assertRaises(ValueError):
+                PythonCore(self.path, "redmine.example", avatar_server=invalid)
 
     async def test_membership_pages_and_inherited_grants(self):
         self.db.executescript(MEMBERSHIPS)
