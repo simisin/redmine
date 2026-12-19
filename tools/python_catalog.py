@@ -286,7 +286,7 @@ COLLECTION_ITEMS = {
     **ITEM_NAMES, "projects": "project", "issue_categories": "issue_category", "wiki_pages": "wiki_page",
     "versions": "version", "issues": "issue", "queries": "query", "time_entries": "time_entry",
     "news": "news", "documents": "document", "files": "file", "relations": "relation",
-    "memberships": "membership", "roles": "role", "groups": "group", "results": "result",
+    "memberships": "membership", "roles": "role", "groups": "group", "users": "user", "results": "result",
 }
 
 
@@ -392,15 +392,14 @@ def account_snapshot(path: Path, *, record_token_use: bool):
     return _snapshot(path, anonymous=False, record_token_use=record_token_use)
 
 
-def read_catalog(path: Path, root: str, format_name: str) -> bytes:
-    """Return a complete document only after checking the policy in the same read transaction."""
+def catalog_document(db: sqlite3.Connection, root: str, format_name: str) -> bytes:
+    """Render a shared catalog in the caller's authorized transaction."""
     if root not in ITEM_NAMES or format_name not in ("json", "xml"):
         raise ValueError("Unknown catalog")
-    with public_snapshot(path) as db:
-        if root == "issue_statuses":
-            items = _statuses(db)
-        elif root == "trackers":
-            items = _trackers(db)
-        else:
-            items = _enumerations(db, ENUMERATIONS[root])
+    if root == "issue_statuses":
+        items = _statuses(db)
+    elif root == "trackers":
+        items = _trackers(db)
+    else:
+        items = _enumerations(db, ENUMERATIONS[root])
     return document(root, items, format_name)

@@ -921,6 +921,92 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         app = PythonCore(self.path, "redmine.example", account_mode=mode, **options)
         return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=f"{scheme}://redmine.example")
 
+    async def test_authenticated_catalog_policy_and_visibility(self):
+        oauth, key = self._account_credentials()
+        for name in ("catalog_mode", "user_index_mode"):
+            with self.assertRaises(ValueError):
+                PythonCore(self.path, "redmine.example", **{name: "enabled"})
+        async with self._account_client() as client:
+            public = {path: (await client.get(path)).content for path in CATALOG}
+            for path in ("/trackers.xml", "/users.json"):
+                self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+        async with self._account_client(catalog_mode="oauth") as client:
+            self.assertEqual(403, (await client.get("/users.json", headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get("/trackers.xml", headers=key)).status_code)
+        async with self._account_client(catalog_mode="oauth+api-key") as client:
+            self.db.executescript("UPDATE settings SET value='1' WHERE name='login_required';")
+            for path in CATALOG:
+                self.assertEqual(401, (await client.get(path)).status_code)
+                for headers in (oauth, key):
+                    response = await client.get(path, headers={**headers, "If-None-Match": "*"})
+                    self.assertEqual(200, response.status_code, path)
+                    self.assertEqual(public[path], response.content)
+                    self.assertEqual("private, no-store", response.headers["cache-control"])
+                    self.assertNotIn("etag", response.headers)
+                    self.assertNotIn(b"Hidden value", response.content)
+                    self.assertNotIn(b"Project override", response.content)
+            self.assertIsNotNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            self.assertEqual(400, (await client.get("/trackers.json?limit=2", headers=key)).status_code)
+            self.db.executescript("UPDATE tokens SET updated_on=NULL;")
+            with patch("python_catalog.MAX_BODY", 1):
+                self.assertEqual(503, (await client.get("/trackers.json", headers=key)).status_code)
+            self.assertIsNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            self.db.executescript("DELETE FROM tokens; DELETE FROM oauth_access_tokens;")
+            for headers in (key, oauth):
+                self.assertEqual(401, (await client.get("/trackers.json", headers=headers)).status_code)
+            self.db.executescript("UPDATE settings SET value='0' WHERE name='login_required';")
+            self.assertEqual(public["/trackers.json"], (await client.get("/trackers.json", headers=key)).content)
+            self.assertEqual(401, (await client.get("/trackers.json", headers=oauth)).status_code)
+
+    async def test_authenticated_user_index_requires_administrator_and_scope(self):
+        oauth, key = self._account_credentials()
+        self.db.executescript("""
+            CREATE TABLE groups_users(group_id INTEGER,user_id INTEGER);
+            INSERT INTO groups_users VALUES(22,21);
+            UPDATE users SET auth_source_id=1, twofa_scheme='totp' WHERE id=21;
+            INSERT INTO users(id,type,status,admin,login) VALUES(24,'User',3,0,'locked');
+            INSERT INTO user_preferences(user_id,hide_mail) VALUES(21,1);
+        """)
+        async with self._account_client(mode="off", user_index_mode="oauth+api-key") as client:
+            self.assertEqual(403, (await client.get("/users/current.json", headers=key)).status_code)
+            self.assertEqual(403, (await client.get("/trackers.json", headers=oauth)).status_code)
+            self.assertEqual(401, (await client.get("/users.json")).status_code)
+            self.assertEqual(403, (await client.get("/users.xml", headers=key)).status_code)
+            self.assertIsNotNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='admin';")
+            self.assertEqual(403, (await client.get("/users.json", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET resource_owner_id=23,scopes='view_issues';")
+            self.assertEqual(403, (await client.get("/users.json", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='admin'; UPDATE tokens SET user_id=23;")
+            for headers in (oauth, key):
+                response = await client.get("/users.json?include=auth_source", headers=headers)
+                self.assertEqual(200, response.status_code)
+                self.assertEqual("private, no-store", response.headers["cache-control"])
+                self.assertNotIn("etag", response.headers)
+                data = response.json()
+                self.assertEqual(2, data["total_count"])
+                self.assertEqual([23, 21], [user["id"] for user in data["users"]])
+                user = data["users"][1]
+                self.assertFalse(user["admin"])
+                self.assertEqual("Test@example.test", user["mail"])
+                self.assertEqual("totp", user["twofa_scheme"])
+                self.assertEqual({"id": 1, "name": "Directory"}, user["auth_source"])
+                self.assertEqual(["A", "B"], user["custom_fields"][0]["value"])
+                self.assertNotIn(b"hidden item", response.content)
+                self.assertNotIn(b"api_key", response.content)
+                for query in ("name=other%40example.test", "group_id=22", "admin=0", "sort=login:desc&limit=1"):
+                    result = await client.get("/users.xml?" + query, headers=headers)
+                    self.assertEqual(["21"], [node.text for node in ElementTree.fromstring(result.content).findall("user/id")])
+                result = await client.get("/users.json?status=1%7C3&limit=1&page=1&nometa=1", headers=headers)
+                self.assertEqual({"users"}, result.json().keys())
+                self.assertEqual(24, result.json()["users"][0]["id"])
+            for query in ("status=4", "status=1&status=3", "group_id=-1", "sort=password", "include=groups",
+                          "query_id=2", "admin=true", "name=%00"):
+                self.assertEqual(400, (await client.get("/users.json?" + query, headers=key)).status_code, query)
+            self.db.executescript("UPDATE users SET status=3 WHERE id=23;")
+            for headers in (key, oauth):
+                self.assertEqual(401, (await client.get("/users.xml", headers=headers)).status_code)
+
     def _add_project_content(self):
         self.db.executescript(DOCUMENTS + NEWS + WIKI_CONTENT + """
             UPDATE settings SET value='1' WHERE name='login_required';
@@ -1787,6 +1873,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                  "REDMINE_PYTHON_CORE_FILE_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_ATTACHMENT_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_SEARCH_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_CATALOG_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_USER_INDEX_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_FILES": str(files),
                  "REDMINE_PYTHON_CORE_PUBLIC_HOST": "redmine.example"},
         )
@@ -1821,6 +1909,14 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 with self.db:
                     self.db.execute("UPDATE settings SET value='1' WHERE name='login_required'")
                 self.assertEqual(401, (await client.get("/trackers.json")).status_code)
+                for path in CATALOG:
+                    self.assertEqual(200, (await client.get(path, headers=oauth)).status_code, path)
+                    self.assertEqual(200, (await client.head(path, headers=key)).status_code, path)
+                self.assertEqual(403, (await client.get("/users.json", headers=oauth)).status_code)
+                self.db.executescript("UPDATE tokens SET user_id=23;")
+                self.assertEqual(200, (await client.get("/users.xml?status=*", headers=key)).status_code)
+                self.assertEqual(200, (await client.head("/users.json", headers=key)).status_code)
+                self.db.executescript("UPDATE tokens SET user_id=21;")
                 self.assertEqual(401, (await client.get("/projects.json")).status_code)
                 self.assertEqual(200, (await client.get("/users/current.xml", headers=oauth)).status_code)
                 self.assertEqual(200, (await client.head("/my/account.json", headers=key)).status_code)

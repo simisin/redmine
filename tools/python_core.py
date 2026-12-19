@@ -14,14 +14,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired, read_catalog
+from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired, catalog_document
 from python_core_account import ACCOUNT_PATH, read_account
 from python_core_auth import AUTH_MODES, InvalidCredential
 from python_core_attachment_detail import ATTACHMENT_PATH, read_attachment
 from python_core_documents import DOCUMENT_PATH, read_documents
 from python_core_groups import GROUP_PATH, read_groups
 from python_core_projects import (
-    PROJECT_PATH, InvalidProjectQuery, ProjectNotFound, ProjectQuery, ProjectUnavailable, read_projects,
+    PROJECT_PATH, InvalidProjectQuery, ProjectNotFound, ProjectQuery, ProjectUnavailable, read_projects, resource_snapshot,
 )
 from python_core_resources import RESOURCE_PATH, read_resource
 from python_core_issues import ISSUE_PATH, RELATION_PATH, read_issues, read_queries, read_relations
@@ -30,7 +30,7 @@ from python_core_news import NEWS_PATH, read_news
 from python_core_queries import QUERY_PATH
 from python_core_search import SEARCH_PATH, read_search
 from python_core_time_entries import TIME_PATH, read_time_entries
-from python_core_users import DEFAULT_AVATAR_SERVER, USER_PATH, read_user
+from python_core_users import DEFAULT_AVATAR_SERVER, USER_PATH, read_user, read_user_index
 from python_core_wiki import WIKI_PATH, WikiRedirect, encoded_wiki_path, read_wiki
 
 CATALOG = {
@@ -46,6 +46,11 @@ CREDENTIAL_HEADERS = {
 }
 
 
+def read_catalog(path: Path, root: str, extension: str, credential: tuple[bytes, bytes] | None) -> bytes:
+    with resource_snapshot(path, credential) as (db, _):
+        return catalog_document(db, root, extension)
+
+
 class PythonCore:
     """Serve native reads without a Rails application, private approvals or proxy requests."""
 
@@ -57,7 +62,8 @@ class PythonCore:
                  membership_mode: str = "off", role_mode: str = "off", group_mode: str = "off",
                  relation_mode: str = "off", category_mode: str = "off", version_mode: str = "off",
                  wiki_mode: str = "off", news_mode: str = "off", document_mode: str = "off",
-                 file_mode: str = "off", attachment_mode: str = "off", search_mode: str = "off"):
+                 file_mode: str = "off", attachment_mode: str = "off", search_mode: str = "off",
+                 catalog_mode: str = "off", user_index_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -71,7 +77,8 @@ class PythonCore:
         self.public_scheme = public_scheme
         modes = (account_mode, project_mode, issue_mode, time_entry_mode, query_mode,
                  membership_mode, role_mode, group_mode, relation_mode, category_mode, version_mode,
-                 wiki_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode)
+                 wiki_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
+                 catalog_mode, user_index_mode)
         if any(mode not in AUTH_MODES for mode in modes):
             raise ValueError("Invalid authentication mode")
         self.account_mode = account_mode
@@ -91,6 +98,8 @@ class PythonCore:
         self.file_mode = file_mode
         self.attachment_mode = attachment_mode
         self.search_mode = search_mode
+        self.catalog_mode = catalog_mode
+        self.user_index_mode = user_index_mode
         if thumbnails not in ("none", "images", "images_and_pdf"):
             raise ValueError("Invalid attachment thumbnail mode")
         self.thumbnails = thumbnails
@@ -227,6 +236,10 @@ class PythonCore:
                     mode = self.group_mode
                 elif account or user and user["id"]:
                     mode = self.account_mode
+                elif user:
+                    mode = self.user_index_mode
+                elif path in CATALOG:
+                    mode = self.catalog_mode
                 supported = {b"authorization"}
                 if mode == "oauth+api-key":
                     supported.add(b"x-redmine-api-key")
@@ -246,6 +259,11 @@ class PythonCore:
                         query = ProjectQuery.parse(project, raw_query, nometa)
                         extension = query.format_name
                         body = await asyncio.to_thread(read_projects, self.database, query, credential)
+                    elif user and not user["id"] and credentials:
+                        extension = user["format"]
+                        body = await asyncio.to_thread(
+                            read_user_index, self.database, extension, raw_query, nometa, self.avatar_server, credential,
+                        )
                     elif account or (user and credentials):
                         route = account or user
                         extension = route["format"]
@@ -291,7 +309,7 @@ class PythonCore:
                         body = await asyncio.to_thread(read_resource, self.database, resource, raw_query, nometa, credential)
                     else:
                         root, extension = CATALOG[path]
-                        body = await asyncio.to_thread(read_catalog, self.database, root, extension)
+                        body = await asyncio.to_thread(read_catalog, self.database, root, extension, credential)
             except InvalidProjectQuery:
                 return await respond(400)
             except ProjectNotFound:
@@ -359,4 +377,6 @@ def create_app() -> PythonCore:
         file_mode=os.environ.get("REDMINE_PYTHON_CORE_FILE_MODE", "off"),
         attachment_mode=os.environ.get("REDMINE_PYTHON_CORE_ATTACHMENT_MODE", "off"),
         search_mode=os.environ.get("REDMINE_PYTHON_CORE_SEARCH_MODE", "off"),
+        catalog_mode=os.environ.get("REDMINE_PYTHON_CORE_CATALOG_MODE", "off"),
+        user_index_mode=os.environ.get("REDMINE_PYTHON_CORE_USER_INDEX_MODE", "off"),
     )

@@ -32,6 +32,72 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     assert_catalog_parity(paths)
   end
 
+  test 'authenticated catalog reads and user index follow API key grants' do
+    https!
+    Setting.login_required = '1'
+    user = User.generate!
+    field = TimeEntryActivityCustomField.generate!(:visible => false, :field_format => 'string')
+    CustomValue.create!(:customized => TimeEntryActivity.shared.first, :custom_field => field, :value => 'hidden item')
+    catalogs = CATALOG.product(%w[json xml]).map {|name, format| "#{name}.#{format}"}
+    users = %w[/users.json /users.xml?include=auth_source /users.json?status=3 /users.xml?status=*
+               /users.json?status=1%7C3&limit=2&page=2 /users.json?group_id=10 /users.xml?name=jsmith
+               /users.json?name=example.net /users.xml?admin=0&sort=lastname:desc,login
+               /users.json?sort=login:desc&offset=1&nometa=1]
+    Rails.logger.silence do
+      token = Token.create!(:user => user, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      assert_authenticated_parity(catalogs, headers)
+      assert_authenticated_denial(users.first(2), headers, 403)
+      user.update_columns(:admin => true, :auth_source_id => 1, :twofa_scheme => 'totp')
+      assert_authenticated_parity(catalogs, headers)
+      assert_authenticated_parity(users, headers)
+      with_settings(:gravatar_enabled => '1', :gravatar_default => 'mm') do
+        assert_authenticated_parity(users.first(2), headers)
+      end
+      token.destroy!
+      assert_authenticated_denial(catalogs + users.first(2), headers, 401)
+    end
+  ensure
+    https!(false)
+    field&.destroy!
+    user&.destroy!
+  end
+
+  test 'authenticated user index needs both administrator privileges and OAuth scope' do
+    https!
+    user = User.generate!
+    catalogs = %w[/issue_statuses.xml /trackers.json /enumerations/issue_priorities.json]
+    users = %w[/users.json?include=auth_source /users.xml?status=*&limit=2]
+    Rails.logger.silence do
+      application = Doorkeeper::Application.create!(
+        :name => 'Catalog test', :redirect_uri => 'http://localhost/callback', :scopes => 'admin view_issues'
+      )
+      begin
+        [[false, 'admin'], [true, 'view_issues'], [true, 'admin']].each do |admin, scope|
+          user.update_column(:admin, admin)
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => user.id, :scopes => scope, :expires_in => 7200
+          )
+          headers = {'Authorization' => "Bearer #{token.plaintext_token}"}
+          assert_authenticated_parity(catalogs, headers)
+          if admin && scope == 'admin'
+            assert_authenticated_parity(users, headers)
+          else
+            assert_authenticated_denial(users, headers, 403)
+          end
+          token.revoke
+          assert_authenticated_denial(catalogs + users, headers, 401)
+        end
+      ensure
+        Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+        application.destroy!
+      end
+    end
+  ensure
+    https!(false)
+    user&.destroy!
+  end
+
   test 'custom fields, disabled fields and tracker descriptions match Rails' do
     tracker = Tracker.first
     original = tracker.attributes.slice('name', 'description', 'fields_bits')
@@ -1990,7 +2056,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            time_entry_mode=mode, query_mode=mode, membership_mode=mode, role_mode=mode, group_mode=mode,
                            relation_mode=mode, category_mode=mode, version_mode=mode,
                            wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
-                           search_mode=mode)
+                           search_mode=mode, catalog_mode=mode, user_index_mode=mode)
           output = []
           headers = [(b"host", b"www.example.com")]
           if credentials:
