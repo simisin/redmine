@@ -183,6 +183,14 @@ Both switches default to `off`. Enable each independently with `oauth` or `oauth
 
 The user list defaults to active accounts ordered by login. Filter by `status` (1, 2, 3, pipe-separated combinations or `*`), `admin` (0 or 1), `group_id` or `name`. Name searches include secondary email addresses. Use `limit` (default 25, maximum 100), `offset`, `page` and `nometa` for pagination. Supply up to three comma-separated `sort` terms with optional `:asc` or `:desc`. Supported columns are `login`, `firstname`, `lastname`, `admin`, `status`, `created_on`, `updated_on`, `last_login_on` and `passwd_changed_on`. Keep saved queries and other filters on Rails. Python rejects unsupported parameters with HTTP 400.
 
+### Custom field definitions
+
+Set `REDMINE_PYTHON_CORE_CUSTOM_FIELD_MODE` independently to `oauth` or `oauth+api-key` under the [account transport and credential rules](#authenticated-account-reads). The default is `off`. Only administrators may read `/custom_fields.json` and `/custom_fields.xml`. OAuth also requires the `admin` scope. Use GET or HEAD without query parameters.
+
+Definitions include hidden fields and their visibility rules. Issue fields list projects and trackers. Issue, time entry, project and version fields list roles. Date offsets retain the stored number of days. Boolean labels follow the caller's locale. Enumeration options include active entries in position order. Version options use system sharing, issue tracking, project state and the field's status filter. User choices require project context and are absent from this global list.
+
+The standalone reader accepts Redmine's literal string lists, UTF-8 binary list entries and flat date and version settings. It supports up to 256 definitions, 2,048 combined options and associations, 4 KiB per text value including serialized lists and 1 MiB per response. Unsupported encodings or exceeded limits return 503. Keep plugin-defined formats and larger installations on Rails until verified.
+
 ### Authenticated project reads
 
 Set `REDMINE_PYTHON_CORE_PROJECT_MODE` independently of account reads. It defaults to `off`. Use `oauth` or `oauth+api-key` with the same HTTPS, REST, header, cache and SQLite requirements as [account reads](#authenticated-account-reads). This switch covers GET and HEAD on `/projects` and `/projects/{id-or-identifier}` in JSON and XML. Nested issue, time entry and membership lists have separate switches. Keep other authenticated nested resources on Rails.
@@ -282,7 +290,7 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, migrate administrator reads of custom field definitions. Compare possible values, roles, project and tracker associations and date defaults against Rails. Extend user queries and authenticated profiles before migrating write operations. Keep default traffic on Rails while verifying each route.
+Next, migrate authenticated reads of other user profiles. Compare user visibility, locked accounts, hidden mail, custom fields, groups and memberships against Rails. Extend user queries and then migrate write operations. Keep default traffic on Rails while verifying each route.
 
 Plan temporary disk usage and list disposable outputs before starting. After each merge, verify the public main commit, its tree and CI results. Measure the disposable outputs and record the free space after cleanup. Check the disposable worktree for local changes, unexpected files and active processes before removing it and its generated databases, sidecars and test logs. Keep shared runtimes, reusable test inputs and uncommitted work so cleanup cannot disrupt the next run.
 

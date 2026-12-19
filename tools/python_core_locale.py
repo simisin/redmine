@@ -17,13 +17,15 @@ LOCALES = {path.stem.lower(): path for path in (Path(__file__).resolve().parents
 
 @lru_cache(maxsize=512)
 def label(locale: str, key: str) -> str:
-    # Only the single-line plain and double-quoted labels used in the distribution.
+    # Only the single-line plain and quoted labels used in the distribution.
     labels = re.findall(rf"^  {key}: (.+)$", LOCALES[locale].read_text(encoding="utf-8"), re.M)
     if len(labels) != 1:
         raise ValueError("Missing or ambiguous locale label")
     value = labels[0].strip()
     if value.startswith('"'):
         value = json.loads(value)
+    elif re.fullmatch(r"'(?:[^']|'')*'", value):
+        value = value[1:-1].replace("''", "'")
     elif not value or not value[0].isalpha() or "#" in value:
         raise ValueError("Unsupported locale label")
     return _text(value, required=True)
