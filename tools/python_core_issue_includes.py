@@ -5,11 +5,10 @@ from __future__ import annotations
 
 import sqlite3
 from collections import defaultdict
-from collections.abc import Callable
 from typing import TYPE_CHECKING
-from urllib.parse import quote
 
 from python_catalog import MAX_ROWS, MAX_VALUES, _boolean
+from python_core_attachments import ResolveNames, add_attachments
 from python_core_projects import InvalidProjectQuery, anonymous_roles, permissions_for, timestamp
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
@@ -17,13 +16,11 @@ from python_trackers_route import _id
 if TYPE_CHECKING:
     from python_core_issues import Access
 
-ResolveNames = Callable[[set[int]], dict[int, dict]]
 MAX_DEPTH = 32
 RELATION_TYPES = (
     "relates", "duplicates", "duplicated", "blocks", "blocked", "precedes", "follows",
     "copied_to", "copied_from",
 )
-IMAGE_TYPES = {"avif", "bmp", "gif", "jpg", "jpe", "jpeg", "png", "webp"}
 
 
 def issue_includes(value: str, detail: bool) -> set[str]:
@@ -105,40 +102,6 @@ def _children(db: sqlite3.Connection, access: Access, item: dict) -> None:
         if right > left + 1:
             node["children"] = []
             parents[identifier] = node["children"], depth + 1, left, right
-
-
-def add_attachments(db: sqlite3.Connection, container: str, items: dict, origin: str,
-                    thumbnails: str, resolve: ResolveNames) -> None:
-    marks = ",".join("?" for _ in items)
-    rows = _rows(db, f"""
-        SELECT id, container_id, filename, filesize, content_type, description, author_id, created_on
-        FROM attachments WHERE container_type=? AND container_id IN ({marks})
-        ORDER BY created_on, id
-    """, (container, *items))
-    authors = resolve({_id(r["author_id"]) for r in rows if r["author_id"] is not None})
-    for item in items.values():
-        item["attachments"] = []
-    for row in rows:
-        identifier = _id(row["id"])
-        filename = _text(row["filename"], required=True)
-        if filename in (".", "..") or "/" in filename or "\\" in filename:
-            raise ValueError("Invalid attachment name")
-        if type(row["filesize"]) is not int or row["filesize"] < 0:
-            raise ValueError("Invalid attachment size")
-        encoded = quote(filename, safe="!$&'()*+,;=:@")
-        attachment = {
-            "id": identifier, "filename": filename, "filesize": row["filesize"],
-            "content_type": _text(row["content_type"]), "description": _text(row["description"]),
-            "content_url": f"{origin}/attachments/download/{identifier}/{encoded}",
-        }
-        extension = filename.rpartition(".")[2].lower() if "." in filename else ""
-        if ((thumbnails != "none" and extension in IMAGE_TYPES)
-                or (thumbnails == "images_and_pdf" and extension in ("pdf", "ai"))):
-            attachment["thumbnail_url"] = f"{origin}/attachments/thumbnail/{identifier}"
-        if row["author_id"] in authors:
-            attachment["author"] = authors[row["author_id"]]
-        attachment["created_on"] = timestamp(row["created_on"])
-        items[row["container_id"]]["attachments"].append(attachment)
 
 
 def _changesets(db: sqlite3.Connection, item: dict, resolve: ResolveNames) -> None:

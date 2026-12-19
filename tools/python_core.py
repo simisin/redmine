@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired, read_catalog
+from python_core_documents import DOCUMENT_PATH, read_documents
 from python_core_projects import (
     PROJECT_PATH, InvalidProjectQuery, ProjectNotFound, ProjectQuery, ProjectUnavailable, read_projects,
 )
@@ -88,11 +89,14 @@ class PythonCore:
         path = scope["path"]
         project = PROJECT_PATH.fullmatch(path)
         resource = RESOURCE_PATH.fullmatch(path)
-        issue = ISSUE_PATH.fullmatch(path)
         queries = QUERY_PATH.fullmatch(path)
         time_entry = TIME_PATH.fullmatch(path)
-        news = NEWS_PATH.fullmatch(path)
-        dynamic = project or resource or issue or queries or time_entry or news
+        # Readers that build attachment URLs share the same origin and locale policy.
+        for pattern, reader in ((ISSUE_PATH, read_issues), (NEWS_PATH, read_news), (DOCUMENT_PATH, read_documents)):
+            linked = pattern.fullmatch(path)
+            if linked:
+                break
+        dynamic = project or resource or queries or time_entry or linked
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
                 or scope.get("raw_path", path.encode()) != path.encode()):
             return await respond(404)
@@ -151,16 +155,14 @@ class PythonCore:
                         body = await asyncio.to_thread(
                             read_time_entries, self.database, time_entry, raw_query, nometa, language,
                         )
-                    elif issue or news:
-                        route = issue or news
-                        extension = route["format"]
+                    elif linked:
+                        extension = linked["format"]
                         scheme = self.public_scheme or scope.get("scheme", "http")
                         if scheme not in ("http", "https"):
                             return await respond(400)
                         origin = f"{scheme}://{self.host.decode('ascii')}"
                         body = await asyncio.to_thread(
-                            read_issues if issue else read_news, self.database, route, raw_query, nometa,
-                            origin, self.thumbnails, language,
+                            reader, self.database, linked, raw_query, nometa, origin, self.thumbnails, language,
                         )
                     elif resource:
                         extension = resource["format"]
@@ -185,7 +187,7 @@ class PythonCore:
         digest = hashlib.sha256(body).hexdigest()[:32].encode("ascii")
         tag = b'"' + digest + b'"'
         cache_headers = ((b"cache-control", CACHE), (b"etag", b"W/" + tag))
-        if issue or time_entry or news:
+        if linked or time_entry:
             cache_headers += ((b"vary", b"Accept-Language"),)
         if any(
             validator.strip() in (b"*", tag, b"W/" + tag)

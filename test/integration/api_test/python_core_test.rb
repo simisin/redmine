@@ -367,6 +367,71 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'native documents match Rails metadata, visible fields and attachment timestamps' do
+    paths = %w[
+      /projects/1/documents.xml /projects/ecookbook/documents.json
+      /projects/1/documents.json?limit=1&page=2 /projects/1/documents.xml?nometa=1&offset=1
+      /documents/1.xml /documents/2.json?include=attachments
+      /documents/1.json?include=attachments /documents/1.xml?include=attachments
+    ]
+    assert_catalog_parity(paths)
+    document = Document.find(1)
+    field = DocumentCustomField.create!(:name => 'Release code', :field_format => 'string')
+    CustomValue.create!(:customized => document, :custom_field => field, :value => 'One & two')
+    attachment = Attachment.find(2)
+    original = attachment.attributes.slice('created_on', 'author_id')
+    attachment.update_columns(:created_on => document.created_on + 1.year, :author_id => User.anonymous.id)
+    assert_catalog_parity(paths, 'ja')
+    assert_includes response.body, '匿名ユーザー'
+    assert_includes response.body, 'One &amp; two'
+    field.update_column(:visible, false)
+    assert_catalog_parity(paths)
+    assert_not_includes response.body, 'Release code'
+  ensure
+    attachment.update_columns(original) if original
+    field&.destroy!
+  end
+
+  test 'native project file ordering matches Rails by container and sort' do
+    paths = %w[
+      /projects/ecookbook/files.xml /projects/1/files.json
+      /projects/1/files.xml?sort=filename:desc /projects/1/files.json?sort=downloads:desc,filename
+      /projects/1/files.xml?sort=size /projects/1/files.json?sort=created_on:desc
+    ]
+    assert_catalog_parity(paths)
+    files = Attachment.where(:id => [1, 2, 3, 4]).to_a
+    original = files.map {|file| file.attributes.slice('container_type', 'container_id', 'downloads', 'author_id')}
+    files.zip([['Project', 1], ['Version', 2], ['Version', 3], ['Version', 4]]).each_with_index do |(file, container), i|
+      file.update_columns(:container_type => container.first, :container_id => container.last,
+                          :downloads => i + 1, :author_id => User.anonymous.id)
+    end
+    assert_catalog_parity(paths, 'ja')
+    ids = response.parsed_body.fetch('files').pluck('id')
+    assert_includes ids, 3
+    assert_not_includes ids, 4
+  ensure
+    files.zip(original).each {|file, attrs| file.update_columns(attrs)} if original
+  end
+
+  test 'native document and file authorization follow independent project permissions' do
+    role = Role.generate!(:permissions => [:view_files])
+    member = Member.create!(:project => Project.find(1), :principal => Group.anonymous, :roles => [role])
+    assert_catalog_parity(%w[/projects/1/files.json])
+    %w[/projects/1/documents.xml /documents/1.json /documents/999999.xml /projects/3/files.json].each do |path|
+      get path
+      assert_includes [401, 403, 404], response.status, path
+      assert_equal response.status, native_responses([path]).first['status'], path
+    end
+    role.update!(:permissions => [:view_documents])
+    assert_catalog_parity(%w[/projects/1/documents.json /documents/1.xml?include=attachments])
+    get '/projects/1/files.xml'
+    assert_response :unauthorized
+    assert_equal response.status, native_responses(['/projects/1/files.xml']).first['status']
+  ensure
+    member&.destroy!
+    role&.destroy!
+  end
+
   test 'native news matches Rails lists, details, comments and attachments' do
     paths = %w[
       /news.json /news.xml /news.xml?limit=1&page=2 /news.json?offset=1&nometa=1
@@ -744,7 +809,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       asyncio.run(run())
     PYTHON
     thumbnails = 'none'
-    if paths.any? {|path| path.include?('attachments')} && Redmine::Thumbnail.convert_available?
+    if paths.any? {|path| path.include?('attachments') || path.include?('/files.')} && Redmine::Thumbnail.convert_available?
       thumbnails = Redmine::Thumbnail.gs_available? ? 'images_and_pdf' : 'images'
     end
     output, error, status = Open3.capture3(

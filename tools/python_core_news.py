@@ -5,14 +5,12 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from functools import partial
 from pathlib import Path
 
 from python_catalog import MAX_ROWS, LoginRequired, document, public_snapshot
-from python_core_issue_includes import ResolveNames, add_attachments
-from python_core_locale import anonymous_name
+from python_core_attachments import ResolveNames, add_attachments, author_resolver
 from python_core_projects import (
-    InvalidProjectQuery, ProjectNotFound, anonymous_roles, assignees, pagination, permissions_for,
+    InvalidProjectQuery, ProjectNotFound, anonymous_roles, pagination, permissions_for,
     project_row, query_parameters, timestamp,
 )
 from python_core_resources import authorize_resource
@@ -130,12 +128,7 @@ def read_news(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             rows = db.execute(SELECT + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
                               (*ids, limit, offset)).fetchall()
 
-        policy = db.execute("SELECT name,value FROM settings WHERE name IN "
-                            "('default_language','force_default_language_for_anonymous') LIMIT 3").fetchall()
-        settings = dict(policy)
-        if len(settings) != len(policy):
-            raise ValueError("Ambiguous language settings")
-        resolve = partial(assignees, db, anonymous=anonymous_name(settings, language))
+        resolve = author_resolver(db, language)
         authors = resolve({_id(r["author_id"]) for r in rows if r["author_id"] is not None})
         items = [_item(row, authors, bool(detail)) for row in rows]
         if detail:
