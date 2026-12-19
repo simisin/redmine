@@ -58,7 +58,7 @@ Version details require direct access to the owning project and permission to vi
 
 Issue lists default to open issues in descending ID order. For example, `/issues.json?project_id=1&status_id=*&limit=10` returns up to ten visible issues across statuses. The project path and `project_id` are mutually exclusive. Use `subproject_id=!*` for the project alone or `subproject_id=*` to include descendants. Without that parameter the server follows `display_subprojects_issues`. Pagination and metadata suppression work as on project lists.
 
-Issue filters include `status_id` (open, closed, `*` or numeric IDs), `tracker_id`, `priority_id`, `author_id`, `assigned_to_id` and `fixed_version_id`. Separate numeric alternatives with `|` and prefix exclusions with `!`. The `issue_id` filter accepts comma-separated IDs. Sort by up to three fields from `id`, `subject`, `project`, `tracker`, `status`, `priority`, `created_on`, `updated_on`, `start_date`, `due_date` and `estimated_hours`.
+Issue filters include `status_id` (open, closed, `*` or numeric IDs), `tracker_id`, `priority_id`, `author_id`, `assigned_to_id` and `fixed_version_id`. Separate numeric alternatives with `|` and prefix exclusions with `!`. The `issue_id` filter accepts comma-separated IDs. Sort by up to three fields from `id`, `subject`, `project`, `tracker`, `status`, `priority`, `created_on`, `updated_on`, `start_date`, `due_date`, `category`, `done_ratio` and `estimated_hours`.
 
 Issue counts and rows exclude private issues and honor anonymous role and tracker grants. The core evaluates up to 256 public projects with issue or time tracking enabled. It accepts the two tracker maps written by `Role#set_permission_trackers` and returns 503 for unsupported role settings. Custom fields must apply to the project and tracker and be visible to the viewer. Subtree estimates use visible issues. Logged hours use time entry visibility independently. Keep Rails for authenticated access and writes.
 
@@ -66,7 +66,13 @@ Use `/queries.json` or `/queries.xml` to list public saved issue queries by name
 
 Pass `query_id` to an issue list to run a public saved issue query. A project query requires the matching project path or `project_id`. Global queries work in either scope. A saved query without a status filter includes closed issues. You can override the sort order and set pagination or includes. Combining `query_id` with ad hoc filters returns 400.
 
-The reader accepts simple Redmine filter lists with numeric inclusion or exclusion for status, tracker, priority, author and assignee. It also supports open, closed and all statuses, assigned and unassigned issues, and up to three supported sort keys. Private, role-restricted and out-of-scope query IDs return 404. Grouped queries, custom field filters and unsupported stored filter encodings return 503 without partial results. Use Rails for these searches and for time entry query execution.
+The reader accepts simple Redmine filter lists with numeric inclusion or exclusion for status, tracker, priority, author and assignee. It also supports open, closed and all statuses, assigned and unassigned issues, and up to three supported sort keys. Private, role-restricted and out-of-scope query IDs return 404. Unsupported stored filter encodings return 503 without partial results.
+
+A grouped saved query returns a flat issue list. The group key sorts first, before pagination. Its first explicit direction wins. Otherwise priority defaults to descending and the other supported groups default to ascending. Group by project, tracker, status, priority, category, start date, due date, done ratio or a public single-valued list, boolean or date issue field. For example, `/issues.json?query_id=6&sort=id:asc,tracker:desc` orders a tracker-grouped search by descending tracker position and then ascending issue ID.
+
+A saved query can use up to 16 public, filterable list, string or boolean issue fields with up to 100 literal values per filter. Equality matches any selected value. Exclusion removes the entire issue if any value matches. Presence and absence checks distinguish blank or missing values from fields outside the issue's project or tracker. Grouping by a custom field excludes issues where it does not apply, including from the total count. Applicable issues without a value remain in the blank group.
+
+Keep restricted fields, numeric comparisons, relative dates, unsupported grouping keys and time entry query execution on Rails.
 
 Issue lists accept `include=attachments,relations`. Issue details also accept `children`, `journals`, `changesets`, `watchers` and `allowed_statuses`. For example, request `/issues/1.xml?include=changesets,watchers,allowed_statuses` to inspect linked revisions, subscribers and workflow options.
 
@@ -90,7 +96,7 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, compare grouped saved queries and custom field filters against Rails. Check group ordering, visibility of project and tracker fields, and multi-value filters before extending the saved query reader. Keep default traffic on Rails through these comparisons.
+Next, compare numeric custom field filters and date ranges against Rails. Check decimal precision, missing values and time zone boundaries before adding these operators. Keep default traffic on Rails through these comparisons.
 
 Full data compatibility still requires representative database and attachment migration tests. Track unchanged Ruby extensions in [plugin compatibility](PLUGIN_COMPATIBILITY.md). The remaining work includes authenticated routes, writes, background operations, the remaining RedMica and UI features, Gantt and agile parity, Git host reconciliation after missed events, and compatible dependency updates.
 
