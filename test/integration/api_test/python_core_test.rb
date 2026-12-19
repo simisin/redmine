@@ -1135,6 +1135,100 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'authenticated time entries use the worker for own hours and membership filters' do
+    https!
+    project = Project.find(1)
+    user = User.generate!
+    group = Group.generate!
+    group.users << user
+    role = Role.generate!(:permissions => [:view_time_entries], :time_entries_visibility => 'own')
+    member = User.add_to_project(user, project, role)
+    worked = TimeEntry.find(1)
+    recorded = TimeEntry.find(2)
+    original_worker = worked.user_id
+    original_author = recorded.author_id
+    worked.update_column(:user_id, user.id)
+    recorded.update_column(:author_id, user.id)
+    private_query = TimeEntryQuery.generate!(
+      :user => user, :visibility => Query::VISIBILITY_PRIVATE,
+      :filters => {'user_id' => {:operator => '=', :values => ['me']}}
+    )
+    shared = TimeEntryQuery.generate!(
+      :project => project, :visibility => Query::VISIBILITY_ROLES, :roles => [role],
+      :filters => {'user.role' => {:operator => '=', :values => [role.id.to_s]}}
+    )
+    paths = %W[
+      /time_entries.json /time_entries.xml?limit=1&page=2 /projects/ecookbook/time_entries.xml
+      /time_entries/1.json /time_entries.xml?user_id=me /time_entries.json?author_id=me
+      /time_entries.xml?user_id=!me /time_entries.json?issue_id=~1 /time_entries.xml?activity_id=9
+      /time_entries.json?user.group=#{group.id} /time_entries.xml?user.group=!*
+      /time_entries.json?user.role=!#{role.id} /time_entries.xml?user.role=*
+      /time_entries.json?query_id=#{private_query.id} /projects/1/time_entries.xml?query_id=#{shared.id}
+      /queries.xml /queries.json?type=TimeEntryQuery /queries.xml?type=TimeEntryQuery&limit=1&offset=1
+    ]
+    token = nil
+    Rails.logger.silence do
+      token = Token.create!(:user => user, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      assert_authenticated_parity(paths, headers)
+      assert_authenticated_denial(%w[/time_entries/2.xml /projects/onlinestore/time_entries.json], headers, 403)
+      assert_authenticated_denial(%w[/time_entries/999999.xml /projects/unknown/time_entries.json], headers, 404)
+      role.update_column(:time_entries_visibility, 'all')
+      assert_authenticated_parity(paths + %w[/time_entries/2.xml], headers)
+      private_query.update_column(:user_id, 2)
+      assert_authenticated_denial(["/time_entries.json?query_id=#{private_query.id}"], headers, 403)
+      user.update_column(:admin, true)
+      assert_authenticated_parity(paths, headers)
+    end
+  ensure
+    https!(false)
+    worked.update_column(:user_id, original_worker) if original_worker
+    recorded.update_column(:author_id, original_author) if original_author
+    private_query&.destroy!
+    shared&.destroy!
+    token&.destroy!
+    member&.destroy!
+    user&.destroy!
+    group&.destroy!
+    role&.destroy!
+  end
+
+  test 'authenticated time and query lists follow OAuth scope changes and revocation' do
+    https!
+    user = User.generate!
+    member = User.add_to_project(user, Project.find(1))
+    paths = %w[/time_entries.json?sort=user /projects/1/time_entries.xml?query_id=10 /time_entries/1.xml]
+    queries = %w[/queries.json /queries.xml?type=TimeEntryQuery]
+    Rails.logger.silence do
+      application = Doorkeeper::Application.create!(
+        :name => 'Time Test', :redirect_uri => 'http://localhost/callback', :scopes => 'view_time_entries view_issues'
+      )
+      begin
+        %w[view_issues view_time_entries].each do |scope|
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => user.id, :scopes => scope, :expires_in => 7200
+          )
+          headers = {'Authorization' => "Bearer #{token.plaintext_token}"}
+          assert_authenticated_parity(queries, headers)
+          if scope == 'view_time_entries'
+            assert_authenticated_parity(paths, headers)
+          else
+            assert_authenticated_denial(paths, headers, 403)
+          end
+          token.revoke
+          assert_authenticated_denial(paths + queries, headers, 401)
+        end
+      ensure
+        Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+        application.destroy!
+      end
+    end
+  ensure
+    https!(false)
+    member&.destroy!
+    user&.destroy!
+  end
+
   test 'native time entries match Rails lists, projects, filters and details' do
     paths = %w[
       /time_entries.json /time_entries.xml /time_entries/1.json /time_entries/4.xml
@@ -1477,7 +1571,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           mode = "oauth+api-key" if credentials else "off"
           app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3],
                            files=Path(sys.argv[5]), avatar_server=sys.argv[6],
-                           account_mode=mode, project_mode=mode, issue_mode=mode)
+                           account_mode=mode, project_mode=mode, issue_mode=mode,
+                           time_entry_mode=mode, query_mode=mode)
           output = []
           headers = [(b"host", b"www.example.com")]
           if credentials:

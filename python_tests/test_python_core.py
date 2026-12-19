@@ -28,7 +28,7 @@ INSERT INTO settings VALUES('login_required','0'),('rest_api_enabled','1');
 CREATE TABLE users(id INTEGER PRIMARY KEY,type TEXT,status INTEGER,admin INTEGER);
 INSERT INTO users VALUES(6,'AnonymousUser',0,0);
 CREATE TABLE queries(id INTEGER PRIMARY KEY, type TEXT, name TEXT, visibility INTEGER, project_id INTEGER,
-                     filters TEXT, sort_criteria TEXT, group_by TEXT);
+                     filters TEXT, sort_criteria TEXT, group_by TEXT, user_id INTEGER DEFAULT 23);
 INSERT INTO queries(id,type,name,visibility,project_id) VALUES
     (1,'IssueQuery','Project & public',2,1),(2,'IssueQuery','Private query',0,NULL),
     (3,'IssueQuery','Private project',2,2),(4,'IssueQuery','Global',2,NULL),
@@ -274,7 +274,7 @@ INSERT INTO time_entries(id,project_id,issue_id,user_id,author_id,activity_id,ho
     (4,4,NULL,21,21,3,4.25,'Closed','2025-01-01'),
     (5,2,3,21,21,1,8,'Private','2025-01-04'),
     (6,5,NULL,21,21,1,8,'Archived','2025-01-04');
-INSERT INTO custom_fields VALUES(30,1,'TimeEntryCustomField','Work code',0,0,0);
+INSERT INTO custom_fields(id,position,type,name,visible,multiple) VALUES(30,1,'TimeEntryCustomField','Work code',0,0);
 INSERT INTO custom_fields_roles VALUES(30,8);
 INSERT INTO custom_values VALUES(9,'TimeEntry',1,30,'Task & test');
 """
@@ -916,9 +916,10 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                             (hashlib.sha256(bearer.encode()).hexdigest(),))
         return {"Authorization": "Bearer " + bearer}, {"X-Redmine-API-Key": key}
 
-    def _account_client(self, mode="oauth+api-key", scheme="https", *, project_mode="off", issue_mode="off"):
+    def _account_client(self, mode="oauth+api-key", scheme="https", *, project_mode="off", issue_mode="off",
+                        time_entry_mode="off", query_mode="off"):
         app = PythonCore(self.path, "redmine.example", account_mode=mode, project_mode=project_mode,
-                         issue_mode=issue_mode)
+                         issue_mode=issue_mode, time_entry_mode=time_entry_mode, query_mode=query_mode)
         return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=f"{scheme}://redmine.example")
 
     def _issue_credentials(self):
@@ -1035,7 +1036,6 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
     async def test_authenticated_issue_query_grants_and_revocation(self):
         oauth, key = self._issue_credentials()
         self.db.executescript("""
-            ALTER TABLE queries ADD COLUMN user_id INTEGER DEFAULT 23;
             UPDATE queries SET filters='---\nauthor_id:\n  :operator: "="\n  :values:\n  - me\n' WHERE id IN (2,5);
             CREATE TABLE queries_roles(query_id INTEGER, role_id INTEGER);
             INSERT INTO queries_roles VALUES(5,9);
@@ -1067,6 +1067,122 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(403, (await client.get("/issues.json", headers=oauth)).status_code)
             self.db.executescript("UPDATE oauth_access_tokens SET revoked_at=datetime('now');")
             self.assertEqual(401, (await client.get("/issues.json", headers=oauth)).status_code)
+
+    def _add_account_time_entries(self):
+        self.db.executescript(TIME_ENTRIES + """
+            UPDATE member_roles SET role_id=8 WHERE member_id=6;
+            CREATE TABLE queries_roles(query_id INTEGER,role_id INTEGER);
+            INSERT INTO queries_roles VALUES(5,9);
+            UPDATE oauth_access_tokens SET scopes='view_time_entries';
+        """)
+
+    def _time_credentials(self):
+        credentials = self._account_credentials()
+        self._add_account_time_entries()
+        self.db.executescript("""
+            UPDATE settings SET value='1' WHERE name='login_required';
+            UPDATE roles SET permissions='---\n- :view_time_entries\n',time_entries_visibility='own' WHERE id=8;
+            UPDATE roles SET permissions=permissions || '- :view_time_entries\n' WHERE id=9;
+            CREATE TABLE groups_users(group_id INTEGER,user_id INTEGER);
+            INSERT INTO groups_users VALUES(22,21);
+        """)
+        return credentials
+
+    async def test_authenticated_time_visibility_and_worker_filters(self):
+        oauth, key = self._time_credentials()
+        async with self._account_client("off", time_entry_mode="oauth+api-key") as client:
+            async def entries(query):
+                response = await client.get("/time_entries.json?" + query, headers=oauth)
+                self.assertEqual(200, response.status_code, query)
+                return response.json()["time_entries"]
+
+            page = await client.get("/time_entries.json?limit=1&offset=1", headers=oauth)
+            self.assertEqual(200, page.status_code)
+            self.assertEqual("private, no-store", page.headers["cache-control"])
+            self.assertNotIn("etag", page.headers)
+            self.assertEqual(4, page.json()["total_count"])
+            self.assertEqual([1], [t["id"] for t in page.json()["time_entries"]])
+            self.assertEqual("Task & test", page.json()["time_entries"][0]["custom_fields"][0]["value"])
+            self.assertEqual(200, (await client.head("/projects/private/time_entries.xml", headers=key)).status_code)
+            self.assertEqual(403, (await client.get("/time_entries/6.xml", headers=key)).status_code)
+            self.assertEqual(404, (await client.get("/time_entries/999.json", headers=key)).status_code)
+            for query, ids in [
+                ("user_id=me", [5, 1, 4]), ("author_id=me", [5, 1, 2, 4]), ("user_id=!me", [2]),
+                ("user.group=22", [5, 1, 4]), ("user.group=!*", [2]), ("user.group=!22", [2]),
+                ("user.role=9", [1]), ("user.role=8", [5, 1, 4]), ("user.role=!*", [2]),
+                ("user.role=!8", [2]), ("project_id=2", [5]), ("issue_id=~2", [2]),
+            ]:
+                self.assertEqual(ids, [row["id"] for row in await entries(query)], query)
+            self.db.executescript("UPDATE users SET language='ja' WHERE id=21;")
+            private = (await entries("issue_id=2"))[0]
+            self.assertEqual({"id": 2}, private["issue"])
+            self.assertEqual("匿名ユーザー", private["user"]["name"])
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=9;")
+            self.assertEqual(403, (await client.get("/time_entries/2.xml", headers=key)).status_code)
+            self.assertEqual([5, 1, 4], [t["id"] for t in await entries("author_id=me")])
+            self.db.executescript("DELETE FROM members WHERE id=5;")
+            self.assertEqual(403, (await client.get("/projects/private/time_entries.json", headers=oauth)).status_code)
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
+            self.assertEqual(403, (await client.get("/time_entries/5.json", headers=oauth)).status_code)
+            self.assertEqual(200, (await client.get("/time_entries/5.json", headers=key)).status_code)
+
+    async def test_authenticated_time_mode_and_usage_accounting(self):
+        oauth, key = self._time_credentials()
+        path = "/time_entries/1.json"
+        async with self._account_client(issue_mode="oauth+api-key", project_mode="oauth+api-key") as client:
+            for url in (path, "/queries.json"):
+                self.assertEqual(403, (await client.get(url, headers=key)).status_code)
+        async with self._account_client(time_entry_mode="oauth") as client:
+            for url, headers in ((path, key), (path, {**oauth, **key}), ("/queries.xml", oauth)):
+                self.assertEqual(403, (await client.get(url, headers=headers)).status_code)
+        async with self._account_client(time_entry_mode="oauth+api-key", query_mode="oauth") as client:
+            self.db.executescript("UPDATE time_entries SET spent_on='invalid' WHERE id=1;")
+            self.assertEqual(503, (await client.get(path, headers=key)).status_code)
+            self.assertIsNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            self.assertEqual(403, (await client.get("/time_entries/6.json", headers=key)).status_code)
+            self.assertIsNotNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_project';")
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET revoked_at=datetime('now'); DELETE FROM tokens;")
+            for url in (path, "/time_entries.xml", "/queries.json"):
+                self.assertEqual(401, (await client.get(url, headers=oauth)).status_code)
+            self.assertEqual(401, (await client.get(path, headers=key)).status_code)
+            self.db.executescript("UPDATE settings SET value='0' WHERE name='login_required';")
+            self.assertEqual(200, (await client.get("/time_entries/2.xml", headers=key)).status_code)
+            self.assertEqual(401, (await client.get("/time_entries/5.xml", headers=key)).status_code)
+
+    async def test_authenticated_query_catalog_and_time_execution(self):
+        oauth, key = self._time_credentials()
+        self.db.executescript("""
+            UPDATE queries SET user_id=21 WHERE id=2;
+            UPDATE queries SET visibility=1,filters='---\nuser_id:\n  :operator: "="\n  :values:\n  - me\nuser.role:\n  :operator: "="\n  :values:\n  - "9"\n' WHERE id=6;
+            INSERT INTO queries_roles VALUES(6,9);
+        """)
+        query = "/projects/1/time_entries.json?query_id=6"
+        catalog = "/queries.json?type=TimeEntryQuery"
+        async with self._account_client("off", query_mode="oauth+api-key", time_entry_mode="oauth+api-key") as client:
+            async def ids(url, headers):
+                response = await client.get(url, headers=headers)
+                self.assertEqual(200, response.status_code)
+                self.assertEqual("private, no-store", response.headers["cache-control"])
+                return [row["id"] for row in response.json()["queries"]]
+
+            self.assertEqual([4, 2], await ids("/queries.json", oauth))
+            self.assertEqual([4, 2, 1, 5], await ids("/queries.json", key))
+            self.assertEqual([6], await ids(catalog, oauth))
+            page = (await client.get("/queries.json?offset=1&limit=1", headers=key)).json()
+            self.assertEqual(4, page["total_count"])
+            self.assertFalse(page["queries"][0]["is_public"])
+            self.assertEqual([1], [t["id"] for t in (await client.get(query, headers=oauth)).json()["time_entries"]])
+            self.db.executescript("DELETE FROM queries_roles;")
+            self.assertEqual([], await ids(catalog, key))
+            self.assertEqual(403, (await client.get(query, headers=key)).status_code)
+            self.db.executescript("UPDATE queries SET visibility=0,user_id=21 WHERE id=6;")
+            self.assertEqual([6], await ids(catalog, key))
+            self.assertEqual(200, (await client.get(query, headers=key)).status_code)
+            self.db.executescript("UPDATE queries SET user_id=23; UPDATE users SET admin=1 WHERE id=21;")
+            self.assertEqual([], await ids(catalog, key))
+            self.assertEqual(200, (await client.get(query, headers=key)).status_code)
 
     async def test_authenticated_project_oauth_scopes_and_role_changes(self):
         oauth, key = self._account_credentials()
@@ -1333,6 +1449,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                  "REDMINE_PYTHON_CORE_PUBLIC_SCHEME": "https", "REDMINE_PYTHON_CORE_ACCOUNT_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_PROJECT_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_ISSUE_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_TIME_ENTRY_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_QUERY_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_FILES": str(files),
                  "REDMINE_PYTHON_CORE_PUBLIC_HOST": "redmine.example"},
         )
@@ -1374,7 +1492,16 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(403, (await client.get("/projects/private.xml", headers=oauth)).status_code)
                 self.assertEqual(200, (await client.get("/issues/2.json", headers=oauth)).status_code)
                 self.assertEqual(200, (await client.head("/projects/1/issues.xml", headers=key)).status_code)
+                self._add_account_time_entries()
+                self.db.executescript("""
+                    UPDATE roles SET permissions=permissions || '- :view_time_entries\n' WHERE id=9;
+                """)
+                self.assertEqual(200, (await client.get("/time_entries/1.json", headers=oauth)).status_code)
+                self.assertEqual(200, (await client.head("/projects/1/time_entries.xml", headers=key)).status_code)
+                self.assertEqual(200, (await client.get("/queries.xml?type=TimeEntryQuery", headers=key)).status_code)
                 self.db.executescript("DELETE FROM tokens; DELETE FROM oauth_access_tokens;")
+                self.assertEqual(401, (await client.get("/time_entries.json", headers=oauth)).status_code)
+                self.assertEqual(401, (await client.head("/queries.xml", headers=key)).status_code)
                 self.assertEqual(401, (await client.get("/issues.json", headers=oauth)).status_code)
                 self.assertEqual(401, (await client.head("/projects/2.json", headers=key)).status_code)
                 self.assertEqual(401, (await client.get("/users/current.xml", headers=oauth)).status_code)
