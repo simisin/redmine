@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Read project memberships and role definitions in the standalone Redmine API."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+from pathlib import Path
+
+from python_catalog import MAX_ROWS, MAX_VALUES, _boolean, _identity, document, public_snapshot
+from python_core_locale import principal_label
+from python_core_projects import (
+    InvalidProjectQuery, ProjectNotFound, display_name, pagination, project_row, query_parameters, require_public,
+)
+from python_roles_route import MAX_PERMISSION_RAW_BYTES, MAX_PERMISSIONS, PERMISSION_PATTERN
+from python_tracker_xml_route import _text
+from python_trackers_route import _id
+
+MEMBERSHIP_PATH = re.compile(
+    r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/memberships|/memberships/(?P<id>[0-9]{1,19}))"
+    r"\.(?P<format>json|xml)"
+)
+ROLE_PATH = re.compile(r"/roles(?:/(?P<id>[0-9]{1,19}))?\.(?P<format>json|xml)")
+PRINCIPALS = {
+    "User": "user", "Group": "group", "AnonymousUser": "anonymous_user",
+    "GroupAnonymous": "group_anonymous", "GroupNonMember": "group_non_member",
+}
+
+
+def _identifier(value: str) -> int:
+    identifier = int(value)
+    if not 0 < identifier <= 2**63 - 1:
+        raise ProjectNotFound
+    return identifier
+
+
+def _member_roles(db: sqlite3.Connection, items: dict[int, dict]) -> None:
+    marks = ",".join("?" for _ in items)
+    # Rails iterates member_roles, preserving distinct grants of the same role.
+    rows = db.execute(f"""
+        SELECT mr.member_id, r.id, r.name, mr.inherited_from
+        FROM member_roles mr JOIN roles r ON r.id=mr.role_id
+        WHERE mr.member_id IN ({marks}) ORDER BY mr.member_id, mr.id LIMIT ?
+    """, (*items, MAX_VALUES + 1)).fetchall()
+    if len(rows) > MAX_VALUES:
+        raise ValueError("Too many membership role assignments")
+    for row in rows:
+        role = _identity(row)
+        if row["inherited_from"] is not None:
+            role["inherited"] = True
+        items[row["member_id"]]["roles"].append(role)
+
+
+def _members(db: sqlite3.Connection, project: dict, identifier: int | None,
+             offset: int, limit: int, language: bytes) -> list[dict]:
+    condition = "m.project_id=?"
+    args = [project["id"]]
+    if identifier is not None:
+        condition += " AND m.id=?"
+        args.append(identifier)
+    # MembersController uses all memberships, including locked accounts.
+    rows = db.execute(f"""
+        SELECT m.id AS membership_id, u.id, u.type, u.firstname, u.lastname, u.login
+        FROM members m LEFT JOIN users u ON u.id=m.user_id
+        WHERE {condition} ORDER BY m.id LIMIT ? OFFSET ?
+    """, (*args, limit, offset)).fetchall()
+    if not rows:
+        return []
+    policy = db.execute("""
+        SELECT name, value FROM settings
+        WHERE name IN ('user_format','default_language','force_default_language_for_anonymous') LIMIT 4
+    """).fetchall()
+    settings = dict(policy)
+    if len(settings) != len(policy):
+        raise ValueError("Ambiguous membership display settings")
+    items = {}
+    for row in rows:
+        mid = _id(row["membership_id"])
+        kind = row["type"]
+        if kind not in PRINCIPALS or mid in items:
+            raise ValueError("Unsupported or ambiguous membership")
+        if kind in ("User", "Group"):
+            principal = display_name(row, settings.get("user_format", "firstname_lastname"))
+        else:
+            principal = {"id": _id(row["id"]), "name": principal_label(settings, language, kind)}
+        items[mid] = {"id": mid, "project": project, PRINCIPALS[kind]: principal, "roles": []}
+    _member_roles(db, items)
+    return list(items.values())
+
+
+def read_memberships(path: Path, route: re.Match[str], query: bytes, nometa: bool, language: bytes) -> bytes:
+    detail = route["id"]
+    params = query_parameters(query, set() if detail else {"offset", "page", "limit", "nometa"})
+    offset, limit = pagination(params)
+    metadata = {}
+    with public_snapshot(path) as db:
+        key = route["key"]
+        identifier = None
+        if detail:
+            identifier = _identifier(detail)
+            owner = db.execute("SELECT project_id FROM members WHERE id=?", (identifier,)).fetchone()
+            if owner is None:
+                raise ProjectNotFound
+            key = str(_id(owner["project_id"]))
+        project = project_row(db, key)
+        # view_members is a public read permission, independent of project modules.
+        require_public(project)
+        if not detail and not (nometa or params.get("nometa", "").strip()):
+            total = db.execute("SELECT count(*) FROM members WHERE project_id=?", (project["id"],)).fetchone()[0]
+            metadata = {"total_count": total, "offset": offset, "limit": limit}
+        items = _members(db, _identity(project), identifier, offset, limit, language)
+    if detail:
+        if len(items) != 1:
+            raise ValueError("Inconsistent membership lookup")
+        return document("membership", items[0], route["format"])
+    return document("memberships", items, route["format"], **metadata)
+
+
+def read_roles(path: Path, route: re.Match[str], query: bytes) -> bytes:
+    if query:
+        raise InvalidProjectQuery
+    with public_snapshot(path) as db:
+        if not route["id"]:
+            rows = db.execute(
+                "SELECT id, name FROM roles WHERE builtin=0 ORDER BY position, id LIMIT ?", (MAX_ROWS + 1,),
+            ).fetchall()
+            if len(rows) > MAX_ROWS:
+                raise ValueError("Too many roles")
+            return document("roles", [_identity(row) for row in rows], route["format"])
+        row = db.execute("""
+            SELECT id, name, assignable, issues_visibility, time_entries_visibility, users_visibility, permissions
+            FROM roles WHERE id=?
+        """, (_identifier(route["id"]),)).fetchone()
+        if row is None:
+            raise ProjectNotFound
+        item = _identity(row)
+        item["assignable"] = None if row["assignable"] is None else _boolean(row["assignable"])
+        for name in ("issues_visibility", "time_entries_visibility", "users_visibility"):
+            item[name] = _text(row[name])
+        raw = row["permissions"] if row["permissions"] is not None else ""
+        if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_PERMISSION_RAW_BYTES:
+            raise ValueError("Invalid role permissions")
+        permissions = PERMISSION_PATTERN.findall(raw)
+        if len(permissions) > MAX_PERMISSIONS or any(len(p) > 128 for p in permissions):
+            raise ValueError("Too many or oversized permissions")
+        item["permissions"] = permissions
+        return document("role", item, route["format"])
