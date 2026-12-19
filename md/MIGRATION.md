@@ -17,6 +17,10 @@ The final architecture has a Python ASGI application as the public core. A priva
 - `/enumerations/time_entry_activities`
 - `/projects`
 - `/projects/{id-or-identifier}`
+- `/projects/{id-or-identifier}/memberships`
+- `/memberships/{id}`
+- `/roles`
+- `/roles/{id}`
 - `/projects/{id-or-identifier}/issue_categories`
 - `/issue_categories/{id}`
 - `/projects/{id-or-identifier}/wiki/index`
@@ -64,6 +68,10 @@ wait "$core_pid"
 The project index defaults to active public projects in tree order. For example, `/projects.json?status=1%7C5&limit=10&page=2` returns the second page of active and closed projects. Use `status=5` for closed projects. Redmine treats `status=*` as a literal and returns an empty list. The default page size is 25 and the maximum is 100. An explicit `offset` takes precedence over `page`. Use `nometa=1` or the `X-Redmine-Nometa` header to omit pagination metadata. The `sort` parameter accepts up to three comma-separated fields with optional `:asc` or `:desc` suffixes. Supported fields are `name`, `status`, `short_description`, `homepage`, `identifier`, `is_public`, `created_on` and `updated_on`.
 
 Both project routes accept a comma-separated `include` list of `trackers`, `issue_categories`, `time_entry_activities`, `enabled_modules` and `issue_custom_fields`. Python resolves the anonymous group's roles, visible project fields and enabled modules for each project in the same snapshot. Detail responses include the default assignee and version when configured. A default version must belong to a visible project and be shared with the requested project if owned elsewhere. Unsupported tracker permission settings or unresolved default versions return 503. Timestamps without a time zone are interpreted as UTC.
+
+Public project memberships follow the built-in `view_members` read permission for active and closed projects. Lists include locked accounts and groups in membership ID order. Use `offset` or `page` with `limit` (25 by default, up to 100). Suppress pagination metadata with `nometa=1` or `X-Redmine-Nometa`. Group labels use the bundled translations and membership responses vary by `Accept-Language`. Each page preserves separate direct and inherited grants, up to 2,048 assignments.
+
+The role list returns up to 256 non-built-in roles in position order. Role details also accept built-in role IDs and expose the stored permission order, assignability and visibility settings. A detail supports up to 256 permissions in 16 KiB of stored data. Role routes and individual memberships accept no query parameters.
 
 Category reads require issue tracking and permission to view issues or manage categories. The category list includes a total unless suppressed with `nometa=1` or `X-Redmine-Nometa`. The wiki index requires the wiki module and permission to view wiki pages. It returns page titles, parent titles, versions, project references and timestamps. Each list is limited to 256 entries. Oversized lists and ambiguous wiki records return 503 without a partial response.
 
@@ -151,7 +159,7 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, compare project membership lists and details with Rails. Check role grants, user and group visibility, inherited memberships, paging and project status. Keep authenticated requests and default traffic on Rails through these comparisons.
+Next, compare user profile reads with Rails. Check principal visibility, private fields, visible project memberships, account status and the anonymous access policy. Keep authenticated requests and default traffic on Rails through these comparisons.
 
 Full data compatibility still requires representative database and attachment migration tests. Track unchanged Ruby extensions in [plugin compatibility](PLUGIN_COMPATIBILITY.md). The remaining work includes authenticated routes, writes, background operations, the remaining RedMica and UI features, Gantt and agile parity, Git host reconciliation after missed events, and compatible dependency updates.
 

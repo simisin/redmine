@@ -21,6 +21,7 @@ from python_core_projects import (
 )
 from python_core_resources import RESOURCE_PATH, read_resource
 from python_core_issues import ISSUE_PATH, RELATION_PATH, read_issues, read_queries, read_relations
+from python_core_memberships import MEMBERSHIP_PATH, ROLE_PATH, read_memberships, read_roles
 from python_core_news import NEWS_PATH, read_news
 from python_core_queries import QUERY_PATH
 from python_core_time_entries import TIME_PATH, read_time_entries
@@ -97,6 +98,8 @@ class PythonCore:
         resource = RESOURCE_PATH.fullmatch(path)
         queries = QUERY_PATH.fullmatch(path)
         relation = RELATION_PATH.fullmatch(path)
+        membership = MEMBERSHIP_PATH.fullmatch(path)
+        role = ROLE_PATH.fullmatch(path)
         time_entry = TIME_PATH.fullmatch(path)
         # Readers that build attachment URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (NEWS_PATH, read_news),
@@ -105,7 +108,7 @@ class PythonCore:
             linked = pattern.fullmatch(path)
             if linked:
                 break
-        dynamic = project or resource or queries or time_entry or linked or relation
+        dynamic = project or resource or queries or time_entry or linked or relation or membership or role
         raw = scope.get("raw_path", path.encode())
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
                 or raw != path.encode() and not (linked and reader is read_wiki and raw == encoded_wiki_path(linked))):
@@ -160,14 +163,14 @@ class PythonCore:
                     elif queries:
                         extension = queries[1]
                         body = await asyncio.to_thread(read_queries, self.database, extension, raw_query, nometa)
-                    elif relation:
-                        extension = relation["format"]
-                        body = await asyncio.to_thread(read_relations, self.database, relation, raw_query)
-                    elif time_entry:
-                        extension = time_entry["format"]
-                        body = await asyncio.to_thread(
-                            read_time_entries, self.database, time_entry, raw_query, nometa, language,
-                        )
+                    elif relation or role:
+                        route, handler = (relation, read_relations) if relation else (role, read_roles)
+                        extension = route["format"]
+                        body = await asyncio.to_thread(handler, self.database, route, raw_query)
+                    elif time_entry or membership:
+                        route, handler = (time_entry, read_time_entries) if time_entry else (membership, read_memberships)
+                        extension = route["format"]
+                        body = await asyncio.to_thread(handler, self.database, route, raw_query, nometa, language)
                     elif linked:
                         extension = linked["format"]
                         scheme = self.public_scheme or scope.get("scheme", "http")
@@ -202,7 +205,7 @@ class PythonCore:
         digest = hashlib.sha256(body).hexdigest()[:32].encode("ascii")
         tag = b'"' + digest + b'"'
         cache_headers = ((b"cache-control", CACHE), (b"etag", b"W/" + tag))
-        if linked or time_entry:
+        if linked or time_entry or membership:
             cache_headers += ((b"vary", b"Accept-Language"),)
         if any(
             validator.strip() in (b"*", tag, b"W/" + tag)

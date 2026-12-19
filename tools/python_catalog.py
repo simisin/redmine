@@ -185,6 +185,8 @@ def _attributes(item: dict) -> str:
         attrs += f' name="{_escape_attribute(item["name"])}"'
     if "is_closed" in item:
         attrs += f' is_closed="{str(item["is_closed"]).lower()}"'
+    if item.get("inherited"):
+        attrs += ' inherited="true"'
     return attrs
 
 
@@ -199,6 +201,7 @@ ASSOCIATIONS = {
     **PROJECT_ASSOCIATIONS,
     "watchers": "user",
     "allowed_statuses": "status",
+    "roles": "role",
 }
 
 
@@ -241,10 +244,11 @@ def _xml_fields(item: dict) -> Iterator[str]:
             for relation in value:
                 yield f"<{ASSOCIATIONS[name]} {_attributes(relation)}/>"
             yield f"</{name}>"
-        elif name == "enabled_standard_fields":
-            yield '<enabled_standard_fields type="array">'
-            yield from (_tag("field", field) for field in value)
-            yield "</enabled_standard_fields>"
+        elif name in ("enabled_standard_fields", "permissions"):
+            child = "permission" if name == "permissions" else "field"
+            yield f'<{name} type="array">'
+            yield from (_tag(child, field) for field in value)
+            yield f"</{name}>"
         elif name == "custom_fields":
             yield '<custom_fields type="array">'
             for field in value:
@@ -266,6 +270,7 @@ COLLECTION_ITEMS = {
     **ITEM_NAMES, "projects": "project", "issue_categories": "issue_category", "wiki_pages": "wiki_page",
     "versions": "version", "issues": "issue", "queries": "query", "time_entries": "time_entry",
     "news": "news", "documents": "document", "files": "file", "relations": "relation",
+    "memberships": "membership", "roles": "role",
 }
 
 

@@ -56,6 +56,72 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     [field, hidden].compact.each(&:destroy!)
   end
 
+  test 'native membership reads include locked users and follow Rails project access' do
+    paths = %w[
+      /projects/ecookbook/memberships.json /projects/1/memberships.xml
+      /projects/1/memberships.json?limit=2&page=2 /projects/1/memberships.xml?limit=1&offset=1
+      /projects/1/memberships.xml?nometa=1 /projects/1/memberships.json?offset=99
+      /projects/3/memberships.xml /memberships/1.json /memberships/2.xml /memberships/4.json
+    ]
+    assert_catalog_parity(paths)
+    %w[/memberships/3.xml /projects/2/memberships.json /memberships/999999.json
+       /projects/999999/memberships.xml].each do |path|
+      get path
+      assert_includes [401, 404], response.status
+      assert_equal response.status, native_responses([path]).first['status']
+    end
+  end
+
+  test 'native memberships preserve group grants, inherited roles and user formatting' do
+    project = Project.find(5)
+    saved = project.attributes.slice('is_public', 'status')
+    project.update_columns(:is_public => true, :status => Project::STATUS_CLOSED)
+    with_settings(:user_format => 'lastname_comma_firstname') do
+      assert_catalog_parity(%w[/projects/5/memberships.xml /projects/5/memberships.json
+                               /memberships/6.xml /memberships/6.json /memberships/7.xml /memberships/7.json])
+      assert_equal [true, true], response.parsed_body.fetch('membership').fetch('roles').pluck('inherited')
+    end
+    project.update_column(:status, Project::STATUS_ARCHIVED)
+    %w[/projects/5/memberships.json /memberships/6.xml].each do |path|
+      get path
+      assert_response :forbidden
+      assert_equal response.status, native_responses([path]).first['status']
+    end
+  ensure
+    project.update_columns(saved) if saved
+  end
+
+  test 'native memberships localize the anonymous and non-member groups' do
+    role = Role.generate!(:permissions => [])
+    project = Project.find(1)
+    anonymous = Member.create!(:project => project, :principal => Group.anonymous, :roles => [role])
+    non_member = Member.create!(:project => project, :principal => Group.non_member, :roles => [role])
+    paths = %W[/projects/1/memberships.json /memberships/#{anonymous.id}.xml /memberships/#{non_member.id}.json]
+    assert_catalog_parity(paths, 'ja')
+    with_settings(:default_language => 'fr', :force_default_language_for_anonymous => '1') do
+      assert_catalog_parity(paths, 'ja')
+    end
+  ensure
+    anonymous&.destroy!
+    non_member&.destroy!
+    role&.destroy!
+  end
+
+  test 'native roles match givable roles and ordered permissions including built-ins' do
+    assert_catalog_parity(%w[/roles.json /roles.xml /roles/1.xml /roles/2.json /roles/4.json /roles/5.xml])
+    role = Role.generate!(:permissions => [], :name => 'Research & Operations')
+    paths = %W[/roles/#{role.id}.json /roles/#{role.id}.xml]
+    assert_catalog_parity(paths)
+    role.update!(:permissions => [:view_issues, :view_documents], :assignable => false)
+    assert_catalog_parity(paths)
+    path = '/roles/999999.json'
+    get path
+    assert_response :not_found
+    assert_equal response.status, native_responses([path]).first['status']
+  ensure
+    role&.destroy!
+  end
+
   test 'native projects match Rails tree order, pagination, identifiers and includes' do
     paths = %w[
       /projects.json /projects.xml /projects/1.json /projects/ecookbook.xml

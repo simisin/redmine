@@ -181,10 +181,10 @@ def assignees(db: sqlite3.Connection, ids: set[int], *, anonymous: str | None = 
     rows = db.execute(
         f"SELECT id, type, firstname, lastname, login FROM users WHERE id IN ({marks})", tuple(ids),
     ).fetchall()
-    return {row["id"]: _display_name(row, fmt, anonymous) for row in rows}
+    return {row["id"]: display_name(row, fmt, anonymous) for row in rows}
 
 
-def _display_name(person: sqlite3.Row, fmt: str, anonymous: str | None = None) -> dict:
+def display_name(person: sqlite3.Row, fmt: str, anonymous: str | None = None) -> dict:
     identifier = _id(person["id"])
     if person["type"] == "AnonymousUser" and anonymous is not None:
         return {"id": identifier, "name": anonymous}

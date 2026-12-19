@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Resolve anonymous issue author labels from the bundled Redmine locales."""
+"""Resolve built-in principal names from the bundled Redmine locales."""
 
 from __future__ import annotations
 
@@ -14,21 +14,23 @@ from python_tracker_xml_route import _text
 LOCALES = {path.stem.lower(): path for path in (Path(__file__).resolve().parents[1] / "config/locales").glob("*.yml")}
 
 
-@lru_cache(maxsize=128)
-def _label(locale: str) -> str:
+@lru_cache(maxsize=384)
+def _label(locale: str, key: str) -> str:
     # Only the single-line plain and double-quoted labels used in the distribution.
-    labels = re.findall(r"^  label_user_anonymous: (.+)$", LOCALES[locale].read_text(encoding="utf-8"), re.M)
+    labels = re.findall(rf"^  {key}: (.+)$", LOCALES[locale].read_text(encoding="utf-8"), re.M)
     if len(labels) != 1:
-        raise ValueError("Missing or ambiguous anonymous label")
+        raise ValueError("Missing or ambiguous principal label")
     value = labels[0].strip()
     if value.startswith('"'):
         value = json.loads(value)
     elif not value or not value[0].isalpha() or "#" in value:
-        raise ValueError("Unsupported anonymous label")
+        raise ValueError("Unsupported principal label")
     return _text(value, required=True)
 
 
-def anonymous_name(settings: dict, header: bytes) -> str:
+def principal_label(settings: dict, header: bytes, kind: str) -> str:
+    key = {"AnonymousUser": "label_user_anonymous", "GroupAnonymous": "label_group_anonymous",
+           "GroupNonMember": "label_group_non_member"}[kind]
     default = settings.get("default_language", "en")
     forced = settings.get("force_default_language_for_anonymous", "0")
     if not isinstance(default, str) or forced not in ("0", "1"):
@@ -51,4 +53,8 @@ def anonymous_name(settings: dict, header: bytes) -> str:
                 break
     if locale not in LOCALES:
         raise ValueError("Unsupported default language")
-    return _label(locale)
+    return _label(locale, key)
+
+
+def anonymous_name(settings: dict, header: bytes) -> str:
+    return principal_label(settings, header, "AnonymousUser")

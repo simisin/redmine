@@ -155,6 +155,26 @@ UPDATE issue_statuses SET default_done_ratio=100 WHERE id=1;
 """
 
 
+MEMBERSHIPS = """
+ALTER TABLE roles ADD COLUMN name TEXT;
+ALTER TABLE roles ADD COLUMN position INTEGER;
+ALTER TABLE roles ADD COLUMN assignable INTEGER DEFAULT 1;
+ALTER TABLE roles ADD COLUMN issues_visibility TEXT DEFAULT 'default';
+ALTER TABLE roles ADD COLUMN users_visibility TEXT DEFAULT 'all';
+UPDATE roles SET name='Anonymous', position=1, assignable=0 WHERE id=5;
+UPDATE roles SET name='Reviewer & editor', position=2 WHERE id=8;
+INSERT INTO roles(id,builtin,permissions,name,position) VALUES
+    (9,0,'---\n- :view_issues\n- :edit_issues\n- :view_issues\n','Manager',1);
+ALTER TABLE member_roles ADD COLUMN id INTEGER;
+ALTER TABLE member_roles ADD COLUMN inherited_from INTEGER;
+INSERT INTO users(id,type,status,admin,lastname) VALUES(14,'GroupNonMember',1,0,'GroupNonMember');
+UPDATE users SET status=3 WHERE id=21;
+INSERT INTO members VALUES(1,21,1),(2,22,1),(3,13,1),(4,14,1),(5,21,2),(6,21,4),(7,21,5);
+INSERT INTO member_roles VALUES(1,8,3,1),(1,9,2,NULL),(2,8,1,NULL),(1,8,4,5),(3,9,5,NULL),(4,8,6,NULL),
+    (6,999,7,NULL);
+"""
+
+
 DOCUMENTS = """
 CREATE TABLE documents(id INTEGER PRIMARY KEY,project_id INTEGER,category_id INTEGER,
     title TEXT,description TEXT,created_on TEXT);
@@ -828,7 +848,10 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_standalone_uvicorn_without_a_ruby_runtime(self):
         files = self._attachment_storage()
-        self.db.executescript("UPDATE roles SET permissions=permissions || '- :manage_issue_relations\n' WHERE id=5;")
+        self.db.executescript(MEMBERSHIPS + """
+            DELETE FROM members WHERE user_id=13;
+            UPDATE roles SET permissions=permissions || '- :manage_issue_relations\n' WHERE id=5;
+        """)
         socket = self.path.parent / "core.sock"
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "uvicorn", "--app-dir", str(Path(__file__).resolve().parents[1] / "tools"),
@@ -853,6 +876,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                              "/issues.json", "/issues/1.xml", "/projects/cookbook/issues.xml?status_id=*",
                              "/issues/1/relations.json", "/relations/3.xml",
                              "/attachments/1.json", "/attachments/2.xml",
+                             "/projects/cookbook/memberships.xml", "/memberships/2.json", "/roles/5.xml", "/roles.json",
                              "/issues/1.xml?include=journals,relations,children,attachments",
                              "/issues/1.json?include=watchers,changesets,allowed_statuses",
                              "/queries.xml", "/queries.json?type=TimeEntryQuery", "/issues.json?query_id=4",
@@ -1000,10 +1024,77 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("Anonyme", changed.json()["issue"]["author"]["name"])
 
     async def test_bundled_anonymous_names_are_available(self):
-        from python_core_locale import LOCALES, anonymous_name
+        from python_core_locale import LOCALES, anonymous_name, principal_label
         self.assertIn("en", LOCALES)
         for language in LOCALES:
             self.assertTrue(anonymous_name({"default_language": language}, b""), language)
+            for kind in ("GroupAnonymous", "GroupNonMember"):
+                self.assertTrue(principal_label({"default_language": language}, b"", kind), language)
+
+    async def test_membership_pages_and_inherited_grants(self):
+        self.db.executescript(MEMBERSHIPS)
+        url = "/projects/cookbook/memberships"
+        listing = (await self.client.get(url + ".json?limit=2")).json()
+        self.assertEqual((4, 0, 2), (listing["total_count"], listing["offset"], listing["limit"]))
+        locked, group = listing["memberships"]
+        self.assertEqual({"id": 21, "name": "Test User"}, locked["user"])
+        self.assertEqual({"id": 22, "name": "QA & Ops"}, group["group"])
+        self.assertEqual([9, 8, 8], [role["id"] for role in locked["roles"]])
+        self.assertNotIn("inherited", locked["roles"][0])
+        self.assertTrue(locked["roles"][1]["inherited"])
+        self.assertEqual(locked, (await self.client.get("/memberships/1.json")).json()["membership"])
+        xml = ElementTree.fromstring((await self.client.get("/memberships/1.xml")).content)
+        self.assertEqual({"id": "8", "name": "Reviewer & editor", "inherited": "true"},
+                         xml.findall("roles/role")[1].attrib)
+        page = (await self.client.get(url + ".json?limit=2&page=2&nometa=1", headers={"Accept-Language": "ja"})).json()
+        self.assertEqual({"memberships"}, page.keys())
+        self.assertEqual("匿名ユーザー", page["memberships"][0]["group_anonymous"]["name"])
+        self.assertEqual("非メンバー", page["memberships"][1]["group_non_member"]["name"])
+        empty = await self.client.get(url + ".xml?offset=20", headers={"X-Redmine-Nometa": "1"})
+        self.assertEqual({"type": "array"}, ElementTree.fromstring(empty.content).attrib)
+        self.assertEqual([], (await self.client.get("/memberships/6.json")).json()["membership"]["roles"])
+
+    async def test_membership_revalidation_and_project_access(self):
+        self.db.executescript(MEMBERSHIPS)
+        path = "/memberships/3.json"
+        original = await self.client.get(path)
+        headers = {"If-None-Match": original.headers["etag"]}
+        cached = await self.client.get(path, headers=headers)
+        self.assertEqual(304, cached.status_code)
+        self.assertEqual("Accept-Language", cached.headers["vary"])
+        changed = await self.client.get(path, headers={**headers, "Accept-Language": "ja"})
+        self.assertEqual(200, changed.status_code)
+        with self.db:
+            self.db.execute("UPDATE projects SET is_public=0 WHERE id=1")
+        for target, status in [
+            (path, 401), ("/projects/cookbook/memberships.xml", 401), ("/memberships/5.json", 401),
+            ("/memberships/7.json", 403), ("/projects/archive/memberships.xml", 403),
+            ("/memberships/999.xml", 404), ("/projects/999/memberships.json", 404),
+            ("/memberships/1.xml?offset=0", 400), ("/projects/1/memberships.xml?limit=1&limit=2", 400),
+            ("/memberships/9223372036854775808.xml", 404),
+        ]:
+            denied = await self.client.get(target, headers=headers)
+            self.assertEqual(status, denied.status_code, target)
+            self.assertNotIn("etag", denied.headers)
+        self.assertEqual(405, (await self.client.put(path)).status_code)
+
+    async def test_role_visibility_permissions_and_limits(self):
+        self.db.executescript(MEMBERSHIPS)
+        roles = (await self.client.get("/roles.json")).json()["roles"]
+        self.assertEqual([9, 8], [r["id"] for r in roles])
+        self.assertEqual({"id", "name"}, roles[0].keys())
+        self.assertFalse((await self.client.get("/roles/5.json")).json()["role"]["assignable"])
+        xml = ElementTree.fromstring((await self.client.get("/roles/9.xml")).content)
+        self.assertEqual(["view_issues", "edit_issues", "view_issues"],
+                         [x.text for x in xml.findall("permissions/permission")])
+        self.assertEqual([], (await self.client.get("/roles/8.json")).json()["role"]["permissions"])
+        self.assertEqual(400, (await self.client.get("/roles.json?limit=1")).status_code)
+        self.assertEqual(404, (await self.client.get("/roles/999.xml")).status_code)
+        with self.db:
+            self.db.execute("UPDATE roles SET permissions=? WHERE id=9", (":view_issues\n" * 257,))
+            self.db.execute("DELETE FROM users WHERE id=21")
+        self.assertEqual(503, (await self.client.get("/roles/9.json")).status_code)
+        self.assertEqual(503, (await self.client.get("/projects/1/memberships.xml")).status_code)
 
     async def test_saved_query_visibility_before_paging_and_revalidation(self):
         original = await self.client.get("/queries.json")
