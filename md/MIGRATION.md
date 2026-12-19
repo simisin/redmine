@@ -40,6 +40,7 @@ The final architecture has a Python ASGI application as the public core. A priva
 - `/projects/{id-or-identifier}/documents`
 - `/documents/{id}`
 - `/projects/{id-or-identifier}/files`
+- `/attachments/{id}`
 
 Use a plugin-free Redmine SQLite database under the application account. Start with a disposable copy in a private directory. The application requires both `rest_api_enabled=1` and `login_required=0` as explicit rows in `settings` and a single anonymous principal. Preserve the database and its WAL sidecars as a consistent set when using WAL mode. A private local example using Python 3.11 or newer follows.
 
@@ -134,7 +135,11 @@ Relation routes take no query parameters. They retain the stored direction and s
 
 A page can include up to 256 attachments and 2,048 relation entries. A detail request can read up to 256 issues in the subtree including the root, 32 descendant levels, 256 journals and 2,048 journal details. Linked repository projects, visible changesets, watchers and candidate statuses each have a limit of 256. Exceeding a limit returns 503 without a partial response.
 
-Issue, news, document, file and time entry responses use the bundled Redmine translations in `config/locales` for anonymous names, including journal and attachment authors. Keep this directory with the standalone reader. Unless `force_default_language_for_anonymous` is enabled, the reader tries the highest-weight `Accept-Language` tag and its base language before using `default_language` (English if unset). Issue, news, document, file and time entry responses include `Vary: Accept-Language` on both 200 and 304 responses. Restart the reader after updating the bundled translations.
+Issue, news, document, file, wiki page, attachment detail and time entry responses use the bundled Redmine translations in `config/locales` for anonymous names, including journal and attachment authors. Keep this directory with the standalone reader. Unless `force_default_language_for_anonymous` is enabled, the reader tries the highest-weight `Accept-Language` tag and its base language before using `default_language` (English if unset). These responses include `Vary: Accept-Language` on both 200 and 304 responses. Restart the reader after updating the bundled translations.
+
+For standalone attachment details, set `REDMINE_PYTHON_CORE_FILES` to the absolute path of the matching Redmine attachment store. Mount it read-only. This route requires POSIX descriptor-relative file access and returns 503 without configured storage. It accepts regular files at the root or in Redmine's `YYYY/MM` directories. Missing files and symlinks inside the store return 404. The reader checks file readability before parent visibility and ETag revalidation. Embedded metadata on other routes needs no storage mount.
+
+The detail route accepts no query parameters. It checks the issue, document, news item, message board, wiki page or project that owns the file. Version attachments use the owning project's file permission even for shared versions. An unassigned upload must belong to the anonymous user. Attachment custom fields require a matching value, a visible field and a visible issue, time entry, project, version or document. The time entry owner check follows the individual entry rule, which can differ from the list scope. Keep other custom field owners and plugin containers on Rails.
 
 Python returns attachment metadata. Route downloads and thumbnails to Rails. Links use `REDMINE_PYTHON_CORE_PUBLIC_HOST` and the ASGI request scheme. Set `REDMINE_PYTHON_CORE_PUBLIC_SCHEME` to `https` when TLS terminates at the proxy. The override accepts `http` or `https`. Match `REDMINE_PYTHON_CORE_THUMBNAILS` to the serving application's capabilities. Use `none` (default) to omit thumbnail links, `images` for ImageMagick or `images_and_pdf` when Ghostscript also supports PDF and Illustrator thumbnails.
 
@@ -146,7 +151,7 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, compare attachment detail metadata against Rails across container types. Verify the parent record's visibility, unassigned attachments, author names, encoded filenames, thumbnail links and changes to access between reads. Keep downloads and default traffic on Rails through these comparisons.
+Next, compare project membership lists and details with Rails. Check role grants, user and group visibility, inherited memberships, paging and project status. Keep authenticated requests and default traffic on Rails through these comparisons.
 
 Full data compatibility still requires representative database and attachment migration tests. Track unchanged Ruby extensions in [plugin compatibility](PLUGIN_COMPATIBILITY.md). The remaining work includes authenticated routes, writes, background operations, the remaining RedMica and UI features, Gantt and agile parity, Git host reconciliation after missed events, and compatible dependency updates.
 
