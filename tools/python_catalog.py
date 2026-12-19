@@ -202,8 +202,9 @@ ASSOCIATIONS = {
 }
 
 
-ISSUE_ARRAYS = {
+NESTED_ARRAYS = {
     "attachments": ("attachment", ()),
+    "comments": ("comment", ("id",)),
     "children": ("issue", ("id",)),
     "changesets": ("changeset", ("revision",)),
     "journals": ("journal", ("id",)),
@@ -212,8 +213,8 @@ ISSUE_ARRAYS = {
 }
 
 
-def _issue_array(name: str, entries: list[dict]) -> Iterator[str]:
-    child, attributes = ISSUE_ARRAYS[name]
+def _nested_array(name: str, entries: list[dict]) -> Iterator[str]:
+    child, attributes = NESTED_ARRAYS[name]
     yield f'<{name} type="array">'
     for entry in entries:
         attrs = "".join(
@@ -233,8 +234,8 @@ def _xml_fields(item: dict) -> Iterator[str]:
     for name, value in item.items():
         if isinstance(value, dict):
             yield f"<{name} {_attributes(value)}/>"
-        elif name in ISSUE_ARRAYS:
-            yield from _issue_array(name, value)
+        elif isinstance(value, list) and name in NESTED_ARRAYS:
+            yield from _nested_array(name, value)
         elif name in ASSOCIATIONS:
             yield f'<{name} type="array">'
             for relation in value:
@@ -264,6 +265,7 @@ def _xml_fields(item: dict) -> Iterator[str]:
 COLLECTION_ITEMS = {
     **ITEM_NAMES, "projects": "project", "issue_categories": "issue_category", "wiki_pages": "wiki_page",
     "versions": "version", "issues": "issue", "queries": "query", "time_entries": "time_entry",
+    "news": "news",
 }
 
 

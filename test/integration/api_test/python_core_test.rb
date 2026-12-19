@@ -367,6 +367,66 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'native news matches Rails lists, details, comments and attachments' do
+    paths = %w[
+      /news.json /news.xml /news.xml?limit=1&page=2 /news.json?offset=1&nometa=1
+      /projects/ecookbook/news.xml /projects/1/news.json?limit=1 /news.xml?project_id=1
+      /news/1.json /news/1.xml?include=comments /news/2.xml?include=attachments,comments
+      /news/1.json?include=comments,attachments /news/1.xml?include=attachments,comments
+    ]
+    assert_catalog_parity(paths)
+    news = News.find(1)
+    comment = Comment.find(1)
+    attachment = Attachment.find(1)
+    original = news.attributes.slice('author_id', 'summary')
+    author = comment.author_id
+    container = attachment.attributes.slice('container_id', 'container_type', 'author_id')
+    anonymous = User.anonymous.id
+    news.update_columns(:author_id => anonymous, :summary => '　')
+    comment.update_column(:author_id, anonymous)
+    attachment.update_columns(:container_id => 1, :container_type => 'News', :author_id => anonymous)
+    assert_catalog_parity(paths, 'ja')
+    assert_includes response.body, '匿名ユーザー'
+    assert_includes response.body, 'error281.txt'
+  ensure
+    attachment.update_columns(container) if container
+    comment.update_column(:author_id, author) if author
+    news.update_columns(original) if original
+  end
+
+  test 'native news matches SQLite paging for tied publication times and long descriptions' do
+    news = News.find(1)
+    original = news.attributes.slice('created_on', 'description')
+    news.update_columns(:created_on => News.find(2).created_on, :description => '長文' * 1024)
+    paths = %w[
+      /news.json?limit=1 /news.xml?limit=1&page=2
+      /projects/1/news.json?limit=1 /projects/1/news.xml?limit=1&page=2
+      /news/1.json /news/1.xml
+    ]
+    assert_catalog_parity(paths)
+  ensure
+    news.update_columns(original) if original
+  end
+
+  test 'native news visibility follows project grants and module status' do
+    %w[/news/3.xml /news/999999.json /projects/2/news.json /projects/missing/news.xml /projects/3/news.xml].each do |path|
+      get path
+      assert_includes [401, 403, 404], response.status, path
+      assert_equal response.status, native_responses([path]).first['status'], path
+    end
+    role = Role.generate!(:permissions => [:view_issues])
+    member = Member.create!(:project => Project.find(1), :principal => Group.anonymous, :roles => [role])
+    assert_catalog_parity(%w[/news.json /news.xml])
+    %w[/news/1.json?include=comments /projects/1/news.xml].each do |path|
+      get path
+      assert_response :unauthorized
+      assert_equal response.status, native_responses([path]).first['status'], path
+    end
+  ensure
+    member&.destroy!
+    role&.destroy!
+  end
+
   test 'native time entries match Rails lists, projects, filters and details' do
     paths = %w[
       /time_entries.json /time_entries.xml /time_entries/1.json /time_entries/4.xml

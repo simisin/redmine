@@ -107,13 +107,14 @@ def _children(db: sqlite3.Connection, access: Access, item: dict) -> None:
             parents[identifier] = node["children"], depth + 1, left, right
 
 
-def _attachments(db: sqlite3.Connection, items: dict, origin: str, thumbnails: str, resolve: ResolveNames) -> None:
+def add_attachments(db: sqlite3.Connection, container: str, items: dict, origin: str,
+                    thumbnails: str, resolve: ResolveNames) -> None:
     marks = ",".join("?" for _ in items)
     rows = _rows(db, f"""
         SELECT id, container_id, filename, filesize, content_type, description, author_id, created_on
-        FROM attachments WHERE container_type='Issue' AND container_id IN ({marks})
+        FROM attachments WHERE container_type=? AND container_id IN ({marks})
         ORDER BY created_on, id
-    """, tuple(items))
+    """, (container, *items))
     authors = resolve({_id(r["author_id"]) for r in rows if r["author_id"] is not None})
     for item in items.values():
         item["attachments"] = []
@@ -284,7 +285,7 @@ def add_includes(db: sqlite3.Connection, access: Access, page: list[dict], reque
     if "children" in requested:
         _children(db, access, page[0])
     if "attachments" in requested:
-        _attachments(db, items, origin, thumbnails, resolve)
+        add_attachments(db, "Issue", items, origin, thumbnails, resolve)
     if "relations" in requested:
         _relations(db, access, items, detail)
     if "changesets" in requested:
