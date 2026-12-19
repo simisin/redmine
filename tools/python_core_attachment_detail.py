@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Public attachment metadata with Redmine storage and container checks."""
+"""Attachment metadata with Redmine storage and container checks."""
 
 from __future__ import annotations
 
@@ -11,11 +11,13 @@ import stat
 from contextlib import ExitStack
 from pathlib import Path
 
-from python_catalog import LoginRequired, _boolean, document, public_snapshot
+from python_catalog import LoginRequired, _boolean, document
+from python_core_auth import Caller
 from python_core_attachments import attachment_metadata, author_resolver
 from python_core_issues import project_access
 from python_core_projects import (
-    InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, anonymous_roles, permissions_for, project_row, require_public,
+    InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_roles, project_row, resource_snapshot,
+    visible_project,
 )
 from python_core_resources import resource_permissions
 from python_trackers_route import _id
@@ -63,8 +65,8 @@ def _check_file(root: Path, directory: str | None, filename: str) -> None:
             raise
 
 
-def _visible_issue(db: sqlite3.Connection, identifier: int) -> int:
-    visible, args = project_access(db).visible()
+def _visible_issue(db: sqlite3.Connection, identifier: int, caller: Caller | None) -> int:
+    visible, args = project_access(db, caller=caller).visible()
     issue = db.execute(
         f"SELECT i.project_id FROM issues i WHERE i.id=? AND {visible}", (identifier, *args),
     ).fetchone()
@@ -73,29 +75,25 @@ def _visible_issue(db: sqlite3.Connection, identifier: int) -> int:
     return _id(issue[0])
 
 
-def _visible_time_entry(db: sqlite3.Connection, owner: int) -> int:
+def _visible_time_entry(db: sqlite3.Connection, owner: int, caller: Caller | None) -> int:
     entry = db.execute("""
-        SELECT t.project_id, u.type FROM time_entries t
+        SELECT t.project_id, t.user_id, u.type FROM time_entries t
         LEFT JOIN users u ON u.id=t.user_id WHERE t.id=?
     """, (owner,)).fetchone()
     if entry is None:
         raise LoginRequired
     pid = _id(entry["project_id"])
-    access = project_access(db, time_only=True)
+    access = project_access(db, time_only=True, caller=caller)
     if pid in access.time_projects:
         return pid
     # TimeEntry#visible? compares the owner even for the anonymous user.
-    if pid in access.show_hours and entry["type"] == "AnonymousUser":
-        roles = [r["id"] for r in access.roles[pid] if "view_time_entries" in permissions_for([r])]
-        marks = ",".join("?" for _ in roles)
-        if db.execute(
-            f"SELECT 1 FROM roles WHERE time_entries_visibility='own' AND id IN ({marks}) LIMIT 1", roles,
-        ).fetchone():
-            return pid
+    own = entry["user_id"] == caller.user["id"] if caller else entry["type"] == "AnonymousUser"
+    if pid in access.show_hours and own:
+        return pid
     raise LoginRequired
 
 
-def _custom_value(db: sqlite3.Connection, identifier: int, attachment_id: int) -> None:
+def _custom_value(db: sqlite3.Connection, identifier: int, attachment_id: int, caller: Caller | None) -> None:
     field = db.execute("""
         SELECT v.customized_type, v.customized_id, f.id, f.visible
         FROM custom_values v JOIN custom_fields f ON f.id=v.custom_field_id
@@ -106,24 +104,22 @@ def _custom_value(db: sqlite3.Connection, identifier: int, attachment_id: int) -
         raise LoginRequired
     kind, owner = field["customized_type"], _id(field["customized_id"])
     if kind == "Issue":
-        pid = _visible_issue(db, owner)
+        pid = _visible_issue(db, owner, caller)
     elif kind == "TimeEntry":
-        pid = _visible_time_entry(db, owner)
+        pid = _visible_time_entry(db, owner, caller)
     elif kind in ("Project", "Version", "Document"):
         pid = _container_project(db, kind, owner)
         if kind == "Project":
-            require_public(project_row(db, str(pid)))
-        elif kind == "Version":
-            if pid not in project_access(db).trackers:
-                raise LoginRequired
+            visible_project(db, str(pid), caller)
         else:
-            resource_permissions(db, project_row(db, str(pid)), "documents")
+            module = "issue_tracking" if kind == "Version" else "documents"
+            resource_permissions(db, project_row(db, str(pid), caller), module, caller)
     else:
         raise LoginRequired
-    if not _boolean(field["visible"]):
+    if not _boolean(field["visible"]) and not (caller and caller.admin):
         if kind == "Document":
             raise LoginRequired
-        roles = anonymous_roles(db, [pid])[pid]
+        roles = project_roles(db, [pid], caller)[pid]
         marks = ",".join("?" for _ in roles)
         if not db.execute(
             f"SELECT 1 FROM custom_fields_roles WHERE custom_field_id=? AND role_id IN ({marks}) LIMIT 1",
@@ -139,30 +135,39 @@ def _container_project(db: sqlite3.Connection, kind: str, owner: int) -> int:
     return _id(project[0])
 
 
-def _authorize(db: sqlite3.Connection, row: sqlite3.Row) -> None:
+def _authorize(db: sqlite3.Connection, row: sqlite3.Row, caller: Caller | None) -> None:
     if row["container_id"] is None:
-        if not db.execute("SELECT 1 FROM users WHERE id=? AND type='AnonymousUser'", (row["author_id"],)).fetchone():
+        if caller:
+            if row["author_id"] != caller.user["id"]:
+                raise LoginRequired
+        elif not db.execute("SELECT 1 FROM users WHERE id=? AND type='AnonymousUser'", (row["author_id"],)).fetchone():
             raise LoginRequired
         return
     owner = _id(row["container_id"])
     kind = row["container_type"]
     if kind == "Issue":
-        _visible_issue(db, owner)
+        _visible_issue(db, owner, caller)
     elif kind == "CustomValue":
-        _custom_value(db, owner, row["id"])
+        _custom_value(db, owner, row["id"], caller)
     elif kind in CONTAINERS:
         pid = _container_project(db, kind, owner)
-        resource_permissions(db, project_row(db, str(pid)), CONTAINERS[kind][1])
+        # Version delegates to Project#attachments_visible?, which also checks view_project.
+        if kind in ("Project", "Version"):
+            project = visible_project(db, str(pid), caller)
+        else:
+            project = project_row(db, str(pid), caller)
+        resource_permissions(db, project, CONTAINERS[kind][1], caller)
     else:
         raise LoginRequired
 
 
 def read_attachment(path: Path, route: re.Match[str], query: bytes, nometa: bool,
-                    origin: str, thumbnails: str, language: bytes, *, files: Path | None) -> bytes:
+                    origin: str, thumbnails: str, language: bytes, *, files: Path | None,
+                    credential: tuple[bytes, bytes] | None = None) -> bytes:
     if query:
         raise InvalidProjectQuery
     identifier = int(route["id"])
-    with public_snapshot(path) as db:
+    with resource_snapshot(path, credential) as (db, caller):
         if files is None:
             raise ValueError("Attachment storage is not configured")
         if not 0 < identifier <= 2**63 - 1:
@@ -176,9 +181,11 @@ def read_attachment(path: Path, route: re.Match[str], query: bytes, nometa: bool
             raise ProjectNotFound
         _check_file(files, row["disk_directory"], row["disk_filename"])
         try:
-            _authorize(db, row)
-        except (ProjectNotFound, ProjectUnavailable) as exc:
+            _authorize(db, row, caller)
+        except (LoginRequired, ProjectNotFound, ProjectUnavailable) as exc:
             # AttachmentsController denies access when the parent is not visible.
+            if caller:
+                raise ProjectUnavailable from exc
             raise LoginRequired from exc
-        authors = author_resolver(db, language)({_id(row["author_id"])}) if row["author_id"] is not None else {}
+        authors = author_resolver(db, language, caller)({_id(row["author_id"])}) if row["author_id"] is not None else {}
         return document("attachment", attachment_metadata(row, authors, origin, thumbnails), route["format"])

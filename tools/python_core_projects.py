@@ -463,6 +463,31 @@ def permissions_for(roles: list[sqlite3.Row]) -> set[str]:
     return permissions
 
 
+def global_permission(db: sqlite3.Connection, caller: Caller | None, permission: str) -> bool:
+    if caller and caller.admin:
+        return True
+    if caller and not caller.permits_scope(permission):
+        return False
+    builtin = db.execute("SELECT permissions FROM roles WHERE builtin=? LIMIT 2", (1 if caller else 2,)).fetchall()
+    if len(builtin) != 1:
+        raise ValueError("Ambiguous built-in role")
+    if permission in permissions_for(builtin):
+        return True
+    if not caller:
+        return False
+    # User#roles uses non-member group roles only in the absence of personal roles.
+    sql = """SELECT DISTINCT r.id,r.permissions FROM roles r JOIN member_roles mr ON mr.role_id=r.id
+             JOIN members m ON m.id=mr.member_id JOIN projects p ON p.id=m.project_id
+             WHERE p.status<>9 AND """
+    roles = db.execute(sql + "m.user_id=? LIMIT ?", (caller.user["id"], MAX_VALUES + 1)).fetchall()
+    if not roles:
+        roles = db.execute(sql + """p.is_public=1 AND m.user_id IN (
+            SELECT id FROM users WHERE type='GroupNonMember') LIMIT ?""", (MAX_VALUES + 1,)).fetchall()
+    if len(roles) > MAX_VALUES:
+        raise ValueError("Too many global roles")
+    return permission in permissions_for(roles)
+
+
 def _visible_trackers(roles: list[sqlite3.Row]) -> set[int] | None:
     allowed = set()
     for role in roles:

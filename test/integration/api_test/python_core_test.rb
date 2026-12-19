@@ -1017,6 +1017,113 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     issue&.reload&.destroy!
   end
 
+  test 'authenticated content matches private projects and localized authors after membership changes' do
+    https!
+    set_fixtures_attachments_directory
+    user = User.generate!(:language => 'ja')
+    role = Role.generate!(:permissions => [:view_news, :view_wiki_pages, :view_wiki_edits, :view_documents, :view_files])
+    member = User.add_to_project(user, Project.find(1), role)
+    attachment = Attachment.find(6)
+    saved = attachment.attributes.slice('container_id', 'container_type', 'author_id')
+    attachment.update_columns(:container_id => 3, :container_type => 'News', :author_id => User.anonymous.id)
+    field = DocumentCustomField.create!(:name => 'Internal code', :field_format => 'string')
+    CustomValue.create!(:customized => Document.find(1), :custom_field => field, :value => 'Internal')
+    field.update_column(:visible, false)
+    ordinary = %w[/news.json /news.xml?limit=1&page=2 /projects/ecookbook/news.json /news/1.xml?include=comments
+                  /projects/1/wiki/index.xml /projects/1/wiki.json?version=2 /projects/1/wiki/CookBook_documentation/3.xml
+                  /projects/1/wiki/Page_with_an_inline_image.json?include=attachments
+                  /projects/ecookbook/documents.xml /documents/1.json?include=attachments /projects/1/files.json?sort=size:desc]
+    restricted = %w[/projects/2/news.xml /news/3.json?include=comments,attachments /projects/2/wiki/index.json
+                    /projects/2/wiki.xml /attachments/6.xml /attachments/6.json]
+    Rails.logger.silence do
+      token = Token.create!(:user => user, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      assert_authenticated_parity(ordinary, headers)
+      assert_authenticated_denial(restricted, headers, 403)
+      assert_authenticated_denial(%w[/projects/missing/news.xml /documents/999999.xml /attachments/999999.json], headers, 404)
+      private_member = User.add_to_project(user, Project.find(2), role)
+      begin
+        assert_authenticated_parity(ordinary + restricted, headers)
+        assert_includes response.body, '匿名ユーザー'
+      ensure
+        private_member.destroy!
+      end
+      assert_authenticated_denial(restricted, headers, 403)
+      user.update_column(:admin, true)
+      assert_authenticated_parity(restricted + ordinary + %w[/documents/1.xml], headers)
+      assert_not_includes response.body, 'Internal code'
+      assert_authenticated_denial(%w[/projects/2/documents.xml /projects/2/files.json], headers, 403)
+      attachment.update_columns(:container_type => nil, :container_id => nil)
+      assert_authenticated_denial(%w[/attachments/6.json], headers, 403)
+      attachment.update_column(:author_id, user.id)
+      assert_authenticated_parity(%w[/attachments/6.xml], headers)
+    end
+  ensure
+    https!(false)
+    attachment.update_columns(saved) if saved
+    set_tmp_attachments_directory
+    field&.destroy!
+    member&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
+  test 'authenticated content scopes distinguish history, redirects, file lists and metadata' do
+    https!
+    set_fixtures_attachments_directory
+    user = User.generate!
+    basic = 'view_files view_wiki_pages'
+    full = "#{basic} view_project view_wiki_edits view_documents view_news view_issues"
+    role = Role.generate!(:permissions => full.split.map(&:to_sym))
+    member = User.add_to_project(user, Project.find(1), role)
+    attachment = Attachment.find(6)
+    saved = attachment.attributes.slice('container_id', 'container_type')
+    attachment.update_columns(:container_type => 'Version', :container_id => 1)
+    redirect = WikiRedirect.create!(:wiki_id => 1, :title => 'Previous_title', :redirects_to => 'Another_page')
+    path = '/projects/1/wiki/Previous_title.xml'
+    lists = %w[/projects/1/files.xml /projects/1/wiki/index.json /projects/1/wiki.xml]
+    more = %w[/projects/1/wiki.json?version=2 /projects/1/wiki/CookBook_documentation/3.xml /news.xml
+              /projects/1/news.json /documents/1.xml /projects/1/documents.json /attachments/6.json]
+    Rails.logger.silence do
+      application = Doorkeeper::Application.create!(
+        :name => 'Project Content Test', :redirect_uri => 'http://localhost/callback', :scopes => full
+      )
+      begin
+        [basic, full].each do |scope|
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => user.id, :scopes => scope, :expires_in => 7200
+          )
+          headers = {'Authorization' => "Bearer #{token.plaintext_token}"}
+          assert_authenticated_parity(lists, headers)
+          if scope == basic
+            assert_authenticated_denial(more, headers, 403)
+            assert_authenticated_denial([path], headers, 404)
+          else
+            assert_authenticated_parity(more, headers)
+            get path, :headers => headers
+            assert_response :redirect
+            result = native_responses([path], :auth_headers => headers).first
+            assert_equal response.status, result['status']
+            assert_equal response.location, result['headers']['location']
+          end
+          token.revoke
+          assert_authenticated_denial(lists + more, headers, 401)
+        end
+      ensure
+        Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+        application.destroy!
+      end
+    end
+  ensure
+    https!(false)
+    redirect&.destroy!
+    attachment.update_columns(saved) if saved
+    set_tmp_attachments_directory
+    member&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
   test 'native attachment metadata requires a readable file before container access' do
     set_fixtures_attachments_directory
     assert_catalog_parity(%w[/attachments/4.json /attachments/5.xml /attachments/6.json /attachments/9.xml])
@@ -1771,7 +1878,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            files=Path(sys.argv[5]), avatar_server=sys.argv[6],
                            account_mode=mode, project_mode=mode, issue_mode=mode,
                            time_entry_mode=mode, query_mode=mode, membership_mode=mode, role_mode=mode, group_mode=mode,
-                           relation_mode=mode, category_mode=mode, version_mode=mode)
+                           relation_mode=mode, category_mode=mode, version_mode=mode,
+                           wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode)
           output = []
           headers = [(b"host", b"www.example.com")]
           if credentials:

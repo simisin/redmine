@@ -10,8 +10,8 @@ from pathlib import Path
 from python_catalog import MAX_ROWS, LoginRequired, _identity, document
 from python_core_auth import Caller
 from python_core_projects import (
-    ProjectNotFound, ProjectUnavailable, anonymous_roles, assignees, permissions_for,
-    project_roles, project_row, query_parameters, require_public, require_visible, resource_snapshot, timestamp,
+    ProjectNotFound, ProjectUnavailable, assignees, permissions_for,
+    project_roles, project_row, query_parameters, require_visible, resource_snapshot, timestamp,
 )
 from python_core_versions import read_versions
 from python_tracker_xml_route import _text
@@ -23,25 +23,29 @@ RESOURCE_PATH = re.compile(
 )
 
 
-def resource_permissions(db: sqlite3.Connection, project: sqlite3.Row, module: str) -> set[str]:
+def resource_permissions(db: sqlite3.Connection, project: sqlite3.Row, module: str,
+                         caller: Caller | None) -> set[str]:
     pid = _id(project["id"])
     enabled = db.execute(
         "SELECT 1 FROM enabled_modules WHERE project_id = ? AND name = ? LIMIT 1", (pid, module),
     ).fetchone()
     if not enabled:
         raise ProjectUnavailable
-    require_public(project)
-    roles = anonymous_roles(db, [pid])[pid]
-    granted = permissions_for(roles)
+    require_visible(db, project, caller, permission=None)
     permission = {"wiki": "view_wiki_pages", "news": "view_news", "boards": "view_messages",
-                  "documents": "view_documents", "files": "view_files"}[module]
+                  "documents": "view_documents", "files": "view_files", "issue_tracking": "view_issues"}[module]
+    if caller and caller.admin:
+        return {permission, "view_wiki_edits"} if module == "wiki" else {permission}
+    granted = permissions_for(project_roles(db, [pid], caller)[pid])
+    if caller and caller.scopes is not None:
+        granted.intersection_update(caller.scopes)
     if permission not in granted:
-        raise LoginRequired
+        raise ProjectUnavailable if caller else LoginRequired
     return granted
 
 
-def authorize_resource(db: sqlite3.Connection, project: sqlite3.Row, module: str) -> dict:
-    resource_permissions(db, project, module)
+def authorize_resource(db: sqlite3.Connection, project: sqlite3.Row, module: str, caller: Caller | None) -> dict:
+    resource_permissions(db, project, module, caller)
     return _identity(project)
 
 
@@ -54,9 +58,9 @@ def project_wiki(db: sqlite3.Connection, project: sqlite3.Row) -> sqlite3.Row:
     return wikis[0]
 
 
-def _wiki_pages(db: sqlite3.Connection, project: sqlite3.Row) -> list[dict]:
+def _wiki_pages(db: sqlite3.Connection, project: sqlite3.Row, caller: Caller | None) -> list[dict]:
     wiki = project_wiki(db, project)
-    identity = authorize_resource(db, project, "wiki")
+    identity = authorize_resource(db, project, "wiki", caller)
     # Finish the bounded read before validating rows so errors release the SQLite cursor.
     rows = db.execute(
         """
@@ -145,7 +149,7 @@ def read_resource(path: Path, route: re.Match[str], query: bytes, nometa: bool,
     versions = route["index"] == "versions" or route["version"] is not None
     with resource_snapshot(path, credential) as (db, caller):
         if route["index"] == "wiki/index":
-            items = _wiki_pages(db, project_row(db, route["key"]))
+            items = _wiki_pages(db, project_row(db, route["key"], caller), caller)
             return document("wiki_pages", items, fmt)
         items = _issue_resource(db, route, caller, versions)
         if not has_count:

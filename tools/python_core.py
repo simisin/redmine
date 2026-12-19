@@ -55,7 +55,9 @@ class PythonCore:
                  project_mode: str = "off", issue_mode: str = "off",
                  time_entry_mode: str = "off", query_mode: str = "off",
                  membership_mode: str = "off", role_mode: str = "off", group_mode: str = "off",
-                 relation_mode: str = "off", category_mode: str = "off", version_mode: str = "off"):
+                 relation_mode: str = "off", category_mode: str = "off", version_mode: str = "off",
+                 wiki_mode: str = "off", news_mode: str = "off", document_mode: str = "off",
+                 file_mode: str = "off", attachment_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -68,7 +70,8 @@ class PythonCore:
             raise ValueError("Invalid public scheme")
         self.public_scheme = public_scheme
         modes = (account_mode, project_mode, issue_mode, time_entry_mode, query_mode,
-                 membership_mode, role_mode, group_mode, relation_mode, category_mode, version_mode)
+                 membership_mode, role_mode, group_mode, relation_mode, category_mode, version_mode,
+                 wiki_mode, news_mode, document_mode, file_mode, attachment_mode)
         if any(mode not in AUTH_MODES for mode in modes):
             raise ValueError("Invalid authentication mode")
         self.account_mode = account_mode
@@ -82,6 +85,11 @@ class PythonCore:
         self.relation_mode = relation_mode
         self.category_mode = category_mode
         self.version_mode = version_mode
+        self.wiki_mode = wiki_mode
+        self.news_mode = news_mode
+        self.document_mode = document_mode
+        self.file_mode = file_mode
+        self.attachment_mode = attachment_mode
         if thumbnails not in ("none", "images", "images_and_pdf"):
             raise ValueError("Invalid attachment thumbnail mode")
         self.thumbnails = thumbnails
@@ -190,6 +198,14 @@ class PythonCore:
                     mode = self.project_mode
                 elif linked and reader is read_issues:
                     mode = self.issue_mode
+                elif (linked and reader is read_wiki) or (resource and resource["index"] == "wiki/index"):
+                    mode = self.wiki_mode
+                elif linked and reader is read_news:
+                    mode = self.news_mode
+                elif linked and reader is read_documents:
+                    mode = self.file_mode if linked["index"] == "files" else self.document_mode
+                elif linked and reader is self.attachment_reader:
+                    mode = self.attachment_mode
                 elif relation:
                     mode = self.relation_mode
                 elif resource and (resource["category"] or resource["index"] == "issue_categories"):
@@ -334,4 +350,9 @@ def create_app() -> PythonCore:
         relation_mode=os.environ.get("REDMINE_PYTHON_CORE_RELATION_MODE", "off"),
         category_mode=os.environ.get("REDMINE_PYTHON_CORE_CATEGORY_MODE", "off"),
         version_mode=os.environ.get("REDMINE_PYTHON_CORE_VERSION_MODE", "off"),
+        wiki_mode=os.environ.get("REDMINE_PYTHON_CORE_WIKI_MODE", "off"),
+        news_mode=os.environ.get("REDMINE_PYTHON_CORE_NEWS_MODE", "off"),
+        document_mode=os.environ.get("REDMINE_PYTHON_CORE_DOCUMENT_MODE", "off"),
+        file_mode=os.environ.get("REDMINE_PYTHON_CORE_FILE_MODE", "off"),
+        attachment_mode=os.environ.get("REDMINE_PYTHON_CORE_ATTACHMENT_MODE", "off"),
     )

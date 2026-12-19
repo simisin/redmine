@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Public wiki pages and stored revisions for the standalone SQLite reader."""
+"""Wiki pages and stored revisions for the standalone SQLite reader."""
 
 from __future__ import annotations
 
@@ -10,9 +10,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
-from python_catalog import LoginRequired, _identity, document, public_snapshot
+from python_catalog import LoginRequired, _identity, document
+from python_core_auth import Caller
 from python_core_attachments import add_attachments, author_resolver
-from python_core_projects import InvalidProjectQuery, ProjectNotFound, project_row, query_parameters, timestamp
+from python_core_projects import (
+    InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row, project_visibility,
+    query_parameters, resource_snapshot, timestamp,
+)
 from python_core_resources import project_wiki, resource_permissions
 from python_news_detail_xml_route import _text as bounded_text
 from python_tracker_xml_route import _text
@@ -56,13 +60,15 @@ def _page(db: sqlite3.Connection, wiki: int, title: str) -> sqlite3.Row | None:
     """, (wiki, _titleize(title))).fetchall())
 
 
-def _redirect(db: sqlite3.Connection, wiki: int, title: str, origin: str, version: str | None) -> WikiRedirect | None:
-    target = _one(db.execute("""
+def _redirect(db: sqlite3.Connection, wiki: int, title: str, origin: str, version: str | None,
+              caller: Caller | None) -> WikiRedirect | None:
+    visible, args = project_visibility("p", caller)
+    target = _one(db.execute(f"""
         SELECT r.redirects_to, w.id, p.id AS project_id, p.identifier FROM wiki_redirects r
         LEFT JOIN wikis w ON w.id=r.redirects_to_wiki_id
-        LEFT JOIN projects p ON p.id=w.project_id AND p.is_public=1 AND p.status IN (1,5)
+        LEFT JOIN projects p ON p.id=w.project_id AND {visible} AND p.status IN (1,5)
         WHERE r.wiki_id=? AND lower(r.title)=lower(?) LIMIT 2
-    """, (wiki, _titleize(title))).fetchall())
+    """, (*args, wiki, _titleize(title))).fetchall())
     if target is None:
         return None
     if target["project_id"] is None:
@@ -126,7 +132,8 @@ def _content(db: sqlite3.Connection, page_id: int, version: str | None) -> tuple
 
 
 def read_wiki(path: Path, route: re.Match[str], query: bytes, nometa: bool,
-              origin: str, thumbnails: str, language: bytes) -> bytes | WikiRedirect:
+              origin: str, thumbnails: str, language: bytes,
+              credential: tuple[bytes, bytes] | None = None) -> bytes | WikiRedirect:
     params = query_parameters(query, {"version", "include"})
     version = route["version"] or params.get("version")
     if version is not None and not re.fullmatch(r"[0-9]{1,19}", version):
@@ -134,21 +141,21 @@ def read_wiki(path: Path, route: re.Match[str], query: bytes, nometa: bool,
     includes = {v.strip() for v in params.get("include", "").split(",") if v.strip()}
     if includes - {"attachments"}:
         raise InvalidProjectQuery
-    with public_snapshot(path) as db:
-        project = project_row(db, route["key"])
+    with resource_snapshot(path, credential) as (db, caller):
+        project = project_row(db, route["key"], caller)
         wiki = project_wiki(db, project)
-        granted = resource_permissions(db, project, "wiki")
+        granted = resource_permissions(db, project, "wiki", caller)
         wiki_id = _id(wiki["id"])
         title = route["title"]
         if not title or not title.strip():
             title = _text(wiki["start_page"], required=True)
         page = _page(db, wiki_id, title)
         if page is None:
-            redirect = _redirect(db, wiki_id, title, origin, route["version"])
+            redirect = _redirect(db, wiki_id, title, origin, route["version"], caller)
             if redirect:
                 return redirect
         if version is not None and "view_wiki_edits" not in granted:
-            raise LoginRequired
+            raise ProjectUnavailable if caller else LoginRequired
         if page is None:
             raise ProjectNotFound
         page_id = _id(page["id"])
@@ -157,7 +164,7 @@ def read_wiki(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         if page["parent_id"] is not None:
             item["parent"] = {"title": _text(page["parent_title"], required=True)}
         item.update(text=bounded_text(text, MAX_TEXT), version=_id(content["version"]))
-        resolve = author_resolver(db, language)
+        resolve = author_resolver(db, language, caller)
         if content["author_id"] is not None:
             author_id = _id(content["author_id"])
             authors = resolve({author_id})
