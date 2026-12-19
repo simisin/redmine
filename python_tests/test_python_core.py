@@ -4,6 +4,7 @@
 import asyncio
 import hashlib
 import os
+import secrets
 import sqlite3
 import sys
 import tempfile
@@ -190,6 +191,21 @@ INSERT INTO custom_fields(id,position,type,name,visible,multiple) VALUES
     (41,1,'UserCustomField','Skills',1,1),(42,2,'UserCustomField','Private',0,0);
 INSERT INTO custom_values VALUES(81,'Principal',21,41,'A'),(82,'Principal',21,41,'B'),
     (83,'Principal',21,42,'hidden item'),(84,'User',21,41,'unrelated');
+"""
+
+
+ACCOUNTS = """
+ALTER TABLE users ADD COLUMN must_change_passwd INTEGER DEFAULT 0;
+ALTER TABLE users ADD COLUMN auth_source_id INTEGER;
+ALTER TABLE users ADD COLUMN twofa_scheme TEXT;
+CREATE TABLE oauth_applications(id INTEGER PRIMARY KEY);
+CREATE TABLE oauth_access_tokens(application_id INTEGER,resource_owner_id INTEGER,token TEXT,
+    scopes TEXT,created_at TEXT,expires_in INTEGER,revoked_at TEXT);
+CREATE TABLE tokens(id INTEGER PRIMARY KEY,action TEXT,value TEXT,user_id INTEGER,updated_on TEXT);
+INSERT INTO oauth_applications VALUES(1);
+INSERT INTO member_roles VALUES(5,8,10,NULL);
+CREATE TABLE auth_sources(id INTEGER PRIMARY KEY,name TEXT);
+INSERT INTO auth_sources VALUES(1,'Directory');
 """
 
 
@@ -887,9 +903,158 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                     self.db.execute(sql)
                 self.assertEqual(expected, (await client.get(path)).status_code, sql)
 
+    def _account_credentials(self):
+        self.db.executescript(MEMBERSHIPS + USER_PROFILES + ACCOUNTS)
+        bearer = secrets.token_urlsafe(32)
+        key = secrets.token_hex(20)
+        with self.db:
+            self.db.execute("INSERT INTO tokens VALUES(1,'api',?,21,NULL)", (key,))
+            self.db.execute("INSERT INTO oauth_access_tokens VALUES(1,21,?,'view_issues',datetime('now'),3600,NULL)",
+                            (hashlib.sha256(bearer.encode()).hexdigest(),))
+        return {"Authorization": "Bearer " + bearer}, {"X-Redmine-API-Key": key}
+
+    def _account_client(self, mode="oauth+api-key", scheme="https"):
+        app = PythonCore(self.path, "redmine.example", account_mode=mode)
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=f"{scheme}://redmine.example")
+
+    async def test_account_oauth_scopes_and_lifecycle(self):
+        oauth, key = self._account_credentials()
+        self.db.executescript("""
+            UPDATE settings SET value='1' WHERE name='login_required';
+            UPDATE users SET admin=1,twofa_scheme='totp',auth_source_id=1 WHERE id=21;
+            CREATE TABLE groups_users(group_id INTEGER,user_id INTEGER);
+            INSERT INTO groups_users VALUES(22,21);
+        """)
+        profile = "/users/current.json?include=groups,auth_source,memberships"
+        account = "/my/account.json"
+        async with self._account_client("oauth") as client:
+            self.assertEqual(403, (await client.get(account, headers=key)).status_code)
+            response = await client.get(account, headers=oauth)
+            self.assertEqual(200, response.status_code)
+            self.assertEqual("private, no-store", response.headers["cache-control"])
+            self.assertNotIn("etag", response.headers)
+            me = response.json()["user"]
+            self.assertFalse(me["admin"])
+            self.assertEqual("Test@example.test", me["mail"])
+            self.assertNotIn("api_key", me)
+            self.assertEqual(1, len(me["custom_fields"]))
+            own = (await client.get(profile, headers=oauth)).json()["user"]
+            self.assertEqual([], own["memberships"])
+            self.assertEqual("totp", own["twofa_scheme"])
+            for name in ("mail", "api_key", "groups", "status", "auth_source"):
+                self.assertNotIn(name, own)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_members';")
+            entries = (await client.get(profile, headers=oauth)).json()["user"]["memberships"]
+            self.assertEqual([1, 5], [m["id"] for m in entries])
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='admin';")
+            admin = (await client.get(profile, headers=oauth)).json()["user"]
+            self.assertTrue(admin["admin"])
+            self.assertEqual([1, 5, 6], [m["id"] for m in admin["memberships"]])
+            self.assertEqual([{"id": 22, "name": "QA & Ops"}], admin["groups"])
+            self.assertEqual({"id": 1, "name": "Directory"}, admin["auth_source"])
+            self.assertNotIn("api_key", admin)
+            self.assertIsNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            for sql in (
+                "UPDATE oauth_access_tokens SET expires_in=1,created_at=datetime('now','-1 hour');",
+                "UPDATE oauth_access_tokens SET expires_in=NULL,revoked_at=datetime('now');",
+                "UPDATE oauth_access_tokens SET revoked_at=NULL; UPDATE users SET status=3 WHERE id=21;",
+                "UPDATE users SET status=1 WHERE id=21; UPDATE oauth_access_tokens SET resource_owner_id=NULL;",
+                "UPDATE oauth_access_tokens SET resource_owner_id=21; DELETE FROM oauth_applications;",
+            ):
+                self.db.executescript(sql)
+                denied = await client.get(account, headers={**oauth, "If-None-Match": "*"})
+                self.assertEqual(401, denied.status_code)
+                self.assertFalse(denied.content)
+
+    async def test_account_key_tracking_and_rollback(self):
+        _, key = self._account_credentials()
+        profile = "/users/21.xml?include=memberships"
+        async with self._account_client() as client:
+            head = await client.head(profile, headers=key)
+            self.assertEqual(200, head.status_code)
+            self.assertFalse(head.content)
+            usage = self.db.execute("SELECT updated_on FROM tokens").fetchone()[0]
+            self.assertTrue(usage)
+            response = await client.get(profile, headers={**key, "If-None-Match": "*"})
+            self.assertEqual(200, response.status_code)
+            self.assertEqual(int(head.headers["content-length"]), len(response.content))
+            self.assertTrue(ElementTree.fromstring(response.content).findtext("api_key") == key["X-Redmine-API-Key"])
+            self.assertEqual(usage, self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            self.db.executescript("""
+                UPDATE tokens SET updated_on=NULL;
+                CREATE TRIGGER extra_update AFTER UPDATE ON tokens
+                    BEGIN UPDATE users SET firstname='changed' WHERE id=21; END;
+            """)
+            rejected = await client.get(profile, headers=key)
+            self.assertEqual(503, rejected.status_code)
+            self.assertFalse(rejected.content)
+            self.assertIsNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            self.assertEqual("Test", self.db.execute("SELECT firstname FROM users WHERE id=21").fetchone()[0])
+            self.db.executescript("""
+                DROP TRIGGER extra_update;
+                UPDATE tokens SET updated_on='2020-01-01 00:00:00';
+            """)
+            responses = await asyncio.gather(*(client.get(profile, headers=key) for _ in range(5)))
+            self.assertEqual([200] * 5, [r.status_code for r in responses])
+            self.assertNotEqual("2020-01-01 00:00:00", self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            self.db.executescript("DELETE FROM tokens;")
+            self.assertEqual(401, (await client.get(profile, headers=key)).status_code)
+
+    async def test_account_wal_without_checkpoint_control_keeps_reads_available(self):
+        oauth, key = self._account_credentials()
+        self.db.executescript("PRAGMA journal_mode=WAL; UPDATE tokens SET updated_on=NULL;")
+        with patch("python_catalog._keep_wal", None):
+            async with self._account_client() as client:
+                self.assertEqual(503, (await client.get("/my/account.json", headers=key)).status_code)
+                self.assertIsNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+                self.assertEqual(200, (await client.get("/my/account.json", headers=oauth)).status_code)
+
+    @unittest.skipUnless(hasattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE"), "Requires SQLite setconfig")
+    async def test_account_writer_preserves_wal_between_requests(self):
+        oauth, key = self._account_credentials()
+        self.db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+        self.db.executescript("PRAGMA journal_mode=WAL; UPDATE tokens SET updated_on=NULL;")
+        self.db.close()
+        async with self._account_client() as client:
+            for headers in (key, oauth, key):
+                self.assertEqual(200, (await client.get("/my/account.json", headers=headers)).status_code)
+            self.assertEqual(200, (await client.get("/users/21.json")).status_code)
+
+    async def test_account_policy_and_request_boundaries(self):
+        oauth, key = self._account_credentials()
+        profile = "/users/current.json"
+        self.assertEqual(403, (await self.client.get(profile, headers=oauth)).status_code)
+        async with self._account_client(scheme="http") as client:
+            self.assertEqual(403, (await client.get(profile, headers=key)).status_code)
+        async with self._account_client() as client:
+            for path, headers, expected in [
+                ("/my/account.xml", {}, 401), ("/my/account.json?key=unsupported", oauth, 400),
+                ("/users/23.json", key, 403), ("/projects.json", oauth, 403), (profile, {**oauth, **key}, 403),
+                (profile, {**key, "Cookie": "unsupported"}, 403), (profile, {**key, "X-Redmine-Switch-User": "other"}, 403),
+                (profile, list(key.items()) * 2, 403), (profile, {"Authorization": "Basic unsupported"}, 401),
+            ]:
+                result = await client.get(path, headers=headers)
+                self.assertEqual(expected, result.status_code, path)
+                self.assertEqual("no-store", result.headers["cache-control"])
+                self.assertFalse(result.content)
+            self.assertEqual(405, (await client.put("/my/account.json", headers=key)).status_code)
+            for sql, status in (
+                ("UPDATE users SET admin=1,login='admin',must_change_passwd=1 WHERE id=21;", 403),
+                ("UPDATE users SET must_change_passwd=0; INSERT INTO settings VALUES('password_max_age','10');", 403),
+                ("UPDATE users SET admin=0; UPDATE tokens SET action='feeds';", 401),
+                ("UPDATE tokens SET action='api'; UPDATE settings SET value='0' WHERE name='rest_api_enabled';", 403),
+                ("UPDATE settings SET value='1' WHERE name='rest_api_enabled'; INSERT INTO settings VALUES('plugin_x','1');", 503),
+            ):
+                self.db.executescript(sql)
+                self.assertEqual(status, (await client.get(profile, headers=key)).status_code)
+                self.assertIsNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+        with self.assertRaises(ValueError):
+            self._account_client("unsupported")
+
     async def test_standalone_uvicorn_without_a_ruby_runtime(self):
         files = self._attachment_storage()
-        self.db.executescript(MEMBERSHIPS + USER_PROFILES + """
+        oauth, key = self._account_credentials()
+        self.db.executescript("""
             ALTER TABLE custom_fields ADD COLUMN searchable INTEGER DEFAULT 1;
             DELETE FROM members WHERE user_id=13;
             UPDATE roles SET permissions=permissions || '- :manage_issue_relations\n' WHERE id=5;
@@ -900,6 +1065,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             "python_core:create_app", "--factory", "--uds", str(socket), "--no-access-log",
             "--no-proxy-headers", "--log-level", "warning", "--ws", "none",
             env={"PATH": "/nonexistent", "REDMINE_PYTHON_CORE_SQLITE_DB": str(self.path),
+                 "REDMINE_PYTHON_CORE_PUBLIC_SCHEME": "https", "REDMINE_PYTHON_CORE_ACCOUNT_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_FILES": str(files),
                  "REDMINE_PYTHON_CORE_PUBLIC_HOST": "redmine.example"},
         )
@@ -935,6 +1101,11 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                     self.db.execute("UPDATE settings SET value='1' WHERE name='login_required'")
                 self.assertEqual(401, (await client.get("/trackers.json")).status_code)
                 self.assertEqual(401, (await client.get("/projects.json")).status_code)
+                self.assertEqual(200, (await client.get("/users/current.xml", headers=oauth)).status_code)
+                self.assertEqual(200, (await client.head("/my/account.json", headers=key)).status_code)
+                self.db.executescript("DELETE FROM tokens; DELETE FROM oauth_access_tokens;")
+                self.assertEqual(401, (await client.get("/users/current.xml", headers=oauth)).status_code)
+                self.assertEqual(401, (await client.head("/my/account.json", headers=key)).status_code)
         finally:
             if process.returncode is None:
                 process.terminate()

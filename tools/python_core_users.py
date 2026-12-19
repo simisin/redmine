@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Public Redmine user profiles from one read-only SQLite snapshot."""
+"""Redmine user profile fields and visible memberships."""
 
 from __future__ import annotations
 
@@ -38,10 +38,17 @@ def _all_users_visible(db: sqlite3.Connection) -> bool:
     return roles[0][0] == "all"
 
 
-def _memberships(db: sqlite3.Connection, user_id: int) -> list[dict]:
-    rows = db.execute("""
+def memberships(db: sqlite3.Connection, user_id: int, *, own: bool = False, admin: bool = False) -> list[dict]:
+    # Own private memberships require a role granting the public view_members permission.
+    visible = "p.is_public=1"
+    if admin:
+        visible = "1"
+    elif own:
+        visible = """EXISTS (SELECT 1 FROM member_roles mr JOIN roles r ON r.id=mr.role_id
+                             WHERE mr.member_id=m.id)"""
+    rows = db.execute(f"""
         SELECT m.id AS membership_id, p.id, p.name FROM members m JOIN projects p ON p.id=m.project_id
-        WHERE m.user_id=? AND p.is_public=1 AND p.status IN (1,5)
+        WHERE m.user_id=? AND {visible} AND p.status IN (1,5)
         ORDER BY m.id LIMIT ?
     """, (user_id, MAX_ROWS + 1)).fetchall()
     if len(rows) > MAX_ROWS:
@@ -76,11 +83,45 @@ def _mail_policy(db: sqlite3.Connection, user_id: int) -> tuple[bool, str | None
     return hidden, avatar
 
 
-def read_user(path: Path, route: re.Match[str], query: bytes, avatar_server: str) -> bytes:
+def profile_includes(query: bytes) -> set[str]:
     params = query_parameters(query, {"include"})
     includes = {value.strip() for value in params.get("include", "").split(",") if value.strip()}
     if includes - {"memberships", "groups", "auth_source"}:
         raise InvalidProjectQuery
+    return includes
+
+
+def default_address(db: sqlite3.Connection, uid: int) -> str | None:
+    addresses = db.execute(
+        "SELECT address FROM email_addresses WHERE user_id=? AND is_default=1 LIMIT 2", (uid,),
+    ).fetchall()
+    if len(addresses) > 1:
+        raise ValueError("Ambiguous default email address")
+    return _text(addresses[0][0]) if addresses else None
+
+
+def profile_fields(db: sqlite3.Connection, row: sqlite3.Row, avatar_server: str,
+                   *, admin: bool | None = None) -> dict:
+    uid = _id(row["id"])
+    item = {"id": uid, "login": _text(row["login"])}
+    if admin is not None:
+        item["admin"] = admin
+    item.update(firstname=_text(row["firstname"]), lastname=_text(row["lastname"]))
+    hidden, avatar = _mail_policy(db, uid)
+    show_mail = admin or not hidden
+    address = default_address(db, uid) if show_mail or avatar is not None else None
+    if show_mail:
+        item["mail"] = address
+    for key in ("created_on", "updated_on", "last_login_on", "passwd_changed_on"):
+        item[key] = timestamp(row[key] or None)
+    if avatar is not None and address is not None:
+        digest = hashlib.sha256(address.encode("utf-8")).hexdigest()
+        item["avatar_url"] = f"{avatar_server}/avatar/{digest}?default={quote_plus(avatar)}"
+    return item
+
+
+def read_user(path: Path, route: re.Match[str], query: bytes, avatar_server: str) -> bytes:
+    includes = profile_includes(query)
     with public_snapshot(path) as db:
         if route["id"] in (None, "current"):
             raise LoginRequired
@@ -98,26 +139,9 @@ def read_user(path: Path, route: re.Match[str], query: bytes, avatar_server: str
         """, (uid,)).fetchone()
         if row is None:
             raise ProjectNotFound
-        item = {"id": uid, "login": _text(row["login"]), "firstname": _text(row["firstname"]),
-                "lastname": _text(row["lastname"])}
-        hidden, avatar = _mail_policy(db, uid)
-        address = None
-        if not hidden or avatar is not None:
-            addresses = db.execute(
-                "SELECT address FROM email_addresses WHERE user_id=? AND is_default=1 LIMIT 2", (uid,),
-            ).fetchall()
-            if len(addresses) > 1:
-                raise ValueError("Ambiguous default email address")
-            address = _text(addresses[0][0]) if addresses else None
-        if not hidden:
-            item["mail"] = address
-        for key in ("created_on", "updated_on", "last_login_on", "passwd_changed_on"):
-            item[key] = timestamp(row[key] or None)
-        if avatar is not None and address is not None:
-            digest = hashlib.sha256(address.encode("utf-8")).hexdigest()
-            item["avatar_url"] = f"{avatar_server}/avatar/{digest}?default={quote_plus(avatar)}"
+        item = profile_fields(db, row, avatar_server)
         add_custom_fields(db, "User", {uid: item}, {uid: []})
         # Groups and authentication sources are restricted to administrators.
         if "memberships" in includes:
-            item["memberships"] = _memberships(db, uid)
+            item["memberships"] = memberships(db, uid)
         return document("user", item, route["format"])

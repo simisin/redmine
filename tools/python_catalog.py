@@ -9,6 +9,7 @@ import time
 from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
+from threading import Lock
 
 from python_project_route import _sqlite_file
 from python_tracker_xml_route import _escape_attribute, _escape_text, _text
@@ -31,6 +32,10 @@ ITEM_NAMES = {
     "time_entry_activities": "time_entry_activity",
 }
 PLUGIN_DIR = Path(__file__).resolve().parents[1] / "plugins"
+# Closing a separate descriptor for a SQLite file can release this process's
+# POSIX locks. Keep header probes outside all other read and write transactions.
+_file_guard = Lock()
+_keep_wal = getattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE", None)
 
 
 class LoginRequired(Exception):
@@ -41,7 +46,7 @@ class ApiDisabled(Exception):
     """The operator has not enabled public API access."""
 
 
-def _public_access(db: sqlite3.Connection) -> None:
+def _api_access(db: sqlite3.Connection, *, anonymous: bool) -> None:
     if db.execute("SELECT 1 FROM schema_migrations WHERE version LIKE '%-%' LIMIT 1").fetchone():
         raise ValueError("Plugin migrations require the Rails runtime")
     if db.execute("SELECT 1 FROM settings WHERE name GLOB 'plugin_*' LIMIT 1").fetchone():
@@ -50,11 +55,14 @@ def _public_access(db: sqlite3.Connection) -> None:
         "SELECT name, value FROM settings WHERE name IN ('rest_api_enabled', 'login_required') "
         "ORDER BY name LIMIT 3"
     ).fetchall()
-    if len(settings) != 2 or [row["name"] for row in settings] != ["login_required", "rest_api_enabled"]:
+    policy = dict(settings)
+    if len(policy) != len(settings) or policy.get("rest_api_enabled") != "1":
         raise ApiDisabled
-    if settings[1]["value"] != "1":
+    if not anonymous:
+        return
+    if "login_required" not in policy:
         raise ApiDisabled
-    if settings[0]["value"] != "0":
+    if policy["login_required"] != "0":
         raise LoginRequired
     users = db.execute(
         "SELECT id, status, admin FROM users WHERE type = 'AnonymousUser' LIMIT 2"
@@ -202,6 +210,7 @@ ASSOCIATIONS = {
     "watchers": "user",
     "allowed_statuses": "status",
     "roles": "role",
+    "groups": "group",
 }
 
 
@@ -237,7 +246,12 @@ def _nested_array(name: str, entries: list[dict]) -> Iterator[str]:
 def _xml_fields(item: dict) -> Iterator[str]:
     for name, value in item.items():
         if isinstance(value, dict):
-            yield f"<{name} {_attributes(value)}/>"
+            if name == "auth_source":
+                yield "<auth_source>"
+                yield from _xml_fields(value)
+                yield "</auth_source>"
+            else:
+                yield f"<{name} {_attributes(value)}/>"
         elif isinstance(value, list) and name in NESTED_ARRAYS:
             yield from _nested_array(name, value)
         elif name in ASSOCIATIONS:
@@ -314,25 +328,67 @@ def document(root: str, items: list[dict] | dict, format_name: str, **metadata: 
     return _encode(encoder(root, items, metadata))
 
 
+def _token_authorizer(action: int, table: str, column: str, database: str, source: str | None) -> int:
+    if source is None and (
+        action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_TRANSACTION)
+        or (action == sqlite3.SQLITE_UPDATE and (database, table, column) == ("main", "tokens", "updated_on"))
+    ):
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
 @contextmanager
-def public_snapshot(path: Path) -> Iterator[sqlite3.Connection]:
-    """Keep the anonymous policy, selection, associations and totals in one snapshot."""
+def _snapshot(path: Path, *, anonymous: bool, record_token_use: bool) -> Iterator[sqlite3.Connection]:
     if any(entry.name != "README" or not entry.is_file() for entry in PLUGIN_DIR.iterdir()):
         raise ValueError("Plugins require the Rails runtime")
-    identity = _sqlite_file(path)
+    if not _file_guard.acquire(timeout=READ_SECONDS):
+        raise ValueError("Database is busy")
+    try:
+        identity = _sqlite_file(path)
+        wal_writer = record_token_use and len(identity) > 1
+        if wal_writer and _keep_wal is None:
+            raise ValueError("WAL token tracking requires SQLite checkpoint control")
+        with _transaction(path, record_token_use, wal_writer) as db:
+            _api_access(db, anonymous=anonymous)
+            yield db
+        if _sqlite_file(path) != identity:
+            raise ValueError("Database changed during read")
+    finally:
+        _file_guard.release()
+
+
+@contextmanager
+def _transaction(path: Path, record_token_use: bool, wal_writer: bool) -> Iterator[sqlite3.Connection]:
     deadline = time.monotonic() + READ_SECONDS
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&cache=private", uri=True,
+    mode = "rw" if record_token_use else "ro"
+    with closing(sqlite3.connect(path.as_uri() + f"?mode={mode}&cache=private", uri=True,
                                  timeout=READ_SECONDS)) as db:
         db.row_factory = sqlite3.Row
         db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 64 * 1024)
         db.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
-        db.execute("PRAGMA query_only = ON")
         db.execute("PRAGMA trusted_schema = OFF")
-        db.execute("BEGIN")
-        _public_access(db)
+        if record_token_use:
+            # A short-lived writer must not remove the WAL files used by the next request.
+            if wal_writer:
+                db.setconfig(_keep_wal, True)
+            db.set_authorizer(_token_authorizer)
+            db.execute("BEGIN IMMEDIATE")
+        else:
+            db.execute("PRAGMA query_only = ON")
+            db.execute("BEGIN")
         yield db
-    if _sqlite_file(path) != identity:
-        raise ValueError("Database changed during read")
+        if record_token_use:
+            db.commit()
+
+
+def public_snapshot(path: Path):
+    """Keep the anonymous policy, selection, associations and totals in one snapshot."""
+    return _snapshot(path, anonymous=True, record_token_use=False)
+
+
+def account_snapshot(path: Path, *, record_token_use: bool):
+    """Allow only token usage tracking for authenticated API-key requests."""
+    return _snapshot(path, anonymous=False, record_token_use=record_token_use)
 
 
 def read_catalog(path: Path, root: str, format_name: str) -> bytes:
