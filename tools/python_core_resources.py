@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Read project issue categories and wiki indexes in the standalone application."""
+"""Project resource authorization and standalone category, wiki and version reads."""
 
 from __future__ import annotations
 
@@ -33,7 +33,9 @@ def authorize_resource(db: sqlite3.Connection, project: sqlite3.Row, module: str
     roles = anonymous_roles(db, [pid])[pid]
     granted = permissions_for(roles)
     if module != "issue_tracking":
-        if {"wiki": "view_wiki_pages", "news": "view_news"}[module] not in granted:
+        permission = {"wiki": "view_wiki_pages", "news": "view_news",
+                      "documents": "view_documents", "files": "view_files"}[module]
+        if permission not in granted:
             raise LoginRequired
     elif "view_issues" not in granted and not any(
         role["builtin"] == 0 and "manage_categories" in permissions_for([role]) for role in roles

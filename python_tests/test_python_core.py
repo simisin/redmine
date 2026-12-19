@@ -154,6 +154,34 @@ UPDATE issue_statuses SET default_done_ratio=100 WHERE id=1;
 """
 
 
+DOCUMENTS = """
+CREATE TABLE documents(id INTEGER PRIMARY KEY,project_id INTEGER,category_id INTEGER,
+    title TEXT,description TEXT,created_on TEXT);
+INSERT INTO documents VALUES
+    (1,1,4,'Notes & samples','Details','2025-03-01'),(2,1,4,'Release','','2025-03-01'),
+    (3,2,4,'Private','Hidden','2025-03-02'),(4,4,4,'Closed',NULL,'2025-02-01');
+INSERT INTO enabled_modules VALUES(5,1,'documents'),(6,1,'files'),(7,4,'documents'),(8,4,'files'),
+    (9,2,'documents'),(10,2,'files');
+UPDATE roles SET permissions=permissions || '- :view_documents\n- :view_files\n' WHERE id=5;
+INSERT INTO custom_fields VALUES(70,1,'DocumentCustomField','Topics',1,1,0),
+    (71,2,'DocumentCustomField','Internal',0,0,0);
+INSERT INTO custom_fields_roles VALUES(71,5);
+INSERT INTO custom_values VALUES(20,'Document',1,70,'Planning'),(21,'Document',1,70,'Design'),
+    (22,'Document',1,71,'Hidden');
+INSERT INTO versions(id,project_id,name,effective_date) VALUES
+    (17,1,'Stable','2024-12-01'),(15,1,'Alpha','2024-06-01'),(16,1,'Preview',NULL);
+ALTER TABLE attachments ADD COLUMN digest TEXT DEFAULT 'sample';
+ALTER TABLE attachments ADD COLUMN downloads INTEGER DEFAULT 0;
+INSERT INTO attachments(id,container_type,container_id,filename,filesize,author_id,created_on,downloads) VALUES
+    (4,'Document',1,'test 日本.png',55,6,'2025-01-02',2),
+    (5,'Project',1,'z.txt',5,21,'2025-02-01',0),(6,'Project',1,'a.txt',10,6,'2025-02-02',5),
+    (7,'Version',17,'a.txt',20,21,'2025-02-01',1),(8,'Version',15,'a.txt',30,21,'2025-02-01',2),
+    (9,'Version',16,'z.txt',5,21,'2025-02-01',3),(10,'Version',9,'b.txt',15,21,'2025-02-01',4),
+    (11,'Version',10,'hidden.zip',100,21,'2025-01-01',0),(12,'Project',2,'private.txt',90,21,'2025-01-01',0),
+    (13,'Version',17,'a.txt',70,21,'2025-01-02',6);
+"""
+
+
 NEWS = """
 CREATE TABLE news(id INTEGER PRIMARY KEY,project_id INTEGER,author_id INTEGER,title TEXT,
     summary TEXT,description TEXT,created_on TEXT);
@@ -257,6 +285,85 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             transport=httpx.ASGITransport(app=self.app), base_url="https://redmine.example"
         )
         self.addAsyncCleanup(self.client.aclose)
+
+    async def test_documents_page_fields_and_last_attachment_timestamp(self):
+        self.db.executescript(ISSUE_INCLUDES + DOCUMENTS)
+        page = (await self.client.get("/projects/cookbook/documents.json?limit=1&page=2")).json()
+        self.assertEqual((2, 1, 1), (page["total_count"], page["offset"], page["limit"]))
+        item = page["documents"][0]
+        self.assertEqual(1, item["id"])
+        self.assertEqual({"id": 4, "name": "Specs"}, item["category"])
+        self.assertEqual("2025-01-02T00:00:00Z", item["updated_on"])
+        self.assertEqual([{"id": 70, "name": "Topics", "multiple": True, "value": ["Planning", "Design"]}],
+                         item["custom_fields"])
+        self.assertNotIn("attachments", item)
+        path = "/documents/1.json?include=attachments"
+        result = await self.client.get(path, headers={"Accept-Language": "ja"})
+        attachments = result.json()["document"].pop("attachments")
+        self.assertEqual([3, 4], [a["id"] for a in attachments])
+        self.assertEqual("匿名ユーザー", attachments[1]["author"]["name"])
+        self.assertIn("/attachments/download/4/test%20%E6%97%A5%E6%9C%AC.png", attachments[1]["content_url"])
+        xml = await self.client.get("/projects/1/documents.xml?nometa=1")
+        self.assertEqual({"type": "array"}, ElementTree.fromstring(xml.content).attrib)
+        detail = (await self.client.get("/documents/2.json?include=attachments")).json()["document"]
+        self.assertEqual(detail["created_on"], detail["updated_on"])
+        self.assertEqual([], detail["attachments"])
+        self.assertEqual(200, (await self.client.get("/documents/4.xml")).status_code)
+
+    async def test_files_are_sorted_inside_owned_containers_only(self):
+        self.db.executescript(ISSUE_INCLUDES + DOCUMENTS)
+        for sort, ids in [
+            ("", [6, 5, 9, 10, 7, 13, 8]), ("filename:desc", [5, 6, 9, 10, 7, 13, 8]),
+            ("size:desc", [6, 5, 9, 10, 13, 7, 8]), ("downloads", [5, 6, 9, 10, 7, 13, 8]),
+            ("filename,created_on", [6, 5, 9, 10, 13, 7, 8]),
+        ]:
+            path = "/projects/1/files.json" + ("?sort=" + sort if sort else "")
+            page = (await self.client.get(path)).json()
+            self.assertEqual(["files"], list(page))
+            files = page["files"]
+            self.assertEqual(ids, [f["id"] for f in files], sort)
+            self.assertNotIn("version", files[0])
+            self.assertEqual({"id": 16, "name": "Preview"}, files[2]["version"])
+            self.assertEqual(("sample", 3), (files[2]["digest"], files[2]["downloads"]))
+        empty = await self.client.get("/projects/closed/files.xml")
+        self.assertEqual([], list(ElementTree.fromstring(empty.content)))
+        with self.db:
+            self.db.executemany("INSERT INTO attachments(id,container_type,container_id) VALUES(?,'Project',1)",
+                                [(n,) for n in range(20, 270)])
+        self.assertEqual(503, (await self.client.get("/projects/1/files.xml")).status_code)
+
+    async def test_document_and_file_permissions_are_independent_before_revalidation(self):
+        self.db.executescript(ISSUE_INCLUDES + DOCUMENTS)
+        paths = ["/projects/1/documents.xml", "/documents/1.json?include=attachments", "/projects/cookbook/files.xml"]
+        tags = {}
+        for path in paths:
+            result = await self.client.get(path)
+            self.assertEqual(200, result.status_code)
+            self.assertEqual(result.headers, (await self.client.head(path)).headers)
+            tags[path] = {"If-None-Match": result.headers["etag"]}
+            self.assertEqual(304, (await self.client.get(path, headers=tags[path])).status_code)
+        self.db.executescript("""
+            INSERT INTO members VALUES(1,13,1);
+            INSERT INTO member_roles VALUES(1,8);
+            UPDATE roles SET permissions='---\n- :view_files\n' WHERE id=8;
+        """)
+        for path in paths:
+            status = 304 if path.endswith("files.xml") else 401
+            self.assertEqual(status, (await self.client.get(path, headers=tags[path])).status_code)
+        with self.db:
+            self.db.execute("UPDATE roles SET permissions='---\n- :view_documents\n' WHERE id=8")
+        for path in paths:
+            status = 401 if path.endswith("files.xml") else 304
+            self.assertEqual(status, (await self.client.get(path, headers=tags[path])).status_code)
+        for path, status in [
+            ("/documents/3.xml", 401), ("/projects/private/files.json", 401), ("/documents/999.xml", 404),
+            ("/projects/docs/documents.xml", 403), ("/projects/docs/files.json", 403),
+            ("/projects/1/files.json?limit=1", 400), ("/projects/1/files.json?sort=bad", 400),
+            ("/documents/1.json?include=comments", 400), ("/projects/1/documents.xml?include=attachments", 400),
+        ]:
+            result = await self.client.get(path)
+            self.assertEqual(status, result.status_code, path)
+            self.assertEqual(b"", result.content)
 
     async def test_news_paging_and_exact_project_scope(self):
         self.db.executescript(NEWS)
