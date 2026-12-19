@@ -168,11 +168,19 @@ Set `REDMINE_PYTHON_CORE_ACCOUNT_MODE` before starting the standalone process. T
 - `oauth` accepts one `Authorization` header with a Bearer token. Python checks the Doorkeeper token hash, application, owner, expiry, revocation and active user in a read-only transaction. OAuth responses never issue or return a permanent API key, including on administrator profiles.
 - `oauth+api-key` also accepts one `X-Redmine-API-Key` header. Successful key requests return the presented key and update only its `tokens.updated_on` value at most once per minute. This mode requires a writable database for key requests.
 
-Keep credentials and response bodies out of logs. Responses use `private, no-store` without validators. Leave cookies, Basic authentication, delegation, other users' authenticated profiles and account changes on Rails. Requests with multiple credentials are rejected.
+Keep credentials and response bodies out of logs. Responses use `private, no-store` without validators. Leave cookies, Basic authentication, delegation and account changes on Rails. Requests with multiple credentials are rejected.
 
 The account route takes no query parameters. Profiles accept `include=memberships,groups,auth_source`. Memberships can include private and closed projects. Ordinary OAuth callers need `view_members` for memberships. Groups and authentication sources require administrator privileges, which also require the `admin` scope for OAuth.
 
 The standalone process serializes SQLite snapshots because closing a separate file descriptor during a header check can release process locks. Contention can return 503. WAL key tracking requires Python's SQLite module to expose `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` so the short-lived writer preserves the sidecars. Otherwise key requests return 503 before writing. Use rollback journaling on a disposable copy or use OAuth for read-only testing.
+
+### Authenticated user profiles
+
+Set `REDMINE_PYTHON_CORE_PROFILE_MODE` to `oauth` or `oauth+api-key` for GET and HEAD on another user's `/users/{id}.json` or `/users/{id}.xml`. The default is `off`. Apply the [account transport rules](#authenticated-account-reads). Both profile modes can be configured independently. After authentication the numeric ID determines which grant applies. Reading your own numeric profile still requires `REDMINE_PYTHON_CORE_ACCOUNT_MODE`. An unknown API key on a directory read uses the current anonymous access policy.
+
+Ordinary callers see active accounts according to role visibility and visible projects. A restricted OAuth caller needs `view_project` to establish visibility through a shared project. Returning memberships separately requires `view_members`. Hidden mail stays private. The same avatar and visible custom field rules apply as on public profiles.
+
+Administrators with the appropriate grant can read locked and registered accounts, hidden mail, status, administrator and two-factor flags, groups and the authentication source. OAuth requires the `admin` scope for these privileges. **Compatibility exception** — Rails can create and return the subject's API key in this response. Python never creates or returns another user's key. The Rails comparison substitutes a fixed marker for that field and checks every other byte.
 
 ### Authenticated catalogs and user list
 
@@ -181,7 +189,12 @@ Both switches default to `off`. Enable each independently with `oauth` or `oauth
 - `REDMINE_PYTHON_CORE_CATALOG_MODE` covers `/issue_statuses`, `/trackers` and the three `/enumerations/` lists above. They accept no query parameters. Rails allows API callers without an administrator scope. Shared inactive entries remain visible and project overrides stay out of the list. Hidden enumeration values stay hidden for administrators too. An unknown API key falls back to the current anonymous policy.
 - `REDMINE_PYTHON_CORE_USER_INDEX_MODE` covers `/users`. The caller must be an administrator and OAuth also requires the `admin` scope. The list includes each user's default mail address regardless of profile privacy, so keep this grant separate from self-service reads. Only visible user custom fields are returned. Use `include=auth_source` to add the authentication source.
 
-The user list defaults to active accounts ordered by login. Filter by `status` (1, 2, 3, pipe-separated combinations or `*`), `admin` (0 or 1), `group_id` or `name`. Name searches include secondary email addresses. Use `limit` (default 25, maximum 100), `offset`, `page` and `nometa` for pagination. Supply up to three comma-separated `sort` terms with optional `:asc` or `:desc`. Supported columns are `login`, `firstname`, `lastname`, `admin`, `status`, `created_on`, `updated_on`, `last_login_on` and `passwd_changed_on`. Keep saved queries and other filters on Rails. Python rejects unsupported parameters with HTTP 400.
+The user list defaults to active accounts ordered by login. Use `limit` (default 25, maximum 100), `offset`, `page` and `nometa` for pagination. Use up to three comma-separated `sort` terms with optional `:asc` or `:desc`. The supported columns are `login`, `firstname`, `lastname`, `mail`, `admin`, `status`, `created_on`, `updated_on`, `last_login_on`, `passwd_changed_on`, `auth_source.name` and `twofa_scheme` when two-factor authentication is enabled.
+
+- Use `name` to search login, first name, last name and email addresses, including secondary addresses. Individual string filters accept Redmine short operators such as `login=~smith` and `mail=!*`.
+- Filter by `status`, `admin`, `auth_source_id`, `is_member_of_group`, `group_id` or the enabled `twofa_scheme`. For example, `status=1%7C3` includes both active and locked users.
+- Use `created_on` or `last_login_on` for UTC date ranges, relative periods and presence checks. Weekly filters use the first weekday of the effective Rails locale. The signed-in language override takes precedence over the account language.
+- Apply a global saved `UserQuery` with `query_id`. Legacy `name` and `group_id` and an explicit sort can override the saved settings. Keep grouped queries, custom field filters, advanced form parameters and non-UTC date comparisons on Rails. Unsupported filters are rejected to avoid returning an unfiltered page.
 
 ### Custom field definitions
 
@@ -290,7 +303,7 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, migrate authenticated reads of other user profiles. Compare user visibility, locked accounts, hidden mail, custom fields, groups and memberships against Rails. Extend user queries and then migrate write operations. Keep default traffic on Rails while verifying each route.
+Next, migrate the issue watcher POST and DELETE APIs. Compare issue visibility, watcher eligibility, OAuth grants, duplicate additions, removals and resulting database changes against Rails on disposable fixtures. Verify rollback and concurrent writes separately from token usage tracking. Keep default traffic on Rails while verifying each route.
 
 Plan temporary disk usage and list disposable outputs before starting. After each merge, verify the public main commit, its tree and CI results. Measure the disposable outputs and record the free space after cleanup. Check the disposable worktree for local changes, unexpected files and active processes before removing it and its generated databases, sidecars and test logs. Keep shared runtimes, reusable test inputs and uncommitted work so cleanup cannot disrupt the next run.
 

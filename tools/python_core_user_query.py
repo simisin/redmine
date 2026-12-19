@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Translate Redmine's administrator UserQuery into bounded SQLite predicates."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+from datetime import UTC, datetime, timedelta
+
+from python_core_auth import Caller
+from python_core_locale import anonymous_locale, caller_language, label, language_settings
+from python_core_projects import InvalidProjectQuery
+from python_core_queries import saved_filters, saved_query, saved_sort
+from python_core_ranges import range_condition, short_filter
+from python_core_text import text_expression, text_match
+
+STRINGS = {"login", "firstname", "lastname", "mail"}
+DATES = {"created_on", "last_login_on"}
+LISTS = {"status", "admin", "auth_source_id", "is_member_of_group", "twofa_scheme"}
+FILTERS = STRINGS | DATES | LISTS
+INDEX_PARAMETERS = FILTERS | {"name", "group_id", "sort", "include", "limit", "offset", "page", "nometa", "query_id"}
+COLUMNS = {name: "u." + name for name in (
+    "login", "firstname", "lastname", "admin", "status", "created_on", "updated_on",
+    "last_login_on", "passwd_changed_on", "twofa_scheme",
+)}
+COLUMNS.update({"auth_source.name": "a.name", "mail": "e.address"})
+
+
+def _order(sort: str) -> tuple[str, str]:
+    joins = ""
+    terms = {}
+    for term in sort.split(","):
+        key, _, direction = term.partition(":")
+        if key not in COLUMNS or direction not in ("", "asc", "desc") or key in terms or len(terms) >= 3:
+            raise InvalidProjectQuery
+        terms[key] = COLUMNS[key] + (" DESC" if direction == "desc" else " ASC")
+    if "auth_source.name" in terms:
+        joins += " LEFT JOIN auth_sources a ON a.id=u.auth_source_id"
+    if "mail" in terms:
+        joins += " LEFT JOIN email_addresses e ON e.user_id=u.id AND e.is_default=1"
+    return joins, ", ".join(terms.values())
+
+
+def _choice(column: str, op: str, values: list[str], args: list) -> str:
+    if not 1 <= len(values) <= 100 or not all(v.strip() and "\0" not in v for v in values):
+        raise ValueError("Invalid list values")
+    marks = ",".join("?" for _ in values)
+    args.extend(values)
+    if op == "!":
+        return f"({column} IS NULL OR {column} NOT IN ({marks}))"
+    if op != "=":
+        raise ValueError("Invalid list operator")
+    return f"{column} IN ({marks})"
+
+
+def _list_filter(field: str, op: str, values: list[str], args: list) -> str:
+    present = op in ("*", "!*")
+    if present and (values != [""] or field == "admin"):
+        raise ValueError("Invalid presence test")
+    if field == "is_member_of_group":
+        if present:
+            condition = "g.group_id IN (SELECT id FROM users WHERE type='Group')"
+        else:
+            if op not in ("=", "!") or not all(_valid_id(v) for v in values):
+                raise ValueError("Invalid group")
+            condition = _choice("g.group_id", "=", values, args)
+        negate = "NOT " if op.startswith("!") else ""
+        return f"{negate}EXISTS (SELECT 1 FROM groups_users g WHERE g.user_id=u.id AND {condition})"
+    if present:
+        return f"u.{field} IS " + ("NOT NULL" if op == "*" else "NULL")
+    if field == "status" and not all(v in ("1", "2", "3") for v in values):
+        raise ValueError("Invalid user status")
+    if field == "admin" and values not in (["0"], ["1"]):
+        raise ValueError("Invalid administrator flag")
+    if field == "auth_source_id" and not all(_valid_id(v) for v in values):
+        raise ValueError("Invalid authentication source")
+    return _choice("u." + field, op, values, args)
+
+
+def _valid_id(value: str) -> bool:
+    return bool(re.fullmatch(r"[1-9][0-9]{0,18}", value)) and int(value) <= 2**63 - 1
+
+
+def _string_filter(field: str, op: str, values: list[str], args: list) -> str:
+    if field == "name":
+        if op in ("*", "!*") and values == [""]:
+            return "1" if op == "*" else "0"
+        if op not in ("~", "!~", "*~", "^", "$"):
+            raise ValueError("Unsupported combined name operator")
+        matches = [text_match("u." + key, op, values, args) for key in ("login", "firstname", "lastname")]
+        address = text_match("m.address", op.removeprefix("!"), values, args)
+        negate = "NOT " if op == "!~" else ""
+        matches.append(f"{negate}EXISTS (SELECT 1 FROM email_addresses m WHERE m.user_id=u.id AND {address})")
+        return "(" + (" AND " if negate else " OR ").join(matches) + ")"
+    column = "m.address" if field == "mail" else "u." + field
+    missing_mail = field == "mail" and op == "!*"
+    if op in ("=", "!"):
+        clause = _choice(column, op, values, args)
+    else:
+        clause = text_match(column, "*" if missing_mail else op, values, args)
+    if field == "mail":
+        # Rails tests each address independently, including secondary addresses.
+        negate = "NOT " if missing_mail else ""
+        return f"{negate}EXISTS (SELECT 1 FROM email_addresses m WHERE m.user_id=u.id AND {clause})"
+    return clause
+
+
+def _date_filter(db: sqlite3.Connection, uid: int, language: bytes, field: str, op: str, values: list[str],
+                 args: list) -> str:
+    today = datetime.now(UTC).date()
+    if op not in ("*", "!*"):
+        zone = db.execute("SELECT time_zone FROM user_preferences WHERE user_id=?", (uid,)).fetchone()
+        if zone is None:
+            zone = db.execute("SELECT value FROM settings WHERE name='default_users_time_zone'").fetchone()
+        if zone and zone[0] not in (None, "", "UTC", "Etc/UTC"):
+            raise ValueError("User date filtering requires UTC")
+    if op in ("w", "lw", "l2w") and values == [""]:
+        settings = caller_language(db, uid, language_settings(db))
+        first = int(label(anonymous_locale(settings, language), "general_first_day_of_week"))
+        start = today - timedelta(days=(today.isoweekday() - first) % 7)
+        days = {"w": 0, "lw": 7, "l2w": 14}[op]
+        values = [(start - timedelta(days=days)).isoformat(),
+                  (start + timedelta(days=-1 if days else 6)).isoformat()]
+        op = "><"
+    return range_condition("date_past", "u." + field, op, values, args, today)
+
+
+def _short(field: str, value: str) -> tuple[str, list[str]]:
+    if field in STRINGS:
+        return text_expression(value, "string")
+    if field in DATES and value in ("w", "lw", "l2w"):
+        return value, [""]
+    return short_filter("date_past" if field in DATES else "list", value)
+
+
+def user_query(db: sqlite3.Connection, caller: Caller, params: dict, language: bytes) -> tuple[str, list, str]:
+    """Apply saved or short filters, followed by UsersController's legacy overrides."""
+    sort = "login"
+    if "query_id" in params:
+        if FILTERS & params.keys():
+            raise InvalidProjectQuery
+        row = saved_query(db, "UserQuery", params["query_id"], None, caller, {})
+        if row["group_by"]:
+            raise InvalidProjectQuery
+        filters = saved_filters(row["filters"]) if row["filters"] is not None else {"status": ("=", ["1"])}
+        sort = saved_sort(row["sort_criteria"], sort, user_query=True)
+    else:
+        filters = {"status": ("=", ["1"])}
+        try:
+            filters.update({k: _short(k, v) for k, v in params.items() if k in FILTERS})
+        except ValueError as error:
+            raise InvalidProjectQuery from error
+    if params.get("name", "").strip():
+        filters["name"] = ("~", [params["name"]])
+    if params.get("group_id", "").strip():
+        filters["is_member_of_group"] = ("=", [params["group_id"]])
+    sort = params.get("sort", sort)
+    joins, order = _order(sort)
+    if "twofa_scheme" in filters or "twofa_scheme" in sort:
+        setting = db.execute("SELECT value FROM settings WHERE name='twofa'").fetchone()
+        if setting and setting[0] not in ("1", "2", "3"):
+            raise InvalidProjectQuery
+    clauses = ["u.type='User'", "u.status<>0"]
+    args = []
+    try:
+        for field, (op, values) in filters.items():
+            if field in STRINGS or field == "name":
+                clauses.append(_string_filter(field, op, values, args))
+            elif field in LISTS:
+                clauses.append(_list_filter(field, op, values, args))
+            elif field in DATES:
+                clauses.append(_date_filter(db, caller.user["id"], language, field, op, values, args))
+            else:
+                raise InvalidProjectQuery
+    except (ValueError, OverflowError) as error:
+        raise InvalidProjectQuery from error
+    return " FROM users u" + joins + " WHERE " + " AND ".join(clauses), args, order
