@@ -8,6 +8,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+import zlib
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
@@ -99,8 +100,8 @@ INSERT INTO users VALUES(21,'User',1,0,'Test','User','test'),(22,'Group',1,0,NUL
 UPDATE issue_categories SET assigned_to_id=21 WHERE id=1;
 INSERT INTO enabled_modules VALUES(3,1,'wiki'),(4,2,'issue_tracking');
 UPDATE roles SET permissions=permissions || '- :view_wiki_pages\n' WHERE id=5;
-CREATE TABLE wikis(id INTEGER PRIMARY KEY,project_id INTEGER);
-INSERT INTO wikis VALUES(1,1),(2,2);
+CREATE TABLE wikis(id INTEGER PRIMARY KEY,project_id INTEGER,start_page TEXT);
+INSERT INTO wikis VALUES(1,1,'abc'),(2,2,'Hidden');
 CREATE TABLE wiki_pages(id INTEGER PRIMARY KEY,wiki_id INTEGER,title TEXT,parent_id INTEGER,created_on TEXT);
 INSERT INTO wiki_pages VALUES(1,1,'Start & "help"',NULL,'2024-02-03'),(2,1,'abc',1,'2025-03-04'),
     (3,2,'Hidden',NULL,'2022-01-01');
@@ -269,6 +270,23 @@ CREATE TABLE changesets_issues(changeset_id INTEGER, issue_id INTEGER);
 CREATE TABLE groups_users(group_id INTEGER, user_id INTEGER);
 CREATE TABLE workflows(type TEXT, role_id INTEGER, tracker_id INTEGER, old_status_id INTEGER,
                        new_status_id INTEGER, author INTEGER, assignee INTEGER);
+"""
+
+
+WIKI_CONTENT = """
+UPDATE roles SET permissions=permissions || '- :view_wiki_edits\n' WHERE id=5;
+ALTER TABLE wiki_contents ADD COLUMN id INTEGER;
+ALTER TABLE wiki_contents ADD COLUMN author_id INTEGER;
+ALTER TABLE wiki_contents ADD COLUMN text TEXT;
+ALTER TABLE wiki_contents ADD COLUMN comments TEXT;
+UPDATE wiki_contents SET id=page_id+10, author_id=6, text='Current', comments='New';
+CREATE TABLE wiki_content_versions(wiki_content_id INTEGER, page_id INTEGER, version INTEGER,
+    data BLOB, compression TEXT, author_id INTEGER, comments TEXT, updated_on TEXT);
+INSERT INTO wiki_content_versions VALUES(12,2,3,'Stored','',21,NULL,'2025-03-07'),
+    (12,2,2,'Previous',NULL,NULL,'Saved','2025-03-05'),(12,3,1,'Hidden','',21,NULL,'2025-01-01');
+UPDATE attachments SET container_type='WikiPage', container_id=2 WHERE id=3;
+CREATE TABLE wiki_redirects(wiki_id INTEGER,title TEXT,redirects_to_wiki_id INTEGER,redirects_to TEXT);
+INSERT INTO wiki_redirects VALUES(1,'Old',1,'abc'),(1,'Moved',2,'Hidden'),(1,'Chain',1,'Old');
 """
 
 
@@ -1494,6 +1512,92 @@ print(*args, sep='|')
         with self.db:
             self.db.execute("UPDATE users SET type='User' WHERE id=21")
         self.assertEqual(200, (await self.client.get(url + ".json")).status_code)
+
+    async def test_wiki_pages_use_stored_revisions_and_page_attachments(self):
+        self.db.executescript(ISSUE_INCLUDES + WIKI_CONTENT)
+        start = await self.client.get("/projects/cookbook/wiki.json", headers={"Accept-Language": "ja"})
+        current = start.json()["wiki_page"]
+        self.assertEqual(("abc", 'Start & "help"', "Current", 3, "匿名ユーザー"),
+                         (current["title"], current["parent"]["title"], current["text"],
+                          current["version"], current["author"]["name"]))
+        self.assertNotIn("attachments", current)
+        path = "/projects/1/wiki/ABC"
+        saved = (await self.client.get(path + "/3.json?include=attachments")).json()["wiki_page"]
+        self.assertEqual(("Stored", 21), (saved["text"], saved["author"]["id"]))
+        self.assertEqual([3], [entry["id"] for entry in saved["attachments"]])
+        older = (await self.client.get(path + ".json?version=2")).json()["wiki_page"]
+        self.assertEqual(("Previous", "Saved"), (older["text"], older["comments"]))
+        self.assertNotIn("author", older)
+        for suffix, status in [("/1.xml", 404), ("/99.json", 404), (".xml?version=abc", 400),
+                               (".json?include=comments", 400), (".xml?version=2&version=3", 400)]:
+            self.assertEqual(status, (await self.client.get(path + suffix)).status_code)
+
+    async def test_wiki_titles_and_redirect_destinations(self):
+        self.db.executescript(ISSUE_INCLUDES + WIKI_CONTENT)
+        root = "/projects/1/wiki/"
+        path = root + "Old/2.xml?include=attachments"
+        response = await self.client.head(path, headers={"If-None-Match": "*"})
+        self.assertEqual(302, response.status_code)
+        self.assertEqual("no-store", response.headers["cache-control"])
+        self.assertEqual("https://redmine.example/projects/cookbook/wiki/abc/2", response.headers["location"])
+        for title in ("Moved", "Chain", "Missing", "new", "date_index", "export", "a%2Fbc", "%61bc"):
+            self.assertEqual(404, (await self.client.get(root + title + ".xml")).status_code, title)
+        with self.db:
+            self.db.execute("UPDATE projects SET is_public=1 WHERE id=2")
+            self.db.execute("UPDATE wiki_pages SET title='日本_語' WHERE id=3")
+            self.db.execute("UPDATE wiki_redirects SET redirects_to='日本 語' WHERE title='Moved'")
+            self.db.execute("INSERT INTO enabled_modules VALUES(5,2,'wiki')")
+        moved = await self.client.get(root + "Moved.json?version=2")
+        self.assertEqual("https://redmine.example/projects/private/wiki/%E6%97%A5%E6%9C%AC_%E8%AA%9E",
+                         moved.headers["location"])
+        page = (await self.client.get("/projects/2/wiki/日本%20語.json")).json()["wiki_page"]
+        self.assertEqual("日本_語", page["title"])
+        for identifier in ("1234", ""):
+            with self.db:
+                self.db.execute("UPDATE projects SET identifier=? WHERE id=2", (identifier,))
+            legacy = await self.client.get(root + "Moved.xml")
+            self.assertEqual(moved.headers["location"].replace("/private/", "/2/"), legacy.headers["location"])
+
+    async def test_wiki_revision_bounds_and_consistency(self):
+        self.db.executescript(ISSUE_INCLUDES + WIKI_CONTENT)
+        path = "/projects/1/wiki/abc/2.xml"
+        text = "日" * 16384
+        compressed = zlib.compress(text.encode())
+        for data, status in [(compressed, 200), (compressed[:-1], 503), (compressed + b"x", 503),
+                             (zlib.compress((text + "!").encode()), 503), (zlib.compress(b"\xff"), 503),
+                             (b"invalid", 503)]:
+            with self.db:
+                self.db.execute("UPDATE wiki_content_versions SET data=?,compression='gzip' WHERE version=2", (data,))
+            result = await self.client.get(path)
+            self.assertEqual(status, result.status_code)
+            if status == 200:
+                self.assertEqual(text, ElementTree.fromstring(result.content).findtext("text"))
+        with self.db:
+            self.db.execute("UPDATE wiki_pages SET parent_id=3 WHERE id=2")
+        self.assertEqual(503, (await self.client.get("/projects/1/wiki.json")).status_code)
+        with self.db:
+            self.db.execute("UPDATE wiki_pages SET parent_id=1 WHERE id=2")
+            self.db.execute("INSERT INTO wiki_content_versions SELECT * FROM wiki_content_versions WHERE version=3")
+        self.assertEqual(503, (await self.client.get("/projects/1/wiki.json?version=3")).status_code)
+        with self.db:
+            self.db.execute("INSERT INTO wiki_pages VALUES(4,1,'ABC',NULL,'2025-03-04')")
+        self.assertEqual(503, (await self.client.get("/projects/1/wiki.json")).status_code)
+
+    async def test_wiki_revision_access_is_checked_before_revalidation(self):
+        self.db.executescript(ISSUE_INCLUDES + WIKI_CONTENT)
+        path = "/projects/1/wiki/abc/2.json"
+        response = await self.client.get(path)
+        headers = {"If-None-Match": response.headers["etag"]}
+        self.assertEqual(304, (await self.client.get(path, headers=headers)).status_code)
+        with self.db:
+            self.db.execute("UPDATE roles SET permissions=replace(permissions,'view_wiki_edits','none')")
+        self.assertEqual(401, (await self.client.get(path, headers=headers)).status_code)
+        self.assertEqual(401, (await self.client.get("/projects/1/wiki/Missing/2.json")).status_code)
+        self.assertEqual(200, (await self.client.get("/projects/1/wiki.xml")).status_code)
+        with self.db:
+            self.db.execute("UPDATE roles SET permissions=replace(permissions,'view_wiki_pages','none')")
+        self.assertEqual(401, (await self.client.get("/projects/1/wiki.xml")).status_code)
+        self.assertEqual(401, (await self.client.get("/projects/1/wiki/Old.xml")).status_code)
 
     async def test_wiki_index_parent_order_and_consistency(self):
         url = "/projects/1/wiki/index"

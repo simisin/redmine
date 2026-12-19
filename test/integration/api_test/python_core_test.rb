@@ -129,6 +129,63 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'native wiki pages match Rails for normalized titles, attachments and explicit versions' do
+    paths = %w[
+      /projects/ecookbook/wiki.xml /projects/1/wiki.json
+      /projects/1/wiki/CookBook%20documentation.xml /projects/1/wiki/cookbook_DOCUMENTATION.json
+      /projects/1/wiki/Another_page.json /projects/1/wiki/Page_with_an_inline_image.xml?include=attachments
+      /projects/1/wiki/Page_with_an_inline_image.json?include=attachments
+      /projects/1/wiki/CookBook_documentation/2.xml /projects/1/wiki/CookBook_documentation/3.json
+      /projects/1/wiki.json?version=2 /projects/1/wiki/CookBook_documentation.xml?version=2
+    ]
+    paths << "/projects/1/wiki/#{ERB::Util.url_encode(WikiPage.find(10).title)}.json"
+    assert_catalog_parity(paths)
+    %w[/projects/1/wiki/Missing.json /projects/1/wiki/CookBook_documentation/99.xml
+       /projects/2/wiki.json /projects/999999/wiki.xml].each do |path|
+      get path
+      assert_includes [401, 403, 404], response.status
+      assert_equal response.status, native_responses([path]).first['status'], path
+    end
+  end
+
+  test 'native wiki reads preserve compressed text and optional authors' do
+    revision = WikiContentVersion.find(2)
+    saved = revision.attributes.slice('data', 'compression', 'author_id')
+    revision.update_columns(:data => Zlib::Deflate.deflate("Wiki & <revision>\n"), :compression => 'gzip', :author_id => nil)
+    assert_catalog_parity(%w[/projects/1/wiki/CookBook_documentation/2.json /projects/1/wiki.xml?version=2])
+    revision.update_column(:author_id, User.anonymous.id)
+    assert_catalog_parity(%w[/projects/1/wiki.json?version=2], 'ja')
+  ensure
+    revision.update_columns(saved) if saved
+  end
+
+  test 'native wiki redirects match Rails path and query version handling' do
+    redirect = WikiRedirect.create!(:wiki_id => 1, :title => 'Old_title', :redirects_to => 'Another_page')
+    paths = %w[/projects/1/wiki/Old_title.json /projects/1/wiki/Old_title/2.xml /projects/1/wiki/Old_title.xml?version=2]
+    paths.zip(native_responses(paths)).each do |path, result|
+      get path
+      assert_response :redirect
+      assert_equal response.status, result['status']
+      assert_equal response.location, result['headers']['location']
+    end
+  ensure
+    redirect&.destroy!
+  end
+
+  test 'native wiki revisions require the additional history permission' do
+    role = Role.generate!(:permissions => [:view_wiki_pages])
+    member = Member.create!(:project => Project.find(1), :principal => Group.anonymous, :roles => [role])
+    assert_catalog_parity(%w[/projects/1/wiki.xml])
+    %w[/projects/1/wiki/CookBook_documentation/3.json /projects/1/wiki.xml?version=2].each do |path|
+      get path
+      assert_response :unauthorized
+      assert_equal response.status, native_responses([path]).first['status']
+    end
+  ensure
+    member&.destroy!
+    role&.destroy!
+  end
+
   test 'anonymous category and wiki reads follow project membership overrides' do
     role = Role.generate!(:permissions => [:manage_categories])
     member = Member.create!(:project => Project.find(1), :principal => Group.anonymous, :roles => [role])
@@ -782,6 +839,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     script = <<~PYTHON
       import asyncio, json, sys
       from pathlib import Path
+      from urllib.parse import unquote
       sys.path.insert(0, sys.argv[1])
       from python_core import PythonCore
 
@@ -798,7 +856,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   return {"type": "http.request"}
               async def send(event):
                   messages.append(event)
-              await app({"type": "http", "path": path, "raw_path": path.encode(),
+              await app({"type": "http", "path": unquote(path), "raw_path": path.encode(),
                          "query_string": query.encode(),
                          "method": "GET", "headers": headers}, receive, send)
               start, response = messages

@@ -22,6 +22,7 @@ from python_core_issues import ISSUE_PATH, read_issues, read_queries
 from python_core_news import NEWS_PATH, read_news
 from python_core_queries import QUERY_PATH
 from python_core_time_entries import TIME_PATH, read_time_entries
+from python_core_wiki import WIKI_PATH, WikiRedirect, encoded_wiki_path, read_wiki
 
 CATALOG = {
     ("/enumerations/" if root in ENUMERATIONS else "/") + root + "." + extension: (root, extension)
@@ -92,13 +93,15 @@ class PythonCore:
         queries = QUERY_PATH.fullmatch(path)
         time_entry = TIME_PATH.fullmatch(path)
         # Readers that build attachment URLs share the same origin and locale policy.
-        for pattern, reader in ((ISSUE_PATH, read_issues), (NEWS_PATH, read_news), (DOCUMENT_PATH, read_documents)):
+        for pattern, reader in ((ISSUE_PATH, read_issues), (NEWS_PATH, read_news),
+                                (DOCUMENT_PATH, read_documents), (WIKI_PATH, read_wiki)):
             linked = pattern.fullmatch(path)
             if linked:
                 break
         dynamic = project or resource or queries or time_entry or linked
+        raw = scope.get("raw_path", path.encode())
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
-                or scope.get("raw_path", path.encode()) != path.encode()):
+                or raw != path.encode() and not (linked and reader is read_wiki and raw == encoded_wiki_path(linked))):
             return await respond(404)
         if method not in ("GET", "HEAD"):
             return await respond(405, extra=((b"allow", b"GET, HEAD"),))
@@ -164,6 +167,8 @@ class PythonCore:
                         body = await asyncio.to_thread(
                             reader, self.database, linked, raw_query, nometa, origin, self.thumbnails, language,
                         )
+                        if isinstance(body, WikiRedirect):
+                            return await respond(302, extra=((b"location", body.location), (b"cache-control", b"no-store")))
                     elif resource:
                         extension = resource["format"]
                         body = await asyncio.to_thread(read_resource, self.database, resource, raw_query, nometa)
