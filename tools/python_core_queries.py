@@ -65,22 +65,17 @@ def _scalar(raw: str) -> str:
     raise ValueError("Unsupported saved filter scalar")
 
 
-def _filters(value: str) -> tuple[dict[str, str], dict[str, tuple[str, list[str]]]]:
+def saved_filters(value: str, *, time_entries: bool = False) -> dict[str, tuple[str, list[str]]]:
+    """Decode a limited set of literal YAML values without constructing Ruby objects."""
     if value == "--- {}\n":
-        return {"status_id": "*"}, {}
-    result = {}
-    conditions = {}
+        return {}
+    filters = {}
     lines = iter(_lines(value))
     line = next(lines, None)
     while line is not None:
         field = line.removesuffix(":")
-        if line != field + ":" or field in result or field in conditions:
-            raise ValueError("Malformed or duplicate saved issue filter")
-        is_custom = CUSTOM_FIELD.fullmatch(field) is not None
-        if is_custom and sum(key.startswith("cf_") for key in conditions) >= 16:
-            raise ValueError("Too many custom filters")
-        if not is_custom and field not in ID_FILTERS and field not in CONDITIONS:
-            raise ValueError("Unsupported saved issue filter")
+        if line != field + ":" or field in filters or not re.fullmatch(r"[a-z_][a-z0-9_]*", field):
+            raise ValueError("Malformed or duplicate saved filter")
         line = next(lines, None)
         operator, values = None, None
         for _ in range(2):
@@ -89,10 +84,15 @@ def _filters(value: str) -> tuple[dict[str, str], dict[str, tuple[str, list[str]
                 line = next(lines, None)
                 while line and line.startswith("  - "):
                     scalar = _scalar(line[4:])
-                    if len(values) >= 100 or field in ID_FILTERS and not re.fullmatch(r"[0-9]{0,18}", scalar):
+                    if len(values) >= 100:
                         raise ValueError("Unsupported saved filter value")
                     values.append(scalar)
                     line = next(lines, None)
+                if not values:
+                    raise ValueError("Missing saved filter list")
+            elif time_entries and line == "  :values: []" and values is None:
+                values = []
+                line = next(lines, None)
             elif line and operator is None:
                 match = re.fullmatch(r"""  :operator: (['"]?)([a-z=!*<>+~^$-]{1,4})\1""", line)
                 if not match:
@@ -101,10 +101,29 @@ def _filters(value: str) -> tuple[dict[str, str], dict[str, tuple[str, list[str]
                 line = next(lines, None)
             else:
                 raise ValueError("Incomplete saved filter")
+        # An empty values array normally makes Rails skip the predicate. Allow
+        # the default time query and the separately evaluated project scope.
+        if values == [] and time_entries and (
+            (field == "spent_on" and operator == "*") or (field == "subproject_id" and operator in ("*", "!*"))
+        ):
+            values = [""]
         if not values:
             raise ValueError("Missing saved filter values")
+        filters[field] = (operator, values)
+    return filters
+
+
+def _filters(value: str) -> tuple[dict[str, str], dict[str, tuple[str, list[str]]]]:
+    result = {}
+    conditions = {}
+    for field, (operator, values) in saved_filters(value).items():
+        is_custom = CUSTOM_FIELD.fullmatch(field) is not None
+        if is_custom and sum(key.startswith("cf_") for key in conditions) >= 16:
+            raise ValueError("Too many custom filters")
         if is_custom or field in CONDITIONS:
             conditions[field] = (operator, values)
+        elif field not in ID_FILTERS or not all(re.fullmatch(r"[0-9]{0,18}", v) for v in values):
+            raise ValueError("Unsupported saved issue filter")
         elif field == "status_id" and operator in {"o", "c", "*"}:
             result[field] = operator
         elif field == "assigned_to_id" and operator in {"*", "!*"}:
@@ -118,9 +137,9 @@ def _filters(value: str) -> tuple[dict[str, str], dict[str, tuple[str, list[str]
     return result, conditions
 
 
-def _sort_terms(value: str | None) -> str:
+def saved_sort(value: str | None, default: str) -> str:
     if value in (None, "--- []\n"):
-        return "id:desc"
+        return default
     lines = _lines(value)
     if len(lines) % 2 or len(lines) > 6:
         raise ValueError("Unsupported saved sort")
@@ -132,17 +151,22 @@ def _sort_terms(value: str | None) -> str:
     return ",".join(terms)
 
 
-def saved_issue_query(db: sqlite3.Connection, identifier: str, project_id: int | None) -> SavedIssueQuery:
+def public_query(db: sqlite3.Connection, kind: str, identifier: str, project_id: int | None) -> sqlite3.Row:
     if not re.fullmatch(r"[1-9][0-9]{0,18}", identifier) or int(identifier) > 2**63 - 1:
         raise InvalidProjectQuery
     row = db.execute("""
         SELECT filters, sort_criteria, group_by FROM queries
-        WHERE type='IssueQuery' AND id=? AND visibility=2 AND (project_id IS NULL OR project_id=?)
-    """, (int(identifier), project_id)).fetchone()
+        WHERE type=? AND id=? AND visibility=2 AND (project_id IS NULL OR project_id=?)
+    """, (kind, int(identifier), project_id)).fetchone()
     if row is None:
         raise ProjectNotFound
+    return row
+
+
+def saved_issue_query(db: sqlite3.Connection, identifier: str, project_id: int | None) -> SavedIssueQuery:
+    row = public_query(db, "IssueQuery", identifier, project_id)
     params, conditions = _filters(row["filters"])
-    params["sort"] = _sort_terms(row["sort_criteria"])
+    params["sort"] = saved_sort(row["sort_criteria"], "id:desc")
     return SavedIssueQuery(params, conditions, _text(row["group_by"]) or None)
 
 
