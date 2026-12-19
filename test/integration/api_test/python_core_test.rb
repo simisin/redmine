@@ -701,6 +701,93 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'authenticated resource reads follow private owners and visible issue estimates' do
+    https!
+    user = User.generate!
+    role = Role.generate!(:permissions => [:view_issues, :view_time_entries, :manage_issue_relations],
+                          :issues_visibility => 'default', :time_entries_visibility => 'own')
+    member = User.add_to_project(user, Project.find(1), role)
+    field = VersionCustomField.generate!(:visible => false, :field_format => 'string')
+    field.roles << role
+    CustomValue.create!(:customized => Version.find(7), :custom_field => field, :value => 'Owner value')
+    issue = Issue.find(2)
+    saved = issue.attributes.slice('assigned_to_id', 'fixed_version_id', 'is_private', 'estimated_hours')
+    issue.update_columns(:assigned_to_id => nil, :fixed_version_id => 1, :is_private => true, :estimated_hours => 3.25)
+    shared = %w[/projects/ecookbook/versions.json /projects/1/versions.xml?nometa=1 /versions/1.xml /versions/1.json]
+    restricted = %w[/projects/2/versions.xml /versions/7.json /projects/2/issue_categories.json /issue_categories/3.xml]
+    relations = %w[/issues/2/relations.json /relations/2.xml /relations/2.json]
+    Rails.logger.silence do
+      token = Token.create!(:user => user, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      assert_authenticated_parity(shared, headers)
+      before = response.parsed_body.fetch('version')
+      assert_authenticated_denial(restricted + relations, headers, 403)
+      assert_authenticated_denial(%w[/relations/999999.json /issue_categories/999999.xml /versions/999999.json], headers, 404)
+      private_member = User.add_to_project(user, Project.find(2), role)
+      begin
+        issue.update_column(:assigned_to_id, user.id)
+        assert_authenticated_parity(restricted + relations + shared, headers)
+        after = response.parsed_body.fetch('version')
+        assert_equal before.fetch('spent_hours'), after.fetch('spent_hours')
+        assert_in_delta 3.25, after.fetch('estimated_hours') - before.fetch('estimated_hours')
+      ensure
+        private_member.destroy!
+      end
+      user.update_column(:admin, true)
+      assert_authenticated_parity(restricted + relations + shared, headers)
+    end
+  ensure
+    https!(false)
+    issue.update_columns(saved) if saved
+    field&.destroy!
+    member&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
+  test 'authenticated resource scopes separate category and relation management from issue reads' do
+    https!
+    user = User.generate!
+    full = 'view_issues manage_issue_relations manage_categories view_time_entries'
+    role = Role.generate!(:permissions => full.split.map(&:to_sym), :issues_visibility => 'all')
+    member = User.add_to_project(user, Project.find(1), role)
+    categories = %w[/projects/ecookbook/issue_categories.xml /issue_categories/1.json]
+    reads = %w[/versions/1.xml /projects/1/versions.json /relations/2.json]
+    index = %w[/issues/2/relations.xml]
+    Rails.logger.silence do
+      application = Doorkeeper::Application.create!(
+        :name => 'Resource Test', :redirect_uri => 'http://localhost/callback', :scopes => full
+      )
+      begin
+        ['manage_categories', 'view_issues', full].each do |scope|
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => user.id, :scopes => scope, :expires_in => 7200
+          )
+          headers = {'Authorization' => "Bearer #{token.plaintext_token}"}
+          assert_authenticated_parity(categories, headers)
+          if scope == 'manage_categories'
+            assert_authenticated_denial(reads + index, headers, 403)
+          elsif scope == 'view_issues'
+            assert_authenticated_parity(reads, headers)
+            assert_authenticated_denial(index, headers, 403)
+          else
+            assert_authenticated_parity(reads + index, headers)
+          end
+          token.revoke
+          assert_authenticated_denial(categories + reads + index, headers, 401)
+        end
+      ensure
+        Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+        application.destroy!
+      end
+    end
+  ensure
+    https!(false)
+    member&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
   test 'authenticated issue visibility combines role tracker and privacy grants' do
     https!
     project = Project.find(1)
@@ -1683,7 +1770,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3],
                            files=Path(sys.argv[5]), avatar_server=sys.argv[6],
                            account_mode=mode, project_mode=mode, issue_mode=mode,
-                           time_entry_mode=mode, query_mode=mode, membership_mode=mode, role_mode=mode, group_mode=mode)
+                           time_entry_mode=mode, query_mode=mode, membership_mode=mode, role_mode=mode, group_mode=mode,
+                           relation_mode=mode, category_mode=mode, version_mode=mode)
           output = []
           headers = [(b"host", b"www.example.com")]
           if credentials:

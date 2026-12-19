@@ -186,13 +186,25 @@ Project responses never include the key. Redmine tracks a valid key even when pr
 
 ### Authenticated issue reads
 
-Set `REDMINE_PYTHON_CORE_ISSUE_MODE` to `oauth` or `oauth+api-key` to enable GET and HEAD on `/issues`, `/projects/{id-or-identifier}/issues` and `/issues/{id}` in JSON and XML. It defaults to `off` independently of project and account reads. Use the [account transport and database requirements](#authenticated-account-reads) and the [project rules for key usage and anonymous fallback](#authenticated-project-reads). Keep standalone relation and attachment endpoints with credentials on Rails.
+Set `REDMINE_PYTHON_CORE_ISSUE_MODE` to `oauth` or `oauth+api-key` to enable GET and HEAD on `/issues`, `/projects/{id-or-identifier}/issues` and `/issues/{id}` in JSON and XML. It defaults to `off` independently of project and account reads. Use the [account transport and database requirements](#authenticated-account-reads) and the [project rules for key usage and anonymous fallback](#authenticated-project-reads). Keep authenticated attachment details on Rails. Standalone relations have their own switch.
 
 Check `view_issues` independently of `view_project`. Apply the tracker and issue visibility restrictions of each role together before combining grants. Otherwise a broad privacy grant on one tracker could extend to another tracker. Count and page only visible issues. The reader considers up to 256 visible active or closed projects with issue or time tracking enabled. Check logged hours separately, including own-only access.
 
 Use `me` with author, assignee, watcher and journal user filters. Assignee and watcher matching includes the user's groups. Looking up another user's subscriptions requires `view_issue_watchers` in each project. Rails ignores the short `is_private` filter without permission to mark issues private. Supported saved filters also work with personal and role-shared queries. Global sharing excludes memberships on archived projects, while closed projects still count.
 
 Users can read their own private notes. Reading other private notes requires `view_private_notes`. Apply the same rule to journal searches. Check linked changesets in their repository project. Test workflow transitions with both credential modes because the SQLite authorizer for key tracking requires direct joins in the status lookup.
+
+### Relations, categories and versions
+
+Each switch defaults to `off` independently of issue and project reads. Choose `oauth` or `oauth+api-key` for GET and HEAD in JSON and XML. Follow the [account transport requirements](#authenticated-account-reads) and [project key usage rules](#authenticated-project-reads).
+
+| Switch | Paths | Access |
+| --- | --- | --- |
+| `REDMINE_PYTHON_CORE_RELATION_MODE` | `/issues/{id}/relations`, `/relations/{id}` | Check visibility of each existing endpoint. The list additionally requires `manage_issue_relations` on the requested issue's active project. |
+| `REDMINE_PYTHON_CORE_CATEGORY_MODE` | `/projects/{id-or-identifier}/issue_categories`, `/issue_categories/{id}` | Require issue tracking and either `view_issues` or a member role with `manage_categories`. |
+| `REDMINE_PYTHON_CORE_VERSION_MODE` | `/projects/{id-or-identifier}/versions`, `/versions/{id}` | Require issue tracking and `view_issues`. A shared list entry grants no direct access to its owner's project. Check restricted fields against the owner's roles. |
+
+Apply OAuth scopes to the corresponding grants. Administrators need the `admin` scope for administrator access through OAuth. A version detail includes both totals only when time tracking is enabled and the caller can view time entries on the owning project. Apply issue privacy and tracker grants across contributing projects to estimates. Rails sums all logged hours on the version even when the role can list only its own entries.
 
 ### Authenticated time entries and saved queries
 
@@ -237,9 +249,9 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, migrate authenticated issue relations, issue categories and versions. Compare access to both ends of each relation, closed and private projects, shared versions, tracker restrictions and time visibility against Rails with disposable users. Keep default traffic on Rails while verifying each route.
+Next, migrate authenticated wiki pages and revisions, news, documents and file lists. Compare module permissions, private projects, revision access, localized names and attachment visibility against Rails with disposable users. Keep default traffic on Rails while verifying each route.
 
-After each merge, verify the public main commit, its tree and CI results. Check the disposable worktree for local changes, unexpected files and active processes before removing it and its generated databases, sidecars and test logs. Keep shared runtimes, reusable test inputs and uncommitted work so cleanup cannot disrupt the next run.
+Plan temporary disk usage and list disposable outputs before starting. After each merge, verify the public main commit, its tree and CI results. Measure the disposable outputs and record the free space after cleanup. Check the disposable worktree for local changes, unexpected files and active processes before removing it and its generated databases, sidecars and test logs. Keep shared runtimes, reusable test inputs and uncommitted work so cleanup cannot disrupt the next run.
 
 Full data compatibility still requires representative database and attachment migration tests. Track unchanged Ruby extensions in [plugin compatibility](PLUGIN_COMPATIBILITY.md). The remaining work includes authenticated routes, writes, background operations, the remaining RedMica and UI features, Gantt and agile parity, Git host reconciliation after missed events, and compatible dependency updates.
 

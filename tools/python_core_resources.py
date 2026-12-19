@@ -7,10 +7,11 @@ import re
 import sqlite3
 from pathlib import Path
 
-from python_catalog import MAX_ROWS, LoginRequired, _identity, document, public_snapshot
+from python_catalog import MAX_ROWS, LoginRequired, _identity, document
+from python_core_auth import Caller
 from python_core_projects import (
     ProjectNotFound, ProjectUnavailable, anonymous_roles, assignees, permissions_for,
-    project_row, query_parameters, require_public, timestamp,
+    project_roles, project_row, query_parameters, require_public, require_visible, resource_snapshot, timestamp,
 )
 from python_core_versions import read_versions
 from python_tracker_xml_route import _text
@@ -32,14 +33,9 @@ def resource_permissions(db: sqlite3.Connection, project: sqlite3.Row, module: s
     require_public(project)
     roles = anonymous_roles(db, [pid])[pid]
     granted = permissions_for(roles)
-    if module != "issue_tracking":
-        permission = {"wiki": "view_wiki_pages", "news": "view_news", "boards": "view_messages",
-                      "documents": "view_documents", "files": "view_files"}[module]
-        if permission not in granted:
-            raise LoginRequired
-    elif "view_issues" not in granted and not any(
-        role["builtin"] == 0 and "manage_categories" in permissions_for([role]) for role in roles
-    ):
+    permission = {"wiki": "view_wiki_pages", "news": "view_news", "boards": "view_messages",
+                  "documents": "view_documents", "files": "view_files"}[module]
+    if permission not in granted:
         raise LoginRequired
     return granted
 
@@ -86,17 +82,44 @@ def _wiki_pages(db: sqlite3.Connection, project: sqlite3.Row) -> list[dict]:
     return list(pages.values())
 
 
-def _categories(db: sqlite3.Connection, key: str | None, category: str | None) -> list[dict]:
-    if category is not None:
-        if int(category) > 2**63 - 1:
+def _issue_resource(db: sqlite3.Connection, route: re.Match[str], caller: Caller | None,
+                    versions: bool) -> list[dict]:
+    key = route["key"]
+    detail = route["version"] if versions else route["category"]
+    if detail is not None:
+        if int(detail) > 2**63 - 1:
             raise ProjectNotFound
-        owner = db.execute("SELECT project_id FROM issue_categories WHERE id = ?", (category,)).fetchone()
+        table = "versions" if versions else "issue_categories"
+        owner = db.execute(f"SELECT project_id FROM {table} WHERE id = ?", (detail,)).fetchone()
         if not owner:
             raise ProjectNotFound
         key = str(_id(owner["project_id"]))
-    if key is None:
-        raise ProjectNotFound
-    project = authorize_resource(db, project_row(db, key), "issue_tracking")
+    project = project_row(db, key, caller)
+    pid = _id(project["id"])
+    modules = {row[0] for row in db.execute(
+        "SELECT DISTINCT name FROM enabled_modules WHERE project_id = ? "
+        "AND name IN ('issue_tracking', 'time_tracking')", (pid,),
+    )}
+    if "issue_tracking" not in modules:
+        raise ProjectUnavailable
+    require_visible(db, project, caller, permission=None)
+    roles = project_roles(db, [pid], caller)[pid]
+    grants = permissions_for(roles)
+    if caller and caller.scopes is not None:
+        grants.intersection_update(caller.scopes)
+    admin = caller is not None and caller.admin
+    if not admin and "view_issues" not in grants:
+        if versions or "manage_categories" not in grants or not any(
+            role["builtin"] == 0 and "manage_categories" in permissions_for([role]) for role in roles
+        ):
+            raise ProjectUnavailable if caller else LoginRequired
+    if versions:
+        hours = "time_tracking" in modules and (admin or "view_time_entries" in grants)
+        return read_versions(db, pid, detail, caller, roles, hours)
+    return _categories(db, _identity(project), detail)
+
+
+def _categories(db: sqlite3.Connection, project: dict, category: str | None) -> list[dict]:
     rows = db.execute(
         "SELECT id, name, assigned_to_id FROM issue_categories WHERE project_id = ? "
         "AND (? IS NULL OR id = ?) ORDER BY name LIMIT ?",
@@ -114,21 +137,18 @@ def _categories(db: sqlite3.Connection, key: str | None, category: str | None) -
     return items
 
 
-def read_resource(path: Path, route: re.Match[str], query: bytes, nometa: bool) -> bytes:
+def read_resource(path: Path, route: re.Match[str], query: bytes, nometa: bool,
+                  credential: tuple[bytes, bytes] | None = None) -> bytes:
     fmt = route["format"]
     has_count = route["index"] in ("issue_categories", "versions")
     params = query_parameters(query, {"nometa"} if has_count else set())
     versions = route["index"] == "versions" or route["version"] is not None
-    with public_snapshot(path) as db:
-        if versions:
-            items = read_versions(db, route["key"], route["version"])
-        elif route["index"] == "wiki/index":
+    with resource_snapshot(path, credential) as (db, caller):
+        if route["index"] == "wiki/index":
             items = _wiki_pages(db, project_row(db, route["key"]))
-        else:
-            items = _categories(db, route["key"], route["category"])
-    if route["index"] == "wiki/index":
-        return document("wiki_pages", items, fmt)
-    if not has_count:
-        return document("version" if versions else "issue_category", items[0], fmt)
-    metadata = {} if nometa or params.get("nometa", "").strip() else {"total_count": len(items)}
-    return document(route["index"], items, fmt, **metadata)
+            return document("wiki_pages", items, fmt)
+        items = _issue_resource(db, route, caller, versions)
+        if not has_count:
+            return document("version" if versions else "issue_category", items[0], fmt)
+        metadata = {} if nometa or params.get("nometa", "").strip() else {"total_count": len(items)}
+        return document(route["index"], items, fmt, **metadata)
