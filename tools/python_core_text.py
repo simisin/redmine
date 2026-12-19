@@ -24,7 +24,7 @@ HAN = re.compile(
 )
 
 
-def tokens(value: str) -> list[str]:
+def search_tokens(value: str) -> list[str]:
     """Match the Rails five-token limit and preserve quoted phrases."""
     result = []
     for match in WORDS.finditer(value):
@@ -36,7 +36,15 @@ def tokens(value: str) -> list[str]:
         result.append(word)
         if len(result) == 5:
             break
-    return result or [value]
+    return result
+
+
+def tokens(value: str) -> list[str]:
+    return search_tokens(value) or [value]
+
+
+def like_literal(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def text_expression(raw: str, kind: str) -> tuple[str, list[str]]:
@@ -71,13 +79,13 @@ def text_match(column: str, operator: str, values: list[str], args: list) -> str
     right = "" if operator == "$" else "%"
     clauses = []
     for word in tokens(value):
-        literal = word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        literal = like_literal(word)
         args.append(left + literal + right)
         clauses.append(f"{column} {comparison} ? ESCAPE '\\'")
     return "(" + joiner.join(clauses) + ")"
 
 
-def _journal_scope(roles: dict, args: list) -> str:
+def journal_scope(roles: dict, args: list) -> str:
     projects = [pid for pid, grants in roles.items() if "view_private_notes" in permissions_for(grants)]
     private = ""
     if projects:
@@ -90,7 +98,7 @@ def _journal_scope(roles: dict, args: list) -> str:
 def _journal_user(name: str, operator: str, values: list[str], roles: dict, args: list) -> str:
     if operator not in ("=", "!") or not 1 <= len(values) <= 100:
         raise ValueError("Unsupported journal user condition")
-    scope = _journal_scope(roles, args)
+    scope = journal_scope(roles, args)
     marks = ",".join("?" for _ in values)
     for value in values:
         if not re.fullmatch(r"[0-9]{1,18}|me", value):
@@ -111,7 +119,7 @@ def issue_text(name: str, expression: str | tuple, roles: dict, args: list) -> s
     if name in ("subject", "description"):
         return text_match("i." + name, operator, values, args)
     if name == "notes":
-        scope = _journal_scope(roles, args)
+        scope = journal_scope(roles, args)
         condition = text_match("j.notes", operator.removeprefix("!"), values, args)
         negate = operator.startswith("!")
     else:

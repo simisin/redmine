@@ -232,7 +232,7 @@ INSERT INTO news VALUES
     (5,4,99,'Closed','Archive','Done','2025-01-01'),
     (6,5,21,'Archived',NULL,'Hidden','2025-01-09'),
     (7,6,21,'Nested',NULL,'Child','2025-01-05');
-INSERT INTO enabled_modules VALUES(5,1,'news'),(6,2,'news'),(7,4,'news'),(8,5,'news'),(9,6,'news');
+INSERT INTO enabled_modules(project_id,name) VALUES(1,'news'),(2,'news'),(4,'news'),(5,'news'),(6,'news');
 UPDATE roles SET permissions=permissions || '- :view_news\n' WHERE id=5;
 CREATE TABLE comments(id INTEGER PRIMARY KEY,commented_type TEXT,commented_id INTEGER,
     author_id INTEGER,content TEXT,created_on TEXT);
@@ -325,6 +325,29 @@ INSERT INTO wiki_content_versions VALUES(12,2,3,'Stored','',21,NULL,'2025-03-07'
 UPDATE attachments SET container_type='WikiPage', container_id=2 WHERE id=3;
 CREATE TABLE wiki_redirects(wiki_id INTEGER,title TEXT,redirects_to_wiki_id INTEGER,redirects_to TEXT);
 INSERT INTO wiki_redirects VALUES(1,'Old',1,'abc'),(1,'Moved',2,'Hidden'),(1,'Chain',1,'Old');
+"""
+
+
+SEARCH = ISSUE_INCLUDES + WIKI_CONTENT + DOCUMENTS + NEWS + """
+ALTER TABLE custom_fields ADD COLUMN searchable INTEGER DEFAULT 1;
+ALTER TABLE repositories ADD COLUMN identifier TEXT;
+ALTER TABLE repositories ADD COLUMN type TEXT;
+ALTER TABLE changesets ADD COLUMN scmid TEXT;
+INSERT INTO enabled_modules(project_id,name) VALUES(1,'boards'),(1,'repository'),(6,'issue_tracking');
+UPDATE roles SET permissions=permissions || '- :view_messages\n- :view_changesets\n' WHERE id=5;
+CREATE TABLE boards(id INTEGER PRIMARY KEY,project_id INTEGER,name TEXT);
+CREATE TABLE messages(id INTEGER PRIMARY KEY,board_id INTEGER,parent_id INTEGER,
+    subject TEXT,content TEXT,created_on TEXT);
+INSERT INTO repositories VALUES(1,1,'main','Repository::Git');
+INSERT INTO changesets VALUES(1,1,'abcdef1234',21,'First line\r\n\nneedle','2025-06-01','abcdef1234');
+INSERT INTO boards VALUES(1,1,'Forum');
+INSERT INTO messages VALUES(2,1,1,'Reply','needle','2025-05-01');
+UPDATE wiki_contents SET text='needle' WHERE page_id=1;
+UPDATE projects SET description='needle' WHERE id=1;
+UPDATE issues SET description='needle' WHERE id IN (1,2,3,5);
+UPDATE journals SET notes='needle' WHERE id=1;
+UPDATE news SET summary='needle' WHERE id=1;
+UPDATE documents SET description='needle' WHERE id=1;
 """
 
 
@@ -867,6 +890,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
     async def test_standalone_uvicorn_without_a_ruby_runtime(self):
         files = self._attachment_storage()
         self.db.executescript(MEMBERSHIPS + USER_PROFILES + """
+            ALTER TABLE custom_fields ADD COLUMN searchable INTEGER DEFAULT 1;
             DELETE FROM members WHERE user_id=13;
             UPDATE roles SET permissions=permissions || '- :manage_issue_relations\n' WHERE id=5;
         """)
@@ -896,6 +920,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                              "/attachments/1.json", "/attachments/2.xml",
                              "/projects/cookbook/memberships.xml", "/memberships/2.json", "/roles/5.xml", "/roles.json",
                              "/users/21.json?include=memberships", "/users/21.xml",
+                             "/search.json?q=lunch&issues=1", "/projects/cookbook/search.xml?q=public&issues=1",
                              "/issues/1.xml?include=journals,relations,children,attachments",
                              "/issues/1.json?include=watchers,changesets,allowed_statuses",
                              "/queries.xml", "/queries.json?type=TimeEntryQuery", "/issues.json?query_id=4",
@@ -1043,12 +1068,96 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("Anonyme", changed.json()["issue"]["author"]["name"])
 
     async def test_bundled_anonymous_names_are_available(self):
-        from python_core_locale import LOCALES, anonymous_name, principal_label
+        from python_core_locale import LOCALES, anonymous_name, label, principal_label
         self.assertIn("en", LOCALES)
         for language in LOCALES:
             self.assertTrue(anonymous_name({"default_language": language}, b""), language)
+            for key in ("label_document", "label_wiki", "label_project", "label_revision"):
+                self.assertTrue(label(language, key), language)
             for kind in ("GroupAnonymous", "GroupNonMember"):
                 self.assertTrue(principal_label({"default_language": language}, b"", kind), language)
+
+    async def test_search_all_types_order_pagination_and_urls(self):
+        self.db.executescript(SEARCH)
+        path = "/search.json?q=needle"
+        response = await self.client.get(path)
+        self.assertEqual(200, response.status_code)
+        self.assertEqual("Accept-Language", response.headers["vary"])
+        data = response.json()
+        self.assertEqual(8, data["total_count"])
+        events = data["results"]
+        self.assertEqual(["changeset", "reply", "document", "news", "issue-closed", "issue", "wiki-page", "project"],
+                         [event["type"] for event in events])
+        self.assertEqual("Revision abcdef12 (main): First line", events[0]["title"])
+        self.assertEqual("needle", events[0]["description"])
+        self.assertEqual("https://redmine.example/projects/cookbook/repository/main/revisions/abcdef1234",
+                         events[0]["url"])
+        self.assertTrue(events[1]["url"].endswith("/boards/1/topics/1?r=2#message-2"))
+        self.assertTrue(events[6]["url"].endswith("/wiki/Start%20&%20%22help%22"))
+        page = (await self.client.get(path + "&limit=3&page=2")).json()
+        self.assertEqual(events[3:6], page["results"])
+        self.assertEqual(8, page["total_count"])
+        short = await self.client.get(path + "&limit=2&offset=99", headers={"X-Redmine-Nometa": "1"})
+        self.assertEqual({"results": []}, short.json())
+        headers = {"If-None-Match": response.headers["etag"]}
+        self.assertEqual(304, (await self.client.get(path, headers=headers)).status_code)
+        translated = await self.client.get(path, headers={**headers, "Accept-Language": "ja"})
+        self.assertEqual("プロジェクト: Cookbook", translated.json()["results"][-1]["title"])
+        self.db.executescript("UPDATE projects SET is_public=0 WHERE id=1;")
+        self.assertEqual([], (await self.client.get(path, headers=headers)).json()["results"])
+
+    async def test_search_scopes_associations_and_literal_terms(self):
+        self.db.executescript(SEARCH + """
+            UPDATE issues SET subject='P_100% 工' WHERE id=1;
+            UPDATE issues SET subject='P11000' WHERE id=5;
+            UPDATE issues SET subject='Subtree' WHERE id=4;
+            INSERT INTO custom_values VALUES(93,'Issue',1,51,'Restricted');
+        """)
+
+        async def ids(query, prefix=""):
+            result = await self.client.get(prefix + "/search.json?q=" + query)
+            self.assertEqual(200, result.status_code, query)
+            return [event["id"] for event in result.json()["results"]]
+
+        self.assertEqual([1], await ids("P_100%25"))
+        self.assertEqual([1], await ids("%E5%B7%A5"))
+        self.assertEqual([1], await ids("needle&issues=1&open_issues=1"))
+        self.assertEqual([], await ids("needle&titles_only=1&news=1"))
+        self.assertEqual([], await ids("Restricted"))
+        self.assertEqual([], await ids("Private+note&issues=1"))
+        self.assertEqual([1], await ids("Planning&documents=1"))
+        self.assertEqual([], await ids("Planning+Design&documents=1"))
+        self.assertEqual([1], await ids("Planning+Design&all_words=&documents=1"))
+        self.assertEqual([1], await ids("info.pdf&attachments=only"))
+        self.assertEqual([], await ids("info.pdf&attachments=1&titles_only=1"))
+        self.assertEqual([], await ids("Subtree", "/projects/1"))
+        self.assertEqual([4], await ids("Subtree&scope=subprojects", "/projects/cookbook"))
+        self.assertEqual([], await ids("needle&scope=bookmarks"))
+        self.assertEqual([], await ids("needle&scope=my_projects"))
+        self.db.executescript("UPDATE custom_fields SET visible=1 WHERE id=51;")
+        self.assertEqual([1], await ids("Restricted"))
+        self.db.executescript("DELETE FROM custom_fields_trackers WHERE custom_field_id=51;")
+        self.assertEqual([], await ids("Restricted"))
+
+    async def test_search_visibility_and_input_errors(self):
+        self.db.executescript(SEARCH)
+        self.assertIsNone((await self.client.get("/search.json?q=x")).json()["total_count"])
+        params = "/search.xml?q=needle&issues=1"
+        with self.db:
+            self.db.execute("UPDATE roles SET settings=? WHERE id=5", (
+                "---\npermissions_all_trackers:\n  view_issues: '0'\npermissions_tracker_ids:\n  view_issues:\n  - '2'\n",
+            ))
+        xml = ElementTree.fromstring((await self.client.get(params)).content)
+        self.assertEqual(["5"], [node.text for node in xml.findall("result/id")])
+        self.db.executescript("DELETE FROM enabled_modules WHERE name='issue_tracking';")
+        self.assertEqual("0", ElementTree.fromstring((await self.client.get(params)).content).get("total_count"))
+        for path, status in [
+            ("/projects/private/search.json?q=needle&scope=all", 401), ("/projects/archive/search.xml", 403),
+            ("/projects/99/search.json", 404), ("/search.json?q=abc&q=def", 400),
+            ("/search.xml?id=private&scope=all", 401), ("/search.json?id=bad%20key", 400),
+            ("/search.json?q=abc&unknown=1", 400), ("/search.xml?q=%00", 400),
+        ]:
+            self.assertEqual(status, (await self.client.get(path)).status_code, path)
 
     async def test_user_profiles_and_public_memberships(self):
         self.db.executescript(MEMBERSHIPS + USER_PROFILES)

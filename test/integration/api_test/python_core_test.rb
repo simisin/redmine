@@ -162,6 +162,73 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     role.update_column(:users_visibility, original) if original
   end
 
+  test 'native search matches mixed event types, localized titles and pagination' do
+    changes = [
+      [Issue.find(1), :subject], [News.find(1), :title], [Document.find(1), :title],
+      [Changeset.find(100), :comments], [WikiPage.find(1), :title], [Message.find(1), :subject],
+      [Message.find(2), :subject], [Project.find(1), :name]
+    ]
+    originals = changes.map {|record, field| [record, field, record[field]]}
+    changes.each do |record, field|
+      record.update_column(field, field == :comments ? "NativeSearch\r\n\nDetails" : 'NativeSearch_日本')
+    end
+    get '/search.json?q=NativeSearch'
+    assert_response :success
+    assert_equal %w[changeset document issue message news project reply wiki-page],
+                 response.parsed_body['results'].pluck('type').sort
+    assert_catalog_parity(
+      %w[/search.json?q=NativeSearch /search.xml?q=NativeSearch /search.json?q=NativeSearch&limit=3&page=2
+         /search.xml?q=NativeSearch&limit=2&offset=50 /search.xml?q=NativeSearch&nometa=1
+         /projects/ecookbook/search.json?q=NativeSearch /projects/1/search.xml?q=NativeSearch&scope=all
+         /search.json?q=NativeSearch&issues=1&wiki_pages=1&projects=1]
+    )
+    assert_catalog_parity(%w[/search.json?q=NativeSearch /search.xml?q=NativeSearch], 'ja')
+  ensure
+    originals&.each {|record, field, value| record.update_column(field, value)}
+  end
+
+  test 'native search matches Rails tokenization, associations and project scope' do
+    assert_catalog_parity(
+      %w[/search.json /search.xml /search.json?q=3 /search.xml?q=abcxyz /search.json?q=recipe
+         /search.xml?q=ecookbook /search.json?q=recipe&issues=1&open_issues=1
+         /search.xml?q=ecookbook&titles_only=1 /search.json?q=recipe+document&all_words=
+         /search.xml?q=%22test+document%22 /search.json?q=archive.zip&attachments=only
+         /search.xml?q=project_file.zip&attachments=1 /search.json?q=logo.gif&attachments=only&titles_only=1
+         /projects/1/search.xml?q=subproject&scope=subprojects /projects/ecookbook/search.json?q=recipe&issues=1
+         /search.json?q=recipe&scope=my_projects /search.xml?q=recipe&scope=bookmarks]
+    )
+    paths = %w[/projects/2/search.json?q=recipe&scope=all /projects/999999/search.xml?q=recipe]
+    paths.zip(native_responses(paths)).each do |path, result|
+      get path
+      assert_includes [401, 404], response.status, path
+      assert_equal response.status, result['status'], path
+    end
+  end
+
+  test 'native search counts reflect current journal and group visibility' do
+    journal = Journal.find(1)
+    original = journal.attributes.slice('notes', 'private_notes')
+    journal.update_columns(:notes => 'UniqueSearchNote', :private_notes => false)
+    paths = %w[/search.json?id=ecookbook&q=UniqueSearchNote /search.xml?id=1&q=UniqueSearchNote
+               /projects/1/search.json?id=2&q=UniqueSearchNote /search.json?q=UniqueSearchNote&issues=1]
+    assert_catalog_parity(paths)
+    assert_equal 1, response.parsed_body['total_count']
+    journal.update_column(:private_notes, true)
+    assert_catalog_parity(paths)
+    assert_equal 0, response.parsed_body['total_count']
+    role = Role.generate!(:permissions => [:view_issues, :view_private_notes])
+    member = Member.create!(:project => Project.find(1), :principal => Group.anonymous, :roles => [role])
+    assert_catalog_parity(paths)
+    assert_equal 1, response.parsed_body['total_count']
+    role.update!(:permissions => [])
+    assert_catalog_parity(paths)
+    assert_equal 0, response.parsed_body['total_count']
+  ensure
+    member&.destroy!
+    role&.destroy!
+    journal.update_columns(original) if original
+  end
+
   test 'native projects match Rails tree order, pagination, identifiers and includes' do
     paths = %w[
       /projects.json /projects.xml /projects/1.json /projects/ecookbook.xml

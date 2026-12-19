@@ -25,6 +25,7 @@ from python_core_issues import ISSUE_PATH, RELATION_PATH, read_issues, read_quer
 from python_core_memberships import MEMBERSHIP_PATH, ROLE_PATH, read_memberships, read_roles
 from python_core_news import NEWS_PATH, read_news
 from python_core_queries import QUERY_PATH
+from python_core_search import SEARCH_PATH, read_search
 from python_core_time_entries import TIME_PATH, read_time_entries
 from python_core_users import DEFAULT_AVATAR_SERVER, USER_PATH, read_user
 from python_core_wiki import WIKI_PATH, WikiRedirect, encoded_wiki_path, read_wiki
@@ -111,10 +112,10 @@ class PythonCore:
         role = ROLE_PATH.fullmatch(path)
         user = USER_PATH.fullmatch(path)
         time_entry = TIME_PATH.fullmatch(path)
-        # Readers that build attachment URLs share the same origin and locale policy.
+        # Readers that build absolute URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (NEWS_PATH, read_news),
                                 (DOCUMENT_PATH, read_documents), (WIKI_PATH, read_wiki),
-                                (ATTACHMENT_PATH, self.attachment_reader)):
+                                (ATTACHMENT_PATH, self.attachment_reader), (SEARCH_PATH, read_search)):
             linked = pattern.fullmatch(path)
             if linked:
                 break

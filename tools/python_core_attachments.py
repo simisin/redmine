@@ -9,7 +9,7 @@ from functools import partial
 from urllib.parse import quote
 
 from python_catalog import MAX_ROWS
-from python_core_locale import anonymous_name
+from python_core_locale import anonymous_name, language_settings
 from python_core_projects import assignees, timestamp
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
@@ -19,12 +19,7 @@ IMAGE_TYPES = {"avif", "bmp", "gif", "jpg", "jpe", "jpeg", "png", "webp"}
 
 
 def author_resolver(db: sqlite3.Connection, language: bytes) -> ResolveNames:
-    policy = db.execute("SELECT name,value FROM settings WHERE name IN "
-                        "('default_language','force_default_language_for_anonymous') LIMIT 3").fetchall()
-    settings = dict(policy)
-    if len(settings) != len(policy):
-        raise ValueError("Ambiguous language settings")
-    return partial(assignees, db, anonymous=anonymous_name(settings, language))
+    return partial(assignees, db, anonymous=anonymous_name(language_settings(db), language))
 
 
 def attachment_metadata(row: sqlite3.Row, authors: dict, origin: str, thumbnails: str) -> dict:
