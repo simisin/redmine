@@ -501,6 +501,43 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     fields&.each(&:destroy!)
   end
 
+  test 'native issue text filters match Rails tokens, phrases, and attachment metadata' do
+    paths = %w[
+      /issues.json?subject=~print%20recipes /issues.xml?subject=*~ingredients%20print
+      /issues.json?subject=%3DCannot%20print%20recipes /issues.xml?subject=!Cannot%20print%20recipes
+      /issues.json?subject=~%22print%20recipes%22 /issues.xml?subject=!~recipes%20ingredients
+      /issues.xml?subject=^cannot /issues.json?subject=$recipe /issues.json?description=!*
+      /issues.xml?description=~recipe /issues.json?cf_2=~125 /issues.xml?cf_2=!~125
+      /projects/1/issues.xml?attachment=* /issues.json?attachment=!~test
+      /issues.xml?attachment_description=!* /issues.json?attachment_description=!~test
+      /issues.xml?updated_by=1%7C2 /issues.json?last_updated_by=!1
+    ]
+    assert_catalog_parity(paths)
+  end
+
+  test 'native journal filtering uses visible entries before choosing the latest author' do
+    journal = Journal.find(2)
+    original = journal.attributes.slice('notes', 'private_notes')
+    journal.update_columns(:notes => '東京 100%_complete', :private_notes => true)
+    query = IssueQuery.generate!(:visibility => Query::VISIBILITY_PUBLIC,
+                                 :filters => {'notes' => {:operator => '~', :values => ['東 complete']}})
+    paths = %W[
+      /issues.xml?notes=~100%25_complete /issues.json?notes=!~complete /issues.xml?notes=!*
+      /issues.json?updated_by=2 /issues.xml?last_updated_by=2 /issues.json?query_id=#{query.id}
+    ]
+    assert_catalog_parity(paths)
+    assert_empty response.parsed_body.fetch('issues')
+    role = Role.generate!(:permissions => [:view_issues, :view_private_notes])
+    member = Member.create!(:project => Project.find(1), :principal => Group.anonymous, :roles => [role])
+    assert_catalog_parity(paths)
+    assert_equal [1], response.parsed_body.fetch('issues').pluck('id')
+  ensure
+    member&.destroy!
+    role&.destroy!
+    query&.destroy!
+    journal.update_columns(original) if original
+  end
+
   test 'anonymous catalog access follows the current login requirement' do
     Setting.login_required = '1'
     get '/trackers.json'

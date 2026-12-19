@@ -13,8 +13,7 @@ from pathlib import Path
 from python_catalog import MAX_ROWS, MAX_VALUES, LoginRequired, _boolean, document, public_snapshot
 from python_core_issue_includes import add_includes, issue_includes
 from python_core_locale import anonymous_name
-from python_core_queries import CUSTOM_FIELD, apply_conditions, custom_group, query_page, saved_issue_query
-from python_core_ranges import RANGE_FIELDS
+from python_core_queries import CONDITIONS, CUSTOM_FIELD, apply_conditions, custom_group, query_page, saved_issue_query
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, anonymous_roles,
     assignees, pagination, permissions_for, project_row, query_parameters, require_public, timestamp,
@@ -325,9 +324,9 @@ def read_queries(path: Path, extension: str, query: bytes, nometa: bool) -> byte
 def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 origin: str, thumbnails: str, language: bytes = b"") -> bytes:
     detail = route["id"]
-    allowed = {"include"} if detail else PARAMS | {"include"} | RANGE_FIELDS.keys()
+    allowed = {"include"} if detail else PARAMS | {"include"} | CONDITIONS
     params = query_parameters(query, allowed, extra=None if detail else CUSTOM_FIELD)
-    direct = {k: v for k, v in params.items() if k in RANGE_FIELDS or CUSTOM_FIELD.fullmatch(k)}
+    direct = {k: v for k, v in params.items() if k in CONDITIONS or CUSTOM_FIELD.fullmatch(k)}
     requested = issue_includes(params.pop("include", ""), bool(detail))
     if (route["key"] and "project_id" in params) or params.get("project_id") == "":
         raise InvalidProjectQuery
@@ -359,11 +358,11 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 saved = saved_issue_query(db, params["query_id"], project_id)
                 params = {**saved.params, **params}
                 group = saved.group_by
-                apply_conditions(db, saved.conditions, project_id, clauses, args)
+                apply_conditions(db, saved.conditions, project_id, access.roles, clauses, args)
                 group_field = custom_group(db, group, project_id, clauses, args)
             elif direct:
                 try:
-                    apply_conditions(db, direct, project_id, clauses, args)
+                    apply_conditions(db, direct, project_id, access.roles, clauses, args)
                 except (ValueError, OverflowError) as error:
                     raise InvalidProjectQuery from error
             _filter(params, clauses, args)

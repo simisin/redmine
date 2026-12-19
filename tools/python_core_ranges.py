@@ -18,12 +18,10 @@ OFFSETS = ("><t-", "><t+", ">t-", ">t+", "<t-", "<t+", "t-", "t+")
 
 
 def short_filter(kind: str, raw: str) -> tuple[str, list[str]]:
-    if kind == "string" and raw.startswith(("~", "!~", "*~", "^", "$")):
-        raise ValueError("Unsupported text search operator")
     operators = ("!*", "*", "=")
     if kind in ("date", "date_past"):
         operators = OFFSETS + PERIODS + operators
-    if kind in ("list", "bool", "string"):
+    if kind in ("list", "bool"):
         operators += ("!",)
     else:
         operators += (">=", "<=", "><")

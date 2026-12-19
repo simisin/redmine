@@ -588,11 +588,91 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([7, 1], [i["id"] for i in page.json()["issues"]])
         with self.db:
             self.db.execute("UPDATE custom_fields SET visible=0 WHERE id=70")
-            self.db.execute("UPDATE custom_fields SET field_format='string' WHERE id=61")
         self.assertEqual(400, (await self.client.get("/issues.xml?cf_70=2")).status_code)
         self.assertEqual(503, (await self.client.get("/issues.xml?query_id=4")).status_code)
-        for op in ("~", "!~", "*~", "^", "$"):
-            self.assertEqual(400, (await self.client.get("/issues.xml?cf_61=" + op + "X")).status_code)
+
+    async def test_text_tokens_quotes_wildcards_and_saved_conditions(self):
+        self.db.executescript(SAVED_FIELDS + """
+            UPDATE issues SET subject='Print 100%_daily 東京',description='Fresh bread' WHERE id=1;
+            UPDATE issues SET subject='Print 100XXdaily',description='' WHERE id=7;
+            UPDATE issues SET subject='Daily print',description='bread rolls' WHERE id=8;
+            UPDATE custom_fields SET field_format='string' WHERE id=61;
+            UPDATE custom_values SET value='Bake apple pie' WHERE id=16;
+        """)
+        for field, value, ids in [
+            ("subject", "~print DAILY", [8, 7, 1]), ("subject", "~100%_", [1]),
+            ("subject", "~100_", []), ("subject", "^daily", [8]), ("subject", "$daily", [7]),
+            ("subject", '~"Daily print"', [8]), ("subject", "~東　print", [1]),
+            ("subject", "*~dinner 東京", [4, 1]), ("subject", "!~daily lunch", []),
+            ("description", "!*", [7, 4]), ("description", "~bread", [8, 1]),
+            ("description", "!~bread", [7]), ("cf_61", "!~apple", [8, 7, 4]),
+            ("subject", "=Daily print", []), ("subject", "!Daily print", []),
+            ("cf_61", "=Bake apple pie", [1]), ("cf_61", "!Bake apple pie", [8, 7, 4]),
+            ("cf_61", "^bake", [1]), ("cf_61", "$pie", [1]), ("cf_61", "*~apple pear", [1]),
+        ]:
+            result = await self.client.get("/issues.json", params={field: value})
+            self.assertEqual(200, result.status_code, (field, value))
+            self.assertEqual(ids, [i["id"] for i in result.json()["issues"]], (field, value))
+        filters = "---\nsubject:\n  :operator: '~'\n  :values:\n  - 東 print\n"
+        with self.db:
+            self.db.execute("UPDATE queries SET filters=? WHERE id=4", (filters,))
+        result = await self.client.get("/issues.json?query_id=4")
+        self.assertEqual([1], [i["id"] for i in result.json()["issues"]])
+        for query in ("subject=~", "notes=~one|two", "description=*&query_id=4", "attachment=info",
+                      "attachment=*extra", "attachment=!*extra", "attachment=*|"):
+            self.assertEqual(400, (await self.client.get("/issues.json?" + query)).status_code)
+        with self.db:
+            self.db.execute("UPDATE queries SET filters=? WHERE id=4",
+                            ("---\nattachment:\n  :operator: '*'\n  :values:\n  - extra\n",))
+        self.assertEqual(503, (await self.client.get("/issues.json?query_id=4")).status_code)
+
+    async def test_note_and_update_filters_use_visible_journals_before_revalidation(self):
+        self.db.executescript(ISSUE_INCLUDES + """
+            UPDATE journals SET id=9,user_id=23 WHERE id=2;
+            INSERT INTO journals VALUES(10,'WikiPage',1,23,'Unrelated','2025-01-01','2025-01-01',NULL,0);
+        """)
+
+        async def matches(query):
+            result = await self.client.get("/issues.json?status_id=*&" + query)
+            self.assertEqual(200, result.status_code, query)
+            return [item["id"] for item in result.json()["issues"]]
+
+        path = "/issues.json?notes=~private"
+        hidden = await self.client.get(path)
+        self.assertEqual(0, hidden.json()["total_count"])
+        self.assertEqual([5, 1], await matches("notes=!~private"))
+        self.assertEqual([5], await matches("notes=!*"))
+        self.assertEqual([], await matches("updated_by=23"))
+        self.assertEqual([1], await matches("last_updated_by=21"))
+        self.assertEqual([5], await matches("last_updated_by=!21"))
+        with self.db:
+            self.db.execute("UPDATE roles SET permissions=permissions || '- :view_private_notes' WHERE id=5")
+        changed = await self.client.get(path, headers={"If-None-Match": hidden.headers["etag"]})
+        self.assertEqual(200, changed.status_code)
+        self.assertEqual(1, changed.json()["total_count"])
+        self.assertEqual([], await matches("notes=~unrelated"))
+        self.assertEqual([1], await matches("updated_by=21|23"))
+        self.assertEqual([], await matches("last_updated_by=21"))
+        self.assertEqual([1], await matches("last_updated_by=23"))
+        self.assertEqual([5], await matches("notes=!~private"))
+
+    async def test_attachment_filters_distinguish_exclusion_from_description_matching(self):
+        self.db.executescript(ISSUE_INCLUDES)
+        for query, ids in [
+            ("attachment=*", [1]), ("attachment=!*", [5]), ("attachment=!~info", [5]),
+            ("attachment=$.pdf", [1]), ("attachment=~unrelated", []),
+            ("attachment_description=!*", [1]), ("attachment_description=!~absent", [1]),
+            ("attachment_description=!~%26", []),
+        ]:
+            result = await self.client.get("/issues.json?status_id=*&" + query)
+            self.assertEqual(ids, [item["id"] for item in result.json()["issues"]], query)
+
+    def test_search_token_limit_and_single_character_fallback(self):
+        from python_core_text import tokens
+        self.assertEqual(["one", "two words", "四", "five", "six"],
+                         tokens('one one a " two words "　四 five six seven'))
+        self.assertEqual(["x"], tokens("x"))
+        self.assertEqual(["々", "〇", "𠮷", "東京"], tokens("々 〇 𠮷 の 東京"))
 
     async def test_relative_ranges_cover_leap_day_and_month_boundaries(self):
         from python_core_ranges import _days
