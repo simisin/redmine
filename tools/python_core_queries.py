@@ -9,7 +9,8 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import date
 
-from python_core_projects import InvalidProjectQuery, ProjectNotFound, pagination
+from python_core_auth import Caller
+from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, pagination
 from python_core_ranges import RANGE_FIELDS, range_condition, short_filter
 from python_core_text import JOURNAL_USERS, MATCH, TEXT_FIELDS, issue_text, text_expression, text_match
 from python_tracker_xml_route import _text
@@ -17,7 +18,7 @@ from python_trackers_route import _id
 
 QUERY_PATH = re.compile(r"/queries\.(json|xml)")
 CUSTOM_FIELD = re.compile(r"cf_([1-9][0-9]{0,17})")
-ID_FILTERS = {"status_id", "tracker_id", "priority_id", "author_id", "assigned_to_id"}
+ID_FILTERS = {"status_id", "tracker_id", "priority_id", "author_id", "assigned_to_id", "watcher_id", "is_private"}
 CONDITIONS = TEXT_FIELDS | JOURNAL_USERS | RANGE_FIELDS.keys()
 
 
@@ -122,7 +123,10 @@ def _filters(value: str) -> tuple[dict[str, str], dict[str, tuple[str, list[str]
             raise ValueError("Too many custom filters")
         if is_custom or field in CONDITIONS:
             conditions[field] = (operator, values)
-        elif field not in ID_FILTERS or not all(re.fullmatch(r"[0-9]{0,18}", v) for v in values):
+        elif field not in ID_FILTERS or not all(
+            re.fullmatch(r"[0-9]{0,18}", v) or (field in ("author_id", "assigned_to_id", "watcher_id") and v == "me")
+            for v in values
+        ):
             raise ValueError("Unsupported saved issue filter")
         elif field == "status_id" and operator in {"o", "c", "*"}:
             result[field] = operator
@@ -151,20 +155,55 @@ def saved_sort(value: str | None, default: str) -> str:
     return ",".join(terms)
 
 
-def public_query(db: sqlite3.Connection, kind: str, identifier: str, project_id: int | None) -> sqlite3.Row:
+def _query_id(identifier: str) -> int:
     if not re.fullmatch(r"[1-9][0-9]{0,18}", identifier) or int(identifier) > 2**63 - 1:
         raise InvalidProjectQuery
+    return int(identifier)
+
+
+def public_query(db: sqlite3.Connection, kind: str, identifier: str, project_id: int | None) -> sqlite3.Row:
     row = db.execute("""
         SELECT filters, sort_criteria, group_by FROM queries
         WHERE type=? AND id=? AND visibility=2 AND (project_id IS NULL OR project_id=?)
-    """, (kind, int(identifier), project_id)).fetchone()
+    """, (kind, _query_id(identifier), project_id)).fetchone()
     if row is None:
         raise ProjectNotFound
     return row
 
 
-def saved_issue_query(db: sqlite3.Connection, identifier: str, project_id: int | None) -> SavedIssueQuery:
-    row = public_query(db, "IssueQuery", identifier, project_id)
+def _caller_query(db, identifier, project_id, caller, roles):
+    row = db.execute("""
+        SELECT id, project_id, user_id, visibility, filters, sort_criteria, group_by FROM queries
+        WHERE type='IssueQuery' AND id=? AND (project_id IS NULL OR project_id=?)
+    """, (_query_id(identifier), project_id)).fetchone()
+    if row is None:
+        raise ProjectNotFound
+    if caller.admin or row["visibility"] == 2:
+        return row
+    uid = caller.user["id"]
+    if row["visibility"] == 0 and row["user_id"] == uid:
+        return row
+    if row["visibility"] == 1:
+        if row["project_id"] is None:
+            shared = db.execute("""
+                SELECT 1 FROM queries_roles qr JOIN member_roles mr ON mr.role_id=qr.role_id
+                JOIN members m ON m.id=mr.member_id JOIN projects p ON p.id=m.project_id
+                WHERE qr.query_id=? AND m.user_id=? AND p.status<>9 LIMIT 1
+            """, (row["id"], uid)).fetchone()
+        else:
+            ids = [r["id"] for r in roles[project_id]]
+            marks = ",".join("?" for _ in ids) or "NULL"
+            shared = db.execute(f"SELECT 1 FROM queries_roles WHERE query_id=? AND role_id IN ({marks}) LIMIT 1",
+                                (row["id"], *ids)).fetchone()
+        if shared:
+            return row
+    raise ProjectUnavailable
+
+
+def saved_issue_query(db: sqlite3.Connection, identifier: str, project_id: int | None,
+                      caller: Caller | None, roles: dict) -> SavedIssueQuery:
+    row = (_caller_query(db, identifier, project_id, caller, roles) if caller
+           else public_query(db, "IssueQuery", identifier, project_id))
     params, conditions = _filters(row["filters"])
     params["sort"] = saved_sort(row["sort_criteria"], "id:desc")
     return SavedIssueQuery(params, conditions, _text(row["group_by"]) or None)
@@ -203,11 +242,11 @@ GROUP_VALUE = """COALESCE((SELECT v.value FROM custom_values v WHERE v.customize
 
 
 def apply_conditions(db: sqlite3.Connection, conditions: dict, project_id: int | None, roles: dict,
-                     clauses: list, args: list) -> None:
+                     clauses: list, args: list, caller: Caller | None = None) -> None:
     today = date.today()
     for name, expression in conditions.items():
         if name in TEXT_FIELDS or name in JOURNAL_USERS:
-            clauses.append(issue_text(name, expression, roles, args))
+            clauses.append(issue_text(name, expression, roles, args, caller))
             continue
         if name in RANGE_FIELDS:
             kind = RANGE_FIELDS[name]

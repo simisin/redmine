@@ -94,7 +94,7 @@ Issue lists default to open issues in descending ID order. For example, `/issues
 
 Issue filters include `status_id` (open, closed, `*` or numeric IDs), `tracker_id`, `priority_id`, `author_id`, `assigned_to_id` and `fixed_version_id`. Separate numeric alternatives with `|` and prefix exclusions with `!`. The `issue_id` filter accepts comma-separated IDs. Sort by up to three fields from `id`, `subject`, `project`, `tracker`, `status`, `priority`, `created_on`, `updated_on`, `start_date`, `due_date`, `category`, `done_ratio` and `estimated_hours`.
 
-Issue counts and rows exclude private issues and honor anonymous role and tracker grants. The core evaluates up to 256 public projects with issue or time tracking enabled. It accepts the two tracker maps written by `Role#set_permission_trackers` and returns 503 for unsupported role settings. Custom fields must apply to the project and tracker and be visible to the viewer. Subtree estimates use visible issues. Logged hours use time entry visibility independently. Keep Rails for authenticated access and writes.
+Anonymous issue counts and rows exclude private issues and honor anonymous role and tracker grants. The core evaluates up to 256 public projects with issue or time tracking enabled. It accepts the two tracker maps written by `Role#set_permission_trackers` and returns 503 for unsupported role settings. Custom fields must apply to the project and tracker and be visible to the viewer. Subtree estimates use visible issues. Logged hours use time entry visibility independently. See [authenticated issue reads](#authenticated-issue-reads) for caller-specific visibility. Keep writes on Rails.
 
 Document lists and details require the documents module and `view_documents` in an active or closed public project. Lists use descending creation time and ID with project-style pagination and metadata suppression. The response includes the category and visible document custom fields. The last attachment determines `updated_on`, even if it predates the document. Without an attachment the reader uses the document creation time. Descriptions support up to 16 KiB of UTF-8 text. Use `/documents/1.xml?include=attachments` for up to 256 attachments.
 
@@ -118,7 +118,7 @@ Combining a saved time query with direct filters returns 400. Private, role-rest
 
 Pass `query_id` to an issue list to run a public saved issue query. A project query requires the matching project path or `project_id`. Global queries work in either scope. A saved query without a status filter includes closed issues. You can override the sort order and set pagination or includes. Combining `query_id` with ad hoc filters returns 400.
 
-The reader accepts simple Redmine filter lists with numeric inclusion or exclusion for status, tracker, priority, author and assignee. It also supports open, closed and all statuses, assigned and unassigned issues, and up to three supported sort keys. Private, role-restricted and out-of-scope query IDs return 404. Unsupported stored filter encodings return 503 without partial results.
+The reader accepts simple Redmine filter lists with numeric inclusion or exclusion for status, tracker, priority, author and assignee. It also supports open, closed and all statuses, assigned and unassigned issues, and up to three supported sort keys. For anonymous callers, private, role-restricted and out-of-scope query IDs return 404. Unsupported stored filter encodings return 503 without partial results.
 
 A grouped saved query returns a flat issue list. The group key sorts first, before pagination. Its first explicit direction wins. Otherwise priority defaults to descending and the other supported groups default to ascending. Group by project, tracker, status, priority, category, start date, due date, done ratio or a public single-valued list, boolean, integer or date issue field. For example, `/issues.json?query_id=6&sort=id:asc,tracker:desc` orders a tracker-grouped search by descending tracker position and then ascending issue ID.
 
@@ -128,7 +128,7 @@ Use `subject`, `description`, `notes`, `attachment` (filename), `attachment_desc
 
 The reader keeps the first five distinct eligible terms. A one-character term must belong to the Han script (Ruby 3.3, Unicode 15.0). If no term qualifies, the reader searches for the original value. Percent signs and underscores are literal. Send one expression per text search.
 
-Use `updated_by` for any visible journal author and `last_updated_by` for the author of the visible journal with the greatest ID. For example, `/issues.xml?updated_by=1%7C2` accepts either author. Note searches and both author filters require `view_private_notes` in the issue project to consider a private journal. The standalone reader applies this rule even when the shared anonymous account authored the note. Rails can allow that author to see it.
+Use `updated_by` for any visible journal author and `last_updated_by` for the author of the visible journal with the greatest ID. For example, `/issues.xml?updated_by=1%7C2` accepts either author. For anonymous users, note searches and both author filters require `view_private_notes` in the issue project to consider a private journal. The standalone reader applies this rule even when the shared anonymous account authored the note. Rails can allow that author to see it.
 
 Issue lists and saved searches accept comparisons on `done_ratio`, `estimated_hours`, `start_date`, `due_date`, `created_on`, `updated_on`, `closed_on` and supported numeric and date custom fields. Use `=`, `>=`, `<=` or `><` for an inclusive range. Separate range endpoints with `|`. Use `*` and `!*` to test presence and absence. Float and hour equality use a tolerance of 0.00001. Examples include `/issues.json?estimated_hours=2:30` and `/issues.xml?due_date=%3E%3C2026-01-01%7C2026-01-31`.
 
@@ -144,7 +144,7 @@ Relation routes take no query parameters. They retain the stored direction and s
 
 - Both ends of a relation must be visible. Children follow tree order and require a visible path from the requested issue.
 - Journals follow creation time and ID. Private notes require `view_private_notes`. The core filters custom field and relation changes and omits journals with no visible changes or notes.
-- Changesets follow commit time and ID. Each repository must belong to an active or closed public project with its repository module enabled and `view_changesets` granted there. A repository can belong to a different project from the issue.
+- Changesets follow commit time and ID. Each repository must belong to a visible active or closed project with its repository module enabled and `view_changesets` granted there. A repository can belong to a different project from the issue.
 - The core omits `watchers` without `view_issue_watchers` in the issue project. With that permission, an issue with no watchers returns an empty array.
 - Allowed statuses follow workflow transitions for roles with `add_issues` or `edit_issues`. The current status appears only when a transition matches. Open descendants or blockers prevent closure. Closed ancestors prevent reopening. These constraints apply even when the related issues are hidden. The endpoint only reports options and cannot change the status.
 
@@ -175,13 +175,23 @@ The standalone process serializes SQLite snapshots because closing a separate fi
 
 ### Authenticated project reads
 
-Set `REDMINE_PYTHON_CORE_PROJECT_MODE` independently of account reads. It defaults to `off`. Use `oauth` or `oauth+api-key` with the same HTTPS, REST, header, cache and SQLite requirements as [account reads](#authenticated-account-reads). This switch covers GET and HEAD on `/projects` and `/projects/{id-or-identifier}` in JSON and XML. Keep nested resource requests with credentials on Rails.
+Set `REDMINE_PYTHON_CORE_PROJECT_MODE` independently of account reads. It defaults to `off`. Use `oauth` or `oauth+api-key` with the same HTTPS, REST, header, cache and SQLite requirements as [account reads](#authenticated-account-reads). This switch covers GET and HEAD on `/projects` and `/projects/{id-or-identifier}` in JSON and XML. Nested issue lists have a separate switch. Keep other authenticated nested resources on Rails.
 
 Apply visibility before pagination and totals. A private project requires a direct or inherited member role or administrator access. Check the parent independently before returning its ID and name. For a public project, personal roles take precedence over a non-member group override and then the built-in non-member role. Archived projects are excluded. Administrators see hidden project fields but disabled modules still limit includes.
 
 An ordinary OAuth caller needs `view_project`. Without it the list is empty and an existing detail returns 403. Issue and time includes also require their respective `view_issues` and `view_time_entries` scopes and role permissions. Apply tracker restrictions within each project. An administrator using OAuth needs the `admin` scope to exercise administrator rights.
 
 Project responses never include the key. Redmine tracks a valid key even when project access returns 403 or 404. The Python reader commits that timestamp at most once per minute and rolls back on rendering errors. For an unknown well-formed key or an inactive owner, reopen a read-only anonymous snapshot and recheck public access. This matches Rails when login is optional. Required login returns 401. A revoked OAuth token returns 401.
+
+### Authenticated issue reads
+
+Set `REDMINE_PYTHON_CORE_ISSUE_MODE` to `oauth` or `oauth+api-key` to enable GET and HEAD on `/issues`, `/projects/{id-or-identifier}/issues` and `/issues/{id}` in JSON and XML. It defaults to `off` independently of project and account reads. Use the [account transport and database requirements](#authenticated-account-reads) and the [project rules for key usage and anonymous fallback](#authenticated-project-reads). Keep standalone relation, attachment and saved query endpoints with credentials on Rails.
+
+Check `view_issues` independently of `view_project`. Apply the tracker and issue visibility restrictions of each role together before combining grants. Otherwise a broad privacy grant on one tracker could extend to another tracker. Count and page only visible issues. The reader considers up to 256 visible active or closed projects with issue or time tracking enabled. Check logged hours separately, including own-only access.
+
+Use `me` with author, assignee, watcher and journal user filters. Assignee and watcher matching includes the user's groups. Looking up another user's subscriptions requires `view_issue_watchers` in each project. Rails ignores the short `is_private` filter without permission to mark issues private. Supported saved filters also work with personal and role-shared queries. Global sharing excludes memberships on archived projects, while closed projects still count.
+
+Users can read their own private notes. Reading other private notes requires `view_private_notes`. Apply the same rule to journal searches. Check linked changesets in their repository project. Test workflow transitions with both credential modes because the SQLite authorizer for key tracking requires direct joins in the status lookup.
 
 ### Public search
 
@@ -201,7 +211,9 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, migrate authenticated issue lists and details using the shared caller and project grants. Compare private issues, author and assignee visibility, tracker restrictions, scoped fields, journals and pagination against Rails with disposable users. Keep default traffic on Rails while verifying each route.
+Next, migrate authenticated time entry lists and details. Compare own-only and project-wide time visibility, saved queries, issue references and pagination against Rails with disposable users. Keep default traffic on Rails while verifying each route.
+
+After each merge, verify the public main commit, its tree and CI results. Check the disposable worktree for local changes, unexpected files and active processes before removing it and its generated databases, sidecars and test logs. Keep shared runtimes, reusable test inputs and uncommitted work so cleanup cannot disrupt the next run.
 
 Full data compatibility still requires representative database and attachment migration tests. Track unchanged Ruby extensions in [plugin compatibility](PLUGIN_COMPATIBILITY.md). The remaining work includes authenticated routes, writes, background operations, the remaining RedMica and UI features, Gantt and agile parity, Git host reconciliation after missed events, and compatible dependency updates.
 

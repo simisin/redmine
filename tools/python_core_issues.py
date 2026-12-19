@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Anonymous issue index and detail on a read-only Redmine SQLite snapshot."""
+"""Issue lists and details from a single caller-specific Redmine snapshot."""
 
 from __future__ import annotations
 
@@ -11,11 +11,13 @@ from functools import partial
 from pathlib import Path
 
 from python_catalog import MAX_ROWS, MAX_VALUES, LoginRequired, _boolean, document, public_snapshot
+from python_core_auth import Caller
 from python_core_issue_includes import add_includes, issue_includes, relation_item, relations_for
-from python_core_locale import anonymous_name
+from python_core_locale import LOCALES, anonymous_name
 from python_core_queries import CONDITIONS, CUSTOM_FIELD, apply_conditions, custom_group, query_page, saved_issue_query
 from python_core_projects import (
-    InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, anonymous_roles,
+    InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, project_roles,
+    project_visibility, resource_snapshot,
     assignees, pagination, permissions_for, project_row, query_parameters, require_public, timestamp, tracker_ids,
 )
 from python_tracker_xml_route import _text
@@ -29,7 +31,8 @@ ISSUE_PATH = re.compile(
 RELATION_PATH = re.compile(
     r"(?:/issues/(?P<issue>[0-9]{1,19})/relations|/relations/(?P<id>[0-9]{1,19}))\.(?P<format>json|xml)"
 )
-FILTERS = {"status_id", "tracker_id", "priority_id", "author_id", "assigned_to_id", "fixed_version_id"}
+FILTERS = {"status_id", "tracker_id", "priority_id", "author_id", "assigned_to_id", "fixed_version_id",
+           "watcher_id", "is_private"}
 PARAMS = FILTERS | {"project_id", "subproject_id", "issue_id", "sort", "page", "offset", "limit", "nometa", "query_id"}
 SORTS = {
     "id": "i.id", "subject": "i.subject", "project": "p.name", "tracker": "tr.position",
@@ -40,7 +43,7 @@ SORTS = {
 GROUPS = {"project", "tracker", "status", "priority", "category", "start_date", "due_date", "done_ratio"}
 BASE = " FROM issues i JOIN issue_statuses s ON s.id=i.status_id JOIN projects p ON p.id=i.project_id "
 COLUMNS = """
-    SELECT i.id, i.project_id, p.name AS project_name, i.tracker_id, tr.name AS tracker_name,
+    SELECT i.id, i.is_private, i.project_id, p.name AS project_name, i.tracker_id, tr.name AS tracker_name,
            i.status_id, s.name AS status_name, s.is_closed, s.default_done_ratio,
            i.priority_id, pr.name AS priority_name, i.author_id, i.assigned_to_id,
            i.category_id, c.name AS category_name, i.fixed_version_id, v.name AS fixed_version_name,
@@ -67,56 +70,106 @@ def _marks(values) -> str:
 @dataclass
 class Access:
     roles: dict
-    trackers: dict[int, set[int] | None]
+    trackers: dict[int, dict[str, set[int] | None]]
     show_hours: set[int]
     time_projects: set[int]
+    caller: Caller | None = None
 
-    def grant_issues(self, pid: int, role: sqlite3.Row) -> None:
+    @property
+    def admin(self) -> bool:
+        return self.caller is not None and self.caller.admin
+
+    @property
+    def uid(self) -> int | None:
+        return self.caller.user["id"] if self.caller else None
+
+    def permits(self, pid: int, permission: str) -> bool:
+        return self.admin or (
+            (self.caller is None or self.caller.permits_scope(permission))
+            and permission in permissions_for(self.roles[pid])
+        )
+
+    def grant_issues(self, pid: int, role: sqlite3.Row, visibility: str = "public") -> None:
+        # Never combine a broad privacy grant with another role's tracker IDs.
         ids = tracker_ids(role["settings"])
-        if ids is None or pid not in self.trackers:
-            self.trackers[pid] = ids
-        elif self.trackers[pid] is not None:
-            self.trackers[pid].update(ids)
+        grants = self.trackers.setdefault(pid, {})
+        if ids is None or visibility not in grants:
+            grants[visibility] = ids
+        elif grants[visibility] is not None:
+            grants[visibility].update(ids)
 
     def visible(self) -> tuple[str, list[int]]:
-        args = [pid for pid, ids in self.trackers.items() if ids is None]
-        clauses = [f"i.project_id IN ({_marks(args)})"]
-        for pid, ids in self.trackers.items():
-            if ids:
-                clauses.append(f"(i.project_id=? AND i.tracker_id IN ({_marks(ids)}))")
-                args.extend((pid, *ids))
+        clauses, args = [], []
+        for visibility in ("public", "all", "default", "own"):
+            projects = [pid for pid, grants in self.trackers.items() if grants.get(visibility, ()) is None]
+            scoped = []
+            if projects:
+                scoped.append(f"i.project_id IN ({_marks(projects)})")
+                args.extend(projects)
+            for pid, grants in self.trackers.items():
+                ids = grants.get(visibility)
+                if ids:
+                    scoped.append(f"(i.project_id=? AND i.tracker_id IN ({_marks(ids)}))")
+                    args.extend((pid, *ids))
+            if not scoped:
+                continue
+            condition = "(" + " OR ".join(scoped) + ")"
+            if visibility == "public":
+                condition += " AND i.is_private=0"
+            elif visibility in ("own", "default"):
+                own = """i.author_id=? OR i.assigned_to_id=? OR i.assigned_to_id IN (
+                    SELECT group_id FROM groups_users WHERE user_id=?)"""
+                args.extend([self.uid] * 3)
+                condition += " AND (" + ("i.is_private=0 OR " if visibility == "default" else "") + own + ")"
+            clauses.append(condition)
         if len(args) > MAX_VALUES:
             raise ValueError("Too many tracker restrictions")
-        return "i.is_private=0 AND (" + " OR ".join(clauses) + ")", args
+        return "(" + (" OR ".join(clauses) or "0") + ")", args
 
 
-def project_access(db: sqlite3.Connection, *, time_only: bool = False) -> Access:
+def project_access(db: sqlite3.Connection, *, time_only: bool = False, caller: Caller | None = None) -> Access:
     modules = ("time_tracking",) if time_only else ("issue_tracking", "time_tracking")
+    visible, args = project_visibility("p", caller, permission=None)
     projects = db.execute(
         f"""SELECT p.id, max(m.name='issue_tracking') AS issues, max(m.name='time_tracking') AS hours
            FROM projects p JOIN enabled_modules m ON m.project_id=p.id
-           WHERE p.is_public=1 AND p.status IN (1,5) AND m.name IN ({_marks(modules)})
-           GROUP BY p.id LIMIT ?""", (*modules, MAX_ROWS + 1),
+           WHERE {visible} AND p.status IN (1,5) AND m.name IN ({_marks(modules)})
+           GROUP BY p.id LIMIT ?""", (*args, *modules, MAX_ROWS + 1),
     ).fetchall()
     if len(projects) > MAX_ROWS:
         raise ValueError("Too many projects for visibility checks")
-    roles = anonymous_roles(db, [_id(p["id"]) for p in projects])
+    roles = project_roles(db, [_id(p["id"]) for p in projects], caller)
     role_ids = {_id(r["id"]) for entries in roles.values() for r in entries}
-    all_time = {row[0] for row in db.execute(
-        f"SELECT id FROM roles WHERE time_entries_visibility='all' AND id IN ({_marks(role_ids)})",
+    column = "issues_visibility" if caller else "'public'"
+    policies = {r[0]: (r[1], r[2]) for r in db.execute(
+        f"SELECT id, {column}, time_entries_visibility FROM roles WHERE id IN ({_marks(role_ids)})",
         tuple(role_ids),
     )}
-    access = Access(roles, {}, set(), set())
+    access = Access(roles, {}, set(), set(), caller)
     for project in projects:
         pid = project["id"]
+        if access.admin:
+            if project["issues"]:
+                access.trackers[pid] = {"all": None}
+            if project["hours"]:
+                access.show_hours.add(pid)
+                access.time_projects.add(pid)
+            continue
         for role in roles[pid]:
             grants = permissions_for([role])
+            if caller and caller.scopes is not None:
+                grants.intersection_update(caller.scopes)
+            issues, hours = policies[role["id"]]
             if project["hours"] and "view_time_entries" in grants:
+                if hours not in ("all", "own"):
+                    raise ValueError("Invalid time visibility")
                 access.show_hours.add(pid)
-                if role["id"] in all_time:
+                if hours == "all":
                     access.time_projects.add(pid)
             if project["issues"] and "view_issues" in grants:
-                access.grant_issues(pid, role)
+                if caller and issues not in ("all", "default", "own"):
+                    raise ValueError("Invalid issue visibility")
+                access.grant_issues(pid, role, issues)
     return access
 
 
@@ -152,7 +205,33 @@ def _sort(raw: str, group: str | None, group_field: tuple[str, int] | None) -> t
     return ", ".join(order), bindings
 
 
-def _filter(params: dict, clauses: list, args: list) -> None:
+def _principal_filter(field: str, value: str, args: list, access: Access) -> str:
+    if not re.fullmatch(r"[!=]?(?:me|[0-9]{1,18})(?:\|(?:me|[0-9]{1,18})){0,99}", value):
+        raise InvalidProjectQuery
+    parts = value.lstrip("!=").split("|")
+    uid = access.uid or 0
+    ids = [uid if v == "me" else int(v) for v in parts]
+    column = "w.user_id" if field == "watcher_id" else f"i.{field}"
+    match = f"{column} IN ({_marks(ids)})"
+    args.extend(ids)
+    groups = "SELECT group_id FROM groups_users WHERE user_id=?"
+    if uid and "me" in parts and field != "author_id":
+        match += f" OR {column} IN ({groups})"
+        args.append(uid)
+    if field == "watcher_id":
+        if not uid:
+            raise InvalidProjectQuery
+        # Own and group subscriptions are visible even without permission to list other watchers.
+        allowed = [pid for pid in access.trackers if access.permits(pid, "view_issue_watchers")]
+        args.extend((uid, uid, *allowed))
+        predicate = f"""EXISTS (SELECT 1 FROM watchers w WHERE w.watchable_type='Issue'
+            AND w.watchable_id=i.id AND ({match})
+            AND (w.user_id=? OR w.user_id IN ({groups}) OR i.project_id IN ({_marks(allowed)})))"""
+        return ("NOT " if value.startswith("!") else "") + predicate
+    return f"({column} IS NULL OR NOT ({match}))" if value.startswith("!") else f"({match})"
+
+
+def _filter(db, params: dict, clauses: list, args: list, access: Access) -> None:
     for field in sorted(FILTERS | {"issue_id"}):
         value = params.get(field, "open" if field == "status_id" else None)
         if value is None:
@@ -165,6 +244,15 @@ def _filter(params: dict, clauses: list, args: list) -> None:
         if field in ("assigned_to_id", "fixed_version_id") and value in ("*", "!*"):
             clauses.append(f"i.{field} IS " + ("NULL" if value == "!*" else "NOT NULL"))
             continue
+        if field in ("author_id", "assigned_to_id", "watcher_id"):
+            clauses.append(_principal_filter(field, value, args, access))
+            continue
+        if field == "is_private":
+            if not access.caller or not re.fullmatch(r"[!=]?[01](?:\|[01])?", value):
+                raise InvalidProjectQuery
+            # Rails ignores short filters that are unavailable to this user.
+            if not any(_global_permission(db, access, perm) for perm in ("set_issues_private", "set_own_issues_private")):
+                continue
         if field == "issue_id":
             if not re.fullmatch(r"=?[0-9]{1,18}(?:,[0-9]{1,18}){0,99}", value):
                 raise InvalidProjectQuery
@@ -181,28 +269,53 @@ def _filter(params: dict, clauses: list, args: list) -> None:
         args.extend(map(int, ids))
 
 
+def _global_permission(db, access, permission):
+    if access.admin:
+        return True
+    if access.caller and not access.caller.permits_scope(permission):
+        return False
+    builtin = db.execute("SELECT permissions FROM roles WHERE builtin=?", (1 if access.caller else 2,)).fetchone()
+    if builtin and permission in permissions_for([builtin]):
+        return True
+    if not access.caller:
+        return False
+    # User#roles uses non-member group roles only in the absence of personal roles.
+    sql = """SELECT DISTINCT r.id,r.permissions FROM roles r JOIN member_roles mr ON mr.role_id=r.id
+             JOIN members m ON m.id=mr.member_id JOIN projects p ON p.id=m.project_id
+             WHERE p.status<>9 AND """
+    roles = db.execute(sql + "m.user_id=? LIMIT ?", (access.uid, MAX_VALUES + 1)).fetchall()
+    if not roles:
+        roles = db.execute(sql + """p.is_public=1 AND m.user_id IN (
+            SELECT id FROM users WHERE type='GroupNonMember') LIMIT ?""", (MAX_VALUES + 1,)).fetchall()
+    if len(roles) > MAX_VALUES:
+        raise ValueError("Too many global roles")
+    return permission in permissions_for(roles)
+
+
 def project_scope(db, key, access, *, time_entries=False):
     permission = "view_time_entries" if time_entries else "view_issues"
     module = "time_tracking" if time_entries else "issue_tracking"
     projects = access.show_hours if time_entries else access.trackers
     if not key:
-        builtin = db.execute("SELECT permissions FROM roles WHERE builtin=2").fetchone()
-        if permission not in permissions_for([builtin]):
-            raise LoginRequired
+        if not _global_permission(db, access, permission):
+            raise ProjectUnavailable if access.caller else LoginRequired
         return
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", key):
         raise InvalidProjectQuery
     try:
         project = project_row(db, key)
     except ProjectNotFound as error:
+        if access.caller:
+            raise
         raise LoginRequired from error
     pid = project["id"]
     if not db.execute("SELECT 1 FROM enabled_modules WHERE project_id=? AND name=?",
                       (pid, module)).fetchone():
         raise ProjectUnavailable
-    require_public(project)
+    if not access.caller:
+        require_public(project)
     if pid not in projects:
-        raise LoginRequired
+        raise ProjectUnavailable if access.caller else LoginRequired
     return pid
 
 
@@ -237,12 +350,17 @@ def _totals(db, rows, access):
             (*parents, *args),
         ))
     timed = [r["id"] for r in rows if r["project_id"] in access.show_hours]
-    if timed and access.time_projects:
+    if timed and (access.time_projects or access.caller):
+        scope = f"t.project_id IN ({_marks(access.time_projects)})"
+        args = [*timed, *access.time_projects]
+        own = access.show_hours - access.time_projects
+        if own and access.caller:
+            scope += f" OR (t.project_id IN ({_marks(own)}) AND t.user_id=?)"
+            args.extend((*own, access.uid))
         results = db.execute(
             "SELECT parent.id, total(CASE WHEN i.id=parent.id THEN t.hours END), total(t.hours)" +
             DESCENDANTS + " JOIN time_entries t ON t.issue_id=i.id "
-            f"WHERE parent.id IN ({_marks(timed)}) AND t.project_id IN ({_marks(access.time_projects)}) "
-            "GROUP BY parent.id", (*timed, *access.time_projects),
+            f"WHERE parent.id IN ({_marks(timed)}) AND ({scope}) GROUP BY parent.id", args,
         )
         times = {key: (direct, total) for key, direct, total in results}
     return estimates, times
@@ -277,13 +395,13 @@ def _items(db, rows, access, settings, resolve):
             ratio = row["default_done_ratio"]
         item.update(subject=_text(row["subject"], required=True), description=_text(row["description"]),
                     start_date=_date(row["start_date"]), due_date=_date(row["due_date"]),
-                    done_ratio=ratio, is_private=False, estimated_hours=_hours(row["estimated_hours"]),
+                    done_ratio=ratio, is_private=_boolean(row["is_private"]), estimated_hours=_hours(row["estimated_hours"]),
                     total_estimated_hours=_hours(estimates.get(iid, row["estimated_hours"])))
         if row["project_id"] in access.show_hours:
             spent, total = times.get(iid, (0.0, 0.0))
             item.update(spent_hours=_hours(spent), total_spent_hours=_hours(total))
         items[iid] = item
-    add_custom_fields(db, "Issue", items, {r["id"]: access.roles[r["project_id"]] for r in rows})
+    add_custom_fields(db, "Issue", items, {r["id"]: access.roles[r["project_id"]] for r in rows}, admin=access.admin)
     for row in rows:
         items[row["id"]].update(created_on=timestamp(row["created_on"]), updated_on=timestamp(row["updated_on"]),
                                 closed_on=timestamp(row["closed_on"]))
@@ -347,7 +465,8 @@ def read_queries(path: Path, extension: str, query: bytes, nometa: bool) -> byte
 
 
 def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
-                origin: str, thumbnails: str, language: bytes = b"") -> bytes:
+                origin: str, thumbnails: str, language: bytes = b"",
+                *, credential: tuple[bytes, bytes] | None = None) -> bytes:
     detail = route["id"]
     allowed = {"include"} if detail else PARAMS | {"include"} | CONDITIONS
     params = query_parameters(query, allowed, extra=None if detail else CUSTOM_FIELD)
@@ -360,7 +479,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         raise InvalidProjectQuery
     metadata = {}
     group = group_field = None
-    with public_snapshot(path) as db:
+    with resource_snapshot(path, credential) as (db, caller):
         policy = db.execute(
             "SELECT name, value FROM settings WHERE name IN ('display_subprojects_issues','issue_done_ratio',"
             "'default_language','force_default_language_for_anonymous') LIMIT 5"
@@ -368,7 +487,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         settings = dict(policy)
         if len(settings) != len(policy):
             raise ValueError("Ambiguous issue settings")
-        access = project_access(db)
+        access = project_access(db, caller=caller)
         visible, args = access.visible()
         clauses = [visible]
         if detail:
@@ -381,17 +500,17 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             project_id = project_scope(db, key, access)
             apply_subprojects(project_id, params, settings, clauses, args)
             if "query_id" in params:
-                saved = saved_issue_query(db, params["query_id"], project_id)
+                saved = saved_issue_query(db, params["query_id"], project_id, caller, access.roles)
                 params = {**saved.params, **params}
                 group = saved.group_by
-                apply_conditions(db, saved.conditions, project_id, access.roles, clauses, args)
+                apply_conditions(db, saved.conditions, project_id, access.roles, clauses, args, caller)
                 group_field = custom_group(db, group, project_id, clauses, args)
             elif direct:
                 try:
-                    apply_conditions(db, direct, project_id, access.roles, clauses, args)
+                    apply_conditions(db, direct, project_id, access.roles, clauses, args, caller)
                 except (ValueError, OverflowError) as error:
                     raise InvalidProjectQuery from error
-            _filter(params, clauses, args)
+            _filter(db, params, clauses, args, access)
         order, order_args = _sort(params.get("sort", "id:desc"), group, group_field)
         where = " WHERE " + " AND ".join(clauses)
         if not (detail or nometa or params.get("nometa", "").strip()):
@@ -400,11 +519,15 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         rows = db.execute(COLUMNS + BASE + LINKS + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
                           (*args, *order_args, limit, offset)).fetchall()
         if detail and not rows:
-            raise LoginRequired
+            raise ProjectUnavailable if caller else LoginRequired
+        if caller:
+            preferred = _text(db.execute("SELECT language FROM users WHERE id=?", (access.uid,)).fetchone()[0])
+            if preferred and preferred.lower() in LOCALES:
+                settings.update(default_language=preferred, force_default_language_for_anonymous="1")
         resolve = partial(assignees, db, anonymous=anonymous_name(settings, language))
         items = _items(db, rows, access, settings, resolve)
         if items and requested:
             add_includes(db, access, items, requested, bool(detail), origin, thumbnails, resolve)
-    if detail:
-        return document("issue", items[0], route["format"])
-    return document("issues", items, route["format"], **metadata)
+        if detail:
+            return document("issue", items[0], route["format"])
+        return document("issues", items, route["format"], **metadata)

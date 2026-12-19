@@ -51,7 +51,7 @@ class PythonCore:
     def __init__(self, database: Path, public_host: str, *, thumbnails: str = "none",
                  public_scheme: str | None = None, files: Path | None = None,
                  avatar_server: str = DEFAULT_AVATAR_SERVER, account_mode: str = "off",
-                 project_mode: str = "off"):
+                 project_mode: str = "off", issue_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -63,10 +63,11 @@ class PythonCore:
         if public_scheme not in (None, "http", "https"):
             raise ValueError("Invalid public scheme")
         self.public_scheme = public_scheme
-        if account_mode not in AUTH_MODES or project_mode not in AUTH_MODES:
+        if any(mode not in AUTH_MODES for mode in (account_mode, project_mode, issue_mode)):
             raise ValueError("Invalid authentication mode")
         self.account_mode = account_mode
         self.project_mode = project_mode
+        self.issue_mode = issue_mode
         if thumbnails not in ("none", "images", "images_and_pdf"):
             raise ValueError("Invalid attachment thumbnail mode")
         self.thumbnails = thumbnails
@@ -171,6 +172,8 @@ class PythonCore:
                 mode = "off"
                 if project:
                     mode = self.project_mode
+                elif linked and reader is read_issues:
+                    mode = self.issue_mode
                 elif account or user and user["id"]:
                     mode = self.account_mode
                 supported = {b"authorization"}
@@ -193,7 +196,7 @@ class PythonCore:
                         body = await asyncio.to_thread(
                             read_projects, self.database, query, credentials[0] if credentials else None,
                         )
-                    elif credentials or account:
+                    elif account or (user and credentials):
                         route = account or user
                         extension = route["format"]
                         body = await asyncio.to_thread(
@@ -220,6 +223,8 @@ class PythonCore:
                         if scheme not in ("http", "https"):
                             return await respond(400)
                         origin = f"{scheme}://{self.host.decode('ascii')}"
+                        if credentials:
+                            reader = partial(reader, credential=credentials[0])
                         body = await asyncio.to_thread(
                             reader, self.database, linked, raw_query, nometa, origin, self.thumbnails, language,
                         )
@@ -283,4 +288,5 @@ def create_app() -> PythonCore:
         avatar_server=os.environ.get("REDMINE_PYTHON_CORE_AVATAR_SERVER", DEFAULT_AVATAR_SERVER),
         account_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_MODE", "off"),
         project_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_MODE", "off"),
+        issue_mode=os.environ.get("REDMINE_PYTHON_CORE_ISSUE_MODE", "off"),
     )

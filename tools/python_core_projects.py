@@ -6,6 +6,8 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -133,12 +135,12 @@ class ProjectQuery:
                    statuses, _order(params.get("sort", "")), tuple(filters))
 
 
-def _visibility(alias: str, caller: Caller | None) -> tuple[str, tuple[int, ...]]:
+def project_visibility(alias: str, caller: Caller | None, permission: str | None = "view_project") -> tuple[str, tuple[int, ...]]:
     if caller is None:
         return f"{alias}.is_public=1", ()
     if caller.admin:
         return "1", ()
-    if not caller.permits_scope("view_project"):
+    if permission and not caller.permits_scope(permission):
         return "0", ()
     # Redmine materializes group and inherited grants on the user's membership.
     return f"""({alias}.is_public=1 OR EXISTS (
@@ -152,7 +154,7 @@ def project_row(db: sqlite3.Connection, key: str, caller: Caller | None = None) 
     if numeric and int(key) > 2**63 - 1:
         raise ProjectNotFound
     column = "p.id" if numeric else "p.identifier"
-    parent, args = _visibility("parent", caller)
+    parent, args = project_visibility("parent", caller)
     matches = db.execute(SELECT.format(parent_visible=parent) + f" WHERE {column} = ? LIMIT 2",
                          (*args, key)).fetchall()
     if not matches:
@@ -170,7 +172,7 @@ def require_public(row: sqlite3.Row) -> None:
 
 
 def _select(db: sqlite3.Connection, query: ProjectQuery, caller: Caller | None) -> tuple[list[sqlite3.Row], dict]:
-    visible, grants = _visibility("p", caller)
+    visible, grants = project_visibility("p", caller)
     if query.key is not None:
         row = project_row(db, query.key, caller)
         if caller is None:
@@ -192,7 +194,7 @@ def _select(db: sqlite3.Connection, query: ProjectQuery, caller: Caller | None) 
     if not query.nometa:
         total = db.execute("SELECT count(*) FROM projects p" + where, args).fetchone()[0]
         metadata = {"total_count": total, "offset": query.offset, "limit": query.limit}
-    parent, parent_args = _visibility("parent", caller)
+    parent, parent_args = project_visibility("parent", caller)
     rows = db.execute(SELECT.format(parent_visible=parent) + where + " ORDER BY " + query.order + " LIMIT ? OFFSET ?",
                       (*parent_args, *args, query.limit, query.offset)).fetchall()
     return rows, metadata
@@ -265,7 +267,7 @@ AND (owner.id = target.id OR v.sharing = 'system'
 def _defaults(db: sqlite3.Connection, row: sqlite3.Row, item: dict, caller: Caller | None) -> None:
     if row["default_version_id"] is not None:
         # Apply Project#shared_versions within the visible project tree.
-        visible, args = _visibility("owner", caller)
+        visible, args = project_visibility("owner", caller)
         version = db.execute(
             "SELECT v.id, v.name FROM versions v JOIN projects owner ON owner.id = v.project_id "
             "JOIN projects target ON target.id = ? "
@@ -283,10 +285,10 @@ def _defaults(db: sqlite3.Connection, row: sqlite3.Row, item: dict, caller: Call
 
 
 def anonymous_roles(db: sqlite3.Connection, ids: list[int]) -> dict[int, list[sqlite3.Row]]:
-    return _project_roles(db, ids, None)
+    return project_roles(db, ids, None)
 
 
-def _project_roles(db: sqlite3.Connection, ids: list[int], caller: Caller | None) -> dict[int, list[sqlite3.Row]]:
+def project_roles(db: sqlite3.Connection, ids: list[int], caller: Caller | None) -> dict[int, list[sqlite3.Row]]:
     """Prefer personal memberships over public group overrides and built-in defaults."""
     if caller and caller.admin:
         return {pid: [] for pid in ids}
@@ -534,7 +536,7 @@ def _projects(db: sqlite3.Connection, query: ProjectQuery, caller: Caller | None
         if query.key is not None:
             _defaults(db, row, item, caller)
         items[item["id"]] = item
-    roles = _project_roles(db, list(items), caller)
+    roles = project_roles(db, list(items), caller)
     add_custom_fields(db, "Project", items, roles, admin=caller is not None and caller.admin)
     _includes(db, items, roles, query.include, caller)
     for row in rows:
@@ -546,12 +548,15 @@ def _projects(db: sqlite3.Connection, query: ProjectQuery, caller: Caller | None
     return document("projects", list(items.values()), query.format_name, **metadata)
 
 
-def read_projects(path: Path, query: ProjectQuery, credential: tuple[bytes, bytes] | None = None) -> bytes:
+@contextmanager
+def resource_snapshot(path: Path, credential: tuple[bytes, bytes] | None) -> Iterator[tuple[sqlite3.Connection, Caller | None]]:
+    """Apply Rails public fallback and key usage accounting to project resources."""
     if credential is not None:
         try:
             with authenticated_snapshot(path, credential) as (db, caller):
                 try:
-                    return _projects(db, query, caller)
+                    yield db, caller
+                    return
                 except (ProjectUnavailable, ProjectNotFound) as error:
                     # Rails records a valid key use even when the project returns 403 or 404.
                     denial = error
@@ -560,4 +565,9 @@ def read_projects(path: Path, query: ProjectQuery, credential: tuple[bytes, byte
             # Recheck anonymous access in a fresh read-only transaction after closing the writer.
             pass
     with public_snapshot(path) as db:
-        return _projects(db, query)
+        yield db, None
+
+
+def read_projects(path: Path, query: ProjectQuery, credential: tuple[bytes, bytes] | None = None) -> bytes:
+    with resource_snapshot(path, credential) as (db, caller):
+        return _projects(db, query, caller)
