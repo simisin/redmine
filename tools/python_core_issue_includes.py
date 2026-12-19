@@ -40,29 +40,37 @@ def _rows(db: sqlite3.Connection, sql: str, args: tuple, limit: int = MAX_ROWS) 
     return rows
 
 
-def _relations(db: sqlite3.Connection, access: Access, items: dict, detail: bool) -> None:
+def relation_item(row: sqlite3.Row) -> dict:
+    delay = row["delay"]
+    if delay is not None and type(delay) is not int:
+        raise ValueError("Invalid issue relation delay")
+    if row["relation_type"] not in RELATION_TYPES:
+        raise ValueError("Unknown issue relation type")
+    return {
+        "id": _id(row["id"]), "issue_id": _id(row["issue_from_id"]),
+        "issue_to_id": _id(row["issue_to_id"]), "relation_type": row["relation_type"], "delay": delay,
+    }
+
+
+def relations_for(db: sqlite3.Connection, access: Access, issue_ids: list[int]) -> dict[int, list[dict]]:
+    """Group visible relations for already authorized issues, preserving stored direction."""
     visible, args = access.visible()
-    marks = ",".join("?" for _ in items)
+    marks = ",".join("?" for _ in issue_ids)
     rows = _rows(db, f"""
         SELECT r.* FROM (
             SELECT *, issue_from_id AS owner, issue_to_id AS other FROM issue_relations
             WHERE issue_from_id IN ({marks})
             UNION ALL
             SELECT *, issue_to_id AS owner, issue_from_id AS other FROM issue_relations
-            WHERE issue_to_id IN ({marks})
+            WHERE issue_to_id IN ({marks}) AND issue_from_id<>issue_to_id
         ) r JOIN issues i ON i.id=r.other WHERE {visible}
-    """, (*items, *items, *args), MAX_VALUES)
-    if not detail:
-        for item in items.values():
-            item["relations"] = []
-    for row in sorted(rows, key=lambda r: (RELATION_TYPES.index(r["relation_type"]), r["id"])):
-        delay = row["delay"]
-        if delay is not None and type(delay) is not int:
-            raise ValueError("Invalid issue relation delay")
-        items[row["owner"]].setdefault("relations", []).append({
-            "id": _id(row["id"]), "issue_id": _id(row["issue_from_id"]),
-            "issue_to_id": _id(row["issue_to_id"]), "relation_type": row["relation_type"], "delay": delay,
-        })
+    """, (*issue_ids, *issue_ids, *args), MAX_VALUES)
+    grouped = {issue_id: [] for issue_id in issue_ids}
+    for row in rows:
+        grouped[row["owner"]].append(relation_item(row))
+    for entries in grouped.values():
+        entries.sort(key=lambda r: (RELATION_TYPES.index(r["relation_type"]), r["id"]))
+    return grouped
 
 
 def _children(db: sqlite3.Connection, access: Access, item: dict) -> None:
@@ -250,7 +258,9 @@ def add_includes(db: sqlite3.Connection, access: Access, page: list[dict], reque
     if "attachments" in requested:
         add_attachments(db, "Issue", items, origin, thumbnails, resolve)
     if "relations" in requested:
-        _relations(db, access, items, detail)
+        for issue_id, entries in relations_for(db, access, list(items)).items():
+            if entries or not detail:
+                items[issue_id]["relations"] = entries
     if "changesets" in requested:
         _changesets(db, page[0], resolve)
     if "journals" in requested:

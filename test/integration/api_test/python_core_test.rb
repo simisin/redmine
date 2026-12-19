@@ -318,6 +318,68 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     assert_catalog_parity(paths)
   end
 
+  test 'native issue relation lists have a separate authorization check' do
+    assert_catalog_parity(%w[/relations/2.json /relations/2.xml /issues/2.json?include=relations])
+    %w[/issues/2/relations.xml /issues/4/relations.json /issues/999999/relations.xml /relations/999999.json].each do |path|
+      get path
+      assert_includes [401, 404], response.status
+      assert_equal response.status, native_responses([path]).first['status'], path
+    end
+    project = Project.find(1)
+    original = project.status
+    role = Role.generate!(:permissions => [:view_issues, :manage_issue_relations])
+    member = Member.create!(:project => project, :principal => Group.anonymous, :roles => [role])
+    assert_catalog_parity(%w[/issues/1/relations.json /issues/1/relations.xml /issues/2/relations.xml /issues/3/relations.json])
+    project.update_column(:status, Project::STATUS_CLOSED)
+    path = '/issues/2/relations.json'
+    get path
+    assert_response :forbidden
+    assert_equal response.status, native_responses([path]).first['status']
+    assert_catalog_parity(%w[/relations/2.xml])
+  ensure
+    project.update_column(:status, original) if original
+    member&.destroy!
+    role&.destroy!
+  end
+
+  test 'native relation reads preserve cross-project direction, delays and missing associations' do
+    role = Role.generate!(:permissions => [:view_issues, :manage_issue_relations])
+    member = Member.create!(:project => Project.find(1), :principal => Group.anonymous, :roles => [role])
+    relation = IssueRelation.find(1)
+    original = relation.attributes.slice('issue_from_id', 'issue_to_id', 'relation_type', 'delay')
+    relation.update_columns(:issue_from_id => 5, :issue_to_id => 2, :relation_type => 'precedes', :delay => -2)
+    %w[0 1].each do |value|
+      with_settings(:cross_project_issue_relations => value) do
+        assert_catalog_parity(%w[/issues/2/relations.xml /relations/1.json /relations/1.xml
+                                 /issues/2.json?include=relations /issues/2/relations.json])
+        assert_equal [2, 1], response.parsed_body.fetch('relations').pluck('id')
+      end
+    end
+    relation.update_column(:issue_from_id, 999999)
+    assert_catalog_parity(%w[/relations/1.json /issues/2/relations.json])
+    assert_equal [2], response.parsed_body.fetch('relations').pluck('id')
+  ensure
+    relation.update_columns(original) if original
+    member&.destroy!
+    role&.destroy!
+  end
+
+  test 'native relation visibility checks tracker permissions at each end' do
+    role = Role.generate!(:permissions => [:view_issues, :manage_issue_relations])
+    role.set_permission_trackers(:view_issues, [1])
+    role.save!
+    member = Member.create!(:project => Project.find(1), :principal => Group.anonymous, :roles => [role])
+    assert_catalog_parity(%w[/issues/3/relations.json /issues/3/relations.xml])
+    %w[/issues/2/relations.json /relations/2.json].each do |path|
+      get path
+      assert_response :unauthorized
+      assert_equal response.status, native_responses([path]).first['status'], path
+    end
+  ensure
+    member&.destroy!
+    role&.destroy!
+  end
+
   test 'native issue children match visible Rails branches' do
     issue = Issue.generate_with_descendants!(:project_id => 1)
     child = issue.children.first

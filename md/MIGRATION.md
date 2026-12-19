@@ -29,6 +29,8 @@ The final architecture has a Python ASGI application as the public core. A priva
 - `/issues`
 - `/projects/{id-or-identifier}/issues`
 - `/issues/{id}`
+- `/issues/{id}/relations`
+- `/relations/{id}`
 - `/time_entries`
 - `/projects/{id-or-identifier}/time_entries`
 - `/time_entries/{id}`
@@ -120,6 +122,10 @@ Unavailable fields and unsupported direct conditions return 400. Keep restricted
 
 Issue lists accept `include=attachments,relations`. Issue details also accept `children`, `journals`, `changesets`, `watchers` and `allowed_statuses`. For example, request `/issues/1.xml?include=changesets,watchers,allowed_statuses` to inspect linked revisions, subscribers and workflow options.
 
+The standalone relation list follows the Rails controller's additional `manage_issue_relations` check on the requested issue's project. The default anonymous role lacks that permission. A closed project disallows the list even with the grant. A relation detail and the issue's `include=relations` use issue visibility. Check both ends, including tracker restrictions. An existing cross-project link remains readable after cross-project creation is disabled. If one issue is missing, Rails omits the link from the list and checks the remaining issue for detail access.
+
+Relation routes take no query parameters. They retain the stored direction and signed or null delay. The list sorts by relation type order and ID. Top-level XML uses child elements while embedded relations use attributes. A selection over 2,048 visible relation entries returns 503 without truncating the list.
+
 - Both ends of a relation must be visible. Children follow tree order and require a visible path from the requested issue.
 - Journals follow creation time and ID. Private notes require `view_private_notes`. The core filters custom field and relation changes and omits journals with no visible changes or notes.
 - Changesets follow commit time and ID. Each repository must belong to an active or closed public project with its repository module enabled and `view_changesets` granted there. A repository can belong to a different project from the issue.
@@ -140,7 +146,7 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, compare public issue relation lists and details against Rails. Check visibility at both ends, cross-project settings, relation direction and delays. Compare the results with the existing issue `include=relations` response. Keep default traffic on Rails through these comparisons.
+Next, compare attachment detail metadata against Rails across container types. Verify the parent record's visibility, unassigned attachments, author names, encoded filenames, thumbnail links and changes to access between reads. Keep downloads and default traffic on Rails through these comparisons.
 
 Full data compatibility still requires representative database and attachment migration tests. Track unchanged Ruby extensions in [plugin compatibility](PLUGIN_COMPATIBILITY.md). The remaining work includes authenticated routes, writes, background operations, the remaining RedMica and UI features, Gantt and agile parity, Git host reconciliation after missed events, and compatible dependency updates.
 

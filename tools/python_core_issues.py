@@ -11,7 +11,7 @@ from functools import partial
 from pathlib import Path
 
 from python_catalog import MAX_ROWS, MAX_VALUES, LoginRequired, _boolean, document, public_snapshot
-from python_core_issue_includes import add_includes, issue_includes
+from python_core_issue_includes import add_includes, issue_includes, relation_item, relations_for
 from python_core_locale import anonymous_name
 from python_core_queries import CONDITIONS, CUSTOM_FIELD, apply_conditions, custom_group, query_page, saved_issue_query
 from python_core_projects import (
@@ -25,6 +25,9 @@ from python_versions_route import _date
 ISSUE_PATH = re.compile(
     r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/issues|/issues(?:/(?P<id>[0-9]{1,19}))?)"
     r"\.(?P<format>json|xml)"
+)
+RELATION_PATH = re.compile(
+    r"(?:/issues/(?P<issue>[0-9]{1,19})/relations|/relations/(?P<id>[0-9]{1,19}))\.(?P<format>json|xml)"
 )
 FILTERS = {"status_id", "tracker_id", "priority_id", "author_id", "assigned_to_id", "fixed_version_id"}
 PARAMS = FILTERS | {"project_id", "subproject_id", "issue_id", "sort", "page", "offset", "limit", "nometa", "query_id"}
@@ -316,6 +319,50 @@ def _items(db, rows, access, settings, resolve):
         items[row["id"]].update(created_on=timestamp(row["created_on"]), updated_on=timestamp(row["updated_on"]),
                                 closed_on=timestamp(row["closed_on"]))
     return list(items.values())
+
+
+def read_relations(path: Path, route: re.Match[str], query: bytes) -> bytes:
+    if query:
+        raise InvalidProjectQuery
+    identifier = int(route["issue"] or route["id"])
+    with public_snapshot(path) as db:
+        if not 0 < identifier <= 2**63 - 1:
+            raise ProjectNotFound
+        access = project_access(db)
+        visible, args = access.visible()
+        if route["issue"]:
+            issue = db.execute(
+                f"""SELECT i.project_id, p.status, ({visible}) AS allowed
+                    FROM issues i LEFT JOIN projects p ON p.id=i.project_id WHERE i.id=?""",
+                (*args, identifier),
+            ).fetchone()
+            if issue is None:
+                raise ProjectNotFound
+            if not issue["allowed"]:
+                raise LoginRequired
+            # The index has an additional controller authorization check. It is
+            # mapped to a non-read permission, which closed projects disallow.
+            if issue["status"] != 1:
+                raise ProjectUnavailable
+            if "manage_issue_relations" not in permissions_for(access.roles[issue["project_id"]]):
+                raise LoginRequired
+            entries = relations_for(db, access, [identifier])[identifier]
+            return document("relations", entries, route["format"])
+
+        row = db.execute(
+            "SELECT id, issue_from_id, issue_to_id, relation_type, delay FROM issue_relations WHERE id=?",
+            (identifier,),
+        ).fetchone()
+        if row is None:
+            raise ProjectNotFound
+        # IssueRelation#visible? checks each endpoint that still exists.
+        endpoints = db.execute(
+            f"SELECT ({visible}) FROM issues i WHERE i.id IN (?,?)",
+            (*args, row["issue_from_id"], row["issue_to_id"]),
+        ).fetchall()
+        if not all(endpoint[0] for endpoint in endpoints):
+            raise LoginRequired
+        return document("relation", relation_item(row), route["format"])
 
 
 def read_queries(path: Path, extension: str, query: bytes, nometa: bool) -> bytes:
