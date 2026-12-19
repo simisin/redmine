@@ -22,7 +22,7 @@ RESOURCE_PATH = re.compile(
 )
 
 
-def _authorize(db: sqlite3.Connection, project: sqlite3.Row, module: str) -> dict:
+def authorize_resource(db: sqlite3.Connection, project: sqlite3.Row, module: str) -> dict:
     pid = _id(project["id"])
     enabled = db.execute(
         "SELECT 1 FROM enabled_modules WHERE project_id = ? AND name = ? LIMIT 1", (pid, module),
@@ -32,8 +32,8 @@ def _authorize(db: sqlite3.Connection, project: sqlite3.Row, module: str) -> dic
     require_public(project)
     roles = anonymous_roles(db, [pid])[pid]
     granted = permissions_for(roles)
-    if module == "wiki":
-        if "view_wiki_pages" not in granted:
+    if module != "issue_tracking":
+        if {"wiki": "view_wiki_pages", "news": "view_news"}[module] not in granted:
             raise LoginRequired
     elif "view_issues" not in granted and not any(
         role["builtin"] == 0 and "manage_categories" in permissions_for([role]) for role in roles
@@ -48,7 +48,7 @@ def _wiki_pages(db: sqlite3.Connection, project: sqlite3.Row) -> list[dict]:
         raise ProjectNotFound
     if len(wikis) != 1:
         raise ValueError("Ambiguous project wiki")
-    identity = _authorize(db, project, "wiki")
+    identity = authorize_resource(db, project, "wiki")
     # Finish the bounded read before validating rows so errors release the SQLite cursor.
     rows = db.execute(
         """
@@ -84,7 +84,7 @@ def _categories(db: sqlite3.Connection, key: str | None, category: str | None) -
         key = str(_id(owner["project_id"]))
     if key is None:
         raise ProjectNotFound
-    project = _authorize(db, project_row(db, key), "issue_tracking")
+    project = authorize_resource(db, project_row(db, key), "issue_tracking")
     rows = db.execute(
         "SELECT id, name, assigned_to_id FROM issue_categories WHERE project_id = ? "
         "AND (? IS NULL OR id = ?) ORDER BY name LIMIT ?",

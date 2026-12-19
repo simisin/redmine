@@ -154,6 +154,26 @@ UPDATE issue_statuses SET default_done_ratio=100 WHERE id=1;
 """
 
 
+NEWS = """
+CREATE TABLE news(id INTEGER PRIMARY KEY,project_id INTEGER,author_id INTEGER,title TEXT,
+    summary TEXT,description TEXT,created_on TEXT);
+INSERT INTO news VALUES
+    (1,1,21,'Release & notes',NULL,'Details','2025-01-02'),
+    (2,1,6,'Schedule','　','Next week','2025-01-04'),
+    (3,2,21,'Private',NULL,'Hidden','2025-01-07'),
+    (4,3,21,'Disabled',NULL,'Hidden','2025-01-08'),
+    (5,4,99,'Closed','Archive','Done','2025-01-01'),
+    (6,5,21,'Archived',NULL,'Hidden','2025-01-09'),
+    (7,6,21,'Nested',NULL,'Child','2025-01-05');
+INSERT INTO enabled_modules VALUES(5,1,'news'),(6,2,'news'),(7,4,'news'),(8,5,'news'),(9,6,'news');
+UPDATE roles SET permissions=permissions || '- :view_news\n' WHERE id=5;
+CREATE TABLE comments(id INTEGER PRIMARY KEY,commented_type TEXT,commented_id INTEGER,
+    author_id INTEGER,content TEXT,created_on TEXT);
+INSERT INTO comments VALUES(1,'News',1,6,'Second','2025-02-02'),(2,'News',1,99,'First & best','2025-02-01'),
+    (3,'Other',1,21,'Unrelated','2025-02-03'),(4,'News',3,21,'Private','2025-02-04');
+"""
+
+
 TIME_ENTRIES = """
 DROP TABLE time_entries;
 CREATE TABLE time_entries(id INTEGER PRIMARY KEY,project_id INTEGER,issue_id INTEGER,
@@ -237,6 +257,102 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             transport=httpx.ASGITransport(app=self.app), base_url="https://redmine.example"
         )
         self.addAsyncCleanup(self.client.aclose)
+
+    async def test_news_paging_and_exact_project_scope(self):
+        self.db.executescript(NEWS)
+        page = (await self.client.get("/news.json?limit=2&page=2")).json()
+        self.assertEqual((4, 2, 2), (page["total_count"], page["offset"], page["limit"]))
+        self.assertEqual([1, 5], [row["id"] for row in page["news"]])
+        self.assertIsNone(page["news"][0]["summary"])
+        self.assertNotIn("author", page["news"][1])
+        for path in ("/projects/cookbook/news.json", "/news.json?project_id=1"):
+            result = await self.client.get(path, headers={"X-Redmine-Nometa": "1"})
+            self.assertEqual(["news"], list(result.json()))
+            self.assertEqual([2, 1], [row["id"] for row in result.json()["news"]])
+        xml = ElementTree.fromstring((await self.client.get("/news.xml?nometa=1")).content)
+        self.assertEqual({"type": "array"}, xml.attrib)
+        self.assertEqual(["7", "2", "1", "5"], [row.findtext("id") for row in xml.findall("news")])
+
+    async def test_news_uses_the_utf8_description_limit_in_both_formats(self):
+        self.db.executescript(NEWS)
+        value = "文" * 16384
+        with self.db:
+            self.db.execute("UPDATE news SET description=? WHERE id=1", (value,))
+        result = await self.client.get("/news/1.json")
+        self.assertEqual(value, result.json()["news"]["description"])
+        xml = await self.client.get("/projects/1/news.xml")
+        self.assertEqual(value, ElementTree.fromstring(xml.content).findall("news")[1].findtext("description"))
+        with self.db:
+            self.db.execute("UPDATE news SET description=? WHERE id=1", (value + "X",))
+        for path in ("/news/1.xml", "/news.json"):
+            rejected = await self.client.get(path)
+            self.assertEqual(503, rejected.status_code)
+            self.assertEqual(b"", rejected.content)
+
+    async def test_news_comments_and_attachments_belong_to_the_requested_record(self):
+        self.db.executescript(NEWS + ISSUE_INCLUDES + """
+            INSERT INTO attachments VALUES(4,'News',1,'release 1.txt',42,'text/plain',NULL,6,'2025-02-01');
+        """)
+        for identifier in (1, 2):
+            detail = (await self.client.get(f"/news/{identifier}.json")).json()["news"]
+            self.assertNotIn("summary", detail)
+            self.assertNotIn("comments", detail)
+        path = "/news/1.json?include=comments,attachments"
+        headers = {"Accept-Language": "ja"}
+        response = await self.client.get(path, headers=headers)
+        news = response.json()["news"]
+        self.assertEqual([4], [a["id"] for a in news["attachments"]])
+        self.assertEqual("https://redmine.example/attachments/download/4/release%201.txt",
+                         news["attachments"][0]["content_url"])
+        self.assertEqual("匿名ユーザー", news["attachments"][0]["author"]["name"])
+        self.assertEqual({"id": 2, "content": "First & best"}, news["comments"][0])
+        self.assertEqual("匿名ユーザー", news["comments"][1]["author"]["name"])
+        self.assertEqual(2, len(news["comments"]))
+        self.assertEqual(response.headers, (await self.client.head(path, headers=headers)).headers)
+        self.assertEqual("Accept-Language", response.headers["vary"])
+        conditional = {**headers, "If-None-Match": response.headers["etag"]}
+        self.assertEqual(304, (await self.client.get(path, headers=conditional)).status_code)
+        with self.db:
+            self.db.execute("UPDATE comments SET content='Changed' WHERE id=1")
+        self.assertEqual(200, (await self.client.get(path, headers=conditional)).status_code)
+        with self.db:
+            self.db.executemany("INSERT INTO comments VALUES(?,'News',1,21,'Extra','2025-02-05')",
+                                [(n,) for n in range(10, 265)])
+        self.assertEqual(503, (await self.client.get(path)).status_code)
+        self.assertEqual(200, (await self.client.get("/news/1.json")).status_code)
+
+    async def test_news_visibility_is_rechecked_before_counts_and_conditional_reads(self):
+        self.db.executescript(NEWS)
+        page = await self.client.get("/news.json")
+        detail = await self.client.get("/news/1.json?include=comments")
+        self.db.executescript("INSERT INTO members VALUES(1,13,1); INSERT INTO member_roles VALUES(1,8);")
+        changed = await self.client.get("/news.json", headers={"If-None-Match": page.headers["etag"]})
+        self.assertEqual(2, changed.json()["total_count"])
+        denied = await self.client.get("/news/1.json?include=comments", headers={"If-None-Match": detail.headers["etag"]})
+        self.assertEqual(401, denied.status_code)
+        self.assertEqual(b"", denied.content)
+        self.assertEqual(401, (await self.client.get("/projects/1/news.xml")).status_code)
+        with self.db:
+            self.db.execute("UPDATE roles SET permissions='--- []' WHERE id=5")
+            self.db.execute("UPDATE roles SET permissions='---\n- :view_news\n' WHERE id=8")
+        self.assertEqual(401, (await self.client.get("/news.json")).status_code)
+        self.assertEqual(200, (await self.client.get("/projects/1/news.xml")).status_code)
+        self.assertEqual(200, (await self.client.get("/news/1.xml")).status_code)
+
+    async def test_news_denials_and_unsupported_parameters(self):
+        self.db.executescript(NEWS)
+        for path, status in [
+            ("/news/3.xml", 401), ("/news/4.json", 403), ("/news/6.json", 403), ("/news/99.xml", 404),
+            ("/projects/private/news.xml", 401), ("/projects/missing/news.xml", 401),
+            ("/projects/1/news.xml?project_id=2", 400), ("/news.xml?project_id=", 400),
+            ("/news/1.json?include=watchers", 400), ("/news.json?include=comments", 400),
+            ("/news/1.xml?page=1", 400), ("/news.json?limit=2&limit=3", 400),
+        ]:
+            result = await self.client.get(path)
+            self.assertEqual(status, result.status_code, path)
+            self.assertEqual(b"", result.content)
+        self.assertEqual(405, (await self.client.post("/news.json")).status_code)
+        self.assertEqual(403, (await self.client.get("/news.json", headers={"Cookie": "test=1"})).status_code)
 
     async def test_time_entry_scope_order_and_filters(self):
         self.db.executescript(TIME_ENTRIES)
