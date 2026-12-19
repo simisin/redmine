@@ -22,7 +22,7 @@ RESOURCE_PATH = re.compile(
 )
 
 
-def authorize_resource(db: sqlite3.Connection, project: sqlite3.Row, module: str) -> dict:
+def resource_permissions(db: sqlite3.Connection, project: sqlite3.Row, module: str) -> set[str]:
     pid = _id(project["id"])
     enabled = db.execute(
         "SELECT 1 FROM enabled_modules WHERE project_id = ? AND name = ? LIMIT 1", (pid, module),
@@ -41,15 +41,25 @@ def authorize_resource(db: sqlite3.Connection, project: sqlite3.Row, module: str
         role["builtin"] == 0 and "manage_categories" in permissions_for([role]) for role in roles
     ):
         raise LoginRequired
+    return granted
+
+
+def authorize_resource(db: sqlite3.Connection, project: sqlite3.Row, module: str) -> dict:
+    resource_permissions(db, project, module)
     return _identity(project)
 
 
-def _wiki_pages(db: sqlite3.Connection, project: sqlite3.Row) -> list[dict]:
-    wikis = db.execute("SELECT id FROM wikis WHERE project_id = ? LIMIT 2", (project["id"],)).fetchall()
+def project_wiki(db: sqlite3.Connection, project: sqlite3.Row) -> sqlite3.Row:
+    wikis = db.execute("SELECT id, start_page FROM wikis WHERE project_id = ? LIMIT 2", (project["id"],)).fetchall()
     if not wikis:
         raise ProjectNotFound
     if len(wikis) != 1:
         raise ValueError("Ambiguous project wiki")
+    return wikis[0]
+
+
+def _wiki_pages(db: sqlite3.Connection, project: sqlite3.Row) -> list[dict]:
+    wiki = project_wiki(db, project)
     identity = authorize_resource(db, project, "wiki")
     # Finish the bounded read before validating rows so errors release the SQLite cursor.
     rows = db.execute(
@@ -60,7 +70,7 @@ def _wiki_pages(db: sqlite3.Connection, project: sqlite3.Row) -> list[dict]:
         LEFT JOIN wiki_pages parent ON parent.id = p.parent_id AND parent.wiki_id = p.wiki_id
         LEFT JOIN wiki_contents c ON c.page_id = p.id
         WHERE p.wiki_id = ? ORDER BY lower(p.title) LIMIT ?
-        """, (_id(wikis[0]["id"]), MAX_ROWS + 1),
+        """, (_id(wiki["id"]), MAX_ROWS + 1),
     ).fetchall()
     pages = {}
     for row in rows:

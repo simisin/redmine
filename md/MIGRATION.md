@@ -20,6 +20,9 @@ The final architecture has a Python ASGI application as the public core. A priva
 - `/projects/{id-or-identifier}/issue_categories`
 - `/issue_categories/{id}`
 - `/projects/{id-or-identifier}/wiki/index`
+- `/projects/{id-or-identifier}/wiki`
+- `/projects/{id-or-identifier}/wiki/{title}`
+- `/projects/{id-or-identifier}/wiki/{title}/{version}`
 - `/projects/{id-or-identifier}/versions`
 - `/versions/{id}`
 - `/queries`
@@ -60,6 +63,10 @@ The project index defaults to active public projects in tree order. For example,
 Both project routes accept a comma-separated `include` list of `trackers`, `issue_categories`, `time_entry_activities`, `enabled_modules` and `issue_custom_fields`. Python resolves the anonymous group's roles, visible project fields and enabled modules for each project in the same snapshot. Detail responses include the default assignee and version when configured. A default version must belong to a visible project and be shared with the requested project if owned elsewhere. Unsupported tracker permission settings or unresolved default versions return 503. Timestamps without a time zone are interpreted as UTC.
 
 Category reads require issue tracking and permission to view issues or manage categories. The category list includes a total unless suppressed with `nometa=1` or `X-Redmine-Nometa`. The wiki index requires the wiki module and permission to view wiki pages. It returns page titles, parent titles, versions, project references and timestamps. Each list is limited to 256 entries. Oversized lists and ambiguous wiki records return 503 without a partial response.
+
+Wiki page reads use the configured start page when no title is given. Send a normalized title or a canonically encoded path segment for spaces and Unicode. Use `include=attachments` for page attachment metadata. Explicit versions in the path or the `version` query require `view_wiki_edits` in addition to `view_wiki_pages`. Always load the stored revision for a numbered request, even when the version matches the current page number. Those texts can differ. The path version takes precedence.
+
+The standalone reader limits wiki text to 48 KiB of UTF-8 after decompression. Redmine labels zlib streams as `gzip`. Truncated, oversized or ambiguous records return 503. Old titles redirect once to visible targets. The HTML destination retains a path version and drops the format and query string. Keep those HTML routes, editing, exports and plugin hooks on Rails.
 
 Version lists require issue tracking and permission to view issues in the requested project. They include local and shared versions, up to 256 entries. Use `nometa=1` or `X-Redmine-Nometa` to omit the count. As in Redmine, a system-wide version can appear with its owner's name and ID even when the owner is private or scheduled for deletion. Archiving the owner removes the shared entry. The owner's roles determine custom field visibility.
 
@@ -125,7 +132,7 @@ Issue, news, document, file and time entry responses use the bundled Redmine tra
 
 Python returns attachment metadata. Route downloads and thumbnails to Rails. Links use `REDMINE_PYTHON_CORE_PUBLIC_HOST` and the ASGI request scheme. Set `REDMINE_PYTHON_CORE_PUBLIC_SCHEME` to `https` when TLS terminates at the proxy. The override accepts `http` or `https`. Match `REDMINE_PYTHON_CORE_THUMBNAILS` to the serving application's capabilities. Use `none` (default) to omit thumbnail links, `images` for ImageMagick or `images_and_pdf` when Ghostscript also supports PDF and Illustrator thumbnails.
 
-The standalone app rejects credentials, cookies, writes and unsupported input. Issue, news, document, time entry and project lists and details, project file lists, saved query lists, version lists and category lists accept query parameters. Unsupported filters and duplicate parameters return 400. A disabled or unspecified API policy returns 403. Required login returns 401 when the API is enabled. Unexpected plugin entries, plugin migration records, plugin settings or unavailable data prevent database reads. Keep the Rails application for authenticated, customized or plugin-backed installations. No automatic traffic switch occurs. The default front's route ledger still tracks Rails ownership.
+The standalone app rejects credentials, cookies, writes and unsupported input. Wiki pages, issue, news, document, time entry and project lists and details, project file lists, saved query lists, version lists and category lists accept query parameters. Unsupported filters and duplicate parameters return 400. A disabled or unspecified API policy returns 403. Required login returns 401 when the API is enabled. Unexpected plugin entries, plugin migration records, plugin settings or unavailable data prevent database reads. Keep the Rails application for authenticated, customized or plugin-backed installations. No automatic traffic switch occurs. The default front's route ledger still tracks Rails ownership.
 
 Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI interface and real Uvicorn socket. With a disposable SQLite Rails test database, run `bundle exec rails test test/integration/api_test/python_core_test.rb` to compare response bytes, content types, cache policy and ETags against Redmine.
 
@@ -133,7 +140,7 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, compare public wiki page details and revisions against Rails. Verify title normalization, redirects, parent pages, authors, revision metadata, permission changes and attachment visibility. Keep default traffic on Rails through these comparisons.
+Next, compare public issue relation lists and details against Rails. Check visibility at both ends, cross-project settings, relation direction and delays. Compare the results with the existing issue `include=relations` response. Keep default traffic on Rails through these comparisons.
 
 Full data compatibility still requires representative database and attachment migration tests. Track unchanged Ruby extensions in [plugin compatibility](PLUGIN_COMPATIBILITY.md). The remaining work includes authenticated routes, writes, background operations, the remaining RedMica and UI features, Gantt and agile parity, Git host reconciliation after missed events, and compatible dependency updates.
 

@@ -1,0 +1,171 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Public wiki pages and stored revisions for the standalone SQLite reader."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import quote
+
+from python_catalog import LoginRequired, _identity, document, public_snapshot
+from python_core_attachments import add_attachments, author_resolver
+from python_core_projects import InvalidProjectQuery, ProjectNotFound, project_row, query_parameters, timestamp
+from python_core_resources import project_wiki, resource_permissions
+from python_news_detail_xml_route import _text as bounded_text
+from python_tracker_xml_route import _text
+from python_trackers_route import _id
+
+WIKI_PATH = re.compile(
+    r"/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/wiki"
+    r"(?:/(?!(?:index|new|export|date_index)\.)(?P<title>[^./\\\x00-\x1f\x7f]{1,255})"
+    r"(?:/(?P<version>[0-9]{1,19}))?)?\.(?P<format>json|xml)"
+)
+MAX_TEXT = 48 * 1024
+SEGMENT_SAFE = "!$&'()*+,;=:@"
+
+
+@dataclass(frozen=True)
+class WikiRedirect:
+    location: bytes
+
+
+def encoded_wiki_path(route: re.Match[str]) -> bytes:
+    return quote(route[0], safe="/" + SEGMENT_SAFE).encode("ascii")
+
+
+def _titleize(title: str) -> str:
+    title = re.sub(r"\s+", "_", title, flags=re.ASCII).translate(str.maketrans("", "", ",./?;|:"))
+    return title[:1].upper() + title[1:]
+
+
+def _one(rows: list[sqlite3.Row]) -> sqlite3.Row | None:
+    if len(rows) > 1:
+        raise ValueError("Ambiguous wiki record")
+    return rows[0] if rows else None
+
+
+def _page(db: sqlite3.Connection, wiki: int, title: str) -> sqlite3.Row | None:
+    return _one(db.execute("""
+        SELECT p.id, p.title, p.created_on, p.parent_id, parent.title AS parent_title
+        FROM wiki_pages p
+        LEFT JOIN wiki_pages parent ON parent.id=p.parent_id AND parent.wiki_id=p.wiki_id
+        WHERE p.wiki_id=? AND lower(p.title)=lower(?) LIMIT 2
+    """, (wiki, _titleize(title))).fetchall())
+
+
+def _redirect(db: sqlite3.Connection, wiki: int, title: str, origin: str, version: str | None) -> WikiRedirect | None:
+    target = _one(db.execute("""
+        SELECT r.redirects_to, w.id, p.id AS project_id, p.identifier FROM wiki_redirects r
+        LEFT JOIN wikis w ON w.id=r.redirects_to_wiki_id
+        LEFT JOIN projects p ON p.id=w.project_id AND p.is_public=1 AND p.status IN (1,5)
+        WHERE r.wiki_id=? AND lower(r.title)=lower(?) LIMIT 2
+    """, (wiki, _titleize(title))).fetchall())
+    if target is None:
+        return None
+    if target["project_id"] is None:
+        raise ProjectNotFound
+    # Project#to_param uses the database ID for legacy numeric and blank identifiers.
+    key = _text(target["identifier"]) or ""
+    if re.fullmatch(r"[0-9]*", key):
+        key = str(_id(target["project_id"]))
+    elif not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", key):
+        raise ValueError("Invalid redirect project")
+    page = _page(db, _id(target["id"]), _text(target["redirects_to"], required=True))
+    if page is None:
+        raise ProjectNotFound
+    name = _text(page["title"], required=True)
+    if not re.fullmatch(r"[^./\\\x00-\x1f\x7f]{1,255}", name):
+        raise ValueError("Invalid wiki redirect destination")
+    # Rails carries the path version into the HTML URL and drops query parameters.
+    suffix = "/" + version if version else ""
+    location = f"{origin}/projects/{key}/wiki/{quote(name, safe=SEGMENT_SAFE)}{suffix}"
+    return WikiRedirect(location.encode("ascii"))
+
+
+def _revision_text(data: bytes | str, compression: str | None) -> str:
+    if compression == "gzip" and isinstance(data, bytes):
+        # Redmine stores zlib-wrapped deflate streams under the gzip label.
+        decoder = zlib.decompressobj()
+        try:
+            data = decoder.decompress(data, MAX_TEXT + 1)
+        except zlib.error as exc:
+            raise ValueError("Invalid wiki revision") from exc
+        if not decoder.eof or decoder.unused_data or len(data) > MAX_TEXT:
+            raise ValueError("Incomplete, trailing or oversized wiki revision")
+    elif compression not in (None, ""):
+        raise ValueError("Unsupported wiki compression")
+    if isinstance(data, bytes):
+        data = data.decode("utf-8")
+    if not isinstance(data, str):
+        raise ValueError("Invalid wiki revision data")
+    return data
+
+
+def _content(db: sqlite3.Connection, page_id: int, version: str | None) -> tuple[sqlite3.Row, str]:
+    if version is None:
+        row = _one(db.execute("""
+            SELECT text, version, author_id, comments, updated_on FROM wiki_contents WHERE page_id=? LIMIT 2
+        """, (page_id,)).fetchall())
+        if row is None:
+            raise ProjectNotFound
+        return row, row["text"]
+    # Even when the version number matches the current page, Rails reads the stored revision.
+    if int(version) > 2**63 - 1:
+        raise ProjectNotFound
+    row = _one(db.execute("""
+        SELECT v.data, v.compression, v.version, v.author_id, v.comments, v.updated_on
+        FROM wiki_contents c JOIN wiki_content_versions v ON v.wiki_content_id=c.id AND v.page_id=c.page_id
+        WHERE c.page_id=? AND v.version=? LIMIT 2
+    """, (page_id, int(version))).fetchall())
+    if row is None:
+        raise ProjectNotFound
+    return row, _revision_text(row["data"], row["compression"])
+
+
+def read_wiki(path: Path, route: re.Match[str], query: bytes, nometa: bool,
+              origin: str, thumbnails: str, language: bytes) -> bytes | WikiRedirect:
+    params = query_parameters(query, {"version", "include"})
+    version = route["version"] or params.get("version")
+    if version is not None and not re.fullmatch(r"[0-9]{1,19}", version):
+        raise InvalidProjectQuery
+    includes = {v.strip() for v in params.get("include", "").split(",") if v.strip()}
+    if includes - {"attachments"}:
+        raise InvalidProjectQuery
+    with public_snapshot(path) as db:
+        project = project_row(db, route["key"])
+        wiki = project_wiki(db, project)
+        granted = resource_permissions(db, project, "wiki")
+        wiki_id = _id(wiki["id"])
+        title = route["title"]
+        if not title or not title.strip():
+            title = _text(wiki["start_page"], required=True)
+        page = _page(db, wiki_id, title)
+        if page is None:
+            redirect = _redirect(db, wiki_id, title, origin, route["version"])
+            if redirect:
+                return redirect
+        if version is not None and "view_wiki_edits" not in granted:
+            raise LoginRequired
+        if page is None:
+            raise ProjectNotFound
+        page_id = _id(page["id"])
+        content, text = _content(db, page_id, version)
+        item = {"title": _text(page["title"], required=True)}
+        if page["parent_id"] is not None:
+            item["parent"] = {"title": _text(page["parent_title"], required=True)}
+        item.update(text=bounded_text(text, MAX_TEXT), version=_id(content["version"]))
+        resolve = author_resolver(db, language)
+        if content["author_id"] is not None:
+            author_id = _id(content["author_id"])
+            authors = resolve({author_id})
+            if author_id not in authors:
+                raise ValueError("Missing wiki author")
+            item["author"] = authors[author_id]
+        item.update(comments=_text(content["comments"]), project=_identity(project),
+                    created_on=timestamp(page["created_on"] or None), updated_on=timestamp(content["updated_on"] or None))
+        if includes:
+            add_attachments(db, "WikiPage", {page_id: item}, origin, thumbnails, resolve)
+        return document("wiki_page", item, route["format"])
