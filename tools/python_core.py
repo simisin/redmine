@@ -9,10 +9,12 @@ import json
 import os
 import sqlite3
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired, read_catalog
+from python_core_attachment_detail import ATTACHMENT_PATH, read_attachment
 from python_core_documents import DOCUMENT_PATH, read_documents
 from python_core_projects import (
     PROJECT_PATH, InvalidProjectQuery, ProjectNotFound, ProjectQuery, ProjectUnavailable, read_projects,
@@ -41,7 +43,7 @@ class PythonCore:
     """Serve native reads without a Rails application, private approvals or proxy requests."""
 
     def __init__(self, database: Path, public_host: str, *, thumbnails: str = "none",
-                 public_scheme: str | None = None):
+                 public_scheme: str | None = None, files: Path | None = None):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -56,6 +58,9 @@ class PythonCore:
         if thumbnails not in ("none", "images", "images_and_pdf"):
             raise ValueError("Invalid attachment thumbnail mode")
         self.thumbnails = thumbnails
+        if files is not None and (not files.is_absolute() or ".." in files.parts or files == files.parent):
+            raise ValueError("An absolute attachment directory is required")
+        self.attachment_reader = partial(read_attachment, files=files)
         self.readers = asyncio.Semaphore(8)
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
@@ -95,7 +100,8 @@ class PythonCore:
         time_entry = TIME_PATH.fullmatch(path)
         # Readers that build attachment URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (NEWS_PATH, read_news),
-                                (DOCUMENT_PATH, read_documents), (WIKI_PATH, read_wiki)):
+                                (DOCUMENT_PATH, read_documents), (WIKI_PATH, read_wiki),
+                                (ATTACHMENT_PATH, self.attachment_reader)):
             linked = pattern.fullmatch(path)
             if linked:
                 break
@@ -212,8 +218,10 @@ class PythonCore:
 
 def create_app() -> PythonCore:
     """Configure the standalone service explicitly, independently of the Rails front."""
+    files = os.environ.get("REDMINE_PYTHON_CORE_FILES")
     return PythonCore(
         database=Path(os.environ["REDMINE_PYTHON_CORE_SQLITE_DB"]),
+        files=Path(files) if files else None,
         public_host=os.environ["REDMINE_PYTHON_CORE_PUBLIC_HOST"],
         public_scheme=os.environ.get("REDMINE_PYTHON_CORE_PUBLIC_SCHEME"),
         thumbnails=os.environ.get("REDMINE_PYTHON_CORE_THUMBNAILS", "none"),

@@ -392,6 +392,103 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     issue&.reload&.destroy!
   end
 
+  test 'native attachment metadata requires a readable file before container access' do
+    set_fixtures_attachments_directory
+    assert_catalog_parity(%w[/attachments/4.json /attachments/5.xml /attachments/6.json /attachments/9.xml])
+    path = '/attachments/7.json'
+    get path
+    assert_response :unauthorized
+    assert_equal response.status, native_responses([path]).first['status']
+    attachment = Attachment.find(7)
+    filename = attachment.disk_filename
+    attachment.update_column(:disk_filename, 'absent-file.zip')
+    [path, '/attachments/999999.xml'].each do |target|
+      get target
+      assert_response :not_found
+      assert_equal response.status, native_responses([target]).first['status']
+    end
+  ensure
+    attachment.update_column(:disk_filename, filename) if filename
+    set_tmp_attachments_directory
+  end
+
+  test 'native attachment metadata matches Rails across containers and unassigned uploads' do
+    set_fixtures_attachments_directory
+    attachment = Attachment.find(6)
+    original = attachment.attributes.slice('container_type', 'container_id', 'filename', 'author_id')
+    paths = %w[/attachments/6.json /attachments/6.xml]
+    attachment.update_column(:filename, 'Sample #1 & 日本語.png')
+    %w[Project Version News Document WikiPage Message].each do |model|
+      attachment.update_columns(:container_type => model, :container_id => 1)
+      assert_catalog_parity(paths)
+    end
+    attachment.update_columns(:container_id => nil, :container_type => nil)
+    get paths.first
+    assert_response :unauthorized
+    assert_equal response.status, native_responses(paths).first['status']
+    attachment.update_column(:author_id, User.anonymous.id)
+    assert_catalog_parity(paths, 'ja')
+  ensure
+    attachment.update_columns(original) if original
+    set_tmp_attachments_directory
+  end
+
+  test 'native attachment metadata checks the custom field and its issue' do
+    set_fixtures_attachments_directory
+    attachment = Attachment.find(6)
+    owner = attachment.attributes.slice('container_type', 'container_id')
+    value = CustomValue.find(6)
+    field = value.custom_field
+    original = field.attributes.slice('field_format', 'visible')
+    previous = value.value
+    field.update_columns(:field_format => 'attachment', :visible => true)
+    value.update_column(:value, attachment.id.to_s)
+    attachment.update_columns(:container_id => value.id, :container_type => 'CustomValue')
+    path = '/attachments/6.xml'
+    assert_catalog_parity([path])
+    field.update_column(:visible, false)
+    get path
+    assert_response :unauthorized
+    assert_equal response.status, native_responses([path]).first['status']
+  ensure
+    attachment.update_columns(owner) if owner
+    value.update_column(:value, previous) if previous
+    field.update_columns(original) if original
+    set_tmp_attachments_directory
+  end
+
+  test 'native time entry attachment visibility checks ownership under the own role' do
+    set_fixtures_attachments_directory
+    entry = TimeEntry.find(1)
+    original_user = entry.user_id
+    role = Role.generate!(:permissions => [:view_time_entries], :time_entries_visibility => 'own')
+    member = Member.create!(:project => entry.project, :principal => Group.anonymous, :roles => [role])
+    attachment = Attachment.find(6)
+    owner = attachment.attributes.slice('container_type', 'container_id')
+    field = TimeEntryCustomField.find(10)
+    original = field.attributes.slice('field_format', 'visible')
+    field.update_columns(:field_format => 'attachment', :visible => true)
+    value = CustomValue.find(6)
+    saved = value.attributes.slice('customized_type', 'customized_id', 'custom_field_id', 'value')
+    value.update_columns(:customized_type => 'TimeEntry', :customized_id => entry.id,
+                         :custom_field_id => field.id, :value => attachment.id.to_s)
+    attachment.update_columns(:container_id => value.id, :container_type => 'CustomValue')
+    path = '/attachments/6.json'
+    get path
+    assert_response :unauthorized
+    assert_equal response.status, native_responses([path]).first['status']
+    entry.update_column(:user_id, User.anonymous.id)
+    assert_catalog_parity([path])
+  ensure
+    attachment.update_columns(owner) if owner
+    value.update_columns(saved) if saved
+    field.update_columns(original) if original
+    entry.update_column(:user_id, original_user) if original_user
+    member&.destroy!
+    role&.destroy!
+    set_tmp_attachments_directory
+  end
+
   test 'native issue attachment links match Rails filename encoding' do
     attachment = Attachment.find(1)
     original = attachment.filename
@@ -906,12 +1003,12 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       from python_core import PythonCore
 
       async def run():
-          app = PythonCore(Path(sys.argv[2]), "www.example.com", thumbnails=sys.argv[3])
+          app = PythonCore(Path(sys.argv[2]), "www.example.com", thumbnails=sys.argv[3], files=Path(sys.argv[5]))
           output = []
           headers = [(b"host", b"www.example.com")]
           if sys.argv[4]:
               headers.append((b"accept-language", sys.argv[4].encode()))
-          for target in sys.argv[5:]:
+          for target in sys.argv[6:]:
               path, _, query = target.partition("?")
               messages = []
               async def receive():
@@ -934,7 +1031,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
     output, error, status = Open3.capture3(
       'python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s, database.to_s,
-      thumbnails, language.to_s, *paths
+      thumbnails, language.to_s, File.expand_path(Attachment.storage_path), *paths
     )
     assert status.success?, error.lines.last
     JSON.parse(output)

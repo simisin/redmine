@@ -33,7 +33,7 @@ def resource_permissions(db: sqlite3.Connection, project: sqlite3.Row, module: s
     roles = anonymous_roles(db, [pid])[pid]
     granted = permissions_for(roles)
     if module != "issue_tracking":
-        permission = {"wiki": "view_wiki_pages", "news": "view_news",
+        permission = {"wiki": "view_wiki_pages", "news": "view_news", "boards": "view_messages",
                       "documents": "view_documents", "files": "view_files"}[module]
         if permission not in granted:
             raise LoginRequired

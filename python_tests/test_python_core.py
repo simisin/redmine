@@ -720,14 +720,122 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         await self.app({"type": "lifespan"}, receive, send)
         self.assertEqual(["lifespan.startup.complete", "lifespan.shutdown.complete"], sent)
 
+    def _attachment_storage(self):
+        self.db.executescript(ISSUE_INCLUDES + """
+            ALTER TABLE attachments ADD COLUMN disk_directory TEXT DEFAULT '2024/05';
+            ALTER TABLE attachments ADD COLUMN disk_filename TEXT DEFAULT 'stored.bin';
+        """)
+        files = self.path.parent / "files"
+        directory = files / "2024" / "05"
+        directory.mkdir(parents=True)
+        (directory / "stored.bin").write_bytes(b"File contents")
+        return files
+
+    def _attachment_client(self, files):
+        app = PythonCore(self.path, "redmine.example", files=files, thumbnails="images", public_scheme="https")
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://redmine.example")
+
+    async def test_attachment_metadata_requires_the_stored_file_on_each_request(self):
+        path = "/attachments/1.json"
+        files = self._attachment_storage()
+        self.assertEqual(503, (await self.client.get(path)).status_code)
+        with self.assertRaises(ValueError):
+            PythonCore(self.path, "redmine.example", files=Path("relative"))
+        async with self._attachment_client(files) as client:
+            response = await client.get(path)
+            data = response.json()["attachment"]
+            self.assertEqual("https://redmine.example/attachments/download/1/a%20b%23%E6%97%A5.png", data["content_url"])
+            self.assertEqual("https://redmine.example/attachments/thumbnail/1", data["thumbnail_url"])
+            self.assertNotIn("stored.bin", response.text)
+            self.assertNotIn("File contents", response.text)
+            self.assertEqual(400, (await client.get(path + "?include=author")).status_code)
+            self.assertEqual(405, (await client.delete(path)).status_code)
+            self.assertEqual(404, (await client.get("/attachments/999.json")).status_code)
+            headers = {"If-None-Match": response.headers["etag"]}
+            self.assertEqual(304, (await client.get(path, headers=headers)).status_code)
+            with self.db:
+                self.db.execute("UPDATE issues SET is_private=1 WHERE id=1")
+            self.assertEqual(401, (await client.get(path, headers=headers)).status_code)
+            (files / "2024/05/stored.bin").unlink()
+            self.assertEqual(404, (await client.get(path, headers=headers)).status_code)
+
+    async def test_attachment_metadata_accepts_flat_storage_and_rejects_invalid_paths(self):
+        files = self._attachment_storage()
+        path = "/attachments/1.xml"
+        (files / "plain").write_bytes(b"Test")
+        (files / "link").symlink_to("plain")
+        (files / "2024/06").symlink_to(files, target_is_directory=True)
+        async with self._attachment_client(files) as client:
+            for directory, name, status in [
+                (None, "plain", 200), ("", "plain", 200), (None, "link", 404), ("2024/06", "plain", 404),
+                (None, "../redmine.sqlite3", 404), ("..", "redmine.sqlite3", 404), ("", "2024", 404),
+                ("2024/05", "/plain", 404), ("2024/05", "", 404),
+            ]:
+                with self.db:
+                    self.db.execute("UPDATE attachments SET disk_directory=?,disk_filename=?", (directory, name))
+                self.assertEqual(status, (await client.get(path)).status_code, (directory, name))
+
+    async def test_attachment_metadata_checks_container_and_anonymous_ownership(self):
+        files = self._attachment_storage()
+        self.db.executescript(DOCUMENTS + """
+            CREATE TABLE messages(id INTEGER PRIMARY KEY,board_id INTEGER);
+            CREATE TABLE boards(id INTEGER PRIMARY KEY,project_id INTEGER);
+            INSERT INTO messages VALUES(1,1);
+            INSERT INTO boards VALUES(1,1);
+            INSERT INTO enabled_modules VALUES(11,1,'boards');
+            UPDATE roles SET permissions=permissions || '- :view_messages\n' WHERE id=5;
+        """)
+        async with self._attachment_client(files) as client:
+            for kind, owner, status in [
+                ("Issue", 1, 200), ("Issue", 2, 401), ("Message", 1, 200), ("Message", 999, 401),
+                ("Project", 1, 200), ("Project", 2, 401), ("Version", 9, 200), ("Version", 10, 401),
+                ("Document", 1, 200), ("Document", 3, 401), ("WikiPage", 1, 200), ("WikiPage", 3, 401),
+                ("Unknown", 1, 401), (None, None, 401),
+            ]:
+                with self.db:
+                    self.db.execute("UPDATE attachments SET container_type=?,container_id=? WHERE id=1", (kind, owner))
+                self.assertEqual(status, (await client.get("/attachments/1.json")).status_code, (kind, owner))
+            with self.db:
+                self.db.execute("UPDATE attachments SET author_id=6 WHERE id=1")
+            result = await client.get("/attachments/1.json", headers={"Accept-Language": "ja"})
+            self.assertEqual("匿名ユーザー", result.json()["attachment"]["author"]["name"])
+            self.assertEqual("Accept-Language", result.headers["vary"])
+
+    async def test_attachment_metadata_requires_visible_custom_value_and_owner(self):
+        files = self._attachment_storage()
+        self.db.executescript(TIME_ENTRIES + """
+            ALTER TABLE custom_fields ADD COLUMN field_format TEXT DEFAULT 'attachment';
+            INSERT INTO custom_values VALUES(10,'Issue',1,51,'1');
+            UPDATE attachments SET container_type='CustomValue',container_id=10 WHERE id=1;
+        """)
+        async with self._attachment_client(files) as client:
+            path = "/attachments/1.json"
+            self.assertEqual(401, (await client.get(path)).status_code)
+            for sql, expected in [
+                ("INSERT INTO custom_fields_roles VALUES(51,5)", 200),
+                ("UPDATE issues SET is_private=1 WHERE id=1", 401),
+                ("UPDATE custom_values SET customized_type='TimeEntry',custom_field_id=30 WHERE id=10", 401),
+                ("UPDATE custom_fields SET visible=1 WHERE id=30", 200),
+                ("UPDATE roles SET time_entries_visibility='own'", 401),
+                ("UPDATE time_entries SET user_id=6 WHERE id=1", 200),
+                ("UPDATE custom_values SET customized_type='Project',custom_field_id=14 WHERE id=10", 401),
+                ("INSERT INTO custom_fields_roles VALUES(14,5)", 200),
+                ("UPDATE custom_values SET value='2' WHERE id=10", 401),
+            ]:
+                with self.db:
+                    self.db.execute(sql)
+                self.assertEqual(expected, (await client.get(path)).status_code, sql)
+
     async def test_standalone_uvicorn_without_a_ruby_runtime(self):
-        self.db.executescript(ISSUE_INCLUDES + "UPDATE roles SET permissions=permissions || '- :manage_issue_relations\n' WHERE id=5;")
+        files = self._attachment_storage()
+        self.db.executescript("UPDATE roles SET permissions=permissions || '- :manage_issue_relations\n' WHERE id=5;")
         socket = self.path.parent / "core.sock"
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "uvicorn", "--app-dir", str(Path(__file__).resolve().parents[1] / "tools"),
             "python_core:create_app", "--factory", "--uds", str(socket), "--no-access-log",
             "--no-proxy-headers", "--log-level", "warning", "--ws", "none",
             env={"PATH": "/nonexistent", "REDMINE_PYTHON_CORE_SQLITE_DB": str(self.path),
+                 "REDMINE_PYTHON_CORE_FILES": str(files),
                  "REDMINE_PYTHON_CORE_PUBLIC_HOST": "redmine.example"},
         )
         try:
@@ -744,6 +852,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                              "/projects/1/wiki/index.xml", "/projects/cookbook/versions.json", "/versions/9.xml",
                              "/issues.json", "/issues/1.xml", "/projects/cookbook/issues.xml?status_id=*",
                              "/issues/1/relations.json", "/relations/3.xml",
+                             "/attachments/1.json", "/attachments/2.xml",
                              "/issues/1.xml?include=journals,relations,children,attachments",
                              "/issues/1.json?include=watchers,changesets,allowed_statuses",
                              "/queries.xml", "/queries.json?type=TimeEntryQuery", "/issues.json?query_id=4",
