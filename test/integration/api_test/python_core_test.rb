@@ -287,6 +287,100 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     journal.update_columns(original) if original
   end
 
+  test 'authenticated project reads match inherited roles and principal changes' do
+    user = User.generate!
+    group = Group.generate!
+    group.users << user
+    project = Project.find(5)
+    saved = project.attributes.slice('status', 'default_assigned_to_id')
+    role = Role.generate!(:permissions => [:view_issues])
+    role.set_permission_trackers(:view_issues, [1])
+    role.save!
+    field = ProjectCustomField.find(3)
+    visible = field.visible
+    field.update_column(:visible, false)
+    field.roles << role
+    override = User.add_to_project(Group.non_member, Project.find(1), role)
+    includes = 'trackers,issue_categories,time_entry_activities,enabled_modules,issue_custom_fields'
+    paths = %W[/projects.json /projects.xml?limit=2&page=2 /projects.json?is_public=0
+               /projects.xml?id=1%7C5 /projects.json?id=!1%7C3 /projects.xml?is_public=!0
+               /projects/6.xml /projects/ecookbook.json?include=#{includes}]
+    Rails.logger.silence do
+      token = Token.create!(:user => user, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      assert_authenticated_parity(paths, headers)
+      token.update_column(:updated_on, 2.minutes.ago)
+      start = Time.current
+      assert_authenticated_denial(%w[/projects/5.json /projects/private-child.xml], headers, 403)
+      assert_operator token.reload.updated_on, :>=, start.change(:usec => 0)
+      assert_authenticated_denial(%w[/projects/999999.xml], headers, 404)
+      membership = User.add_to_project(group, project, role)
+      assert Member.where(:user_id => user.id, :project_id => project.id).exists?
+      project.update_columns(:default_assigned_to_id => user.id)
+      with_settings(:login_required => '1') do
+        assert_authenticated_parity(paths + %W[/projects/5.json?include=#{includes} /projects/private-child.xml], headers)
+      end
+      project.update_columns(:status => 5)
+      assert_authenticated_parity(%w[/projects.json?status=5 /projects.xml?status=1%7C5 /projects/5.xml], headers)
+      membership.destroy!
+      assert_authenticated_denial(%w[/projects/5.xml], headers, 403)
+      user.update_column(:admin, true)
+      assert_authenticated_parity(paths + %W[/projects/5.xml /projects/2.json?include=#{includes}], headers)
+      project.update_columns(:status => 9)
+      assert_authenticated_denial(%w[/projects/5.json], headers, 403)
+      token.destroy!
+      assert_authenticated_parity(%w[/projects.json /projects/1.xml], headers)
+      assert_authenticated_denial(%w[/projects/2.json], headers, 401)
+      with_settings(:login_required => '1') do
+        assert_authenticated_denial(%w[/projects.json /projects/1.xml], headers, 401)
+      end
+    end
+  ensure
+    project.update_columns(saved) if saved
+    override&.destroy!
+    group&.destroy!
+    user&.destroy!
+    field.roles.delete(role) if field && role
+    field.update_column(:visible, visible) if field
+    role&.destroy!
+  end
+
+  test 'authenticated project reads match OAuth visibility and module scopes' do
+    user = User.generate!
+    member = User.add_to_project(user, Project.find(2))
+    includes = 'trackers,issue_categories,time_entry_activities,enabled_modules,issue_custom_fields'
+    Rails.logger.silence do
+      application = Doorkeeper::Application.create!(
+        :name => 'Project Test', :redirect_uri => 'http://localhost/callback',
+        :scopes => 'view_project view_issues view_time_entries admin'
+      )
+      begin
+        ['view_issues', 'view_project', 'view_project view_issues view_time_entries', 'admin'].each do |scope|
+          user.update_column(:admin, true) if scope == 'admin'
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => user.id, :scopes => scope, :expires_in => 7200
+          )
+          headers = {'Authorization' => "Bearer #{token.plaintext_token}"}
+          assert_authenticated_parity(%W[/projects.json?include=#{includes} /projects.xml?offset=1&limit=2], headers)
+          details = %W[/projects/1.xml?include=#{includes} /projects/onlinestore.json?include=#{includes}]
+          if scope == 'view_issues'
+            assert_authenticated_denial(details, headers, 403)
+          else
+            assert_authenticated_parity(details, headers)
+          end
+          token.revoke
+          assert_authenticated_denial(%w[/projects.xml /projects/2.json], headers, 401)
+        end
+      ensure
+        Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+        application.destroy!
+      end
+    end
+  ensure
+    member&.destroy!
+    user&.destroy!
+  end
+
   test 'native projects match Rails tree order, pagination, identifiers and includes' do
     paths = %w[
       /projects.json /projects.xml /projects/1.json /projects/ecookbook.xml
@@ -1228,7 +1322,11 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     paths = %W[/my/account.json /my/account.xml /users/current.json /users/#{user.id}.xml
                /users/current.xml?include=memberships,groups,auth_source
                /users/#{user.id}.json?include=memberships,groups,auth_source]
-    paths.zip(native_responses(paths, :account_headers => headers)).each do |path, result|
+    assert_authenticated_parity(paths, headers)
+  end
+
+  def assert_authenticated_parity(paths, headers)
+    paths.zip(native_responses(paths, :auth_headers => headers)).each do |path, result|
       get path, :headers => headers
       assert_equal 200, response.status, path
       assert_equal 200, result['status'], path
@@ -1241,8 +1339,11 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
   end
 
   def assert_account_denied(headers, expected)
-    paths = %w[/my/account.json /users/current.xml]
-    paths.zip(native_responses(paths, :account_headers => headers)).each do |path, result|
+    assert_authenticated_denial(%w[/my/account.json /users/current.xml], headers, expected)
+  end
+
+  def assert_authenticated_denial(paths, headers, expected)
+    paths.zip(native_responses(paths, :auth_headers => headers)).each do |path, result|
       get path, :headers => headers
       assert_equal expected, response.status, path
       assert_equal expected, result['status'], path
@@ -1250,7 +1351,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
-  def native_responses(paths, language = nil, account_headers: nil)
+  def native_responses(paths, language = nil, auth_headers: nil)
     database = Rails.root.join(ActiveRecord::Base.connection_db_config.database)
     script = <<~PYTHON
       import asyncio, hashlib, json, sqlite3, sys, tempfile
@@ -1261,9 +1362,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       from python_core import PythonCore
 
       async def run(directory):
-          account = json.load(sys.stdin)
+          credentials = json.load(sys.stdin)
           database = Path(sys.argv[2])
-          if account and "X-Redmine-API-Key" in account:
+          if credentials and "X-Redmine-API-Key" in credentials:
               # Token use writes must not change the shared Rails fixture database.
               snapshot = Path(directory).resolve() / "account.sqlite3"
               with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as source:
@@ -1271,13 +1372,14 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       source.backup(target)
                       target.execute("PRAGMA journal_mode=DELETE")
               database = snapshot
+          mode = "oauth+api-key" if credentials else "off"
           app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3],
                            files=Path(sys.argv[5]), avatar_server=sys.argv[6],
-                           account_mode="oauth+api-key" if account else "off")
+                           account_mode=mode, project_mode=mode)
           output = []
           headers = [(b"host", b"www.example.com")]
-          if account:
-              headers.extend((k.lower().encode(), v.encode()) for k, v in account.items())
+          if credentials:
+              headers.extend((k.lower().encode(), v.encode()) for k, v in credentials.items())
           if sys.argv[4]:
               headers.append((b"accept-language", sys.argv[4].encode()))
           for target in sys.argv[7:]:
@@ -1289,10 +1391,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   messages.append(event)
               await app({"type": "http", "path": unquote(path), "raw_path": path.encode(),
                          "query_string": query.encode(),
-                         "scheme": "https" if account else "http", "method": "GET", "headers": headers}, receive, send)
+                         "scheme": "https" if credentials else "http", "method": "GET", "headers": headers}, receive, send)
               start, response = messages
               result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
-              if account:
+              if credentials:
                   result["digest"] = hashlib.sha256(response["body"]).hexdigest()
               else:
                   result["body"] = response["body"].decode()
@@ -1309,7 +1411,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     output, error, status = Open3.capture3(
       'python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s, database.to_s,
       thumbnails, language.to_s, File.expand_path(Attachment.storage_path),
-      Redmine::Configuration['avatar_server_url'], *paths, :stdin_data => JSON.generate(account_headers)
+      Redmine::Configuration['avatar_server_url'], *paths, :stdin_data => JSON.generate(auth_headers)
     )
     assert status.success?, error.lines.last
     JSON.parse(output)

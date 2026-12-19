@@ -15,7 +15,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired, read_catalog
-from python_core_account import ACCOUNT_MODES, ACCOUNT_PATH, InvalidCredential, read_account
+from python_core_account import ACCOUNT_PATH, read_account
+from python_core_auth import AUTH_MODES, InvalidCredential
 from python_core_attachment_detail import ATTACHMENT_PATH, read_attachment
 from python_core_documents import DOCUMENT_PATH, read_documents
 from python_core_projects import (
@@ -49,7 +50,8 @@ class PythonCore:
 
     def __init__(self, database: Path, public_host: str, *, thumbnails: str = "none",
                  public_scheme: str | None = None, files: Path | None = None,
-                 avatar_server: str = DEFAULT_AVATAR_SERVER, account_mode: str = "off"):
+                 avatar_server: str = DEFAULT_AVATAR_SERVER, account_mode: str = "off",
+                 project_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -61,9 +63,10 @@ class PythonCore:
         if public_scheme not in (None, "http", "https"):
             raise ValueError("Invalid public scheme")
         self.public_scheme = public_scheme
-        if account_mode not in ACCOUNT_MODES:
-            raise ValueError("Invalid account mode")
+        if account_mode not in AUTH_MODES or project_mode not in AUTH_MODES:
+            raise ValueError("Invalid authentication mode")
         self.account_mode = account_mode
+        self.project_mode = project_mode
         if thumbnails not in ("none", "images", "images_and_pdf"):
             raise ValueError("Invalid attachment thumbnail mode")
         self.thumbnails = thumbnails
@@ -165,10 +168,15 @@ class PythonCore:
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
             if credentials:
+                mode = "off"
+                if project:
+                    mode = self.project_mode
+                elif account or user and user["id"]:
+                    mode = self.account_mode
                 supported = {b"authorization"}
-                if self.account_mode == "oauth+api-key":
+                if mode == "oauth+api-key":
                     supported.add(b"x-redmine-api-key")
-                if (self.account_mode == "off" or not (account or user and user["id"])
+                if (mode == "off"
                         or (self.public_scheme or scope.get("scheme")) != "https"
                         or len(credentials) != 1 or credentials[0][0] not in supported):
                     return await respond(403)
@@ -179,17 +187,19 @@ class PythonCore:
                     raw_query = scope.get("query_string", b"")
                     nometa = any(k == b"x-redmine-nometa" for k, _ in headers)
                     language = b",".join(v for k, v in headers if k == b"accept-language")
-                    if credentials or account:
+                    if project:
+                        query = ProjectQuery.parse(project, raw_query, nometa)
+                        extension = query.format_name
+                        body = await asyncio.to_thread(
+                            read_projects, self.database, query, credentials[0] if credentials else None,
+                        )
+                    elif credentials or account:
                         route = account or user
                         extension = route["format"]
                         body = await asyncio.to_thread(
                             read_account, self.database, route, raw_query, self.avatar_server,
                             credentials[0] if credentials else None,
                         )
-                    elif project:
-                        query = ProjectQuery.parse(project, raw_query, nometa)
-                        extension = query.format_name
-                        body = await asyncio.to_thread(read_projects, self.database, query)
                     elif queries:
                         extension = queries[1]
                         body = await asyncio.to_thread(read_queries, self.database, extension, raw_query, nometa)
@@ -272,4 +282,5 @@ def create_app() -> PythonCore:
         thumbnails=os.environ.get("REDMINE_PYTHON_CORE_THUMBNAILS", "none"),
         avatar_server=os.environ.get("REDMINE_PYTHON_CORE_AVATAR_SERVER", DEFAULT_AVATAR_SERVER),
         account_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_MODE", "off"),
+        project_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_MODE", "off"),
     )

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Anonymous project index and detail for the standalone SQLite application."""
+"""Public and authenticated project reads for the standalone SQLite application."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from python_catalog import (
     PROJECT_ASSOCIATIONS, MAX_ROWS, MAX_VALUES, LoginRequired, _boolean, _identity,
     custom_field, document, public_snapshot,
 )
+from python_core_auth import Caller, UnknownApiKey, authenticated_snapshot
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
@@ -24,13 +25,13 @@ SORT_COLUMNS = {
     "homepage": "homepage", "identifier": "identifier", "is_public": "is_public",
     "created_on": "created_on", "updated_on": "updated_on",
 }
-INDEX_PARAMETERS = {"page", "offset", "limit", "sort", "nometa", "status", "include"}
+INDEX_PARAMETERS = {"page", "offset", "limit", "sort", "nometa", "status", "include", "id", "is_public"}
 SELECT = """
     SELECT p.id, p.name, p.identifier, p.description, p.homepage, p.status, p.is_public,
            p.inherit_members, p.created_on, p.updated_on, p.default_version_id,
            p.default_assigned_to_id, parent.id AS parent_id, parent.name AS parent_name
     FROM projects p LEFT JOIN projects parent ON parent.id = p.parent_id
-        AND parent.is_public = 1 AND parent.status IN (1, 5)
+        AND parent.status IN (1, 5) AND {parent_visible}
 """
 
 
@@ -103,6 +104,7 @@ class ProjectQuery:
     nometa: bool
     statuses: tuple[int, ...]
     order: str
+    filters: tuple[tuple[str, str, tuple[int, ...]], ...]
 
     @classmethod
     def parse(cls, route: re.Match[str], query: bytes, nometa: bool) -> ProjectQuery:
@@ -117,17 +119,42 @@ class ProjectQuery:
             raise InvalidProjectQuery
         values = status.lstrip("!=").split("|")
         statuses = tuple(code for code in (1, 5) if (str(code) in values) != status.startswith("!"))
+        filters = []
+        for name, pattern in (("id", r"[1-9][0-9]{0,18}"), ("is_public", "[01]")):
+            if name in params:
+                raw = params[name]
+                values = raw[1:] if raw.startswith(("!", "=")) else raw
+                parts = values.split("|")
+                if len(parts) > MAX_ROWS or any(not re.fullmatch(pattern, v) or int(v) > 2**63 - 1 for v in parts):
+                    raise InvalidProjectQuery
+                filters.append((name, "NOT IN" if raw.startswith("!") else "IN", tuple(map(int, parts))))
         offset, limit = pagination(params)
         return cls(key, fmt, includes, offset, limit, nometa or bool(params.get("nometa", "").strip()),
-                   statuses, _order(params.get("sort", "")))
+                   statuses, _order(params.get("sort", "")), tuple(filters))
 
 
-def project_row(db: sqlite3.Connection, key: str) -> sqlite3.Row:
+def _visibility(alias: str, caller: Caller | None) -> tuple[str, tuple[int, ...]]:
+    if caller is None:
+        return f"{alias}.is_public=1", ()
+    if caller.admin:
+        return "1", ()
+    if not caller.permits_scope("view_project"):
+        return "0", ()
+    # Redmine materializes group and inherited grants on the user's membership.
+    return f"""({alias}.is_public=1 OR EXISTS (
+        SELECT 1 FROM members m JOIN member_roles mr ON mr.member_id=m.id
+        JOIN roles r ON r.id=mr.role_id AND r.builtin=0
+        WHERE m.project_id={alias}.id AND m.user_id=?))""", (caller.user["id"],)
+
+
+def project_row(db: sqlite3.Connection, key: str, caller: Caller | None = None) -> sqlite3.Row:
     numeric = key.isdigit()
     if numeric and int(key) > 2**63 - 1:
         raise ProjectNotFound
     column = "p.id" if numeric else "p.identifier"
-    matches = db.execute(SELECT + f" WHERE {column} = ? LIMIT 2", (key,)).fetchall()
+    parent, args = _visibility("parent", caller)
+    matches = db.execute(SELECT.format(parent_visible=parent) + f" WHERE {column} = ? LIMIT 2",
+                         (*args, key)).fetchall()
     if not matches:
         raise ProjectNotFound
     if len(matches) != 1:
@@ -142,21 +169,32 @@ def require_public(row: sqlite3.Row) -> None:
         raise LoginRequired
 
 
-def _select(db: sqlite3.Connection, query: ProjectQuery) -> tuple[list[sqlite3.Row], dict]:
+def _select(db: sqlite3.Connection, query: ProjectQuery, caller: Caller | None) -> tuple[list[sqlite3.Row], dict]:
+    visible, grants = _visibility("p", caller)
     if query.key is not None:
-        row = project_row(db, query.key)
-        require_public(row)
+        row = project_row(db, query.key, caller)
+        if caller is None:
+            require_public(row)
+        elif row["status"] not in (1, 5) or not db.execute(
+            f"SELECT 1 FROM projects p WHERE p.id=? AND {visible}", (row["id"], *grants),
+        ).fetchone():
+            raise ProjectUnavailable
         return [row], {}
 
-    args = query.statuses
-    marks = ",".join("?" for _ in args) or "NULL"
-    where = f" WHERE p.is_public = 1 AND p.status IN ({marks})"
+    args = grants + query.statuses
+    marks = ",".join("?" for _ in query.statuses) or "NULL"
+    where = f" WHERE {visible} AND p.status IN ({marks})"
+    for name, operator, values in query.filters:
+        marks = ",".join("?" for _ in values)
+        where += f" AND p.{name} {operator} ({marks})"
+        args += values
     metadata = {}
     if not query.nometa:
         total = db.execute("SELECT count(*) FROM projects p" + where, args).fetchone()[0]
         metadata = {"total_count": total, "offset": query.offset, "limit": query.limit}
-    rows = db.execute(SELECT + where + " ORDER BY " + query.order + " LIMIT ? OFFSET ?",
-                      (*args, query.limit, query.offset)).fetchall()
+    parent, parent_args = _visibility("parent", caller)
+    rows = db.execute(SELECT.format(parent_visible=parent) + where + " ORDER BY " + query.order + " LIMIT ? OFFSET ?",
+                      (*parent_args, *args, query.limit, query.offset)).fetchall()
     return rows, metadata
 
 
@@ -224,14 +262,15 @@ AND (owner.id = target.id OR v.sharing = 'system'
 """
 
 
-def _defaults(db: sqlite3.Connection, row: sqlite3.Row, item: dict) -> None:
+def _defaults(db: sqlite3.Connection, row: sqlite3.Row, item: dict, caller: Caller | None) -> None:
     if row["default_version_id"] is not None:
         # Apply Project#shared_versions within the visible project tree.
+        visible, args = _visibility("owner", caller)
         version = db.execute(
             "SELECT v.id, v.name FROM versions v JOIN projects owner ON owner.id = v.project_id "
             "JOIN projects target ON target.id = ? "
-            "WHERE v.id = ? AND owner.is_public = 1 AND owner.status IN (1, 5) "
-            + VERSION_SHARING, (row["id"], _id(row["default_version_id"])),
+            f"WHERE v.id = ? AND {visible} AND owner.status IN (1, 5) "
+            + VERSION_SHARING, (row["id"], _id(row["default_version_id"]), *args),
         ).fetchone()
         if version is None:
             raise ValueError("Unsupported default version")
@@ -244,31 +283,41 @@ def _defaults(db: sqlite3.Connection, row: sqlite3.Row, item: dict) -> None:
 
 
 def anonymous_roles(db: sqlite3.Connection, ids: list[int]) -> dict[int, list[sqlite3.Row]]:
-    """Resolve the anonymous built-in role or each project's group override."""
-    builtin = db.execute("SELECT id, builtin, permissions, settings FROM roles WHERE builtin = 2 LIMIT 2").fetchall()
-    groups = db.execute("SELECT id FROM users WHERE type = 'GroupAnonymous' LIMIT 2").fetchall()
+    return _project_roles(db, ids, None)
+
+
+def _project_roles(db: sqlite3.Connection, ids: list[int], caller: Caller | None) -> dict[int, list[sqlite3.Row]]:
+    """Prefer personal memberships over public group overrides and built-in defaults."""
+    if caller and caller.admin:
+        return {pid: [] for pid in ids}
+    code, group = (1, "GroupNonMember") if caller else (2, "GroupAnonymous")
+    builtin = db.execute("SELECT id, builtin, permissions, settings FROM roles WHERE builtin=? LIMIT 2", (code,)).fetchall()
+    groups = db.execute("SELECT id FROM users WHERE type=? LIMIT 2", (group,)).fetchall()
     if len(builtin) != 1 or len(groups) != 1:
-        raise ValueError("Ambiguous anonymous role or group")
+        raise ValueError("Ambiguous built-in role or group")
+    group_id = _id(groups[0]["id"])
+    uid = caller.user["id"] if caller else group_id
     marks = ",".join("?" for _ in ids)
     rows = db.execute(
-        "SELECT m.project_id, m.id AS membership, r.id, r.builtin, r.permissions, r.settings "
+        "SELECT m.user_id, m.project_id, m.id AS membership, r.id, r.builtin, r.permissions, r.settings "
         "FROM members m LEFT JOIN member_roles mr ON mr.member_id = m.id "
         "LEFT JOIN roles r ON r.id = mr.role_id "
-        f"WHERE m.user_id = ? AND m.project_id IN ({marks}) LIMIT ?",
-        (_id(groups[0]["id"]), *ids, MAX_VALUES + 1),
+        f"WHERE m.user_id IN (?,?) AND m.project_id IN ({marks}) LIMIT ?",
+        (uid, group_id, *ids, MAX_VALUES + 1),
     )
     overrides = defaultdict(list)
     memberships = {}
     for index, row in enumerate(rows):
-        pid = row["project_id"]
+        key = row["project_id"], row["user_id"]
         if (index >= MAX_VALUES or row["id"] is None or
-                memberships.setdefault(pid, row["membership"]) != row["membership"]):
-            raise ValueError("Unsupported anonymous group membership")
-        overrides[pid].append(row)
-    return {pid: overrides.get(pid, builtin) for pid in ids}
+                memberships.setdefault(key, row["membership"]) != row["membership"]):
+            raise ValueError("Unsupported project membership")
+        overrides[key].append(row)
+    return {pid: overrides.get((pid, uid)) or overrides.get((pid, group_id)) or builtin for pid in ids}
 
 
-def add_custom_fields(db: sqlite3.Connection, model: str, items: dict, roles_by_item: dict) -> None:
+def add_custom_fields(db: sqlite3.Connection, model: str, items: dict, roles_by_item: dict,
+                      *, admin: bool = False) -> None:
     """Apply field grants in the owning project of each record."""
     if not items:
         return
@@ -307,7 +356,7 @@ def add_custom_fields(db: sqlite3.Connection, model: str, items: dict, roles_by_
         visible[item_id] = {
             field["id"]: field for field in fields
             if (model != "Issue" or (item_id, field["id"]) in applicable)
-            and (_boolean(field["visible"]) or role_ids & field_roles[field["id"]])
+            and (admin or _boolean(field["visible"]) or role_ids & field_roles[field["id"]])
         }
     values = defaultdict(list)
     # User custom fields are stored against the Principal base class.
@@ -355,6 +404,38 @@ RELATED = {
 }
 
 
+def tracker_ids(raw: str | None) -> set[int] | None:
+    """Accept the two tracker maps emitted by Role#set_permission_trackers."""
+    if raw in (None, "", "--- {}\n"):
+        return None
+    if not isinstance(raw, str) or not raw.startswith("---\n") or len(raw) > 16384:
+        raise ValueError("Unsupported role settings")
+    flags = {}
+    trackers = {}
+    section = current = None
+    seen = set()
+    for line in raw.splitlines()[1:]:
+        if line in ("permissions_all_trackers:", "permissions_tracker_ids:") and line not in seen:
+            seen.add(line)
+            section, current = line, None
+            continue
+        flag = re.fullmatch(r"  ([a-z_]+): '([01])'", line)
+        field = re.fullmatch(r"  ([a-z_]+):( \[\])?", line)
+        value = re.fullmatch(r"  - ('?)([1-9][0-9]{0,18})\1", line)
+        if section == "permissions_all_trackers:" and flag and flag[1] not in flags:
+            flags[flag[1]] = flag[2]
+        elif section == "permissions_tracker_ids:" and field and field[1] not in trackers:
+            trackers[field[1]] = set()
+            current = None if field[2] else field[1]
+        elif current and value:
+            trackers[current].add(_id(int(value[2])))
+        else:
+            raise ValueError("Unsupported tracker settings")
+    if flags.keys() != trackers.keys() or not flags:
+        raise ValueError("Incomplete tracker settings")
+    return trackers["view_issues"] if flags.get("view_issues") == "0" else None
+
+
 def permissions_for(roles: list[sqlite3.Row], *, check_trackers: bool = False) -> set[str]:
     # Redmine's Role::PermissionsAttributeCoder extracts Ruby symbol names.
     permissions = set()
@@ -370,7 +451,19 @@ def permissions_for(roles: list[sqlite3.Row], *, check_trackers: bool = False) -
     return permissions
 
 
-def _includes(db: sqlite3.Connection, items: dict, roles: dict, requested: frozenset[str]) -> None:
+def _visible_trackers(roles: list[sqlite3.Row]) -> set[int] | None:
+    allowed = set()
+    for role in roles:
+        if "view_issues" in permissions_for([role]):
+            ids = tracker_ids(role["settings"])
+            if ids is None:
+                return None
+            allowed.update(ids)
+    return allowed
+
+
+def _includes(db: sqlite3.Connection, items: dict, roles: dict, requested: frozenset[str],
+              caller: Caller | None) -> None:
     if not requested:
         return
     modules = defaultdict(list)
@@ -384,11 +477,15 @@ def _includes(db: sqlite3.Connection, items: dict, roles: dict, requested: froze
         modules[row["project_id"]].append(_identity(row))
 
     allowed = defaultdict(list)
+    trackers = {}
     for pid, item in items.items():
         enabled = {entry["name"] for entry in modules[pid]}
-        permissions = permissions_for(
-            roles[pid], check_trackers="trackers" in requested and "issue_tracking" in enabled,
-        )
+        if caller and caller.admin:
+            permissions = {"view_issues", "view_time_entries"}
+        else:
+            permissions = permissions_for(roles[pid])
+            if caller and caller.scopes is not None:
+                permissions.intersection_update(caller.scopes)
         for name in PROJECT_ASSOCIATIONS:
             if name not in requested:
                 continue
@@ -400,6 +497,8 @@ def _includes(db: sqlite3.Connection, items: dict, roles: dict, requested: froze
                     continue
             elif "issue_tracking" not in enabled or "view_issues" not in permissions:
                 continue
+            if name == "trackers" and not (caller and caller.admin):
+                trackers[pid] = _visible_trackers(roles[pid])
             item[name] = []
             allowed[name].append(pid)
 
@@ -410,13 +509,15 @@ def _includes(db: sqlite3.Connection, items: dict, roles: dict, requested: froze
         )):
             if index >= MAX_VALUES:
                 raise ValueError("Too many related records")
+            if name == "trackers" and trackers.get(pid) is not None and identifier not in trackers[pid]:
+                continue
             items[pid][name].append({"id": _id(identifier), "name": _text(label, required=True)})
 
 
-def _projects(db: sqlite3.Connection, query: ProjectQuery) -> tuple[list[dict], dict]:
-    rows, metadata = _select(db, query)
+def _projects(db: sqlite3.Connection, query: ProjectQuery, caller: Caller | None = None) -> bytes:
+    rows, metadata = _select(db, query, caller)
     if not rows:
-        return [], metadata
+        return document("projects", [], query.format_name, **metadata)
     items = {}
     for row in rows:
         item = _identity(row)
@@ -431,21 +532,32 @@ def _projects(db: sqlite3.Connection, query: ProjectQuery) -> tuple[list[dict], 
         item["is_public"] = _boolean(row["is_public"])
         item["inherit_members"] = _boolean(row["inherit_members"])
         if query.key is not None:
-            _defaults(db, row, item)
+            _defaults(db, row, item, caller)
         items[item["id"]] = item
-    roles = anonymous_roles(db, list(items))
-    add_custom_fields(db, "Project", items, roles)
-    _includes(db, items, roles, query.include)
+    roles = _project_roles(db, list(items), caller)
+    add_custom_fields(db, "Project", items, roles, admin=caller is not None and caller.admin)
+    _includes(db, items, roles, query.include, caller)
     for row in rows:
         item = items[row["id"]]
         item["created_on"] = timestamp(row["created_on"])
         item["updated_on"] = timestamp(row["updated_on"])
-    return list(items.values()), metadata
-
-
-def read_projects(path: Path, query: ProjectQuery) -> bytes:
-    with public_snapshot(path) as db:
-        items, metadata = _projects(db, query)
     if query.key is not None:
-        return document("project", items[0], query.format_name)
-    return document("projects", items, query.format_name, **metadata)
+        return document("project", items[rows[0]["id"]], query.format_name)
+    return document("projects", list(items.values()), query.format_name, **metadata)
+
+
+def read_projects(path: Path, query: ProjectQuery, credential: tuple[bytes, bytes] | None = None) -> bytes:
+    if credential is not None:
+        try:
+            with authenticated_snapshot(path, credential) as (db, caller):
+                try:
+                    return _projects(db, query, caller)
+                except (ProjectUnavailable, ProjectNotFound) as error:
+                    # Rails records a valid key use even when the project returns 403 or 404.
+                    denial = error
+            raise denial
+        except UnknownApiKey:
+            # Recheck anonymous access in a fresh read-only transaction after closing the writer.
+            pass
+    with public_snapshot(path) as db:
+        return _projects(db, query)
