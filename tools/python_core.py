@@ -19,6 +19,7 @@ from python_core_projects import (
 from python_core_resources import RESOURCE_PATH, read_resource
 from python_core_issues import ISSUE_PATH, read_issues, read_queries
 from python_core_queries import QUERY_PATH
+from python_core_time_entries import TIME_PATH, read_time_entries
 
 CATALOG = {
     ("/enumerations/" if root in ENUMERATIONS else "/") + root + "." + extension: (root, extension)
@@ -88,7 +89,8 @@ class PythonCore:
         resource = RESOURCE_PATH.fullmatch(path)
         issue = ISSUE_PATH.fullmatch(path)
         queries = QUERY_PATH.fullmatch(path)
-        dynamic = project or resource or issue or queries
+        time_entry = TIME_PATH.fullmatch(path)
+        dynamic = project or resource or issue or queries or time_entry
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
                 or scope.get("raw_path", path.encode()) != path.encode()):
             return await respond(404)
@@ -134,6 +136,7 @@ class PythonCore:
                 async with self.readers:
                     raw_query = scope.get("query_string", b"")
                     nometa = any(k == b"x-redmine-nometa" for k, _ in headers)
+                    language = b",".join(v for k, v in headers if k == b"accept-language")
                     if project:
                         query = ProjectQuery.parse(project, raw_query, nometa)
                         extension = query.format_name
@@ -141,13 +144,17 @@ class PythonCore:
                     elif queries:
                         extension = queries[1]
                         body = await asyncio.to_thread(read_queries, self.database, extension, raw_query, nometa)
+                    elif time_entry:
+                        extension = time_entry["format"]
+                        body = await asyncio.to_thread(
+                            read_time_entries, self.database, time_entry, raw_query, nometa, language,
+                        )
                     elif issue:
                         extension = issue["format"]
                         scheme = self.public_scheme or scope.get("scheme", "http")
                         if scheme not in ("http", "https"):
                             return await respond(400)
                         origin = f"{scheme}://{self.host.decode('ascii')}"
-                        language = b",".join(v for k, v in headers if k == b"accept-language")
                         body = await asyncio.to_thread(
                             read_issues, self.database, issue, raw_query, nometa, origin, self.thumbnails, language,
                         )
@@ -174,7 +181,7 @@ class PythonCore:
         digest = hashlib.sha256(body).hexdigest()[:32].encode("ascii")
         tag = b'"' + digest + b'"'
         cache_headers = ((b"cache-control", CACHE), (b"etag", b"W/" + tag))
-        if issue:
+        if issue or time_entry:
             cache_headers += ((b"vary", b"Accept-Language"),)
         if any(
             validator.strip() in (b"*", tag, b"W/" + tag)

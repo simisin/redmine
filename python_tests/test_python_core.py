@@ -154,6 +154,26 @@ UPDATE issue_statuses SET default_done_ratio=100 WHERE id=1;
 """
 
 
+TIME_ENTRIES = """
+DROP TABLE time_entries;
+CREATE TABLE time_entries(id INTEGER PRIMARY KEY,project_id INTEGER,issue_id INTEGER,
+    user_id INTEGER,author_id INTEGER,activity_id INTEGER,hours REAL,comments TEXT,spent_on TEXT,
+    created_on TEXT DEFAULT '2025-01-01 10:20:30',updated_on TEXT DEFAULT '2025-01-03 10:20:30');
+INSERT INTO enabled_modules VALUES(5,6,'time_tracking'),(6,2,'time_tracking'),
+    (7,4,'time_tracking'),(8,5,'time_tracking');
+INSERT INTO time_entries(id,project_id,issue_id,user_id,author_id,activity_id,hours,comments,spent_on) VALUES
+    (1,1,1,21,21,2,1.125,'Test & verify','2025-01-02'),
+    (2,1,2,6,21,1,0.25,'Follow up','2025-01-02'),
+    (3,6,4,21,6,3,1.5,'Nested','2025-01-03'),
+    (4,4,NULL,21,21,3,4.25,'Closed','2025-01-01'),
+    (5,2,3,21,21,1,8,'Private','2025-01-04'),
+    (6,5,NULL,21,21,1,8,'Archived','2025-01-04');
+INSERT INTO custom_fields VALUES(30,1,'TimeEntryCustomField','Work code',0,0,0);
+INSERT INTO custom_fields_roles VALUES(30,8);
+INSERT INTO custom_values VALUES(9,'TimeEntry',1,30,'Task & test');
+"""
+
+
 SAVED_FIELDS = """
 ALTER TABLE custom_fields ADD COLUMN field_format TEXT;
 ALTER TABLE custom_fields ADD COLUMN is_filter INTEGER;
@@ -217,6 +237,91 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             transport=httpx.ASGITransport(app=self.app), base_url="https://redmine.example"
         )
         self.addAsyncCleanup(self.client.aclose)
+
+    async def test_time_entry_scope_order_and_filters(self):
+        self.db.executescript(TIME_ENTRIES)
+        for path, ids in [
+            ("/time_entries.json", [3, 1, 2, 4]), ("/time_entries.json?sort=hours:desc", [4, 3, 1, 2]),
+            ("/projects/cookbook/time_entries.json", [3, 1, 2]), ("/time_entries.json?project_id=1&subproject_id=!*", [1, 2]),
+            ("/time_entries.json?activity_id=1", [1, 2]), ("/time_entries.json?activity_id=!1", [3, 4]),
+            ("/time_entries.json?issue_id=!*", [4]), ("/time_entries.json?issue_id=~1", [1]),
+            ("/time_entries.json?user_id=6", [2]), ("/time_entries.json?author_id=!21", [3]),
+            ("/time_entries.json?hours=1:30", [3]), ("/time_entries.json?comments=~verify", [1]),
+            ("/time_entries.json?spent_on=2025-01-02", [1, 2]),
+        ]:
+            response = await self.client.get(path)
+            self.assertEqual(200, response.status_code, path)
+            self.assertEqual(ids, [e["id"] for e in response.json()["time_entries"]], path)
+            self.assertEqual(len(ids), response.json()["total_count"], path)
+        page = (await self.client.get("/time_entries.json?limit=1&page=2")).json()
+        self.assertEqual((4, 1, 1), (page["total_count"], page["offset"], page["limit"]))
+        self.assertEqual(1, page["time_entries"][0]["id"])
+        xml = await self.client.get("/time_entries.xml?nometa=1")
+        self.assertNotIn("total_count", ElementTree.fromstring(xml.content).attrib)
+        self.assertIn("Test &amp; verify", xml.text)
+
+    async def test_time_entry_access_is_rechecked_for_conditional_requests(self):
+        self.db.executescript(TIME_ENTRIES)
+        path = "/time_entries/1.json"
+        response = await self.client.get(path)
+        item = response.json()["time_entry"]
+        self.assertEqual(1.13, item["hours"])
+        self.assertEqual("Project override", item["activity"]["name"])
+        self.assertNotIn("custom_fields", item)
+        self.assertEqual(response.headers, (await self.client.head(path)).headers)
+        cached = {"If-None-Match": response.headers["etag"]}
+        self.assertEqual(304, (await self.client.get(path, headers=cached)).status_code)
+        localized = await self.client.get("/time_entries/2.json", headers={"Accept-Language": "ja"})
+        self.assertEqual("Accept-Language", localized.headers["vary"])
+        self.assertEqual({"id": 2}, localized.json()["time_entry"]["issue"])
+        self.assertEqual("匿名ユーザー", localized.json()["time_entry"]["user"]["name"])
+        self.db.executescript("""
+            INSERT INTO members VALUES(1,13,1);
+            INSERT INTO member_roles VALUES(1,8);
+            UPDATE roles SET permissions='---\n- :view_time_entries\n' WHERE id=8;
+        """)
+        changed = await self.client.get(path, headers=cached)
+        self.assertEqual("Task & test", changed.json()["time_entry"]["custom_fields"][0]["value"])
+        with self.db:
+            self.db.execute("UPDATE roles SET time_entries_visibility='own' WHERE id=8")
+        self.assertEqual(401, (await self.client.get(path, headers=cached)).status_code)
+        page = (await self.client.get("/projects/1/time_entries.json?subproject_id=!*")).json()
+        self.assertEqual(0, page["total_count"])
+        with self.db:
+            self.db.execute("DELETE FROM enabled_modules WHERE name='time_tracking' AND project_id=1")
+        self.assertEqual(403, (await self.client.get("/projects/1/time_entries.xml")).status_code)
+
+    async def test_time_permissions_are_independent_of_tracker_rules_and_do_not_combine_roles(self):
+        self.db.executescript(TIME_ENTRIES + """
+            UPDATE roles SET settings='unsupported tracker format' WHERE id=5;
+            INSERT INTO enabled_modules VALUES(9,6,'issue_tracking');
+            INSERT INTO members VALUES(1,13,1);
+            INSERT INTO member_roles VALUES(1,8),(1,9);
+            UPDATE roles SET permissions='---\n- :view_time_entries\n',time_entries_visibility='own' WHERE id=8;
+            INSERT INTO roles VALUES(9,0,'---\n- :view_issues\n',NULL,'all');
+        """)
+        self.assertEqual(200, (await self.client.get("/time_entries/3.json")).status_code)
+        self.assertEqual(401, (await self.client.get("/time_entries/1.json")).status_code)
+        self.assertEqual(401, (await self.client.get("/time_entries/2.json")).status_code)
+        self.assertEqual(503, (await self.client.get("/issues.json")).status_code)
+        page = (await self.client.get("/time_entries.json")).json()
+        self.assertEqual([3, 4], [item["id"] for item in page["time_entries"]])
+
+    async def test_time_entry_errors_do_not_return_partial_results(self):
+        self.db.executescript(TIME_ENTRIES)
+        for path, status in [
+            ("/time_entries/5.xml", 401), ("/time_entries/6.json", 401), ("/time_entries/999.json", 404),
+            ("/time_entries/1.xml?limit=1", 400), ("/time_entries.xml?query_id=6", 400),
+            ("/time_entries.json?hours=NaN", 400), ("/time_entries.json?sort=missing", 400),
+            ("/time_entries.json?issue_id=1|2", 400), ("/time_entries.json?activity_id=*", 400),
+            ("/projects/1/time_entries.json?project_id=2", 400), ("/time_entries.xml?subproject_id=*", 400),
+        ]:
+            result = await self.client.get(path)
+            self.assertEqual(status, result.status_code, path)
+            self.assertEqual(b"", result.content)
+        with self.db:
+            self.db.execute("UPDATE time_entries SET spent_on='invalid' WHERE id=1")
+        self.assertEqual(503, (await self.client.get("/time_entries.xml")).status_code)
 
     async def test_every_catalog_is_read_only_and_supports_head_and_revalidation(self):
         before = self.path.read_bytes()
