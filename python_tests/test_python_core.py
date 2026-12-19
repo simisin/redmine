@@ -917,10 +917,12 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         return {"Authorization": "Bearer " + bearer}, {"X-Redmine-API-Key": key}
 
     def _account_client(self, mode="oauth+api-key", scheme="https", *, project_mode="off", issue_mode="off",
-                        time_entry_mode="off", query_mode="off", membership_mode="off", role_mode="off", group_mode="off"):
+                        time_entry_mode="off", query_mode="off", membership_mode="off", role_mode="off", group_mode="off",
+                        relation_mode="off", category_mode="off", version_mode="off"):
         app = PythonCore(self.path, "redmine.example", account_mode=mode, project_mode=project_mode,
                          issue_mode=issue_mode, time_entry_mode=time_entry_mode, query_mode=query_mode,
-                         membership_mode=membership_mode, role_mode=role_mode, group_mode=group_mode)
+                         membership_mode=membership_mode, role_mode=role_mode, group_mode=group_mode,
+                         relation_mode=relation_mode, category_mode=category_mode, version_mode=version_mode)
         return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=f"{scheme}://redmine.example")
 
     async def test_authenticated_memberships_recheck_scope_inherited_access_and_locale(self):
@@ -1076,6 +1078,84 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             INSERT INTO user_preferences VALUES(21,1,'---\n:comments_sorting: desc\n');
         """)
         return oauth, key
+
+    async def test_authenticated_relation_endpoints_and_management_scope(self):
+        oauth, key = self._issue_credentials()
+        path = "/issues/1/relations.json"
+        async with self._account_client("off", relation_mode="oauth+api-key") as client:
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            self.assertIsNotNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            self.assertEqual(200, (await client.get("/relations/2.xml", headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get("/relations/1.xml", headers=oauth)).status_code)
+            self.db.executescript("UPDATE roles SET permissions=permissions || '- :manage_issue_relations\n' WHERE id=9;")
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            entries = (await client.get(path, headers=key)).json()["relations"]
+            self.assertEqual({2, 3}, {r["id"] for r in entries})
+            self.db.executescript("""
+                UPDATE oauth_access_tokens SET scopes='view_issues manage_issue_relations';
+                UPDATE issues SET assigned_to_id=22 WHERE id=2;
+                DELETE FROM member_roles WHERE member_id=5;
+            """)
+            entries = (await client.get(path, headers=oauth)).json()["relations"]
+            self.assertEqual({1, 3}, {r["id"] for r in entries})
+            self.assertEqual(403, (await client.get("/relations/2.xml", headers=key)).status_code)
+            self.db.executescript("UPDATE projects SET status=5 WHERE id=1; UPDATE users SET admin=1 WHERE id=21;")
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            self.assertEqual(200, (await client.head("/relations/2.xml", headers=key)).status_code)
+
+    async def test_authenticated_version_cross_project_estimates_and_owner_fields(self):
+        oauth, key = self._issue_credentials()
+        self.db.executescript("""
+            UPDATE roles SET time_entries_visibility='own' WHERE id=9;
+            INSERT INTO custom_fields VALUES(22,2,'VersionCustomField','Restricted',0,0,0);
+            INSERT INTO custom_fields_roles VALUES(22,9);
+            INSERT INTO custom_values VALUES(10,'Version',10,22,'Private owner field');
+        """)
+        path = "/versions/9.json"
+        async with self._account_client("off", version_mode="oauth+api-key") as client:
+            self.assertNotIn("spent_hours", (await client.get(path, headers=oauth)).json()["version"])
+            detail = (await client.get(path, headers=key)).json()["version"]
+            self.assertEqual((22.5, 1.5), (detail["estimated_hours"], detail["spent_hours"]))
+            shared = (await client.get("/projects/1/versions.json", headers=oauth)).json()["versions"][1]
+            self.assertEqual("Private owner field", shared["custom_fields"][0]["value"])
+            self.db.executescript("""
+                UPDATE oauth_access_tokens SET scopes='view_issues view_time_entries';
+                UPDATE issues SET assigned_to_id=22 WHERE id=2;
+                DELETE FROM member_roles WHERE member_id=5;
+            """)
+            self.assertEqual(32.5, (await client.get(path, headers=oauth)).json()["version"]["estimated_hours"])
+            shared = (await client.get("/projects/1/versions.json", headers=key)).json()["versions"][1]
+            self.assertFalse(shared.get("custom_fields"))
+            self.assertEqual(403, (await client.get("/versions/10.xml", headers=key)).status_code)
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
+            self.assertEqual(52.5, (await client.get(path, headers=key)).json()["version"]["estimated_hours"])
+            self.assertEqual(403, (await client.get("/versions/10.xml", headers=oauth)).status_code)
+            self.db.executescript("DELETE FROM enabled_modules WHERE name='issue_tracking';")
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+
+    async def test_authenticated_category_manager_and_independent_modes(self):
+        oauth, key = self._issue_credentials()
+        paths = ("/relations/2.xml", "/issue_categories/2.json", "/versions/10.xml")
+        async with self._account_client(issue_mode="oauth+api-key", project_mode="oauth+api-key") as client:
+            for path in paths:
+                self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+        async with self._account_client("off", relation_mode="oauth", category_mode="oauth+api-key",
+                                        version_mode="oauth") as client:
+            for path in paths:
+                response = await client.get(path, headers={**oauth, "If-None-Match": "*"})
+                self.assertEqual(200, response.status_code, path)
+                self.assertEqual("private, no-store", response.headers["cache-control"])
+                self.assertNotIn("etag", response.headers)
+            for path in (paths[0], paths[2], "/projects/1/wiki/index.xml", "/issues/1.json"):
+                self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :manage_categories\n' WHERE id=9;")
+            self.assertEqual(403, (await client.get(paths[1], headers=oauth)).status_code)
+            self.assertEqual(200, (await client.get(paths[1], headers=key)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='manage_categories';")
+            self.assertEqual(200, (await client.head("/projects/private/issue_categories.xml", headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get(paths[2], headers=oauth)).status_code)
+            self.db.executescript("DELETE FROM tokens;")
+            self.assertEqual(401, (await client.get(paths[1], headers=key)).status_code)
 
     async def test_authenticated_issue_privacy_per_role_and_tracker(self):
         oauth, key = self._issue_credentials()
@@ -1595,6 +1675,9 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                  "REDMINE_PYTHON_CORE_MEMBERSHIP_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_ROLE_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_GROUP_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_RELATION_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_CATEGORY_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_VERSION_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_FILES": str(files),
                  "REDMINE_PYTHON_CORE_PUBLIC_HOST": "redmine.example"},
         )
@@ -1636,6 +1719,9 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(403, (await client.get("/projects/private.xml", headers=oauth)).status_code)
                 self.assertEqual(200, (await client.get("/issues/2.json", headers=oauth)).status_code)
                 self.assertEqual(200, (await client.head("/projects/1/issues.xml", headers=key)).status_code)
+                for path in ("/relations/3.xml", "/issue_categories/1.json", "/versions/9.xml"):
+                    self.assertEqual(200, (await client.get(path, headers=oauth)).status_code, path)
+                    self.assertEqual(200, (await client.head(path, headers=key)).status_code, path)
                 self._add_account_time_entries()
                 self.db.executescript("""
                     UPDATE roles SET permissions=permissions || '- :view_time_entries\n' WHERE id=9;

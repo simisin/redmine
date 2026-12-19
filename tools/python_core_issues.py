@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
-from python_catalog import MAX_ROWS, MAX_VALUES, LoginRequired, _boolean, document, public_snapshot
+from python_catalog import MAX_ROWS, MAX_VALUES, LoginRequired, _boolean, document
 from python_core_auth import Caller
 from python_core_issue_includes import add_includes, issue_includes, relation_item, relations_for
 from python_core_locale import anonymous_name, caller_language
@@ -141,9 +141,14 @@ class Access:
         return "(" + (" OR ".join(clauses) or "0") + ")", args
 
 
-def project_access(db: sqlite3.Connection, *, time_only: bool = False, caller: Caller | None = None) -> Access:
+def project_access(db: sqlite3.Connection, *, time_only: bool = False, caller: Caller | None = None,
+                   version_id: int | None = None) -> Access:
     modules = ("time_tracking",) if time_only else ("issue_tracking", "time_tracking")
     visible, args = project_visibility("p", caller, permission=None)
+    if version_id is not None:
+        modules = ("issue_tracking",)
+        visible += " AND p.id IN (SELECT project_id FROM issues WHERE fixed_version_id=?)"
+        args = (*args, version_id)
     projects = db.execute(
         f"""SELECT p.id, max(m.name='issue_tracking') AS issues, max(m.name='time_tracking') AS hours
            FROM projects p JOIN enabled_modules m ON m.project_id=p.id
@@ -417,14 +422,15 @@ def _items(db, rows, access, settings, resolve):
     return list(items.values())
 
 
-def read_relations(path: Path, route: re.Match[str], query: bytes) -> bytes:
+def read_relations(path: Path, route: re.Match[str], query: bytes,
+                   credential: tuple[bytes, bytes] | None = None) -> bytes:
     if query:
         raise InvalidProjectQuery
     identifier = int(route["issue"] or route["id"])
-    with public_snapshot(path) as db:
+    with resource_snapshot(path, credential) as (db, caller):
         if not 0 < identifier <= 2**63 - 1:
             raise ProjectNotFound
-        access = project_access(db)
+        access = project_access(db, caller=caller)
         visible, args = access.visible()
         if route["issue"]:
             issue = db.execute(
@@ -435,13 +441,13 @@ def read_relations(path: Path, route: re.Match[str], query: bytes) -> bytes:
             if issue is None:
                 raise ProjectNotFound
             if not issue["allowed"]:
-                raise LoginRequired
+                raise ProjectUnavailable if caller else LoginRequired
             # The index has an additional controller authorization check. It is
             # mapped to a non-read permission, which closed projects disallow.
             if issue["status"] != 1:
                 raise ProjectUnavailable
-            if "manage_issue_relations" not in permissions_for(access.roles[issue["project_id"]]):
-                raise LoginRequired
+            if not access.permits(issue["project_id"], "manage_issue_relations"):
+                raise ProjectUnavailable if caller else LoginRequired
             entries = relations_for(db, access, [identifier])[identifier]
             return document("relations", entries, route["format"])
 
@@ -457,7 +463,7 @@ def read_relations(path: Path, route: re.Match[str], query: bytes) -> bytes:
             (*args, row["issue_from_id"], row["issue_to_id"]),
         ).fetchall()
         if not all(endpoint[0] for endpoint in endpoints):
-            raise LoginRequired
+            raise ProjectUnavailable if caller else LoginRequired
         return document("relation", relation_item(row), route["format"])
 
 

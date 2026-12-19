@@ -54,7 +54,8 @@ class PythonCore:
                  avatar_server: str = DEFAULT_AVATAR_SERVER, account_mode: str = "off",
                  project_mode: str = "off", issue_mode: str = "off",
                  time_entry_mode: str = "off", query_mode: str = "off",
-                 membership_mode: str = "off", role_mode: str = "off", group_mode: str = "off"):
+                 membership_mode: str = "off", role_mode: str = "off", group_mode: str = "off",
+                 relation_mode: str = "off", category_mode: str = "off", version_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -67,7 +68,7 @@ class PythonCore:
             raise ValueError("Invalid public scheme")
         self.public_scheme = public_scheme
         modes = (account_mode, project_mode, issue_mode, time_entry_mode, query_mode,
-                 membership_mode, role_mode, group_mode)
+                 membership_mode, role_mode, group_mode, relation_mode, category_mode, version_mode)
         if any(mode not in AUTH_MODES for mode in modes):
             raise ValueError("Invalid authentication mode")
         self.account_mode = account_mode
@@ -78,6 +79,9 @@ class PythonCore:
         self.membership_mode = membership_mode
         self.role_mode = role_mode
         self.group_mode = group_mode
+        self.relation_mode = relation_mode
+        self.category_mode = category_mode
+        self.version_mode = version_mode
         if thumbnails not in ("none", "images", "images_and_pdf"):
             raise ValueError("Invalid attachment thumbnail mode")
         self.thumbnails = thumbnails
@@ -186,6 +190,12 @@ class PythonCore:
                     mode = self.project_mode
                 elif linked and reader is read_issues:
                     mode = self.issue_mode
+                elif relation:
+                    mode = self.relation_mode
+                elif resource and (resource["category"] or resource["index"] == "issue_categories"):
+                    mode = self.category_mode
+                elif resource and (resource["version"] or resource["index"] == "versions"):
+                    mode = self.version_mode
                 elif time_entry:
                     mode = self.time_entry_mode
                 elif queries:
@@ -231,7 +241,7 @@ class PythonCore:
                         body = await asyncio.to_thread(read_user, self.database, user, raw_query, self.avatar_server)
                     elif relation:
                         extension = relation["format"]
-                        body = await asyncio.to_thread(read_relations, self.database, relation, raw_query)
+                        body = await asyncio.to_thread(read_relations, self.database, relation, raw_query, credential)
                     elif group:
                         extension = group["format"]
                         body = await asyncio.to_thread(read_groups, self.database, group, raw_query, credential)
@@ -259,7 +269,7 @@ class PythonCore:
                             return await respond(302, extra=((b"location", body.location), (b"cache-control", b"no-store")))
                     elif resource:
                         extension = resource["format"]
-                        body = await asyncio.to_thread(read_resource, self.database, resource, raw_query, nometa)
+                        body = await asyncio.to_thread(read_resource, self.database, resource, raw_query, nometa, credential)
                     else:
                         root, extension = CATALOG[path]
                         body = await asyncio.to_thread(read_catalog, self.database, root, extension)
@@ -321,4 +331,7 @@ def create_app() -> PythonCore:
         membership_mode=os.environ.get("REDMINE_PYTHON_CORE_MEMBERSHIP_MODE", "off"),
         role_mode=os.environ.get("REDMINE_PYTHON_CORE_ROLE_MODE", "off"),
         group_mode=os.environ.get("REDMINE_PYTHON_CORE_GROUP_MODE", "off"),
+        relation_mode=os.environ.get("REDMINE_PYTHON_CORE_RELATION_MODE", "off"),
+        category_mode=os.environ.get("REDMINE_PYTHON_CORE_CATEGORY_MODE", "off"),
+        version_mode=os.environ.get("REDMINE_PYTHON_CORE_VERSION_MODE", "off"),
     )

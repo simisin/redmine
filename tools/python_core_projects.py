@@ -175,6 +175,12 @@ def visible_project(db: sqlite3.Connection, key: str, caller: Caller | None,
                     permission: str = "view_project") -> sqlite3.Row:
     """Resolve a project for a public read permission independent of project modules."""
     row = project_row(db, key, caller)
+    require_visible(db, row, caller, permission)
+    return row
+
+
+def require_visible(db: sqlite3.Connection, row: sqlite3.Row, caller: Caller | None,
+                    permission: str | None) -> None:
     if caller is None:
         require_public(row)
     else:
@@ -183,7 +189,6 @@ def visible_project(db: sqlite3.Connection, key: str, caller: Caller | None,
             f"SELECT 1 FROM projects p WHERE p.id=? AND {visible}", (row["id"], *grants),
         ).fetchone():
             raise ProjectUnavailable
-    return row
 
 
 def _select(db: sqlite3.Connection, query: ProjectQuery, caller: Caller | None) -> tuple[list[sqlite3.Row], dict]:
@@ -446,7 +451,7 @@ def tracker_ids(raw: str | None) -> set[int] | None:
     return trackers["view_issues"] if flags.get("view_issues") == "0" else None
 
 
-def permissions_for(roles: list[sqlite3.Row], *, check_trackers: bool = False) -> set[str]:
+def permissions_for(roles: list[sqlite3.Row]) -> set[str]:
     # Redmine's Role::PermissionsAttributeCoder extracts Ruby symbol names.
     permissions = set()
     for role in roles:
@@ -454,9 +459,6 @@ def permissions_for(roles: list[sqlite3.Row], *, check_trackers: bool = False) -
         if raw is not None and not isinstance(raw, str):
             raise ValueError("Unsupported role permissions")
         granted = re.findall(r":([a-z0-9_]+)", raw or "")
-        if (check_trackers and "view_issues" in granted
-                and role["settings"] not in (None, "", "--- {}\n")):
-            raise ValueError("Tracker-specific permissions require Rails")
         permissions.update(granted)
     return permissions
 
