@@ -17,7 +17,7 @@ from python_core_locale import anonymous_name, caller_language
 from python_core_queries import CONDITIONS, CUSTOM_FIELD, apply_conditions, custom_group, query_page, saved_issue_query
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, project_roles,
-    project_visibility, resource_snapshot,
+    global_permission, project_visibility, resource_snapshot,
     assignees, pagination, permissions_for, project_row, query_parameters, require_public, timestamp, tracker_ids,
 )
 from python_tracker_xml_route import _text
@@ -270,7 +270,7 @@ def _filter(db, params: dict, clauses: list, args: list, access: Access) -> None
             if not access.caller or not re.fullmatch(r"[!=]?[01](?:\|[01])?", value):
                 raise InvalidProjectQuery
             # Rails ignores short filters that are unavailable to this user.
-            if not any(_global_permission(db, access, perm) for perm in ("set_issues_private", "set_own_issues_private")):
+            if not any(global_permission(db, access.caller, perm) for perm in ("set_issues_private", "set_own_issues_private")):
                 continue
         if field == "issue_id":
             if not re.fullmatch(r"=?[0-9]{1,18}(?:,[0-9]{1,18}){0,99}", value):
@@ -288,35 +288,12 @@ def _filter(db, params: dict, clauses: list, args: list, access: Access) -> None
         args.extend(map(int, ids))
 
 
-def _global_permission(db, access, permission):
-    if access.admin:
-        return True
-    if access.caller and not access.caller.permits_scope(permission):
-        return False
-    builtin = db.execute("SELECT permissions FROM roles WHERE builtin=?", (1 if access.caller else 2,)).fetchone()
-    if builtin and permission in permissions_for([builtin]):
-        return True
-    if not access.caller:
-        return False
-    # User#roles uses non-member group roles only in the absence of personal roles.
-    sql = """SELECT DISTINCT r.id,r.permissions FROM roles r JOIN member_roles mr ON mr.role_id=r.id
-             JOIN members m ON m.id=mr.member_id JOIN projects p ON p.id=m.project_id
-             WHERE p.status<>9 AND """
-    roles = db.execute(sql + "m.user_id=? LIMIT ?", (access.uid, MAX_VALUES + 1)).fetchall()
-    if not roles:
-        roles = db.execute(sql + """p.is_public=1 AND m.user_id IN (
-            SELECT id FROM users WHERE type='GroupNonMember') LIMIT ?""", (MAX_VALUES + 1,)).fetchall()
-    if len(roles) > MAX_VALUES:
-        raise ValueError("Too many global roles")
-    return permission in permissions_for(roles)
-
-
 def project_scope(db, key, access, *, time_entries=False):
     permission = "view_time_entries" if time_entries else "view_issues"
     module = "time_tracking" if time_entries else "issue_tracking"
     projects = access.show_hours if time_entries else access.trackers
     if not key:
-        if not _global_permission(db, access, permission):
+        if not global_permission(db, access.caller, permission):
             raise ProjectUnavailable if access.caller else LoginRequired
         return
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", key):

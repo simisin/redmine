@@ -218,10 +218,11 @@ CREATE TABLE documents(id INTEGER PRIMARY KEY,project_id INTEGER,category_id INT
 INSERT INTO documents VALUES
     (1,1,4,'Notes & samples','Details','2025-03-01'),(2,1,4,'Release','','2025-03-01'),
     (3,2,4,'Private','Hidden','2025-03-02'),(4,4,4,'Closed',NULL,'2025-02-01');
-INSERT INTO enabled_modules VALUES(5,1,'documents'),(6,1,'files'),(7,4,'documents'),(8,4,'files'),
-    (9,2,'documents'),(10,2,'files');
+INSERT INTO enabled_modules(project_id,name) VALUES(1,'documents'),(1,'files'),(4,'documents'),(4,'files'),
+    (2,'documents'),(2,'files');
 UPDATE roles SET permissions=permissions || '- :view_documents\n- :view_files\n' WHERE id=5;
-INSERT INTO custom_fields VALUES(70,1,'DocumentCustomField','Topics',1,1,0),
+INSERT INTO custom_fields(id,position,type,name,visible,multiple,is_for_all) VALUES
+    (70,1,'DocumentCustomField','Topics',1,1,0),
     (71,2,'DocumentCustomField','Internal',0,0,0);
 INSERT INTO custom_fields_roles VALUES(71,5);
 INSERT INTO custom_values VALUES(20,'Document',1,70,'Planning'),(21,'Document',1,70,'Design'),
@@ -916,14 +917,116 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                             (hashlib.sha256(bearer.encode()).hexdigest(),))
         return {"Authorization": "Bearer " + bearer}, {"X-Redmine-API-Key": key}
 
-    def _account_client(self, mode="oauth+api-key", scheme="https", *, project_mode="off", issue_mode="off",
-                        time_entry_mode="off", query_mode="off", membership_mode="off", role_mode="off", group_mode="off",
-                        relation_mode="off", category_mode="off", version_mode="off"):
-        app = PythonCore(self.path, "redmine.example", account_mode=mode, project_mode=project_mode,
-                         issue_mode=issue_mode, time_entry_mode=time_entry_mode, query_mode=query_mode,
-                         membership_mode=membership_mode, role_mode=role_mode, group_mode=group_mode,
-                         relation_mode=relation_mode, category_mode=category_mode, version_mode=version_mode)
+    def _account_client(self, mode="oauth+api-key", scheme="https", **options):
+        app = PythonCore(self.path, "redmine.example", account_mode=mode, **options)
         return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=f"{scheme}://redmine.example")
+
+    def _add_project_content(self):
+        self.db.executescript(DOCUMENTS + NEWS + WIKI_CONTENT + """
+            UPDATE settings SET value='1' WHERE name='login_required';
+            UPDATE users SET language='ja' WHERE id=21;
+            UPDATE member_roles SET role_id=9 WHERE member_id=5;
+            UPDATE member_roles SET role_id=8 WHERE member_id=6;
+            INSERT INTO enabled_modules(project_id,name) VALUES(2,'wiki');
+            UPDATE roles SET permissions=permissions || '- :view_wiki_pages\n- :view_wiki_edits\n- :view_news\n- :view_documents\n- :view_files\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='view_wiki_pages view_news view_documents view_files view_issues';
+        """)
+
+    async def test_authenticated_wiki_history_redirects_and_private_access(self):
+        oauth, key = self._account_credentials()
+        self._attachment_storage()
+        self._add_project_content()
+        current = "/projects/private/wiki.json"
+        history = "/projects/1/wiki/abc/3.json?include=attachments"
+        moved = "/projects/1/wiki/Moved.xml"
+        async with self._account_client("off", wiki_mode="oauth+api-key") as client:
+            self.assertEqual(200, (await client.head("/projects/private/wiki/index.xml", headers=oauth)).status_code)
+            page = (await client.get(current, headers={**oauth, "Accept-Language": "en"})).json()["wiki_page"]
+            self.assertEqual("匿名ユーザー", page["author"]["name"])
+            self.assertEqual(403, (await client.get(history, headers=oauth)).status_code)
+            self.assertEqual(404, (await client.get(moved, headers=oauth)).status_code)
+            redirect = await client.get(moved, headers=key)
+            self.assertEqual(302, redirect.status_code)
+            self.assertEqual("https://redmine.example/projects/private/wiki/Hidden", redirect.headers["location"])
+            self.assertEqual("no-store", redirect.headers["cache-control"])
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_wiki_pages view_wiki_edits';")
+            revision = (await client.get(history, headers=oauth)).json()["wiki_page"]
+            self.assertEqual("Stored", revision["text"])
+            self.assertEqual([3], [a["id"] for a in revision["attachments"]])
+            self.db.executescript("DELETE FROM member_roles WHERE member_id=5;")
+            self.assertEqual(403, (await client.get(current, headers=key)).status_code)
+            self.assertEqual(404, (await client.get(moved, headers=key)).status_code)
+            self.assertEqual(403, (await client.get("/attachments/3.xml", headers=key)).status_code)
+
+    async def test_authenticated_news_global_permission_and_project_counts(self):
+        oauth, key = self._account_credentials()
+        self._attachment_storage()
+        self._add_project_content()
+        async with self._account_client("off", news_mode="oauth+api-key") as client:
+            page = (await client.get("/news.json?limit=1", headers=key)).json()
+            self.assertEqual((3, 3), (page["total_count"], page["news"][0]["id"]))
+            detail = (await client.get("/news/1.json?include=comments", headers=oauth)).json()["news"]
+            self.assertEqual("匿名ユーザー", detail["comments"][1]["author"]["name"])
+            self.assertEqual(404, (await client.get("/projects/missing/news.xml", headers=key)).status_code)
+            self.db.executescript("DELETE FROM member_roles WHERE member_id=5;")
+            self.assertEqual(2, (await client.get("/news.json", headers=oauth)).json()["total_count"])
+            self.assertEqual(403, (await client.get("/news/3.xml", headers=key)).status_code)
+            self.db.executescript("UPDATE roles SET permissions='--- []' WHERE id=9;")
+            self.assertEqual(403, (await client.get("/news.json", headers=key)).status_code)
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
+            self.assertEqual(5, (await client.get("/news.json", headers=key)).json()["total_count"])
+            self.assertEqual(403, (await client.get("/news/4.xml", headers=key)).status_code)
+            self.assertEqual(403, (await client.get("/news/6.xml", headers=key)).status_code)
+
+    async def test_authenticated_documents_files_and_attachment_modes_are_independent(self):
+        oauth, key = self._account_credentials()
+        files = self._attachment_storage()
+        self._add_project_content()
+        doc, listing, attachment = "/documents/3.xml", "/projects/2/files.json", "/attachments/11.json"
+        async with self._account_client("off", document_mode="oauth") as client:
+            self.assertEqual(200, (await client.get(doc, headers=oauth)).status_code)
+            for path in (listing, attachment, "/projects/1/wiki/index.xml", "/news.xml"):
+                self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get(doc, headers=key)).status_code)
+        async with self._account_client("off", file_mode="oauth+api-key", attachment_mode="oauth+api-key",
+                                        files=files) as client:
+            self.assertEqual(403, (await client.get(doc, headers=key)).status_code)
+            rows = (await client.get(listing, headers=oauth)).json()["files"]
+            self.assertEqual([12, 11], [item["id"] for item in rows])
+            self.assertEqual(403, (await client.get(attachment, headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_project view_files';")
+            self.assertEqual(200, (await client.get(attachment, headers=oauth)).status_code)
+            self.db.executescript("DELETE FROM member_roles WHERE member_id=5;")
+            self.assertEqual(403, (await client.head(attachment, headers=key)).status_code)
+            self.assertEqual(403, (await client.get(listing, headers=key)).status_code)
+            self.db.executescript("DELETE FROM tokens;")
+            self.assertEqual(401, (await client.get(listing, headers=key)).status_code)
+
+    async def test_authenticated_attachment_owner_and_time_field_grants(self):
+        files = self._attachment_storage()
+        oauth, key = self._account_credentials()
+        self._add_account_time_entries()
+        self.db.executescript("""
+            UPDATE roles SET permissions='---\n- :view_time_entries\n', time_entries_visibility='own' WHERE id=8;
+            ALTER TABLE custom_fields ADD COLUMN field_format TEXT DEFAULT 'attachment';
+            UPDATE custom_values SET value='1' WHERE id=9;
+            UPDATE attachments SET container_type='CustomValue',container_id=9 WHERE id=1;
+        """)
+        path = "/attachments/1.json"
+        async with self._account_client("off", attachment_mode="oauth+api-key", files=files) as client:
+            self.assertEqual(200, (await client.get(path, headers=oauth)).status_code)
+            self.db.executescript("UPDATE time_entries SET user_id=23 WHERE id=1;")
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            self.db.executescript("UPDATE time_entries SET user_id=21; DELETE FROM custom_fields_roles;")
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
+            self.assertEqual(200, (await client.get(path, headers=key)).status_code)
+            self.db.executescript("UPDATE attachments SET container_id=NULL,container_type=NULL WHERE id=1;")
+            self.assertEqual(200, (await client.head(path, headers=oauth)).status_code)
+            self.db.executescript("UPDATE attachments SET author_id=23 WHERE id=1;")
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            (files / "2024" / "05" / "stored.bin").unlink()
+            self.assertEqual(404, (await client.get(path, headers=key)).status_code)
 
     async def test_authenticated_memberships_recheck_scope_inherited_access_and_locale(self):
         oauth, key = self._account_credentials()
@@ -1678,6 +1781,11 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                  "REDMINE_PYTHON_CORE_RELATION_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_CATEGORY_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_VERSION_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_WIKI_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_NEWS_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_DOCUMENT_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_FILE_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_ATTACHMENT_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_FILES": str(files),
                  "REDMINE_PYTHON_CORE_PUBLIC_HOST": "redmine.example"},
         )
@@ -1732,6 +1840,14 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(200, (await client.get("/groups/22.json?include=users", headers=key)).status_code)
                 self.assertEqual(200, (await client.head("/memberships/5.xml", headers=key)).status_code)
                 self.assertEqual(200, (await client.get("/roles/9.xml", headers=oauth)).status_code)
+                self._add_project_content()
+                for path in ("/projects/1/wiki/index.xml", "/projects/1/wiki.json", "/news.json",
+                             "/documents/1.xml?include=attachments", "/projects/1/files.json", "/attachments/1.xml"):
+                    response = await client.get(path, headers={**oauth, "If-None-Match": "*"})
+                    self.assertEqual(200, response.status_code, path)
+                    self.assertEqual("private, no-store", response.headers["cache-control"])
+                    self.assertNotIn("etag", response.headers)
+                    self.assertEqual(200, (await client.head(path, headers=key)).status_code, path)
                 self.db.executescript("DELETE FROM tokens; DELETE FROM oauth_access_tokens;")
                 self.assertEqual(401, (await client.get("/time_entries.json", headers=oauth)).status_code)
                 self.assertEqual(401, (await client.head("/queries.xml", headers=key)).status_code)

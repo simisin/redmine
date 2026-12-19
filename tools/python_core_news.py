@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Public Redmine news lists and details on one read-only SQLite snapshot."""
+"""Redmine news lists and details on a single SQLite snapshot."""
 
 from __future__ import annotations
 
@@ -7,11 +7,12 @@ import re
 import sqlite3
 from pathlib import Path
 
-from python_catalog import MAX_ROWS, LoginRequired, document, public_snapshot
+from python_catalog import MAX_ROWS, LoginRequired, document
+from python_core_auth import Caller
 from python_core_attachments import ResolveNames, add_attachments, author_resolver
 from python_core_projects import (
-    InvalidProjectQuery, ProjectNotFound, anonymous_roles, pagination, permissions_for,
-    project_row, query_parameters, timestamp,
+    InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, global_permission, pagination, permissions_for,
+    project_roles, project_row, project_visibility, query_parameters, resource_snapshot, timestamp,
 )
 from python_core_resources import authorize_resource
 from python_news_detail_xml_route import _text as _news_text
@@ -32,29 +33,32 @@ SELECT = """
 """
 
 
-def _projects(db: sqlite3.Connection, key: str | None) -> list[int]:
+def _projects(db: sqlite3.Connection, key: str | None, caller: Caller | None) -> list[int]:
     if key is not None:
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", key):
             raise InvalidProjectQuery
         try:
-            project = project_row(db, key)
+            project = project_row(db, key, caller)
         except ProjectNotFound as error:
+            if caller:
+                raise
             raise LoginRequired from error
-        return [authorize_resource(db, project, "news")["id"]]
+        return [authorize_resource(db, project, "news", caller)["id"]]
 
-    builtin = db.execute("SELECT permissions FROM roles WHERE builtin=2 LIMIT 2").fetchall()
-    if len(builtin) != 1:
-        raise ValueError("Ambiguous anonymous role")
-    if "view_news" not in permissions_for(builtin):
-        raise LoginRequired
-    projects = db.execute("""
-        SELECT p.id FROM projects p WHERE p.is_public=1 AND p.status IN (1,5)
+    if not global_permission(db, caller, "view_news"):
+        raise ProjectUnavailable if caller else LoginRequired
+    visible, args = project_visibility("p", caller, permission="view_news")
+    projects = db.execute(f"""
+        SELECT p.id FROM projects p WHERE {visible} AND p.status IN (1,5)
         AND EXISTS (SELECT 1 FROM enabled_modules m WHERE m.project_id=p.id AND m.name='news')
         AND EXISTS (SELECT 1 FROM news n WHERE n.project_id=p.id) LIMIT ?
-    """, (MAX_ROWS + 1,)).fetchall()
+    """, (*args, MAX_ROWS + 1)).fetchall()
     if len(projects) > MAX_ROWS:
         raise ValueError("Too many news projects")
-    roles = anonymous_roles(db, [_id(row["id"]) for row in projects])
+    ids = [_id(row["id"]) for row in projects]
+    if caller and caller.admin:
+        return ids
+    roles = project_roles(db, ids, caller)
     return [pid for pid, grants in roles.items() if "view_news" in permissions_for(grants)]
 
 
@@ -94,7 +98,8 @@ def _comments(db: sqlite3.Connection, identifier: int, resolve: ResolveNames) ->
 
 
 def read_news(path: Path, route: re.Match[str], query: bytes, nometa: bool,
-              origin: str, thumbnails: str, language: bytes) -> bytes:
+              origin: str, thumbnails: str, language: bytes,
+              credential: tuple[bytes, bytes] | None = None) -> bytes:
     detail = route["id"]
     params = query_parameters(query, {"include"} if detail else LIST_PARAMS)
     if route["key"] and "project_id" in params:
@@ -103,20 +108,20 @@ def read_news(path: Path, route: re.Match[str], query: bytes, nometa: bool,
     if includes - {"comments", "attachments"}:
         raise InvalidProjectQuery
     metadata = {}
-    with public_snapshot(path) as db:
+    with resource_snapshot(path, credential) as (db, caller):
         if detail:
             if int(detail) > 2**63 - 1:
                 raise ProjectNotFound
             owner = db.execute("SELECT project_id FROM news WHERE id=?", (int(detail),)).fetchone()
             if owner is None:
                 raise ProjectNotFound
-            project = project_row(db, str(_id(owner["project_id"])))
-            authorize_resource(db, project, "news")
+            project = project_row(db, str(_id(owner["project_id"])), caller)
+            authorize_resource(db, project, "news", caller)
             rows = db.execute(SELECT + " WHERE n.id=?", (int(detail),)).fetchall()
         else:
             offset, limit = pagination(params)
             key = route["key"] or params.get("project_id")
-            ids = _projects(db, key)
+            ids = _projects(db, key, caller)
             marks = ",".join("?" for _ in ids) or "NULL"
             where = f" WHERE n.project_id IN ({marks})"
             if not (nometa or params.get("nometa", "").strip()):
@@ -128,7 +133,7 @@ def read_news(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             rows = db.execute(SELECT + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
                               (*ids, limit, offset)).fetchall()
 
-        resolve = author_resolver(db, language)
+        resolve = author_resolver(db, language, caller)
         authors = resolve({_id(r["author_id"]) for r in rows if r["author_id"] is not None})
         items = [_item(row, authors, bool(detail)) for row in rows]
         if detail:
@@ -137,4 +142,4 @@ def read_news(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 add_attachments(db, "News", {item["id"]: item}, origin, thumbnails, resolve)
             if "comments" in includes:
                 item["comments"] = _comments(db, item["id"], resolve)
-    return document("news", items[0] if detail else items, route["format"], **metadata)
+        return document("news", items[0] if detail else items, route["format"], **metadata)

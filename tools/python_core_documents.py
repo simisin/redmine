@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Read public documents and project file metadata from Redmine SQLite data."""
+"""Read documents and project file metadata from Redmine SQLite data."""
 
 from __future__ import annotations
 
@@ -7,10 +7,12 @@ import re
 import sqlite3
 from pathlib import Path
 
-from python_catalog import MAX_ROWS, document, public_snapshot
+from python_catalog import MAX_ROWS, document
+from python_core_auth import Caller
 from python_core_attachments import add_attachments, attachment_metadata, author_resolver
 from python_core_projects import (
-    InvalidProjectQuery, ProjectNotFound, add_custom_fields, pagination, project_row, query_parameters, timestamp,
+    InvalidProjectQuery, ProjectNotFound, add_custom_fields, pagination, project_row, query_parameters,
+    resource_snapshot, timestamp,
 )
 from python_core_resources import authorize_resource
 from python_document_detail_xml_route import _bounded_text
@@ -46,7 +48,7 @@ def _file_order(value: str) -> str:
 
 
 def _files(db: sqlite3.Connection, project_id: int, order: str,
-           origin: str, thumbnails: str, language: bytes) -> list[dict]:
+           origin: str, thumbnails: str, language: bytes, caller: Caller | None) -> list[dict]:
     # FilesController lists the project first, then its own versions in reverse
     # Version#<=> order. The requested sort applies within each container.
     rows = db.execute(f"""
@@ -60,7 +62,7 @@ def _files(db: sqlite3.Connection, project_id: int, order: str,
     """, (project_id, project_id, MAX_ROWS + 1)).fetchall()
     if len(rows) > MAX_ROWS:
         raise ValueError("Too many project files")
-    resolve = author_resolver(db, language)
+    resolve = author_resolver(db, language, caller)
     authors = resolve({_id(r["author_id"]) for r in rows if r["author_id"] is not None})
     files = []
     for row in rows:
@@ -87,7 +89,8 @@ def _document(row: sqlite3.Row, project: dict) -> dict:
 
 
 def read_documents(path: Path, route: re.Match[str], query: bytes, nometa: bool,
-                   origin: str, thumbnails: str, language: bytes) -> bytes:
+                   origin: str, thumbnails: str, language: bytes,
+                   credential: tuple[bytes, bytes] | None = None) -> bytes:
     detail = route["id"]
     files = route["index"] == "files"
     allowed = {"sort"} if files else {"include"} if detail else {"limit", "page", "offset", "nometa"}
@@ -100,7 +103,7 @@ def read_documents(path: Path, route: re.Match[str], query: bytes, nometa: bool,
     if includes - {"attachments"}:
         raise InvalidProjectQuery
     metadata = {}
-    with public_snapshot(path) as db:
+    with resource_snapshot(path, credential) as (db, caller):
         key = route["key"]
         if detail:
             if int(detail) > 2**63 - 1:
@@ -109,10 +112,10 @@ def read_documents(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             if owner is None:
                 raise ProjectNotFound
             key = str(_id(owner["project_id"]))
-        project = authorize_resource(db, project_row(db, key), "files" if files else "documents")
+        project = authorize_resource(db, project_row(db, key, caller), "files" if files else "documents", caller)
         pid = project["id"]
         if files:
-            return document("files", _files(db, pid, order, origin, thumbnails, language), route["format"])
+            return document("files", _files(db, pid, order, origin, thumbnails, language, caller), route["format"])
         if detail:
             rows = db.execute(DOCUMENTS + " AND d.id=?", (pid, int(detail))).fetchall()
         else:
@@ -122,10 +125,10 @@ def read_documents(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             rows = db.execute(DOCUMENTS + " ORDER BY d.created_on DESC, d.id DESC LIMIT ? OFFSET ?",
                               (pid, limit, offset)).fetchall()
         items = {row["id"]: _document(row, project) for row in rows}
-        # DocumentCustomField uses the visible flag without project role overrides.
+        # Document serialization checks CustomFieldValue#visible? even for administrators.
         add_custom_fields(db, "Document", items, {identifier: [] for identifier in items})
         if includes:
-            add_attachments(db, "Document", items, origin, thumbnails, author_resolver(db, language))
-    if detail:
-        return document("document", items[int(detail)], route["format"])
-    return document("documents", list(items.values()), route["format"], **metadata)
+            add_attachments(db, "Document", items, origin, thumbnails, author_resolver(db, language, caller))
+        if detail:
+            return document("document", items[int(detail)], route["format"])
+        return document("documents", list(items.values()), route["format"], **metadata)

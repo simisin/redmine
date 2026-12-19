@@ -9,7 +9,8 @@ from functools import partial
 from urllib.parse import quote
 
 from python_catalog import MAX_ROWS
-from python_core_locale import anonymous_name, language_settings
+from python_core_auth import Caller
+from python_core_locale import anonymous_name, caller_language, language_settings
 from python_core_projects import assignees, timestamp
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
@@ -18,8 +19,9 @@ ResolveNames = Callable[[set[int]], dict[int, dict]]
 IMAGE_TYPES = {"avif", "bmp", "gif", "jpg", "jpe", "jpeg", "png", "webp"}
 
 
-def author_resolver(db: sqlite3.Connection, language: bytes) -> ResolveNames:
-    return partial(assignees, db, anonymous=anonymous_name(language_settings(db), language))
+def author_resolver(db: sqlite3.Connection, language: bytes, caller: Caller | None) -> ResolveNames:
+    settings = caller_language(db, caller.user["id"] if caller else None, language_settings(db))
+    return partial(assignees, db, anonymous=anonymous_name(settings, language))
 
 
 def attachment_metadata(row: sqlite3.Row, authors: dict, origin: str, thumbnails: str) -> dict:
