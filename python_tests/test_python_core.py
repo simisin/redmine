@@ -153,6 +153,21 @@ UPDATE issue_statuses SET default_done_ratio=100 WHERE id=1;
 """
 
 
+SAVED_FIELDS = """
+ALTER TABLE custom_fields ADD COLUMN field_format TEXT;
+ALTER TABLE custom_fields ADD COLUMN is_filter INTEGER;
+INSERT INTO custom_fields VALUES(60,1,'IssueCustomField','Platform',1,1,0,'list',1),
+    (61,2,'IssueCustomField','Release',1,0,1,'list',1);
+INSERT INTO custom_fields_projects VALUES(60,1);
+INSERT INTO custom_fields_trackers VALUES(60,1),(61,1),(61,2);
+INSERT INTO enabled_modules VALUES(5,6,'issue_tracking');
+INSERT INTO issues(id,project_id,is_private,root_id) VALUES(7,1,0,7),(8,1,0,8);
+INSERT INTO custom_values VALUES(10,'Issue',1,60,'Linux'),(11,'Issue',1,60,'Mac OS'),
+    (12,'Issue',2,60,'Linux'),(13,'Issue',4,60,'Linux'),(14,'Issue',5,60,'Linux'),
+    (15,'Issue',7,60,''),(16,'Issue',1,61,'Z'),(17,'Issue',7,61,'A'),(18,'Issue',8,61,'A');
+"""
+
+
 ISSUE_INCLUDES = """
 CREATE TABLE issue_relations(id INTEGER PRIMARY KEY, issue_from_id INTEGER, issue_to_id INTEGER,
                              relation_type TEXT, delay INTEGER);
@@ -518,7 +533,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                             ("--- {}\n", "---\n- - id\n  - asc\n"))
         changed = await self.client.get(path, headers={"If-None-Match": response.headers["etag"]})
         self.assertEqual([1, 5], [r["id"] for r in changed.json()["issues"]])
-        for filters, group in [("--- {}\n", "tracker"), ("---\ncf_1:\n  :operator: o\n", None),
+        for filters, group in [("--- {}\n", "subject"), ("---\ncf_1:\n  :operator: o\n", None),
                                ("---\nstatus_id:\n  :operator: o\n  :values:\n", None),
                                ("---\npriority_id:\n  :operator: =\n", None), ("---\n", None)]:
             with self.db:
@@ -526,6 +541,72 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             unavailable = await self.client.get(path)
             self.assertEqual(503, unavailable.status_code)
             self.assertEqual(b"", unavailable.content)
+
+    async def test_saved_groups_precede_sort_and_paging(self):
+        self.db.executescript(SAVED_FIELDS)
+        url = "/issues.json?query_id=4"
+        with self.db:
+            self.db.execute("UPDATE queries SET filters=?,group_by='tracker' WHERE id=4", ("--- {}\n",))
+
+        async def ids(suffix=""):
+            response = await self.client.get(url + suffix)
+            self.assertEqual(200, response.status_code)
+            return [item["id"] for item in response.json()["issues"]]
+
+        self.assertEqual([8, 7, 4, 1, 5], await ids())
+        self.assertEqual([5, 1, 4, 7, 8], await ids("&sort=id:asc,tracker:desc"))
+        with self.db:
+            self.db.execute("UPDATE queries SET group_by='cf_61' WHERE id=4")
+        self.assertEqual([5, 4, 8, 7, 1], await ids())
+        self.assertEqual([8, 7], await ids("&page=2&limit=2"))
+        self.assertEqual([1, 7, 8, 4, 5], await ids("&sort=id:asc,cf_61:desc"))
+        with self.db:
+            self.db.execute("DELETE FROM custom_fields_trackers WHERE custom_field_id=61 AND tracker_id=2")
+        self.assertEqual([4, 8, 7, 1], await ids())
+        self.assertEqual(4, (await self.client.get(url + "&limit=1")).json()["total_count"])
+        with self.db:
+            self.db.execute("UPDATE queries SET group_by='cf_60' WHERE id=4")
+        self.assertEqual(503, (await self.client.get(url)).status_code)
+
+    async def test_custom_filters_apply_per_issue_without_duplicating_counts(self):
+        self.db.executescript(SAVED_FIELDS)
+        url = "/projects/1/issues.json?query_id=4"
+
+        async def matches(operator, values):
+            filters = f"---\ncf_60:\n  :operator: '{operator}'\n  :values:\n" + values
+            with self.db:
+                self.db.execute("UPDATE queries SET filters=?,group_by='cf_61' WHERE id=4", (filters,))
+            response = await self.client.get(url)
+            self.assertEqual(200, response.status_code)
+            data = response.json()
+            self.assertEqual(data["total_count"], len(data["issues"]))
+            return [i["id"] for i in data["issues"]]
+
+        self.assertEqual([1], await matches("=", "  - Linux\n  - 'Mac OS'\n"))
+        self.assertEqual([5, 4, 8, 7], await matches("!", "  - Linux\n"))
+        self.assertEqual([1], await matches("*", "  - ''\n"))
+        self.assertEqual([8, 7], await matches("!*", "  - ''\n"))
+        with self.db:
+            self.db.execute("UPDATE custom_values SET value=? WHERE id=10", ("東京's",))
+        self.assertEqual([1], await matches("=", "  - '東京''s'\n"))
+        original = await self.client.get(url)
+        with self.db:
+            self.db.execute("UPDATE custom_fields SET visible=0 WHERE id=60")
+            self.db.execute("INSERT INTO custom_fields_roles VALUES(60,5)")
+        rejected = await self.client.get(url, headers={"If-None-Match": original.headers["etag"]})
+        self.assertEqual(503, rejected.status_code)
+        self.assertEqual(b"", rejected.content)
+        with self.db:
+            self.db.execute("UPDATE custom_fields SET visible=1,is_filter=0 WHERE id=60")
+        self.assertEqual(503, (await self.client.get(url)).status_code)
+
+    async def test_saved_fields_reject_unsupported_definitions(self):
+        self.db.executescript(SAVED_FIELDS)
+        for value in ("[a, b]", "!!str abc", "|", "&value", "'incomplete", '"unterminated'):
+            filters = f"---\ncf_60:\n  :operator: '='\n  :values:\n  - {value}\n"
+            with self.db:
+                self.db.execute("UPDATE queries SET filters=? WHERE id=4", (filters,))
+            self.assertEqual(503, (await self.client.get("/issues.xml?query_id=4")).status_code, value)
 
     async def test_issue_grants_precede_counts_fields_and_conditional_reads(self):
         self.db.executescript("""

@@ -13,7 +13,7 @@ from pathlib import Path
 from python_catalog import MAX_ROWS, MAX_VALUES, LoginRequired, _boolean, document, public_snapshot
 from python_core_issue_includes import add_includes, issue_includes
 from python_core_locale import anonymous_name
-from python_core_queries import query_page, saved_issue_query
+from python_core_queries import GROUP_VALUE, apply_custom_fields, query_page, saved_issue_query
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, anonymous_roles,
     assignees, pagination, permissions_for, project_row, query_parameters, require_public, timestamp,
@@ -32,8 +32,9 @@ SORTS = {
     "id": "i.id", "subject": "i.subject", "project": "p.name", "tracker": "tr.position",
     "status": "s.position", "priority": "pr.position", "created_on": "i.created_on",
     "updated_on": "i.updated_on", "start_date": "i.start_date", "due_date": "i.due_date",
-    "estimated_hours": "i.estimated_hours",
+    "estimated_hours": "i.estimated_hours", "category": "c.name", "done_ratio": "i.done_ratio",
 }
+GROUPS = {"project", "tracker", "status", "priority", "category", "start_date", "due_date", "done_ratio"}
 BASE = " FROM issues i JOIN issue_statuses s ON s.id=i.status_id JOIN projects p ON p.id=i.project_id "
 COLUMNS = """
     SELECT i.id, i.project_id, p.name AS project_name, i.tracker_id, tr.name AS tracker_name,
@@ -146,19 +147,36 @@ def _access(db: sqlite3.Connection) -> Access:
     return access
 
 
-def _sort(raw: str) -> str:
+def _sort(raw: str, group: str | None, group_field_id: int | None) -> tuple[str, list]:
     terms = raw.split(",")
     if len(terms) > 3:
         raise InvalidProjectQuery
-    order = []
+    order, bindings = [], []
+    group_direction = None
     for term in terms:
         field, _, direction = term.partition(":")
-        if field not in SORTS or direction not in ("asc", "desc", ""):
+        if direction not in ("asc", "desc", ""):
             raise InvalidProjectQuery
-        order.append(SORTS[field] + (" DESC" if direction == "desc" else " ASC"))
+        suffix = " DESC" if direction == "desc" else " ASC"
+        if field == group:
+            group_direction = group_direction or suffix
+        elif field in SORTS:
+            order.append(SORTS[field] + suffix)
+        else:
+            raise InvalidProjectQuery
+    if group:
+        if group in GROUPS:
+            expression = SORTS[group]
+        elif group_field_id is not None:
+            expression = GROUP_VALUE
+            bindings.append(group_field_id)
+        else:
+            raise ValueError("Unsupported grouping column")
+        default = " DESC" if group == "priority" else " ASC"
+        order.insert(0, expression + (group_direction or default))
     if not any(term.startswith("i.id ") for term in order):
         order.append("i.id DESC")
-    return ", ".join(order)
+    return ", ".join(order), bindings
 
 
 def _filter(params: dict, clauses: list, args: list) -> None:
@@ -314,6 +332,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
     if "query_id" in params and params.keys() & (FILTERS | {"issue_id", "subproject_id"}):
         raise InvalidProjectQuery
     metadata = {}
+    group = group_field_id = None
     with public_snapshot(path) as db:
         policy = db.execute(
             "SELECT name, value FROM settings WHERE name IN ('display_subprojects_issues','issue_done_ratio',"
@@ -335,15 +354,17 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             project_id = _scope(db, key, params, access, settings, clauses, args)
             if "query_id" in params:
                 saved = saved_issue_query(db, params["query_id"], project_id)
-                params = {**saved, **params}
+                params = {**saved.params, **params}
+                group = saved.group_by
+                group_field_id = apply_custom_fields(db, saved, project_id, clauses, args)
             _filter(params, clauses, args)
-        order = _sort(params.get("sort", "id:desc"))
+        order, order_args = _sort(params.get("sort", "id:desc"), group, group_field_id)
         where = " WHERE " + " AND ".join(clauses)
         if not (detail or nometa or params.get("nometa", "").strip()):
             total = db.execute("SELECT count(*)" + BASE + where, args).fetchone()[0]
             metadata = {"total_count": total, "offset": offset, "limit": limit}
         rows = db.execute(COLUMNS + BASE + LINKS + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
-                          (*args, limit, offset)).fetchall()
+                          (*args, *order_args, limit, offset)).fetchall()
         if detail and not rows:
             raise LoginRequired
         resolve = partial(assignees, db, anonymous=anonymous_name(settings, language))

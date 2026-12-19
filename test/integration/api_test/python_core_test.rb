@@ -393,6 +393,70 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     query&.destroy!
   end
 
+  test 'native saved issue queries match Rails group order and custom field filters' do
+    paths = %w[
+      /projects/1/issues.json?query_id=1 /issues.xml?project_id=1&query_id=1
+      /issues.json?query_id=6 /issues.xml?query_id=6&sort=id:asc,tracker:desc&limit=3
+      /issues.xml?query_id=9 /issues.json?query_id=9&sort=cf_1:desc,id:asc&page=2&limit=3
+    ]
+    assert_catalog_parity(paths)
+  end
+
+  test 'native grouped issue queries honor explicit and default directions' do
+    query = IssueQuery.generate!(:visibility => Query::VISIBILITY_PUBLIC, :group_by => 'priority',
+                                 :sort_criteria => [%w[id asc]])
+    paths = %W[/issues.json?query_id=#{query.id} /issues.xml?query_id=#{query.id}&sort=id:desc,priority:asc]
+    assert_catalog_parity(paths)
+    %w[project status category start_date due_date done_ratio cf_8].each do |column|
+      query.update_column(:group_by, column)
+      assert_catalog_parity(["/issues.json?query_id=#{query.id}&limit=5"])
+    end
+  ensure
+    query&.destroy!
+  end
+
+  test 'native boolean groups distinguish false from missing values' do
+    field = IssueCustomField.generate!(:field_format => 'bool', :is_filter => true)
+    CustomValue.create!(:customized => Issue.find(1), :custom_field => field, :value => '0')
+    CustomValue.create!(:customized => Issue.find(2), :custom_field => field, :value => '1')
+    name = "cf_#{field.id}"
+    query = IssueQuery.generate!(:visibility => Query::VISIBILITY_PUBLIC, :group_by => name)
+    paths = %W[/issues.xml?query_id=#{query.id} /issues.json?query_id=#{query.id}&sort=#{name}:desc]
+    assert_catalog_parity(paths)
+    assert_equal [2, 1], response.parsed_body.fetch('issues').first(2).pluck('id')
+    query.update!(:filters => {name => {:operator => '=', :values => ['0']}})
+    assert_catalog_parity(paths)
+    assert_equal [1], response.parsed_body.fetch('issues').pluck('id')
+  ensure
+    query&.destroy!
+    field&.destroy!
+  end
+
+  test 'native multi-select filters preserve counts and exclude any matching value' do
+    field = IssueCustomField.generate!(:field_format => 'list', :multiple => true, :is_filter => true,
+                                       :possible_values => ['Linux', 'Mac OS'])
+    issue = Issue.find(1)
+    field.possible_values.each do |value|
+      CustomValue.create!(:customized => issue, :custom_field => field, :value => value)
+    end
+    query = IssueQuery.generate!(:project_id => 1, :visibility => Query::VISIBILITY_PUBLIC, :group_by => 'tracker')
+    paths = %W[/projects/1/issues.json?query_id=#{query.id} /projects/1/issues.xml?query_id=#{query.id}&limit=3]
+    {'=' => ['Linux', 'Mac OS'], '!' => ['Linux'], '*' => [''], '!*' => ['']}.each do |operator, values|
+      query.update!(:filters => {"cf_#{field.id}" => {:operator => operator, :values => values}})
+      assert_catalog_parity(paths)
+      get paths.first
+      ids = response.parsed_body.fetch('issues').pluck('id')
+      if %w[= *].include?(operator)
+        assert_equal [issue.id], ids
+      else
+        assert_not_includes ids, issue.id
+      end
+    end
+  ensure
+    query&.destroy!
+    field&.destroy!
+  end
+
   test 'anonymous catalog access follows the current login requirement' do
     Setting.login_required = '1'
     get '/trackers.json'
