@@ -16,7 +16,7 @@ from python_core_locale import anonymous_name
 from python_core_queries import CONDITIONS, CUSTOM_FIELD, apply_conditions, custom_group, query_page, saved_issue_query
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, anonymous_roles,
-    assignees, pagination, permissions_for, project_row, query_parameters, require_public, timestamp,
+    assignees, pagination, permissions_for, project_row, query_parameters, require_public, timestamp, tracker_ids,
 )
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
@@ -64,38 +64,6 @@ def _marks(values) -> str:
     return ",".join("?" for _ in values) or "NULL"
 
 
-def _tracker_ids(raw: str | None) -> set[int] | None:
-    """Accept the two tracker maps emitted by Role#set_permission_trackers."""
-    if raw in (None, "", "--- {}\n"):
-        return None
-    if not isinstance(raw, str) or not raw.startswith("---\n") or len(raw) > 16384:
-        raise ValueError("Unsupported role settings")
-    flags = {}
-    trackers = {}
-    section = current = None
-    seen = set()
-    for line in raw.splitlines()[1:]:
-        if line in ("permissions_all_trackers:", "permissions_tracker_ids:") and line not in seen:
-            seen.add(line)
-            section, current = line, None
-            continue
-        flag = re.fullmatch(r"  ([a-z_]+): '([01])'", line)
-        field = re.fullmatch(r"  ([a-z_]+):( \[\])?", line)
-        value = re.fullmatch(r"  - ('?)([1-9][0-9]{0,18})\1", line)
-        if section == "permissions_all_trackers:" and flag and flag[1] not in flags:
-            flags[flag[1]] = flag[2]
-        elif section == "permissions_tracker_ids:" and field and field[1] not in trackers:
-            trackers[field[1]] = set()
-            current = None if field[2] else field[1]
-        elif current and value:
-            trackers[current].add(_id(int(value[2])))
-        else:
-            raise ValueError("Unsupported tracker settings")
-    if flags.keys() != trackers.keys() or not flags:
-        raise ValueError("Incomplete tracker settings")
-    return trackers["view_issues"] if flags.get("view_issues") == "0" else None
-
-
 @dataclass
 class Access:
     roles: dict
@@ -104,7 +72,7 @@ class Access:
     time_projects: set[int]
 
     def grant_issues(self, pid: int, role: sqlite3.Row) -> None:
-        ids = _tracker_ids(role["settings"])
+        ids = tracker_ids(role["settings"])
         if ids is None or pid not in self.trackers:
             self.trackers[pid] = ids
         elif self.trackers[pid] is not None:
