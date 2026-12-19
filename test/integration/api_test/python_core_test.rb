@@ -590,6 +590,108 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'authenticated issue visibility combines role tracker and privacy grants' do
+    https!
+    project = Project.find(1)
+    user = User.generate!
+    group = Group.generate!
+    group.users << user
+    broad = Role.generate!(:permissions => [:view_issues], :issues_visibility => 'all')
+    broad.set_permission_trackers(:view_issues, [2])
+    broad.save!
+    own = Role.generate!(:permissions => [:view_issues, :view_time_entries], :issues_visibility => 'own',
+                         :time_entries_visibility => 'own')
+    membership = User.add_to_project(user, project, [broad, own])
+    issue = Issue.find(1)
+    subscription = Watcher.create!(:watchable => issue, :user => user)
+    saved = issue.attributes.slice('assigned_to_id', 'author_id', 'is_private')
+    issue.update_columns(:is_private => true)
+    paths = %w[/issues.json?status_id=* /issues.xml?limit=2&offset=1 /projects/ecookbook/issues.xml?status_id=*
+               /issues.json?watcher_id=me /issues.xml?watcher_id=!me /issues.json?is_private=1 /issues.json?watcher_id=2
+               /issues.json?assigned_to_id=me /issues.xml?author_id=me /issues.json?project_id=1&include=relations]
+    Rails.logger.silence do
+      token = Token.create!(:user => user, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      assert_authenticated_parity(paths, headers)
+      assert_authenticated_denial(%w[/issues/1.json /projects/onlinestore/issues.xml], headers, 403)
+      assert_authenticated_denial(%w[/issues/999999.xml /projects/unknown/issues.json], headers, 404)
+      issue.update_columns(:assigned_to_id => group.id)
+      assert_authenticated_parity(paths + %w[/issues/1.xml /issues/1.json?include=children,journals,relations], headers)
+      issue.update_columns(:assigned_to_id => nil, :author_id => user.id)
+      assert_authenticated_parity(paths + %w[/issues/1.json], headers)
+      own.update_column(:issues_visibility, 'default')
+      assert_authenticated_parity(paths, headers)
+      assert_authenticated_denial(%w[/issues.json?query_id=3], headers, 403)
+      user.update_column(:admin, true)
+      admin_paths = %w[/issues.json?query_id=3 /projects/onlinestore/issues.xml
+                       /issues.xml?is_private=!1
+                       /issues/1.json?include=watchers,allowed_statuses,journals]
+      assert_authenticated_parity(paths + admin_paths, headers)
+      token.destroy!
+      with_settings(:login_required => '1') do
+        assert_authenticated_denial(%w[/issues.json /issues/1.xml], headers, 401)
+      end
+    end
+  ensure
+    https!(false)
+    issue.update_columns(saved) if saved
+    subscription&.destroy!
+    membership&.destroy!
+    user&.destroy!
+    group&.destroy!
+    own&.destroy!
+    broad&.destroy!
+  end
+
+  test 'authenticated issue journals and associations respect OAuth scopes' do
+    https!
+    user = User.generate!
+    member = User.add_to_project(user, Project.find(1))
+    private_member = User.add_to_project(user, Project.find(2))
+    user.pref.comments_sorting = 'desc'
+    user.pref.save!
+    issue = Issue.find(1)
+    own = Journal.generate!(:journalized => issue, :user => user, :notes => 'Personal entry', :private_notes => true)
+    other = Journal.generate!(:journalized => issue, :user => User.find(2), :notes => 'Other entry', :private_notes => true)
+    change = Changeset.generate!(:comments => 'Issue change')
+    issue.changesets << change
+    full = 'view_issues view_time_entries view_private_notes view_changesets view_issue_watchers'
+    paths = %w[/issues.json?status_id=*&limit=4 /projects/2/issues.xml /issues.xml?notes=~Personal
+               /issues.json?notes=~Other /issues.xml?updated_by=me /issues/1.json?include=journals,watchers,changesets
+               /issues/1.xml?include=allowed_statuses,children,relations /issues/3.json?include=attachments]
+    Rails.logger.silence do
+      application = Doorkeeper::Application.create!(
+        :name => 'Issue Test', :redirect_uri => 'http://localhost/callback', :scopes => "view_project #{full}"
+      )
+      begin
+        ['view_project', 'view_issues', full].each do |scope|
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => user.id, :scopes => scope, :expires_in => 7200
+          )
+          headers = {'Authorization' => "Bearer #{token.plaintext_token}"}
+          if scope == 'view_project'
+            assert_authenticated_denial(%w[/issues.json /issues/1.xml /projects/1/issues.json], headers, 403)
+          else
+            assert_authenticated_parity(paths, headers)
+          end
+          token.revoke
+          assert_authenticated_denial(%w[/issues.xml /issues/1.json], headers, 401)
+        end
+      ensure
+        Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+        application.destroy!
+      end
+    end
+  ensure
+    https!(false)
+    change&.destroy!
+    own&.destroy!
+    other&.destroy!
+    private_member&.destroy!
+    member&.destroy!
+    user&.destroy!
+  end
+
   test 'native issue lists and details match Rails fields and paging' do
     paths = %w[
       /issues.json /issues.xml /issues/1.json /issues/2.xml /issues/5.json
@@ -1375,7 +1477,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           mode = "oauth+api-key" if credentials else "off"
           app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3],
                            files=Path(sys.argv[5]), avatar_server=sys.argv[6],
-                           account_mode=mode, project_mode=mode)
+                           account_mode=mode, project_mode=mode, issue_mode=mode)
           output = []
           headers = [(b"host", b"www.example.com")]
           if credentials:

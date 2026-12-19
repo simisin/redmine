@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Redmine text and journal predicates for public SQLite issue searches."""
+"""Redmine text and journal predicates for SQLite issue searches."""
 
 from __future__ import annotations
 
 import re
 
+from python_core_auth import Caller
 from python_core_projects import permissions_for
 
 TEXT_FIELDS = {"subject", "description", "notes", "attachment", "attachment_description"}
@@ -85,25 +86,31 @@ def text_match(column: str, operator: str, values: list[str], args: list) -> str
     return "(" + joiner.join(clauses) + ")"
 
 
-def journal_scope(roles: dict, args: list) -> str:
-    projects = [pid for pid, grants in roles.items() if "view_private_notes" in permissions_for(grants)]
+def journal_scope(roles: dict, args: list, caller: Caller | None = None) -> str:
+    projects = []
+    if not caller or caller.permits_scope("view_private_notes"):
+        projects = [pid for pid, grants in roles.items()
+                    if (caller and caller.admin) or "view_private_notes" in permissions_for(grants)]
     private = ""
     if projects:
         private = " OR i.project_id IN (" + ",".join("?" for _ in projects) + ")"
         args.extend(projects)
+    if caller:
+        private += " OR j.user_id=?"
+        args.append(caller.user["id"])
     return ("FROM journals j WHERE j.journalized_type='Issue' AND j.journalized_id=i.id "
             f"AND (j.private_notes=0{private})")
 
 
-def _journal_user(name: str, operator: str, values: list[str], roles: dict, args: list) -> str:
+def _journal_user(name: str, operator: str, values: list[str], roles: dict, args: list, caller: Caller | None) -> str:
     if operator not in ("=", "!") or not 1 <= len(values) <= 100:
         raise ValueError("Unsupported journal user condition")
-    scope = journal_scope(roles, args)
+    scope = journal_scope(roles, args, caller)
     marks = ",".join("?" for _ in values)
     for value in values:
         if not re.fullmatch(r"[0-9]{1,18}|me", value):
             raise ValueError("Invalid journal user")
-        args.append(0 if value == "me" else int(value))
+        args.append((caller.user["id"] if caller else 0) if value == "me" else int(value))
     if name == "last_updated_by":
         # The latest visible journal is determined by ID, not its edit timestamp.
         condition = f"EXISTS (SELECT 1 FROM (SELECT j.user_id {scope} ORDER BY j.id DESC LIMIT 1) WHERE user_id IN ({marks}))"
@@ -112,14 +119,14 @@ def _journal_user(name: str, operator: str, values: list[str], roles: dict, args
     return ("NOT " if operator == "!" else "") + condition
 
 
-def issue_text(name: str, expression: str | tuple, roles: dict, args: list) -> str:
+def issue_text(name: str, expression: str | tuple, roles: dict, args: list, caller: Caller | None = None) -> str:
     operator, values = text_expression(expression, name) if isinstance(expression, str) else expression
     if name in JOURNAL_USERS:
-        return _journal_user(name, operator, values, roles, args)
+        return _journal_user(name, operator, values, roles, args, caller)
     if name in ("subject", "description"):
         return text_match("i." + name, operator, values, args)
     if name == "notes":
-        scope = journal_scope(roles, args)
+        scope = journal_scope(roles, args, caller)
         condition = text_match("j.notes", operator.removeprefix("!"), values, args)
         negate = operator.startswith("!")
     else:

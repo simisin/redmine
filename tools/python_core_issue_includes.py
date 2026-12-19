@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections import defaultdict
 from typing import TYPE_CHECKING
 
 from python_catalog import MAX_ROWS, MAX_VALUES, _boolean
 from python_core_attachments import ResolveNames, add_attachments
-from python_core_projects import InvalidProjectQuery, anonymous_roles, permissions_for, timestamp
+from python_core_projects import InvalidProjectQuery, permissions_for, project_roles, project_visibility, timestamp
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
@@ -112,17 +113,18 @@ def _children(db: sqlite3.Connection, access: Access, item: dict) -> None:
             parents[identifier] = node["children"], depth + 1, left, right
 
 
-def _changesets(db: sqlite3.Connection, item: dict, resolve: ResolveNames) -> None:
+def _changesets(db: sqlite3.Connection, access: Access, item: dict, resolve: ResolveNames) -> None:
     # A linked repository may belong to a project without issue tracking.
-    owners = _rows(db, """
+    visible, args = project_visibility("p", access.caller, "view_changesets")
+    owners = _rows(db, f"""
         SELECT DISTINCT p.id FROM changesets_issues link
         JOIN changesets c ON c.id=link.changeset_id
         JOIN repositories r ON r.id=c.repository_id JOIN projects p ON p.id=r.project_id
         JOIN enabled_modules m ON m.project_id=p.id AND m.name='repository'
-        WHERE link.issue_id=? AND p.is_public=1 AND p.status IN (1,5)
-    """, (item["id"],))
-    roles = anonymous_roles(db, [_id(row["id"]) for row in owners])
-    allowed = [pid for pid, grants in roles.items() if "view_changesets" in permissions_for(grants)]
+        WHERE link.issue_id=? AND {visible} AND p.status IN (1,5)
+    """, (item["id"], *args))
+    roles = project_roles(db, [_id(row["id"]) for row in owners], access.caller)
+    allowed = [pid for pid, grants in roles.items() if access.admin or "view_changesets" in permissions_for(grants)]
     item["changesets"] = []
     if not allowed:
         return
@@ -141,8 +143,8 @@ def _changesets(db: sqlite3.Connection, item: dict, resolve: ResolveNames) -> No
         item["changesets"].append(entry)
 
 
-def _watchers(db: sqlite3.Connection, roles: list, item: dict, resolve: ResolveNames) -> None:
-    if "view_issue_watchers" not in permissions_for(roles):
+def _watchers(db: sqlite3.Connection, access: Access, item: dict, resolve: ResolveNames) -> None:
+    if not access.permits(item["project"]["id"], "view_issue_watchers"):
         return
     rows = _rows(db, """
         SELECT u.id FROM watchers w JOIN users u ON u.id=w.user_id
@@ -152,26 +154,29 @@ def _watchers(db: sqlite3.Connection, roles: list, item: dict, resolve: ResolveN
     item["watchers"] = [users[row["id"]] for row in rows]
 
 
-def _allowed_statuses(db: sqlite3.Connection, roles: list, item: dict) -> None:
+def _allowed_statuses(db: sqlite3.Connection, access: Access, item: dict) -> None:
+    roles = access.roles[item["project"]["id"]]
+    if access.admin:
+        roles = _rows(db, "SELECT id,permissions FROM roles", (), MAX_VALUES)
     role_ids = [_id(r["id"]) for r in roles if permissions_for([r]) & {"add_issues", "edit_issues"}]
     item["allowed_statuses"] = []
     if not role_ids:
         return
+    # A valid transition also adds the current status. Direct joins work with
+    # the restricted SQLite authorizer used for API-key tracking.
     rows = _rows(db, f"""
-        WITH targets AS (
-            SELECT w.new_status_id FROM workflows w JOIN issues i ON i.id=?
-            JOIN users actor ON actor.type='AnonymousUser'
-            JOIN issue_statuses s ON s.id=w.new_status_id
-            WHERE w.type='WorkflowTransition' AND w.role_id IN ({','.join('?' for _ in role_ids)})
-              AND w.tracker_id=i.tracker_id AND w.old_status_id=i.status_id
-              AND ((w.author=0 AND w.assignee=0) OR (w.author=1 AND i.author_id=actor.id)
-                OR (w.assignee=1 AND (i.assigned_to_id=actor.id OR EXISTS (
-                    SELECT 1 FROM groups_users g WHERE g.group_id=i.assigned_to_id AND g.user_id=actor.id))))
-        )
-        SELECT id, name, is_closed FROM issue_statuses
-        WHERE id IN (SELECT new_status_id FROM targets) OR (id=? AND EXISTS (SELECT 1 FROM targets))
-        ORDER BY position, id
-    """, (item["id"], *role_ids, item["status"]["id"]))
+        SELECT DISTINCT s.id, s.name, s.is_closed, s.position
+        FROM workflows w JOIN issues i ON i.id=?
+        JOIN users actor ON actor.id=coalesce(?, (SELECT id FROM users WHERE type='AnonymousUser'))
+        JOIN issue_statuses target ON target.id=w.new_status_id
+        JOIN issue_statuses s ON s.id IN (target.id, i.status_id)
+        WHERE w.type='WorkflowTransition' AND w.role_id IN ({','.join('?' for _ in role_ids)})
+          AND w.tracker_id=i.tracker_id AND w.old_status_id=i.status_id
+          AND ((w.author=0 AND w.assignee=0) OR (w.author=1 AND i.author_id=actor.id)
+            OR (w.assignee=1 AND (i.assigned_to_id=actor.id OR EXISTS (
+                SELECT 1 FROM groups_users g WHERE g.group_id=i.assigned_to_id AND g.user_id=actor.id))))
+        ORDER BY s.position, s.id
+    """, (item["id"], access.uid, *role_ids))
     if not rows:
         return
     # Rails checks the entire tree and all blockers, including hidden issues.
@@ -209,13 +214,13 @@ def _journal_details(db: sqlite3.Connection, access: Access, roles: list, journa
         FROM journal_details d WHERE d.journal_id IN ({','.join('?' for _ in journal_ids)})
           AND (d.property <> 'cf' OR EXISTS (
             SELECT 1 FROM custom_fields f WHERE f.id=d.prop_key AND f.type='IssueCustomField'
-              AND (f.visible=1 OR EXISTS (
+              AND (?=1 OR f.visible=1 OR EXISTS (
                 SELECT 1 FROM custom_fields_roles cr WHERE cr.custom_field_id=f.id
                 AND cr.role_id IN ({','.join('?' for _ in role_ids)})))))
           AND (d.property <> 'relation' OR EXISTS (
             SELECT 1 FROM issues i WHERE i.id=coalesce(d.value,d.old_value) AND {visible}))
         ORDER BY d.id
-    """, (*journal_ids, *role_ids, *args), MAX_VALUES)
+    """, (*journal_ids, access.admin, *role_ids, *args), MAX_VALUES)
     for row in rows:
         details[row["journal_id"]].append({
             "property": _text(row["property"], required=True), "name": _text(row["prop_key"], required=True),
@@ -226,13 +231,13 @@ def _journal_details(db: sqlite3.Connection, access: Access, roles: list, journa
 
 def _journals(db: sqlite3.Connection, access: Access, item: dict, resolve: ResolveNames) -> None:
     roles = access.roles[item["project"]["id"]]
-    can_read_private = "view_private_notes" in permissions_for(roles)
+    can_read_private = access.permits(item["project"]["id"], "view_private_notes")
     journals = _rows(db, """
         SELECT id, user_id, notes, created_on, updated_on, updated_by_id, private_notes
         FROM journals WHERE journalized_type='Issue' AND journalized_id=?
-            AND (private_notes=0 OR ?=1)
+            AND (private_notes=0 OR ?=1 OR user_id=?)
         ORDER BY created_on, id
-    """, (item["id"], can_read_private))
+    """, (item["id"], can_read_private, access.uid))
     details = _journal_details(db, access, roles, journals)
     journals = [r for r in journals if (_text(r["notes"]) or "").strip() or details[r["id"]]]
     users = resolve({_id(r[k]) for r in journals for k in ("user_id", "updated_by_id") if r[k]})
@@ -262,10 +267,19 @@ def add_includes(db: sqlite3.Connection, access: Access, page: list[dict], reque
             if entries or not detail:
                 items[issue_id]["relations"] = entries
     if "changesets" in requested:
-        _changesets(db, page[0], resolve)
+        _changesets(db, access, page[0], resolve)
     if "journals" in requested:
         _journals(db, access, page[0], resolve)
+    if access.caller and requested & {"changesets", "journals"}:
+        preferences = _rows(db, "SELECT others FROM user_preferences WHERE user_id=?", (access.uid,), 1)
+        # Read only the top-level scalar written by UserPreference.
+        raw = (preferences[0][0] or "") if preferences else ""
+        if not isinstance(raw, str):
+            raise ValueError("Invalid user preferences")
+        if re.search(r"^:comments_sorting: desc$", raw, re.M):
+            for name in requested & {"changesets", "journals"}:
+                page[0][name].reverse()
     if "watchers" in requested:
-        _watchers(db, access.roles[page[0]["project"]["id"]], page[0], resolve)
+        _watchers(db, access, page[0], resolve)
     if "allowed_statuses" in requested:
-        _allowed_statuses(db, access.roles[page[0]["project"]["id"]], page[0])
+        _allowed_statuses(db, access, page[0])
