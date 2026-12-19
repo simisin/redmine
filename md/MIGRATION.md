@@ -22,6 +22,8 @@ The final architecture has a Python ASGI application as the public core. A priva
 - `/roles`
 - `/roles/{id}`
 - `/users/{id}`
+- `/search`
+- `/projects/{id-or-identifier}/search`
 - `/projects/{id-or-identifier}/issue_categories`
 - `/issue_categories/{id}`
 - `/projects/{id-or-identifier}/wiki/index`
@@ -158,13 +160,25 @@ Python returns attachment metadata. Route downloads and thumbnails to Rails. Lin
 
 The standalone app rejects credentials, cookies, writes and unsupported input. Wiki pages, user profiles, issue, news, document, time entry and project lists and details, project membership and file lists, saved query lists, version lists and category lists accept query parameters. Unsupported filters and duplicate parameters return 400. A disabled or unspecified API policy returns 403. Required login returns 401 when the API is enabled. Unexpected plugin entries, plugin migration records, plugin settings or unavailable data prevent database reads. Keep the Rails application for authenticated, customized or plugin-backed installations. No automatic traffic switch occurs. The default front's route ledger still tracks Rails ownership.
 
+### Public search
+
+Use `/search.json?q=recipe` for global search or `/projects/ecookbook/search.xml?q=recipe&scope=subprojects` to include descendants. A project in the path takes precedence over the `id` parameter. Check access to that project before expanding the scope with `scope=all`. The anonymous user has no bookmarks. The reader checks up to 256 public active or closed projects in the selected scope.
+
+Select types with `issues=1`, `news=1`, `documents=1`, `changesets=1`, `wiki_pages=1`, `messages=1` or `projects=1`. The default includes all available types. A single-project search excludes project records. Use `open_issues=1` to exclude closed issues and `titles_only=1` to search the first column of each type. Use `attachments=1` to include attachment names and descriptions or `attachments=only` to search them exclusively.
+
+Search keeps the first five distinct eligible terms and supports quoted phrases. A single Han character qualifies. Without an eligible term the JSON count is null and the XML count is empty. All terms must match by default. Send an empty `all_words=` for any term. Match notes, custom values and attachments separately so unrelated rows cannot satisfy one phrase or combine to satisfy all terms.
+
+Apply visibility before counting or paging. Rank events by whole seconds, then descending ID, then search type registration order. Use `limit` with `offset` or `page` across the combined results. Use `nometa=1` or `X-Redmine-Nometa` to omit pagination metadata. The reader loads descriptions of up to 48 KiB for the selected page. Event links use the configured public origin. Localized titles vary by `Accept-Language`. The API returns plain event text. HTML highlighting stays on Rails.
+
+### Verification
+
 Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI interface and real Uvicorn socket. With a disposable SQLite Rails test database, run `bundle exec rails test test/integration/api_test/python_core_test.rb` to compare response bytes, content types, cache policy and ETags against Redmine.
 
 ## Resuming the migration
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, compare public search with Rails. Check project scope, result visibility, ordering, pagination, highlights and links for each supported result type. Keep authenticated requests and default traffic on Rails through these comparisons.
+Next, compare authenticated account reads with Rails using disposable users. Establish how the Python core can verify the caller and enforce account status, API policy and field visibility before serving current-user details. Keep credentials out of logs and fixtures under version control. Keep authenticated traffic on Rails until the implementation and differential tests pass.
 
 Full data compatibility still requires representative database and attachment migration tests. Track unchanged Ruby extensions in [plugin compatibility](PLUGIN_COMPATIBILITY.md). The remaining work includes authenticated routes, writes, background operations, the remaining RedMica and UI features, Gantt and agile parity, Git host reconciliation after missed events, and compatible dependency updates.
 

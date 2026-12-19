@@ -67,12 +67,13 @@ def _order(value: str) -> str:
     return ", ".join(order)
 
 
-def query_parameters(query: bytes, allowed: set[str], *, extra: re.Pattern | None = None) -> dict[str, str]:
+def query_parameters(query: bytes, allowed: set[str], *, extra: re.Pattern | None = None,
+                     max_fields: int = 8) -> dict[str, str]:
     if len(query) > 2048:
         raise InvalidProjectQuery
     try:
         pairs = parse_qsl(query.decode("ascii"), keep_blank_values=True, strict_parsing=True,
-                          max_num_fields=8, errors="strict")
+                          max_num_fields=max_fields, errors="strict")
     except ValueError as error:
         raise InvalidProjectQuery from error
     params = dict(pairs)

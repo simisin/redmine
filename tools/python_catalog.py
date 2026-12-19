@@ -271,7 +271,7 @@ COLLECTION_ITEMS = {
     **ITEM_NAMES, "projects": "project", "issue_categories": "issue_category", "wiki_pages": "wiki_page",
     "versions": "version", "issues": "issue", "queries": "query", "time_entries": "time_entry",
     "news": "news", "documents": "document", "files": "file", "relations": "relation",
-    "memberships": "membership", "roles": "role",
+    "memberships": "membership", "roles": "role", "results": "result",
 }
 
 
@@ -282,7 +282,7 @@ def _xml(root: str, items: list[dict] | dict, metadata: dict) -> Iterator[str]:
         yield from _xml_fields(items)
     else:
         child = COLLECTION_ITEMS[root]
-        attrs = "".join(f' {name}="{value}"' for name, value in metadata.items())
+        attrs = "".join(f' {name}="{value if value is not None else ""}"' for name, value in metadata.items())
         yield f'<{root}{attrs} type="array">'
         for item in items:
             yield f"<{child}>"
@@ -309,7 +309,7 @@ def _encode(chunks: Iterable[str]) -> bytes:
     return bytes(body)
 
 
-def document(root: str, items: list[dict] | dict, format_name: str, **metadata: int) -> bytes:
+def document(root: str, items: list[dict] | dict, format_name: str, **metadata: int | None) -> bytes:
     encoder = _xml if format_name == "xml" else _json
     return _encode(encoder(root, items, metadata))
 

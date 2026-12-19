@@ -103,6 +103,13 @@ class Access:
     show_hours: set[int]
     time_projects: set[int]
 
+    def grant_issues(self, pid: int, role: sqlite3.Row) -> None:
+        ids = _tracker_ids(role["settings"])
+        if ids is None or pid not in self.trackers:
+            self.trackers[pid] = ids
+        elif self.trackers[pid] is not None:
+            self.trackers[pid].update(ids)
+
     def visible(self) -> tuple[str, list[int]]:
         args = [pid for pid, ids in self.trackers.items() if ids is None]
         clauses = [f"i.project_id IN ({_marks(args)})"]
@@ -141,13 +148,7 @@ def project_access(db: sqlite3.Connection, *, time_only: bool = False) -> Access
                 if role["id"] in all_time:
                     access.time_projects.add(pid)
             if project["issues"] and "view_issues" in grants:
-                ids = _tracker_ids(role["settings"])
-                if ids is None:
-                    access.trackers[pid] = None
-                elif pid not in access.trackers:
-                    access.trackers[pid] = ids
-                elif access.trackers[pid] is not None:
-                    access.trackers[pid].update(ids)
+                access.grant_issues(pid, role)
     return access
 
 
