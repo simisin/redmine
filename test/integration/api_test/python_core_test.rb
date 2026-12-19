@@ -122,6 +122,46 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'native profiles match public user fields and membership grants' do
+    assert_catalog_parity(
+      %w[/users/1.json /users/2.xml /users/3.json /users/2.json?include=memberships
+         /users/3.xml?include=memberships,groups,auth_source]
+    )
+    project = Project.find(5)
+    original = project.attributes.slice('is_public', 'status')
+    preference = UserPreference.find_by(:user_id => 8)
+    project.update_columns(:is_public => true, :status => Project::STATUS_CLOSED)
+    assert_catalog_parity(%w[/users/8.json?include=memberships /users/8.xml?include=memberships])
+  ensure
+    if original
+      project.update_columns(original)
+      UserPreference.where(:user_id => 8).delete_all unless preference
+    end
+  end
+
+  test 'native profiles match avatar URLs for visible and hidden mail' do
+    Redmine::Configuration.with('avatar_server_url' => 'https://avatars.example.test') do
+      with_settings(:gravatar_enabled => '1', :gravatar_default => 'robohash') do
+        assert_catalog_parity(%w[/users/2.json /users/2.xml /users/3.json /users/3.xml])
+      end
+    end
+  end
+
+  test 'native profiles respect anonymous visibility and login requirements' do
+    role = Role.anonymous
+    original = role.users_visibility
+    role.update_column(:users_visibility, 'members_of_visible_projects')
+    assert_catalog_parity(%w[/users/2.json?include=memberships /users/3.xml])
+    paths = %w[/users.json /users/current.xml /users/1.json /users/5.json /users/6.xml /users/10.json /users/999999.xml]
+    paths.zip(native_responses(paths)).each do |path, result|
+      get path
+      assert_includes [401, 404], response.status, path
+      assert_equal response.status, result['status'], path
+    end
+  ensure
+    role.update_column(:users_visibility, original) if original
+  end
+
   test 'native projects match Rails tree order, pagination, identifiers and includes' do
     paths = %w[
       /projects.json /projects.xml /projects/1.json /projects/ecookbook.xml
@@ -1069,12 +1109,13 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       from python_core import PythonCore
 
       async def run():
-          app = PythonCore(Path(sys.argv[2]), "www.example.com", thumbnails=sys.argv[3], files=Path(sys.argv[5]))
+          app = PythonCore(Path(sys.argv[2]), "www.example.com", thumbnails=sys.argv[3],
+                           files=Path(sys.argv[5]), avatar_server=sys.argv[6])
           output = []
           headers = [(b"host", b"www.example.com")]
           if sys.argv[4]:
               headers.append((b"accept-language", sys.argv[4].encode()))
-          for target in sys.argv[6:]:
+          for target in sys.argv[7:]:
               path, _, query = target.partition("?")
               messages = []
               async def receive():
@@ -1097,7 +1138,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
     output, error, status = Open3.capture3(
       'python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s, database.to_s,
-      thumbnails, language.to_s, File.expand_path(Attachment.storage_path), *paths
+      thumbnails, language.to_s, File.expand_path(Attachment.storage_path),
+      Redmine::Configuration['avatar_server_url'], *paths
     )
     assert status.success?, error.lines.last
     JSON.parse(output)

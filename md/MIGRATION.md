@@ -21,6 +21,7 @@ The final architecture has a Python ASGI application as the public core. A priva
 - `/memberships/{id}`
 - `/roles`
 - `/roles/{id}`
+- `/users/{id}`
 - `/projects/{id-or-identifier}/issue_categories`
 - `/issue_categories/{id}`
 - `/projects/{id-or-identifier}/wiki/index`
@@ -72,6 +73,10 @@ Both project routes accept a comma-separated `include` list of `trackers`, `issu
 Public project memberships follow the built-in `view_members` read permission for active and closed projects. Lists include locked accounts and groups in membership ID order. Use `offset` or `page` with `limit` (25 by default, up to 100). Suppress pagination metadata with `nometa=1` or `X-Redmine-Nometa`. Group labels use the bundled translations and membership responses vary by `Accept-Language`. Each page preserves separate direct and inherited grants, up to 2,048 assignments.
 
 The role list returns up to 256 non-built-in roles in position order. Role details also accept built-in role IDs and expose the stored permission order, assignability and visibility settings. A detail supports up to 256 permissions in 16 KiB of stored data. Role routes and individual memberships accept no query parameters.
+
+User profiles require an active account visible to the anonymous user. A locked account can appear on a project membership list even though its profile returns 404. Check profile visibility independently on each request, including conditional reads. Use `include=memberships` for up to 256 visible public projects and 2,048 role assignments. The anonymous response omits groups, authentication sources and administrative fields. The user list and current profile require login.
+
+Read public user custom fields from `Principal` values. If a preference is missing, use `default_users_hide_mail` without creating a row. With Gravatar enabled, Rails includes an avatar URL derived from the default address even when the address itself is hidden. Python constructs this URL locally. Set `REDMINE_PYTHON_CORE_AVATAR_SERVER` to match the Rails `avatar_server_url` if it differs from `https://www.gravatar.com`.
 
 Category reads require issue tracking and permission to view issues or manage categories. The category list includes a total unless suppressed with `nometa=1` or `X-Redmine-Nometa`. The wiki index requires the wiki module and permission to view wiki pages. It returns page titles, parent titles, versions, project references and timestamps. Each list is limited to 256 entries. Oversized lists and ambiguous wiki records return 503 without a partial response.
 
@@ -151,7 +156,7 @@ The detail route accepts no query parameters. It checks the issue, document, new
 
 Python returns attachment metadata. Route downloads and thumbnails to Rails. Links use `REDMINE_PYTHON_CORE_PUBLIC_HOST` and the ASGI request scheme. Set `REDMINE_PYTHON_CORE_PUBLIC_SCHEME` to `https` when TLS terminates at the proxy. The override accepts `http` or `https`. Match `REDMINE_PYTHON_CORE_THUMBNAILS` to the serving application's capabilities. Use `none` (default) to omit thumbnail links, `images` for ImageMagick or `images_and_pdf` when Ghostscript also supports PDF and Illustrator thumbnails.
 
-The standalone app rejects credentials, cookies, writes and unsupported input. Wiki pages, issue, news, document, time entry and project lists and details, project file lists, saved query lists, version lists and category lists accept query parameters. Unsupported filters and duplicate parameters return 400. A disabled or unspecified API policy returns 403. Required login returns 401 when the API is enabled. Unexpected plugin entries, plugin migration records, plugin settings or unavailable data prevent database reads. Keep the Rails application for authenticated, customized or plugin-backed installations. No automatic traffic switch occurs. The default front's route ledger still tracks Rails ownership.
+The standalone app rejects credentials, cookies, writes and unsupported input. Wiki pages, user profiles, issue, news, document, time entry and project lists and details, project membership and file lists, saved query lists, version lists and category lists accept query parameters. Unsupported filters and duplicate parameters return 400. A disabled or unspecified API policy returns 403. Required login returns 401 when the API is enabled. Unexpected plugin entries, plugin migration records, plugin settings or unavailable data prevent database reads. Keep the Rails application for authenticated, customized or plugin-backed installations. No automatic traffic switch occurs. The default front's route ledger still tracks Rails ownership.
 
 Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI interface and real Uvicorn socket. With a disposable SQLite Rails test database, run `bundle exec rails test test/integration/api_test/python_core_test.rb` to compare response bytes, content types, cache policy and ETags against Redmine.
 
@@ -159,7 +164,7 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, compare user profile reads with Rails. Check principal visibility, private fields, visible project memberships, account status and the anonymous access policy. Keep authenticated requests and default traffic on Rails through these comparisons.
+Next, compare public search with Rails. Check project scope, result visibility, ordering, pagination, highlights and links for each supported result type. Keep authenticated requests and default traffic on Rails through these comparisons.
 
 Full data compatibility still requires representative database and attachment migration tests. Track unchanged Ruby extensions in [plugin compatibility](PLUGIN_COMPATIBILITY.md). The remaining work includes authenticated routes, writes, background operations, the remaining RedMica and UI features, Gantt and agile parity, Git host reconciliation after missed events, and compatible dependency updates.
 

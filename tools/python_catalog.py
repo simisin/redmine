@@ -206,6 +206,7 @@ ASSOCIATIONS = {
 
 
 NESTED_ARRAYS = {
+    "memberships": ("membership", ()),
     "attachments": ("attachment", ()),
     "comments": ("comment", ("id",)),
     "children": ("issue", ("id",)),
