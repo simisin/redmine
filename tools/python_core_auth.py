@@ -118,11 +118,12 @@ class Caller:
 
 
 @contextmanager
-def authenticated_snapshot(path: Path, credential: tuple[bytes, bytes]) -> Iterator[tuple[sqlite3.Connection, Caller]]:
-    """Record valid key use when the reader finishes its access decision or response."""
+def authenticated_snapshot(path: Path, credential: tuple[bytes, bytes], *,
+                           watcher_action: int | None = None) -> Iterator[tuple[sqlite3.Connection, Caller]]:
+    """Commit key usage and any authorized watcher change together."""
     header, value = credential
     key_auth = header == b"x-redmine-api-key"
-    with account_snapshot(path, record_token_use=key_auth) as db:
+    with account_snapshot(path, record_token_use=key_auth, watcher_action=watcher_action) as db:
         now = datetime.now(UTC)
         if key_auth:
             token = _api_token(db, value)

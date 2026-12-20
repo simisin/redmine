@@ -4,9 +4,9 @@ This GPL-2.0-or-later derivative uses [official Redmine 7.0.4](https://www.redmi
 
 ## Current status
 
-- The [standalone Python core](md/MIGRATION.md#standalone-python-core) serves 39 public JSON/XML read paths and [optional authenticated reads](md/MIGRATION.md#authenticated-account-reads) for accounts, projects, issues, time entries, queries, [user profiles](md/MIGRATION.md#authenticated-user-profiles), directories, catalogs, custom field definitions, project content and search on plugin-free SQLite. Rails handles default traffic. Full data compatibility and support for 30 unchanged Ruby plugins remain unverified.
-- **Project work:** Scrum and Kanban, WIP limits on ordinary issue saves, Gantt improvements, and selected [RedMica](https://github.com/redmica/redmica) features are available. Direct SQL and unverified plugin writes remain outside the WIP guard. UI modernization remains incomplete.
-- **Git hosts:** Authenticated webhooks cover GitHub, GitLab Cloud, Bitbucket Cloud, Azure DevOps, and bound GitLab Self-Managed instances. An opt-in manual fetch can advance a public GitLab Self-Managed single-branch mirror to a verified expected commit; private and automatic fetch remain cloud-only. Automated signed-push import requires a matching checkpoint, operator service, and scheduler. Bounded PR/MR audits remain nonauthoritative. Full missed-webhook synchronization remains unfinished.
+- The [standalone Python core](md/MIGRATION.md#standalone-python-core) supports 39 public read paths, authenticated reads and [opt-in issue watcher changes](md/MIGRATION.md#issue-watcher-writes) on plugin-free SQLite. Rails serves default traffic. Full data compatibility and support for 30 unchanged Ruby plugins remain unverified.
+- Scrum, Kanban, WIP limits on ordinary issue saves, Gantt improvements and selected [RedMica](https://github.com/redmica/redmica) features are available. UI modernization is in progress.
+- Webhooks cover GitHub, GitLab, Bitbucket Cloud and Azure DevOps. [Git synchronization](md/MIGRATION.md) still has limits on private mirrors, automatic fetch and missed events.
 
 ## Development
 

@@ -2459,8 +2459,10 @@ class QueryTest < ActiveSupport::TestCase
   def test_sort_with_group_by_timestamp_query_column_should_sort_after_date_value
     User.current = User.find(1)
 
-    # Touch Issue#10 in order to be the last updated issue
-    Issue.find(10).update_attribute(:updated_on, Issue.find(10).updated_on + 1)
+    # Fixture times one minute ago can fall on the previous day.
+    [6, 9, 10].each_with_index do |id, index|
+      Issue.find(id).update_column(:updated_on, User.current.today.noon + index.seconds)
+    end
 
     q = IssueQuery.new(
       :name => '_',
