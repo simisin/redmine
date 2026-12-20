@@ -11,7 +11,7 @@ from urllib.parse import parse_qsl
 from xml.etree import ElementTree
 
 from python_catalog import document
-from python_core_locale import anonymous_locale, caller_language, label, language_settings
+from python_core_locale import anonymous_locale, caller_language, format_date, label, language_settings
 from python_core_projects import InvalidProjectQuery
 from python_tracker_xml_route import _escape_text
 
@@ -83,6 +83,8 @@ def validation_messages(db: sqlite3.Connection, uid: int, language: bytes, error
         except ValueError:
             text = label("en", error.code, indent=indent)
         for key, value in error.substitutions:
+            if key == "date" and error.code == "earlier_than_minimum_start_date":
+                value = format_date(db, locale, value)
             text = text.replace("%{" + key + "}", value)
         if error.field == "base" and not error.custom:
             messages.append(text)

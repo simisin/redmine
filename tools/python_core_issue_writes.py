@@ -98,6 +98,7 @@ def create_issue(path, route, method, credential, query, headers, body, language
         values = values_for(db, project, access, attrs, tracker, status, rules, today, settings, errors)
         tree = IssueTree(db, access, settings, now)
         values["parent_id"] = tree.select(attrs, pid, tracker, status, rules, errors)
+        tree.check_start(values["start_date"], errors)
         fields = prepare_fields(db, "Issue", pid, None, attrs, roles, caller.admin, today, errors,
                                 tracker=tracker["id"], rules=rules)
         uploads = _uploads(db, uid, attrs.get("uploads", []), settings, errors)

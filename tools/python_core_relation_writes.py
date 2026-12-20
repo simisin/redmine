@@ -209,7 +209,7 @@ def change_relation(path: Path, route: re.Match, method: str, credential: tuple[
                 history = _history(db, caller)
             if stored == "precedes":
                 if schedule is None:
-                    schedule = Schedule(db, history)
+                    schedule = Schedule(db, history.stamp, history.record_dates)
                 schedule.follow(left["due_date"] or left["start_date"], right["id"], delay)
             rid = db.execute("""
                 INSERT INTO issue_relations(issue_from_id,issue_to_id,relation_type,delay) VALUES(?,?,?,?)

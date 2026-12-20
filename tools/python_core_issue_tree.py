@@ -3,6 +3,7 @@
 
 from datetime import UTC, datetime
 from fractions import Fraction
+from functools import cached_property
 import re
 
 from python_catalog import MAX_VALUES
@@ -11,7 +12,7 @@ from python_core_issue_mail import enqueue_update
 from python_core_issue_policy import CORE_FIELDS
 from python_core_issues import project_access
 from python_core_journals import auto_watchers, record_journal
-from python_core_schedule import circular
+from python_core_schedule import Schedule, circular
 from python_core_webhooks import enqueue_issue
 from python_core_write_fields import materialize_issue_fields
 from python_core_writes import FieldError
@@ -132,6 +133,7 @@ class IssueTree:
         self.old = issue["parent_id"] if issue else None
         self.new = self.old
         self.updated = {}
+        self.date_journals = {}
         self.all_access = None
 
     def select(self, attrs, pid, tracker, status, rules, errors):
@@ -181,14 +183,26 @@ class IssueTree:
                 roots.add(self.db.execute("SELECT root_id FROM issues WHERE id=?", (self.new,)).fetchone()[0])
             for root in roots:
                 _verify(self.db, root)
-        if (self.new and _derived(self.settings, "dates") and values["start_date"]
-                and (not self.issue or self.issue["start_date"] != values["start_date"])):
-            if self.db.execute("""
-                SELECT 1 FROM issues p JOIN issues a ON a.root_id=p.root_id
-                JOIN issue_relations r ON r.issue_to_id=a.id AND r.relation_type='precedes'
-                WHERE p.id=? AND a.lft<=p.lft AND a.rgt>=p.rgt
-            """, (self.new,)).fetchone():
-                raise ValueError("Inherited scheduling requires Rails")
+
+    @cached_property
+    def schedule(self):
+        return Schedule(self.db, self.stamp, self._record_dates, updated=self.updated)
+
+    def check_start(self, start, errors):
+        if not start or self.issue and start == self.issue["start_date"]:
+            return
+        if not self.issue and not self.new:
+            return
+        minimum = self.schedule.minimum(self.issue["id"] if self.issue else None, self.new)
+        if minimum and start < minimum.isoformat():
+            errors.append(FieldError("start_date", "earlier_than_minimum_start_date",
+                                     substitutions=(("date", minimum.isoformat()),)))
+
+    def _record_dates(self, iid, assigned, details):
+        jid = record_journal(self.db, iid, self.access.uid, self.stamp, "", False, details)
+        self.date_journals[iid] = jid
+        auto_watchers(self.db, self.access.uid, iid, assigned, "issue_contributed_to")
+        enqueue_update(self.db, iid, self.caller, jid)
 
     def _totals(self, children, parent):
         if not any(c["rgt"] > c["lft"] + 1 for c in children):
@@ -247,10 +261,6 @@ class IssueTree:
             if not parent:
                 raise ValueError("Missing parent")
             values = self._derived_values(parent)
-            if values.keys() & {"due_date", "start_date"} and self.db.execute("""
-                SELECT 1 FROM issue_relations WHERE relation_type='precedes' AND (issue_from_id=? OR issue_to_id=?)
-            """, (parent_id, parent_id)).fetchone():
-                raise ValueError("Parent scheduling requires Rails")
             missing = materialize_issue_fields(self.db, parent_id)
             if values or missing:
                 values["updated_on"] = self.stamp
@@ -258,6 +268,9 @@ class IssueTree:
                 self.db.execute(f"UPDATE issues SET {columns},lock_version=lock_version+1 WHERE id=?",
                                 (*values.values(), parent_id))
                 self.updated[parent_id] = parent["project_id"]
+                if values.keys() & {"due_date", "start_date"}:
+                    self.schedule.successors(parent_id, values.get("start_date", parent["start_date"]),
+                                             values.get("due_date", parent["due_date"]), journal=False)
             if not recursive:
                 return
             parent_id = parent["parent_id"]
@@ -290,7 +303,7 @@ class IssueTree:
 
     def notify_rollups(self):
         for ancestor, pid in self.updated.items():
-            self._hook(ancestor, pid)
+            self._hook(ancestor, pid, self.date_journals.get(ancestor))
 
     def journal_parents(self, iid):
         # Rails delivers the visible parent journals before the child's webhook.

@@ -376,6 +376,122 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'issue updates schedule chains and validate the latest predecessor date' do
+    https!
+    user = User.generate!(:language => 'en', :admin => true)
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    token = Token.create!(:user => user, :action => 'api')
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0', :non_working_week_days => %w[6 7],
+                    :date_format => '%d %B %Y') do
+        attrs = {:project => project, :author => user, :tracker_id => 1, :status_id => 1}
+        first = Issue.generate!(attrs.merge(:due_date => '2026-12-15'))
+        other = Issue.generate!(attrs.merge(:due_date => '2026-12-16'))
+        middle = Issue.generate!(attrs.merge(:start_date => '2026-12-17', :due_date => '2026-12-21'))
+        last = Issue.generate!(attrs.dup)
+        IssueRelation.create!(:issue_from => first, :issue_to => middle, :relation_type => 'precedes', :delay => 1)
+        IssueRelation.create!(:issue_from => other, :issue_to => middle, :relation_type => 'precedes')
+        IssueRelation.create!(:issue_from => middle, :issue_to => last, :relation_type => 'precedes')
+        Issue.where(:project => project).update_all(:updated_on => 1.hour.ago)
+        path = "/issues/#{first.id}.json"
+        steps = [
+          [:patch, path, {:due_date => '2026-12-18', :notes => 'Delay'}, 204],
+          [:put, "/issues/#{middle.id}.xml", {:start_date => '2026-12-21'}, 422],
+          [:patch, path, {:due_date => '2026-12-14'}, 204],
+          [:put, "/issues/#{middle.id}.json", {:start_date => '2026-12-16'}, 422],
+          [:patch, path, {:due_date => nil, :start_date => '2026-12-17'}, 204]
+        ]
+        assert_issue_changes(steps, {'X-Redmine-API-Key' => token.value})
+        assert_equal Date.new(2026, 12, 21), middle.reload.start_date
+        assert_equal Date.new(2026, 12, 23), middle.due_date
+        assert_equal Date.new(2026, 12, 24), last.reload.start_date
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    project&.reload&.destroy!
+    user&.destroy!
+  end
+
+  test 'issue updates propagate through derived parent dates and check new child constraints' do
+    https!
+    user = User.generate!(:language => 'en', :admin => true)
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    token = Token.create!(:user => user, :action => 'api')
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0', :non_working_week_days => %w[6 7],
+                    :date_format => '', :parent_issue_dates => 'derived') do
+        attrs = {:project => project, :author => user, :tracker_id => 1, :status_id => 1}
+        first = Issue.generate!(attrs.merge(:due_date => '2026-12-16'))
+        parent = Issue.generate!(attrs.dup)
+        child = Issue.generate!(attrs.merge(:parent_issue_id => parent.id, :start_date => '2026-12-17',
+                                            :due_date => '2026-12-18'))
+        later = Issue.generate!(attrs.merge(:parent_issue_id => parent.id, :start_date => '2026-12-23',
+                                            :due_date => '2026-12-24'))
+        last = Issue.generate!(attrs.dup)
+        IssueRelation.create!(:issue_from => first, :issue_to => parent.reload, :relation_type => 'precedes')
+        IssueRelation.create!(:issue_from => parent, :issue_to => last, :relation_type => 'precedes')
+        Issue.where(:project => project).update_all(:updated_on => 1.hour.ago)
+        data = {:project_id => project.id, :subject => 'Early', :parent_issue_id => parent.id, :start_date => '2026-12-20'}
+        steps = [
+          [:patch, "/issues/#{first.id}.xml", {:due_date => '2026-12-18'}, 204],
+          [:post, '/issues.json', data, 422],
+          [:put, "/issues/#{child.id}.xml", {:start_date => '2026-12-19'}, 422],
+          [:patch, "/issues/#{child.id}.json", {:due_date => '2026-12-25'}, 204]
+        ]
+        assert_issue_changes(steps, {'X-Redmine-API-Key' => token.value})
+        assert_equal Date.new(2026, 12, 21), child.reload.start_date
+        assert_equal Date.new(2026, 12, 23), later.reload.start_date
+        assert_equal child.due_date, parent.reload.due_date
+        assert_equal Date.new(2026, 12, 28), last.reload.start_date
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    project&.reload&.destroy!
+    user&.destroy!
+  end
+
+  test 'issue updates respect disabled dates and preserve converging dependency history' do
+    https!
+    user = User.generate!(:language => 'en', :admin => true)
+    tracker = Tracker.create!(:name => 'Start only', :default_status_id => 1)
+    tracker.core_fields = Tracker::CORE_FIELDS - %w[due_date]
+    tracker.save!
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1, tracker.id])
+    token = Token.create!(:user => user, :action => 'api')
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0', :non_working_week_days => %w[6 7]) do
+        attrs = {:project => project, :author => user, :tracker_id => 1, :status_id => 1}
+        first = Issue.generate!(attrs.dup)
+        short = Issue.generate!(attrs.merge(:tracker_id => tracker.id))
+        long = Issue.generate!(attrs.dup)
+        last = Issue.generate!(attrs.dup)
+        [[first, short, 0], [first, long, 2], [short, last, 0], [long, last, 0]].each do |from, to, delay|
+          IssueRelation.create!(:issue_from => from, :issue_to => to, :relation_type => 'precedes', :delay => delay)
+        end
+        Issue.where(:project => project).update_all(:updated_on => 1.hour.ago)
+        path = "/issues/#{first.id}.json"
+        steps = [
+          [:patch, path, {:due_date => '2026-12-18'}, 204],
+          [:patch, path, {:due_date => '2026-12-17'}, 204]
+        ]
+        assert_issue_changes(steps, {'X-Redmine-API-Key' => token.value})
+        assert_nil short.reload.due_date
+        assert_equal Date.new(2026, 12, 18), short.start_date
+        assert_equal Date.new(2026, 12, 23), last.reload.start_date
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    project&.reload&.destroy!
+    tracker&.destroy!
+    user&.destroy!
+  end
+
   test 'issue updates compare journal mail and webhook arguments with Rails' do
     https!
     user = User.generate!(:language => 'en', :admin => true)
@@ -396,14 +512,18 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                     :protocol => 'https', :host_name => 'redmine.example') do
         issue = Issue.generate!(:project => project, :author => user, :tracker_id => 1, :status_id => 1)
         Issue.generate!(:project => project, :author => user, :tracker_id => 1, :parent_issue_id => issue.id)
-        issue.reload.update_columns(:updated_on => 1.hour.ago)
+        predecessor = Issue.generate!(:project => project, :author => user, :tracker_id => 1, :status_id => 1)
+        successor = Issue.generate!(:project => project, :author => user, :tracker_id => 1, :status_id => 1)
+        IssueRelation.create!(:issue_from => predecessor, :issue_to => successor, :relation_type => 'precedes')
+        Issue.where(:project => project).update_all(:updated_on => 1.hour.ago)
         path = "/issues/#{issue.id}.json"
         clear_enqueued_jobs
         steps = [
           [:patch, path, {:subject => 'Update & review', :notes => 'Ready'}, 204],
           [:put, path, {:subject => 'Revised', :notes => 'Hidden', :private_notes => true}, 204],
           [:put, path, {:subject => ''}, 422],
-          [:patch, path, {:project_id => destination.id}, 204]
+          [:patch, path, {:project_id => destination.id}, 204],
+          [:patch, "/issues/#{predecessor.id}.json", {:due_date => '2026-12-18'}, 204]
         ]
         before = ActionMailer::Base.deliveries.size
         assert_resource_writes(steps, {'X-Redmine-API-Key' => token.value}, :issue, []) do |target, result|
@@ -413,9 +533,11 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           messages = ActionMailer::Base.deliveries.drop(before)
           before += messages.size
           assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('issue_mail')
-          assert_equal [reader.mail], messages.flat_map(&:to) if response.status == 204
+          if response.status == 204
+            assert_equal [reader.mail] * (target == path ? 1 : 2), messages.flat_map(&:to)
+          end
         end
-        assert_equal 4, enqueued_jobs.count {|job| job[:job] == WebhookJob}
+        assert_equal 6, enqueued_jobs.count {|job| job[:job] == WebhookJob}
       end
     end
   ensure
