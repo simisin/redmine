@@ -334,6 +334,13 @@ def document(root: str, items: list[dict] | dict, format_name: str, **metadata: 
     return _encode(encoder(root, items, metadata))
 
 
+_ISSUE_HISTORY = {
+    (sqlite3.SQLITE_INSERT, "journals", None),
+    (sqlite3.SQLITE_INSERT, "journal_details", None),
+    (sqlite3.SQLITE_INSERT, "watchers", None),
+}
+
+
 class WriteOperation(Enum):
     """Each authenticated mutation grants only its direct SQLite operations."""
 
@@ -349,6 +356,15 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "issues", "lock_version"),
         (sqlite3.SQLITE_DELETE, "issue_categories", None),
     })
+    CREATE_RELATION = frozenset(_ISSUE_HISTORY | {
+        (sqlite3.SQLITE_INSERT, "issue_relations", None),
+        (sqlite3.SQLITE_INSERT, "custom_values", None),
+        (sqlite3.SQLITE_UPDATE, "issues", "start_date"),
+        (sqlite3.SQLITE_UPDATE, "issues", "due_date"),
+        (sqlite3.SQLITE_UPDATE, "issues", "lock_version"),
+        (sqlite3.SQLITE_UPDATE, "issues", "updated_on"),
+    })
+    DELETE_RELATION = frozenset(_ISSUE_HISTORY | {(sqlite3.SQLITE_DELETE, "issue_relations", None)})
     CREATE_VERSION = frozenset({
         (sqlite3.SQLITE_INSERT, "versions", None),
         (sqlite3.SQLITE_INSERT, "custom_values", None),
@@ -365,10 +381,7 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "issues", "fixed_version_id"),
         (sqlite3.SQLITE_UPDATE, "issues", "lock_version"),
         (sqlite3.SQLITE_UPDATE, "issues", "updated_on"),
-        (sqlite3.SQLITE_INSERT, "journals", None),
-        (sqlite3.SQLITE_INSERT, "journal_details", None),
-        (sqlite3.SQLITE_INSERT, "watchers", None),
-    })
+    } | _ISSUE_HISTORY)
     DELETE_VERSION = frozenset({
         (sqlite3.SQLITE_UPDATE, "projects", "default_version_id"),
         (sqlite3.SQLITE_DELETE, "versions", None),

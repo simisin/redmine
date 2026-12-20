@@ -10,12 +10,11 @@ from pathlib import Path
 
 from python_catalog import MAX_ROWS, WriteOperation, document
 from python_core_auth import Caller, authenticated_snapshot
-from python_core_custom_fields import _list_values
+from python_core_journals import IssueJournals
 from python_core_projects import VERSION_SHARING, InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
 from python_core_resources import issue_project_access, issue_resource_access
 from python_core_version_fields import prepare_fields, save_fields
 from python_core_versions import read_versions
-from python_core_watchers import insert_watcher, watcher_visible
 from python_core_writes import FieldError, WriteResponse, decode_body, unique_fields, validation_errors
 from python_tracker_xml_route import _text
 
@@ -165,21 +164,6 @@ def _delete(db, vid):
     return WriteResponse(204)
 
 
-def _auto_watch(db, issue, user, action):
-    if not user or not watcher_visible(db, issue, user, "add_issue_watchers"):
-        return
-    uid = user.user["id"]
-    pref = db.execute("SELECT others FROM user_preferences WHERE user_id=?", (uid,)).fetchone()
-    if pref:
-        match = re.search(r"^:?auto_watch_on:\n((?:- [a-z_]+\n?)+)", pref[0] or "", re.M)
-        options = _list_values("---\n" + match[1]) if match else []
-    else:
-        default = db.execute("SELECT value FROM settings WHERE name='default_users_auto_watch_on'").fetchone()
-        options = _list_values(default[0]) if default else ["issue_created", "issue_contributed_to"]
-    if action in options:
-        insert_watcher(db, issue, uid)
-
-
 def _unshare(db, vid, caller, stamp):
     issues = db.execute("""
         SELECT i.id,i.assigned_to_id FROM issues i JOIN projects target ON target.id=i.project_id
@@ -188,25 +172,13 @@ def _unshare(db, vid, caller, stamp):
     """ + VERSION_SHARING + ") ORDER BY i.id LIMIT ?", (vid, vid, MAX_ROWS + 1)).fetchall()
     if not issues:
         return
-    events = db.execute("SELECT value FROM settings WHERE name='notified_events'").fetchone()
-    if len(issues) > MAX_ROWS or not events or {"issue_updated", "issue_fixed_version_updated"}.intersection(
-            _list_values(events[0])):
-        raise ValueError("Bulk issue changes or mail delivery require Rails")
+    if len(issues) > MAX_ROWS:
+        raise ValueError("Bulk issue changes require Rails")
+    history = IssueJournals(db, caller, stamp, fixed_version=True)
     for issue, assigned in issues:
         db.execute("UPDATE issues SET fixed_version_id=NULL,updated_on=?,lock_version=lock_version+1 WHERE id=?",
                    (stamp, issue))
-        journal = db.execute("""
-            INSERT INTO journals(journalized_type,journalized_id,user_id,notes,created_on,updated_on,private_notes)
-            VALUES('Issue',?,?,'',?,?,0)
-        """, (issue, caller.user["id"], stamp, stamp)).lastrowid
-        db.execute("""
-            INSERT INTO journal_details(journal_id,property,prop_key,old_value,value)
-            VALUES(?,'attr','fixed_version_id',?,NULL)
-        """, (journal, str(vid)))
-        _auto_watch(db, issue, caller, "issue_contributed_to")
-        user = db.execute("SELECT id,admin FROM users WHERE id=? AND type='User' AND status=1", (assigned,)).fetchone()
-        if user:
-            _auto_watch(db, issue, Caller(user, None), "issue_assigned_to_me")
+        history.add(issue, assigned, "attr", "fixed_version_id", str(vid), None)
 
 
 def change_version(path: Path, route: re.Match, method: str, credential: tuple[bytes, bytes],

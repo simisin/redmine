@@ -1700,6 +1700,149 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.db.executescript("DELETE FROM enabled_modules WHERE name='issue_tracking';")
             self.assertEqual(403, (await client.get(path, headers=key)).status_code)
 
+    def _relation_credentials(self):
+        credentials = self._issue_credentials()
+        self.db.executescript("""
+            ALTER TABLE issues ADD COLUMN lock_version INTEGER NOT NULL DEFAULT 0;
+            DELETE FROM issue_relations;
+            UPDATE roles SET permissions=permissions || '- :manage_issue_relations\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='view_issues manage_issue_relations';
+            INSERT INTO settings VALUES('notified_events','--- []\n');
+            INSERT INTO issues(id,project_id,is_private,root_id) VALUES(7,1,0,7),(8,1,0,8),(9,1,0,9);
+        """)
+        return credentials
+
+    async def test_relation_write_policy_and_endpoint_visibility(self):
+        oauth, key = self._relation_credentials()
+        path = "/issues/1/relations.json"
+        data = {"relation": {"issue_to_id": 5}}
+        async with self._account_client("off", relation_mode="oauth+api-key") as client:
+            self.assertEqual(405, (await client.post(path, headers=oauth, json=data)).status_code)
+        async with self._account_client("off", scheme="http", relation_write_mode="oauth") as client:
+            self.assertEqual(403, (await client.post(path, headers=oauth, json=data)).status_code)
+        async with self._account_client("off", relation_write_mode="oauth") as client:
+            self.assertEqual(401, (await client.post(path, json=data)).status_code)
+            self.assertEqual(403, (await client.post(path, headers=key, json=data)).status_code)
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            self.assertEqual(405, (await client.delete(path, headers=oauth)).status_code)
+            self.assertEqual(405, (await client.post("/relations/1.json", headers=oauth, json=data)).status_code)
+            self.assertEqual(400, (await client.post(path + "?x=1", headers=oauth, json=data)).status_code)
+            hidden = {"relation": {"issue_to_id": 2}}
+            r = await client.post(path, headers=oauth, json=hidden)
+            self.assertEqual(422, r.status_code)
+            self.assertEqual(["Related issue cannot be blank"], r.json()["errors"])
+            self.assertEqual(403, (await client.post("/issues/2/relations.json", headers=oauth, json=data)).status_code)
+            self.assertEqual(404, (await client.post("/issues/42/relations.xml", headers=oauth, json=data)).status_code)
+            r = await client.post(path, headers=oauth, json={"relation": {"issue_to_id": 3}})
+            self.assertEqual(422, r.status_code)
+            self.assertIn("same project", r.json()["errors"][0])
+            for scopes in ("view_issues", "manage_issue_relations"):
+                self.db.executescript(f"UPDATE oauth_access_tokens SET scopes='{scopes}';")
+                self.assertEqual(403, (await client.post(path, headers=oauth, json=data)).status_code)
+            self.db.executescript("""
+                UPDATE oauth_access_tokens SET scopes='view_issues manage_issue_relations';
+                INSERT INTO settings VALUES('cross_project_issue_relations','1');
+            """)
+            r = await client.post(path, headers=oauth, data={"relation[issue_to_id]": " #3 "})
+            self.assertEqual(201, r.status_code)
+            url = "/relations/1.xml"
+            self.db.executescript("DELETE FROM member_roles WHERE member_id=5;")
+            self.assertEqual(403, (await client.delete(url, headers=oauth)).status_code)
+            self.db.executescript("INSERT INTO member_roles VALUES(5,9,10,NULL); UPDATE projects SET status=5;")
+            self.assertEqual(403, (await client.delete(url, headers=oauth)).status_code)
+            self.db.executescript("UPDATE projects SET status=1 WHERE id=2;")
+            self.assertEqual(204, (await client.delete(url, headers=oauth)).status_code)
+            self.assertEqual(404, (await client.delete(url, headers=oauth)).status_code)
+            self.db.executescript("INSERT INTO issue_relations VALUES(2,3,999,'relates',NULL);")
+            self.assertEqual(403, (await client.delete("/relations/2.json", headers=oauth)).status_code)
+
+    async def test_relation_direction_history_types_and_concurrency(self):
+        oauth, key = self._relation_credentials()
+        path = "/issues/5/relations.json"
+        async with self._account_client("off", relation_write_mode="oauth+api-key") as client:
+            types = [("relates", "relates"), ("blocks", "blocked"), ("duplicates", "duplicated"),
+                     ("copied_to", "copied_from"), ("precedes", "follows")]
+            for stored, reverse in types:
+                data = {"relation": {"issue_to_id": 1, "relation_type": reverse, "delay": 2}}
+                responses = await asyncio.gather(*(client.post(path, headers=key, json=data) for _ in range(3)))
+                self.assertEqual([201, 422, 422], sorted(r.status_code for r in responses))
+                r = next(r for r in responses if r.status_code == 201)
+                entry = r.json()["relation"]
+                self.assertEqual((1, 5, stored), (entry["issue_id"], entry["issue_to_id"], entry["relation_type"]))
+                self.assertEqual(2 if stored == "precedes" else None, entry["delay"])
+                self.assertEqual(f"https://redmine.example/relations/{entry['id']}", r.headers["location"])
+                self.assertIn("no-store", r.headers["cache-control"])
+                url = f"/relations/{entry['id']}.json"
+                self.assertEqual(204, (await client.delete(url, headers=oauth)).status_code)
+                details = self.db.execute("""
+                    SELECT j.journalized_id,d.prop_key,d.old_value,d.value FROM journal_details d
+                    JOIN journals j ON j.id=d.journal_id WHERE d.property='relation' ORDER BY d.id DESC LIMIT 4
+                """).fetchall()
+                self.assertEqual([(5, reverse, "1", None), (1, stored, "5", None),
+                                  (5, reverse, None, "1"), (1, stored, None, "5")], details)
+            self.assertIsNotNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+
+    async def test_relation_schedule_inheritance_cycles_and_batches(self):
+        oauth, key = self._relation_credentials()
+        self.db.executescript("""
+            UPDATE issues SET start_date='2026-12-17',due_date='2026-12-18';
+            UPDATE issues SET lft=1,rgt=4 WHERE id=5;
+            UPDATE issues SET root_id=5,parent_id=5,lft=2,rgt=3 WHERE id=7;
+            INSERT INTO settings VALUES('non_working_week_days','---\n- ''6''\n- ''7''\n');
+        """)
+        async with self._account_client("off", relation_write_mode="oauth+api-key") as client:
+            async def add(source, target, kind="precedes"):
+                return await client.post(f"/issues/{source}/relations.json", headers=oauth,
+                                         json={"relation": {"issue_to_id": target, "relation_type": kind}})
+            self.assertEqual(422, (await add(5, 7, "relates")).status_code)
+            self.assertEqual(201, (await add(5, 8)).status_code)
+            self.assertEqual(422, (await add(8, 7)).status_code)
+            self.assertEqual(201, (await add(1, 5)).status_code)
+            dates = self.db.execute("""
+                SELECT id,start_date,due_date,lock_version FROM issues WHERE id IN (5,7,8) ORDER BY id
+            """).fetchall()
+            self.assertEqual([(5, "2026-12-21", "2026-12-22", 1), (7, "2026-12-21", "2026-12-22", 1),
+                              (8, "2026-12-23", "2026-12-24", 2)], dates)
+            self.assertEqual(422, (await add(8, 1)).status_code)
+            self.assertEqual(201, (await add(7, 9, "blocks")).status_code)
+            self.assertEqual(201, (await add(9, 8, "blocks")).status_code)
+            self.assertEqual(422, (await add(8, 7, "blocks")).status_code)
+            self.assertEqual(422, (await add(1, "7,#9,unknown", "duplicates")).status_code)
+            self.assertEqual([(7,), (9,)], self.db.execute(
+                "SELECT issue_to_id FROM issue_relations WHERE relation_type='duplicates' ORDER BY id").fetchall())
+            self.assertEqual(400, (await add(1, [5] * 101)).status_code)
+            # A failed canonical insert must not reuse the preceding target's success or Location.
+            r = await add(9, [5, 1], "duplicated")
+            self.assertEqual(422, r.status_code)
+            self.assertEqual(["has already been taken"], r.json()["errors"])
+            self.assertNotIn("location", r.headers)
+            self.assertTrue(self.db.execute(
+                "SELECT 1 FROM issue_relations WHERE issue_from_id=5 AND issue_to_id=9").fetchone())
+
+    async def test_relation_schedule_and_history_rollback_on_callback_or_sql_failure(self):
+        _, key = self._relation_credentials()
+        self.db.executescript("""
+            UPDATE issues SET due_date='2026-12-18' WHERE id=1;
+            DELETE FROM settings WHERE name='notified_events';
+        """)
+        path = "/issues/1/relations.xml"
+        xml = b"<relation><issue_to_id>5</issue_to_id><relation_type>precedes</relation_type></relation>"
+        headers = {**key, "Content-Type": "application/xml"}
+        async with self._account_client("off", relation_write_mode="oauth+api-key") as client:
+            for setup in ("", "INSERT INTO settings VALUES('notified_events','--- []\n'),('webhooks_enabled','1');",
+                          """DELETE FROM settings WHERE name='webhooks_enabled';
+                             CREATE TRIGGER fail_add AFTER INSERT ON issue_relations BEGIN DELETE FROM users; END;"""):
+                self.db.executescript(setup)
+                self.assertEqual(503, (await client.post(path, headers=headers, content=xml)).status_code)
+                self.assertEqual((None, 0), self.db.execute("SELECT start_date,lock_version FROM issues WHERE id=5").fetchone())
+                self.assertFalse(self.db.execute("SELECT 1 FROM issue_relations").fetchone())
+                self.assertEqual(4, self.db.execute("SELECT count(*) FROM journals").fetchone()[0])
+                self.assertIsNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            self.db.executescript("DROP TRIGGER fail_add;")
+            r = await client.post(path, headers=headers, content=xml)
+            self.assertEqual(201, r.status_code)
+            self.assertIn(b"<delay>0</delay>", r.content)
+
     def _version_credentials(self):
         credentials = self._issue_credentials()
         self._field_schema()
@@ -2545,6 +2688,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                  "REDMINE_PYTHON_CORE_CATEGORY_WRITE_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_VERSION_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_VERSION_WRITE_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_RELATION_WRITE_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_WIKI_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_NEWS_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_DOCUMENT_MODE": "oauth+api-key",
@@ -2620,6 +2764,13 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 url = f"/versions/{version['id']}.json"
                 self.assertEqual(204, (await client.patch(url, headers=key, data={"version[status]": "locked"})).status_code)
                 self.assertEqual("locked", (await client.get(url, headers=key)).json()["version"]["status"])
+                self.assertEqual(204, (await client.delete(url, headers=key)).status_code)
+                self.db.executescript("INSERT INTO settings VALUES('notified_events','--- []\n');")
+                created = await client.post("/issues/2/relations.json", headers=key,
+                                            json={"relation": {"issue_to_id": 5, "relation_type": "blocked"}})
+                self.assertEqual(201, created.status_code)
+                url = f"/relations/{created.json()['relation']['id']}.json"
+                self.assertEqual("blocks", (await client.get(url, headers=key)).json()["relation"]["relation_type"])
                 self.assertEqual(204, (await client.delete(url, headers=key)).status_code)
                 self.assertEqual(200, (await client.get("/users.xml?status=*", headers=key)).status_code)
                 self.assertEqual(200, (await client.head("/users.json", headers=key)).status_code)

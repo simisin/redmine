@@ -81,8 +81,13 @@ def validation_errors(db: sqlite3.Connection, uid: int, language: bytes,
             text = label(locale, error.code, indent=8)
         except ValueError:
             text = label("en", error.code, indent=8)
+        if error.field == "base" and not error.custom:
+            messages.append(text)
+            continue
         if error.custom:
             name = error.field
+        elif error.field == "relation_type":
+            name = "Relation type"
         elif error.field == "wiki_page_title":
             name = "Wiki page title"
         else:
