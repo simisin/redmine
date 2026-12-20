@@ -240,6 +240,8 @@ The caller needs `add_issues` in an active project with issue tracking enabled. 
 
 Count all issues in the destination column, including private issues. Keep the capacity checks, root bounds, initial lock version of one, custom values, watcher rows, upload claims and queued events in the same immediate transaction. Compare stored rows as well as response bytes. Test competing requests for the last slot and rollback with a missing queue. A rejected WIP or field validation returns 422. A storage or queue failure returns 503.
 
+For Rails comparisons, record the delivery count before POST and drain only `Mailer::DeliveryJob` after each request. A prior test may leave the mail adapter in inline mode. Counting from after POST would miss those deliveries. Compare new recipients and subjects even on validation failures.
+
 Run the mail worker against a local test relay until it reports an empty queue. It checks current visibility, address, preferences and the issue timestamp before sending. Investigate any unresolved `sending` state before retrying. The queue accepts up to 256 candidate addresses per write.
 
 ```sh

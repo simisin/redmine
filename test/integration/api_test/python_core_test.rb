@@ -117,13 +117,15 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
         attrs = {:project_id => project.id, :subject => 'Release & review', :description => 'New issue',
                  :watcher_user_ids => [reader.id], :done_ratio => 40}
         steps = [[:post, '/issues.json', attrs, 201], [:post, '/issues.json', attrs.merge(:subject => ''), 422]]
+        # Mail may run inline during POST or through the test queue.
+        before = ActionMailer::Base.deliveries.size
         assert_resource_writes(steps, {'X-Redmine-API-Key' => token.value}, :issue, []) do |path, result|
           jobs = enqueued_jobs.select {|job| job[:job] == WebhookJob}
           assert_equal jobs.pluck(:args), result.fetch('hooks'), path
           assert_equal 1, jobs.size
-          before = ActionMailer::Base.deliveries.size
           perform_enqueued_jobs(:only => Mailer::DeliveryJob)
           messages = ActionMailer::Base.deliveries.drop(before)
+          before += messages.size
           assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('issue_mail')
           assert_equal [reader.mail], messages.flat_map(&:to) if response.status == 201
         end
