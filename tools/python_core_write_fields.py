@@ -22,12 +22,17 @@ ARRAYS = {
                 "enabled_module_names": ("enabled_module_name", "name")},
 }
 BOOLEANS = {"group": {"twofa_required"}, "project": {"is_public", "inherit_members"}}
+ATTACHABLE = {"news", "document"}
 
 
 def _json(data, name):
-    if not isinstance(data, dict) or set(data) != {name} or not isinstance(data[name], dict):
+    if not isinstance(data, dict) or not isinstance(data.get(name), dict):
         raise InvalidProjectQuery
-    return data[name]
+    if set(data) == {name}:
+        return data[name]
+    if name in ATTACHABLE and set(data) == {name, "attachments"} and "uploads" not in data[name]:
+        return dict(data[name], uploads=data["attachments"])
+    raise InvalidProjectQuery
 
 
 def _scalar(node):
@@ -45,6 +50,16 @@ def _xml(root, name):
         raise InvalidProjectQuery
     pairs = []
     for node in root:
+        if name in ATTACHABLE and node.tag == "uploads":
+            if node.attrib != {"type": "array"} or (node.text or "").strip() or (node.tail or "").strip():
+                raise InvalidProjectQuery
+            uploads = []
+            for upload in node:
+                if upload.tag != "upload" or upload.attrib or (upload.text or "").strip() or (upload.tail or "").strip():
+                    raise InvalidProjectQuery
+                uploads.append(unique_fields([(part.tag, _scalar(part)) for part in upload]))
+            pairs.append(("uploads", uploads))
+            continue
         if node.tag in ARRAYS.get(name, {}):
             pairs.append((node.tag, _array(node, ARRAYS[name][node.tag])))
             continue
@@ -85,7 +100,17 @@ def _array(node, tags):
 
 def _form(pairs, name):
     fields, custom, arrays = [], [], defaultdict(list)
+    uploads = defaultdict(list)
+    source = None
     for key, value in pairs:
+        if name in ATTACHABLE:
+            upload = re.fullmatch(rf"(attachments|{name}\[uploads\])\[([0-9]+)\]\[([a-z_]+)\]", key)
+            if upload:
+                if source and source != upload[1]:
+                    raise InvalidProjectQuery
+                source = upload[1]
+                uploads[upload[2]].append((upload[3], value))
+                continue
         scalar = re.fullmatch(rf"{name}\[([a-z_]+)\]", key)
         field = re.fullmatch(rf"{name}\[custom_field_values\]\[([0-9]+)\]", key)
         array = re.fullmatch(rf"{name}\[([a-z_]+)\]\[\]", key)
@@ -97,6 +122,8 @@ def _form(pairs, name):
             custom.append((field[1], value))
         else:
             raise InvalidProjectQuery
+    if uploads:
+        fields.append(("uploads", {key: unique_fields(parts) for key, parts in uploads.items()}))
     if custom:
         fields.append(("custom_field_values", unique_fields(custom)))
     fields.extend(arrays.items())

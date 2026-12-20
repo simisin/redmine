@@ -1569,6 +1569,144 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(403, (await client.get("/memberships/7.json", headers=oauth)).status_code)
             self.assertEqual(404, (await client.get("/memberships/999.xml", headers=key)).status_code)
 
+    def _content_credentials(self):
+        self.db.executescript(ISSUE_INCLUDES + DOCUMENTS + NEWS)
+        credentials = self._account_credentials()
+        self._field_schema()
+        self.db.executescript("""
+            ALTER TABLE user_preferences ADD COLUMN time_zone TEXT;
+            CREATE TABLE reactions(reactable_type TEXT,reactable_id INTEGER);
+            INSERT INTO reactions VALUES('News',1),('Comment',2),('Comment',3);
+            UPDATE enumerations SET is_default=1 WHERE id=4;
+            UPDATE roles SET permissions='---\n- :manage_news\n- :add_documents\n- :edit_documents\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='manage_news add_documents edit_documents delete_documents';
+            INSERT INTO attachments(id,author_id,filename,created_on,digest,filesize) VALUES
+                (20,21,'plan.txt','2025-02-01','aa',5),(21,22,'draft.txt','2025-02-02','bb',8);
+        """)
+        return credentials
+
+    async def test_content_write_modes_and_permissions(self):
+        oauth, key = self._content_credentials()
+        path = "/projects/cookbook/news.json"
+        attrs = {"news": {"title": "New", "description": "Details"}}
+        async with self._account_client(news_mode="oauth+api-key") as client:
+            self.assertEqual(405, (await client.post(path, headers=key, json=attrs)).status_code)
+        async with self._account_client("off", news_mode="oauth+api-key", news_write_mode="oauth",
+                                        document_write_mode="oauth+api-key") as client:
+            self.assertEqual(401, (await client.post(path, json=attrs)).status_code)
+            self.assertEqual(403, (await client.post(path, headers=key, json=attrs)).status_code)
+            self.assertEqual(405, (await client.post("/projects/1/files.json", headers=key, json=attrs)).status_code)
+            for pid in (2, 3, 4, 5, 6):
+                response = await client.post(f"/projects/{pid}/news.json", headers=oauth, json=attrs)
+                self.assertEqual(403, response.status_code)
+            self.assertEqual(403, (await client.delete("/documents/2.json", headers=oauth)).status_code)
+            self.assertEqual(204, (await client.post(path, headers=oauth, json=attrs)).status_code)
+            self.assertEqual((21,), self.db.execute(
+                "SELECT user_id FROM watchers WHERE watchable_type='News' AND watchable_id=8").fetchone())
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_news';")
+            self.assertEqual(403, (await client.post(path, headers=oauth, json=attrs)).status_code)
+
+    async def test_news_write_cleanup_and_callbacks(self):
+        _, key = self._content_credentials()
+        async with self._account_client(news_write_mode="oauth+api-key") as client:
+            attrs = {"news": {"title": "Update", "description": "Body", "author_id": 22}}
+            self.db.executescript("INSERT INTO settings VALUES('notified_events','---\n- news_added\n');")
+            response = await client.post("/news.json?project_id=1", headers=key, json=attrs)
+            self.assertEqual(503, response.status_code)
+            self.assertEqual(7, self.db.execute("SELECT count(*) FROM news").fetchone()[0])
+            path = "/news/1.json"
+            self.assertEqual(204, (await client.patch(path, headers=key, json=attrs)).status_code)
+            self.assertEqual(("Update", 21), self.db.execute("SELECT title,author_id FROM news WHERE id=1").fetchone())
+            self.db.executescript("INSERT INTO settings VALUES('webhooks_enabled','1');")
+            self.assertEqual(503, (await client.delete(path, headers=key)).status_code)
+            self.assertEqual(4, self.db.execute("SELECT count(*) FROM comments").fetchone()[0])
+            self.db.executescript("UPDATE settings SET value='0' WHERE name='webhooks_enabled';")
+            self.assertEqual(204, (await client.delete(path, headers=key)).status_code)
+            self.assertEqual([(3,), (4,)], self.db.execute("SELECT id FROM comments ORDER BY id").fetchall())
+            self.assertEqual([("Comment", 2), ("Comment", 3)],
+                             self.db.execute("SELECT * FROM reactions ORDER BY reactable_id").fetchall())
+
+    async def test_content_write_partial_update_keeps_existing_description(self):
+        oauth, _ = self._content_credentials()
+        text = "long text " * 1000
+        with self.db:
+            self.db.execute("UPDATE news SET description=? WHERE id=1", (text,))
+            self.db.execute("UPDATE documents SET description=? WHERE id=2", (text,))
+        async with self._account_client(news_write_mode="oauth", document_write_mode="oauth") as client:
+            for model, table, rid in (("news", "news", 1), ("document", "documents", 2)):
+                path = f"/{table}/{rid}.json"
+                result = await client.patch(path, headers=oauth, json={model: {"title": "Updated"}})
+                self.assertEqual(204, result.status_code)
+                self.assertEqual(("Updated", text), self.db.execute(
+                    f"SELECT title,description FROM {table} WHERE id=?", (rid,)).fetchone())
+
+    async def test_document_write_defaults_custom_fields_and_storage(self):
+        oauth, key = self._content_credentials()
+        async with self._account_client(document_write_mode="oauth+api-key") as client:
+            path = "/projects/1/documents.json"
+            data = {"document": {"title": "Guide", "custom_field_values": {"70": ["New", "Plan"]}}}
+            response = await client.post(path, headers=oauth, json=data)
+            self.assertEqual(201, response.status_code)
+            self.assertEqual("https://redmine.example/documents/5", response.headers["location"])
+            doc = response.json()["document"]
+            self.assertEqual(4, doc["category"]["id"])
+            self.assertEqual(["New", "Plan"], doc["custom_fields"][0]["value"])
+            self.db.executescript("UPDATE tokens SET user_id=23; INSERT INTO settings VALUES('notified_events',"
+                                  "'---\n- document_added\n');")
+            self.assertEqual(503, (await client.post(path, headers=key, json=data)).status_code)
+            self.assertEqual(503, (await client.delete("/documents/1.xml", headers=key)).status_code)
+            self.assertEqual(204, (await client.delete("/documents/5.json", headers=key)).status_code)
+            self.assertEqual([(1, 3)], self.db.execute(
+                "SELECT customized_id,count(*) FROM custom_values WHERE customized_type='Document' GROUP BY 1").fetchall())
+
+    async def test_upload_write_atomic_claims_and_reuse(self):
+        oauth, _ = self._content_credentials()
+        async with self._account_client(document_write_mode="oauth", news_write_mode="oauth") as client:
+            path = "/projects/1/documents.json"
+            item = {"token": "20.aa", "filename": "dir/notes?.txt", "description": " Draft "}
+            ambiguous = {"document": {"title": "New", "uploads": [item]}, "attachments": []}
+            self.assertEqual(400, (await client.post(path, headers=oauth, json=ambiguous)).status_code)
+            self.db.executescript("UPDATE attachments SET filesize='unknown' WHERE id=20;")
+            result = await client.post(path, headers=oauth, json={"document": {"title": "New", "uploads": [item]}})
+            self.assertEqual(503, result.status_code)
+            self.db.executescript("UPDATE attachments SET filesize=5 WHERE id=20;")
+            for uploads, status in (([item, item], 422), ([item, {"token": "21.bb"}], 422),
+                                    ([{"file": "invalid"}], 400), ([{"token": 12}], 400)):
+                result = await client.post(path, headers=oauth, json={"document": {"title": "New", "uploads": uploads}})
+                self.assertEqual(status, result.status_code)
+            self.db.executescript("INSERT INTO settings VALUES('attachment_extensions_denied','.txt');")
+            data = {"document": {"title": "Guide"}, "attachments": [item]}
+            self.assertEqual(422, (await client.post(path, headers=oauth, json=data)).status_code)
+            self.db.executescript("DELETE FROM settings WHERE name='attachment_extensions_denied';")
+            pair = await asyncio.gather(*(client.post(path, headers=oauth, json=data) for _ in range(2)))
+            self.assertEqual([201, 422], sorted(result.status_code for result in pair))
+            self.assertEqual(5, self.db.execute("SELECT count(*) FROM documents").fetchone()[0])
+            self.assertEqual(("Document", 5, "notes_.txt", "Draft"), self.db.execute(
+                "SELECT container_type,container_id,filename,description FROM attachments WHERE id=20").fetchone())
+            result = await client.put("/news/1.xml", headers=oauth, data={
+                "news[title]": "Update", "attachments[0][token]": "20.aa",
+            })
+            self.assertEqual(422, result.status_code)
+            self.assertEqual(("Release & notes",), self.db.execute("SELECT title FROM news WHERE id=1").fetchone())
+
+    async def test_upload_write_xml_and_rollback(self):
+        oauth, _ = self._content_credentials()
+        async with self._account_client(news_write_mode="oauth") as client:
+            xml = ('<news><title>News</title><description>New release</description><uploads type="array">'
+                   '<upload><token>20.aa</token><filename>sample.txt</filename></upload></uploads></news>')
+            headers = {**oauth, "Content-Type": "application/xml"}
+            path = "/projects/1/news.xml"
+            self.db.executescript("CREATE UNIQUE INDEX unique_filename ON attachments(filename) WHERE id IN (1,20);"
+                                  "UPDATE attachments SET filename='sample.txt' WHERE id=1;")
+            self.assertEqual(503, (await client.post(path, headers=headers, content=xml)).status_code)
+            self.assertEqual((None,), self.db.execute("SELECT container_id FROM attachments WHERE id=20").fetchone())
+            self.assertEqual(7, self.db.execute("SELECT count(*) FROM news").fetchone()[0])
+            self.assertIsNone(self.db.execute("SELECT id FROM watchers WHERE watchable_type='News'").fetchone())
+            self.db.executescript("DROP INDEX unique_filename;")
+            self.assertEqual(204, (await client.post(path, headers=headers, content=xml)).status_code)
+            self.assertEqual(("News", 8, "sample.txt"), self.db.execute(
+                "SELECT container_type,container_id,filename FROM attachments WHERE id=20").fetchone())
+
     def _project_write_credentials(self):
         self.db.executescript(ISSUE_INCLUDES)
         credentials = self._account_credentials()

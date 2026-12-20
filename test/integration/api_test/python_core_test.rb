@@ -48,6 +48,105 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     "JOIN journals j ON j.id=d.journal_id WHERE d.prop_key='fixed_version_id' ORDER BY d.id"
   ].freeze
 
+  CONTENT_STATE = [
+    'SELECT id,project_id,author_id,title,summary,description,comments_count FROM news ORDER BY id',
+    'SELECT id,project_id,category_id,title,description FROM documents ORDER BY id',
+    "SELECT customized_id,custom_field_id,value FROM custom_values WHERE customized_type='Document' ORDER BY 1,2,3",
+    "SELECT watchable_id,user_id FROM watchers WHERE watchable_type='News' ORDER BY 1,2",
+    "SELECT id,commented_id,content FROM comments WHERE commented_type='News' ORDER BY id",
+    "SELECT reactable_type,reactable_id,user_id FROM reactions ORDER BY 1,2,3",
+    'SELECT id,container_type,container_id,filename,content_type,description FROM attachments ORDER BY id'
+  ].freeze
+
+  test 'content writes match Rails news watchers, comments, document fields and staged attachments' do
+    https!
+    admin = User.generate!(:admin => true, :language => 'en')
+    project = Project.generate!(:enabled_module_names => %w[news documents])
+    token = attachment = field = reaction = nil
+    Rails.logger.silence do
+      token = Token.create!(:user => admin, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      with_settings(:notified_events => [], :webhooks_enabled => '0') do
+        news = News.create!(:project => project, :author => admin, :title => 'Before', :description => 'Body')
+        comment = Comment.create!(:commented => news, :author => admin, :content => 'Keep until deletion')
+        reaction = Reaction.create!(:reactable => comment, :user => admin)
+        Reaction.create!(:reactable => news, :user => admin)
+        upload = json_upload('Document attachment', headers)
+        attachment = Attachment.find_by_token(upload)
+        files = [{:token => upload, :filename => 'notes.txt', :content_type => 'text/plain', :description => ' Test '}]
+        assert_content_parity(
+          [
+            [:post, "/projects/#{project.identifier}/news.json", {:title => '', :description => ''}, 422],
+            [:post, "/news.xml?project_id=#{project.id}", {:title => 'New', :description => 'Text', :author_id => 1}, 204],
+            [:patch, "/news/#{news.id}.json", {:summary => 'Details', :project_id => 1}, 204],
+            [:put, "/news/#{news.id}.xml", {:title => 'x' * 61}, 422],
+            [:delete, "/news/#{news.id}.xml", nil, 204]
+          ], headers, :news
+        )
+        field = DocumentCustomField.create!(:name => 'Audience', :field_format => 'string')
+        doc = Document.create!(:project => project, :title => 'Original', :category_id => 1)
+        path = "/projects/#{project.id}/documents"
+        attrs = {:title => 'Guide', :category_id => 2, :custom_fields => [{:id => field.id, :value => 'Users'}]}
+        assert_content_parity(
+          [
+            [:post, "#{path}.json", {:title => '', :category_id => 999_999}, 422],
+            [:post, "#{path}.json", attrs.merge(:uploads => ['invalid']), 400],
+            [:post, "#{path}.xml?include=attachments", attrs.merge(:uploads => files), 201],
+            [:post, "#{path}.json", attrs, 201],
+            [:patch, "/documents/#{doc.id}.xml", attrs, 204],
+            [:put, "/documents/#{doc.id}.json", {:uploads => files}, 422],
+            [:delete, "/documents/#{doc.id}.json", nil, 204]
+          ], headers, :document
+        )
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    attachment&.reload&.destroy!
+    reaction&.destroy!
+    project&.reload&.destroy!
+    field&.destroy!
+    admin&.destroy!
+  end
+
+  test 'content OAuth writes require the corresponding permission and scope' do
+    https!
+    user = User.generate!(:language => 'en')
+    role = Role.generate!(:permissions => [:manage_news, :add_documents])
+    project = Project.generate!(:enabled_module_names => %w[news documents])
+    User.add_to_project(user, project, role)
+    application = nil
+    Rails.logger.silence do
+      application = Doorkeeper::Application.create!(
+        :name => 'Content Test', :redirect_uri => 'http://localhost/callback', :scopes => 'manage_news add_documents'
+      )
+      with_settings(:notified_events => [], :webhooks_enabled => '0') do
+        %w[manage_news add_documents].each do |scope|
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => user.id, :scopes => scope, :expires_in => 7200
+          )
+          headers = {'Authorization' => "Bearer #{token.plaintext_token}"}
+          path = "/projects/#{project.identifier}"
+          attrs = {:title => 'Report', :description => 'Body'}
+          assert_content_parity([[:post, "#{path}/news.json", attrs, scope == 'manage_news' ? 204 : 403]], headers, :news)
+          doc = attrs.merge(:category_id => 1)
+          status = scope == 'add_documents' ? 201 : 403
+          assert_content_parity([[:post, "#{path}/documents.json", doc, status]], headers, :document)
+        end
+      end
+    end
+  ensure
+    https!(false)
+    if application
+      Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+      application.destroy!
+    end
+    project&.reload&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
   test 'project writes match Rails validation, defaults, reparenting, actions and scheduled removal' do
     https!
     admin = User.generate!(:admin => true, :language => 'en')
@@ -122,7 +221,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
         ]
         queries = PROJECT_STATE + tables.map {|table| "SELECT rowid FROM #{table} ORDER BY rowid"}
         result = native_responses([path], :auth_headers => headers, :writes => [['DELETE', nil]],
-                                  :project_state => queries, :run_deletion => true).first
+                                  :stored_state => queries, :run_deletion => true).first
         assert_equal 204, result.fetch('status')
         perform_enqueued_jobs do
           delete path, :headers => headers
@@ -131,7 +230,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
         assert_nil Project.find_by(:id => child.id)
         assert_nil issue.reload.fixed_version_id
         assert_nil other.reload.default_version_id
-        queries.zip(result.fetch('project_state')).each do |sql, rows|
+        queries.zip(result.fetch('stored_state')).each do |sql, rows|
           assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, sql
         end
         mail = ActionMailer::Base.deliveries.last
@@ -3059,7 +3158,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       [method.upcase, payload]
     end
     state = PROJECT_STATE if key == :project
-    results = native_responses(steps.map(&:second), :auth_headers => headers, :writes => writes, :project_state => state)
+    state = CONTENT_STATE if [:news, :document].include?(key)
+    results = native_responses(steps.map(&:second), :auth_headers => headers, :writes => writes, :stored_state => state)
     steps.zip(results, writes).each do |(method, path, _, expected), result, (_, payload)|
       if payload
         public_send(method, path, :params => JSON.generate(payload),
@@ -3078,6 +3178,14 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
         assert_equal response.headers['Content-Type'], result['headers']['content-type'], path
       end
       yield path, result
+    end
+  end
+
+  def assert_content_parity(steps, headers, key)
+    assert_resource_writes(steps, headers, key, []) do |path, result|
+      CONTENT_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
+        assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, "#{path} #{sql}"
+      end
     end
   end
 
@@ -3102,7 +3210,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
 
   def assert_project_parity(steps, headers, ids)
     assert_resource_writes(steps, headers, :project, ids) do |path, result|
-      PROJECT_STATE.zip(result.fetch('project_state')).each do |sql, rows|
+      PROJECT_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
         assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, "#{path} #{sql}"
       end
     end
@@ -3203,7 +3311,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
-  def native_responses(paths, language = nil, auth_headers: nil, writes: nil, project_state: nil, run_deletion: false)
+  def native_responses(paths, language = nil, auth_headers: nil, writes: nil, stored_state: nil, run_deletion: false)
     database = Rails.root.join(ActiveRecord::Base.connection_db_config.database)
     script = <<~PYTHON
       import asyncio, hashlib, json, sqlite3, sys, tempfile
@@ -3213,6 +3321,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       from urllib.parse import unquote
       sys.path.insert(0, sys.argv[1])
       from python_core import PythonCore
+      import python_core_content_writes
       import python_core_project_writes
       import python_core_project_jobs
       import python_core_project_mail
@@ -3227,8 +3336,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
 
       # The Rails suite freezes time before loading fixtures. A separate
       # process can already be in the next week by the time queries run.
-      credentials, writes, rails_time, project_state, run_deletion = json.load(sys.stdin)
+      credentials, writes, rails_time, stored_state, run_deletion, project_queue = json.load(sys.stdin)
       python_core_project_writes.datetime = QueryClock
+      python_core_content_writes.datetime = QueryClock
       python_core_user_query.datetime = QueryClock
       python_core_time_writes.datetime = QueryClock
       python_core_version_writes.datetime = QueryClock
@@ -3243,7 +3353,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       source.backup(target)
                       target.execute("PRAGMA journal_mode=DELETE")
               database = snapshot
-              if project_state:
+              if project_queue:
                   python_core_project_jobs.initialize(database)
           mode = "oauth+api-key" if credentials else "off"
           app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3],
@@ -3253,6 +3363,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            membership_write_mode=mode, role_mode=mode, group_mode=mode, group_write_mode=mode,
                            relation_mode=mode, relation_write_mode=mode, category_mode=mode, category_write_mode=mode,
                            version_mode=mode, version_write_mode=mode, project_write_mode=mode,
+                           news_write_mode=mode, document_write_mode=mode,
                            wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
                            search_mode=mode, catalog_mode=mode, user_index_mode=mode, custom_field_mode=mode)
           output = []
@@ -3289,8 +3400,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                                 notice=email.get_body(("plain",)).get_content().splitlines()[0])
               if writes:
                   with closing(sqlite3.connect(database)) as db:
-                      if project_state:
-                          result["project_state"] = [db.execute(sql).fetchall() for sql in project_state]
+                      if stored_state:
+                          result["stored_state"] = [db.execute(sql).fetchall() for sql in stored_state]
                       if path.startswith("/groups"):
                           result["groups"] = [
                               [gid, kind, name, bool(required), status, bool(admin)]
@@ -3383,7 +3494,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       'python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s, database.to_s,
       thumbnails, language.to_s, File.expand_path(Attachment.storage_path),
       Redmine::Configuration['avatar_server_url'], *paths,
-      :stdin_data => JSON.generate([auth_headers, writes, Time.current.to_i, project_state, run_deletion])
+      :stdin_data => JSON.generate([auth_headers, writes, Time.current.to_i, stored_state, run_deletion,
+                                    run_deletion || stored_state == PROJECT_STATE])
     )
     assert status.success?, error.lines.last
     JSON.parse(output)

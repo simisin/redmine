@@ -78,7 +78,7 @@ def validation_errors(db: sqlite3.Connection, uid: int, language: bytes,
     locale = anonymous_locale(caller_language(db, uid, language_settings(db)), language)
     messages = []
     for error in errors:
-        indent = 2 if error.code.startswith("error_") else 8
+        indent = 2 if error.code.startswith(("error_", "warning_")) else 8
         try:
             text = label(locale, error.code, indent=indent)
         except ValueError:
