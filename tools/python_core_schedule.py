@@ -9,7 +9,7 @@ from datetime import date, timedelta
 from python_catalog import MAX_ROWS
 from python_core_custom_fields import _list_values
 from python_core_issue_includes import MAX_DEPTH, _rows
-from python_core_journals import IssueJournals
+from python_core_issue_policy import CORE_FIELDS
 from python_core_write_fields import materialize_issue_fields
 
 
@@ -43,9 +43,11 @@ def circular(db: sqlite3.Connection, source: int, target: int, kind: str) -> boo
 
 
 class Schedule:
-    def __init__(self, db: sqlite3.Connection, history: IssueJournals):
+    def __init__(self, db: sqlite3.Connection, stamp: str, record_dates, *, updated=None):
         self.db = db
-        self.history = history
+        self.stamp = stamp
+        self.record_dates = record_dates
+        self.updated = updated
         settings = dict(db.execute("""
             SELECT name,value FROM settings WHERE name IN ('non_working_week_days','parent_issue_dates')
         """))
@@ -72,6 +74,11 @@ class Schedule:
             day = self._next(day + timedelta(days=1))
         return self._next(day)
 
+    def _earliest(self, previous: str, delay: int) -> date:
+        if not isinstance(previous, str) or type(delay) is not int:
+            raise ValueError("Invalid precedence dates or delay")
+        return self._advance(date.fromisoformat(previous), 1 + delay)
+
     def _duration(self, issue: sqlite3.Row) -> int:
         if not issue["start_date"] or not issue["due_date"]:
             return 0
@@ -82,25 +89,35 @@ class Schedule:
             (start + timedelta(days=i)).isoweekday() not in self.off for i in range(extra)
         )
 
-    def _minimum(self, iid: int, day: date) -> date:
+    def minimum(self, iid: int | None, parent: int | None) -> date | None:
+        # A new or reparented issue must use its requested parent before the tree is persisted.
         rows = _rows(self.db, """
             SELECT coalesce(p.due_date,p.start_date),r.delay
-            FROM issues i JOIN issues a ON a.root_id=i.root_id
-            JOIN issue_relations r ON r.issue_to_id=a.id AND r.relation_type='precedes'
-            JOIN issues p ON p.id=r.issue_from_id
-            WHERE i.id=? AND (a.id=i.id OR (? AND a.lft<i.lft AND a.rgt>i.rgt))
-        """, (iid, self.derived))
-        for previous, delay in rows:
-            if previous and delay is not None:
-                day = max(day, self._advance(date.fromisoformat(previous), 1 + delay))
-        return day
+            FROM issue_relations r JOIN issues p ON p.id=r.issue_from_id
+            WHERE r.relation_type='precedes' AND r.delay IS NOT NULL AND
+                (r.issue_to_id=? OR r.issue_to_id IN (
+                    SELECT a.id FROM issues i JOIN issues a ON a.root_id=i.root_id
+                    WHERE i.id=? AND a.lft<=i.lft AND a.rgt>=i.rgt
+                ))
+        """, (iid, parent if self.derived else None))
+        return max((self._earliest(previous, delay)
+                    for previous, delay in rows if previous), default=None)
+
+    def successors(self, iid, start, due, *, depth=0, journal=True):
+        if not (due or start):
+            return
+        for child, delay in _rows(self.db, """
+            SELECT issue_to_id,delay FROM issue_relations
+            WHERE issue_from_id=? AND relation_type='precedes' AND delay IS NOT NULL ORDER BY id
+        """, (iid,)):
+            self.follow(due or start, child, delay, depth + 1, journal)
 
     def _issue(self, iid: int, depth: int) -> sqlite3.Row:
         self.remaining -= 1
         if self.remaining < 0 or depth > MAX_DEPTH:
             raise ValueError("Excessive schedule propagation")
         issue = self.db.execute("""
-            SELECT i.id,i.start_date,i.due_date,i.root_id,i.parent_id,i.lft,i.rgt,i.assigned_to_id,t.fields_bits
+            SELECT i.id,i.project_id,i.start_date,i.due_date,i.root_id,i.parent_id,i.lft,i.rgt,i.assigned_to_id,t.fields_bits
             FROM issues i JOIN trackers t ON t.id=i.tracker_id WHERE i.id=?
         """, (iid,)).fetchone()
         if issue is None:
@@ -110,7 +127,7 @@ class Schedule:
     def follow(self, previous: str | None, iid: int, delay: int, depth=0, journal=True) -> None:
         if not previous:
             return
-        day = self._advance(date.fromisoformat(previous), 1 + delay)
+        day = self._earliest(previous, delay)
         self._move(iid, day, depth, journal)
 
     def _move(self, iid: int, day: date, depth: int, journal: bool) -> None:
@@ -126,15 +143,19 @@ class Schedule:
         start = issue["start_date"]
         if start == day.isoformat():
             return
-        minimum = self._minimum(iid, day)
+        minimum = max(day, self.minimum(iid, issue["parent_id"]) or day)
         if start and start > day.isoformat():
             day = minimum
         day = self._next(day)
-        if day < minimum:
+        bits = issue["fields_bits"] or 0
+        start_disabled = bits & (1 << CORE_FIELDS.index("start_date"))
+        due_disabled = bits & (1 << CORE_FIELDS.index("due_date"))
+        if not start_disabled and day < minimum:
             # Rails rejects an invalid date update but retains the new relation.
             return
-        due = self._advance(day, self._duration(issue))
-        self._save(issue, day.isoformat(), due.isoformat(), depth, journal)
+        start = None if start_disabled else day.isoformat()
+        due = None if due_disabled else self._advance(day, self._duration(issue)).isoformat()
+        self._save(issue, start, due, depth, journal)
 
     def _save(self, issue, start, due, depth, journal):
         if (start, due) == (issue["start_date"], issue["due_date"]):
@@ -142,13 +163,11 @@ class Schedule:
         iid = issue["id"]
         self.db.execute("""
             UPDATE issues SET start_date=?,due_date=?,updated_on=?,lock_version=lock_version+1 WHERE id=?
-        """, (start, due, self.history.stamp, iid))
+        """, (start, due, self.stamp, iid))
         materialize_issue_fields(self.db, iid)
-        for child, delay in _rows(self.db, """
-            SELECT issue_to_id,delay FROM issue_relations
-            WHERE issue_from_id=? AND relation_type='precedes' AND delay IS NOT NULL ORDER BY id
-        """, (iid,)):
-            self.follow(due or start, child, delay, depth + 1, journal)
+        if self.updated is not None:
+            self.updated[iid] = issue["project_id"]
+        self.successors(iid, start, due, depth=depth, journal=journal)
         if self.derived and issue["parent_id"]:
             parent = self._issue(issue["parent_id"], depth + 1)
             low, high = self.db.execute(
@@ -159,6 +178,8 @@ class Schedule:
             self._save(parent, low, high, depth + 1, False)
         if journal:
             # Tracker::CORE_FIELDS controls date visibility in issue history.
-            for key, value, bit in (("due_date", due, 5), ("start_date", start, 4)):
-                if issue[key] != value and not (issue["fields_bits"] or 0) & (1 << bit):
-                    self.history.add(iid, issue["assigned_to_id"], "attr", key, issue[key], value)
+            details = [("attr", key, issue[key], value)
+                       for key, value in (("due_date", due), ("start_date", start))
+                       if issue[key] != value and not (issue["fields_bits"] or 0) & (1 << CORE_FIELDS.index(key))]
+            if details:
+                self.record_dates(iid, issue["assigned_to_id"], details)

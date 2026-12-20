@@ -64,6 +64,10 @@ class IssueJournals:
         self.stamp = stamp
         self.ids = {}
 
+    def record_dates(self, issue, assigned, details):
+        for detail in details:
+            self.add(issue, assigned, *detail)
+
     def add(self, issue: int, assigned: int | None, prop: str, key: str, old: str | None, new: str | None):
         if issue not in self.ids:
             self.ids[issue] = self.db.execute("""

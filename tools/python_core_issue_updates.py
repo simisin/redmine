@@ -71,10 +71,6 @@ def _transition(db, access, issue, attrs):
 
 def _check_effects(db, issue, values, status, settings, errors):
     changed = {name for name in values if issue[name] != values[name]}
-    if changed & {"start_date", "due_date"} and db.execute("""
-        SELECT 1 FROM issue_relations WHERE relation_type='precedes' AND (issue_from_id=? OR issue_to_id=?)
-    """, (issue["id"], issue["id"])).fetchone():
-        raise ValueError("Dependency scheduling requires Rails")
     if "status_id" not in changed:
         return
     if not issue["was_closed"] and status["is_closed"] and settings.get("close_duplicate_issues", "1") == "1":
@@ -171,6 +167,8 @@ def _save(db, storage, project, access, issue, attrs, values, fields, tracker, s
         after_project_change(db, iid, issue["project_id"], project["id"], settings, stamp)
     save_fields(db, "Issue", iid, fields)
     move_subtasks(db, project["id"], subtasks, tree)
+    if changes.keys() & {"start_date", "due_date"}:
+        tree.schedule.successors(iid, values["start_date"], values["due_date"])
     tree.apply(iid, parents=(child.parent for child in reversed(subtasks)))
     _bind(db, access.uid, "Issue", iid, uploads)
     storage.remove(db, removals)
@@ -240,6 +238,7 @@ def update_issue(path, route, method, credential, query, headers, body, language
         tree = IssueTree(db, access, settings, now, issue)
         values.update(project_id=pid, tracker_id=tid, status_id=status["id"],
                       parent_id=tree.select(attrs, pid, tracker, status, rules, errors))
+        tree.check_start(values["start_date"], errors)
         fields = prepare_fields(db, "Issue", pid, iid, attrs, access.roles[pid], caller.admin, today, errors,
                                 tracker=tid, rules=rules, moved_from=original if original != (pid, tid) else None)
         uploads = _uploads(db, access.uid, attrs.get("uploads", []), settings, errors)

@@ -270,7 +270,7 @@ Drain update mail separately from creation mail using the local relay. Keep the 
 python3 tools/python_core_issue_mail.py deliver-update-next "$DATABASE" --smtp-port "$SMTP_PORT"
 ```
 
-Keep cascading closures, dependent date changes, combined time logging, deletion and plugin callbacks on Rails. The standalone worker uses simplified mail formatting. Full template, mention and multi-attachment callback parity still need comparison. Default routing remains on Rails.
+Keep cascading closures, combined time logging, deletion and plugin callbacks on Rails. The standalone worker uses simplified mail formatting. Full template, mention and multi-attachment callback parity still need comparison. Default routing remains on Rails.
 
 #### Parent and child issues
 
@@ -280,7 +280,17 @@ Verify the cross-project subtask policy, closed parents, invalid ancestors and s
 
 For derived fields, compare the earliest start, latest due date and highest priority among open children. If all children are closed, check the default priority. Progress uses total estimated hours as weights, substitutes the average positive estimate for missing weights and counts closed children as complete. Compare manual settings and status-based progress separately.
 
-Initialize both mail queues with the [creation command](#issue-creation) even when only creating children. Run both mail workers. Compare the child's `parent_id` history on moves and each visible parent's `child_id` entry. Check [webhook](#news-webhooks) ordering for a parent journal, the child event and any ancestor updates. A failed queue write must roll back the hierarchy, locks, history and pending deliveries together. Keep changes requiring dependent rescheduling or plugin callbacks on Rails.
+Initialize both mail queues with the [creation command](#issue-creation) even when only creating children. Run both mail workers. Compare the child's `parent_id` history on moves and each visible parent's `child_id` entry. Check [webhook](#news-webhooks) ordering for a parent journal, the child event and any ancestor updates. A failed queue write must roll back the hierarchy, locks, history and pending deliveries together. See [dependent dates](#dependent-dates) for scheduling across parent and child issues. Keep plugin callbacks on Rails.
+
+#### Dependent dates
+
+Use the [issue update switch](#issue-updates) on a disposable plugin-free SQLite database with existing `precedes` relations. For example, PATCH `/issues/42.json` with `{"issue":{"due_date":"2026-12-18"}}`. With Saturday and Sunday off and a delay of one, the earliest start for a direct successor is Tuesday, December 22. Scheduling uses the predecessor's due date, falling back to its start date, and preserves the successor's working duration. If neither date is present, that predecessor supplies no new schedule.
+
+Compare both earlier and later edits. The latest applicable predecessor constraint sets the minimum start. With derived parent dates, this includes constraints on the parent and its ancestors. An explicitly changed start before the minimum returns 422. Check the date in the error against the site's format and the account language. Test new subtasks and changes of parent as well as direct edits.
+
+When the successor is a derived parent, compare the affected leaves, any later leaves that stay in place and the recomputed ancestor dates. An independent parent moves without moving its children. Check disabled tracker fields, locks, watcher rows, date details and delivery order. Direct successors can receive their own journals. Automatic parent recalculation and movement of leaves through a derived parent do not create equivalent user edit journals.
+
+Scheduling shares the [relation traversal limits](#issue-relation-writes) across one write. An excessive cascade or a delivery queue failure rolls back the edit, scheduled dates, journals and queued events together. A successful issue update does not change the notification restrictions on the separate relation write endpoint.
 
 #### Project and tracker changes
 
@@ -627,7 +637,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, extend [issue updates](#issue-updates) to dependent date changes. Reuse the [relation scheduling checks](#issue-relation-writes) and compare working days, delays, inherited constraints, ancestor dates and rollback with Rails. Verify cascading closures, copying and deletion separately. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, extend [issue updates](#issue-updates) to closing duplicates. Compare multi-level closures, already closed issues, notes and privacy, WIP capacity, ancestor progress, journal order and transactional rollback with Rails. Verify copying and deletion separately. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

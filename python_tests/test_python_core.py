@@ -31,6 +31,7 @@ import python_core_project_jobs as project_jobs
 import python_core_storage as storage
 import python_core_webhook_http as webhook_http
 import python_core_webhooks as webhooks
+from python_core_locale import LOCALES, format_date
 from python_core_projects import ProjectUnavailable
 from python_core import CATALOG, PythonCore, create_app
 
@@ -1761,6 +1762,76 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(204, (await client.put(path, headers=key, data={"issue[parent_issue_id]": ""})).status_code)
             self.assertEqual((None, 1, 1, 2), self.db.execute(
                 "SELECT parent_id,root_id,lft,rgt FROM issues WHERE id=1").fetchone())
+
+    def test_issue_update_schedule_date_formats_use_bundled_locales(self):
+        day = "2026-12-02"
+        for pattern in ("", "%Y-%m-%d", "%d/%m/%Y", "%d.%m.%Y", "%d-%m-%Y", "%m/%d/%Y",
+                        "%d %b %Y", "%d %B %Y", "%b %d, %Y", "%B %d, %Y"):
+            self.db.execute("DELETE FROM settings WHERE name='date_format'")
+            self.db.execute("INSERT INTO settings VALUES('date_format',?)", (pattern,))
+            for locale in LOCALES:
+                with self.subTest(locale=locale, pattern=pattern):
+                    rendered = format_date(self.db, locale, day)
+                    self.assertIn("2026", rendered)
+                    self.assertNotIn("%", rendered)
+        self.assertEqual("Decembro 02, 2026", format_date(self.db, "gl", day))
+
+    async def test_issue_update_schedule_uses_working_duration_and_journals_each_successor(self):
+        oauth, key, _ = self._tree_credentials()
+        self.db.executescript("""
+            UPDATE issues SET status_id=2,tracker_id=1,assigned_to_id=NULL WHERE id=5;
+            UPDATE issues SET start_date='2026-12-17',due_date='2026-12-21' WHERE id=2;
+            INSERT INTO issue_relations VALUES(1,1,2,'precedes',1),(2,2,5,'precedes',0);
+        """)
+        async with self._account_client(issue_update_mode="oauth+api-key") as client:
+            data = {"issue": {"due_date": "2026-12-18", "notes": "Delay"}}
+            self.assertEqual(204, (await client.patch("/issues/1.json", headers=oauth, json=data)).status_code)
+            early = {"issue": {"start_date": "2026-12-21"}}
+            result = await client.put("/issues/2.xml", headers=key, json=early)
+            self.assertEqual(422, result.status_code)
+            self.assertIn("12/22/2026", result.text)
+            self.db.executescript("UPDATE users SET language='ja' WHERE id=21;")
+            result = await client.patch("/issues/2.json", headers=oauth, json=early)
+            self.assertEqual(422, result.status_code)
+            self.assertIn("2026/12/22", result.json()["errors"][0])
+        self.assertEqual([(2, "2026-12-22", "2026-12-24", 1), (5, "2026-12-25", "2026-12-25", 1)], self.db.execute(
+            "SELECT id,start_date,due_date,lock_version FROM issues WHERE id IN (2,5) ORDER BY id").fetchall())
+        self.assertEqual([(5, ""), (2, ""), (1, "Delay")], self.db.execute(
+            "SELECT journalized_id,notes FROM journals WHERE id>4 ORDER BY id").fetchall())
+        events = [json.loads(row[0])["data"] for row in self.db.execute(
+            "SELECT payload FROM python_webhook_deliveries ORDER BY id")]
+        self.assertEqual([(1, 7), (2, 6), (5, 5)], [(e["issue"]["id"], e["journal"]["id"]) for e in events])
+
+    async def test_issue_update_schedule_independent_parent_and_custom_weekend(self):
+        oauth, _, _ = self._tree_credentials()
+        self.db.executescript("""
+            UPDATE issues SET rgt=4 WHERE id=2;
+            UPDATE issues SET parent_id=2,root_id=2,lft=2,rgt=3 WHERE id=5;
+            INSERT INTO settings VALUES('parent_issue_dates','independent'),
+                ('non_working_week_days','---\n- ''5''\n- ''6''\n');
+            INSERT INTO issue_relations VALUES(1,1,2,'precedes',0);
+        """)
+        async with self._account_client(issue_update_mode="oauth") as client:
+            data = {"issue": {"due_date": "2026-12-17"}}
+            self.assertEqual(204, (await client.patch("/issues/1.json", headers=oauth, json=data)).status_code)
+            self.assertEqual([("2026-12-20", "2026-12-20"), (None, None)], self.db.execute(
+                "SELECT start_date,due_date FROM issues WHERE id IN (2,5) ORDER BY id").fetchall())
+            early = {"issue": {"start_date": "2026-12-16"}}
+            self.assertEqual(204, (await client.patch("/issues/5.json", headers=oauth, json=early)).status_code)
+
+    async def test_issue_update_schedule_rolls_back_queue_failure_and_bad_graph(self):
+        oauth, _, _ = self._tree_credentials()
+        self.db.executescript("""
+            INSERT INTO issue_relations VALUES(1,1,2,'precedes',0),(2,2,1,'precedes',0);
+        """)
+        async with self._account_client(issue_update_mode="oauth") as client:
+            for setup in ("", "DELETE FROM issue_relations WHERE id=2; UPDATE issue_relations SET delay='bad';",
+                          "UPDATE issue_relations SET delay=0; DROP TABLE python_webhook_deliveries;"):
+                self.db.executescript(setup)
+                before = list(self.db.iterdump())
+                result = await client.patch("/issues/1.json", headers=oauth, json={"issue": {"due_date": "2026-12-18"}})
+                self.assertEqual(503, result.status_code)
+                self.assertEqual(before, list(self.db.iterdump()))
 
     async def test_issue_update_manual_parent_fields_and_invalid_bounds(self):
         oauth, _, _ = self._tree_credentials()

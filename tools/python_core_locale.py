@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from datetime import date
 from functools import lru_cache
 from pathlib import Path
 
@@ -36,6 +37,29 @@ def label(locale: str, key: str, *, indent: int = 2, form: str | None = None) ->
     elif not value or not value[0].isalpha() or "#" in value:
         raise ValueError("Unsupported locale label")
     return _text(value, required=True)
+
+
+def format_date(db: sqlite3.Connection, locale: str, value: str) -> str:
+    """Render validation dates with the site's format and the caller's bundled locale."""
+    day = date.fromisoformat(value)
+    row = db.execute("SELECT value FROM settings WHERE name='date_format'").fetchone()
+    pattern = row and row[0]
+    source = LOCALES[locale].read_text(encoding="utf-8")
+    if not pattern:
+        match = re.search(r'^  date:\n    formats:\n(?:      #.*\n)*      default:\s+"([^"]+)"', source, re.M)
+        if not match:
+            raise ValueError("Missing date format")
+        pattern = match[1]
+    parts = {"%Y": f"{day.year:04}", "%m": f"{day.month:02}", "%d": f"{day.day:02}", "%e": f"{day.day:2}"}
+    for token, key in (("%b", "abbr_month_names"), ("%B", "month_names")):
+        if token in pattern:
+            names = re.search(rf"^    {key}:[ \t]+\[(.+)\]", source, re.M)
+            if not names or len(months := names[1].split(",")) != 13:
+                raise ValueError("Invalid month names")
+            parts[token] = months[day.month].strip().strip("'\"")
+    if len(pattern) > 64 or re.search(r"%(?![YmdebB])", pattern):
+        raise ValueError("Unsupported date format")
+    return re.sub(r"%[YmdebB]", lambda match: parts[match[0]], pattern)
 
 
 def language_settings(db: sqlite3.Connection) -> dict:
