@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Snapshot and deliver standalone news webhooks on a plugin-free SQLite copy."""
+"""Snapshot and deliver standalone issue and news webhooks on a plugin-free SQLite copy."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import sqlite3
 from contextlib import closing
@@ -14,6 +15,7 @@ from python_catalog import ApiDisabled, MAX_ROWS, WriteOperation, account_snapsh
 from python_core_attachments import author_resolver
 from python_core_auth import Caller
 from python_core_custom_fields import _list_values
+from python_core_issues import issue_item, project_access
 from python_core_news import SELECT, news_item
 from python_core_project_tree import permitted
 from python_core_projects import ProjectUnavailable
@@ -54,10 +56,11 @@ def _subscriptions(db, project, event, hook_id=None):
         caller = Caller(hook, None)
         if event not in _list_values(hook["events"]) or not permitted(db, caller, project["id"], "use_webhooks"):
             continue
-        try:
-            resource_permissions(db, project, "news", caller)
-        except ProjectUnavailable:
-            continue
+        if event.startswith("news."):
+            try:
+                resource_permissions(db, project, "news", caller)
+            except ProjectUnavailable:
+                continue
         yield hook, hashlib.sha256(hook["url"].encode()).digest()
 
 
@@ -67,14 +70,38 @@ def enqueue_news(db, project, rid, action, now):
     row = db.execute(SELECT + " WHERE n.id=? AND n.project_id=?", (rid, project["id"])).fetchone()
     if not row:
         raise ValueError("Missing news record")
-    deliveries = []
-    total = 0
-    for hook, endpoint in _subscriptions(db, project, event):
+
+    def render(hook):
         resolve = author_resolver(db, b"", Caller(hook, None))
         authors = resolve({row["author_id"]}) if row["author_id"] is not None else {}
         data = news_item(row, authors, True)
         stamp = data["created_on"] if action == "created" else now.astimezone().isoformat(timespec="seconds")
-        payload = json_bytes({"type": event, "timestamp": stamp, "data": {"news": data}})
+        return json_bytes({"type": event, "timestamp": stamp, "data": {"news": data}})
+
+    _enqueue(db, project, event, render)
+
+
+def _issue_payload(db, project, iid, hook):
+    access = project_access(db, caller=Caller(hook, None), project_id=project["id"])
+    visible, args = access.visible()
+    if not db.execute(f"SELECT 1 FROM issues i WHERE i.id=? AND i.project_id=? AND {visible}",
+                      (iid, project["id"], *args)).fetchone():
+        return None
+    data = issue_item(db, iid, access)
+    return json_bytes({"type": "issue.created", "timestamp": data["created_on"], "data": {"issue": data}})
+
+
+def enqueue_issue(db, project, iid):
+    _enqueue(db, project, "issue.created", lambda hook: _issue_payload(db, project, iid, hook))
+
+
+def _enqueue(db, project, event, render):
+    deliveries = []
+    total = 0
+    for hook, endpoint in _subscriptions(db, project, event):
+        payload = render(hook)
+        if payload is None:
+            continue
         total += len(payload)
         if len(payload) > 60 * 1024 or total > 8 * 1024 * 1024:
             raise ValueError("Webhook payload limit exceeded")
@@ -90,10 +117,14 @@ def _target(db, row):
         return None
     project = db.execute("SELECT id,status,is_public FROM projects WHERE id=? AND status=1",
                          (row["project_id"],)).fetchone()
-    if not project or row["event"] not in ("news.created", "news.updated", "news.deleted"):
+    if not project or row["event"] not in ("issue.created", "news.created", "news.updated", "news.deleted"):
         return None
     for hook, endpoint in _subscriptions(db, project, row["event"], row["webhook_id"]):
         if hook["id"] == row["user_id"] and endpoint == row["endpoint_hash"]:
+            if row["event"] == "issue.created":
+                iid = json.loads(row["payload"])["data"]["issue"]["id"]
+                if _issue_payload(db, project, iid, hook) != row["payload"]:
+                    return None
             secret = db.execute("SELECT secret FROM webhooks WHERE id=?", (hook["hook_id"],)).fetchone()[0]
             return hook["url"], secret, row["payload"]
     return None

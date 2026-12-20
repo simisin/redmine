@@ -142,9 +142,12 @@ class Access:
 
 
 def project_access(db: sqlite3.Connection, *, time_only: bool = False, caller: Caller | None = None,
-                   version_id: int | None = None) -> Access:
+                   version_id: int | None = None, project_id: int | None = None) -> Access:
     modules = ("time_tracking",) if time_only else ("issue_tracking", "time_tracking")
     visible, args = project_visibility("p", caller, permission=None)
+    if project_id is not None:
+        visible += " AND p.id=?"
+        args = (*args, project_id)
     if version_id is not None:
         modules = ("issue_tracking",)
         visible += " AND p.id IN (SELECT project_id FROM issues WHERE fixed_version_id=?)"
@@ -406,6 +409,22 @@ def _items(db, rows, access, settings, resolve):
         items[row["id"]].update(created_on=timestamp(row["created_on"]), updated_on=timestamp(row["updated_on"]),
                                 closed_on=timestamp(row["closed_on"]))
     return list(items.values())
+
+
+def issue_item(db, iid, access, *, language=b"", requested=(), origin="", thumbnails=""):
+    """Render an issue inside the caller's transaction after checking access."""
+    settings = dict(db.execute("""
+        SELECT name,value FROM settings WHERE name IN
+        ('issue_done_ratio','default_language','force_default_language_for_anonymous')
+    """))
+    row = db.execute(COLUMNS + BASE + LINKS + " WHERE i.id=?", (iid,)).fetchone()
+    if not row:
+        raise ProjectNotFound
+    resolve = access.resolve_names(db, settings, language)
+    items = _items(db, [row], access, settings, resolve)
+    if requested:
+        add_includes(db, access, items, requested, True, origin, thumbnails, resolve)
+    return items[0]
 
 
 def read_relations(path: Path, route: re.Match[str], query: bytes,

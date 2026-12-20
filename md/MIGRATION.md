@@ -224,6 +224,30 @@ Use `me` with author, assignee, watcher and journal user filters. Assignee and w
 
 Users can read their own private notes. Reading other private notes requires `view_private_notes`. Apply the same rule to journal searches. Check linked changesets in their repository project. Test workflow transitions with both credential modes because the SQLite authorizer for key tracking requires direct joins in the status lookup.
 
+### Issue creation
+
+Use a disposable plugin-free SQLite copy and the [account transport requirements](#authenticated-account-reads). Set `DATABASE` to the absolute database path. Initialize the mail queue before enabling creation because Redmine sends issue notifications by default. If webhooks are enabled, initialize the shared webhook queue and update the worker before writing.
+
+```sh
+python3 tools/python_core_issue_mail.py init "$DATABASE"
+python3 tools/python_core_webhooks.py init "$DATABASE"
+export REDMINE_PYTHON_CORE_ISSUE_WRITE_MODE=oauth
+```
+
+The switch defaults to `off`. Select `oauth+api-key` to accept either credential. POST to `/issues.json` or `/projects/{id-or-identifier}/issues.json`. Both routes also accept an XML suffix. Supply an explicit content length and up to 8 KiB of UTF-8 JSON, XML or form data. For example, send `{"issue":{"project_id":1,"subject":"Review release","assigned_to_id":"me"}}` to the global route. Omit the project field on project routes or use the same key. Successful requests return 201 with the issue and a Location header. Use `include=attachments,watchers` for optional collections.
+
+The caller needs `add_issues` in an active project with issue tracking enabled. Check tracker restrictions on the roles granting creation. The initial workflow uses old status zero and the reporter as author. Check field permissions across applicable roles and apply tracker, category, project, date and custom field defaults. The author always comes from authentication. Explicit watchers require `add_issue_watchers` and accept up to 100 IDs. For staged uploads enable [attachment writes](#binary-uploads-and-attachment-writes) for the same credential and bind the verified files directory.
+
+Count all issues in the destination column, including private issues. Keep the capacity checks, root bounds, initial lock version of one, custom values, watcher rows, upload claims and queued events in the same immediate transaction. Compare stored rows as well as response bytes. Test competing requests for the last slot and rollback with a missing queue. A rejected WIP or field validation returns 422. A storage or queue failure returns 503.
+
+Run the mail worker against a local test relay until it reports an empty queue. It checks current visibility, address, preferences and the issue timestamp before sending. Investigate any unresolved `sending` state before retrying. The queue accepts up to 256 candidate addresses per write.
+
+```sh
+python3 tools/python_core_issue_mail.py deliver-next "$DATABASE" --smtp-port "$SMTP_PORT"
+```
+
+For `issue.created`, use the [shared webhook policy and delivery command](#news-webhooks). Compare the stored payload with Rails for each subscriber. The worker skips stale snapshots when the visible data or access changes. Keep parent assignments, copies, journals, other includes, Ruby-only field validation, full mail template rendering and plugin callbacks on Rails. Complex mention syntax and mail formatting still need broader comparisons. This switch does not change default routing.
+
 ### Issue watcher writes
 
 Set `REDMINE_PYTHON_CORE_WATCHER_MODE` to `oauth` or `oauth+api-key` independently of the read switches. The default is `off`. Apply the [account transport rules](#authenticated-account-reads) and use a writable, plugin-free SQLite database. Both modes require checkpoint control for WAL writes. These routes require one valid credential and never fall back to anonymous access.
@@ -553,7 +577,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, migrate issue creation. Compare tracker and status defaults, workflow and field permissions, WIP limits, attachments, journals, watchers and notifications with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, migrate issue updates and journal creation. Compare optimistic locking, status transitions, workflow and field permissions, WIP limits, attachments, private notes, watchers and notifications with Rails. Extend [issue creation](#issue-creation) to parent assignments and copies, including ancestor changes, and verify deletion separately. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

@@ -1,0 +1,196 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Redmine tracker, workflow and field decisions for new issues."""
+
+from collections import defaultdict
+from datetime import timedelta
+import re
+
+from python_core_content_writes import _text_field
+from python_core_issue_includes import _rows
+from python_core_issues import _marks
+from python_core_projects import VERSION_SHARING, InvalidProjectQuery, permissions_for, tracker_ids
+from python_core_time_policy import duration, spent_date
+from python_core_writes import FieldError, identifier
+
+# Tracker::CORE_FIELDS uses each index as a persistent bit position.
+CORE_FIELDS = ("assigned_to_id", "category_id", "fixed_version_id", "parent_issue_id",
+               "start_date", "due_date", "estimated_hours", "done_ratio", "description", "priority_id")
+
+
+def _optional(value):
+    return None if value in (None, "") else identifier(value)
+
+
+def _tracker(db, access, pid, requested):
+    grants = [tracker_ids(role["settings"], "add_issues") for role in access.roles[pid]
+              if "add_issues" in permissions_for([role])]
+    rows = _rows(db, """
+        SELECT t.* FROM trackers t JOIN projects_trackers pt ON pt.tracker_id=t.id
+        WHERE pt.project_id=? ORDER BY t.position,t.id
+    """, (pid,))
+    allowed = {t["id"]: t for t in rows if access.admin or any(g is None or t["id"] in g for g in grants)}
+    return allowed.get(_optional(requested), next(iter(allowed.values()), None))
+
+
+def _rules(db, roles, tracker, status):
+    rules = defaultdict(dict)
+    for row in _rows(db, f"""
+        SELECT field_name,role_id,rule FROM workflows WHERE type='WorkflowPermission'
+        AND tracker_id=? AND old_status_id=? AND role_id IN ({_marks(roles)})
+    """, (tracker, status, *roles)):
+        if row["rule"] not in ("required", "readonly"):
+            raise ValueError("Unknown workflow permission")
+        rules[row["field_name"]][row["role_id"]] = row["rule"]
+    if rules:
+        visible = defaultdict(set)
+        for field, role in _rows(db, """
+            SELECT f.id,r.role_id FROM custom_fields f JOIN custom_fields_roles r ON r.custom_field_id=f.id
+            WHERE f.type='IssueCustomField' AND f.visible=0
+        """, ()):
+            visible[str(field)].add(role)
+        for field, permitted in visible.items():
+            for role in roles - permitted:
+                rules[field][role] = "readonly"
+    return {field: "required" if "required" in grants.values() else "readonly"
+            for field, grants in rules.items() if grants.keys() == roles}
+
+
+def workflow(db, access, pid, attrs):
+    tracker = _tracker(db, access, pid, attrs.get("tracker_id"))
+    if not tracker:
+        return None, None, {}
+    roles = _rows(db, "SELECT id,permissions FROM roles", ()) if access.admin else access.roles[pid]
+    role_ids = {r["id"] for r in roles if permissions_for([r]) & {"add_issues", "edit_issues"}}
+    # The reporter is the author. Assignment happens after the initial transition.
+    choices = _rows(db, f"""
+        SELECT DISTINCT s.* FROM issue_statuses s JOIN workflows w ON w.new_status_id=s.id
+        WHERE w.type='WorkflowTransition' AND w.tracker_id=? AND w.old_status_id=0
+        AND (w.author=1 OR w.assignee=0) AND w.role_id IN ({_marks(role_ids)}) ORDER BY s.position,s.id
+    """, (tracker["id"], *role_ids))
+    default = tracker["default_status_id"]
+    if not choices:
+        choices = _rows(db, "SELECT * FROM issue_statuses WHERE id=?", (default,))
+    if not choices:
+        return tracker, None, {}
+    allowed = {s["id"]: s for s in choices}
+    status = allowed.get(_optional(attrs.get("status_id")), allowed.get(default, choices[0]))
+    return tracker, status, _rules(db, role_ids, tracker["id"], status["id"])
+
+
+def _assignable(db, pid, tracker, user, author, groups):
+    if user == author:
+        return True
+    rows = _rows(db, """
+        SELECT r.settings FROM users u JOIN members m ON m.user_id=u.id
+        JOIN member_roles mr ON mr.member_id=m.id JOIN roles r ON r.id=mr.role_id
+        WHERE u.id=? AND u.status=1 AND (u.type='User' OR (u.type='Group' AND ?))
+        AND m.project_id=? AND r.assignable=1
+    """, (user, groups, pid))
+    return any(ids is None or tracker in ids for ids in (tracker_ids(row[0]) for row in rows))
+
+
+def _version(db, pid, vid=None):
+    return db.execute("""
+        SELECT v.id FROM versions v JOIN projects owner ON owner.id=v.project_id
+        JOIN projects target ON target.id=? WHERE v.status='open' AND (v.id=? OR ? IS NULL)
+        AND (owner.id=target.id OR owner.status=1)
+    """ + VERSION_SHARING + " LIMIT 1", (pid, vid, vid)).fetchone()
+
+
+def _assignment(db, project, tracker, uid, attrs, settings, errors):
+    pid = project["id"]
+    category = _optional(attrs.get("category_id"))
+    row = db.execute("SELECT assigned_to_id FROM issue_categories WHERE id=? AND project_id=?",
+                     (category, pid)).fetchone()
+    if category and not row:
+        errors.append(FieldError("category", "inclusion"))
+    default = project["default_version_id"]
+    version = _optional(attrs.get("fixed_version_id", default))
+    if version and not _version(db, pid, version):
+        if "fixed_version_id" in attrs:
+            errors.append(FieldError("fixed_version", "inclusion"))
+        version = None
+    assignee = attrs.get("assigned_to_id")
+    assigned = uid if assignee == "me" else _optional(assignee)
+    groups = settings.get("issue_group_assignment") == "1"
+    if assigned and not _assignable(db, pid, tracker, assigned, uid, groups):
+        errors.append(FieldError("assigned_to", "invalid"))
+    if not assigned:
+        for candidate in (row and row[0], project["default_assigned_to_id"]):
+            if candidate and _assignable(db, pid, tracker, candidate, uid, groups):
+                assigned = candidate
+                break
+    return dict(assigned_to_id=assigned, category_id=category, fixed_version_id=version)
+
+
+def _dates(attrs, settings, today, errors):
+    start = today if settings.get("default_issue_start_date_to_creation_date") == "1" else None
+    offset = (settings.get("default_issue_due_date_offset") or "").strip()
+    due = today + timedelta(days=int(offset)) if re.fullmatch(r"[+]?[0-9]{1,7}", offset) else None
+    dates = dict(start_date=start, due_date=due)
+    for key in dates:
+        if key not in attrs:
+            continue
+        invalid = []
+        dates[key] = spent_date(attrs[key], invalid)
+        if invalid:
+            errors.append(FieldError(key, "not_a_date"))
+    if all(dates.values()) and dates["due_date"] < dates["start_date"]:
+        errors.append(FieldError("due_date", "greater_than_start_date"))
+    return {k: v.isoformat() if v else None for k, v in dates.items()}
+
+
+def values_for(db, project, access, attrs, tracker, status, rules, today, settings, errors):
+    pid = project["id"]
+    bits = tracker["fields_bits"] or 0
+    disabled = {name for i, name in enumerate(CORE_FIELDS) if bits & (1 << i)}
+    attrs = {k: v for k, v in attrs.items() if k not in disabled and rules.get(k) != "readonly"}
+    subject = _text_field(attrs.get("subject"))
+    if not subject or not subject.strip():
+        errors.append(FieldError("subject", "blank"))
+    if subject and len(subject) > 255:
+        errors.append(FieldError("subject", "too_long", 255))
+    description = _text_field(attrs.get("description"))
+    if description:
+        description = re.sub(r"\r\n?|\n", "\r\n", description)
+    private = False
+    if rules.get("is_private") != "readonly" and any(
+        access.permits(pid, p) for p in ("set_issues_private", "set_own_issues_private")
+    ):
+        flag = attrs.get("is_private", tracker["private_by_default"])
+        if type(flag) not in (str, bool, int) and flag is not None:
+            raise InvalidProjectQuery
+        private = flag is not None and str(flag).lower() not in ("false", "0", "f", "off", "")
+    priority = _optional(attrs.get("priority_id"))
+    row = db.execute("""
+        SELECT id FROM enumerations WHERE type='IssuePriority' AND
+        ((? IS NULL AND (is_default=1 OR active=1)) OR id=?) ORDER BY is_default DESC,position,id LIMIT 1
+    """, (priority, priority)).fetchone()
+    if not row:
+        errors.append(FieldError("priority", "blank"))
+    ratio = str(attrs.get("done_ratio") or 0)
+    if not re.fullmatch("[0-9]{1,3}", ratio) or int(ratio) > 100:
+        errors.append(FieldError("done_ratio", "inclusion"))
+        ratio = "0"
+    if settings.get("issue_done_ratio") == "issue_status" and status["default_done_ratio"] is not None:
+        ratio = status["default_done_ratio"]
+    invalid = []
+    hours = duration(attrs.get("estimated_hours"), invalid)
+    if invalid or hours is not None and hours < 0:
+        errors.append(FieldError("estimated_hours", "invalid"))
+    values = dict(subject=subject, description=description, is_private=private, priority_id=row and row[0],
+                  done_ratio=int(ratio), estimated_hours=hours)
+    values.update(_dates(attrs, settings, today, errors))
+    values.update(_assignment(db, project, tracker["id"], access.uid, attrs, settings, errors))
+    for field in disabled - {"priority_id", "done_ratio", "parent_issue_id"}:
+        values[field] = None
+    for field, rule in rules.items():
+        if rule != "required" or field in disabled or field not in values:
+            continue
+        if field == "category_id" and not db.execute("SELECT 1 FROM issue_categories WHERE project_id=?", (pid,)).fetchone():
+            continue
+        if field == "fixed_version_id" and not _version(db, pid):
+            continue
+        if values[field] is None or not str(values[field]).strip():
+            errors.append(FieldError(field.removesuffix("_id"), "blank"))
+    return values

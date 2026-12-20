@@ -385,6 +385,13 @@ class WriteOperation(Enum):
     DELETE_ATTACHMENT = frozenset(_REMOVE_FILES | _ISSUE_HISTORY)
     CLEAN_ATTACHMENT = frozenset({(sqlite3.SQLITE_DELETE, "python_attachment_removals", None)})
     DOWNLOAD = frozenset({(sqlite3.SQLITE_UPDATE, "attachments", "downloads")})
+    CREATE_ISSUE = frozenset(_BIND_UPLOADS | _WEBHOOK | {
+        (sqlite3.SQLITE_INSERT, "issues", None), (sqlite3.SQLITE_UPDATE, "issues", "root_id"),
+        (sqlite3.SQLITE_INSERT, "watchers", None), (sqlite3.SQLITE_INSERT, "custom_values", None),
+        (sqlite3.SQLITE_INSERT, "python_issue_notifications", None),
+    })
+    DELIVER_ISSUES = frozenset((sqlite3.SQLITE_UPDATE, "python_issue_notifications", column)
+                               for column in ("state", "sent_on"))
     CREATE_FILES = frozenset(_BIND_UPLOADS | {(sqlite3.SQLITE_INSERT, "python_file_notifications", None)})
     DELIVER_FILES = frozenset((sqlite3.SQLITE_UPDATE, "python_file_notifications", column)
                               for column in ("state", "sent_on"))

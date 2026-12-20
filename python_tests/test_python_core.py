@@ -26,6 +26,7 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import python_core_content_mail as content_mail
 import python_core_file_mail as file_mail
+import python_core_issue_mail as issue_mail
 import python_core_project_jobs as project_jobs
 import python_core_storage as storage
 import python_core_webhook_http as webhook_http
@@ -1653,6 +1654,183 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(200, (await client.get(private, headers=oauth)).status_code)
             self.assertEqual(403, (await client.get("/memberships/7.json", headers=oauth)).status_code)
             self.assertEqual(404, (await client.get("/memberships/999.xml", headers=key)).status_code)
+
+    def _creation_credentials(self):
+        credentials = self._webhook_credentials()
+        self.db.executescript("""
+            ALTER TABLE issues ADD COLUMN lock_version INTEGER DEFAULT 0;
+            ALTER TABLE trackers ADD COLUMN private_by_default INTEGER DEFAULT 0;
+            ALTER TABLE workflows ADD COLUMN field_name TEXT;
+            ALTER TABLE workflows ADD COLUMN rule TEXT;
+            CREATE TABLE issue_board_limits(project_id INTEGER, issue_status_id INTEGER, maximum_issues INTEGER);
+            UPDATE trackers SET fields_bits=0;
+            UPDATE roles SET permissions=permissions || '- :add_issues\n- :view_issues\n- :add_issue_watchers\n'
+                WHERE id=9;
+            UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=8;
+            UPDATE oauth_access_tokens SET scopes='add_issues view_issues add_issue_watchers';
+            INSERT INTO custom_fields(id,position,type,name,visible,multiple,is_for_all,default_value)
+                VALUES(171,1,'IssueCustomField','Build',1,0,1,'stable'),(172,2,'IssueCustomField','Hidden',0,0,1,'safe');
+            INSERT INTO custom_fields_trackers VALUES(171,1),(172,1);
+            UPDATE settings SET value='---\n- issue_added\n' WHERE name='notified_events';
+            INSERT INTO user_preferences(user_id,others) VALUES(21,'---\n:no_self_notified: true\n:auto_watch_on:\n- issue_created\n');
+            INSERT INTO members VALUES(9,23,1,1);
+            INSERT INTO member_roles VALUES(9,8,8,NULL);
+        """)
+        issue_mail.initialize(self.path)
+        return credentials
+
+    async def test_issue_create_modes_workflow_and_project(self):
+        oauth, key, _ = self._creation_credentials()
+        path = "/projects/cookbook/issues.json"
+        data = {"issue": {"subject": "First", "author_id": 23, "status_id": 1, "is_private": True,
+                          "custom_field_values": {"171": "beta", "172": "overwrite"}}}
+        async with self._account_client(issue_mode="oauth+api-key") as client:
+            self.assertEqual(405, (await client.post(path, headers=key, json=data)).status_code)
+        self.db.executescript("""
+            UPDATE settings SET value='0' WHERE name='webhooks_enabled';
+            INSERT INTO workflows VALUES('WorkflowTransition',9,1,0,1,0,1,NULL,NULL);
+            INSERT INTO workflows VALUES('WorkflowPermission',9,1,2,0,0,0,'description','required');
+            INSERT INTO workflows VALUES('WorkflowPermission',9,1,2,0,0,0,'171','readonly');
+        """)
+        async with self._account_client(issue_write_mode="oauth") as client:
+            self.assertEqual(401, (await client.post(path, json=data)).status_code)
+            self.assertEqual(403, (await client.post(path, headers=key, json=data)).status_code)
+            self.assertEqual(405, (await client.post("/issues/1.json", headers=oauth, json=data)).status_code)
+            self.assertEqual(403, (await client.post("/projects/2/issues.json", headers=oauth, json=data)).status_code)
+            self.assertEqual(422, (await client.post(path, headers=oauth, json=data)).status_code)
+            data["issue"]["description"] = "one\ntwo"
+            result = await client.post(path, headers=oauth, json=data)
+            self.assertEqual(201, result.status_code)
+            item = result.json()["issue"]
+            self.assertEqual(2, item["status"]["id"])
+            self.assertFalse(item["is_private"])
+            self.assertEqual("one\r\ntwo", item["description"])
+            self.assertEqual(21, item["author"]["id"])
+            self.assertEqual("https://redmine.example/issues/6", result.headers["location"])
+            self.assertEqual([171], [field["id"] for field in item["custom_fields"]])
+            self.assertEqual([(51, None), (171, "stable"), (172, "safe")], self.db.execute(
+                "SELECT custom_field_id,value FROM custom_values WHERE customized_type='Issue' AND customized_id=6 "
+                "ORDER BY custom_field_id").fetchall())
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+            self.assertEqual(403, (await client.post(path, headers=oauth, json=data)).status_code)
+
+    async def test_issue_create_last_wip_slot_and_invalid_dates(self):
+        oauth, key, _ = self._creation_credentials()
+        self.db.executescript("""
+            UPDATE settings SET value='0' WHERE name='webhooks_enabled';
+            INSERT INTO issue_board_limits VALUES(1,2,3);
+        """)
+        path = "/issues.json"
+        async with self._account_client(issue_write_mode="oauth+api-key") as client:
+            data = {"project_id": 1, "subject": "Capacity"}
+            for invalid in ({"start_date": "2025-02-30"}, {"start_date": "2025-02-03", "due_date": "2025-01-01"},
+                            {"estimated_hours": -1}, {"category_id": 2}, {"done_ratio": 101}):
+                response = await client.post(path, headers=key, json={"issue": {**data, **invalid}})
+                self.assertEqual(422, response.status_code, invalid)
+            responses = await asyncio.gather(*(client.post(path, headers=cred, json={"issue": data})
+                                               for cred in (oauth, key)))
+            self.assertEqual([201, 422], sorted(r.status_code for r in responses))
+            self.assertEqual((3,), self.db.execute(
+                "SELECT count(*) FROM issues WHERE project_id=1 AND status_id=2").fetchone())
+            self.assertEqual((1,), self.db.execute("SELECT count(*) FROM python_issue_notifications").fetchone())
+
+    async def test_issue_create_atomic_upload_watcher_mail_and_webhook(self):
+        oauth, key, root = self._creation_credentials()
+        async with self._account_client(files=root, issue_write_mode="oauth+api-key", attachment_write_mode="oauth",
+                                        issue_mode="oauth+api-key") as client:
+            upload = await self._binary(client, oauth, b"report")
+            data = {"issue": {"subject": "Release & review", "project_id": 1, "watcher_user_ids": [23, 23],
+                              "uploads": [{"token": upload["token"]}], "estimated_hours": "1:30"}}
+            result = await client.post("/issues.json", headers=oauth, json=data)
+            self.assertEqual(503, result.status_code)
+            self.assertEqual((None,), self.db.execute(
+                "SELECT container_id FROM attachments WHERE id=?", (upload["id"],)).fetchone())
+            self.assertEqual((0,), self.db.execute("SELECT count(*) FROM python_issue_notifications").fetchone())
+            self.assertEqual((0,), self.db.execute("SELECT count(*) FROM watchers WHERE watchable_id=6").fetchone())
+            webhooks.initialize(self.path)
+            result = await client.post("/issues.json?include=attachments", headers=oauth, json=data)
+            self.assertEqual(201, result.status_code)
+            item = result.json()["issue"]
+            self.assertEqual(1.5, item["estimated_hours"])
+            self.assertEqual(upload["id"], item["attachments"][0]["id"])
+            self.assertEqual(item, (await client.get("/issues/6.json?include=attachments", headers=key)).json()["issue"])
+            self.assertEqual([(21,), (23,)], self.db.execute(
+                "SELECT user_id FROM watchers WHERE watchable_type='Issue' AND watchable_id=6 ORDER BY 1").fetchall())
+            _, message = issue_mail.queue.claim(self.path)
+            self.assertEqual("reader@example.test", str(message["To"]))
+            self.assertIn("Release & review", str(message["Subject"]))
+            self.assertIn("https://redmine.example/issues/6", message.get_body(("plain",)).get_content())
+            self.assertIsNone(issue_mail.queue.claim(self.path))
+            hook = self.db.execute("SELECT payload FROM python_webhook_deliveries").fetchone()
+            self.assertEqual("Release & review", json.loads(hook[0])["data"]["issue"]["subject"])
+            self.db.executescript("UPDATE roles SET permissions='--- []' WHERE id=9;")
+            self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
+
+    async def test_issue_create_tracker_restrictions_and_mixed_roles(self):
+        oauth, _, _ = self._creation_credentials()
+        self.db.executescript("""
+            UPDATE settings SET value='0' WHERE name='webhooks_enabled';
+            UPDATE roles SET permissions=permissions || '- :edit_issues\n' WHERE id=8;
+            UPDATE roles SET settings='---\npermissions_all_trackers:\n  add_issues: ''0''\npermissions_tracker_ids:\n  add_issues:\n  - 2\n' WHERE id=9;
+            INSERT INTO projects_trackers VALUES(1,2);
+            UPDATE trackers SET default_status_id=2 WHERE id=2;
+            INSERT INTO workflows VALUES('WorkflowPermission',9,2,2,0,0,0,'description','readonly');
+            INSERT INTO workflows VALUES('WorkflowPermission',8,2,2,0,0,0,'description','required');
+            INSERT INTO workflows VALUES('WorkflowPermission',8,2,2,0,0,0,'estimated_hours','readonly');
+        """)
+        async with self._account_client(issue_write_mode="oauth") as client:
+            path = "/projects/1/issues.json"
+            attrs = {"subject": "Restricted", "tracker_id": 1, "estimated_hours": 2}
+            response = await client.post(path, headers=oauth, json={"issue": attrs})
+            self.assertEqual(422, response.status_code)
+            self.assertEqual(["Description cannot be blank"], response.json()["errors"])
+            attrs["description"] = "Mixed"
+            result = await client.post(path, headers=oauth, json={"issue": attrs})
+            self.assertEqual(201, result.status_code)
+            self.assertEqual(2, result.json()["issue"]["tracker"]["id"])
+            self.assertEqual(2, result.json()["issue"]["estimated_hours"])
+
+    async def test_issue_create_scopes_delivery_to_current_visible_fields(self):
+        oauth, _, _ = self._creation_credentials()
+        webhooks.initialize(self.path)
+        with self.db:
+            self.db.executemany("INSERT INTO users(id,status,type,admin) VALUES(?,1,'User',0)",
+                                [(u,) for u in range(1000, 1300)])
+            self.db.executemany("INSERT INTO email_addresses VALUES(?,1,?,?,0)",
+                                [(u, f"unrelated{u}@example.test", u) for u in range(1000, 1300)])
+        async with self._account_client(issue_write_mode="oauth") as client:
+            data = {"issue": {"subject": "Review", "custom_field_values": {"171": "Internal"}}}
+            result = await client.post("/projects/1/issues.json", headers=oauth, json=data)
+            self.assertEqual(201, result.status_code)
+            self.assertEqual([(23,)], self.db.execute("SELECT user_id FROM python_issue_notifications").fetchall())
+            self.db.executescript("UPDATE custom_fields SET visible=0 WHERE id=171;")
+            self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
+            _, message = issue_mail.queue.claim(self.path)
+            self.assertNotIn("Internal", message.get_body(("plain",)).get_content())
+
+    async def test_issue_create_xml_transition_and_mail_revocation(self):
+        _, key, _ = self._creation_credentials()
+        self.db.executescript("""
+            UPDATE settings SET value='0' WHERE name='webhooks_enabled';
+            UPDATE trackers SET private_by_default=1,fields_bits=256;
+            UPDATE roles SET permissions=permissions || '- :set_own_issues_private\n' WHERE id=9;
+            INSERT INTO workflows VALUES('WorkflowTransition',9,1,0,1,1,0,NULL,NULL);
+            INSERT INTO settings VALUES('issue_done_ratio','issue_status');
+        """)
+        async with self._account_client(issue_write_mode="oauth+api-key") as client:
+            path = "/projects/1/issues.xml"
+            headers = {**key, "Content-Type": "application/xml"}
+            body = b"<issue><subject>Assigned</subject><description>Ignored</description></issue>"
+            response = await client.post(path, headers=headers, content=body)
+            self.assertEqual(201, response.status_code)
+            self.assertEqual((1, 100, 1, None, 6, 1, 2), self.db.execute(
+                "SELECT status_id,done_ratio,is_private,description,root_id,lft,rgt FROM issues WHERE id=6").fetchone())
+            self.assertIsNone(issue_mail.queue.claim(self.path))
+            result = await client.post(path, headers=key, data={"issue[subject]": "Public", "issue[is_private]": "0"})
+            self.assertEqual(201, result.status_code)
+            self.db.executescript("UPDATE users SET status=3 WHERE id=23;")
+            self.assertEqual((1, None), issue_mail.queue.claim(self.path))
+            self.assertEqual(("skipped",), self.db.execute("SELECT state FROM python_issue_notifications").fetchone())
 
     def _content_credentials(self):
         self.db.executescript(ISSUE_INCLUDES + DOCUMENTS + NEWS)
