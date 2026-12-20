@@ -135,24 +135,32 @@ class IssueTree:
         self.all_access = None
 
     def select(self, attrs, pid, tracker, status, rules, errors):
+        policy = self.settings.get("cross_project_subtasks", "tree")
+        if self.old and pid != self.issue["project_id"]:
+            previous = self.db.execute("SELECT project_id FROM issues WHERE id=?", (self.old,)).fetchone()
+            if not previous:
+                raise ValueError("Missing original parent")
+            if not _valid_project(self.db, pid, previous[0], policy):
+                # Project assignment clears an invalid parent before manual field permissions apply.
+                self.new = None
         if ("parent_issue_id" not in attrs or not self.access.permits(pid, "manage_subtasks")
                 or (tracker["fields_bits"] or 0) & (1 << CORE_FIELDS.index("parent_issue_id"))
                 or rules.get("parent_issue_id") == "readonly"):
-            return self.old
+            return self.new
         key = attrs["parent_issue_id"]
         if key is None or isinstance(key, str) and not key.strip():
             self.new = None
             return None
         match = re.fullmatch(r"#?([0-9]{1,19})", str(key))
         candidate = int(match[1]) if match else 0
-        if candidate and candidate == self.old:
-            return self.old
+        if candidate and candidate == self.new:
+            return self.new
         parent = self.db.execute("""
             SELECT i.id,i.project_id,i.root_id,i.lft,i.rgt,s.is_closed
             FROM issues i JOIN issue_statuses s ON s.id=i.status_id WHERE i.id=?
         """, (candidate if candidate < 2**63 else 0,)).fetchone()
         if not parent or not _visible(self.db, self.caller, parent) or not _valid_project(
-                self.db, pid, parent["project_id"], self.settings.get("cross_project_subtasks", "tree")):
+                self.db, pid, parent["project_id"], policy):
             errors.append(FieldError("parent_issue", "invalid"))
         elif not status["is_closed"] and parent["is_closed"]:
             errors.append(FieldError("base", "open_issue_with_closed_parent"))
@@ -166,7 +174,8 @@ class IssueTree:
         return self.new
 
     def validate(self, values):
-        if self.old != self.new:
+        transfer = self.issue and any(self.issue[k] != values[k] for k in ("project_id", "tracker_id"))
+        if self.old != self.new or transfer:
             roots = {self.issue["root_id"]} if self.issue else set()
             if self.new:
                 roots.add(self.db.execute("SELECT root_id FROM issues WHERE id=?", (self.new,)).fetchone()[0])
@@ -226,7 +235,7 @@ class IssueTree:
             values["done_ratio"] = _progress(children, self._totals(children, parent["id"]), by_status)
         return {key: value for key, value in values.items() if value != parent[key]}
 
-    def _roll_up(self, parent_id):
+    def _roll_up(self, parent_id, *, recursive=True):
         seen = set()
         while parent_id:
             if parent_id in seen or len(seen) >= MAX_DEPTH:
@@ -249,9 +258,16 @@ class IssueTree:
                 self.db.execute(f"UPDATE issues SET {columns},lock_version=lock_version+1 WHERE id=?",
                                 (*values.values(), parent_id))
                 self.updated[parent_id] = parent["project_id"]
+            if not recursive:
+                return
             parent_id = parent["parent_id"]
 
-    def apply(self, iid):
+    def apply(self, iid, *, parents=()):
+        # Descendants are saved in tree order. Refresh their parents bottom up
+        # before recalculating ancestors outside the transferred branch.
+        for parent in dict.fromkeys(parents):
+            self._roll_up(parent, recursive=False)
+        self.updated.pop(iid, None)
         if self.old != self.new:
             _relocate(self.db, iid, self.old, self.new)
             if self.issue and self.new:
