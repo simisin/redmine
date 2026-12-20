@@ -186,10 +186,15 @@ def _apply_list_query(db, project_id, params, settings, clauses, args, access: A
     return order
 
 
-def _entry(row: sqlite3.Row, people: dict) -> dict:
-    hours = row["hours"]
+def rounded_minutes(hours: float) -> int:
+    """TimeEntry#hours rounds the stored float to the nearest minute."""
     if not isinstance(hours, (int, float)) or not math.isfinite(hours) or abs(hours) > 1e12:
         raise ValueError("Unsupported time entry duration")
+    return int(Decimal(str(hours * 60)).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def _entry(row: sqlite3.Row, people: dict) -> dict:
+    hours = row["hours"]
     if any(row[key] is None for key in ("spent_on", "created_on", "updated_on")):
         raise ValueError("Incomplete time entry dates")
     item = {
@@ -202,12 +207,21 @@ def _entry(row: sqlite3.Row, people: dict) -> dict:
     item["user"] = people[row["user_id"]]
     if row["activity_name"] is not None:
         item["activity"] = {"id": _id(row["activity_id"]), "name": _text(row["activity_name"], required=True)}
-    item["hours"] = float(Decimal(str(hours)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    item["hours"] = round(rounded_minutes(hours) / 60, 2)
     item["comments"] = _text(row["comments"])
     item["spent_on"] = _date(row["spent_on"])
     item["created_on"] = timestamp(row["created_on"])
     item["updated_on"] = timestamp(row["updated_on"])
     return item
+
+
+def time_items(db, rows, access: Access, settings: dict, language: bytes) -> dict:
+    resolve = access.resolve_names(db, settings, language)
+    people = resolve({_id(row["user_id"]) for row in rows})
+    items = {row["id"]: _entry(row, people) for row in rows}
+    roles = {row["id"]: access.roles[row["project_id"]] for row in rows}
+    add_custom_fields(db, "TimeEntry", items, roles, admin=access.admin)
+    return items
 
 
 def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bool, language: bytes,
@@ -249,11 +263,7 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
                           (*args, limit, offset)).fetchall()
         if detail and not rows:
             raise ProjectUnavailable if caller else LoginRequired
-        resolve = access.resolve_names(db, settings, language)
-        people = resolve({_id(row["user_id"]) for row in rows})
-        items = {row["id"]: _entry(row, people) for row in rows}
-        roles = {row["id"]: access.roles[row["project_id"]] for row in rows}
-        add_custom_fields(db, "TimeEntry", items, roles, admin=access.admin)
+        items = time_items(db, rows, access, settings, language)
         if detail:
             return document("time_entry", items[int(detail)], route["format"])
         return document("time_entries", list(items.values()), route["format"], **metadata)

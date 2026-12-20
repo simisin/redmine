@@ -70,6 +70,7 @@ class FieldError:
     code: str
     count: int | None = None
     custom: bool = False
+    substitutions: tuple[tuple[str, str], ...] = ()
 
 
 def validation_errors(db: sqlite3.Connection, uid: int, language: bytes,
@@ -77,10 +78,13 @@ def validation_errors(db: sqlite3.Connection, uid: int, language: bytes,
     locale = anonymous_locale(caller_language(db, uid, language_settings(db)), language)
     messages = []
     for error in errors:
+        indent = 2 if error.code.startswith("error_") else 8
         try:
-            text = label(locale, error.code, indent=8)
+            text = label(locale, error.code, indent=indent)
         except ValueError:
-            text = label("en", error.code, indent=8)
+            text = label("en", error.code, indent=indent)
+        for key, value in error.substitutions:
+            text = text.replace("%{" + key + "}", value)
         if error.field == "base" and not error.custom:
             messages.append(text)
             continue

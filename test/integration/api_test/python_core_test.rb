@@ -27,6 +27,112 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     super
   end
 
+  test 'time entry writes match Rails validation, defaults, hours and custom values' do
+    https!
+    project = Project.find(1)
+    user = User.generate!(:language => 'en')
+    role = Role.generate!(:permissions => [:view_issues, :view_time_entries, :log_time, :edit_own_time_entries],
+                          :default_time_entry_activity_id => 11)
+    member = User.add_to_project(user, project, role)
+    destination = User.add_to_project(user, Project.find(3), role)
+    field = TimeEntryCustomField.generate!(:visible => false, :role_ids => [role.id])
+    hidden = TimeEntryCustomField.generate!(:visible => false, :role_ids => [Role.find_by_name('Manager').id])
+    values = [{:id => field.id, :value => 'Time & cost'}, {:id => hidden.id, :value => 'Ignored'}]
+    global = '/time_entries.json'
+    scoped = "/projects/#{project.identifier}/time_entries.xml"
+    steps = [
+      [:post, global, {}, 422],
+      [:post, scoped, {:hours => ''}, 422],
+      [:post, global, {:project_id => 1, :hours => 0}, 422],
+      [:post, global, {:issue_id => 1, :hours => 'bad'}, 422],
+      [:post, global, {:project_id => 1, :hours => 1, :spent_on => '2025-02-29'}, 422],
+      [:post, global, {:issue_id => 1, :hours => 1, :spent_on => '2099-01-01'}, 422],
+      [:post, scoped, {:issue_id => 9999, :hours => 1}, 422],
+      [:post, scoped, {:activity_id => 9999, :hours => 1}, 422],
+      [:post, scoped, {:user_id => 2, :hours => 1}, 422],
+      [:post, scoped, {:comments => 'a' * 1025, :hours => 1}, 422],
+      [:post, scoped, {:hours => '25m', :comments => 'Work & test', :custom_fields => values}, 201],
+      [:post, global, {:issue_id => 1, :hours => '0.99', :spent_on => '2021-01-01'}, 201],
+      [:post, '/issues/1/time_entries.json', {:hours => '2:30', :spent_on => '2021-01-01'}, 201],
+      [:post, global, {:project_id => 1, :hours => 6, :spent_on => '2021-01-01'}, 422]
+    ]
+    token = nil
+    Rails.logger.silence do
+      token = Token.create!(:user => user, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      with_settings(:timelog_max_hours_per_day => '8', :timelog_accept_0_hours => '0',
+                    :timelog_accept_future_dates => '0') do
+        assert_time_write_parity(steps, headers)
+        path = "/time_entries/#{@created_time_ids.first}"
+        edits = [
+          [:put, "#{path}.xml", {:hours => '3 h 15 m', :issue_id => 1, :spent_on => '2024-02-29'}, 204],
+          [:patch, "#{path}.json", {:hours => '1,5h', :custom_field_values => {field.id.to_s => 'Updated'}}, 204],
+          [:put, "#{path}.json", {:issue_id => 5}, 204],
+          [:patch, "#{path}.xml", {:project_id => 1, :issue_id => 1}, 204],
+          [:patch, "#{path}.json", {:issue_id => '', :comments => nil}, 204],
+          [:put, "#{path}.xml", {:hours => -1}, 422],
+          [:put, '/time_entries/1.json', {:hours => 2}, 403],
+          [:delete, '/time_entries/1.xml', nil, 403],
+          [:delete, "#{path}.json", nil, 204],
+          [:delete, "#{path}.json", nil, 404]
+        ]
+        assert_time_write_parity(edits, headers)
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    TimeEntry.where(:id => @created_time_ids).destroy_all if @created_time_ids
+    field&.destroy!
+    hidden&.destroy!
+    destination&.destroy!
+    member&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
+  test 'time entry OAuth writes distinguish the worker, author and editor' do
+    https!
+    user = User.generate!(:language => 'en')
+    role = Role.generate!(:permissions => [:log_time, :view_time_entries, :log_time_for_other_users, :edit_time_entries],
+                          :time_entries_visibility => 'all')
+    member = User.add_to_project(user, Project.find(1), role)
+    path = '/time_entries.json'
+    attrs = {:project_id => 1, :user_id => 2, :hours => '1.25', :spent_on => '2024-01-01'}
+    full = 'log_time view_time_entries log_time_for_other_users edit_time_entries'
+    Rails.logger.silence do
+      application = Doorkeeper::Application.create!(
+        :name => 'Time Entry Test', :redirect_uri => 'http://localhost/callback', :scopes => full
+      )
+      begin
+        ['view_time_entries', 'log_time', full].each do |scope|
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => user.id, :scopes => scope, :expires_in => 7200
+          )
+          headers = {'Authorization' => "Bearer #{token.plaintext_token}"}
+          if scope == full
+            assert_time_write_parity([[:post, path, attrs, 201]], headers)
+            detail = "/time_entries/#{@created_time_ids.last}.xml"
+            assert_time_write_parity([[:put, detail, {:comments => 'Adjusted'}, 204],
+                                      [:delete, detail, nil, 204]], headers)
+          else
+            expected = scope == 'log_time' ? 422 : 403
+            assert_time_write_parity([[:post, path, attrs, expected], [:delete, '/time_entries/1.json', nil, 403]], headers)
+          end
+        end
+      ensure
+        Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+        application.destroy!
+      end
+    end
+  ensure
+    https!(false)
+    TimeEntry.where(:id => @created_time_ids).destroy_all if @created_time_ids
+    member&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
   test 'relation writes match Rails validation, direction, batches, dates and journals' do
     https!
     user = User.generate!(:language => 'en')
@@ -2584,6 +2690,17 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  def assert_time_write_parity(steps, headers)
+    @created_time_ids ||= []
+    assert_resource_writes(steps, headers, :time_entry, @created_time_ids) do |path, result|
+      rows = TimeEntry.order(:id).pluck(:id, :project_id, :issue_id, :user_id, :author_id, :activity_id,
+                                        :hours, :comments, :spent_on, :tyear, :tmonth, :tweek)
+      assert_equal rows.as_json, result['entries'], path
+      values = CustomValue.where(:customized_type => 'TimeEntry').order(:customized_id, :custom_field_id, :id)
+      assert_equal values.pluck(:customized_id, :custom_field_id, :value), result['values'], path
+    end
+  end
+
   def assert_relation_parity(steps, headers)
     assert_resource_writes(steps, headers, :relation, []) do |path, result|
       rows = IssueRelation.order(:id).pluck(:id, :issue_from_id, :issue_to_id, :relation_type, :delay)
@@ -2650,6 +2767,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       from urllib.parse import unquote
       sys.path.insert(0, sys.argv[1])
       from python_core import PythonCore
+      import python_core_time_writes
       import python_core_user_query
       import python_core_version_writes
 
@@ -2662,6 +2780,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       # process can already be in the next week by the time queries run.
       credentials, writes, rails_time = json.load(sys.stdin)
       python_core_user_query.datetime = QueryClock
+      python_core_time_writes.datetime = QueryClock
       python_core_version_writes.datetime = QueryClock
 
       async def run(directory):
@@ -2678,7 +2797,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3],
                            files=Path(sys.argv[5]), avatar_server=sys.argv[6],
                            account_mode=mode, profile_mode=mode, project_mode=mode, issue_mode=mode, watcher_mode=mode,
-                           time_entry_mode=mode, query_mode=mode, membership_mode=mode, role_mode=mode, group_mode=mode,
+                           time_entry_mode=mode, time_entry_write_mode=mode, query_mode=mode, membership_mode=mode,
+                           role_mode=mode, group_mode=mode,
                            relation_mode=mode, relation_write_mode=mode, category_mode=mode, category_write_mode=mode,
                            version_mode=mode, version_write_mode=mode,
                            wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
@@ -2712,7 +2832,16 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
               if writes:
                   with closing(sqlite3.connect(database)) as db:
-                      if "/relations" in path:
+                      if "/time_entries" in path:
+                          result["entries"] = db.execute(
+                              "SELECT id,project_id,issue_id,user_id,author_id,activity_id,hours,comments,spent_on,"
+                              "tyear,tmonth,tweek FROM time_entries ORDER BY id"
+                          ).fetchall()
+                          result["values"] = db.execute(
+                              "SELECT customized_id,custom_field_id,value FROM custom_values "
+                              "WHERE customized_type='TimeEntry' ORDER BY customized_id,custom_field_id,id"
+                          ).fetchall()
+                      elif "/relations" in path:
                           result["relations"] = db.execute(
                               "SELECT id,issue_from_id,issue_to_id,relation_type,delay FROM issue_relations ORDER BY id"
                           ).fetchall()
@@ -2748,7 +2877,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                               "SELECT id,project_id,name,assigned_to_id FROM issue_categories ORDER BY id"
                           ).fetchall()
                           result["issues"] = db.execute("SELECT id,category_id,lock_version FROM issues ORDER BY id").fetchall()
-                      if "issue_categories" not in path:
+                      if "issue_categories" not in path and "/time_entries" not in path:
                           result["watchers"] = db.execute(
                               "SELECT watchable_id,user_id FROM watchers WHERE watchable_type='Issue' ORDER BY 1,2"
                           ).fetchall()
