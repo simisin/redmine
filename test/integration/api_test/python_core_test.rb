@@ -30,7 +30,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
 
   def queue_adapter_for_test
     prefixes = %w[test_project_writes_ test_project_deletion_ test_file_writes_ test_content_notices_ test_content_webhooks_
-                  test_issue_creation_]
+                  test_issue_creation_ test_issue_updates_]
     ActiveJob::QueueAdapters::TestAdapter.new if name.start_with?(*prefixes)
   end
 
@@ -56,8 +56,148 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     'datetime(created_on),datetime(updated_on),datetime(closed_on) FROM issues ORDER BY id',
     "SELECT customized_id,custom_field_id,value FROM custom_values WHERE customized_type='Issue' ORDER BY 1,2,3",
     "SELECT watchable_id,user_id FROM watchers WHERE watchable_type='Issue' ORDER BY 1,2",
-    "SELECT journalized_id,user_id,notes FROM journals WHERE journalized_type='Issue' ORDER BY id"
+    "SELECT id,journalized_id,user_id,notes,private_notes,datetime(created_on),datetime(updated_on) FROM journals " \
+    "WHERE journalized_type='Issue' ORDER BY id",
+    'SELECT journal_id,property,prop_key,old_value,value FROM journal_details ORDER BY id'
   ].freeze
+
+  test 'issue updates match Rails locks, transitions, journal details and private notes' do
+    https!
+    user = User.generate!(:language => 'en')
+    user.pref.update!(:auto_watch_on => %w[issue_contributed_to])
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues, :edit_own_issues, :edit_issues, :add_issue_notes,
+                                           :set_notes_private, :add_issue_watchers, :set_own_issues_private])
+    User.add_to_project(user, project, role)
+    token = Token.create!(:user => user, :action => 'api')
+    field = IssueCustomField.generate!(:project_ids => [project.id], :tracker_ids => [1], :default_value => 'stable')
+    WorkflowTransition.create!(:role_id => role.id, :tracker_id => 1, :old_status_id => 1,
+                               :new_status_id => 5, :author => true)
+    WorkflowTransition.create!(:role_id => role.id, :tracker_id => 1, :old_status_id => 5, :new_status_id => 1)
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0') do
+        issue = Issue.generate!(:project => project, :author => user, :tracker_id => 1, :status_id => 1)
+        issue.update_columns(:updated_on => 1.hour.ago)
+        path = "/issues/#{issue.id}.json"
+        attrs = {:subject => 'Review', :description => "One\nTwo", :notes => 'Internal', :private_notes => true,
+                 :assigned_to_id => 'me', :estimated_hours => '1:30', :is_private => true,
+                 :custom_fields => [{:id => field.id, :value => 'beta'}], :lock_version => issue.lock_version}
+        steps = [
+          [:put, path, {:subject => ''}, 422],
+          [:patch, path, attrs, 204],
+          [:put, path, {:subject => 'Conflict', :lock_version => issue.lock_version}, 422],
+          [:put, "/issues/#{issue.id}.xml", {:status_id => 5, :done_ratio => 100, :notes => 'Done'}, 204],
+          [:patch, path, {:status_id => 1, :assigned_to_id => nil}, 204],
+          [:put, path, {:custom_field_values => {field.id.to_s => 'final'}}, 204],
+          [:patch, path, {:custom_field_values => {field.id.to_s => 'final'}}, 204],
+          [:put, path, {:status_id => 2}, 204]
+        ]
+        assert_issue_changes(steps, {'X-Redmine-API-Key' => token.value})
+        assert_equal 1, issue.reload.status_id
+        assert_equal 'final', issue.custom_field_value(field)
+        assert_equal ['Internal'], issue.journals.where(:private_notes => true).pluck(:notes)
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    field&.destroy!
+    project&.reload&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
+  test 'issue updates match Rails OAuth comment permissions and WIP rejection' do
+    https!
+    user = User.generate!(:language => 'en')
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1, 2])
+    role = Role.generate!(:permissions => [:view_issues, :edit_issues, :add_issue_notes])
+    User.add_to_project(user, project, role)
+    application = Doorkeeper::Application.create!(
+      :name => 'Update Issue', :redirect_uri => 'http://localhost/callback', :scopes => 'view_issues edit_issues add_issue_notes'
+    )
+    WorkflowTransition.create!(:role_id => role.id, :tracker_id => 1, :old_status_id => 1, :new_status_id => 2)
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0') do
+        issue = Issue.generate!(:project => project, :tracker_id => 1, :status_id => 1)
+        Issue.generate!(:project => project, :tracker_id => 1, :status_id => 2, :is_private => true)
+        IssueBoardLimit.create!(:project => project, :issue_status_id => 2, :maximum_issues => 1)
+        path = "/issues/#{issue.id}.json"
+        issue.update_columns(:updated_on => 1.hour.ago)
+        %w[view_issues add_issue_notes edit_issues].each do |scope|
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => user.id,
+            :scopes => ['view_issues', scope].uniq.join(' '), :expires_in => 7200
+          )
+          attrs = {:subject => 'Changed', :notes => 'Comment', :private_notes => true, :tracker_id => 2}
+          steps = [
+            [:put, path, attrs, scope == 'view_issues' ? 403 : 204],
+            [:patch, path, {:status_id => 2}, {'view_issues' => 403, 'add_issue_notes' => 204, 'edit_issues' => 422}.fetch(scope)]
+          ]
+          assert_issue_changes(steps, {'Authorization' => "Bearer #{token.plaintext_token}"})
+        end
+        assert_equal ['Comment'], issue.journals.pluck(:notes).compact_blank
+        assert_equal 'Changed', issue.reload.subject
+        assert_equal 1, issue.tracker_id
+      end
+    end
+  ensure
+    https!(false)
+    if application
+      Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+      application.destroy!
+    end
+    project&.reload&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
+  test 'issue updates compare journal mail and webhook arguments with Rails' do
+    https!
+    user = User.generate!(:language => 'en', :admin => true)
+    user.pref.update!(:no_self_notified => '1')
+    reader = User.generate!(:language => 'en', :mail_notification => 'all')
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues, :use_webhooks])
+    User.add_to_project(reader, project, role)
+    token = Token.create!(:user => user, :action => 'api')
+    hook = Webhook.new(:user => reader, :events => %w[issue.updated], :active => true, :url => 'https://receiver.example/edit')
+    hook.save!(:validate => false)
+    hook.projects << project
+    Rails.logger.silence do
+      with_settings(:notified_events => %w[issue_updated], :webhooks_enabled => '1', :plain_text_mail => '0',
+                    :protocol => 'https', :host_name => 'redmine.example') do
+        issue = Issue.generate!(:project => project, :author => user, :tracker_id => 1, :status_id => 1)
+        issue.update_columns(:updated_on => 1.hour.ago)
+        path = "/issues/#{issue.id}.json"
+        clear_enqueued_jobs
+        steps = [
+          [:patch, path, {:subject => 'Update & review', :notes => 'Ready'}, 204],
+          [:put, path, {:subject => 'Revised', :notes => 'Hidden', :private_notes => true}, 204],
+          [:put, path, {:subject => ''}, 422]
+        ]
+        before = ActionMailer::Base.deliveries.size
+        assert_resource_writes(steps, {'X-Redmine-API-Key' => token.value}, :issue, []) do |target, result|
+          jobs = enqueued_jobs.select {|job| job[:job] == WebhookJob}
+          assert_equal jobs.pluck(:args), result.fetch('hooks'), target
+          perform_enqueued_jobs(:only => Mailer::DeliveryJob)
+          messages = ActionMailer::Base.deliveries.drop(before)
+          before += messages.size
+          assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('issue_mail')
+          assert_equal [reader.mail], messages.flat_map(&:to) if response.status == 204
+        end
+        assert_equal 2, enqueued_jobs.count {|job| job[:job] == WebhookJob}
+      end
+    end
+  ensure
+    https!(false)
+    hook&.destroy!
+    token&.destroy!
+    project&.reload&.destroy!
+    role&.destroy!
+    reader&.destroy!
+    user&.destroy!
+  end
 
   test 'issue creation matches Rails defaults, fields, watchers and WIP rejection' do
     https!
@@ -86,7 +226,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           [:post, '/issues.xml', {:project_id => project.id, :subject => 'Default'}, 201],
           [:post, path, {:subject => 'Full'}, 422]
         ]
-        assert_issue_creation(steps, {'X-Redmine-API-Key' => token.value})
+        assert_issue_changes(steps, {'X-Redmine-API-Key' => token.value})
       end
     end
   ensure
@@ -164,7 +304,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
             [:post, '/issues.json', attrs, scope == 'add_issues' ? 422 : 403],
             [:post, '/issues.json', attrs.merge(:description => 'Required'), scope == 'add_issues' ? 201 : 403]
           ]
-          assert_issue_creation(steps, {'Authorization' => "Bearer #{token.plaintext_token}"})
+          assert_issue_changes(steps, {'Authorization' => "Bearer #{token.plaintext_token}"})
         end
       end
     end
@@ -3468,7 +3608,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
-  def assert_issue_creation(steps, headers)
+  def assert_issue_changes(steps, headers)
     assert_resource_writes(steps, headers, :issue, []) do |path, result|
       ISSUE_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
         assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, path
@@ -3844,6 +3984,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       from python_core import PythonCore
       import python_core_attachment_writes
       import python_core_storage
+      import python_core_issue_updates
       import python_core_issue_writes
       import python_core_issue_mail
       import python_core_content_writes
@@ -3867,6 +4008,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       credentials, writes, rails_time, stored_state, run_deletion, project_queue, hooks = json.load(sys.stdin)
       python_core_project_writes.datetime = QueryClock
       python_core_content_writes.datetime = QueryClock
+      python_core_issue_updates.datetime = QueryClock
       python_core_issue_writes.datetime = QueryClock
       python_core_attachment_writes.datetime = QueryClock
       python_core_user_query.datetime = QueryClock
@@ -3891,7 +4033,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           notices = writes and any(path.endswith(("/add_attachment", "/comments")) for path in sys.argv[7:])
           creation = writes and any(method == "POST" and path.split("?")[0].endswith(("/issues.json", "/issues.xml"))
                                     for (method, _), path in zip(writes, sys.argv[7:]))
-          if creation:
+          updating = writes and any(method in ("PUT", "PATCH") and path.startswith("/issues/")
+                                    for (method, _), path in zip(writes, sys.argv[7:]))
+          if creation or updating:
               python_core_issue_mail.initialize(database)
           if hooks:
               python_core_webhooks.initialize(database)
@@ -3916,7 +4060,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            membership_write_mode=mode, role_mode=mode, group_mode=mode, group_write_mode=mode,
                            relation_mode=mode, relation_write_mode=mode, category_mode=mode, category_write_mode=mode,
                            version_mode=mode, version_write_mode=mode, project_write_mode=mode,
-                           issue_write_mode=mode, news_write_mode=mode, news_comment_mode=mode, document_write_mode=mode,
+                           issue_write_mode=mode, issue_update_mode=mode,
+                           news_write_mode=mode, news_comment_mode=mode, document_write_mode=mode,
                            wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
                            file_write_mode=mode, document_attachment_mode=mode,
                            search_mode=mode, catalog_mode=mode, user_index_mode=mode, custom_field_mode=mode)
@@ -3958,9 +4103,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   result["disk_digests"] = sorted(hashlib.sha256(p.read_bytes()).hexdigest()
                                                   for p in files.rglob("*")
                                                   if p.is_file() and p.name != python_core_storage.MARKER)
-              if creation:
+              if creation or updating:
                   result["issue_mail"] = []
-                  while claim := python_core_issue_mail.queue.claim(database):
+                  queue = python_core_issue_mail.updates if method in ("PUT", "PATCH") else python_core_issue_mail.queue
+                  while claim := queue.claim(database):
                       _, email = claim
                       assert email is not None
                       result["issue_mail"].append([str(email["To"]), str(email["Subject"])])

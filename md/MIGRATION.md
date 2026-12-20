@@ -248,7 +248,29 @@ Run the mail worker against a local test relay until it reports an empty queue. 
 python3 tools/python_core_issue_mail.py deliver-next "$DATABASE" --smtp-port "$SMTP_PORT"
 ```
 
-For `issue.created`, use the [shared webhook policy and delivery command](#news-webhooks). Compare the stored payload with Rails for each subscriber. The worker skips stale snapshots when the visible data or access changes. Keep parent assignments, copies, journals, other includes, Ruby-only field validation, full mail template rendering and plugin callbacks on Rails. Complex mention syntax and mail formatting still need broader comparisons. This switch does not change default routing.
+For `issue.created`, use the [shared webhook policy and delivery command](#news-webhooks). Compare the stored payload with Rails for each subscriber. The worker skips stale snapshots when the visible data or access changes. Keep parent assignments, copies, additional includes, Ruby-only field validation, full mail template rendering and plugin callbacks on Rails. Complex mention syntax and mail formatting still need broader comparisons. This switch does not change default routing.
+
+### Issue updates
+
+Use a disposable plugin-free SQLite database and the [account transport requirements](#authenticated-account-reads). Run the issue mail initializer again after an upgrade to create the separate update queue. If webhooks are enabled, initialize their queue and upgrade the [webhook worker](#news-webhooks) before enabling edits.
+
+```sh
+python3 tools/python_core_issue_mail.py init "$DATABASE"
+python3 tools/python_core_webhooks.py init "$DATABASE"
+export REDMINE_PYTHON_CORE_ISSUE_UPDATE_MODE=oauth
+```
+
+The switch defaults to `off` and is independent of issue creation and reads. Select `oauth+api-key` for both credential types. Send PUT or PATCH to `/issues/{id}.json` or `/issues/{id}.xml` with no query parameters. Use the [creation](#issue-creation) body formats and size limit. For example, send `{"issue":{"subject":"Review release","notes":"Tests passed","lock_version":1}}` with the current lock version. A successful update returns 204. Stale locks, validation failures and WIP rejections return 422. A failed transaction leaves no partial history or pending delivery.
+
+The caller must see the issue in an active project. Check tracker grants for `edit_issues`, `edit_own_issues` and `add_issue_notes` separately. An unauthorized field can be ignored on a successful request. Only request private notes with `set_notes_private` because Rails can discard the flag and save the note publicly. Verify the stored values and journals, including a public change paired with a private note. Compare the lock version after a custom-field-only change and after resubmitting the same value. Enable [attachment writes](#binary-uploads-and-attachment-writes) with the same credential and files directory before binding uploads or removing attachments.
+
+Drain update mail separately from creation mail using the local relay. Keep the [creation worker checks](#issue-creation) for unresolved deliveries. Update delivery rechecks the current recipient, issue timestamp and journal visibility. A later edit can suppress mail for an earlier snapshot. Compare `issue.updated` payloads for subscribers with and without private note access. The webhook worker skips changed payloads.
+
+```sh
+python3 tools/python_core_issue_mail.py deliver-update-next "$DATABASE" --smtp-port "$SMTP_PORT"
+```
+
+Keep project moves, tracker changes, hierarchy recalculation, cascading closures, dependent date changes, combined time logging, deletion and plugin callbacks on Rails. The standalone worker uses simplified mail formatting. Full template, mention and multi-attachment callback parity still need comparison. Default routing remains on Rails.
 
 ### Issue watcher writes
 
@@ -579,7 +601,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, migrate issue updates and journal creation. Compare optimistic locking, status transitions, workflow and field permissions, WIP limits, attachments, private notes, watchers and notifications with Rails. Extend [issue creation](#issue-creation) to parent assignments and copies, including ancestor changes, and verify deletion separately. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, extend [issue updates](#issue-updates) to project and tracker changes. Compare field remapping, membership, workflow changes, dependent scheduling, cascading closures, journal order and notifications with Rails. Extend [issue creation](#issue-creation) to parent assignments and copies, including ancestor changes, and verify deletion separately. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 
