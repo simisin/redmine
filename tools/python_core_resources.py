@@ -99,6 +99,11 @@ def issue_resource_access(db: sqlite3.Connection, route: re.Match[str], caller: 
         if not owner:
             raise ProjectNotFound
         key = str(_id(owner["project_id"]))
+    return issue_project_access(db, key, caller, versions=versions, write=write)
+
+
+def issue_project_access(db: sqlite3.Connection, key: str, caller: Caller | None, *,
+                         versions: bool, write: bool) -> tuple:
     project = project_row(db, key, caller)
     pid = _id(project["id"])
     modules = {row[0] for row in db.execute(
@@ -114,8 +119,9 @@ def issue_resource_access(db: sqlite3.Connection, route: re.Match[str], caller: 
         grants.intersection_update(caller.scopes)
     admin = caller is not None and caller.admin
     if not admin and (write or "view_issues" not in grants):
-        if versions or "manage_categories" not in grants or not any(
-            role["builtin"] == 0 and "manage_categories" in permissions_for([role]) for role in roles
+        manager = "manage_versions" if versions else "manage_categories"
+        if (versions and not write) or manager not in grants or not any(
+            role["builtin"] == 0 and manager in permissions_for([role]) for role in roles
         ):
             raise ProjectUnavailable if caller else LoginRequired
     return project, roles, modules, grants

@@ -5,16 +5,14 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from dataclasses import dataclass
 from pathlib import Path
 
 from python_catalog import WriteOperation, _identity, document
 from python_core_auth import authenticated_snapshot
-from python_core_locale import anonymous_locale, caller_language, label, language_settings
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, query_parameters
 from python_core_resources import categories, issue_resource_access
-from python_core_writes import decode_body, identifier, unique_fields
-from python_tracker_xml_route import _escape_text, _text
+from python_core_writes import FieldError, WriteResponse, decode_body, identifier, unique_fields, validation_errors
+from python_tracker_xml_route import _text
 
 OPERATIONS = {
     "POST": WriteOperation.CREATE_CATEGORY,
@@ -22,13 +20,6 @@ OPERATIONS = {
     "PATCH": WriteOperation.UPDATE_CATEGORY,
     "DELETE": WriteOperation.DELETE_CATEGORY,
 }
-
-
-@dataclass(frozen=True)
-class CategoryResponse:
-    status: int
-    body: bytes = b""
-    location: bytes | None = None
 
 
 def _json_fields(data) -> dict:
@@ -92,23 +83,6 @@ def _parameters(method: str, query: bytes, headers: list, body: bytes) -> dict:
     return result
 
 
-def _errors(db: sqlite3.Connection, uid: int, language: bytes, errors: list[str], fmt: str) -> CategoryResponse:
-    locale = anonymous_locale(caller_language(db, uid, language_settings(db)), language)
-    messages = []
-    for key in errors:
-        try:
-            text = label(locale, key, indent=8)
-        except ValueError:
-            text = label("en", key, indent=8)
-        messages.append(label(locale, "field_name") + " " + text.replace("%{count}", "60"))
-    if fmt == "json":
-        body = document("errors", messages, fmt)
-    else:
-        items = "".join(f"<error>{_escape_text(message)}</error>" for message in messages)
-        body = f'<?xml version="1.0" encoding="UTF-8"?><errors type="array">{items}</errors>'.encode()
-    return CategoryResponse(422, body)
-
-
 def _delete(db: sqlite3.Connection, pid: int, cid: int, target: int | None) -> None:
     # Rails first reassigns within the project, then nullifies any remaining links.
     if target and db.execute("SELECT 1 FROM issue_categories WHERE project_id=? AND id=?", (pid, target)).fetchone():
@@ -118,41 +92,41 @@ def _delete(db: sqlite3.Connection, pid: int, cid: int, target: int | None) -> N
 
 
 def change_category(path: Path, route: re.Match, method: str, credential: tuple[bytes, bytes],
-                    query: bytes, headers: list, body: bytes, language: bytes) -> CategoryResponse:
+                    query: bytes, headers: list, body: bytes, language: bytes) -> WriteResponse:
     attrs = _parameters(method, query, headers, body)
     with authenticated_snapshot(path, credential, operation=OPERATIONS[method]) as (db, caller):
         try:
             project, _, _, _ = issue_resource_access(db, route, caller, write=True)
         except ProjectNotFound:
-            return CategoryResponse(404)
+            return WriteResponse(404)
         except ProjectUnavailable:
-            return CategoryResponse(403)
+            return WriteResponse(403)
         pid = project["id"]
         cid = int(route["category"]) if route["category"] else None
         if method == "DELETE":
             _delete(db, pid, cid, attrs["target"])
-            return CategoryResponse(204)
+            return WriteResponse(204)
 
         current = db.execute("SELECT name,assigned_to_id FROM issue_categories WHERE id=?", (cid,)).fetchone()
         name = attrs.get("name", current["name"] if current else None)
         assignee = attrs.get("assigned_to_id", current["assigned_to_id"] if current else None)
         errors = []
         if not name or not name.strip():
-            errors.append("blank")
+            errors.append(FieldError("name", "blank"))
         if db.execute("SELECT 1 FROM issue_categories WHERE project_id=? AND name=? AND id IS NOT ?",
                       (pid, name, cid)).fetchone():
-            errors.append("taken")
+            errors.append(FieldError("name", "taken"))
         if name and len(name) > 60:
-            errors.append("too_long")
+            errors.append(FieldError("name", "too_long", 60))
         if errors:
-            return _errors(db, caller.user["id"], language, errors, route["format"])
+            return validation_errors(db, caller.user["id"], language, errors, route["format"])
         if current:
             if (name, assignee) != tuple(current):
                 db.execute("UPDATE issue_categories SET name=?, assigned_to_id=? WHERE id=?", (name, assignee, cid))
-            return CategoryResponse(204)
+            return WriteResponse(204)
 
         cid = db.execute("INSERT INTO issue_categories(project_id,name,assigned_to_id) VALUES(?,?,?)",
                          (pid, name, assignee)).lastrowid
         item = categories(db, _identity(project), str(cid), caller, language)[0]
         location = f"/issue_categories/{cid}".encode()
-        return CategoryResponse(201, document("issue_category", item, route["format"]), location)
+        return WriteResponse(201, document("issue_category", item, route["format"]), location)

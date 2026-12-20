@@ -5,10 +5,15 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
+from dataclasses import dataclass
 from urllib.parse import parse_qsl
 from xml.etree import ElementTree
 
+from python_catalog import document
+from python_core_locale import anonymous_locale, caller_language, label, language_settings
 from python_core_projects import InvalidProjectQuery
+from python_tracker_xml_route import _escape_text
 
 MAX_BODY = 8192
 
@@ -50,3 +55,44 @@ def decode_body(headers: list, body: bytes, *, json_fields, xml_fields, form_fie
     except (ValueError, RecursionError, ElementTree.ParseError) as exc:
         raise InvalidProjectQuery from exc
     raise InvalidProjectQuery
+
+
+@dataclass(frozen=True)
+class WriteResponse:
+    status: int
+    body: bytes = b""
+    location: bytes | None = None
+
+
+@dataclass(frozen=True)
+class FieldError:
+    field: str
+    code: str
+    count: int | None = None
+    custom: bool = False
+
+
+def validation_errors(db: sqlite3.Connection, uid: int, language: bytes,
+                      errors: list[FieldError], fmt: str) -> WriteResponse:
+    locale = anonymous_locale(caller_language(db, uid, language_settings(db)), language)
+    messages = []
+    for error in errors:
+        try:
+            text = label(locale, error.code, indent=8)
+        except ValueError:
+            text = label("en", error.code, indent=8)
+        if error.custom:
+            name = error.field
+        elif error.field == "wiki_page_title":
+            name = "Wiki page title"
+        else:
+            name = label(locale, "field_" + error.field)
+        if error.count is not None:
+            text = text.replace("%{count}", str(error.count))
+        messages.append(name + " " + text)
+    if fmt == "json":
+        body = document("errors", messages, fmt)
+    else:
+        items = "".join(f"<error>{_escape_text(message)}</error>" for message in messages)
+        body = f'<?xml version="1.0" encoding="UTF-8"?><errors type="array">{items}</errors>'.encode()
+    return WriteResponse(422, body)

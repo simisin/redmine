@@ -259,6 +259,20 @@ The project must be active with issue tracking enabled. Require `manage_categori
 
 For create and update, send a UTF-8 JSON object such as `{"issue_category":{"name":"Testing","assigned_to_id":3}}`, an XML `issue_category` element or URL-encoded fields such as `issue_category[name]`. Use an explicit Content-Length up to 8 KiB. Only name and assignee are editable. The API accepts a positive principal ID independently of the UI choices. Send null or an empty value to clear it. Blank names, names over 60 characters and exact duplicates within the same project return 422. Check localized validation messages and built-in principal names with the caller's language.
 
+### Project version writes
+
+Set `REDMINE_PYTHON_CORE_VERSION_WRITE_MODE` to `oauth` or `oauth+api-key` on a disposable database. The default is `off`, independent of version reads. Follow the [watcher transport and SQLite requirements](#issue-watcher-writes). Require an active project with issue tracking, a member role with `manage_versions` and the matching scope for OAuth. Administrators using OAuth need the `admin` scope for the override.
+
+- POST to `/projects/{id-or-identifier}/versions.json` or `.xml` with a body such as `{"version":{"name":"Release 2","due_date":"2028-02-29","default_project_version":true}}`. A 201 response includes the version and an absolute `Location`. Append a format suffix for API requests.
+- PUT or PATCH `/versions/{id}.json` or `.xml` to update the name, description, wiki page title, date, status, sharing or visible custom values. Use `due_date` or `effective_date` in YYYY-MM-DD format. Set `default_project_version` to true or `"1"` to select the version. Success returns 204. Validation errors return 422.
+- DELETE the detail with an empty body. A successful deletion clears project defaults and returns 204. Linked issues, attached files or custom fields referencing the version prevent deletion and return 422.
+
+Use UTF-8 JSON, XML rooted at `version` or URL-encoded fields such as `version[name]`. Supply Content-Length and stay within 8 KiB. Omit query strings. Test both existing versions and new ones when adding a field. Saving an older version creates missing custom value rows without applying new-record defaults.
+
+Unauthorized sharing choices are ignored. Tree and hierarchy sharing require management rights on the root project. System sharing requires administrator access. Narrowing sharing can clear issue links across projects. Compare issue lock versions, journals and watchers after each update. These changes and key tracking commit together.
+
+Keep webhook delivery, issue update mail, attachment-valued fields, Ruby regular expressions and localized decimal input on Rails. The Python route returns 503 when webhooks are enabled, when unlinking issues would require configured mail handling, or when more than 256 issues need unlinking. Keep production writes on Rails while evaluating this subset.
+
 ### Authenticated project content
 
 Enable each resource separately with `oauth` or `oauth+api-key`. All five switches default to `off` and cover GET and HEAD in JSON and XML. Follow the [account transport requirements](#authenticated-account-reads) and [project key usage rules](#authenticated-project-reads). Use the project role and OAuth scope for each operation. Administrators still need an enabled module and an active or closed project.
@@ -326,9 +340,17 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, migrate project version creation, updates and deletion. Compare permissions, sharing, custom fields, date validation, linked issues and protected versions with Rails on disposable fixtures. Keep default traffic on Rails while verifying each route.
+Next, migrate issue relation creation and deletion. Compare endpoint visibility, reverse relation types, duplicate and circular dependencies, scheduling and journal effects with Rails on disposable fixtures. Keep default traffic on Rails while verifying each route.
 
-Plan temporary disk usage and list disposable outputs before starting. After each merge, verify the public main commit, its tree and CI results. Measure disposable outputs with `du -sk` and record free space separately with `df -h` before and after cleanup. Include private database copies from write tests and check that their WAL and SHM files are gone after removal. Check the disposable worktree for local changes, unexpected files and active processes before removing it and its generated databases, sidecars and test logs. Keep shared runtimes, reusable test inputs and uncommitted work so cleanup cannot disrupt the next run.
+### Temporary files and post-merge cleanup
+
+1. Before starting, record free space with `df -h`, estimate temporary disk usage and list the outputs to remove or retain. Share dependency installations and give parallel tests separate output directories.
+2. After each merge, verify the public main commit, its tree and CI results. Wait for all test processes to finish. Preserve the inputs and logs needed to reproduce any unresolved failure.
+3. Measure this task's disposable outputs with `du -sk`. Check real paths, ownership, modification times, open files and all Git changes, including untracked and ignored files. Keep any directory containing unexpected files, symlinks, active or uncommitted work.
+4. Run `git worktree remove` without forcing it on the verified disposable worktree. Remove only this task's generated test databases, WAL and SHM files, temporary logs and caches. Keep shared runtimes, reusable test inputs and review records. Avoid system-wide Docker cleanup.
+5. Confirm the worktree and disposable files are gone. Record the size removed separately from the final `df -h` reading because other processes can change free space.
+
+### Remaining work
 
 Full data compatibility still requires representative database and attachment migration tests. Track unchanged Ruby extensions in [plugin compatibility](PLUGIN_COMPATIBILITY.md). The remaining work includes authenticated routes, writes, background operations, the remaining RedMica and UI features, Gantt and agile parity, Git host reconciliation after missed events, and compatible dependency updates.
 

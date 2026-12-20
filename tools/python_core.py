@@ -33,6 +33,7 @@ from python_core_queries import QUERY_PATH
 from python_core_search import SEARCH_PATH, read_search
 from python_core_time_entries import TIME_PATH, read_time_entries
 from python_core_users import DEFAULT_AVATAR_SERVER, USER_PATH, read_user, read_user_index
+from python_core_version_writes import change_version
 from python_core_watchers import WATCHER_PATH, change_watchers
 from python_core_writes import MAX_BODY as WRITE_LIMIT
 from python_core_wiki import WIKI_PATH, WikiRedirect, encoded_wiki_path, read_wiki
@@ -73,7 +74,8 @@ class PythonCore:
                  wiki_mode: str = "off", news_mode: str = "off", document_mode: str = "off",
                  file_mode: str = "off", attachment_mode: str = "off", search_mode: str = "off",
                  catalog_mode: str = "off", user_index_mode: str = "off", custom_field_mode: str = "off",
-                 profile_mode: str = "off", watcher_mode: str = "off", category_write_mode: str = "off"):
+                 profile_mode: str = "off", watcher_mode: str = "off", category_write_mode: str = "off",
+                 version_write_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -88,13 +90,15 @@ class PythonCore:
         modes = (account_mode, project_mode, issue_mode, time_entry_mode, query_mode,
                  membership_mode, role_mode, group_mode, relation_mode, category_mode, version_mode,
                  wiki_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
-                 catalog_mode, user_index_mode, custom_field_mode, profile_mode, watcher_mode, category_write_mode)
+                 catalog_mode, user_index_mode, custom_field_mode, profile_mode, watcher_mode, category_write_mode,
+                 version_write_mode)
         if any(mode not in AUTH_MODES for mode in modes):
             raise ValueError("Invalid authentication mode")
         self.account_mode = account_mode
         self.profile_mode = profile_mode
         self.watcher_mode = watcher_mode
         self.category_write_mode = category_write_mode
+        self.version_write_mode = version_write_mode
         self.project_mode = project_mode
         self.issue_mode = issue_mode
         self.time_entry_mode = time_entry_mode
@@ -186,17 +190,19 @@ class PythonCore:
                 or raw != path.encode() and not (linked and reader is read_wiki and raw == encoded_wiki_path(linked))):
             return await respond(404)
         category = resource and (resource["category"] or resource["index"] == "issue_categories")
-        category_write = category and self.category_write_mode != "off" and method not in ("GET", "HEAD")
+        version = resource and (resource["version"] or resource["index"] == "versions")
+        write_mode = self.category_write_mode if category else self.version_write_mode if version else "off"
+        resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
         if watcher:
             allowed = ("DELETE",) if watcher["user"] else ("POST",)
-        elif category_write:
-            allowed += ("PUT", "PATCH", "DELETE") if resource["category"] else ("POST",)
+        elif resource_write:
+            allowed += ("POST",) if resource["index"] else ("PUT", "PATCH", "DELETE")
         if method not in allowed:
             return await respond(405, extra=((b"allow", ", ".join(allowed).encode()),))
         length = 0
         lengths = [v for k, v in headers if k == b"content-length"]
-        if method in ("POST", "PUT", "PATCH") or category_write and lengths:
+        if method in ("POST", "PUT", "PATCH") or resource_write and lengths:
             if len(lengths) != 1 or not 1 <= len(lengths[0]) <= 4 or not lengths[0].isdigit():
                 return await respond(400)
             length = int(lengths[0])
@@ -240,7 +246,7 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
-            if (watcher or category_write) and not credentials:
+            if (watcher or resource_write) and not credentials:
                 return await respond(401)
             allow_other = False
             if credentials:
@@ -266,9 +272,11 @@ class PythonCore:
                     mode = self.search_mode
                 elif relation:
                     mode = self.relation_mode
+                elif resource_write:
+                    mode = write_mode
                 elif category:
-                    mode = self.category_write_mode if category_write else self.category_mode
-                elif resource and (resource["version"] or resource["index"] == "versions"):
+                    mode = self.category_mode
+                elif version:
                     mode = self.version_mode
                 elif time_entry:
                     mode = self.time_entry_mode
@@ -305,9 +313,10 @@ class PythonCore:
                             change_watchers, self.database, watcher, credential, headers, bytes(payload),
                         )
                         return await respond(status)
-                    if category_write:
+                    if resource_write:
+                        writer = change_category if category else partial(change_version, host=self.host)
                         result = await asyncio.to_thread(
-                            change_category, self.database, resource, method, credential, raw_query,
+                            writer, self.database, resource, method, credential, raw_query,
                             headers, bytes(payload), language,
                         )
                         extra = ()
@@ -444,6 +453,7 @@ def create_app() -> PythonCore:
         category_mode=os.environ.get("REDMINE_PYTHON_CORE_CATEGORY_MODE", "off"),
         category_write_mode=os.environ.get("REDMINE_PYTHON_CORE_CATEGORY_WRITE_MODE", "off"),
         version_mode=os.environ.get("REDMINE_PYTHON_CORE_VERSION_MODE", "off"),
+        version_write_mode=os.environ.get("REDMINE_PYTHON_CORE_VERSION_WRITE_MODE", "off"),
         wiki_mode=os.environ.get("REDMINE_PYTHON_CORE_WIKI_MODE", "off"),
         news_mode=os.environ.get("REDMINE_PYTHON_CORE_NEWS_MODE", "off"),
         document_mode=os.environ.get("REDMINE_PYTHON_CORE_DOCUMENT_MODE", "off"),

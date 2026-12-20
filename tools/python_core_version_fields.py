@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Prepare, validate and persist Redmine version custom values."""
+
+from __future__ import annotations
+
+import math
+import re
+import sqlite3
+from collections import defaultdict
+from datetime import date, timedelta
+
+from python_catalog import MAX_ROWS, MAX_VALUES
+from python_core_custom_fields import _list_values, _settings
+from python_core_projects import VERSION_SHARING, InvalidProjectQuery
+from python_core_writes import FieldError, identifier, unique_fields
+from python_tracker_xml_route import _text
+
+
+def _values(attrs: dict) -> dict:
+    if "custom_fields" in attrs:
+        rows = attrs["custom_fields"]
+        if not isinstance(rows, list) or "custom_field_values" in attrs:
+            raise InvalidProjectQuery
+        if any(not isinstance(r, dict) or "id" not in r or "value" not in r for r in rows):
+            raise InvalidProjectQuery
+        return unique_fields([(identifier(r["id"]), r["value"]) for r in rows])
+    data = attrs.get("custom_field_values", {})
+    if not isinstance(data, dict):
+        raise InvalidProjectQuery
+    return unique_fields([(identifier(k), v) for k, v in data.items()])
+
+
+def _string(value) -> str:
+    if value is None:
+        return ""
+    if type(value) in (int, float, bool):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise InvalidProjectQuery
+        return str(value).lower()
+    try:
+        return _text(value)
+    except ValueError as exc:
+        raise InvalidProjectQuery from exc
+
+
+def _valid_record(db, pid, field, value):
+    if not re.fullmatch("[1-9][0-9]{0,18}", value):
+        return False
+    if field["field_format"] == "enumeration":
+        return db.execute("SELECT 1 FROM custom_field_enumerations WHERE custom_field_id=? AND active=1 AND id=?",
+                          (field["id"], value)).fetchone() is not None
+    settings = _settings(field["format_store"])
+    if field["field_format"] == "user":
+        roles = settings.get("user_role")
+        return any(not roles or str(row[0]) in roles for row in db.execute("""
+            SELECT mr.role_id FROM users u JOIN members m ON m.user_id=u.id
+            JOIN member_roles mr ON mr.member_id=m.id
+            WHERE u.type='User' AND u.status=1 AND m.project_id=? AND u.id=?
+        """, (pid, value)))
+    statuses = settings.get("version_status")
+    row = db.execute("""
+        SELECT v.status FROM versions v JOIN projects owner ON owner.id=v.project_id
+        JOIN projects target ON target.id=? WHERE v.id=? AND owner.status<>9
+    """ + VERSION_SHARING, (pid, value)).fetchone()
+    return row is not None and (not statuses or row[0] in statuses)
+
+
+def _validate(db, pid, field, values, previous):
+    kind = field["field_format"]
+    name = field["name"]
+    errors = []
+    for value in values:
+        if value in (None, ""):
+            continue
+        if kind in ("string", "text", "link"):
+            if field["regexp"]:
+                raise ValueError("Ruby regular expressions require Rails")
+            if field["min_length"] and len(value) < field["min_length"]:
+                errors.append(FieldError(name, "too_short", field["min_length"], custom=True))
+            if field["max_length"] and len(value) > field["max_length"]:
+                errors.append(FieldError(name, "too_long", field["max_length"], custom=True))
+        elif kind == "int":
+            if not re.fullmatch(r"[+-]?[0-9]+", value.strip()):
+                errors.append(FieldError(name, "not_a_number", custom=True))
+        elif kind == "progressbar":
+            number = value.strip()
+            if not re.fullmatch("[0-9]*", number):
+                errors.append(FieldError(name, "not_a_number", custom=True))
+            prefix = re.match(r"[+-]?[0-9]+", number)
+            if prefix and not 0 <= int(prefix[0]) <= 100:
+                errors.append(FieldError(name, "invalid", custom=True))
+        elif kind == "float":
+            try:
+                if not math.isfinite(float(value)):
+                    raise ValueError
+            except ValueError:
+                errors.append(FieldError(name, "invalid", custom=True))
+        elif kind == "date":
+            try:
+                if date.fromisoformat(value).isoformat() != value:
+                    raise ValueError
+            except ValueError:
+                errors.append(FieldError(name, "not_a_date", custom=True))
+        elif kind == "list":
+            if value not in previous and value not in _list_values(field["possible_values"]):
+                errors.append(FieldError(name, "inclusion", custom=True))
+        elif kind in ("user", "version", "enumeration"):
+            if value not in previous and not _valid_record(db, pid, field, value):
+                errors.append(FieldError(name, "inclusion", custom=True))
+        elif kind != "bool":
+            raise ValueError("Unsupported version field format")
+    if not errors and field["is_required"] and not any(v and v.strip() for v in values):
+        errors.append(FieldError(name, "blank", custom=True))
+    return list(dict.fromkeys(errors))
+
+
+def prepare_fields(db: sqlite3.Connection, pid: int, vid: int | None, attrs: dict, roles: list,
+                   admin: bool, today: date, errors: list[FieldError]) -> dict:
+    """Apply field visibility before validating submitted data or replacing stored rows."""
+    requested = _values(attrs)
+    validate = vid is None or "custom_fields" in attrs or "custom_field_values" in attrs
+    fields = db.execute("""
+        SELECT id,name,visible,multiple,field_format,default_value,format_store,possible_values,
+               is_required,regexp,min_length,max_length
+        FROM custom_fields WHERE type='VersionCustomField' ORDER BY position,id LIMIT ?
+    """, (MAX_ROWS + 1,)).fetchall()
+    existing = defaultdict(list)
+    rows = db.execute("""
+        SELECT id,custom_field_id,value FROM custom_values
+        WHERE customized_type='Version' AND customized_id=? ORDER BY id LIMIT ?
+    """, (vid, MAX_VALUES + 1)).fetchall()
+    if len(fields) > MAX_ROWS or len(rows) > MAX_VALUES:
+        raise ValueError("Too many version fields")
+    for row in rows:
+        existing[row["custom_field_id"]].append(row)
+    role_ids = {r["id"] for r in roles}
+    changes = {}
+    for field in fields:
+        fid = field["id"]
+        visible = admin or field["visible"] or any(r[0] in role_ids for r in db.execute(
+            "SELECT role_id FROM custom_fields_roles WHERE custom_field_id=?", (fid,)))
+        old = existing[fid]
+        previous = [r["value"] for r in old]
+        if visible and fid in requested:
+            raw = requested[fid]
+            if isinstance(raw, list):
+                if not field["multiple"]:
+                    errors.append(FieldError(field["name"], "invalid", custom=True))
+                    continue
+                values = list(dict.fromkeys(filter(None, map(_string, raw)))) or [""]
+            else:
+                values = [_string(raw)]
+        elif vid is None:
+            default = field["default_value"]
+            if default and field["field_format"] == "date":
+                if _settings(field["format_store"]).get("default_value_mode") == "date_offset":
+                    default = (today + timedelta(days=int(default))).isoformat()
+            values = [default]
+        else:
+            # Rails materializes fields added after creation without applying their defaults.
+            values = previous or [None]
+        if field["field_format"] == "attachment" and previous != values and any(previous + values):
+            raise ValueError("Attachment storage requires Rails")
+        if validate:
+            errors.extend(_validate(db, pid, field, values, previous))
+        if previous != values:
+            changes[fid] = (old, values, field["multiple"])
+    return changes
+
+
+def save_fields(db: sqlite3.Connection, vid: int, changes: dict) -> None:
+    for fid, (rows, values, multiple) in changes.items():
+        if rows and not multiple:
+            if len(rows) != 1:
+                raise ValueError("Ambiguous version custom value")
+            db.execute("UPDATE custom_values SET value=? WHERE id=?", (values[0], rows[0]["id"]))
+            continue
+        # Redmine preserves the IDs of retained choices in multi-value fields.
+        pending = dict.fromkeys(values)
+        for row in rows:
+            if row["value"] in pending:
+                del pending[row["value"]]
+            else:
+                db.execute("DELETE FROM custom_values WHERE id=?", (row["id"],))
+        db.executemany("""
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES('Version',?,?,?)
+        """, [(vid, fid, value) for value in pending])

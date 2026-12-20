@@ -349,6 +349,31 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "issues", "lock_version"),
         (sqlite3.SQLITE_DELETE, "issue_categories", None),
     })
+    CREATE_VERSION = frozenset({
+        (sqlite3.SQLITE_INSERT, "versions", None),
+        (sqlite3.SQLITE_INSERT, "custom_values", None),
+        (sqlite3.SQLITE_UPDATE, "projects", "default_version_id"),
+    })
+    UPDATE_VERSION = frozenset({
+        (sqlite3.SQLITE_UPDATE, "versions", column) for column in
+        ("name", "description", "status", "sharing", "wiki_page_title", "effective_date", "updated_on")
+    } | {
+        (sqlite3.SQLITE_UPDATE, "projects", "default_version_id"),
+        (sqlite3.SQLITE_INSERT, "custom_values", None),
+        (sqlite3.SQLITE_UPDATE, "custom_values", "value"),
+        (sqlite3.SQLITE_DELETE, "custom_values", None),
+        (sqlite3.SQLITE_UPDATE, "issues", "fixed_version_id"),
+        (sqlite3.SQLITE_UPDATE, "issues", "lock_version"),
+        (sqlite3.SQLITE_UPDATE, "issues", "updated_on"),
+        (sqlite3.SQLITE_INSERT, "journals", None),
+        (sqlite3.SQLITE_INSERT, "journal_details", None),
+        (sqlite3.SQLITE_INSERT, "watchers", None),
+    })
+    DELETE_VERSION = frozenset({
+        (sqlite3.SQLITE_UPDATE, "projects", "default_version_id"),
+        (sqlite3.SQLITE_DELETE, "versions", None),
+        (sqlite3.SQLITE_DELETE, "custom_values", None),
+    })
 
 
 def _authorize(action: int, table: str, column: str, database: str, source: str | None, *,

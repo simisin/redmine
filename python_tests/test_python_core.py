@@ -1700,6 +1700,172 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.db.executescript("DELETE FROM enabled_modules WHERE name='issue_tracking';")
             self.assertEqual(403, (await client.get(path, headers=key)).status_code)
 
+    def _version_credentials(self):
+        credentials = self._issue_credentials()
+        self._field_schema()
+        self.db.executescript("""
+            ALTER TABLE issues ADD COLUMN lock_version INTEGER NOT NULL DEFAULT 0;
+            UPDATE roles SET permissions='---\n- :manage_versions\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='manage_versions';
+        """)
+        return credentials
+
+    async def test_version_write_modes_management_and_sharing(self):
+        oauth, key = self._version_credentials()
+        path = "/projects/cookbook/versions.json"
+        data = {"version": {"name": "Release", "sharing": "system", "default_project_version": True}}
+        async with self._account_client(version_mode="oauth+api-key") as client:
+            self.assertEqual(405, (await client.post(path, headers=key, json=data)).status_code)
+        async with self._account_client("off", version_write_mode="oauth") as client:
+            self.assertEqual(401, (await client.post(path, json=data)).status_code)
+            self.assertEqual(403, (await client.post(path, headers=key, json=data)).status_code)
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            self.assertEqual(405, (await client.put(path, headers=oauth, json=data)).status_code)
+            self.assertEqual(405, (await client.post("/versions/9.xml", headers=oauth, json=data)).status_code)
+            responses = await asyncio.gather(*(client.post(path, headers=oauth, json=data) for _ in range(3)))
+            self.assertEqual([201, 422, 422], sorted(r.status_code for r in responses))
+            created = next(r for r in responses if r.status_code == 201)
+            self.assertEqual("https://redmine.example/versions/15", created.headers["location"])
+            self.assertIn("no-store", created.headers["cache-control"])
+            self.assertNotIn("etag", created.headers)
+            self.assertEqual("none", created.json()["version"]["sharing"])
+            self.assertNotIn("spent_hours", created.json()["version"])
+            self.assertEqual(15, self.db.execute("SELECT default_version_id FROM projects WHERE id=1").fetchone()[0])
+            self.assertIsNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            url = "/versions/15.xml"
+            self.assertEqual(204, (await client.patch(url, headers=oauth, data={"version[sharing]": "tree"})).status_code)
+            self.assertEqual("tree", self.db.execute("SELECT sharing FROM versions WHERE id=15").fetchone()[0])
+            for sql in (
+                "UPDATE oauth_access_tokens SET scopes='view_issues';",
+                "UPDATE oauth_access_tokens SET scopes='manage_versions'; UPDATE roles SET permissions='--- []';",
+                "UPDATE users SET admin=1 WHERE id=21;",
+                "UPDATE oauth_access_tokens SET scopes='admin'; UPDATE projects SET status=5 WHERE id=1;",
+                "UPDATE projects SET status=9 WHERE id=1;",
+                "UPDATE projects SET status=1 WHERE id=1; DELETE FROM enabled_modules;",
+            ):
+                self.db.executescript(sql)
+                self.assertEqual(403, (await client.delete(url, headers=oauth)).status_code)
+                self.assertEqual(403, (await client.post(path, headers=oauth, json=data)).status_code)
+
+    async def test_version_fields_dates_and_protected_deletion(self):
+        oauth, key = self._version_credentials()
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,type,name,field_format,position,visible,multiple,is_required,default_value)
+            VALUES(80,'VersionCustomField','Code','string',1,1,0,1,NULL),
+                  (81,'VersionCustomField','Options','list',2,0,1,0,NULL),
+                  (82,'VersionCustomField','Hidden','string',3,0,0,0,'Default'),
+                  (83,'IssueCustomField','Reference','version',4,1,0,0,NULL);
+            UPDATE custom_fields SET possible_values='---\n- One\n- Two\n' WHERE id=81;
+            INSERT INTO custom_fields_roles VALUES(81,9);
+        """)
+        path = "/projects/1/versions.json"
+        async with self._account_client("off", version_write_mode="oauth+api-key") as client:
+            r = await client.post(path, headers=key, json={"version": {"name": "Next", "due_date": "2026-02-29"}})
+            self.assertEqual(422, r.status_code)
+            self.assertEqual(["Code cannot be blank", "Name has already been taken", "Due date is not a valid date"],
+                             r.json()["errors"])
+            self.assertIsNotNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            xml = b"""<version><name>New &amp; next</name><due_date>2028-02-29</due_date>
+                <custom_fields type="array"><custom_field id="80"><value>ABC</value></custom_field>
+                <custom_field id="81"><value type="array"><value>One</value><value>Two</value></value></custom_field>
+                <custom_field id="82"><value>Skip</value></custom_field></custom_fields></version>"""
+            r = await client.post(path, headers={**oauth, "Content-Type": "application/xml"}, content=xml)
+            self.assertEqual(201, r.status_code)
+            version = r.json()["version"]
+            self.assertEqual("2028-02-29", version["due_date"])
+            self.assertEqual(["ABC", ["One", "Two"]], [f["value"] for f in version["custom_fields"]])
+            url = f"/versions/{version['id']}.json"
+            data = {"version[custom_field_values][80]": "DEF", "version[due_date]": ""}
+            self.assertEqual(204, (await client.put(url, headers=key, data=data)).status_code)
+            self.assertEqual([("DEF",), ("One",), ("Two",), ("Default",)], self.db.execute(
+                "SELECT value FROM custom_values WHERE customized_type='Version' ORDER BY custom_field_id,id").fetchall())
+            self.db.executescript("""
+                INSERT INTO custom_values VALUES(100,'Issue',1,83,'15');
+                INSERT INTO attachments(id,container_type,container_id) VALUES(50,'Version',15);
+                UPDATE projects SET default_version_id=15 WHERE id=1;
+            """)
+            for statement in ("DELETE FROM attachments WHERE id=50", "DELETE FROM custom_values WHERE id=100"):
+                denied = await client.delete(url, headers=oauth)
+                self.assertEqual(422, denied.status_code)
+                self.assertEqual(b"", denied.content)
+                self.db.executescript(statement)
+            self.assertEqual(204, (await client.delete(url, headers=oauth)).status_code)
+            self.assertIsNone(self.db.execute("SELECT default_version_id FROM projects WHERE id=1").fetchone()[0])
+            self.assertEqual([], self.db.execute("SELECT id FROM custom_values WHERE customized_type='Version'").fetchall())
+            self.assertEqual(404, (await client.delete(url, headers=oauth)).status_code)
+
+    async def test_version_fields_added_after_creation_and_attachment_guard(self):
+        oauth, _ = self._version_credentials()
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,type,name,field_format,position,visible,multiple,is_required,default_value)
+            VALUES(80,'VersionCustomField','Code','string',1,1,0,1,'New'),
+                  (81,'VersionCustomField','Done','progressbar',2,1,0,0,NULL),
+                  (82,'VersionCustomField','File','attachment',3,1,0,0,NULL);
+        """)
+        path = "/versions/9.json"
+        async with self._account_client("off", version_write_mode="oauth") as client:
+            r = await client.patch(path, headers=oauth, json={"version": {"description": "Notes"}})
+            self.assertEqual(204, r.status_code)
+            sql = "SELECT value FROM custom_values WHERE customized_type='Version' AND customized_id=9 AND custom_field_id>=80 ORDER BY custom_field_id"
+            self.assertEqual([(None,), (None,), (None,)], self.db.execute(sql).fetchall())
+            fields = {"81": "101"}
+            body = {"version": {"custom_field_values": fields}}
+            r = await client.patch(path, headers=oauth, json=body)
+            self.assertEqual(422, r.status_code)
+            self.assertEqual(["Code cannot be blank", "Done is invalid"], r.json()["errors"])
+            fields.update({"80": "ABC", "81": 100})
+            self.assertEqual(204, (await client.patch(path, headers=oauth, json=body)).status_code)
+            self.db.execute("UPDATE custom_values SET value='99' WHERE custom_field_id=82")
+            self.db.commit()
+            fields.update({"80": "Changed", "82": ""})
+            self.assertEqual(503, (await client.patch(path, headers=oauth, json=body)).status_code)
+            self.assertEqual([("ABC",), ("100",), ("99",)], self.db.execute(sql).fetchall())
+
+    async def test_version_sharing_reduction_is_atomic_and_journaled(self):
+        oauth, key = self._version_credentials()
+        url = "/versions/10.json"
+        data = {"version": {"sharing": "none"}}
+        self.db.executescript("""
+            UPDATE issues SET fixed_version_id=10 WHERE id IN (1,3);
+            UPDATE issues SET assigned_to_id=23 WHERE id=1;
+            INSERT INTO user_preferences VALUES(23,1,'---\n:auto_watch_on:\n- issue_assigned_to_me\n');
+        """)
+        async with self._account_client("off", version_write_mode="oauth+api-key") as client:
+            self.assertEqual(422, (await client.delete(url, headers=oauth)).status_code)
+            self.assertEqual(503, (await client.patch(url, headers=key, json=data)).status_code)
+            self.db.executescript("""
+                INSERT INTO settings VALUES('notified_events','--- []\n');
+                CREATE TRIGGER fail_journal AFTER INSERT ON journals BEGIN DELETE FROM users; END;
+            """)
+            self.assertEqual(503, (await client.patch(url, headers=key, json=data)).status_code)
+            self.assertIsNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            self.assertEqual("system", self.db.execute("SELECT sharing FROM versions WHERE id=10").fetchone()[0])
+            links = "SELECT fixed_version_id,lock_version FROM issues WHERE id IN (1,3) ORDER BY id"
+            self.assertEqual([(10, 0), (10, 0)], self.db.execute(links).fetchall())
+            watching = "SELECT watchable_id FROM watchers WHERE watchable_type='Issue' AND user_id=23"
+            self.assertEqual([], self.db.execute(watching).fetchall())
+            self.db.executescript("DROP TRIGGER fail_journal;")
+            self.assertEqual(204, (await client.patch(url, headers=key, json=data)).status_code)
+            self.assertEqual([(None, 1), (10, 0)], self.db.execute(links).fetchall())
+            self.assertEqual([(1,)], self.db.execute(watching).fetchall())
+            self.assertEqual([(1, 21, "10", None)], self.db.execute("""
+                SELECT j.journalized_id,j.user_id,d.old_value,d.value FROM journal_details d
+                JOIN journals j ON j.id=d.journal_id WHERE d.prop_key='fixed_version_id'
+            """).fetchall())
+
+    async def test_version_write_bounds_and_callback_guard(self):
+        oauth, _ = self._version_credentials()
+        path = "/projects/1/versions.json"
+        async with self._account_client("off", version_write_mode="oauth") as client:
+            for body in (b"{}", b'{"version":{"name":"x","name":"y"}}', b'{"version":[]}', b"x" * 8193,
+                         b'{"version":{"custom_fields":[{"value":"a"}]}}'):
+                r = await client.post(path, headers={**oauth, "Content-Type": "application/json"}, content=body)
+                self.assertEqual(400, r.status_code)
+            self.db.executescript("INSERT INTO settings VALUES('webhooks_enabled','1');")
+            r = await client.post(path, headers=oauth, json={"version": {"name": "No callback"}})
+            self.assertEqual(503, r.status_code)
+            self.assertFalse(self.db.execute("SELECT id FROM versions WHERE name='No callback'").fetchone())
+
     def _category_credentials(self):
         credentials = self._issue_credentials()
         self.db.executescript("""
@@ -2378,6 +2544,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                  "REDMINE_PYTHON_CORE_CATEGORY_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_CATEGORY_WRITE_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_VERSION_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_VERSION_WRITE_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_WIKI_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_NEWS_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_DOCUMENT_MODE": "oauth+api-key",
@@ -2445,6 +2612,15 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual("Test", (await client.get(url, headers=key)).json()["issue_category"]["name"])
                 self.assertEqual(204, (await client.delete(url, headers=key)).status_code)
                 self.assertEqual(404, (await client.get(url, headers=key)).status_code)
+                created = await client.post("/projects/1/versions.json", headers=key,
+                                            json={"version": {"name": "Planning", "sharing": "system"}})
+                self.assertEqual(201, created.status_code)
+                version = created.json()["version"]
+                self.assertEqual("system", version["sharing"])
+                url = f"/versions/{version['id']}.json"
+                self.assertEqual(204, (await client.patch(url, headers=key, data={"version[status]": "locked"})).status_code)
+                self.assertEqual("locked", (await client.get(url, headers=key)).json()["version"]["status"])
+                self.assertEqual(204, (await client.delete(url, headers=key)).status_code)
                 self.assertEqual(200, (await client.get("/users.xml?status=*", headers=key)).status_code)
                 self.assertEqual(200, (await client.head("/users.json", headers=key)).status_code)
                 self.assertEqual(200, (await client.get("/custom_fields.json", headers=key)).status_code)
