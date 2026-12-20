@@ -26,6 +26,29 @@ def _auto_watch(db, issue, user, action):
         insert_watcher(db, issue, uid)
 
 
+def auto_watchers(db, actor, iid, assigned, action):
+    for uid, event in ((actor, action), (assigned, "issue_assigned_to_me")):
+        if not uid or db.execute("""
+            SELECT 1 FROM watchers WHERE watchable_type='Issue' AND watchable_id=?
+            AND user_id IN (SELECT group_id FROM groups_users WHERE user_id=?)
+        """, (iid, uid)).fetchone():
+            continue
+        user = db.execute("SELECT id,admin FROM users WHERE type='User' AND status=1 AND id=?", (uid,)).fetchone()
+        if user:
+            _auto_watch(db, iid, Caller(user, None), event)
+
+
+def record_journal(db, issue, uid, stamp, notes, private, details):
+    jid = db.execute("""
+        INSERT INTO journals(journalized_type,journalized_id,user_id,notes,created_on,updated_on,private_notes)
+        VALUES('Issue',?,?,?,?,?,?)
+    """, (issue, uid, notes, stamp, stamp, private)).lastrowid
+    db.executemany("""
+        INSERT INTO journal_details(journal_id,property,prop_key,old_value,value) VALUES(?,?,?,?,?)
+    """, [(jid, *row) for row in details])
+    return jid
+
+
 class IssueJournals:
     """Reuse an endpoint's journal for all details in the same request."""
 

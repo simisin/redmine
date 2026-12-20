@@ -1696,6 +1696,132 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         webhooks.initialize(self.path)
         return credentials
 
+    def _tree_credentials(self):
+        credentials = self._update_credentials()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :manage_subtasks\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='view_issues edit_issues add_issues manage_subtasks add_issue_notes';
+            UPDATE issues SET is_private=0 WHERE id=2;
+            DELETE FROM issue_relations;
+            INSERT INTO enumerations(id,position,type,name,is_default,active) VALUES(9,2,'IssuePriority','High',0,1);
+            INSERT INTO settings VALUES('cross_project_subtasks','tree');
+        """)
+        return credentials
+
+    async def test_issue_create_subtasks_progress_and_parent_notifications(self):
+        oauth, key, _ = self._tree_credentials()
+        async with self._account_client(issue_write_mode="oauth+api-key", issue_update_mode="oauth+api-key") as client:
+            data = {"project_id": 1, "parent_issue_id": "#1", "subject": "First", "estimated_hours": 3,
+                    "done_ratio": 25, "start_date": "2026-06-03", "due_date": "2026-06-05", "priority_id": 9}
+            result = await client.post("/issues.json", headers=oauth, json={"issue": data})
+            self.assertEqual(201, result.status_code)
+            first = result.json()["issue"]
+            self.assertEqual({"id": 1}, first["parent"])
+            second = dict(data, subject="Second", estimated_hours=1, done_ratio=80,
+                          start_date="2026-06-01", due_date="2026-06-09", priority_id=8)
+            self.assertEqual(201, (await client.post("/issues.xml", headers=key, json={"issue": second})).status_code)
+            sql = "SELECT start_date,due_date,priority_id,done_ratio FROM issues WHERE id=1"
+            self.assertEqual(("2026-06-01", "2026-06-09", 9, 38), self.db.execute(sql).fetchone())
+            path = f"/issues/{first['id']}.json"
+            self.assertEqual(204, (await client.patch(path, headers=key, json={"issue": {"status_id": 1}})).status_code)
+            self.assertEqual(("2026-06-01", "2026-06-09", 8, 95), self.db.execute(sql).fetchone())
+            edit = {"issue": {"priority_id": 9, "start_date": "2026-07-01", "done_ratio": 0}}
+            self.assertEqual(204, (await client.patch("/issues/1.json", headers=oauth, json=edit)).status_code)
+            self.assertEqual(("2026-06-01", "2026-06-09", 8, 95), self.db.execute(sql).fetchone())
+        self.assertEqual([("6",), ("7",)], self.db.execute(
+            "SELECT value FROM journal_details WHERE prop_key='child_id' ORDER BY id").fetchall())
+        events = [json.loads(row[0])["data"] for row in self.db.execute(
+            "SELECT payload FROM python_webhook_deliveries ORDER BY id")]
+        child_links = [d["value"] for e in events if e["issue"]["id"] == 1
+                       for d in e.get("journal", {}).get("details", []) if d["prop_key"] == "child_id"]
+        self.assertEqual(["6", "7"], child_links)
+
+    async def test_issue_update_parent_visibility_policy_and_cycles(self):
+        oauth, key, _ = self._tree_credentials()
+        self.db.executescript("""
+            UPDATE issues SET is_private=1 WHERE id=2;
+            UPDATE oauth_access_tokens SET scopes='view_issues edit_issues';
+        """)
+        async with self._account_client(issue_update_mode="oauth+api-key") as client:
+            path = "/issues/1.json"
+            data = {"issue": {"parent_issue_id": 3}}
+            self.assertEqual(204, (await client.put(path, headers=oauth, json=data)).status_code)
+            self.assertIsNone(self.db.execute("SELECT parent_id FROM issues WHERE id=1").fetchone()[0])
+            for parent in (1, 2, 3, 5, "bad", 999):
+                result = await client.patch(path, headers=key, json={"issue": {"parent_issue_id": parent}})
+                self.assertEqual(422, result.status_code, parent)
+            self.db.executescript("UPDATE settings SET value='system' WHERE name='cross_project_subtasks';")
+            self.assertEqual(204, (await client.put(path, headers=key, json=data)).status_code)
+            self.assertEqual((3, 3, 2, 3), self.db.execute(
+                "SELECT parent_id,root_id,lft,rgt FROM issues WHERE id=1").fetchone())
+            cycle = {"issue": {"parent_issue_id": 1}}
+            self.assertEqual(403, (await client.put("/issues/3.json", headers=key, json=cycle)).status_code)
+            self.db.executescript("INSERT INTO member_roles VALUES(5,9,11,NULL);")
+            self.assertEqual(422, (await client.put("/issues/3.json", headers=key, json=cycle)).status_code)
+            self.assertEqual(204, (await client.put(path, headers=key, data={"issue[parent_issue_id]": ""})).status_code)
+            self.assertEqual((None, 1, 1, 2), self.db.execute(
+                "SELECT parent_id,root_id,lft,rgt FROM issues WHERE id=1").fetchone())
+
+    async def test_issue_update_manual_parent_fields_and_invalid_bounds(self):
+        oauth, _, _ = self._tree_credentials()
+        self.db.executescript("""
+            INSERT INTO settings VALUES('parent_issue_dates','independent'),('parent_issue_priority','independent'),
+                                       ('parent_issue_done_ratio','independent');
+            UPDATE issues SET start_date='2026-06-01',done_ratio=70,priority_id=9 WHERE id=1;
+            UPDATE issues SET rgt=6 WHERE id=1;
+        """)
+        async with self._account_client(issue_update_mode="oauth") as client:
+            attrs = {"issue": {"parent_issue_id": 1, "done_ratio": 10, "priority_id": 8, "start_date": "2026-07-04"}}
+            self.assertEqual(503, (await client.patch("/issues/2.json", headers=oauth, json=attrs)).status_code)
+            self.assertEqual((None, 2, 0), self.db.execute(
+                "SELECT parent_id,root_id,lock_version FROM issues WHERE id=2").fetchone())
+            self.db.executescript("UPDATE issues SET rgt=2 WHERE id=1;")
+            self.assertEqual(204, (await client.patch("/issues/2.json", headers=oauth, json=attrs)).status_code)
+            sql = "SELECT start_date,done_ratio,priority_id FROM issues WHERE id=1"
+            self.assertEqual(("2026-06-01", 70, 9), self.db.execute(sql).fetchone())
+            self.assertEqual(204, (await client.patch("/issues/1.json", headers=oauth,
+                                                     json={"issue": {"done_ratio": 88}})).status_code)
+            self.assertEqual(("2026-06-01", 88, 9), self.db.execute(sql).fetchone())
+
+    async def test_issue_update_rejects_parent_dependency_cycles_in_both_directions(self):
+        _, key, _ = self._tree_credentials()
+        self.db.executescript("""
+            UPDATE issues SET status_id=2,tracker_id=1 WHERE id=5;
+            INSERT INTO issue_relations VALUES(1,1,2,'precedes',1),(2,2,5,'precedes',1);
+        """)
+        async with self._account_client(issue_update_mode="oauth+api-key") as client:
+            for child, parent in ((1, 5), (5, 1)):
+                result = await client.patch(f"/issues/{child}.json", headers=key,
+                                            json={"issue": {"parent_issue_id": parent}})
+                self.assertEqual(422, result.status_code)
+                self.assertEqual(["Parent task is invalid"], result.json()["errors"])
+
+    async def test_issue_update_concurrent_parent_changes_preserve_complete_tree(self):
+        oauth, key, _ = self._tree_credentials()
+        self.db.executescript("""
+            UPDATE issues SET status_id=2, tracker_id=1 WHERE id=5;
+            UPDATE settings SET value='0' WHERE name='webhooks_enabled';
+        """)
+        async with self._account_client(issue_update_mode="oauth+api-key") as client:
+            results = await asyncio.gather(*(client.patch(
+                "/issues/1.json", headers=headers, json={"issue": {"parent_issue_id": parent, "lock_version": 0}}
+            ) for headers, parent in ((oauth, 2), (key, 5))))
+            self.assertEqual([204, 422], sorted(r.status_code for r in results))
+        parent = self.db.execute("SELECT parent_id FROM issues WHERE id=1").fetchone()[0]
+        self.assertIn(parent, (2, 5))
+        self.assertEqual([(parent, 1, 4), (1, 2, 3)], self.db.execute(
+            "SELECT id,lft,rgt FROM issues WHERE root_id=? ORDER BY lft", (parent,)).fetchall())
+        self.assertEqual((1,), self.db.execute("SELECT count(*) FROM journal_details WHERE prop_key='child_id'").fetchone())
+
+    async def test_issue_create_parent_queue_failure_reverts_all_changes(self):
+        oauth, _, _ = self._tree_credentials()
+        self.db.executescript("DROP TABLE python_webhook_deliveries;")
+        snapshot = list(self.db.iterdump())
+        async with self._account_client(issue_write_mode="oauth") as client:
+            data = {"issue": {"project_id": 1, "parent_issue_id": 1, "subject": "Rollback", "done_ratio": 90}}
+            self.assertEqual(503, (await client.post("/issues.json", headers=oauth, json=data)).status_code)
+        self.assertEqual(snapshot, list(self.db.iterdump()))
+
     def _move_credentials(self):
         credentials = self._update_credentials()
         self.db.executescript("""
