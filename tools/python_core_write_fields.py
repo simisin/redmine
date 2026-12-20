@@ -281,10 +281,10 @@ def _validate(db, pid, field, values, previous):
 
 def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_id: int | None, attrs: dict,
                    roles: list, admin: bool, today: date, errors: list[FieldError], *,
-                   tracker=None, rules=None) -> dict:
+                   tracker=None, rules=None, moved_from=None) -> dict:
     """Apply field visibility before validating submitted data or replacing stored rows."""
     requested = _values(attrs)
-    validate = record_id is None or "custom_fields" in attrs or "custom_field_values" in attrs
+    validate = record_id is None or moved_from is not None or "custom_fields" in attrs or "custom_field_values" in attrs
     scope = ""
     bindings = [model + "CustomField"]
     if model == "Issue":
@@ -309,6 +309,23 @@ def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_i
         existing[row["custom_field_id"]].append(row)
     role_ids = {r["id"] for r in roles}
     changes = {}
+    source = {}
+    if moved_from is not None:
+        # Journal#start snapshots source fields in display order. New fields follow them.
+        original = db.execute(f"""
+            SELECT id,field_format FROM custom_fields WHERE type='IssueCustomField' {scope}
+            ORDER BY position,id LIMIT ?
+        """, (*moved_from, MAX_ROWS + 1)).fetchall()
+        if len(original) > MAX_ROWS:
+            raise ValueError("Too many source fields")
+        source = {row["id"]: row["field_format"] for row in original}
+        destination = {field["id"] for field in fields}
+        for fid, old in existing.items():
+            if fid not in destination:
+                if fid not in source or source[fid] == "attachment":
+                    raise ValueError("Unmapped custom values require Rails")
+                # No retained choices. save_fields removes only the old row IDs.
+                changes[fid] = (old, [], True)
     for field in fields:
         fid = field["id"]
         visible = admin or field["visible"] or any(r[0] in role_ids for r in db.execute(
@@ -329,7 +346,7 @@ def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_i
                 values = list(dict.fromkeys(filter(None, map(_string, raw)))) or [""]
             else:
                 values = [_string(raw)]
-        elif record_id is None:
+        elif record_id is None or (moved_from is not None and fid not in source and not old):
             default = field["default_value"]
             if default and field["field_format"] == "date":
                 if _settings(field["format_store"]).get("default_value_mode") == "date_offset":
@@ -344,6 +361,8 @@ def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_i
             errors.extend(_validate(db, pid, field, values, previous))
         if previous != values:
             changes[fid] = (old, values, field["multiple"])
+    if source:
+        changes = {fid: changes[fid] for fid in source if fid in changes} | changes
     return changes
 
 

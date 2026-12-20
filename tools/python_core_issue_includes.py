@@ -161,7 +161,7 @@ def workflow_roles(db, access, pid):
     return {_id(r["id"]) for r in roles if permissions_for([r]) & {"add_issues", "edit_issues"}}
 
 
-def _allowed_statuses(db: sqlite3.Connection, access: Access, item: dict) -> None:
+def _allowed_statuses(db: sqlite3.Connection, access: Access, item: dict, *, tracker=None, initial=None) -> None:
     role_ids = workflow_roles(db, access, item["project"]["id"])
     item["allowed_statuses"] = []
     if not role_ids:
@@ -173,14 +173,14 @@ def _allowed_statuses(db: sqlite3.Connection, access: Access, item: dict) -> Non
         FROM workflows w JOIN issues i ON i.id=?
         JOIN users actor ON actor.id=coalesce(?, (SELECT id FROM users WHERE type='AnonymousUser'))
         JOIN issue_statuses target ON target.id=w.new_status_id
-        JOIN issue_statuses s ON s.id IN (target.id, i.status_id)
+        JOIN issue_statuses s ON s.id IN (target.id, coalesce(?,i.status_id))
         WHERE w.type='WorkflowTransition' AND w.role_id IN ({','.join('?' for _ in role_ids)})
-          AND w.tracker_id=i.tracker_id AND w.old_status_id=i.status_id
+          AND w.tracker_id=coalesce(?,i.tracker_id) AND w.old_status_id=coalesce(?,i.status_id)
           AND ((w.author=0 AND w.assignee=0) OR (w.author=1 AND i.author_id=actor.id)
             OR (w.assignee=1 AND (i.assigned_to_id=actor.id OR EXISTS (
                 SELECT 1 FROM groups_users g WHERE g.group_id=i.assigned_to_id AND g.user_id=actor.id))))
         ORDER BY s.position, s.id
-    """, (item["id"], access.uid, *role_ids))
+    """, (item["id"], access.uid, initial, *role_ids, tracker, initial))
     if not rows:
         return
     # Rails checks the entire tree and all blockers, including hidden issues.

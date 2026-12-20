@@ -1696,6 +1696,134 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         webhooks.initialize(self.path)
         return credentials
 
+    def _move_credentials(self):
+        credentials = self._update_credentials()
+        self.db.executescript("""
+            DELETE FROM custom_values WHERE customized_type='Issue' AND custom_field_id=10;
+            INSERT INTO projects_trackers VALUES(2,2),(1,2);
+            UPDATE trackers SET default_status_id=2 WHERE id=2;
+            INSERT INTO member_roles VALUES(5,9,11,NULL);
+            UPDATE oauth_access_tokens SET scopes='view_issues edit_issues add_issues add_issue_notes';
+            UPDATE issues SET category_id=1,assigned_to_id=23 WHERE id=1;
+            INSERT INTO issue_categories VALUES(3,2,'Feature',NULL);
+            INSERT INTO custom_fields(id,position,type,name,visible,multiple,is_for_all,default_value)
+                VALUES(173,3,'IssueCustomField','Component',1,0,1,'web');
+            INSERT INTO custom_fields_trackers VALUES(173,2),(172,2);
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value)
+                VALUES('Issue',1,51,NULL),('Issue',1,171,'before'),('Issue',1,172,'keep');
+            CREATE TABLE issue_sprint_assignments(issue_id INTEGER,project_sprint_id INTEGER);
+            INSERT INTO issue_sprint_assignments VALUES(1,3),(2,4);
+            CREATE TABLE git_host_change_request_issue_links(
+                issue_id INTEGER,project_id INTEGER,version INTEGER,active INTEGER,last_move_version INTEGER,updated_at TEXT
+            );
+            INSERT INTO git_host_change_request_issue_links VALUES
+                (1,1,7,1,0,NULL),(1,2,9,1,0,NULL),(1,3,2,1,0,NULL),(2,1,1,1,0,NULL);
+        """)
+        return credentials
+
+    async def test_issue_update_move_callbacks_defaults_and_history(self):
+        oauth, _, _ = self._move_credentials()
+        async with self._account_client(issue_update_mode="oauth") as client:
+            moved = {"issue": {"project_id": "private", "category_id": "1", "notes": "Transferred"}}
+            self.assertEqual(204, (await client.patch("/issues/1.json", headers=oauth, json=moved)).status_code)
+        self.assertEqual((2, 2, 2, 3, None, 23, 1), self.db.execute("""
+            SELECT project_id,tracker_id,status_id,category_id,fixed_version_id,assigned_to_id,lock_version
+            FROM issues WHERE id=1""").fetchone())
+        self.assertEqual([(172, "keep"), (173, "web")], self.db.execute(
+            "SELECT custom_field_id,value FROM custom_values WHERE customized_type='Issue' AND customized_id=1 "
+            "ORDER BY custom_field_id").fetchall())
+        self.assertEqual([("171", "before", None), ("173", None, "web")], self.db.execute(
+            "SELECT prop_key,old_value,value FROM journal_details WHERE property='cf' AND journal_id=5 ORDER BY id").fetchall())
+        self.assertEqual([(2, 4)], self.db.execute("SELECT * FROM issue_sprint_assignments").fetchall())
+        self.assertEqual([(1, 0, 7), (2, 0, 9), (3, 1, 0)], self.db.execute(
+            "SELECT project_id,active,last_move_version FROM git_host_change_request_issue_links WHERE issue_id=1 "
+            "ORDER BY project_id").fetchall())
+        self.assertEqual((1, 0), self.db.execute(
+            "SELECT active,last_move_version FROM git_host_change_request_issue_links WHERE issue_id=2").fetchone())
+        self.assertEqual([(2,)], self.db.execute("SELECT project_id FROM time_entries WHERE issue_id=1").fetchall())
+        self.assertEqual([], self.db.execute("SELECT id FROM issue_relations").fetchall())
+        self.assertEqual([], self.db.execute("SELECT id FROM python_webhook_deliveries").fetchall())
+
+    async def test_issue_update_move_lock_survives_destination_without_edit_permission(self):
+        _, key, _ = self._move_credentials()
+        self.db.executescript("""
+            DELETE FROM member_roles WHERE member_id=5 AND role_id=9;
+            UPDATE roles SET permissions=permissions || '- :add_issues\n' WHERE id=8;
+        """)
+        async with self._account_client(issue_update_mode="oauth+api-key") as client:
+            data = {"issue": {"project_id": 2, "subject": "Ignored", "lock_version": 9}}
+            self.assertEqual(422, (await client.put("/issues/1.json", headers=key, json=data)).status_code)
+            data["issue"]["lock_version"] = 0
+            self.assertEqual(204, (await client.put("/issues/1.json", headers=key, json=data)).status_code)
+        self.assertEqual((2, 1, "Lunch & dinner"), self.db.execute(
+            "SELECT project_id,lock_version,subject FROM issues WHERE id=1").fetchone())
+
+    async def test_issue_update_move_capacity_and_late_failure_roll_back(self):
+        oauth, key, _ = self._move_credentials()
+        self.db.executescript("""
+            INSERT INTO issue_board_limits VALUES(2,2,1);
+            UPDATE issues SET is_private=1 WHERE id=3;
+        """)
+        async with self._account_client(issue_update_mode="oauth+api-key") as client:
+            data = {"issue": {"project_id": 2, "lock_version": 0}}
+            url = "/issues/1.xml"
+            self.assertEqual(422, (await client.patch(url, headers=oauth, json=data)).status_code)
+            self.db.executescript("""
+                DELETE FROM issue_board_limits;
+                INSERT INTO projects_webhooks VALUES(2,3);
+                DROP TABLE python_webhook_deliveries;
+            """)
+            self.assertEqual(503, (await client.put(url, headers=key, json=data)).status_code)
+        self.assertEqual((1, 1, 0), self.db.execute(
+            "SELECT project_id,tracker_id,lock_version FROM issues WHERE id=1").fetchone())
+        self.assertEqual((1,), self.db.execute("SELECT project_id FROM time_entries WHERE issue_id=1").fetchone())
+        self.assertEqual((3,), self.db.execute("SELECT count(*) FROM issue_relations").fetchone())
+        self.assertEqual((2,), self.db.execute("SELECT count(*) FROM issue_sprint_assignments").fetchone())
+        self.assertEqual((4,), self.db.execute("SELECT sum(active) FROM git_host_change_request_issue_links").fetchone())
+        self.assertEqual((4,), self.db.execute("SELECT max(id) FROM journals").fetchone())
+
+    async def test_issue_update_move_scopes_shared_version_and_concurrent_requests(self):
+        oauth, key, _ = self._move_credentials()
+        self.db.executescript("""
+            INSERT INTO settings VALUES('cross_project_issue_relations','1');
+            UPDATE issues SET fixed_version_id=10 WHERE id=1;
+            UPDATE versions SET project_id=4,status='closed' WHERE id=10;
+            UPDATE oauth_access_tokens SET scopes='view_issues edit_issues';
+        """)
+        async with self._account_client(issue_update_mode="oauth+api-key") as client:
+            path = "/issues/1.json"
+            data = {"issue": {"project_id": 2, "tracker_id": 2, "lock_version": 0}}
+            self.assertEqual(204, (await client.put(path, headers=oauth, json=data)).status_code)
+            self.assertEqual((1, 1, 0), self.db.execute(
+                "SELECT project_id,tracker_id,lock_version FROM issues WHERE id=1").fetchone())
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues edit_issues add_issues';")
+            results = await asyncio.gather(*(client.patch(path, headers=cred, json=data) for cred in (key, oauth)))
+            self.assertEqual([204, 422], sorted(r.status_code for r in results))
+        self.assertEqual((2, 2, 10, 1), self.db.execute(
+            "SELECT project_id,tracker_id,fixed_version_id,lock_version FROM issues WHERE id=1").fetchone())
+        self.assertEqual((3,), self.db.execute("SELECT count(*) FROM issue_relations").fetchone())
+
+    async def test_issue_update_tracker_only_scoped_workflow_and_move_guard(self):
+        oauth, _, _ = self._move_credentials()
+        self.db.executescript("""
+            UPDATE trackers SET default_status_id=1 WHERE id=2;
+            UPDATE roles SET settings='---\npermissions_all_trackers:\n  add_issues: ''0''\npermissions_tracker_ids:\n  add_issues:\n  - 1\n' WHERE id=9;
+            INSERT INTO workflows VALUES('WorkflowTransition',9,2,1,2,1,0,NULL,NULL);
+        """)
+        async with self._account_client(issue_update_mode="oauth") as client:
+            url = "/issues/1.json"
+            data = {"issue": {"tracker_id": 2, "status_id": 2}}
+            self.assertEqual(204, (await client.patch(url, headers=oauth, json=data)).status_code)
+            self.assertEqual((1,), self.db.execute("SELECT tracker_id FROM issues WHERE id=1").fetchone())
+            self.db.executescript("UPDATE roles SET settings=NULL WHERE id=9; UPDATE issues SET rgt=4 WHERE id=1;")
+            self.assertEqual(503, (await client.patch(url, headers=oauth, json=data)).status_code)
+            self.db.executescript("UPDATE issues SET rgt=2 WHERE id=1;")
+            self.assertEqual(204, (await client.patch(url, headers=oauth, json=data)).status_code)
+        self.assertEqual((1, 2, 2), self.db.execute(
+            "SELECT project_id,tracker_id,status_id FROM issues WHERE id=1").fetchone())
+        self.assertEqual((2,), self.db.execute("SELECT count(*) FROM issue_sprint_assignments").fetchone())
+        self.assertEqual((4,), self.db.execute("SELECT sum(active) FROM git_host_change_request_issue_links").fetchone())
+
     async def test_issue_update_permissions_notes_and_tracker_scope(self):
         oauth, key, _ = self._update_credentials()
         path = "/issues/1.json"

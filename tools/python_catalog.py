@@ -393,7 +393,12 @@ class WriteOperation(Enum):
     UPDATE_ISSUE = frozenset(_ISSUE_HISTORY | _BIND_UPLOADS | _REMOVE_FILES | _WEBHOOK | {
         (sqlite3.SQLITE_INSERT, "custom_values", None), (sqlite3.SQLITE_UPDATE, "custom_values", "value"),
         (sqlite3.SQLITE_DELETE, "custom_values", None), (sqlite3.SQLITE_INSERT, "python_issue_updates", None),
+        (sqlite3.SQLITE_DELETE, "issue_sprint_assignments", None), (sqlite3.SQLITE_DELETE, "issue_relations", None),
+        (sqlite3.SQLITE_UPDATE, "time_entries", "project_id"),
+    } | {(sqlite3.SQLITE_UPDATE, "git_host_change_request_issue_links", name)
+         for name in ("active", "last_move_version", "updated_at")
     } | {(sqlite3.SQLITE_UPDATE, "issues", name) for name in (
+        "project_id", "tracker_id",
         "subject", "description", "priority_id", "status_id", "assigned_to_id", "category_id", "fixed_version_id",
         "start_date", "due_date", "done_ratio", "estimated_hours", "is_private", "closed_on", "updated_on", "lock_version",
     )})

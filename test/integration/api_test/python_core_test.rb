@@ -58,8 +58,143 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     "SELECT watchable_id,user_id FROM watchers WHERE watchable_type='Issue' ORDER BY 1,2",
     "SELECT id,journalized_id,user_id,notes,private_notes,datetime(created_on),datetime(updated_on) FROM journals " \
     "WHERE journalized_type='Issue' ORDER BY id",
-    'SELECT journal_id,property,prop_key,old_value,value FROM journal_details ORDER BY id'
+    'SELECT journal_id,property,prop_key,old_value,value FROM journal_details ORDER BY id',
+    'SELECT id,issue_id,project_id FROM time_entries ORDER BY id',
+    'SELECT id,issue_from_id,issue_to_id,relation_type,delay FROM issue_relations ORDER BY id',
+    'SELECT issue_id,project_sprint_id FROM issue_sprint_assignments ORDER BY issue_id',
+    'SELECT id,issue_id,project_id,active,version,last_move_version FROM git_host_change_request_issue_links ORDER BY id'
   ].freeze
+
+  test 'issue updates move between projects and remap fields and dependent rows' do
+    https!
+    user = User.generate!(:language => 'en')
+    role = Role.generate!(:permissions => [:view_issues, :add_issues, :edit_issues, :add_issue_notes])
+    source = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    target = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [2])
+    [source, target].each {|project| User.add_to_project(user, project, role)}
+    token = Token.create!(:user => user, :action => 'api')
+    from = IssueCategory.create!(:project => source, :name => 'Interface')
+    to = IssueCategory.create!(:project => target, :name => from.name)
+    version = Version.generate!(:project => source)
+    old_field = IssueCustomField.generate!(:project_ids => [source.id], :tracker_ids => [1], :default_value => 'old')
+    new_field = IssueCustomField.generate!(:project_ids => [target.id], :tracker_ids => [2], :default_value => 'new')
+    sprint = ProjectSprint.create!(:project => source, :name => 'First', :starts_on => Date.current,
+                                   :ends_on => Date.current + 7)
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0', :cross_project_issue_relations => '0') do
+        issue = Issue.generate!(:project => source, :author => user, :tracker_id => 1, :status_id => 1,
+                                :category => from, :fixed_version => version)
+        other = Issue.generate!(:project => source, :tracker_id => 1, :status_id => 1)
+        IssueRelation.create!(:issue_from => issue, :issue_to => other, :relation_type => 'relates')
+        entry = TimeEntry.generate!(:issue => issue)
+        IssueSprintAssignment.create!(:issue => issue, :project_sprint => sprint)
+        issue.update_columns(:updated_on => 1.hour.ago)
+        path = "/issues/#{issue.id}.json"
+        steps = [
+          [:put, path, {:project_id => target.identifier, :category_id => from.id, :notes => 'Move'}, 204],
+          [:patch, path, {:project_id => source.id, :lock_version => issue.lock_version}, 422]
+        ]
+        assert_issue_changes(steps, {'X-Redmine-API-Key' => token.value})
+        assert_equal target, issue.reload.project
+        assert_equal 2, issue.tracker_id
+        assert_equal to, issue.category
+        assert_nil issue.fixed_version
+        assert_equal 'new', issue.custom_field_value(new_field)
+        assert_equal target, entry.reload.project
+        assert_empty issue.relations
+        assert_not IssueSprintAssignment.exists?(:issue_id => issue.id)
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    old_field&.destroy!
+    new_field&.destroy!
+    source&.reload&.destroy!
+    target&.reload&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
+  test 'issue updates enforce destination limits and tracker workflow on moves' do
+    https!
+    user = User.generate!(:language => 'en')
+    role = Role.generate!(:permissions => [:view_issues, :add_issues, :edit_issues])
+    tracker = Tracker.create!(:name => 'Transfer', :default_status_id => 2)
+    tracker.core_fields = Tracker::CORE_FIELDS - %w[priority_id done_ratio description]
+    tracker.save!
+    source = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1, tracker.id])
+    target = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1, tracker.id])
+    [source, target].each {|project| User.add_to_project(user, project, role)}
+    token = Token.create!(:user => user, :action => 'api')
+    WorkflowTransition.create!(:role_id => role.id, :tracker_id => tracker.id, :old_status_id => 2,
+                               :new_status_id => 3, :author => true)
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0', :cross_project_issue_relations => '1') do
+        issue = Issue.generate!(:project => source, :author => user, :tracker_id => 1, :status_id => 1,
+                                :priority_id => 5, :done_ratio => 40, :description => 'Source')
+        other = Issue.generate!(:project => source, :tracker_id => 1, :status_id => 1)
+        IssueRelation.create!(:issue_from => other, :issue_to => issue, :relation_type => 'relates')
+        Issue.generate!(:project => target, :tracker_id => 1, :status_id => 1, :is_private => true)
+        IssueBoardLimit.create!(:project => target, :issue_status_id => 1, :maximum_issues => 1)
+        issue.update_columns(:updated_on => 1.hour.ago)
+        path = "/issues/#{issue.id}.xml"
+        steps = [
+          [:patch, path, {:project_id => target.id}, 422],
+          [:put, path, {:tracker_id => tracker.id}, 204],
+          [:patch, path, {:tracker_id => 1}, 204],
+          [:put, path, {:project_id => target.id, :tracker_id => tracker.id, :status_id => 3}, 204]
+        ]
+        assert_issue_changes(steps, {'X-Redmine-API-Key' => token.value})
+        assert_equal target, issue.reload.project
+        assert_equal tracker, issue.tracker
+        assert_equal IssuePriority.default, issue.priority
+        assert_equal 0, issue.done_ratio
+        assert_nil issue.description
+        assert_equal 3, issue.status_id
+        assert_equal 1, issue.relations.size
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    source&.reload&.destroy!
+    target&.reload&.destroy!
+    tracker&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
+  test 'issue updates recheck edit permissions when moving to a project with creation only' do
+    https!
+    user = User.generate!(:language => 'en')
+    editor = Role.generate!(:permissions => [:view_issues, :edit_issues])
+    reporter = Role.generate!(:permissions => [:view_issues, :add_issues])
+    source = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    target = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    User.add_to_project(user, source, editor)
+    User.add_to_project(user, target, reporter)
+    token = Token.create!(:user => user, :action => 'api')
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0') do
+        issue = Issue.generate!(:project => source, :author => user, :tracker_id => 1, :subject => 'Original')
+        issue.update_columns(:updated_on => 1.hour.ago)
+        attrs = {:project_id => target.id, :subject => 'Changed', :notes => 'Comment'}
+        assert_issue_changes([[:patch, "/issues/#{issue.id}.json", attrs, 204]], {'X-Redmine-API-Key' => token.value})
+        assert_equal target, issue.reload.project
+        assert_equal 'Original', issue.subject
+        assert_empty issue.journals.pluck(:notes).compact_blank
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    source&.reload&.destroy!
+    target&.reload&.destroy!
+    editor&.destroy!
+    reporter&.destroy!
+    user&.destroy!
+  end
 
   test 'issue updates match Rails locks, transitions, journal details and private notes' do
     https!
