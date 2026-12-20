@@ -27,6 +27,93 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     super
   end
 
+  test 'category writes match Rails responses, assignment and issue locks' do
+    https!
+    project = Project.find(1)
+    user = User.generate!(:language => 'en')
+    role = Role.generate!(:permissions => [:manage_categories])
+    member = User.add_to_project(user, project, role)
+    group = Group.generate!
+    source = IssueCategory.create!(:project => project, :name => 'Moving')
+    target = IssueCategory.create!(:project => project, :name => 'Destination')
+    issue = Issue.generate!(:project => project, :category => source)
+    list = "/projects/#{project.identifier}/issue_categories"
+    path = "/issue_categories/#{source.id}"
+    steps = [
+      [:post, "#{list}.xml", {:name => ''}, 422],
+      [:post, "#{list}.json", {:name => 'x' * 61}, 422],
+      [:post, "#{list}.json", {:name => 'Category & API', :assigned_to_id => user.id, :project_id => 2}, 201],
+      [:post, "#{list}.xml", {:name => 'Category & API'}, 422],
+      [:post, '/projects/1/issue_categories.xml', {:name => 'Group <API>', :assigned_to_id => group.id}, 201],
+      [:put, "#{path}.json", {:name => 'Destination'}, 422],
+      [:put, "#{path}.xml", {:name => 'Updated', :assigned_to_id => user.id}, 204],
+      [:patch, "#{path}.json", {:assigned_to_id => nil}, 204],
+      [:delete, "#{path}.xml?reassign_to_id=#{target.id}", nil, 204],
+      [:delete, "#{path}.json", nil, 404],
+      [:delete, "/issue_categories/#{target.id}.json", nil, 204]
+    ]
+    token = nil
+    Rails.logger.silence do
+      token = Token.create!(:user => user, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      assert_category_parity(steps, headers)
+      user.update_column(:language, 'ja')
+      localized = [
+        [:post, "#{list}.json", {:name => '  '}, 422],
+        [:post, "#{list}.xml", {:name => 'Guests', :assigned_to_id => Group.anonymous.id}, 201]
+      ]
+      assert_category_parity(localized, headers)
+      user.update_column(:language, 'ru')
+      assert_category_parity([[:post, "#{list}.xml", {:name => 'x' * 61}, 422]], headers)
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    issue&.reload&.destroy!
+    IssueCategory.where(:id => [source&.id, target&.id]).destroy_all
+    IssueCategory.where(:id => @created_category_ids).destroy_all
+    member&.destroy!
+    group&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
+  test 'category management requires both the project role and OAuth grant' do
+    https!
+    user = User.generate!
+    role = Role.generate!(:permissions => [:manage_categories])
+    member = User.add_to_project(user, Project.find(1), role)
+    path = '/projects/1/issue_categories.json'
+    Rails.logger.silence do
+      application = Doorkeeper::Application.create!(
+        :name => 'Category Test', :redirect_uri => 'http://localhost/callback', :scopes => 'view_issues manage_categories'
+      )
+      begin
+        %w[view_issues manage_categories].each do |scope|
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => user.id, :scopes => scope, :expires_in => 7200
+          )
+          headers = {'Authorization' => "Bearer #{token.plaintext_token}"}
+          expected = scope == 'manage_categories' ? 201 : 403
+          assert_category_parity([[:post, path, {:name => 'OAuth category'}, expected]], headers)
+          if expected == 201
+            role.remove_permission! :manage_categories
+            assert_category_parity([[:post, path, {:name => 'Denied category'}, 403]], headers)
+          end
+        end
+      ensure
+        Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+        application.destroy!
+      end
+    end
+  ensure
+    https!(false)
+    IssueCategory.where(:id => @created_category_ids).destroy_all
+    member&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
   test 'issue watcher writes match Rails for users, groups, duplicates and unavailable records' do
     https!
     user = User.generate!
@@ -2278,8 +2365,35 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  def assert_category_parity(steps, headers)
+    @created_category_ids ||= []
+    writes = steps.map {|method, _, attrs, _| [method.upcase, attrs && {:issue_category => attrs}]}
+    results = native_responses(steps.map(&:second), :auth_headers => headers, :writes => writes)
+    steps.zip(results).each do |(method, path, attrs, expected), result|
+      if attrs
+        public_send(method, path, :params => JSON.generate(:issue_category => attrs),
+                    :headers => headers.merge('CONTENT_TYPE' => 'application/json'))
+      else
+        delete path, :headers => headers
+      end
+      if response.status == 201
+        @created_category_ids << Integer(response.headers.fetch('Location').split('/').last)
+      end
+      assert_equal expected, response.status, path
+      assert_equal expected, result['status'], path
+      assert_equal Digest::SHA256.hexdigest(response.body), result['digest'], path
+      assert_equal response.headers['Location'], result['headers']['location'], path if expected == 201
+      if [201, 422].include?(expected)
+        assert_equal response.headers['Content-Type'], result['headers']['content-type'], path
+      end
+      assert_equal IssueCategory.order(:id).pluck(:id, :project_id, :name, :assigned_to_id), result['categories'], path
+      assert_equal Issue.order(:id).pluck(:id, :category_id, :lock_version), result['issues'], path
+    end
+  end
+
   def assert_watcher_parity(steps, headers)
-    results = native_responses(steps.map(&:first), :auth_headers => headers, :writes => steps.map(&:second))
+    writes = steps.map {|_, body, _| [body ? 'POST' : 'DELETE', body]}
+    results = native_responses(steps.map(&:first), :auth_headers => headers, :writes => writes)
     steps.zip(results).each do |(path, body, expected), result|
       if body
         post path, :params => JSON.generate(body), :headers => headers.merge('CONTENT_TYPE' => 'application/json')
@@ -2331,7 +2445,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            files=Path(sys.argv[5]), avatar_server=sys.argv[6],
                            account_mode=mode, profile_mode=mode, project_mode=mode, issue_mode=mode, watcher_mode=mode,
                            time_entry_mode=mode, query_mode=mode, membership_mode=mode, role_mode=mode, group_mode=mode,
-                           relation_mode=mode, category_mode=mode, version_mode=mode,
+                           relation_mode=mode, category_mode=mode, category_write_mode=mode, version_mode=mode,
                            wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
                            search_mode=mode, catalog_mode=mode, user_index_mode=mode, custom_field_mode=mode)
           output = []
@@ -2345,9 +2459,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               request_headers = headers.copy()
               method, body = "GET", b""
               if writes:
-                  method = "DELETE" if writes[index] is None else "POST"
-                  if method == "POST":
-                      body = json.dumps(writes[index]).encode()
+                  method, params = writes[index]
+                  if params is not None:
+                      body = json.dumps(params).encode()
                       request_headers.extend([(b"content-type", b"application/json"),
                                               (b"content-length", str(len(body)).encode())])
               messages = []
@@ -2363,9 +2477,15 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
               if writes:
                   with closing(sqlite3.connect(database)) as db:
-                      result["watchers"] = db.execute(
-                          "SELECT watchable_id,user_id FROM watchers WHERE watchable_type='Issue' ORDER BY 1,2"
-                      ).fetchall()
+                      if "issue_categories" in path:
+                          result["categories"] = db.execute(
+                              "SELECT id,project_id,name,assigned_to_id FROM issue_categories ORDER BY id"
+                          ).fetchall()
+                          result["issues"] = db.execute("SELECT id,category_id,lock_version FROM issues ORDER BY id").fetchall()
+                      else:
+                          result["watchers"] = db.execute(
+                              "SELECT watchable_id,user_id FROM watchers WHERE watchable_type='Issue' ORDER BY 1,2"
+                          ).fetchall()
               if credentials:
                   result["digest"] = hashlib.sha256(response["body"]).hexdigest()
               else:

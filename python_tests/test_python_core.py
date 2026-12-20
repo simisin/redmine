@@ -1700,6 +1700,136 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.db.executescript("DELETE FROM enabled_modules WHERE name='issue_tracking';")
             self.assertEqual(403, (await client.get(path, headers=key)).status_code)
 
+    def _category_credentials(self):
+        credentials = self._issue_credentials()
+        self.db.executescript("""
+            ALTER TABLE issues ADD COLUMN lock_version INTEGER NOT NULL DEFAULT 7;
+            UPDATE roles SET permissions='---\n- :manage_categories\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='manage_categories';
+        """)
+        return credentials
+
+    async def test_category_write_modes_permissions_and_project_status(self):
+        oauth, key = self._category_credentials()
+        path = "/projects/cookbook/issue_categories.json"
+        data = {"issue_category": {"name": "Plans"}}
+        async with self._account_client(category_mode="oauth+api-key") as client:
+            self.assertEqual(405, (await client.post(path, headers=key, json=data)).status_code)
+        async with self._account_client(scheme="http", category_write_mode="oauth") as client:
+            self.assertEqual(403, (await client.post(path, headers=oauth, json=data)).status_code)
+        async with self._account_client("off", category_write_mode="oauth") as client:
+            self.assertEqual(401, (await client.post(path, json=data)).status_code)
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            for headers in (key, {**key, **oauth}, {**oauth, "Cookie": "a=b"}):
+                self.assertEqual(403, (await client.post(path, headers=headers, json=data)).status_code)
+            self.assertEqual(405, (await client.delete(path, headers=oauth)).status_code)
+            self.assertEqual(405, (await client.post("/issue_categories/1.xml", headers=oauth, json=data)).status_code)
+            self.assertEqual(404, (await client.delete("/issue_categories/99.json", headers=oauth)).status_code)
+            for sql in (
+                "UPDATE oauth_access_tokens SET scopes='view_issues';",
+                "UPDATE oauth_access_tokens SET scopes='manage_categories'; UPDATE roles SET permissions='--- []';",
+                "UPDATE users SET admin=1 WHERE id=21;",
+                "UPDATE oauth_access_tokens SET scopes='admin'; UPDATE projects SET status=5 WHERE id=1;",
+                "UPDATE projects SET status=9 WHERE id=1;",
+                "UPDATE projects SET status=1 WHERE id=1; DELETE FROM enabled_modules;",
+            ):
+                self.db.executescript(sql)
+                self.assertEqual(403, (await client.post(path, headers=oauth, json=data)).status_code, sql)
+                self.assertEqual(403, (await client.delete("/issue_categories/1.xml", headers=oauth)).status_code)
+            self.assertEqual([(1, "Feature"), (2, "Unrelated")],
+                             self.db.execute("SELECT id,name FROM issue_categories ORDER BY id").fetchall())
+
+    async def test_category_create_update_and_localized_validation(self):
+        oauth, key = self._category_credentials()
+        path = "/projects/cookbook/issue_categories.json"
+        async with self._account_client("off", category_write_mode="oauth+api-key") as client:
+            data = {"issue_category": {"name": "A & B", "assigned_to_id": "22", "project_id": 2}}
+            responses = await asyncio.gather(*(client.post(path, headers=oauth, json=data) for _ in range(4)))
+            self.assertEqual([201, 422, 422, 422], sorted(r.status_code for r in responses))
+            created = next(r for r in responses if r.status_code == 201)
+            self.assertEqual("/issue_categories/3", created.headers["location"])
+            self.assertEqual("private, no-store", created.headers["cache-control"])
+            self.assertNotIn("etag", created.headers)
+            self.assertEqual({"id": 3, "name": "A & B", "project": {"id": 1, "name": "Cookbook"},
+                              "assigned_to": {"id": 22, "name": "QA & Ops"}}, created.json()["issue_category"])
+            self.assertIsNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            for r in responses:
+                if r.status_code == 422:
+                    self.assertEqual({"errors": ["Name has already been taken"]}, r.json())
+            url = "/issue_categories/3.xml"
+            for name, message in ((" ", "cannot be blank"), ("x" * 61, "is too long (maximum is 60 characters)")):
+                r = await client.put(url, headers=key, data={"issue_category[name]": name})
+                self.assertEqual(422, r.status_code)
+                self.assertEqual("Name " + message, ElementTree.fromstring(r.content).findtext("error"))
+            self.assertIsNotNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            r = await client.put(url, headers={**key, "Content-Type": "application/xml"},
+                                 content=b"<issue_category><name>feature</name></issue_category>")
+            self.assertEqual(204, r.status_code)
+            self.assertNotIn("content-length", r.headers)
+            self.assertEqual(("feature", 22), self.db.execute(
+                "SELECT name,assigned_to_id FROM issue_categories WHERE id=3").fetchone())
+            r = await client.patch(url, headers=oauth, json={"issue_category": {"assigned_to_id": None}})
+            self.assertEqual(204, r.status_code)
+            self.assertEqual(("feature", None), self.db.execute(
+                "SELECT name,assigned_to_id FROM issue_categories WHERE id=3").fetchone())
+            self.db.executescript("UPDATE users SET language='fr' WHERE id=21;")
+            r = await client.post(path, headers=oauth, json={"issue_category": {}})
+            self.assertEqual({"errors": ["Nom doit être renseigné(e)"]}, r.json())
+
+    async def test_category_builtin_assignee_name_uses_caller_locale(self):
+        oauth, _ = self._category_credentials()
+        self.db.executescript("UPDATE users SET language='ja' WHERE id=21;")
+        async with self._account_client("off", category_write_mode="oauth", category_mode="oauth") as client:
+            for uid, english in ((6, "Anonymous"), (13, "Anonymous users"), (14, "Non member users")):
+                data = {"issue_category": {"name": english, "assigned_to_id": uid}}
+                response = await client.post("/projects/1/issue_categories.json", headers=oauth, json=data)
+                self.assertEqual(201, response.status_code)
+                url = response.headers["location"] + ".json"
+                read = await client.get(url, headers=oauth)
+                self.assertEqual(response.json(), read.json())
+                self.assertNotEqual(english, read.json()["issue_category"]["assigned_to"]["name"])
+                self.db.executescript("UPDATE settings SET value='0' WHERE name='login_required';")
+                public = await client.get(url, headers={"Accept-Language": "en"})
+                self.assertEqual(english, public.json()["issue_category"]["assigned_to"]["name"])
+                self.assertEqual("Accept-Language", public.headers["vary"])
+
+    async def test_category_removal_reassigns_only_to_the_same_project(self):
+        oauth, key = self._category_credentials()
+        self.db.executescript("""
+            INSERT INTO issue_categories VALUES(3,1,'Replacement',NULL);
+            UPDATE issues SET category_id=1 WHERE id IN (1,2);
+        """)
+        async with self._account_client("off", category_write_mode="oauth+api-key") as client:
+            response = await client.delete("/issue_categories/1.json?reassign_to_id=3", headers=key)
+            self.assertEqual(204, response.status_code)
+            changes = "SELECT category_id, lock_version FROM issues WHERE id IN (1,2,5)"
+            self.assertEqual([(3, 8)] * 3, self.db.execute(changes).fetchall())
+            response = await client.request("DELETE", "/issue_categories/3.xml", headers=oauth,
+                                            data={"reassign_to_id": "2"})
+            self.assertEqual(204, response.status_code)
+            self.assertEqual([(None, 9)] * 3, self.db.execute(changes).fetchall())
+            self.assertEqual([(2,)], self.db.execute("SELECT id FROM issue_categories").fetchall())
+            self.assertEqual(404, (await client.delete("/issue_categories/3.json", headers=key)).status_code)
+
+    async def test_category_bad_requests_and_rollback(self):
+        oauth, key = self._category_credentials()
+        url = "/issue_categories/1.xml"
+        async with self._account_client("off", category_write_mode="oauth+api-key") as client:
+            for body in (b'{}', b'{"issue_category":[]}', b'{"issue_category":{"name":"x","name":"y"}}',
+                         b'{"issue_category":{"assigned_to_id":true}}', b" " * 8193):
+                response = await client.put(url, headers={**key, "Content-Type": "application/json"}, content=body)
+                self.assertEqual(400, response.status_code)
+            for query in ("?reassign_to_id=3&reassign_to_id=4", "?other=3", "?reassign_to_id=-1"):
+                self.assertEqual(400, (await client.delete(url + query, headers=oauth)).status_code)
+            self.db.executescript("""
+                CREATE TRIGGER unrelated AFTER DELETE ON issue_categories BEGIN DELETE FROM watchers; END;
+            """)
+            self.assertEqual(503, (await client.delete(url, headers=key)).status_code)
+            self.assertEqual((1, 7), self.db.execute("SELECT category_id,lock_version FROM issues WHERE id=5").fetchone())
+            self.assertEqual(2, self.db.execute("SELECT count(*) FROM issue_categories").fetchone()[0])
+            self.assertEqual(3, len(self._watchers()))
+            self.assertIsNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+
     async def test_authenticated_category_manager_and_independent_modes(self):
         oauth, key = self._issue_credentials()
         paths = ("/relations/2.xml", "/issue_categories/2.json", "/versions/10.xml")
@@ -2246,6 +2376,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                  "REDMINE_PYTHON_CORE_GROUP_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_RELATION_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_CATEGORY_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_CATEGORY_WRITE_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_VERSION_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_WIKI_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_NEWS_MODE": "oauth+api-key",
@@ -2305,6 +2436,15 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(("Issue", 1, 23), self._watchers())
                 self.assertEqual(204, (await client.delete("/issues/1/watchers/23.xml", headers=key)).status_code)
                 self.assertNotIn(("Issue", 1, 23), self._watchers())
+                self.db.executescript("ALTER TABLE issues ADD COLUMN lock_version INTEGER DEFAULT 0;")
+                created = await client.post("/projects/1/issue_categories.json", headers=key,
+                                            json={"issue_category": {"name": "Planning"}})
+                self.assertEqual(201, created.status_code)
+                url = created.headers["location"] + ".json"
+                self.assertEqual(204, (await client.put(url, headers=key, data={"issue_category[name]": "Test"})).status_code)
+                self.assertEqual("Test", (await client.get(url, headers=key)).json()["issue_category"]["name"])
+                self.assertEqual(204, (await client.delete(url, headers=key)).status_code)
+                self.assertEqual(404, (await client.get(url, headers=key)).status_code)
                 self.assertEqual(200, (await client.get("/users.xml?status=*", headers=key)).status_code)
                 self.assertEqual(200, (await client.head("/users.json", headers=key)).status_code)
                 self.assertEqual(200, (await client.get("/custom_fields.json", headers=key)).status_code)

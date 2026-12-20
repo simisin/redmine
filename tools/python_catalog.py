@@ -8,6 +8,7 @@ import sqlite3
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager
+from enum import Enum
 from functools import partial
 from pathlib import Path
 from threading import Lock
@@ -333,14 +334,30 @@ def document(root: str, items: list[dict] | dict, format_name: str, **metadata: 
     return _encode(encoder(root, items, metadata))
 
 
+class WriteOperation(Enum):
+    """Each authenticated mutation grants only its direct SQLite operations."""
+
+    ADD_WATCHER = frozenset({(sqlite3.SQLITE_INSERT, "watchers", None)})
+    REMOVE_WATCHER = frozenset({(sqlite3.SQLITE_DELETE, "watchers", None)})
+    CREATE_CATEGORY = frozenset({(sqlite3.SQLITE_INSERT, "issue_categories", None)})
+    UPDATE_CATEGORY = frozenset({
+        (sqlite3.SQLITE_UPDATE, "issue_categories", "name"),
+        (sqlite3.SQLITE_UPDATE, "issue_categories", "assigned_to_id"),
+    })
+    DELETE_CATEGORY = frozenset({
+        (sqlite3.SQLITE_UPDATE, "issues", "category_id"),
+        (sqlite3.SQLITE_UPDATE, "issues", "lock_version"),
+        (sqlite3.SQLITE_DELETE, "issue_categories", None),
+    })
+
+
 def _authorize(action: int, table: str, column: str, database: str, source: str | None, *,
-               record_token_use: bool, watcher_action: int | None) -> int:
+               record_token_use: bool, operation: WriteOperation | None) -> int:
     if source is None and (
         action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_TRANSACTION)
         or (record_token_use and action == sqlite3.SQLITE_UPDATE
             and (database, table, column) == ("main", "tokens", "updated_on"))
-        or (action == watcher_action and action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_DELETE)
-            and (database, table) == ("main", "watchers"))
+        or (operation is not None and database == "main" and (action, table, column) in operation.value)
     ):
         return sqlite3.SQLITE_OK
     return sqlite3.SQLITE_DENY
@@ -348,17 +365,17 @@ def _authorize(action: int, table: str, column: str, database: str, source: str 
 
 @contextmanager
 def _snapshot(path: Path, *, anonymous: bool, record_token_use: bool,
-              watcher_action: int | None = None) -> Iterator[sqlite3.Connection]:
+              operation: WriteOperation | None = None) -> Iterator[sqlite3.Connection]:
     if any(entry.name != "README" or not entry.is_file() for entry in PLUGIN_DIR.iterdir()):
         raise ValueError("Plugins require the Rails runtime")
     if not _file_guard.acquire(timeout=READ_SECONDS):
         raise ValueError("Database is busy")
     try:
         identity = _sqlite_file(path)
-        wal_writer = (record_token_use or watcher_action is not None) and len(identity) > 1
+        wal_writer = (record_token_use or operation is not None) and len(identity) > 1
         if wal_writer and _keep_wal is None:
             raise ValueError("WAL writes require SQLite checkpoint control")
-        with _transaction(path, record_token_use, wal_writer, watcher_action) as db:
+        with _transaction(path, record_token_use, wal_writer, operation) as db:
             _api_access(db, anonymous=anonymous)
             yield db
         if _sqlite_file(path) != identity:
@@ -369,9 +386,9 @@ def _snapshot(path: Path, *, anonymous: bool, record_token_use: bool,
 
 @contextmanager
 def _transaction(path: Path, record_token_use: bool, wal_writer: bool,
-                 watcher_action: int | None) -> Iterator[sqlite3.Connection]:
+                 operation: WriteOperation | None) -> Iterator[sqlite3.Connection]:
     deadline = time.monotonic() + READ_SECONDS
-    writer = record_token_use or watcher_action is not None
+    writer = record_token_use or operation is not None
     mode = "rw" if writer else "ro"
     with closing(sqlite3.connect(path.as_uri() + f"?mode={mode}&cache=private", uri=True,
                                  timeout=READ_SECONDS)) as db:
@@ -383,7 +400,7 @@ def _transaction(path: Path, record_token_use: bool, wal_writer: bool,
             # A short-lived writer must not remove the WAL files used by the next request.
             if wal_writer:
                 db.setconfig(_keep_wal, True)
-            db.set_authorizer(partial(_authorize, record_token_use=record_token_use, watcher_action=watcher_action))
+            db.set_authorizer(partial(_authorize, record_token_use=record_token_use, operation=operation))
             db.execute("BEGIN IMMEDIATE")
         else:
             db.execute("PRAGMA query_only = ON")
@@ -398,9 +415,9 @@ def public_snapshot(path: Path):
     return _snapshot(path, anonymous=True, record_token_use=False)
 
 
-def account_snapshot(path: Path, *, record_token_use: bool, watcher_action: int | None = None):
-    """Limit authenticated writes to key usage and the requested watcher operation."""
-    return _snapshot(path, anonymous=False, record_token_use=record_token_use, watcher_action=watcher_action)
+def account_snapshot(path: Path, *, record_token_use: bool, operation: WriteOperation | None = None):
+    """Limit authenticated writes to key usage and the requested operation."""
+    return _snapshot(path, anonymous=False, record_token_use=record_token_use, operation=operation)
 
 
 def catalog_document(db: sqlite3.Connection, root: str, format_name: str) -> bytes:

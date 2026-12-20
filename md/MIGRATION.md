@@ -247,6 +247,18 @@ Each switch defaults to `off` independently of issue and project reads. Choose `
 
 Apply OAuth scopes to the corresponding grants. Administrators need the `admin` scope for administrator access through OAuth. A version detail includes both totals only when time tracking is enabled and the caller can view time entries on the owning project. Apply issue privacy and tracker grants across contributing projects to estimates. Rails sums all logged hours on the version even when the role can list only its own entries.
 
+### Issue category writes
+
+Set `REDMINE_PYTHON_CORE_CATEGORY_WRITE_MODE` to `oauth` or `oauth+api-key`. It defaults to `off` independently of category reads. Apply the [watcher transport and SQLite requirements](#issue-watcher-writes). Keep production traffic on Rails during evaluation.
+
+The project must be active with issue tracking enabled. Require `manage_categories` on a member role and the matching OAuth scope when using OAuth. The administrator override also requires the `admin` scope for OAuth. A category manager can write without `view_issues`.
+
+- POST to `/projects/{id-or-identifier}/issue_categories.json` or `.xml`. A successful create returns 201 with the category and a relative `Location` such as `/issue_categories/7`. Append a format suffix for subsequent API calls.
+- PUT or PATCH `/issue_categories/{id}.json` or `.xml` to change the name or default assignee. Omitted fields retain their values. A successful update returns 204.
+- DELETE a category detail to remove it and clear associated issue links. Use `?reassign_to_id=7` to move links to another category in the same project. **A missing or cross-project target clears the links.** Verify the destination before deletion. Check both `category_id` and `lock_version` when comparing the result with Rails.
+
+For create and update, send a UTF-8 JSON object such as `{"issue_category":{"name":"Testing","assigned_to_id":3}}`, an XML `issue_category` element or URL-encoded fields such as `issue_category[name]`. Use an explicit Content-Length up to 8 KiB. Only name and assignee are editable. The API accepts a positive principal ID independently of the UI choices. Send null or an empty value to clear it. Blank names, names over 60 characters and exact duplicates within the same project return 422. Check localized validation messages and built-in principal names with the caller's language.
+
 ### Authenticated project content
 
 Enable each resource separately with `oauth` or `oauth+api-key`. All five switches default to `off` and cover GET and HEAD in JSON and XML. Follow the [account transport requirements](#authenticated-account-reads) and [project key usage rules](#authenticated-project-reads). Use the project role and OAuth scope for each operation. Administrators still need an enabled module and an active or closed project.
@@ -314,7 +326,7 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, migrate issue category creation. Compare project permissions, OAuth grants, assignable principals, validation errors, response headers and stored records against Rails on disposable fixtures. Keep default traffic on Rails while verifying each route.
+Next, migrate project version creation, updates and deletion. Compare permissions, sharing, custom fields, date validation, linked issues and protected versions with Rails on disposable fixtures. Keep default traffic on Rails while verifying each route.
 
 Plan temporary disk usage and list disposable outputs before starting. After each merge, verify the public main commit, its tree and CI results. Measure disposable outputs with `du -sk` and record free space separately with `df -h` before and after cleanup. Include private database copies from write tests and check that their WAL and SHM files are gone after removal. Check the disposable worktree for local changes, unexpected files and active processes before removing it and its generated databases, sidecars and test logs. Keep shared runtimes, reusable test inputs and uncommitted work so cleanup cannot disrupt the next run.
 
