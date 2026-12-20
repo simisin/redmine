@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections.abc import Callable
 from functools import partial
@@ -17,6 +18,22 @@ from python_trackers_route import _id
 
 ResolveNames = Callable[[set[int]], dict[int, dict]]
 IMAGE_TYPES = {"avif", "bmp", "gif", "jpg", "jpe", "jpeg", "png", "webp"}
+
+
+def extension_allowed(filename, settings):
+    def extensions(value):
+        return {item.strip().lower().lstrip(".") for item in (value or "").split(",")} - {""}
+
+    stem, _, ext = filename.rpartition(".")
+    ext = ext.lower() if stem.strip(".") else ""
+    allowed = settings.get("attachment_extensions_allowed")
+    denied = settings.get("attachment_extensions_denied")
+    return ext not in extensions(denied) and (not (allowed or "").strip() or ext in extensions(allowed))
+
+
+def sanitize_filename(filename):
+    filename = re.split(r"[/\\]", filename)[-1]
+    return re.sub(r"""[?%*:|"'<>\n\r\x00]+""", "_", filename)
 
 
 def author_resolver(db: sqlite3.Connection, language: bytes, caller: Caller | None) -> ResolveNames:

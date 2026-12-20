@@ -14,6 +14,7 @@ from python_core_project_content import ProjectContent
 from python_core_project_mail import deliver_next, enqueue
 from python_core_project_tree import ProjectTree, permitted
 from python_core_projects import ProjectUnavailable
+from python_core_storage import FileChanges
 from python_project_route import _sqlite_file
 
 
@@ -56,9 +57,9 @@ def _inspect(db, tree, pid, caller, *, queued):
     return ids, marks, fingerprint
 
 
-def schedule(db, tree, pid, caller, stamp, peer=None):
+def schedule(db, tree, pid, caller, stamp, peer=None, storage=None):
     ids, marks, fingerprint = _inspect(db, tree, pid, caller, queued=False)
-    content = ProjectContent(db, ids)
+    content = ProjectContent(db, ids, storage=storage)
     remote_ip = str(ipaddress.ip_address(peer[0])) if peer and peer[0] else None
     db.execute("""
         INSERT INTO python_project_deletions(project_id,user_id,as_admin,tree_json,created_on,content_digest,remote_ip)
@@ -67,9 +68,10 @@ def schedule(db, tree, pid, caller, stamp, peer=None):
     db.execute(f"UPDATE projects SET status=10 WHERE id IN ({marks})", ids)
 
 
-def run_next(path):
+def run_next(path, files=None):
     """Leave a blocked job pending and the entire scheduled tree intact."""
-    with account_snapshot(path, record_token_use=False, operation=WriteOperation.DELETE_PROJECT) as db:
+    with (FileChanges(path, files) as storage,
+          account_snapshot(path, record_token_use=False, operation=WriteOperation.DELETE_PROJECT) as db):
         job = db.execute("SELECT * FROM python_project_deletions WHERE completed_on IS NULL ORDER BY id LIMIT 1").fetchone()
         if not job:
             return False
@@ -86,7 +88,7 @@ def run_next(path):
         if fingerprint != job["tree_json"]:
             raise ValueError("Scheduled project tree changed")
         expected = job["content_digest"]
-        content = ProjectContent(db, ids, legacy=expected is None)
+        content = ProjectContent(db, ids, legacy=expected is None, storage=storage)
         if expected is not None and expected != content.digest:
             raise ValueError("Scheduled project content changed")
         content.remove(db)
@@ -106,6 +108,7 @@ if __name__ == "__main__":
     parser.add_argument("command", choices=("init", "run-next", "deliver-next"))
     parser.add_argument("database", type=Path)
     parser.add_argument("--smtp-port", type=int, help="Port of the local SMTP relay on 127.0.0.1")
+    parser.add_argument("--files", type=Path, help="Initialized private Redmine attachment directory")
     args = parser.parse_args()
     if args.command == "deliver-next":
         if not args.smtp_port or not 1 <= args.smtp_port <= 65535:
@@ -117,4 +120,4 @@ if __name__ == "__main__":
     elif args.command == "init":
         initialize(args.database)
     else:
-        print("Completed" if run_next(args.database) else "Empty")
+        print("Completed" if run_next(args.database, args.files) else "Empty")

@@ -22,6 +22,7 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import python_core_project_jobs as project_jobs
+import python_core_storage as storage
 from python_core_projects import ProjectUnavailable
 from python_core import CATALOG, PythonCore, create_app
 
@@ -1706,6 +1707,229 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(204, (await client.post(path, headers=headers, content=xml)).status_code)
             self.assertEqual(("News", 8, "sample.txt"), self.db.execute(
                 "SELECT container_type,container_id,filename FROM attachments WHERE id=20").fetchone())
+
+    def _file_storage(self):
+        root = self.path.parent / "files"
+        root.mkdir(mode=0o700)
+        self.db.executescript("""
+            ALTER TABLE attachments ADD COLUMN disk_directory TEXT;
+            ALTER TABLE attachments ADD COLUMN disk_filename TEXT;
+        """)
+        storage.initialize(self.path, root)
+        return root
+
+    def _disk_file(self, root, aid):
+        directory, name = self.db.execute(
+            "SELECT disk_directory,disk_filename FROM attachments WHERE id=?", (aid,)).fetchone()
+        return root / directory / name
+
+    async def _binary(self, client, auth, content, name="report.txt", expected=201):
+        result = await client.post("/uploads.json", headers={**auth, "Content-Type": "application/octet-stream"},
+                                   params={"filename": name}, content=content)
+        self.assertEqual(expected, result.status_code)
+        if expected == 201:
+            item = result.json()["upload"]
+            self.assertEqual(f"{item['id']}.{hashlib.sha256(content).hexdigest()}", item["token"])
+            return item
+
+    async def test_binary_upload_access_and_revalidation(self):
+        oauth, key = self._content_credentials()
+        root = self._file_storage()
+        self.assertEqual(404, (await self.client.post("/uploads.json", content=b"")).status_code)
+        async with self._account_client(files=root, attachment_write_mode="oauth") as client:
+            self.assertEqual(405, (await client.get("/uploads.json")).status_code)
+            await self._binary(client, {}, b"data", expected=401)
+            await self._binary(client, key, b"data", expected=403)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+            await self._binary(client, oauth, b"data", expected=403)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='add_documents';")
+            self.assertEqual(406, (await client.post("/uploads.xml", headers=oauth, json={})).status_code)
+            headers = {**oauth, "Content-Type": "application/octet-stream", "Content-Length": "4"}
+
+            async def revoked():
+                yield b"da"
+                self.db.executescript("UPDATE oauth_access_tokens SET revoked_at=datetime('now');")
+                yield b"ta"
+
+            result = await client.post("/uploads.xml", headers=headers, content=revoked())
+            self.assertEqual(401, result.status_code)
+            self.assertEqual([root / storage.MARKER], list(root.iterdir()))
+            self.assertEqual(21, self.db.execute("SELECT max(id) FROM attachments").fetchone()[0])
+
+    async def test_binary_upload_empty_limits_formats_and_partial_body(self):
+        oauth, _ = self._content_credentials()
+        root = self._file_storage()
+        self.db.executescript("""
+            INSERT INTO settings VALUES('attachment_extensions_denied','exe, .BAT'),('attachment_max_size','1');
+        """)
+        async with self._account_client(files=root, attachment_write_mode="oauth") as client:
+            await self._binary(client, oauth, b"x" * 1025, expected=422)
+            await self._binary(client, oauth, b"data", "dir/x.Bat", expected=422)
+            headers = {**oauth, "Content-Type": "application/octet-stream"}
+            for length in ("2", "7", "004"):
+                result = await client.post("/uploads.xml", headers={**headers, "Content-Length": length}, content=b"data")
+                self.assertEqual(400, result.status_code)
+            self.assertEqual([root / storage.MARKER], list(root.iterdir()))
+            result = await client.post("/uploads.xml", headers=headers, content=b"")
+            self.assertEqual(201, result.status_code)
+            aid = int(ElementTree.fromstring(result.content).findtext("id"))
+            self.assertEqual(b"", self._disk_file(root, aid).read_bytes())
+            self.assertRegex(self._disk_file(root, aid).name, r"^[0-9]{12}_[0-9a-f]{32}$")
+            item = await self._binary(client, oauth, bytes(range(256)) * 4, "dir/ü?\0.txt")
+            self.assertEqual(("ü_.txt", "text/plain"), self.db.execute(
+                "SELECT filename,content_type FROM attachments WHERE id=?", (item["id"],)).fetchone())
+            self.assertRegex(self._disk_file(root, item["id"]).name, r"^[0-9]{12}_[a-f0-9]{32}\.txt$")
+
+    async def test_attachment_write_metadata_and_last_reference_cleanup(self):
+        oauth, key = self._content_credentials()
+        root = self._file_storage()
+        data = bytes(range(256)) * 300
+        async with self._account_client(files=root, attachment_write_mode="oauth+api-key",
+                                        attachment_mode="oauth", document_write_mode="oauth+api-key") as client:
+            first, second = await asyncio.gather(self._binary(client, oauth, data), self._binary(client, key, data))
+            disk = self._disk_file(root, first["id"])
+            self.assertEqual(disk, self._disk_file(root, second["id"]))
+            self.assertEqual(data, disk.read_bytes())
+            path = f"/attachments/{first['id']}.json"
+            self.assertEqual(200, (await client.get(path, headers=oauth)).status_code)
+            attrs = {"attachment": {"filename": "dir/file.txt", "description": "Updated", "author_id": 23}}
+            self.assertEqual(204, (await client.patch(path, headers=key, json=attrs)).status_code)
+            self.assertEqual(("file.txt", "Updated", 21), self.db.execute(
+                "SELECT filename,description,author_id FROM attachments WHERE id=?", (first["id"],)).fetchone())
+            self.db.executescript("UPDATE tokens SET user_id=23;")
+            self.assertEqual(403, (await client.delete(path, headers=key)).status_code)
+            self.assertEqual(204, (await client.delete(path, headers=oauth)).status_code)
+            self.assertEqual(data, disk.read_bytes())
+            attrs = {"document": {"title": "Review", "uploads": [{"token": second["token"]}]}}
+            result = await client.post("/projects/1/documents.json?include=attachments", headers=oauth, json=attrs)
+            self.assertEqual(201, result.status_code)
+            doc = result.json()["document"]
+            self.assertEqual(second["id"], doc["attachments"][0]["id"])
+            path = f"/documents/{doc['id']}.xml"
+            self.assertEqual(403, (await client.delete(path, headers=oauth)).status_code)
+            self.assertEqual(204, (await client.delete(path, headers=key)).status_code)
+            self.assertFalse(disk.exists())
+            self.assertFalse(storage.clean_one(self.path, root))
+
+    async def test_binary_upload_rollback_and_collision(self):
+        _, key = self._content_credentials()
+        root = self._file_storage()
+        async with self._account_client(files=root, attachment_write_mode="oauth+api-key") as client:
+            first = await self._binary(client, key, b"first")
+            second = await self._binary(client, key, b"second")
+            self.assertNotEqual(self._disk_file(root, first["id"]), self._disk_file(root, second["id"]))
+            before = list(root.rglob("*"))
+            self.db.executescript("CREATE UNIQUE INDEX one_upload ON attachments(author_id) WHERE id>=23;")
+            await self._binary(client, key, b"third", expected=503)
+            self.assertEqual(set(before), set(root.rglob("*")))
+            self.assertEqual(b"first", self._disk_file(root, first["id"]).read_bytes())
+
+    async def test_attachment_write_recovery_and_replaced_files(self):
+        _, key = self._content_credentials()
+        root = self._file_storage()
+        async with self._account_client(files=root, attachment_write_mode="oauth+api-key") as client:
+            item = await self._binary(client, key, b"before")
+            path = f"/attachments/{item['id']}.xml"
+            disk = self._disk_file(root, item["id"])
+            with patch.object(storage, "clean_one", side_effect=OSError), self.assertLogs(storage.LOG, "WARNING"):
+                self.assertEqual(204, (await client.delete(path, headers=key)).status_code)
+            self.assertTrue(disk.exists())
+            self.assertTrue(storage.clean_one(self.path, root))
+            self.assertFalse(disk.exists())
+            item = await self._binary(client, key, b"new")
+            path = f"/attachments/{item['id']}.xml"
+            disk = self._disk_file(root, item["id"])
+            with patch.object(storage, "clean_one", return_value=False):
+                self.assertEqual(204, (await client.delete(path, headers=key)).status_code)
+            disk.rename(disk.with_suffix(".saved"))
+            disk.write_bytes(b"new")
+            with self.assertRaises(ValueError):
+                storage.clean_one(self.path, root)
+            self.assertEqual(b"new", disk.read_bytes())
+            self.assertEqual(1, self.db.execute("SELECT count(*) FROM python_attachment_removals").fetchone()[0])
+
+    async def test_attachment_write_rejects_other_storage_and_redirected_files(self):
+        _, key = self._content_credentials()
+        root = self._file_storage()
+        other = self.path.parent / "other"
+        other.mkdir(mode=0o700)
+        storage.initialize(self.path, root)
+        second = self.path.parent / "second.sqlite3"
+        with sqlite3.connect(second) as db:
+            db.execute("CREATE TABLE test(id INTEGER)")
+        db.close()
+        with self.assertRaises(ValueError):
+            storage.initialize(second, root)
+        with self.assertRaises(ValueError):
+            storage.initialize(self.path, other)
+        async with self._account_client(files=other, attachment_write_mode="oauth+api-key") as client:
+            await self._binary(client, key, b"data", expected=503)
+        async with self._account_client(files=root, attachment_write_mode="oauth+api-key") as client:
+            item = await self._binary(client, key, b"data")
+            disk = self._disk_file(root, item["id"])
+            saved = other / disk.name
+            disk.replace(saved)
+            disk.symlink_to(saved)
+            result = await client.delete(f"/attachments/{item['id']}.json", headers=key)
+            self.assertEqual(503, result.status_code)
+            self.assertEqual(b"data", saved.read_bytes())
+            self.assertEqual(disk, self._disk_file(root, item["id"]))
+
+    async def test_attachment_write_issue_journal_and_tracker_scope(self):
+        oauth, key = self._content_credentials()
+        root = self._file_storage()
+        async with self._account_client(files=root, attachment_write_mode="oauth+api-key") as client:
+            item = await self._binary(client, key, b"data")
+            path = f"/attachments/{item['id']}.json"
+            with self.db:
+                self.db.execute("UPDATE attachments SET container_type='Issue',container_id=1 WHERE id=?", (item["id"],))
+                self.db.execute("UPDATE oauth_access_tokens SET scopes='view_issues edit_issues'")
+                self.db.execute("UPDATE roles SET permissions='---\n- :view_issues\n- :edit_issues\n',settings=? WHERE id=9",
+                                ("---\npermissions_all_trackers:\n  edit_issues: '0'\npermissions_tracker_ids:\n  edit_issues:\n  - 2\n",))
+            self.assertEqual(403, (await client.delete(path, headers=oauth)).status_code)
+            self.db.executescript("UPDATE roles SET settings=NULL WHERE id=9;")
+            self.assertEqual(503, (await client.delete(path, headers=oauth)).status_code)
+            self.db.executescript("INSERT INTO settings VALUES('notified_events','--- []\n');")
+            self.assertEqual(204, (await client.delete(path, headers=oauth)).status_code)
+            self.assertEqual((str(item["id"]), "report.txt", None), self.db.execute(
+                "SELECT prop_key,old_value,value FROM journal_details WHERE property='attachment'").fetchone())
+
+    async def test_attachment_write_project_queue_preserves_shared_disk_files(self):
+        _, key = self._project_write_credentials()
+        self.db.executescript("""
+            DELETE FROM attachments;
+            ALTER TABLE attachments ADD COLUMN digest TEXT;
+            ALTER TABLE attachments ADD COLUMN downloads INTEGER DEFAULT 0;
+        """)
+        project_jobs.initialize(self.path)
+        root = self._file_storage()
+        async with self._account_client(files=root, attachment_write_mode="oauth+api-key",
+                                        project_write_mode="oauth+api-key") as client:
+            first = await self._binary(client, key, b"shared")
+            second = await self._binary(client, key, b"shared")
+            last = await self._binary(client, key, b"unique")
+            shared = self._disk_file(root, first["id"])
+            unique = self._disk_file(root, last["id"])
+            with self.db:
+                self.db.execute("UPDATE attachments SET container_type='Project',container_id=6")
+                self.db.execute("UPDATE attachments SET container_id=2 WHERE id=?", (second["id"],))
+            unique.write_bytes(b"broken")
+            self.assertEqual(503, (await client.delete("/projects/6.json", headers=key)).status_code)
+            self.assertEqual((1,), self.db.execute("SELECT status FROM projects WHERE id=6").fetchone())
+            unique.write_bytes(b"unique")
+            self.assertEqual(204, (await client.delete("/projects/6.json", headers=key)).status_code)
+            with self.assertRaises(ValueError):
+                project_jobs.run_next(self.path)
+            with self.db:
+                self.db.execute("UPDATE attachments SET filename='drift' WHERE id=?", (last["id"],))
+            with self.assertRaises(ValueError):
+                project_jobs.run_next(self.path, root)
+            self.assertTrue(unique.exists())
+            self.db.executescript("UPDATE attachments SET filename='report.txt';")
+            self.assertTrue(project_jobs.run_next(self.path, root))
+            self.assertEqual(b"shared", shared.read_bytes())
+            self.assertFalse(unique.exists())
+            self.assertEqual([(second["id"],)], self.db.execute("SELECT id FROM attachments").fetchall())
 
     def _project_write_credentials(self):
         self.db.executescript(ISSUE_INCLUDES)

@@ -13,6 +13,7 @@ from python_core_auth import Caller, authenticated_snapshot
 from python_core_journals import IssueJournals
 from python_core_projects import VERSION_SHARING, InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
 from python_core_resources import issue_project_access, issue_resource_access
+from python_core_storage import FileChanges
 from python_core_write_fields import decode_record, delete_fields, prepare_fields, save_fields
 from python_core_versions import read_versions
 from python_core_writes import FieldError, WriteResponse, validation_errors
@@ -88,14 +89,15 @@ def _attributes(db, pid, vid, attrs, caller, errors):
     return current, values
 
 
-def _delete(db, vid):
+def _delete(db, vid, storage):
     if db.execute("""
         SELECT 1 WHERE EXISTS (SELECT 1 FROM issues WHERE fixed_version_id=?)
-        OR EXISTS (SELECT 1 FROM attachments WHERE container_type='Version' AND container_id=?)
+        OR (? AND EXISTS (SELECT 1 FROM attachments WHERE container_type='Version' AND container_id=?))
         OR EXISTS (SELECT 1 FROM custom_values cv JOIN custom_fields f ON f.id=cv.custom_field_id
                    WHERE f.field_format='version' AND cv.value=?)
-    """, (vid, vid, str(vid))).fetchone():
+    """, (vid, storage.root is None, vid, str(vid))).fetchone():
         return WriteResponse(422)
+    storage.remove_container(db, "Version", vid)
     delete_fields(db, "Version", vid)
     db.execute("UPDATE projects SET default_version_id=NULL WHERE default_version_id=?", (vid,))
     db.execute("DELETE FROM versions WHERE id=?", (vid,))
@@ -124,11 +126,12 @@ def unlink_versions(db, issues, caller, stamp):
 
 
 def change_version(path: Path, route: re.Match, method: str, credential: tuple[bytes, bytes],
-                   query: bytes, headers: list, body: bytes, language: bytes, *, host: bytes) -> WriteResponse:
+                   query: bytes, headers: list, body: bytes, language: bytes, *, host: bytes, files=None) -> WriteResponse:
     if query or method == "DELETE" and body:
         raise InvalidProjectQuery
     attrs = decode_record("version", headers, body)
-    with authenticated_snapshot(path, credential, operation=OPERATIONS[method]) as (db, caller):
+    with (FileChanges(path, files) as storage,
+          authenticated_snapshot(path, credential, operation=OPERATIONS[method]) as (db, caller)):
         try:
             project, roles, modules, grants = issue_resource_access(db, route, caller, versions=True, write=True)
         except ProjectNotFound:
@@ -140,7 +143,7 @@ def change_version(path: Path, route: re.Match, method: str, credential: tuple[b
         pid = project["id"]
         vid = int(route["version"]) if route["version"] else None
         if method == "DELETE":
-            return _delete(db, vid)
+            return _delete(db, vid, storage)
         now = datetime.now(UTC)
         stamp = now.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
         errors = []

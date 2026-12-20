@@ -128,9 +128,12 @@ def _batches(rows):
 class ProjectContent:
     """Use the same row identities for drift detection and the final mutation."""
 
-    def __init__(self, db, ids, *, legacy=False):
+    def __init__(self, db, ids, *, legacy=False, storage=None):
         selectors, blockers, references, repos = _inventory(ids)
         _schema_guard(db, blockers, repos)
+        self.storage = storage
+        if storage and storage.root is not None and not legacy:
+            selectors["attachments"] = blockers.pop("attachments")
         for table, where in blockers.items():
             if db.execute(f"SELECT 1 FROM {table} WHERE {where} LIMIT 1", ids).fetchone():
                 raise ValueError(f"Project dependency requires Rails ({table})")
@@ -166,9 +169,14 @@ class ProjectContent:
         if any(self.removals[k] for k in ("issues", "versions", "time_entries", "news", "wiki_pages")):
             if db.execute("SELECT 1 FROM settings WHERE name='webhooks_enabled' AND value='1'").fetchone():
                 raise ValueError("Project deletion webhooks require Rails")
+        if self.removals.get("attachments"):
+            disk = storage.inventory(db, self.removals["attachments"])
+            digest.update(repr(disk).encode())
         self.digest = digest.hexdigest()
 
     def remove(self, db):
+        if "attachments" in self.removals:
+            self.storage.remove(db, self.removals.pop("attachments"))
         for table, rows in self.references.items():
             change = ("default_version_id=NULL" if table == "projects"
                       else "fixed_version_id=NULL,lock_version=lock_version+1")
