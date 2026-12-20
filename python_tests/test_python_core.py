@@ -5,9 +5,12 @@ import asyncio
 import email
 import email.policy
 import hashlib
+import hmac
+import json
 import os
 import secrets
 import smtplib
+import socket
 import sqlite3
 import sys
 import tempfile
@@ -25,6 +28,8 @@ import python_core_content_mail as content_mail
 import python_core_file_mail as file_mail
 import python_core_project_jobs as project_jobs
 import python_core_storage as storage
+import python_core_webhook_http as webhook_http
+import python_core_webhooks as webhooks
 from python_core_projects import ProjectUnavailable
 from python_core import CATALOG, PythonCore, create_app
 
@@ -377,6 +382,83 @@ UPDATE journals SET notes='needle' WHERE id=1;
 UPDATE news SET summary='needle' WHERE id=1;
 UPDATE documents SET description='needle' WHERE id=1;
 """
+
+
+@unittest.skipUnless(os.name == "posix", "The standalone delivery worker requires POSIX")
+class WebhookDeliveryTest(unittest.TestCase):
+    def setUp(self):
+        self.origin = "https://test.example"
+        self.policy = webhook_http.Policy([self.origin], [], ["192.0.2.0/24"])
+        self.answers = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443))
+                        for ip in ("192.0.2.1", "192.0.2.2")]
+
+    def test_news_webhook_http_post_and_signature(self):
+        payload = b'{"type":"news.created"}'
+        secret = secrets.token_hex(20)
+        sender, receiver = socket.socketpair()
+        with sender, receiver, patch.object(socket, "getaddrinfo", return_value=self.answers), \
+                patch.object(webhook_http, "_connect", side_effect=[OSError(), sender]) as connect:
+            receiver.settimeout(2)
+            receiver.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
+            status = webhook_http.post(self.origin + "/send?q=1", secret, payload, self.policy)
+            self.assertEqual("sent", status)
+            self.assertEqual(2, connect.call_count)
+            self.assertEqual(("192.0.2.2", 443), connect.call_args.args[-1])
+            with receiver.makefile("rb") as request:
+                head, body = request.read().split(b"\r\n\r\n")
+            self.assertTrue(head.startswith(b"POST /send?q=1 HTTP/1.1\r\n"))
+            self.assertIn(b"Content-Type: application/json", head)
+            self.assertIn(b"User-Agent: Redmine", head)
+            self.assertIn(b"Host: test.example", head.split(b"\r\n"))
+            self.assertEqual(payload, body)
+            signature = hmac.digest(secret.encode(), body, "sha256").hex().encode()
+            self.assertIn(b"X-Redmine-Signature-256: sha256=" + signature, head)
+
+    def test_news_webhook_http_policy_requires_every_answer(self):
+        with patch.object(webhook_http, "_connect") as connect:
+            for policy in (webhook_http.Policy([self.origin], [], []),
+                           webhook_http.Policy([self.origin], ["*.example"], ["192.0.2.0/24"]),
+                           webhook_http.Policy([self.origin], ["192.0.2.2"], ["192.0.2.0/24"])):
+                with patch.object(socket, "getaddrinfo", return_value=self.answers):
+                    self.assertEqual("failed", webhook_http.post(self.origin, None, b"{}", policy))
+            answers = self.answers + [(socket.AF_INET6, 1, 6, "", ("::ffff:127.0.0.1", 443, 0, 0))]
+            with patch.object(socket, "getaddrinfo", return_value=answers):
+                self.assertEqual("failed", webhook_http.post(self.origin, None, b"{}", self.policy))
+            connect.assert_not_called()
+        with self.assertRaises(ValueError):
+            webhook_http.Policy(["https://test.example:25"], [], [])
+
+    def test_news_webhook_http_limits_attempts_and_pins_tls(self):
+        answers = [(socket.AF_INET, 1, 6, "", (f"192.0.2.{i}", 443)) for i in range(1, 7)]
+        with patch.object(socket, "getaddrinfo", return_value=answers), \
+                patch.object(webhook_http, "_connect", side_effect=OSError()) as connect:
+            self.assertEqual("failed", webhook_http.post(self.origin, None, b"{}", self.policy))
+            self.assertEqual(4, connect.call_count)
+        with patch.object(socket, "socket") as dial, patch.object(webhook_http.ssl, "create_default_context") as tls:
+            origin = ("https", "test.example", 443)
+            stream = webhook_http._connect(origin, socket.AF_INET, answers[0][-1])
+            dial.return_value.connect.assert_called_once_with(("192.0.2.1", 443))
+            tls.return_value.wrap_socket.assert_called_once_with(dial.return_value, server_hostname="test.example")
+            self.assertIs(stream, tls.return_value.wrap_socket.return_value)
+
+    def test_news_webhook_http_deadline(self):
+        with patch.object(socket, "getaddrinfo", side_effect=webhook_http.Deadline):
+            self.assertEqual("failed", webhook_http.post(self.origin, None, b"{}", self.policy))
+        with patch.object(socket, "getaddrinfo", return_value=self.answers), \
+                patch.object(webhook_http, "_connect") as connect:
+            connect.return_value.sendall.side_effect = webhook_http.Deadline
+            self.assertEqual("uncertain", webhook_http.post(self.origin, None, b"{}", self.policy))
+            connect.assert_called_once()
+
+    def test_news_webhook_http_never_replays_after_post(self):
+        for response, expected in ((b"", "uncertain"), (b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\n\r\n", "failed")):
+            sender, receiver = socket.socketpair()
+            with sender, receiver, patch.object(socket, "getaddrinfo", return_value=self.answers), \
+                    patch.object(webhook_http, "_connect", return_value=sender) as connect:
+                receiver.sendall(response)
+                receiver.shutdown(socket.SHUT_WR)
+                self.assertEqual(expected, webhook_http.post(self.origin, "", b"{}", self.policy))
+                connect.assert_called_once()
 
 
 class CoreTest(unittest.IsolatedAsyncioTestCase):
@@ -1764,6 +1846,95 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         content_mail.initialize(self.path)
         return oauth, key, root
+
+    def _webhook_credentials(self):
+        credentials = self._notice_credentials()
+        self.db.executescript("""
+            CREATE TABLE webhooks(id INTEGER PRIMARY KEY, user_id INTEGER, events TEXT, active INTEGER, url TEXT, secret TEXT);
+            CREATE TABLE projects_webhooks(project_id INTEGER, webhook_id INTEGER);
+            INSERT INTO settings VALUES('webhooks_enabled','1');
+            UPDATE roles SET permissions=permissions || '- :use_webhooks\n' WHERE id=9;
+            INSERT INTO webhooks VALUES
+                (1,21,'---\n- news.created\n- news.updated\n- news.deleted\n',1,'https://test.example/send',NULL),
+                (2,21,'---\n- news.created\n',0,'https://test.example/disabled',NULL),
+                (3,21,'---\n- issue.created\n',1,'https://test.example/issues',NULL),
+                (4,21,'---\n- news.created\n',1,'https://test.example/other',NULL),
+                (5,23,'---\n- news.created\n',1,'https://test.example/other-user',NULL);
+            INSERT INTO projects_webhooks VALUES(1,1),(1,1),(1,2),(1,3),(2,4),(1,5);
+        """)
+        return credentials
+
+    async def test_news_webhook_atomic_queue_and_deleted_snapshot(self):
+        oauth, key, root = self._webhook_credentials()
+        async with self._account_client(files=root, news_write_mode="oauth+api-key", attachment_write_mode="oauth") as client:
+            entry = await self._binary(client, oauth, b"report")
+            payload = {"news": {"title": "First", "description": "A & B", "uploads": [{"token": entry["token"]}]}}
+            path = "/projects/1/news.json"
+            self.assertEqual(503, (await client.post(path, headers=oauth, json=payload)).status_code)
+            self.assertEqual((0,), self.db.execute("SELECT count(*) FROM python_content_notifications").fetchone())
+            self.assertEqual((7,), self.db.execute("SELECT count(*) FROM news").fetchone())
+            webhooks.initialize(self.path)
+            webhooks.initialize(self.path)
+            self.assertEqual(204, (await client.post(path, headers=oauth, json=payload)).status_code)
+            self.assertEqual((1,), self.db.execute("SELECT count(*) FROM python_content_notifications").fetchone())
+            rid = self.db.execute("SELECT id FROM news WHERE title='First'").fetchone()[0]
+            detail = f"/news/{rid}.xml"
+            changed = {"news": {"title": "Second"}}
+            self.assertEqual(204, (await client.put(detail, headers=key, json=changed)).status_code)
+            self.assertEqual(204, (await client.delete(detail, headers=oauth)).status_code)
+        with patch("python_core_webhook_http.post", return_value="sent") as send:
+            for event, title in (("news.created", "First"), ("news.updated", "Second"), ("news.deleted", "Second")):
+                self.assertEqual("sent", webhooks.deliver_next(self.path, None))
+                url, secret, raw, _ = send.call_args.args
+                self.assertEqual("https://test.example/send", url)
+                self.assertIsNone(secret)
+                self.assertEqual(event, json.loads(raw)["type"])
+                self.assertEqual(title, json.loads(raw)["data"]["news"]["title"])
+                self.assertIn(b"A \\u0026 B", raw)
+            self.assertEqual("empty", webhooks.deliver_next(self.path, None))
+            self.assertEqual(3, send.call_count)
+
+    async def test_news_webhook_uncertain_or_interrupted_delivery_is_not_repeated(self):
+        oauth, _, _ = self._webhook_credentials()
+        webhooks.initialize(self.path)
+        async with self._account_client(news_write_mode="oauth") as client:
+            for title in ("First", "Second"):
+                edited = await client.patch("/news/1.json", headers=oauth, json={"news": {"title": title}})
+                self.assertEqual(204, edited.status_code)
+        with patch("python_core_webhook_http.post", side_effect=["uncertain", InterruptedError]) as send:
+            self.assertEqual("uncertain", webhooks.deliver_next(self.path, None))
+            with self.assertRaises(InterruptedError):
+                webhooks.deliver_next(self.path, None)
+            self.assertEqual("empty", webhooks.deliver_next(self.path, None))
+            self.assertEqual(2, send.call_count)
+        self.assertEqual([("uncertain",), ("sending",)], self.db.execute(
+            "SELECT state FROM python_webhook_deliveries ORDER BY id").fetchall())
+
+    async def test_news_webhook_rechecks_owner_subscription_and_project(self):
+        oauth, _, _ = self._webhook_credentials()
+        webhooks.initialize(self.path)
+        baseline = sqlite3.connect(":memory:")
+        self.addCleanup(baseline.close)
+        self.db.backup(baseline)
+        async with self._account_client(news_write_mode="oauth") as client:
+            for change in (
+                "UPDATE webhooks SET url='https://test.example/changed' WHERE id=1",
+                "UPDATE webhooks SET active=0", "UPDATE webhooks SET events=NULL",
+                "UPDATE webhooks SET user_id=23", "UPDATE users SET status=3 WHERE id=21",
+                "UPDATE roles SET permissions='---\n- :use_webhooks\n' WHERE id IN (8,9)",
+                "UPDATE roles SET permissions='---\n- :view_news\n' WHERE id=9",
+                "DELETE FROM projects_webhooks WHERE webhook_id=1",
+                "DELETE FROM enabled_modules WHERE name='news'",
+                "UPDATE settings SET value='0' WHERE name='webhooks_enabled'",
+            ):
+                update = {"news": {"title": "Update"}}
+                self.assertEqual(204, (await client.patch("/news/1.json", headers=oauth, json=update)).status_code)
+                with self.db:
+                    self.db.execute(change)
+                with patch("python_core_webhook_http.post", return_value="sent") as send:
+                    self.assertEqual("skipped", webhooks.deliver_next(self.path, None), change)
+                    send.assert_not_called()
+                baseline.backup(self.db)
 
     async def test_content_notice_missing_queue_and_uncertain_smtp(self):
         oauth, _, root = self._notice_credentials()

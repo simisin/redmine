@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Snapshot and deliver standalone news webhooks on a plugin-free SQLite copy."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+from python_catalog import ApiDisabled, MAX_ROWS, WriteOperation, account_snapshot, json_bytes
+from python_core_attachments import author_resolver
+from python_core_auth import Caller
+from python_core_custom_fields import _list_values
+from python_core_news import SELECT, news_item
+from python_core_project_tree import permitted
+from python_core_projects import ProjectUnavailable
+from python_core_resources import resource_permissions
+from python_project_route import _sqlite_file
+
+
+def initialize(path):
+    _sqlite_file(path)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS python_webhook_deliveries(
+                id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, webhook_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL, endpoint_hash BLOB NOT NULL, event TEXT NOT NULL,
+                payload BLOB NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, finished_at TEXT)
+        """)
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS python_webhook_pending ON python_webhook_deliveries(id)
+            WHERE state='pending'
+        """)
+        db.commit()
+
+
+def _subscriptions(db, project, event, hook_id=None):
+    hooks = db.execute("""
+        SELECT u.id,u.admin,w.id AS hook_id,w.events,w.url FROM webhooks w
+        JOIN users u ON u.id=w.user_id AND u.type='User' AND u.status=1
+        WHERE w.active=1 AND (:hook IS NULL OR w.id=:hook)
+            AND EXISTS (SELECT 1 FROM projects_webhooks x WHERE x.project_id=:pid AND x.webhook_id=w.id)
+        ORDER BY w.id LIMIT :limit
+    """, dict(pid=project["id"], hook=hook_id, limit=MAX_ROWS + 1)).fetchall()
+    if len(hooks) > MAX_ROWS:
+        raise ValueError("Too many project webhooks")
+    for hook in hooks:
+        caller = Caller(hook, None)
+        if event not in _list_values(hook["events"]) or not permitted(db, caller, project["id"], "use_webhooks"):
+            continue
+        try:
+            resource_permissions(db, project, "news", caller)
+        except ProjectUnavailable:
+            continue
+        yield hook, hashlib.sha256(hook["url"].encode()).digest()
+
+
+def enqueue_news(db, project, rid, action, now):
+    """Render before commit so updates and deletions cannot change an earlier event."""
+    event = "news." + action
+    row = db.execute(SELECT + " WHERE n.id=? AND n.project_id=?", (rid, project["id"])).fetchone()
+    if not row:
+        raise ValueError("Missing news record")
+    deliveries = []
+    total = 0
+    for hook, endpoint in _subscriptions(db, project, event):
+        resolve = author_resolver(db, b"", Caller(hook, None))
+        authors = resolve({row["author_id"]}) if row["author_id"] is not None else {}
+        data = news_item(row, authors, True)
+        stamp = data["created_on"] if action == "created" else now.astimezone().isoformat(timespec="seconds")
+        payload = json_bytes({"type": event, "timestamp": stamp, "data": {"news": data}})
+        total += len(payload)
+        if len(payload) > 60 * 1024 or total > 8 * 1024 * 1024:
+            raise ValueError("Webhook payload limit exceeded")
+        deliveries.append((project["id"], hook["hook_id"], hook["id"], endpoint, event, payload))
+    db.executemany("""
+        INSERT INTO python_webhook_deliveries(project_id,webhook_id,user_id,endpoint_hash,event,payload)
+        VALUES(?,?,?,?,?,?)
+    """, deliveries)
+
+
+def _target(db, row):
+    if not db.execute("SELECT 1 FROM settings WHERE name='webhooks_enabled' AND value='1'").fetchone():
+        return None
+    project = db.execute("SELECT id,status,is_public FROM projects WHERE id=? AND status=1",
+                         (row["project_id"],)).fetchone()
+    if not project or row["event"] not in ("news.created", "news.updated", "news.deleted"):
+        return None
+    for hook, endpoint in _subscriptions(db, project, row["event"], row["webhook_id"]):
+        if hook["id"] == row["user_id"] and endpoint == row["endpoint_hash"]:
+            secret = db.execute("SELECT secret FROM webhooks WHERE id=?", (hook["hook_id"],)).fetchone()[0]
+            return hook["url"], secret, row["payload"]
+    return None
+
+
+def _transaction(path):
+    return account_snapshot(path, record_token_use=False, operation=WriteOperation.DELIVER_WEBHOOK)
+
+
+def deliver_next(path, policy):
+    from python_core_webhook_http import post
+
+    with _transaction(path) as db:
+        row = db.execute("SELECT * FROM python_webhook_deliveries WHERE state='pending' ORDER BY id LIMIT 1").fetchone()
+        if not row:
+            return "empty"
+        target = _target(db, row)
+        if not target:
+            db.execute("""
+                UPDATE python_webhook_deliveries SET state='skipped',finished_at=CURRENT_TIMESTAMP WHERE id=?
+            """, (row["id"],))
+            return "skipped"
+        db.execute("UPDATE python_webhook_deliveries SET state='sending' WHERE id=?", (row["id"],))
+
+    # A crash after the claim leaves the result uncertain. Never replay it automatically.
+    state = post(*target, policy)
+    with _transaction(path) as db:
+        changed = db.execute("""
+            UPDATE python_webhook_deliveries SET state=?,finished_at=CURRENT_TIMESTAMP
+            WHERE id=? AND state='sending'
+        """, (state, row["id"]))
+        if changed.rowcount != 1:
+            raise ValueError("Webhook claim changed")
+    return state
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("init", "deliver-next"))
+    parser.add_argument("database", type=Path)
+    parser.add_argument("--policy", type=Path)
+    args = parser.parse_args()
+    if args.command == "init":
+        initialize(args.database)
+    else:
+        if os.name != "posix":
+            parser.error("deliver-next requires a POSIX worker")
+        if not args.policy:
+            parser.error("deliver-next requires --policy")
+        from python_core_webhook_http import Policy
+
+        try:
+            result = deliver_next(args.database, Policy.load(args.policy))
+        except (OSError, ValueError, sqlite3.Error, ApiDisabled):
+            parser.exit(1, "Check the policy, database and delivery state before retrying.\n")
+        print(result)
+        if result not in ("empty", "sent", "skipped"):
+            raise SystemExit(1)

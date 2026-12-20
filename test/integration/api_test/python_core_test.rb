@@ -29,9 +29,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
   end
 
   def queue_adapter_for_test
-    if name.start_with?('test_project_writes_', 'test_project_deletion_', 'test_file_writes_', 'test_content_notices_')
-      ActiveJob::QueueAdapters::TestAdapter.new
-    end
+    prefixes = %w[test_project_writes_ test_project_deletion_ test_file_writes_ test_content_notices_ test_content_webhooks_]
+    ActiveJob::QueueAdapters::TestAdapter.new if name.start_with?(*prefixes)
   end
 
   PROJECT_STATE = [
@@ -59,6 +58,47 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     "SELECT reactable_type,reactable_id,user_id FROM reactions ORDER BY 1,2,3",
     'SELECT id,container_type,container_id,filename,content_type,description FROM attachments ORDER BY id'
   ].freeze
+
+  test 'content webhooks match Rails news job arguments after each commit' do
+    user = User.generate!(:language => 'en')
+    project = Project.generate!(:enabled_module_names => %w[news])
+    role = Role.generate!(:permissions => [:manage_news, :view_news, :use_webhooks])
+    User.add_to_project(user, project, role)
+    token = Token.create!(:user => user, :action => 'api')
+    events = %w[news.created news.updated news.deleted]
+    hook = Webhook.new(:user => user, :events => events, :active => true, :url => 'https://receiver.example/news')
+    # Bypass DNS validation for the offline fixture. No jobs are performed.
+    hook.save!(:validate => false)
+    hook.projects << project
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '1') do
+        id = ActiveRecord::Base.connection.select_value("SELECT seq FROM sqlite_sequence WHERE name='news'").to_i + 1
+        steps = [
+          [:post, "/projects/#{project.id}/news.json", {:title => 'Release & 公開', :description => '<ready>'}, 204],
+          [:patch, "/news/#{id}.xml", {:title => ''}, 422],
+          [:patch, "/news/#{id}.json", {:summary => 'Details'}, 204],
+          [:put, "/news/#{id}.xml", {:summary => 'Details'}, 204],
+          [:delete, "/news/#{id}.json", nil, 204]
+        ]
+        assert_resource_writes(steps, {'X-Redmine-API-Key' => token.value}, :news, []) do |path, result|
+          jobs = enqueued_jobs.select {|job| job[:job] == WebhookJob}
+          assert_equal jobs.pluck(:args), result.fetch('hooks'), path
+          CONTENT_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
+            assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, path
+          end
+        end
+        jobs = enqueued_jobs.select {|job| job[:job] == WebhookJob}
+        assert_equal events, jobs.map {|job| JSON.parse(job[:args].last)['type']}.uniq
+        assert_equal [hook.id], jobs.map {|job| job[:args].first}.uniq
+      end
+    end
+  ensure
+    hook&.destroy!
+    token&.destroy!
+    project&.reload&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
 
   test 'content notices match Rails creation mail and the document attachment action' do
     https!
@@ -3601,6 +3641,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       import python_core_storage
       import python_core_content_writes
       import python_core_content_mail
+      import python_core_webhooks
       import python_core_file_mail
       import python_core_project_writes
       import python_core_project_jobs
@@ -3616,7 +3657,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
 
       # The Rails suite freezes time before loading fixtures. A separate
       # process can already be in the next week by the time queries run.
-      credentials, writes, rails_time, stored_state, run_deletion, project_queue = json.load(sys.stdin)
+      credentials, writes, rails_time, stored_state, run_deletion, project_queue, hooks = json.load(sys.stdin)
       python_core_project_writes.datetime = QueryClock
       python_core_content_writes.datetime = QueryClock
       python_core_attachment_writes.datetime = QueryClock
@@ -3640,6 +3681,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           binary = writes and any(path.startswith("/uploads.") for path in sys.argv[7:])
           downloads = writes and any(path.startswith("/attachments/download/") for path in sys.argv[7:])
           notices = writes and any(path.endswith("/add_attachment") for path in sys.argv[7:])
+          if hooks:
+              python_core_webhooks.initialize(database)
           if notices:
               python_core_content_mail.initialize(database)
           files = Path(sys.argv[5])
@@ -3729,6 +3772,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                                 notice=email.get_body(("plain",)).get_content().splitlines()[0])
               if writes:
                   with closing(sqlite3.connect(database)) as db:
+                      if hooks:
+                          result["hooks"] = db.execute(
+                              "SELECT webhook_id,CAST(payload AS TEXT) FROM python_webhook_deliveries ORDER BY id"
+                          ).fetchall()
                       if stored_state:
                           result["stored_state"] = [db.execute(sql).fetchall() for sql in stored_state]
                       if path.startswith("/groups"):
@@ -3824,7 +3871,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       thumbnails, language.to_s, File.expand_path(Attachment.storage_path),
       Redmine::Configuration['avatar_server_url'], *paths,
       :stdin_data => JSON.generate([auth_headers, writes, Time.current.to_i, stored_state, run_deletion,
-                                    run_deletion || stored_state == PROJECT_STATE])
+                                    run_deletion || stored_state == PROJECT_STATE, stored_state == CONTENT_STATE])
     )
     assert status.success?, error.lines.last
     JSON.parse(output)
