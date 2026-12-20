@@ -351,6 +351,8 @@ _REMOVE_GRANTS = {
     (sqlite3.SQLITE_UPDATE, "projects", "default_assigned_to_id"),
     (sqlite3.SQLITE_UPDATE, "issue_categories", "assigned_to_id"),
 }
+_ADD_GROUP_USERS = _ADD_GRANTS | {(sqlite3.SQLITE_INSERT, "groups_users", None)}
+_REMOVE_GROUP_USERS = _REMOVE_GRANTS | {(sqlite3.SQLITE_DELETE, "groups_users", None)}
 
 
 class WriteOperation(Enum):
@@ -361,6 +363,27 @@ class WriteOperation(Enum):
     CREATE_MEMBERSHIP = frozenset(_ADD_GRANTS)
     UPDATE_MEMBERSHIP = frozenset(_ADD_GRANTS | _REMOVE_GRANTS)
     DELETE_MEMBERSHIP = frozenset(_REMOVE_GRANTS)
+    ADD_GROUP_USERS = frozenset(_ADD_GROUP_USERS)
+    REMOVE_GROUP_USERS = frozenset(_REMOVE_GROUP_USERS)
+    CREATE_GROUP = frozenset({
+        (sqlite3.SQLITE_INSERT, "users", None),
+        (sqlite3.SQLITE_INSERT, "groups_users", None),
+        (sqlite3.SQLITE_INSERT, "custom_values", None),
+    })
+    UPDATE_GROUP = frozenset(_ADD_GROUP_USERS | _REMOVE_GROUP_USERS | {
+        (sqlite3.SQLITE_UPDATE, "users", "lastname"),
+        (sqlite3.SQLITE_UPDATE, "users", "twofa_required"),
+        (sqlite3.SQLITE_UPDATE, "users", "updated_on"),
+        (sqlite3.SQLITE_INSERT, "custom_values", None),
+        (sqlite3.SQLITE_UPDATE, "custom_values", "value"),
+        (sqlite3.SQLITE_DELETE, "custom_values", None),
+    })
+    DELETE_GROUP = frozenset(_REMOVE_GROUP_USERS | {
+        (sqlite3.SQLITE_DELETE, "users", None),
+        (sqlite3.SQLITE_DELETE, "watchers", None),
+        (sqlite3.SQLITE_UPDATE, "issues", "assigned_to_id"),
+        (sqlite3.SQLITE_DELETE, "custom_values", None),
+    })
     CREATE_CATEGORY = frozenset({(sqlite3.SQLITE_INSERT, "issue_categories", None)})
     UPDATE_CATEGORY = frozenset({
         (sqlite3.SQLITE_UPDATE, "issue_categories", "name"),

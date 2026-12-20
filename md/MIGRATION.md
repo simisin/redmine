@@ -314,6 +314,19 @@ Compare individual `member_roles.inherited_from` values after group and parent p
 
 Python validates the entire batch before creating memberships. It also preserves the original membership when an edit would leave no roles. In the Rails comparison, an invalid final role returned 422 after deleting the membership. Python returns 422 without that deletion. Limit each input list to 256 IDs. More than 2,048 grant changes or inconsistent inheritance links during removal cause rollback and a 503 response. Keep larger operations, plugins and production writes on Rails.
 
+### Group writes
+
+Set `REDMINE_PYTHON_CORE_GROUP_WRITE_MODE` to `oauth` or `oauth+api-key` on disposable, plugin-free SQLite. The default is `off`, independent of group reads. Require an active administrator and the `admin` scope for OAuth. Follow the [watcher transport and SQLite requirements](#issue-watcher-writes). Send UTF-8 JSON, XML or URL-encoded fields with an explicit Content-Length up to 8 KiB. All routes below also support `.xml`.
+
+- POST to `/groups.json` with `{"group":{"name":"Release team","user_ids":[2,3]}}`. A 201 response contains the group and an absolute `Location`. Append the format suffix for API requests.
+- PUT or PATCH `/groups/{id}.json` to edit the name, `twofa_required`, custom values or users. Supplying `user_ids` replaces the entire list. Omitting it preserves existing users. A missing user during replacement returns 404. Invalid names return 422.
+- POST to `/groups/{id}/users.json` with `{"user_id":7}` or `{"user_ids":[7,8]}`. DELETE on the same path accepts either body or a query such as `?user_ids[]=7&user_ids[]=8`. The legacy DELETE path `/groups/{id}/users/{user_id}.json` accepts an empty body. These operations change matching users only. No eligible additions return 422 and no matching removals return 404.
+- DELETE `/groups/{id}.json` with an empty body. Check affected issue assignments, watchers, category and project defaults, custom values and inherited roles. Other groups and direct assignments can grant the same role independently.
+
+Successful changes to existing groups return 204. Built-in groups remain unchanged on edit or deletion and their user routes return 403. Compare group custom fields with values stored under `Principal`. Hidden fields stay out of the API response. Check both direct and inherited group memberships when a user joins after a subproject is created.
+
+Limit submitted arrays to 256 IDs. Use incremental changes for large groups. Replacing more than 2,048 existing links or changing more than 2,048 role grants in one transaction returns 503. Keep production writes, plugin callbacks, attachment-valued fields and Ruby regular expressions on Rails.
+
 ### Authenticated project content
 
 Enable each resource separately with `oauth` or `oauth+api-key`. All five switches default to `off` and cover GET and HEAD in JSON and XML. Follow the [account transport requirements](#authenticated-account-reads) and [project key usage rules](#authenticated-project-reads). Use the project role and OAuth scope for each operation. Administrators still need an enabled module and an active or closed project.
@@ -381,14 +394,16 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, migrate group creation, updates, deletion and user assignment. Compare built-in group restrictions, custom values, inherited project roles and removal of group references against Rails. Keep default traffic on Rails. Issue notification delivery and webhook callbacks remain prerequisites for enabling native issue changes with those settings.
+On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/groups_test.rb test/unit/group_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
+
+Next, migrate project creation, updates, status transitions and deletion. Compare nested project relationships, role inheritance, enabled modules, trackers, custom fields and dependent records against Rails. Keep default traffic on Rails. Issue notification delivery and webhook callbacks remain prerequisites for enabling native issue changes with those settings.
 
 ### Temporary files and post-merge cleanup
 
 1. Before starting, record free space with `df -h`, estimate temporary disk usage and list the outputs to remove or retain. Share dependency installations and give parallel tests separate output directories.
 2. After each merge, verify the public main commit, its tree and CI results. Wait for all test processes to finish. Preserve the inputs and logs needed to reproduce any unresolved failure.
 3. Measure this task's disposable outputs with `du -sk`. Check real paths, ownership, modification times, open files and all Git changes, including untracked and ignored files. Keep any directory containing unexpected files, symlinks, active or uncommitted work.
-4. Run `git worktree remove` without forcing it on the verified disposable worktree. Remove only this task's generated test databases, WAL and SHM files, temporary logs and caches. Keep shared runtimes, reusable test inputs and review records. Avoid system-wide Docker cleanup.
+4. Run `git worktree remove` without forcing it on the verified disposable worktree. Remove only this task's generated test databases, including verified worker databases, WAL and SHM files, temporary logs and caches. Keep shared runtimes, reusable test inputs and review records. Avoid system-wide Docker cleanup.
 5. Confirm the worktree and disposable files are gone. Record the size removed separately from the final `df -h` reading because other processes can change free space.
 
 ### Remaining work

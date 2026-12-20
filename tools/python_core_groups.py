@@ -21,7 +21,7 @@ BUILTINS = {"GroupAnonymous": "anonymous", "GroupNonMember": "non_member"}
 GROUP_TYPES = ("Group", *BUILTINS)
 
 
-def _groups(db: sqlite3.Connection, identifier: int | None, builtin: bool, caller: Caller | None) -> list[dict]:
+def group_items(db: sqlite3.Connection, identifier: int | None, builtin: bool, caller: Caller | None) -> list[dict]:
     types = GROUP_TYPES if identifier is not None or builtin else ("Group",)
     where = "type IN (" + ",".join("?" for _ in types) + ")"
     args = list(types)
@@ -78,7 +78,7 @@ def read_groups(path: Path, route: re.Match[str], query: bytes,
     if includes - {"users", "memberships"} or params.get("builtin", "0") not in ("0", "1"):
         raise InvalidProjectQuery
     with resource_snapshot(path, credential) as (db, caller):
-        items = _groups(db, identifier, params.get("builtin") == "1", caller)
+        items = group_items(db, identifier, params.get("builtin") == "1", caller)
         if identifier is None:
             return document("groups", items, route["format"])
         item = items[0]

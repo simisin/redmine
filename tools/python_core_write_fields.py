@@ -11,7 +11,7 @@ from datetime import date, timedelta
 
 from python_catalog import MAX_ROWS, MAX_VALUES
 from python_core_custom_fields import _list_values, _settings
-from python_core_projects import VERSION_SHARING, InvalidProjectQuery
+from python_core_projects import VERSION_SHARING, InvalidProjectQuery, field_owner
 from python_core_writes import FieldError, decode_body, identifier, unique_fields
 from python_tracker_xml_route import _text
 
@@ -37,6 +37,14 @@ def _xml(root, name):
         raise InvalidProjectQuery
     pairs = []
     for node in root:
+        if name == "group" and node.tag == "user_ids":
+            pairs.append((node.tag, user_array(node)))
+            continue
+        if name == "group" and node.tag == "twofa_required" and node.attrib == {"type": "boolean"}:
+            if len(node) or (node.tail or "").strip():
+                raise InvalidProjectQuery
+            pairs.append((node.tag, node.text))
+            continue
         if node.tag != "custom_fields":
             pairs.append((node.tag, _scalar(node)))
             continue
@@ -56,12 +64,21 @@ def _xml(root, name):
     return unique_fields(pairs)
 
 
+def user_array(node):
+    if (node.attrib != {"type": "array"} or (node.text or "").strip() or (node.tail or "").strip()
+            or any(child.tag not in ("user_id", "id") for child in node)):
+        raise InvalidProjectQuery
+    return [_scalar(child) for child in node]
+
+
 def _form(pairs, name):
-    fields, custom = [], []
+    fields, custom, users = [], [], []
     for key, value in pairs:
         scalar = re.fullmatch(rf"{name}\[([a-z_]+)\]", key)
         field = re.fullmatch(rf"{name}\[custom_field_values\]\[([0-9]+)\]", key)
-        if scalar:
+        if name == "group" and key == "group[user_ids][]":
+            users.append(value)
+        elif scalar:
             fields.append((scalar[1], value))
         elif field:
             custom.append((field[1], value))
@@ -69,6 +86,8 @@ def _form(pairs, name):
             raise InvalidProjectQuery
     if custom:
         fields.append(("custom_field_values", unique_fields(custom)))
+    if users:
+        fields.append(("user_ids", users))
     return unique_fields(fields)
 
 
@@ -177,7 +196,7 @@ def _validate(db, pid, field, values, previous):
     return list(dict.fromkeys(errors))
 
 
-def prepare_fields(db: sqlite3.Connection, model: str, pid: int, record_id: int | None, attrs: dict,
+def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_id: int | None, attrs: dict,
                    roles: list, admin: bool, today: date, errors: list[FieldError]) -> dict:
     """Apply field visibility before validating submitted data or replacing stored rows."""
     requested = _values(attrs)
@@ -191,7 +210,7 @@ def prepare_fields(db: sqlite3.Connection, model: str, pid: int, record_id: int 
     rows = db.execute("""
         SELECT id,custom_field_id,value FROM custom_values
         WHERE customized_type=? AND customized_id=? ORDER BY id LIMIT ?
-    """, (model, record_id, MAX_VALUES + 1)).fetchall()
+    """, (field_owner(model), record_id, MAX_VALUES + 1)).fetchall()
     if len(fields) > MAX_ROWS or len(rows) > MAX_VALUES:
         raise ValueError("Too many custom fields")
     for row in rows:
@@ -247,14 +266,15 @@ def save_fields(db: sqlite3.Connection, model: str, record_id: int, changes: dic
                 db.execute("DELETE FROM custom_values WHERE id=?", (row["id"],))
         db.executemany("""
             INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES(?,?,?,?)
-        """, [(model, record_id, fid, value) for value in pending])
+        """, [(field_owner(model), record_id, fid, value) for value in pending])
 
 
 def delete_fields(db: sqlite3.Connection, model: str, record_id: int) -> None:
+    owner = field_owner(model)
     if db.execute("""
         SELECT 1 FROM custom_values cv JOIN custom_fields f ON f.id=cv.custom_field_id
         WHERE cv.customized_type=? AND cv.customized_id=? AND f.field_format='attachment'
           AND cv.value IS NOT NULL AND cv.value<>''
-    """, (model, record_id)).fetchone():
+    """, (owner, record_id)).fetchone():
         raise ValueError("Attachment storage requires Rails")
-    db.execute("DELETE FROM custom_values WHERE customized_type=? AND customized_id=?", (model, record_id))
+    db.execute("DELETE FROM custom_values WHERE customized_type=? AND customized_id=?", (owner, record_id))
