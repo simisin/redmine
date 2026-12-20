@@ -218,13 +218,15 @@ class WebhookPayloadTest < ActiveSupport::TestCase
   end
 
   test "should generate payload for custom event" do
-    # Register a custom event for News
-    News.acts_as_webhookable %w(created updated deleted commented)
-
     news = News.first
+    # Calling acts_as_webhookable again would duplicate commit callbacks for later tests.
+    original = WebhookPayload.events.fetch(:news)
+    WebhookPayload.register_model(News, original + %w[commented])
     p = WebhookPayload.new('news.commented', news, @dlopper)
     assert h = p.to_h
     assert_equal 'news.commented', h[:type]
     assert Time.iso8601(h[:timestamp])
+  ensure
+    WebhookPayload.register_model(News, original) if original
   end
 end

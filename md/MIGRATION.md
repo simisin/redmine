@@ -371,7 +371,35 @@ Create a document with `{"document":{"title":"Guide","category_id":1}}`. Omit th
 
 For staged files, pass an `uploads` array inside the record or a single top-level `attachments` collection. Use the token from a [binary upload](#binary-uploads-and-attachment-writes) on the same test copy. Only the uploader can claim an unbound attachment. A repeated, unavailable or disallowed file returns 422 without saving the record. Verify the record, watcher, custom values and attachment links together after a failed request. Run `bundle exec rails test test/integration/api_test/python_core_test.rb -i '/content_write|content_OAuth/'` with the test SQLite database to compare responses and stored rows.
 
-Keep browser sessions, multipart requests, comments and news writes with webhooks enabled on Rails. The standalone core returns 503 for news writes with webhooks enabled. Deleting a record with linked files or creating one with uploads and notifications requires [initialized attachment writes](#binary-uploads-and-attachment-writes) for the same credential type.
+Keep browser sessions, multipart requests and comments on Rails. Initialize the [news webhook queue](#news-webhooks) before testing news writes with webhooks enabled. Deleting a record with linked files or creating one with uploads and notifications requires [initialized attachment writes](#binary-uploads-and-attachment-writes) for the same credential type.
+
+#### News webhooks
+
+Use a disposable plugin-free SQLite copy, a controlled receiver and test credentials. These are outbound Redmine events. Git host deliveries use the [Git synchronization workflow](#git-synchronization-contract). Keep Rails and the standalone service in the same system time zone for matching update and deletion timestamps.
+
+1. Run `python3 tools/python_core_webhooks.py init "$DATABASE"` before enabling news writes on a copy with `webhooks_enabled` set to `1`. Repeat initialization safely. Initialize the [mail queue](#news-and-document-notifications) separately if needed.
+2. Configure existing Redmine subscriptions for `news.created`, `news.updated` and `news.deleted`. The active owner must be able to view news and use webhooks in that project. The core stores each event body in `python_webhook_deliveries` in the same transaction as the write. Protect database copies because historical bodies include deleted content. A missing queue or an oversized batch returns 503 and rolls back the write. Limits are 256 active project hooks, 60 KiB per encoded payload and 8 MiB total per write.
+3. Create an operator-controlled JSON file outside the checkout. List approved origins without paths, credentials or trailing slashes. Copy the installation's webhook blocklist and any approved internal networks into the corresponding arrays. Review them before running the worker. The worker does not load the Rails configuration.
+
+```json
+{
+  "origins": ["https://receiver.example"],
+  "blocklist": ["*.blocked.example", "192.0.2.0/24"],
+  "allowed_internal_networks": []
+}
+```
+
+Run one POSIX worker at a time to preserve delivery order. Substitute a test receiver you control and set `POLICY` to the file path.
+
+```sh
+python3 tools/python_core_webhooks.py deliver-next "$DATABASE" --policy "$POLICY"
+```
+
+Each invocation claims at most one pending row. Repeat after `sent` or `skipped` until `empty`. A disabled subscription, inactive project, changed owner or URL, or lost access causes a skip. The worker uses the current secret for `X-Redmine-Signature-256` when configured. It checks all resolved addresses, tries up to four distinct addresses before sending and verifies HTTPS against the original host. It uses a 30-second delivery alarm, ignores proxy settings and never follows redirects.
+
+A rejected destination, connection failure or non-2xx response yields `failed`. A lost response can leave `uncertain` and an interrupted process can leave `sending`. No such row is automatically replayed. Check receiver records before deciding whether another delivery is needed. Stop the worker and route writes back to Rails to disable the trial. Preserve pending rows for reconciliation.
+
+Run `bundle exec rails test test/integration/api_test/python_core_test.rb -i /content_webhooks/` with SQLite to compare the exact Rails job payloads and stored data. When testing a temporary event, use `WebhookPayload.register_model` and restore the original event list in `ensure`. Calling `acts_as_webhookable` again on a shared model duplicates commit callbacks in later tests. Other models and project-wide deletion callbacks remain separate migration work.
 
 #### News and document notifications
 
@@ -508,7 +536,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, migrate news webhooks, then browser comments and issue creation. Use the [notification checks](#news-and-document-notifications) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, migrate news comments and issue creation. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

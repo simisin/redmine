@@ -62,7 +62,7 @@ def _projects(db: sqlite3.Connection, key: str | None, caller: Caller | None) ->
     return [pid for pid, grants in roles.items() if "view_news" in permissions_for(grants)]
 
 
-def _item(row: sqlite3.Row, authors: dict, detail: bool) -> dict:
+def news_item(row: sqlite3.Row, authors: dict, detail: bool) -> dict:
     item = {
         "id": _id(row["id"]),
         "project": {"id": _id(row["project_id"]), "name": _text(row["project_name"], required=True)},
@@ -135,7 +135,7 @@ def read_news(path: Path, route: re.Match[str], query: bytes, nometa: bool,
 
         resolve = author_resolver(db, language, caller)
         authors = resolve({_id(r["author_id"]) for r in rows if r["author_id"] is not None})
-        items = [_item(row, authors, bool(detail)) for row in rows]
+        items = [news_item(row, authors, bool(detail)) for row in rows]
         if detail:
             item = items[0]
             if "attachments" in includes:

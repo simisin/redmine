@@ -312,11 +312,11 @@ def _xml(root: str, items: list[dict] | dict, metadata: dict) -> Iterator[str]:
     yield f"</{root}>"
 
 
-def _json(root: str, items: list[dict] | dict, metadata: dict) -> Iterator[str]:
+def _json(payload: dict) -> Iterator[str]:
     encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     # ActiveSupport escapes HTML delimiters and JavaScript line separators.
     escapes = {ord(c): f"\\u{ord(c):04x}" for c in "&<>\u2028\u2029"}
-    for chunk in encoder.iterencode({root: items, **metadata}):
+    for chunk in encoder.iterencode(payload):
         yield chunk.translate(escapes)
 
 
@@ -331,8 +331,13 @@ def _encode(chunks: Iterable[str]) -> bytes:
 
 
 def document(root: str, items: list[dict] | dict, format_name: str, **metadata: int | None) -> bytes:
-    encoder = _xml if format_name == "xml" else _json
-    return _encode(encoder(root, items, metadata))
+    if format_name == "xml":
+        return _encode(_xml(root, items, metadata))
+    return json_bytes({root: items, **metadata})
+
+
+def json_bytes(payload: dict) -> bytes:
+    return _encode(_json(payload))
 
 
 _ISSUE_HISTORY = {
@@ -362,6 +367,7 @@ _PROJECT_ADD = _TREE | _ADD_GRANTS | {
 _PROJECT_REMOVE = {(sqlite3.SQLITE_DELETE, table, None) for table in (*_PROJECT_LINKS, "custom_values")}
 _BIND_UPLOADS = {(sqlite3.SQLITE_UPDATE, "attachments", column) for column in
                  ("container_type", "container_id", "filename", "content_type", "description")}
+_WEBHOOK = {(sqlite3.SQLITE_INSERT, "python_webhook_deliveries", None)}
 _CONTENT_NOTICE = {(sqlite3.SQLITE_INSERT, "python_content_notifications", None)}
 _REMOVE_FILES = frozenset({
     (sqlite3.SQLITE_DELETE, "attachments", None), (sqlite3.SQLITE_INSERT, "python_attachment_removals", None),
@@ -385,13 +391,15 @@ class WriteOperation(Enum):
     DELIVER_CONTENT = frozenset((sqlite3.SQLITE_UPDATE, "python_content_notifications", column)
                                for column in ("state", "sent_on"))
     ADD_DOCUMENT_ATTACHMENTS = frozenset(_BIND_UPLOADS | _CONTENT_NOTICE)
-    CREATE_NEWS = frozenset(_BIND_UPLOADS | _CONTENT_NOTICE | {
+    DELIVER_WEBHOOK = frozenset((sqlite3.SQLITE_UPDATE, "python_webhook_deliveries", column)
+                                for column in ("state", "finished_at"))
+    CREATE_NEWS = frozenset(_BIND_UPLOADS | _CONTENT_NOTICE | _WEBHOOK | {
         (sqlite3.SQLITE_INSERT, "news", None), (sqlite3.SQLITE_INSERT, "watchers", None),
     })
-    UPDATE_NEWS = frozenset(_BIND_UPLOADS | {
+    UPDATE_NEWS = frozenset(_BIND_UPLOADS | _WEBHOOK | {
         (sqlite3.SQLITE_UPDATE, "news", column) for column in ("title", "summary", "description")
     })
-    DELETE_NEWS = _REMOVE_FILES | {
+    DELETE_NEWS = _REMOVE_FILES | _WEBHOOK | {
         (sqlite3.SQLITE_DELETE, table, None) for table in ("news", "watchers", "comments", "reactions")
     }
     CREATE_DOCUMENT = frozenset(_BIND_UPLOADS | _CONTENT_NOTICE | {

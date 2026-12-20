@@ -21,6 +21,7 @@ from python_core_projects import (
 )
 from python_core_storage import FileChanges
 from python_core_time_policy import local_day
+from python_core_webhooks import enqueue_news
 from python_core_write_fields import decode_files, decode_record, delete_fields, prepare_fields, save_fields
 from python_core_writes import MAX_BODY, FieldError, WriteResponse, identifier, validation_errors
 from python_documents_route import MAX_DESCRIPTION_BYTES as DOCUMENT_LIMIT
@@ -294,13 +295,14 @@ def change_content(path: Path, route: re.Match, method: str, credential: tuple[b
         project, roles = _authorize(db, caller, key, module, permission)
         pid = project["id"]
         settings = _content_settings(db)
-        if news and settings.get("webhooks_enabled") == "1":
-            raise ValueError("News webhooks require Rails")
+        hooks = news and settings.get("webhooks_enabled") == "1"
+        now = datetime.now(UTC)
         if action == "delete":
+            if hooks:
+                enqueue_news(db, project, rid, "deleted", now)
             return _delete(db, news, model, rid, storage)
         attrs = decode_record(model.lower(), headers, body)
         errors = []
-        now = datetime.now(UTC)
         uploads = _uploads(db, uid, attrs.get("uploads", []), settings, errors)
         values = _attributes(db, news, attrs, record, errors)
         if not news:
@@ -316,6 +318,8 @@ def change_content(path: Path, route: re.Match, method: str, credential: tuple[b
         _bind(db, uid, model, rid, uploads)
         if notify:
             enqueue_notice(db, project, uid, module, rid)
+        if hooks:
+            enqueue_news(db, project, rid, "created" if action == "create" else "updated", now)
         if not news and action == "create":
             origin = "https://" + host.decode("ascii")
             result = document_detail(db, _identity(project), rid, route["format"], "include" in params,
