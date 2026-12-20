@@ -390,6 +390,15 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_INSERT, "watchers", None), (sqlite3.SQLITE_INSERT, "custom_values", None),
         (sqlite3.SQLITE_INSERT, "python_issue_notifications", None),
     })
+    UPDATE_ISSUE = frozenset(_ISSUE_HISTORY | _BIND_UPLOADS | _REMOVE_FILES | _WEBHOOK | {
+        (sqlite3.SQLITE_INSERT, "custom_values", None), (sqlite3.SQLITE_UPDATE, "custom_values", "value"),
+        (sqlite3.SQLITE_DELETE, "custom_values", None), (sqlite3.SQLITE_INSERT, "python_issue_updates", None),
+    } | {(sqlite3.SQLITE_UPDATE, "issues", name) for name in (
+        "subject", "description", "priority_id", "status_id", "assigned_to_id", "category_id", "fixed_version_id",
+        "start_date", "due_date", "done_ratio", "estimated_hours", "is_private", "closed_on", "updated_on", "lock_version",
+    )})
+    DELIVER_ISSUE_UPDATES = frozenset((sqlite3.SQLITE_UPDATE, "python_issue_updates", column)
+                                      for column in ("state", "sent_on"))
     DELIVER_ISSUES = frozenset((sqlite3.SQLITE_UPDATE, "python_issue_notifications", column)
                                for column in ("state", "sent_on"))
     CREATE_FILES = frozenset(_BIND_UPLOADS | {(sqlite3.SQLITE_INSERT, "python_file_notifications", None)})

@@ -1679,6 +1679,179 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         issue_mail.initialize(self.path)
         return credentials
 
+    def _update_credentials(self):
+        credentials = self._creation_credentials()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :edit_issues\n- :add_issue_notes\n- :set_notes_private\n'
+                WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='view_issues edit_issues add_issue_notes set_notes_private';
+            UPDATE user_preferences SET others='---\n:no_self_notified: true\n:auto_watch_on:\n- issue_contributed_to\n';
+            UPDATE settings SET value='---\n- issue_updated\n' WHERE name='notified_events';
+            UPDATE webhooks SET events='---\n- issue.updated\n' WHERE id=3;
+            UPDATE issues SET author_id=23 WHERE id=2;
+            INSERT INTO workflows VALUES('WorkflowTransition',9,1,2,1,1,0,NULL,NULL);
+            INSERT INTO workflows VALUES('WorkflowTransition',9,1,1,2,0,0,NULL,NULL);
+            DELETE FROM watchers WHERE watchable_type='Issue';
+        """)
+        webhooks.initialize(self.path)
+        return credentials
+
+    async def test_issue_update_permissions_notes_and_tracker_scope(self):
+        oauth, key, _ = self._update_credentials()
+        path = "/issues/1.json"
+        data = {"issue": {"subject": "Changed", "notes": "Message"}}
+        async with self._account_client(issue_write_mode="oauth+api-key") as client:
+            self.assertEqual(405, (await client.patch(path, headers=key, json=data)).status_code)
+        async with self._account_client(issue_update_mode="oauth") as client:
+            self.assertEqual(401, (await client.put(path, json=data)).status_code)
+            self.assertEqual(403, (await client.patch(path, headers=key, json=data)).status_code)
+            self.assertEqual(405, (await client.delete(path, headers=oauth)).status_code)
+            self.assertEqual(405, (await client.post("/issues.json", headers=oauth, json=data)).status_code)
+            self.assertEqual(404, (await client.put("/issues/99.xml", headers=oauth, json=data)).status_code)
+            self.assertEqual(403, (await client.patch("/issues/2.json", headers=oauth, json=data)).status_code)
+            for scopes in ("view_issues", "edit_issues", "add_issue_notes"):
+                with self.db:
+                    self.db.execute("UPDATE oauth_access_tokens SET scopes=?", (scopes,))
+                self.assertEqual(403, (await client.put(path, headers=oauth, json=data)).status_code)
+            self.db.executescript("""
+                UPDATE oauth_access_tokens SET scopes='view_issues add_issue_notes edit_issues';
+                UPDATE roles SET settings='---\npermissions_all_trackers:\n  edit_issues: ''0''\npermissions_tracker_ids:\n  edit_issues:\n  - 2\n' WHERE id=9;
+            """)
+            self.assertEqual(204, (await client.patch(path, headers=oauth, json=data)).status_code)
+            self.assertEqual(("Lunch & dinner", 1), self.db.execute(
+                "SELECT subject,lock_version FROM issues WHERE id=1").fetchone())
+            self.assertEqual(("Message", 0), self.db.execute("SELECT notes,private_notes FROM journals WHERE id=5").fetchone())
+            self.assertEqual([(21,)], self.db.execute(
+                "SELECT user_id FROM watchers WHERE watchable_type='Issue'").fetchall())
+
+    async def test_issue_update_own_edit_and_inactive_author_assignment(self):
+        _, key, _ = self._update_credentials()
+        self.db.executescript("""
+            UPDATE roles SET permissions='---\n- :view_issues\n- :edit_own_issues\n' WHERE id=9;
+            UPDATE issues SET author_id=21,assigned_to_id=NULL WHERE id=1;
+        """)
+        path = "/issues/1.json"
+        async with self._account_client(issue_update_mode="oauth+api-key") as client:
+            edit = {"issue": {"subject": "Owned"}}
+            self.assertEqual(204, (await client.patch(path, headers=key, json=edit)).status_code)
+            self.db.executescript("UPDATE issues SET author_id=23 WHERE id=1;")
+            edit["issue"]["subject"] = "Not owned"
+            self.assertEqual(204, (await client.patch(path, headers=key, json=edit)).status_code)
+            self.assertEqual(("Owned",), self.db.execute("SELECT subject FROM issues WHERE id=1").fetchone())
+            self.db.executescript("""
+                UPDATE roles SET permissions=permissions || '- :edit_issues\n' WHERE id=9;
+                UPDATE users SET status=3 WHERE id=23;
+            """)
+            assign = {"issue": {"assigned_to_id": 23}}
+            self.assertEqual(422, (await client.put(path, headers=key, json=assign)).status_code)
+            self.db.executescript("UPDATE users SET status=1 WHERE id=23;")
+            self.assertEqual(204, (await client.put(path, headers=key, json=assign)).status_code)
+            self.db.executescript("UPDATE users SET status=3 WHERE id=23;")
+            self.assertEqual(204, (await client.patch(path, headers=key, json=edit)).status_code)
+            self.assertEqual((23,), self.db.execute("SELECT assigned_to_id FROM issues WHERE id=1").fetchone())
+
+    async def test_issue_update_custom_field_only_advances_lock_once(self):
+        oauth, _, _ = self._update_credentials()
+        path = "/issues/1.json"
+        async with self._account_client(issue_update_mode="oauth") as client:
+            data = {"issue": {"custom_field_values": {"171": "beta"}, "lock_version": 0}}
+            self.assertEqual(204, (await client.patch(path, headers=oauth, json=data)).status_code)
+            self.assertEqual(422, (await client.put(path, headers=oauth, json=data)).status_code)
+            data["issue"]["lock_version"] = 1
+            self.assertEqual(204, (await client.patch(path, headers=oauth, json=data)).status_code)
+            self.assertEqual((1,), self.db.execute("SELECT lock_version FROM issues WHERE id=1").fetchone())
+            self.assertEqual([(5,)], self.db.execute("SELECT id FROM journals WHERE id>=5").fetchall())
+
+    async def test_issue_update_only_one_concurrent_save_and_no_partial_changes(self):
+        oauth, key, _ = self._update_credentials()
+        async with self._account_client(issue_update_mode="oauth+api-key") as client:
+            path = "/issues/1.json"
+            responses = await asyncio.gather(*(
+                client.patch(path, headers=cred, json={"issue": {"subject": name, "lock_version": 0, "notes": name}})
+                for cred, name in ((oauth, "First"), (key, "Second"))
+            ))
+            self.assertEqual([204, 422], sorted(r.status_code for r in responses))
+            issue = self.db.execute("SELECT subject,lock_version FROM issues WHERE id=1").fetchone()
+            self.assertEqual(1, issue[1])
+            self.assertEqual([(issue[0],)], self.db.execute("SELECT notes FROM journals WHERE id>4").fetchall())
+            self.assertEqual(1, self.db.execute("SELECT count(*) FROM python_issue_updates").fetchone()[0])
+            self.assertEqual(1, self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone()[0])
+            self.db.executescript("DROP TABLE python_webhook_deliveries;")
+            data = {"issue": {"notes": "Rollback", "done_ratio": 70, "custom_field_values": {"171": "testing"}}}
+            self.assertEqual(503, (await client.put(path, headers=key, json=data)).status_code)
+            self.assertEqual((0, 1), self.db.execute("SELECT done_ratio,lock_version FROM issues WHERE id=1").fetchone())
+            self.assertEqual((5,), self.db.execute("SELECT count(*) FROM journals").fetchone())
+            self.assertEqual((1,), self.db.execute("SELECT count(*) FROM python_issue_updates").fetchone())
+            self.assertEqual((None,), self.db.execute("SELECT value FROM custom_values WHERE custom_field_id=171").fetchone())
+
+    async def test_issue_update_private_split_and_delivery_revocation(self):
+        oauth, _, _ = self._update_credentials()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :view_private_notes\n- :use_webhooks\n' WHERE id=8;
+            UPDATE webhooks SET user_id=23 WHERE id=3;
+        """)
+        async with self._account_client(issue_update_mode="oauth") as client:
+            data = {"issue": {"subject": "Revised", "notes": "Restricted", "private_notes": True}}
+            self.assertEqual(204, (await client.put("/issues/1.json", headers=oauth, json=data)).status_code)
+        self.assertEqual([(None, 0), ("Restricted", 1)], self.db.execute(
+            "SELECT notes,private_notes FROM journals WHERE id>4 ORDER BY id").fetchall())
+        self.assertEqual([(5, "subject", "Revised")], self.db.execute(
+            "SELECT journal_id,prop_key,value FROM journal_details WHERE journal_id>4").fetchall())
+        payload = json.loads(self.db.execute("SELECT payload FROM python_webhook_deliveries").fetchone()[0])
+        self.assertEqual("Restricted", payload["data"]["journal"]["notes"])
+        self.assertEqual("issue.updated", payload["type"])
+        self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n- :use_webhooks\n' WHERE id=8;")
+        _, email = issue_mail.updates.claim(self.path)
+        self.assertNotIn("Restricted", email.get_body(("plain",)).get_content())
+        self.assertIn("#change-5", email["X-Redmine-Url"])
+        self.assertEqual((2, None), issue_mail.updates.claim(self.path))
+        self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
+
+    async def test_issue_update_transitions_wip_blockers_and_workflow(self):
+        oauth, key, _ = self._update_credentials()
+        self.db.executescript("""
+            INSERT INTO issue_board_limits VALUES(1,1,1);
+            INSERT INTO workflows VALUES('WorkflowPermission',9,1,1,0,0,0,'description','required');
+            INSERT INTO workflows VALUES('WorkflowPermission',9,1,1,0,0,0,'subject','readonly');
+            INSERT INTO settings VALUES('issue_done_ratio','issue_status');
+        """)
+        path = "/issues/1.json"
+        data = {"issue": {"status_id": 1, "subject": "Ignored", "description": "Ready"}}
+        async with self._account_client(issue_update_mode="oauth+api-key") as client:
+            self.assertEqual(422, (await client.patch(path, headers=oauth, json=data)).status_code)
+            self.db.executescript("UPDATE issue_board_limits SET maximum_issues=2;")
+            response = await client.put(path, headers=key, json={"issue": {"status_id": 1}})
+            self.assertEqual(422, response.status_code)
+            self.assertEqual(["Description cannot be blank"], response.json()["errors"])
+            self.assertEqual(204, (await client.patch(path, headers=oauth, json=data)).status_code)
+            closed = self.db.execute("SELECT status_id,subject,done_ratio,closed_on FROM issues WHERE id=1").fetchone()
+            self.assertEqual((1, "Lunch & dinner", 100), closed[:3])
+            self.assertIsNotNone(closed[3])
+            self.assertEqual(204, (await client.put(path, headers=key, data={"issue[status_id]": 2})).status_code)
+            self.db.executescript("UPDATE issue_relations SET issue_from_id=2,issue_to_id=1 WHERE id=1;")
+            self.assertEqual(204, (await client.put(path, headers=key, json={"issue": {"status_id": 1}})).status_code)
+            self.assertEqual((2, closed[3]), self.db.execute("SELECT status_id,closed_on FROM issues WHERE id=1").fetchone())
+
+    async def test_issue_update_attachment_history_and_owner_checks(self):
+        oauth, key, root = self._update_credentials()
+        async with self._account_client(files=root, issue_update_mode="oauth+api-key",
+                                        attachment_write_mode="oauth+api-key") as client:
+            upload = await self._binary(client, oauth, b"report")
+            iid = upload["id"]
+            path = "/issues/1.xml"
+            data = {"issue": {"uploads": [{"token": upload["token"], "filename": "file.txt"}]}}
+            self.assertEqual(204, (await client.put(path, headers=oauth, json=data)).status_code)
+            self.assertEqual(("Issue", 1), self.db.execute(
+                "SELECT container_type,container_id FROM attachments WHERE id=?", (iid,)).fetchone())
+            xml = (f'<issue><deleted_attachment_ids type="array"><id>{iid}</id><id>3</id></deleted_attachment_ids>'
+                   '<notes>Removed</notes></issue>')
+            result = await client.patch(path, headers={**key, "Content-Type": "application/xml"}, content=xml)
+            self.assertEqual(204, result.status_code)
+            self.assertEqual([(None, "file.txt"), ("file.txt", None)], self.db.execute(
+                "SELECT old_value,value FROM journal_details WHERE property='attachment' AND prop_key=? ORDER BY id",
+                (str(iid),)).fetchall())
+            self.assertEqual([(3,)], self.db.execute("SELECT id FROM attachments WHERE id IN (?,3)", (iid,)).fetchall())
+
     async def test_issue_create_modes_workflow_and_project(self):
         oauth, key, _ = self._creation_credentials()
         path = "/projects/cookbook/issues.json"

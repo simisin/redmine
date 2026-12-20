@@ -15,6 +15,7 @@ from python_catalog import ApiDisabled, MAX_ROWS, WriteOperation, account_snapsh
 from python_core_attachments import author_resolver
 from python_core_auth import Caller
 from python_core_custom_fields import _list_values
+from python_core_issue_includes import visible_journal
 from python_core_issues import issue_item, project_access
 from python_core_news import SELECT, news_item
 from python_core_project_tree import permitted
@@ -81,18 +82,25 @@ def enqueue_news(db, project, rid, action, now):
     _enqueue(db, project, event, render)
 
 
-def _issue_payload(db, project, iid, hook):
+def _issue_payload(db, project, iid, hook, event, journal):
     access = project_access(db, caller=Caller(hook, None), project_id=project["id"])
     visible, args = access.visible()
     if not db.execute(f"SELECT 1 FROM issues i WHERE i.id=? AND i.project_id=? AND {visible}",
                       (iid, project["id"], *args)).fetchone():
         return None
     data = issue_item(db, iid, access)
-    return json_bytes({"type": "issue.created", "timestamp": data["created_on"], "data": {"issue": data}})
+    stamp = data["created_on"] if event == "issue.created" else data["updated_on"]
+    payload = {"issue": data}
+    if journal:
+        entry = visible_journal(db, access, {"id": iid, "project_id": project["id"]}, journal)
+        if entry:
+            stamp = entry["created_on"]
+            payload["journal"] = entry
+    return json_bytes({"type": event, "timestamp": stamp, "data": payload})
 
 
-def enqueue_issue(db, project, iid):
-    _enqueue(db, project, "issue.created", lambda hook: _issue_payload(db, project, iid, hook))
+def enqueue_issue(db, project, iid, *, event="issue.created", journal=None):
+    _enqueue(db, project, event, lambda hook: _issue_payload(db, project, iid, hook, event, journal))
 
 
 def _enqueue(db, project, event, render):
@@ -117,13 +125,14 @@ def _target(db, row):
         return None
     project = db.execute("SELECT id,status,is_public FROM projects WHERE id=? AND status=1",
                          (row["project_id"],)).fetchone()
-    if not project or row["event"] not in ("issue.created", "news.created", "news.updated", "news.deleted"):
+    if not project or row["event"] not in ("issue.created", "issue.updated", "news.created", "news.updated", "news.deleted"):
         return None
     for hook, endpoint in _subscriptions(db, project, row["event"], row["webhook_id"]):
         if hook["id"] == row["user_id"] and endpoint == row["endpoint_hash"]:
-            if row["event"] == "issue.created":
-                iid = json.loads(row["payload"])["data"]["issue"]["id"]
-                if _issue_payload(db, project, iid, hook) != row["payload"]:
+            if row["event"].startswith("issue."):
+                data = json.loads(row["payload"])["data"]
+                jid = data.get("journal", {}).get("id")
+                if _issue_payload(db, project, data["issue"]["id"], hook, row["event"], jid) != row["payload"]:
                     return None
             secret = db.execute("SELECT secret FROM webhooks WHERE id=?", (hook["hook_id"],)).fetchone()[0]
             return hook["url"], secret, row["payload"]

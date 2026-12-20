@@ -17,12 +17,13 @@ from python_tracker_xml_route import _text
 
 
 ARRAYS = {
-    "issue": {"watcher_user_ids": ("watcher_user_id", "user_id", "id")},
+    "issue": {"watcher_user_ids": ("watcher_user_id", "user_id", "id"),
+              "deleted_attachment_ids": ("deleted_attachment_id", "attachment_id", "id")},
     "group": {"user_ids": ("user_id", "id")},
     "project": {"tracker_ids": ("tracker_id", "id"), "issue_custom_field_ids": ("issue_custom_field_id", "id"),
                 "enabled_module_names": ("enabled_module_name", "name")},
 }
-BOOLEANS = {"issue": {"is_private"}, "group": {"twofa_required"}, "project": {"is_public", "inherit_members"}}
+BOOLEANS = {"issue": {"is_private", "private_notes"}, "group": {"twofa_required"}, "project": {"is_public", "inherit_members"}}
 ATTACHABLE = {"issue", "news", "document"}
 
 
@@ -339,7 +340,7 @@ def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_i
             values = previous or [None]
         if field["field_format"] == "attachment" and previous != values and any(previous + values):
             raise ValueError("Attachment storage requires Rails")
-        if validate and (visible or model == "Version"):
+        if (validate or rule == "required") and (visible or model == "Version"):
             errors.extend(_validate(db, pid, field, values, previous))
         if previous != values:
             changes[fid] = (old, values, field["multiple"])

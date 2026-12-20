@@ -45,7 +45,11 @@ def _watchers(db, access, pid, iid, assigned, requested):
         for uid in dict.fromkeys(identifier(v) for v in requested if v not in ("", None)):
             if _eligible(db, iid, access.caller, uid):
                 insert_watcher(db, iid, uid)
-    for uid, event in ((access.uid, "issue_created"), (assigned, "issue_assigned_to_me")):
+    auto_watchers(db, access.uid, iid, assigned, "issue_created")
+
+
+def auto_watchers(db, actor, iid, assigned, action):
+    for uid, event in ((actor, action), (assigned, "issue_assigned_to_me")):
         if not uid or db.execute("""
             SELECT 1 FROM watchers WHERE watchable_type='Issue' AND watchable_id=?
             AND user_id IN (SELECT group_id FROM groups_users WHERE user_id=?)

@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Redmine tracker, workflow and field decisions for new issues."""
+"""Redmine tracker, workflow and field decisions for issue writes."""
 
 from collections import defaultdict
 from datetime import timedelta
 import re
 
 from python_core_content_writes import _text_field
-from python_core_issue_includes import _rows
+from python_core_issue_includes import _rows, workflow_roles
 from python_core_issues import _marks
 from python_core_projects import VERSION_SHARING, InvalidProjectQuery, permissions_for, tracker_ids
 from python_core_time_policy import duration, spent_date
@@ -59,8 +59,7 @@ def workflow(db, access, pid, attrs):
     tracker = _tracker(db, access, pid, attrs.get("tracker_id"))
     if not tracker:
         return None, None, {}
-    roles = _rows(db, "SELECT id,permissions FROM roles", ()) if access.admin else access.roles[pid]
-    role_ids = {r["id"] for r in roles if permissions_for([r]) & {"add_issues", "edit_issues"}}
+    role_ids = workflow_roles(db, access, pid)
     # The reporter is the author. Assignment happens after the initial transition.
     choices = _rows(db, f"""
         SELECT DISTINCT s.* FROM issue_statuses s JOIN workflows w ON w.new_status_id=s.id
@@ -79,7 +78,7 @@ def workflow(db, access, pid, attrs):
 
 def _assignable(db, pid, tracker, user, author, groups):
     if user == author:
-        return True
+        return db.execute("SELECT 1 FROM users WHERE id=? AND type='User' AND status=1", (user,)).fetchone() is not None
     rows = _rows(db, """
         SELECT r.settings FROM users u JOIN members m ON m.user_id=u.id
         JOIN member_roles mr ON mr.member_id=m.id JOIN roles r ON r.id=mr.role_id
@@ -97,7 +96,7 @@ def _version(db, pid, vid=None):
     """ + VERSION_SHARING + " LIMIT 1", (pid, vid, vid)).fetchone()
 
 
-def _assignment(db, project, tracker, uid, attrs, settings, errors):
+def _assignment(db, project, tracker, uid, attrs, settings, errors, current):
     pid = project["id"]
     category = _optional(attrs.get("category_id"))
     row = db.execute("SELECT assigned_to_id FROM issue_categories WHERE id=? AND project_id=?",
@@ -106,16 +105,18 @@ def _assignment(db, project, tracker, uid, attrs, settings, errors):
         errors.append(FieldError("category", "inclusion"))
     default = project["default_version_id"]
     version = _optional(attrs.get("fixed_version_id", default))
-    if version and not _version(db, pid, version):
+    if version and (not current or version != current["fixed_version_id"]) and not _version(db, pid, version):
         if "fixed_version_id" in attrs:
             errors.append(FieldError("fixed_version", "inclusion"))
         version = None
     assignee = attrs.get("assigned_to_id")
     assigned = uid if assignee == "me" else _optional(assignee)
     groups = settings.get("issue_group_assignment") == "1"
-    if assigned and not _assignable(db, pid, tracker, assigned, uid, groups):
+    author = current["author_id"] if current else uid
+    if (assigned and (not current or assigned != current["assigned_to_id"])
+            and not _assignable(db, pid, tracker, assigned, author, groups)):
         errors.append(FieldError("assigned_to", "invalid"))
-    if not assigned:
+    if not assigned and current is None:
         for candidate in (row and row[0], project["default_assigned_to_id"]):
             if candidate and _assignable(db, pid, tracker, candidate, uid, groups):
                 assigned = candidate
@@ -123,7 +124,7 @@ def _assignment(db, project, tracker, uid, attrs, settings, errors):
     return dict(assigned_to_id=assigned, category_id=category, fixed_version_id=version)
 
 
-def _dates(attrs, settings, today, errors):
+def _dates(attrs, settings, today, errors, current):
     start = today if settings.get("default_issue_start_date_to_creation_date") == "1" else None
     offset = (settings.get("default_issue_due_date_offset") or "").strip()
     due = today + timedelta(days=int(offset)) if re.fullmatch(r"[+]?[0-9]{1,7}", offset) else None
@@ -135,32 +136,45 @@ def _dates(attrs, settings, today, errors):
         dates[key] = spent_date(attrs[key], invalid)
         if invalid:
             errors.append(FieldError(key, "not_a_date"))
-    if all(dates.values()) and dates["due_date"] < dates["start_date"]:
+    changed = not current or any(str(dates[name]) != str(current[name]) for name in dates)
+    if changed and all(dates.values()) and dates["due_date"] < dates["start_date"]:
         errors.append(FieldError("due_date", "greater_than_start_date"))
     return {k: v.isoformat() if v else None for k, v in dates.items()}
 
 
-def values_for(db, project, access, attrs, tracker, status, rules, today, settings, errors):
+def flag_value(flag):
+    if type(flag) not in (str, bool, int) and flag is not None:
+        raise InvalidProjectQuery
+    return flag is not None and str(flag).lower() not in ("false", "0", "f", "off", "")
+
+
+def values_for(db, project, access, attrs, tracker, status, rules, today, settings, errors, *, current=None):
     pid = project["id"]
     bits = tracker["fields_bits"] or 0
     disabled = {name for i, name in enumerate(CORE_FIELDS) if bits & (1 << i)}
     attrs = {k: v for k, v in attrs.items() if k not in disabled and rules.get(k) != "readonly"}
+    if current:
+        # A partial edit inherits stored values, including fields the actor cannot edit.
+        existing = {field: current[field] for field in CORE_FIELDS if field != "parent_issue_id"}
+        attrs = {**existing, "subject": current["subject"], **attrs}
     subject = _text_field(attrs.get("subject"))
     if not subject or not subject.strip():
         errors.append(FieldError("subject", "blank"))
     if subject and len(subject) > 255:
         errors.append(FieldError("subject", "too_long", 255))
-    description = _text_field(attrs.get("description"))
-    if description:
+    description = attrs.get("description")
+    if current is None or description != current["description"]:
+        description = _text_field(description)
+    if description and (not current or description != current["description"]):
         description = re.sub(r"\r\n?|\n", "\r\n", description)
-    private = False
-    if rules.get("is_private") != "readonly" and any(
-        access.permits(pid, p) for p in ("set_issues_private", "set_own_issues_private")
+    private = current["is_private"] if current else tracker["private_by_default"]
+    own = not current or current["author_id"] == access.uid
+    if rules.get("is_private") != "readonly" and (
+        access.permits(pid, "set_issues_private") or own and access.permits(pid, "set_own_issues_private")
     ):
-        flag = attrs.get("is_private", tracker["private_by_default"])
-        if type(flag) not in (str, bool, int) and flag is not None:
-            raise InvalidProjectQuery
-        private = flag is not None and str(flag).lower() not in ("false", "0", "f", "off", "")
+        private = flag_value(attrs.get("is_private", private))
+    elif not current:
+        private = False
     priority = _optional(attrs.get("priority_id"))
     row = db.execute("""
         SELECT id FROM enumerations WHERE type='IssuePriority' AND
@@ -180,8 +194,8 @@ def values_for(db, project, access, attrs, tracker, status, rules, today, settin
         errors.append(FieldError("estimated_hours", "invalid"))
     values = dict(subject=subject, description=description, is_private=private, priority_id=row and row[0],
                   done_ratio=int(ratio), estimated_hours=hours)
-    values.update(_dates(attrs, settings, today, errors))
-    values.update(_assignment(db, project, tracker["id"], access.uid, attrs, settings, errors))
+    values.update(_dates(attrs, settings, today, errors, current))
+    values.update(_assignment(db, project, tracker["id"], access.uid, attrs, settings, errors, current))
     for field in disabled - {"priority_id", "done_ratio", "parent_issue_id"}:
         values[field] = None
     for field, rule in rules.items():

@@ -154,11 +154,15 @@ def _watchers(db: sqlite3.Connection, access: Access, item: dict, resolve: Resol
     item["watchers"] = [users[row["id"]] for row in rows]
 
 
-def _allowed_statuses(db: sqlite3.Connection, access: Access, item: dict) -> None:
-    roles = access.roles[item["project"]["id"]]
+def workflow_roles(db, access, pid):
+    roles = access.roles[pid]
     if access.admin:
         roles = _rows(db, "SELECT id,permissions FROM roles", (), MAX_VALUES)
-    role_ids = [_id(r["id"]) for r in roles if permissions_for([r]) & {"add_issues", "edit_issues"}]
+    return {_id(r["id"]) for r in roles if permissions_for([r]) & {"add_issues", "edit_issues"}}
+
+
+def _allowed_statuses(db: sqlite3.Connection, access: Access, item: dict) -> None:
+    role_ids = workflow_roles(db, access, item["project"]["id"])
     item["allowed_statuses"] = []
     if not role_ids:
         return
@@ -227,6 +231,28 @@ def _journal_details(db: sqlite3.Connection, access: Access, roles: list, journa
             "old_value": _text(row["old_value"]), "new_value": _text(row["value"]),
         })
     return details
+
+
+def visible_journal(db, access, issue, jid, *, mail=False):
+    """Filter one update using the same field and note rules as the journal list."""
+    pid = issue["project_id"]
+    row = db.execute("""
+        SELECT id,user_id,created_on,notes,private_notes FROM journals
+        WHERE id=? AND journalized_id=? AND journalized_type='Issue'
+    """, (jid, issue["id"])).fetchone()
+    if not row:
+        return None
+    if row["private_notes"] and not access.permits(pid, "view_private_notes") and (mail or access.uid != row["user_id"]):
+        return None
+    details = _journal_details(db, access, access.roles[pid], [row])[jid]
+    if mail and not details and not (row["notes"] or "").strip():
+        return None
+    user = access.resolve_names(db, {}, b"")({row["user_id"]})[row["user_id"]]
+    return {
+        "id": jid, "created_on": timestamp(row["created_on"]), "notes": row["notes"], "user": user,
+        "details": [{"property": d["property"], "prop_key": d["name"],
+                     "old_value": d["old_value"], "value": d["new_value"]} for d in details],
+    }
 
 
 def _journals(db: sqlite3.Connection, access: Access, item: dict, resolve: ResolveNames) -> None:
