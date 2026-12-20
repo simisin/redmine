@@ -29,7 +29,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
   end
 
   def queue_adapter_for_test
-    ActiveJob::QueueAdapters::TestAdapter.new if name.start_with?('test_project_writes_')
+    ActiveJob::QueueAdapters::TestAdapter.new if name.start_with?('test_project_writes_', 'test_project_deletion_')
   end
 
   PROJECT_STATE = [
@@ -95,6 +95,56 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
     ids&.reverse_each {|id| Project.find_by(:id => id)&.destroy!}
     parent&.reload&.destroy!
+    admin&.destroy!
+  end
+
+  test 'project deletion matches Rails for populated subtrees and security notices' do
+    https!
+    admin = User.generate!(:admin => true, :language => 'en')
+    parent = Project.generate!
+    child = Project.generate_with_parent!(parent)
+    other = Project.generate!
+    version = Version.generate!(:project => child, :sharing => 'system')
+    other.update_column(:default_version_id, version.id)
+    issue = Issue.generate!(:project => other)
+    issue.update_column(:fixed_version_id, version.id)
+    token = nil
+    Rails.logger.silence do
+      token = Token.create!(:user => admin, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      with_settings(:notified_events => [], :webhooks_enabled => '0', :plain_text_mail => '0') do
+        populate_project_for_deletion(child, admin)
+        path = "/projects/#{parent.id}.json"
+        tables = %w[
+          projects members member_roles issue_categories queries queries_roles issues issue_relations time_entries
+          enumerations versions journal_details journals watchers custom_values news comments documents boards messages
+          repositories changesets changes changesets_issues wikis wiki_pages wiki_contents wiki_content_versions
+        ]
+        queries = PROJECT_STATE + tables.map {|table| "SELECT rowid FROM #{table} ORDER BY rowid"}
+        result = native_responses([path], :auth_headers => headers, :writes => [['DELETE', nil]],
+                                  :project_state => queries, :run_deletion => true).first
+        assert_equal 204, result.fetch('status')
+        perform_enqueued_jobs do
+          delete path, :headers => headers
+          assert_response :no_content
+        end
+        assert_nil Project.find_by(:id => child.id)
+        assert_nil issue.reload.fixed_version_id
+        assert_nil other.reload.default_version_id
+        queries.zip(result.fetch('project_state')).each do |sql, rows|
+          assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, sql
+        end
+        mail = ActionMailer::Base.deliveries.last
+        assert_equal mail.to, [result.fetch('recipient')]
+        assert_equal mail.subject, result.fetch('subject')
+        assert_equal mail.text_part.decoded.lines.first.strip, result.fetch('notice')
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    Project.find_by(:id => parent.id)&.destroy! if parent
+    other&.reload&.destroy!
     admin&.destroy!
   end
 
@@ -3031,6 +3081,25 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  def populate_project_for_deletion(project, admin)
+    issue = Issue.generate!(:project => project)
+    issue.init_journal(admin, 'Progress')
+    issue.update!(:subject => 'Changed')
+    subtask = Issue.generate!(:project => project, :parent_issue_id => issue.id)
+    TimeEntry.generate!(:issue => subtask, :custom_field_values => {10 => '1'})
+    IssueCategory.create!(:project => project, :name => 'Project category')
+    IssueQuery.generate!(:project => project, :visibility => Query::VISIBILITY_ROLES, :roles => [Role.find(1)])
+    board = Board.generate!(:project => project)
+    Message.create!(:board => board, :author => admin, :subject => 'Topic', :content => 'Message')
+    news = News.create!(:project => project, :author => admin, :title => 'Status', :description => 'Description')
+    Comment.create!(:commented => news, :author => admin, :content => 'Reply')
+    Document.generate!(:project => project)
+    page = WikiPage.create!(:wiki => project.wiki, :title => 'Overview')
+    WikiContent.create!(:page => page, :text => 'Project page', :author => admin)
+    repo = Repository::Git.create!(:project => project, :identifier => 'local', :url => '/tmp/local.git')
+    Changeset.generate!(:repository => repo, :issues => [issue])
+  end
+
   def assert_project_parity(steps, headers, ids)
     assert_resource_writes(steps, headers, :project, ids) do |path, result|
       PROJECT_STATE.zip(result.fetch('project_state')).each do |sql, rows|
@@ -3134,7 +3203,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
-  def native_responses(paths, language = nil, auth_headers: nil, writes: nil, project_state: nil)
+  def native_responses(paths, language = nil, auth_headers: nil, writes: nil, project_state: nil, run_deletion: false)
     database = Rails.root.join(ActiveRecord::Base.connection_db_config.database)
     script = <<~PYTHON
       import asyncio, hashlib, json, sqlite3, sys, tempfile
@@ -3146,6 +3215,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       from python_core import PythonCore
       import python_core_project_writes
       import python_core_project_jobs
+      import python_core_project_mail
       import python_core_time_writes
       import python_core_user_query
       import python_core_version_writes
@@ -3157,7 +3227,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
 
       # The Rails suite freezes time before loading fixtures. A separate
       # process can already be in the next week by the time queries run.
-      credentials, writes, rails_time, project_state = json.load(sys.stdin)
+      credentials, writes, rails_time, project_state, run_deletion = json.load(sys.stdin)
       python_core_project_writes.datetime = QueryClock
       python_core_user_query.datetime = QueryClock
       python_core_time_writes.datetime = QueryClock
@@ -3212,6 +3282,11 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                          "headers": request_headers}, receive, send)
               start, response = messages
               result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
+              if run_deletion and start["status"] == 204:
+                  assert python_core_project_jobs.run_next(database)
+                  _, email = python_core_project_mail._claim(database)
+                  result.update(recipient=str(email["To"]), subject=str(email["Subject"]),
+                                notice=email.get_body(("plain",)).get_content().splitlines()[0])
               if writes:
                   with closing(sqlite3.connect(database)) as db:
                       if project_state:
@@ -3307,7 +3382,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     output, error, status = Open3.capture3(
       'python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s, database.to_s,
       thumbnails, language.to_s, File.expand_path(Attachment.storage_path),
-      Redmine::Configuration['avatar_server_url'], *paths, :stdin_data => JSON.generate([auth_headers, writes, Time.current.to_i, project_state])
+      Redmine::Configuration['avatar_server_url'], *paths,
+      :stdin_data => JSON.generate([auth_headers, writes, Time.current.to_i, project_state, run_deletion])
     )
     assert status.success?, error.lines.last
     JSON.parse(output)

@@ -359,7 +359,7 @@ class PythonCore:
                         route = (relation or resource or time_entry or time_issue or membership or group
                                  or group_users or project or action)
                         if project or action:
-                            writer = partial(change_project, host=self.host)
+                            writer = partial(change_project, host=self.host, peer=scope.get("client"))
                         elif group or group_users:
                             writer = partial(change_group, host=self.host)
                         elif membership:

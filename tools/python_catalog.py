@@ -13,6 +13,7 @@ from functools import partial
 from pathlib import Path
 from threading import Lock
 
+from python_core_project_content import DIRECT, INDIRECT
 from python_project_route import _sqlite_file
 from python_tracker_xml_route import _escape_attribute, _escape_text, _text
 from python_trackers_route import _core_fields, _id
@@ -385,11 +386,19 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "projects", "status"),
         (sqlite3.SQLITE_INSERT, "python_project_deletions", None),
     })
-    DELETE_PROJECT = frozenset(_TREE | _PROJECT_REMOVE | {
-        (sqlite3.SQLITE_DELETE, table, None) for table in ("members", "member_roles", "projects", "wikis")
+    DELETE_PROJECT = frozenset(_TREE | {
+        (sqlite3.SQLITE_DELETE, table, None) for table in ("projects", *DIRECT, *INDIRECT)
     } | {
+        (sqlite3.SQLITE_UPDATE, "issues", "fixed_version_id"),
+        (sqlite3.SQLITE_UPDATE, "issues", "lock_version"),
+        (sqlite3.SQLITE_UPDATE, "projects", "default_version_id"),
+        (sqlite3.SQLITE_INSERT, "python_project_notifications", None),
         (sqlite3.SQLITE_UPDATE, "python_project_deletions", "completed_on"),
         (sqlite3.SQLITE_UPDATE, "python_project_deletions", "outcome"),
+    })
+    DELIVER_PROJECT = frozenset({
+        (sqlite3.SQLITE_UPDATE, "python_project_notifications", "state"),
+        (sqlite3.SQLITE_UPDATE, "python_project_notifications", "sent_on"),
     })
     CREATE_MEMBERSHIP = frozenset(_ADD_GRANTS)
     UPDATE_MEMBERSHIP = frozenset(_ADD_GRANTS | _REMOVE_GRANTS)
