@@ -92,7 +92,7 @@ def _comments(db: sqlite3.Connection, identifier: int, resolve: ResolveNames) ->
         comment = {"id": _id(row["id"])}
         if row["author_id"] in authors:
             comment["author"] = authors[row["author_id"]]
-        comment["content"] = _text(row["content"])
+        comment["content"] = _news_text(row["content"], MAX_DESCRIPTION_BYTES)
         comments.append(comment)
     return comments
 

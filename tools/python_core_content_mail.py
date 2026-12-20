@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Queue and deliver standalone news, document and document attachment notifications."""
+"""Queue and deliver standalone news, comment, document and attachment notifications."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import argparse
 import re
 import sqlite3
 from contextlib import closing
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal, ROUND_HALF_UP
 from email.message import EmailMessage
 from email.utils import make_msgid
@@ -38,6 +38,12 @@ def initialize(path):
                 message_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
                 created_on TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, sent_on TEXT)
         """)
+        # Upgrade earlier queues in place without losing existing claims or pending mail.
+        columns = {row[1] for row in db.execute("PRAGMA table_info(python_content_notifications)")}
+        if "comment_id" not in columns:
+            db.execute("ALTER TABLE python_content_notifications ADD COLUMN comment_id INTEGER")
+        if "comment_stamp" not in columns:
+            db.execute("ALTER TABLE python_content_notifications ADD COLUMN comment_stamp TEXT")
         db.execute("""
             CREATE INDEX IF NOT EXISTS python_content_notifications_pending ON python_content_notifications(id)
             WHERE state='pending'
@@ -53,17 +59,34 @@ def _news_domain(db):
     return domain
 
 
+def _thread_id(model, rid, stamp, uid, domain):
+    created = datetime.fromisoformat(stamp)
+    if created.tzinfo is not None:
+        created = created.astimezone(UTC)
+    return f"<redmine.{model}-{rid}.{created:%Y%m%d%H%M%S}.{uid}@{domain}>"
+
+
+def enqueue_comment(db, project, author, rid, news_stamp, cid, comment_stamp):
+    domain = _news_domain(db)
+    rows = []
+    for uid, aid, address in recipients(db, project, author, "news", watched_news=rid):
+        message_id = _thread_id("comment", cid, comment_stamp, uid, domain)
+        rows.append((project["id"], author, rid, news_stamp, uid, aid, address, message_id, cid, comment_stamp))
+    db.executemany("""
+        INSERT INTO python_content_notifications
+            (project_id,author_id,kind,record_id,record_stamp,user_id,address_id,address,message_id,comment_id,comment_stamp)
+        VALUES(?,?,'news',?,?,?,?,?,?,?,?)
+    """, rows)
+
+
 def enqueue(db, project, author, kind, rid, uploads=None):
     module = "news" if kind == "news" else "documents"
     stamp = db.execute(f"SELECT created_on FROM {module} WHERE id=?", (rid,)).fetchone()[0]
     snapshot = attachment_snapshot(db, uploads) if kind == "attachments" else None
-    if kind == "news":
-        domain = _news_domain(db)
-        time = datetime.fromisoformat(stamp).strftime("%Y%m%d%H%M%S")
+    domain = _news_domain(db) if kind == "news" else None
     rows = []
     for uid, aid, address in recipients(db, project, author, module):
-        # Redmine threads news by creation time and recipient, including secondary addresses.
-        message_id = (f"<redmine.news-{rid}.{time}.{uid}@{domain}>" if kind == "news"
+        message_id = (_thread_id("news", rid, stamp, uid, domain) if kind == "news"
                       else make_msgid(domain="redmine.local"))
         rows.append((project["id"], author, kind, rid, stamp, snapshot, uid, aid, address, message_id))
     db.executemany("""
@@ -111,9 +134,31 @@ def _news_body(db, record, url, origin, translate):
     return text, html
 
 
+def _comment_message(db, row, settings, project, login, record, url, translate):
+    comment = db.execute("""
+        SELECT content FROM comments WHERE id=? AND commented_type='News' AND commented_id=?
+            AND author_id=? AND created_on=?
+    """, (row["comment_id"], record["id"], row["author_id"], row["comment_stamp"])).fetchone()
+    if not comment:
+        return None
+    author = assignees(db, {row["author_id"]})[row["author_id"]]["name"]
+    wrote = translate("text_user_wrote").replace("%{value}", author)
+    subject = f"Re: [{project['name']}] {translate('label_news')}: {record['title']}"
+    text = f"{record['title']}\n{url}\n\n{wrote}\n\n{comment['content']}"
+    html = (f'<h1><a href="{escape(url)}">{escape(record["title"])}</a></h1>'
+            f'<p>{escape(wrote)}</p><p>{escape(comment["content"])}</p>')
+    message = render(row, settings, project, login, url, subject, text, html)
+    domain = row["message_id"].rsplit("@", 1)[1].rstrip(">")
+    message["References"] = _thread_id("news", record["id"], record["created_on"], row["user_id"], domain)
+    return message
+
+
 def _message(db, row):
     news = row["kind"] == "news"
+    reply = news and "comment_id" in row.keys() and row["comment_id"] is not None
     module, event = ("news", "news_added") if news else ("documents", "document_added")
+    if reply:
+        event = "news_comment_added"
     target = eligible_project(db, row, module, event)
     if not target:
         return None
@@ -121,13 +166,15 @@ def _message(db, row):
     rid = row["record_id"]
     record = db.execute(f"SELECT * FROM {module} WHERE id=? AND project_id=? AND created_on=?",
                         (rid, project["id"], row["record_stamp"])).fetchone()
-    if not record or news and record["author_id"] != row["author_id"]:
+    if not record or news and not reply and record["author_id"] != row["author_id"]:
         return None
     settings, origin = mail_settings(db)
     url = f"{origin}/{module}/{rid}"
     if row["kind"] == "attachments":
         return attachment_notice(db, row, settings, project, login, "Document", rid, record["title"], url)
     translate = translator(db, row["user_id"])
+    if reply:
+        return _comment_message(db, row, settings, project, login, record, url, translate)
     if news:
         title = translate("label_news")
         text, html = _news_body(db, record, url, origin, translate)

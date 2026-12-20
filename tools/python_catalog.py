@@ -391,6 +391,13 @@ class WriteOperation(Enum):
     DELIVER_CONTENT = frozenset((sqlite3.SQLITE_UPDATE, "python_content_notifications", column)
                                for column in ("state", "sent_on"))
     ADD_DOCUMENT_ATTACHMENTS = frozenset(_BIND_UPLOADS | _CONTENT_NOTICE)
+    CREATE_NEWS_COMMENT = frozenset(_CONTENT_NOTICE | {
+        (sqlite3.SQLITE_INSERT, "comments", None), (sqlite3.SQLITE_UPDATE, "news", "comments_count"),
+    })
+    DELETE_NEWS_COMMENT = frozenset({
+        (sqlite3.SQLITE_DELETE, "comments", None), (sqlite3.SQLITE_DELETE, "reactions", None),
+        (sqlite3.SQLITE_UPDATE, "news", "comments_count"),
+    })
     DELIVER_WEBHOOK = frozenset((sqlite3.SQLITE_UPDATE, "python_webhook_deliveries", column)
                                 for column in ("state", "finished_at"))
     CREATE_NEWS = frozenset(_BIND_UPLOADS | _CONTENT_NOTICE | _WEBHOOK | {
