@@ -28,7 +28,7 @@ def enqueue(db, job):
     """, [(job["id"], aid, address, make_msgid(domain="redmine.local")) for aid, address in addresses])
 
 
-def _message(db, row):
+def mail_settings(db):
     settings = dict(db.execute("""
         SELECT name,value FROM settings WHERE name IN ('app_title','host_name','protocol','mail_from',
             'plain_text_mail','emails_header','emails_footer','default_users_time_zone')
@@ -37,7 +37,27 @@ def _message(db, row):
     scheme = settings.get("protocol", "http")
     if not re.fullmatch(r"[A-Za-z0-9.-]+(?::[0-9]+)?", host) or scheme not in ("http", "https"):
         raise ValueError("Unsupported Redmine URL")
-    url = f"{scheme}://{host}/admin/projects"
+    return settings, f"{scheme}://{host}"
+
+
+def envelope(settings, row, url, stamp, subject, login):
+    message = EmailMessage()
+    message["From"] = settings.get("mail_from", "redmine@example.net")
+    message["To"] = Address(addr_spec=row["address"])
+    if len(message["From"].addresses) != 1 or message["From"].defects:
+        raise ValueError("Invalid notification sender")
+    message["Subject"] = subject
+    message["Message-ID"] = row["message_id"]
+    message["Date"] = stamp
+    message["Auto-Submitted"] = "auto-generated"
+    message["X-Redmine-Sender"] = login
+    message["X-Redmine-Url"] = url
+    return message
+
+
+def _message(db, row):
+    settings, origin = mail_settings(db)
+    url = origin + "/admin/projects"
     locale = anonymous_locale(caller_language(db, row["user_id"], language_settings(db)), b"")
 
     def translate(key):
@@ -55,17 +75,8 @@ def _message(db, row):
     intro = settings.get("emails_header") or ""
     footer = settings.get("emails_footer") or ""
     title = settings.get("app_title", "Redmine")
-    message = EmailMessage()
-    message["From"] = settings.get("mail_from", "redmine@example.net")
-    message["To"] = Address(addr_spec=row["address"])
-    if len(message["From"].addresses) != 1 or message["From"].defects:
-        raise ValueError("Invalid notification sender")
-    message["Subject"] = f"[{title}] {translate('mail_subject_security_notification')}"
-    message["Message-ID"] = row["message_id"]
-    message["Date"] = stamp
-    message["Auto-Submitted"] = "auto-generated"
-    message["X-Redmine-Sender"] = row["login"]
-    message["X-Redmine-Url"] = url
+    subject = f"[{title}] {translate('mail_subject_security_notification')}"
+    message = envelope(settings, row, url, stamp, subject, row["login"])
     lines = "\n".join(f"{field}: {value}" for field, value in details)
     message.set_content("\n\n".join(filter(None, (intro, notice, url, lines, "-- \n" + footer if footer else ""))))
     if settings.get("plain_text_mail") != "1":
@@ -111,9 +122,13 @@ def _finish(path, nid, state):
 
 
 def deliver_next(path, port):
+    return deliver_queued(path, port, _claim, _finish)
+
+
+def deliver_queued(path, port, claim_next, finish):
     """Release the database lock before SMTP. Never retry a possibly accepted message automatically."""
     while True:
-        claim = _claim(path)
+        claim = claim_next(path)
         if not claim:
             return False
         nid, message = claim
@@ -122,14 +137,14 @@ def deliver_next(path, port):
     try:
         relay = smtplib.SMTP("127.0.0.1", port, local_hostname="localhost", timeout=10)
     except OSError:
-        _finish(path, nid, "pending")
+        finish(path, nid, "pending")
         raise
     try:
         relay.send_message(message)
     except (smtplib.SMTPSenderRefused, smtplib.SMTPRecipientsRefused, smtplib.SMTPDataError):
-        _finish(path, nid, "pending")
+        finish(path, nid, "pending")
         raise
     finally:
         relay.close()
-    _finish(path, nid, "sent")
+    finish(path, nid, "sent")
     return True

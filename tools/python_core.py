@@ -21,7 +21,7 @@ from python_core_attachment_detail import ATTACHMENT_PATH, read_attachment
 from python_core_attachment_writes import UPLOAD_PATH, change_attachment, upload
 from python_core_categories import change_category
 from python_core_custom_fields import FIELD_PATH, read_custom_fields
-from python_core_content_writes import change_content
+from python_core_content_writes import change_content, create_files
 from python_core_documents import DOCUMENT_PATH, read_documents
 from python_core_downloads import DOWNLOAD_PATH, Download, encoded_download_path, prepare_download
 from python_core_groups import GROUP_PATH, read_groups
@@ -86,7 +86,7 @@ class PythonCore:
                  version_write_mode: str = "off", relation_write_mode: str = "off",
                  time_entry_write_mode: str = "off", membership_write_mode: str = "off", group_write_mode: str = "off",
                  project_write_mode: str = "off", news_write_mode: str = "off", document_write_mode: str = "off",
-                 attachment_write_mode: str = "off", download_mode: str = "off"):
+                 attachment_write_mode: str = "off", download_mode: str = "off", file_write_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -103,7 +103,8 @@ class PythonCore:
                  wiki_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
                  catalog_mode, user_index_mode, custom_field_mode, profile_mode, watcher_mode, category_write_mode,
                  version_write_mode, relation_write_mode, time_entry_write_mode, membership_write_mode, group_write_mode,
-                 project_write_mode, news_write_mode, document_write_mode, attachment_write_mode, download_mode)
+                 project_write_mode, news_write_mode, document_write_mode, attachment_write_mode, download_mode,
+                 file_write_mode)
         if any(mode not in AUTH_MODES for mode in modes):
             raise ValueError("Invalid authentication mode")
         self.account_mode = account_mode
@@ -132,6 +133,7 @@ class PythonCore:
         self.news_mode = news_mode
         self.document_mode = document_mode
         self.file_mode = file_mode
+        self.file_write_mode = file_write_mode
         self.attachment_mode = attachment_mode
         self.search_mode = search_mode
         self.catalog_mode = catalog_mode
@@ -245,8 +247,8 @@ class PythonCore:
             write_mode = self.project_write_mode
         elif linked and reader is read_news:
             write_mode = self.news_write_mode
-        elif linked and reader is read_documents and linked["index"] != "files":
-            write_mode = self.document_write_mode
+        elif linked and reader is read_documents:
+            write_mode = self.file_write_mode if linked["index"] == "files" else self.document_write_mode
         elif binary or linked and reader is self.attachment_reader:
             write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
@@ -403,6 +405,8 @@ class PythonCore:
                                 return
                         elif linked and reader is self.attachment_reader:
                             writer = partial(change_attachment, files=storage)
+                        elif linked and reader is read_documents and linked["index"] == "files":
+                            writer = partial(create_files, files=self.files)
                         elif linked:
                             writer = partial(change_content, files=storage, news=reader is read_news, host=self.host,
                                              thumbnails=self.thumbnails)
@@ -571,6 +575,7 @@ def create_app() -> PythonCore:
         news_mode=os.environ.get("REDMINE_PYTHON_CORE_NEWS_MODE", "off"),
         document_mode=os.environ.get("REDMINE_PYTHON_CORE_DOCUMENT_MODE", "off"),
         file_mode=os.environ.get("REDMINE_PYTHON_CORE_FILE_MODE", "off"),
+        file_write_mode=os.environ.get("REDMINE_PYTHON_CORE_FILE_WRITE_MODE", "off"),
         attachment_write_mode=os.environ.get("REDMINE_PYTHON_CORE_ATTACHMENT_WRITE_MODE", "off"),
         download_mode=os.environ.get("REDMINE_PYTHON_CORE_DOWNLOAD_MODE", "off"),
         attachment_mode=os.environ.get("REDMINE_PYTHON_CORE_ATTACHMENT_MODE", "off"),

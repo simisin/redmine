@@ -21,6 +21,7 @@ from xml.etree import ElementTree
 import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import python_core_file_mail as file_mail
 import python_core_project_jobs as project_jobs
 import python_core_storage as storage
 from python_core_projects import ProjectUnavailable
@@ -1731,6 +1732,155 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             item = result.json()["upload"]
             self.assertEqual(f"{item['id']}.{hashlib.sha256(content).hexdigest()}", item["token"])
             return item
+
+    def _file_credentials(self):
+        oauth, key = self._content_credentials()
+        root = self._file_storage()
+        self.db.executescript("""
+            UPDATE roles SET permissions='---\n- :manage_files\n- :view_files\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='manage_files view_files view_project';
+            ALTER TABLE members ADD COLUMN mail_notification INTEGER DEFAULT 0;
+            ALTER TABLE users ADD COLUMN mail_notification TEXT DEFAULT 'none';
+            ALTER TABLE email_addresses ADD COLUMN id INTEGER;
+            ALTER TABLE email_addresses ADD COLUMN notify INTEGER DEFAULT 0;
+            UPDATE email_addresses SET id=rowid;
+        """)
+        return oauth, key, root
+
+    async def test_file_write_modes_permissions_and_project_version_ownership(self):
+        oauth, key, root = self._file_credentials()
+        path = "/projects/cookbook/files.json"
+        async with self._account_client(files=root, attachment_write_mode="oauth", file_mode="oauth+api-key") as client:
+            item = await self._binary(client, oauth, b"contents")
+            payload = {"file": {"token": item["token"]}}
+            self.assertEqual(405, (await client.post(path, headers=key, json=payload)).status_code)
+        async with self._account_client(files=root, file_write_mode="oauth", file_mode="oauth",
+                                        download_mode="oauth") as client:
+            self.assertEqual(401, (await client.post(path, json=payload)).status_code)
+            self.assertEqual(403, (await client.post(path, headers=key, json=payload)).status_code)
+            for pid in (2, 3, 4, 5):
+                result = await client.post(f"/projects/{pid}/files.json", headers=oauth, json=payload)
+                self.assertEqual(403, result.status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_files view_project';")
+            self.assertEqual(403, (await client.post(path, headers=oauth, json=payload)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='manage_files view_files view_project';")
+            for version in (10, 999, True, [], "17x"):
+                response = await client.post(path, headers=oauth, json=dict(payload, version_id=version))
+                self.assertEqual(400, response.status_code)
+            self.assertEqual(400, (await client.post(path + "?version_id=17", headers=oauth,
+                                                     json=dict(payload, version_id=17))).status_code)
+            data = f"<file><token>{item['token']}</token><version_id>17</version_id><filename>v17.txt</filename></file>"
+            result = await client.post("/projects/1/files.xml", headers={**oauth, "Content-Type": "application/xml"},
+                                       content=data)
+            self.assertEqual((204, b""), (result.status_code, result.content))
+            self.assertEqual(404, (await client.post(path, headers=oauth, json=payload)).status_code)
+            response = await client.get(path, headers=oauth)
+            entry = next(f for f in response.json()["files"] if f["id"] == item["id"])
+            self.assertEqual({"id": 17, "name": "Stable"}, entry["version"])
+            self.assertEqual(b"contents", (await client.get(entry["content_url"], headers=oauth)).content)
+            self.assertEqual(0, self.db.execute("SELECT count(*) FROM python_file_notifications").fetchone()[0])
+
+    async def test_file_write_batch_verification_and_rollback(self):
+        _, key, root = self._file_credentials()
+        path = "/projects/1/files.json"
+        async with self._account_client(files=root, file_write_mode="oauth+api-key",
+                                        attachment_write_mode="oauth+api-key") as client:
+            first = await self._binary(client, key, b"a")
+            second = await self._binary(client, key, b"b")
+            one, two = {"token": first["token"]}, {"token": second["token"]}
+            malformed = await client.post(path, headers={**key, "Content-Type": "application/json"},
+                                          content=b'{"file":{"filename":"missing.txt",}}')
+            self.assertEqual(400, malformed.status_code)
+            for data in ({"file": {}}, {"attachments": []}, {"attachments": {"0": {}}}, {"file": {"token": "21.bb"}}):
+                self.assertEqual(404, (await client.post(path, headers=key, json=data)).status_code)
+            for data in ({"file": one, "attachments": [two]}, {"attachments": [one, one]},
+                         {"attachments": [one, {"token": "21.bb"}]}):
+                self.assertEqual(400, (await client.post(path, headers=key, json=data)).status_code)
+            batch = {"attachments": [one, two]}
+            disk = self._disk_file(root, second["id"])
+            disk.write_bytes(b"X")
+            self.assertEqual(503, (await client.post(path, headers=key, json=batch)).status_code)
+            disk.write_bytes(b"b")
+            self.db.executescript("""
+                UPDATE users SET mail_notification='all' WHERE id=21;
+                INSERT INTO user_preferences(user_id,others) VALUES(21,'---\n:no_self_notified: false\n');
+                INSERT INTO settings VALUES('notified_events','---\n- file_added\n');
+                CREATE TRIGGER unavailable BEFORE INSERT ON python_file_notifications
+                    BEGIN SELECT RAISE(ABORT,'queue offline'); END;
+            """)
+            self.assertEqual(503, (await client.post(path, headers=key, json=batch)).status_code)
+            self.assertEqual(0, self.db.execute(
+                "SELECT count(*) FROM attachments WHERE id>? AND container_id IS NOT NULL", (21,)).fetchone()[0])
+            self.db.executescript("DROP TRIGGER unavailable;")
+            form = {"attachments[1][token]": first["token"], "attachments[0][token]": second["token"],
+                    "attachments[0][filename]": "b.txt", "version_id": ""}
+            self.assertEqual(204, (await client.post(path, headers=key, data=form)).status_code)
+            self.assertEqual([("Project", 1), ("Project", 1)], self.db.execute(
+                "SELECT container_type,container_id FROM attachments WHERE id>21").fetchall())
+            _, notice = file_mail._claim(self.path)
+            self.assertEqual("[Cookbook] New file: b.txt and 1 file", notice["Subject"])
+
+    async def test_file_notification_skips_changed_addresses_names_and_events(self):
+        oauth, _, root = self._file_credentials()
+        self.db.executescript("""
+            UPDATE users SET mail_notification='all' WHERE id=21;
+            INSERT INTO settings VALUES('notified_events','---\n- file_added\n'),('default_users_no_self_notified','0');
+        """)
+        async with self._account_client(files=root, file_write_mode="oauth", attachment_write_mode="oauth") as client:
+            for change in ("UPDATE email_addresses SET address='changed@example.test' WHERE is_default=1",
+                           "UPDATE attachments SET filename='different.txt' WHERE container_type='Project'",
+                           "DELETE FROM settings WHERE name='notified_events'"):
+                item = await self._binary(client, oauth, b"content")
+                result = await client.post("/projects/1/files.json", headers=oauth, json={"file": {"token": item["token"]}})
+                self.assertEqual(204, result.status_code)
+                with self.db:
+                    self.db.execute(change)
+                self.assertIsNone(file_mail._claim(self.path)[1])
+        self.assertEqual(3, self.db.execute(
+            "SELECT count(*) FROM python_file_notifications WHERE state='skipped'").fetchone()[0])
+
+    async def test_file_notification_rechecks_preferences_and_files(self):
+        oauth, key, root = self._file_credentials()
+        self.db.executescript("""
+            UPDATE users SET mail_notification='all' WHERE id=21;
+            INSERT INTO user_preferences(user_id,others) VALUES(21,'---\n:no_self_notified: ''1''\n');
+            INSERT INTO members VALUES(10,23,1,1);
+            INSERT INTO member_roles VALUES(10,9,12,NULL);
+            UPDATE users SET admin=0,language='ja' WHERE id=23;
+            INSERT INTO email_addresses VALUES(23,1,'receiver@example.test',10,0),(23,0,'alt@example.test',11,1);
+            INSERT INTO settings VALUES('notified_events','---\n- file_added\n'),('protocol','https'),
+                ('host_name','redmine.example');
+        """)
+        async with self._account_client(files=root, file_write_mode="oauth+api-key", attachment_write_mode="oauth") as client:
+            for i in range(3):
+                item = await self._binary(client, oauth, b"shared", "A&B.txt")
+                result = await client.post("/projects/1/files.xml?version_id=17", headers=key,
+                                           data={"file[token]": item["token"]})
+                self.assertEqual(204, result.status_code)
+        sql = "SELECT state FROM python_file_notifications ORDER BY id"
+        self.assertEqual([("pending",)] * 6, self.db.execute(sql).fetchall())
+        self.db.executescript("UPDATE email_addresses SET notify=0 WHERE id=11;")
+        with patch("python_core_project_mail.smtplib.SMTP") as smtp:
+            smtp.side_effect = ConnectionRefusedError
+            with self.assertRaises(ConnectionRefusedError):
+                file_mail.deliver_next(self.path, 2525)
+            self.assertEqual(("pending",), self.db.execute(sql).fetchone())
+            smtp.side_effect = None
+            self.assertTrue(file_mail.deliver_next(self.path, 2525))
+            message = smtp.return_value.send_message.call_args.args[0]
+            self.assertEqual("receiver@example.test", message["To"])
+            self.assertEqual("[Cookbook] 新しいファイル: A&B.txt", message["Subject"])
+            self.assertIn("バージョン: Stable\n- A&B.txt\n\nhttps://redmine.example/projects/cookbook/files",
+                          message.get_body(("plain",)).get_content())
+            self.assertIn("A&amp;B.txt", message.get_body(("html",)).get_content())
+            with self.db:
+                self.db.execute("DELETE FROM attachments WHERE id=?", (item["id"] - 1,))
+            self.assertIsNone(file_mail._claim(self.path)[1])
+            self.assertIsNone(file_mail._claim(self.path)[1])
+            self.db.executescript("UPDATE roles SET permissions='--- []' WHERE id=9;")
+            self.assertFalse(file_mail.deliver_next(self.path, 2525))
+            smtp.return_value.send_message.assert_called_once()
+        self.assertEqual([("sent",)] + [("skipped",)] * 5, self.db.execute(sql).fetchall())
 
     async def test_attachment_download_modes_and_storage(self):
         oauth, key = self._content_credentials()

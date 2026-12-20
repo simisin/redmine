@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Authenticated news and document changes on plugin-free SQLite copies."""
+"""Authenticated news, document and project file changes on plugin-free SQLite copies."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from python_core_attachments import extension_allowed, sanitize_filename
 from python_core_auth import authenticated_snapshot
 from python_core_custom_fields import _list_values
 from python_core_documents import document_detail
+from python_core_file_mail import enqueue
 from python_core_project_tree import permitted
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, permissions_for, project_roles, project_row,
@@ -19,7 +20,7 @@ from python_core_projects import (
 )
 from python_core_storage import FileChanges
 from python_core_time_policy import local_day
-from python_core_write_fields import decode_record, delete_fields, prepare_fields, save_fields
+from python_core_write_fields import decode_files, decode_record, delete_fields, prepare_fields, save_fields
 from python_core_writes import MAX_BODY, FieldError, WriteResponse, identifier, validation_errors
 from python_documents_route import MAX_DESCRIPTION_BYTES as DOCUMENT_LIMIT
 from python_news_detail_xml_route import _text
@@ -146,7 +147,7 @@ def _upload(db, uid, item, settings):
     return row["id"], filename, media, description
 
 
-def _uploads(db, uid, raw, settings, errors):
+def _uploads(db, uid, raw, settings, errors, *, file_request=False):
     if isinstance(raw, dict):
         if not all(re.fullmatch("[0-9]{1,19}", key) for key in raw):
             raise InvalidProjectQuery
@@ -155,6 +156,9 @@ def _uploads(db, uid, raw, settings, errors):
         raise InvalidProjectQuery
     files = {}
     for item in raw:
+        # FilesController ignores blank file controls before checking for any saved files.
+        if file_request and isinstance(item, dict) and item.get("token") in (None, ""):
+            continue
         result = _upload(db, uid, item, settings)
         if result:
             files[result[0]] = result[1:]
@@ -162,6 +166,24 @@ def _uploads(db, uid, raw, settings, errors):
         errors.append(FieldError("base", "warning_attachments_not_saved",
                                  substitutions=(("count", str(len(raw) - len(files))),)))
     return files
+
+
+def _bind(db, uid, model, rid, uploads):
+    for aid, metadata in uploads.items():
+        changed = db.execute("""
+            UPDATE attachments SET container_type=?,container_id=?,filename=?,content_type=?,description=?
+            WHERE id=? AND author_id=? AND container_type IS NULL AND container_id IS NULL
+        """, (model, rid, *metadata, aid, uid))
+        if changed.rowcount != 1:
+            raise ValueError("Staged attachment changed")
+
+
+def _content_settings(db):
+    return dict(db.execute("""
+        SELECT name,value FROM settings WHERE name IN
+            ('notified_events','webhooks_enabled','attachment_max_size',
+             'attachment_extensions_allowed','attachment_extensions_denied')
+    """))
 
 
 def _delete(db, news, model, rid, storage):
@@ -197,6 +219,29 @@ def _save(db, news, rid, pid, uid, values, now):
     """, (*values, pid, stamp)).lastrowid
 
 
+def create_files(path, route, method, credential, query, headers, body, language, *, files):
+    params = query_parameters(query, {"version_id"})
+    with authenticated_snapshot(path, credential, operation=WriteOperation.CREATE_FILES) as (db, caller):
+        project, _ = _authorize(db, caller, route["key"], "files", "manage_files")
+        pid, uid = project["id"], caller.user["id"]
+        version, raw = decode_files(headers, body, params)
+        if version and not db.execute("SELECT 1 FROM versions WHERE id=? AND project_id=?", (version, pid)).fetchone():
+            raise InvalidProjectQuery
+        settings = _content_settings(db)
+        errors = []
+        uploads = _uploads(db, uid, raw, settings, errors, file_request=True)
+        # FilesController falls through to a missing API template when no file was saved.
+        if not uploads:
+            raise ProjectNotFound
+        if errors:
+            raise InvalidProjectQuery
+        FileChanges(path, files).inventory(db, uploads)
+        _bind(db, uid, "Version" if version else "Project", version or pid, uploads)
+        if "file_added" in _list_values(settings.get("notified_events")):
+            enqueue(db, project, version, uid, uploads)
+        return WriteResponse(204)
+
+
 def change_content(path: Path, route: re.Match, method: str, credential: tuple[bytes, bytes],
                    query: bytes, headers: list, body: bytes, language: bytes, *,
                    news: bool, host: bytes, thumbnails: str, files: Path | None = None) -> WriteResponse:
@@ -222,11 +267,7 @@ def change_content(path: Path, route: re.Match, method: str, credential: tuple[b
             raise InvalidProjectQuery
         project, roles = _authorize(db, caller, key, module, permission)
         pid = project["id"]
-        settings = dict(db.execute("""
-            SELECT name,value FROM settings WHERE name IN
-                ('notified_events','webhooks_enabled','attachment_max_size',
-                 'attachment_extensions_allowed','attachment_extensions_denied')
-        """))
+        settings = _content_settings(db)
         if news and settings.get("webhooks_enabled") == "1":
             raise ValueError("News webhooks require Rails")
         if action == "delete":
@@ -245,13 +286,7 @@ def change_content(path: Path, route: re.Match, method: str, credential: tuple[b
         rid = _save(db, news, rid, pid, uid, values, now)
         if not news:
             save_fields(db, model, rid, fields)
-        for aid, metadata in uploads.items():
-            changed = db.execute("""
-                UPDATE attachments SET container_type=?,container_id=?,filename=?,content_type=?,description=?
-                WHERE id=? AND author_id=? AND container_type IS NULL AND container_id IS NULL
-            """, (model, rid, *metadata, aid, uid))
-            if changed.rowcount != 1:
-                raise ValueError("Staged attachment changed")
+        _bind(db, uid, model, rid, uploads)
         if not news and action == "create":
             origin = "https://" + host.decode("ascii")
             result = document_detail(db, _identity(project), rid, route["format"], "include" in params,

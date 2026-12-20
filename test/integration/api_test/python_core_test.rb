@@ -29,7 +29,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
   end
 
   def queue_adapter_for_test
-    ActiveJob::QueueAdapters::TestAdapter.new if name.start_with?('test_project_writes_', 'test_project_deletion_')
+    ActiveJob::QueueAdapters::TestAdapter.new if name.start_with?('test_project_writes_', 'test_project_deletion_', 'test_file_writes_')
   end
 
   PROJECT_STATE = [
@@ -57,6 +57,35 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     "SELECT reactable_type,reactable_id,user_id FROM reactions ORDER BY 1,2,3",
     'SELECT id,container_type,container_id,filename,content_type,description FROM attachments ORDER BY id'
   ].freeze
+
+  test 'file writes match Rails project and version metadata and notifications' do
+    https!
+    set_tmp_attachments_directory
+    user = User.generate!(:language => 'en', :mail_notification => 'all')
+    user.pref.update!(:no_self_notified => '1')
+    reader = User.generate!(:language => 'en', :mail_notification => 'all')
+    role = Role.generate!(:permissions => [:view_files, :manage_files])
+    project = Project.generate!(:enabled_module_names => %w[files])
+    User.add_to_project(user, project, role)
+    User.add_to_project(reader, project, role)
+    version = Version.generate!(:project => project)
+    token = Token.create!(:user => user, :action => 'api')
+    Rails.logger.silence do
+      with_settings(:notified_events => ['file_added'], :plain_text_mail => '0', :protocol => 'https',
+                    :host_name => 'redmine.example') do
+        assert_file_writes({'X-Redmine-API-Key' => token.value}, user, reader, project, version)
+      end
+    end
+  ensure
+    https!(false)
+    Attachment.where(:author => user).destroy_all if user
+    set_fixtures_attachments_directory
+    token&.destroy!
+    project&.reload&.destroy!
+    role&.destroy!
+    reader&.destroy!
+    user&.destroy!
+  end
 
   test 'attachment downloads match Rails bytes headers and download counters' do
     https!
@@ -3234,6 +3263,47 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  def assert_file_writes(headers, user, reader, project, version)
+    connection = ActiveRecord::Base.connection
+    first = connection.select_value("SELECT seq FROM sqlite_sequence WHERE name='attachments'").to_i + 1
+    sql = 'SELECT id,container_type,container_id,filename,description,content_type,digest,downloads ' \
+          "FROM attachments WHERE author_id=#{user.id} ORDER BY id"
+    content = "File for #{user.id}"
+    digest = Digest::SHA256.hexdigest(content)
+    one, two, three = (first..(first + 2)).map {|id| {:token => "#{id}.#{digest}"}}
+    path = "/projects/#{project.identifier}/files.json"
+    steps = [
+      ['/uploads.json?filename=first.txt', content, 201],
+      ['/uploads.xml?filename=second.txt', content, 201],
+      ['/uploads.json?filename=third.txt', content, 201],
+      [path, {:file => {:filename => 'missing.txt'}}, 404],
+      [path, {:file => one.merge(:filename => 'renamed.txt', :description => '  Text  ', :content_type => 'text/plain')}, 204],
+      [path, {:file => one}, 404],
+      ["/projects/#{project.id}/files.xml", {:version_id => version.id, :attachments => [two, three]}, 204]
+    ]
+    writes = steps.map {|_, params, _| ['POST', params]}
+    results = native_responses(steps.map(&:first), :auth_headers => headers, :writes => writes, :stored_state => [sql])
+    steps.zip(results).each do |(target, params, status), result|
+      binary = params.is_a?(String)
+      media = binary ? 'application/octet-stream' : 'application/json'
+      before = ActionMailer::Base.deliveries.length
+      perform_enqueued_jobs do
+        post target, :params => binary ? params : JSON.generate(params), :headers => headers.merge('CONTENT_TYPE' => media)
+      end
+      assert_equal status, response.status, target
+      assert_equal status, result['status'], target
+      assert_equal connection.select_rows(sql), result['stored_state'].first, target
+      next unless status == 204
+
+      assert_equal before + 1, ActionMailer::Base.deliveries.length
+      mail = ActionMailer::Base.deliveries.last
+      assert_equal [reader.mail], mail.to
+      assert_equal mail.to, [result.fetch('recipient')]
+      assert_equal mail.subject, result.fetch('subject')
+      assert_equal mail.text_part.decoded.lines.map(&:strip).reject(&:empty?), result.fetch('notice')
+    end
+  end
+
   def assert_download_parity(headers, attachment)
     path = "/attachments/download/#{attachment.id}"
     named = "#{path}/#{ERB::Util.url_encode(attachment.filename)}"
@@ -3445,6 +3515,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       import python_core_attachment_writes
       import python_core_storage
       import python_core_content_writes
+      import python_core_file_mail
       import python_core_project_writes
       import python_core_project_jobs
       import python_core_project_mail
@@ -3503,6 +3574,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            version_mode=mode, version_write_mode=mode, project_write_mode=mode,
                            news_write_mode=mode, document_write_mode=mode,
                            wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
+                           file_write_mode=mode,
                            search_mode=mode, catalog_mode=mode, user_index_mode=mode, custom_field_mode=mode)
           output = []
           headers = [(b"host", b"www.example.com")]
@@ -3542,6 +3614,12 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   result["disk_digests"] = sorted(hashlib.sha256(p.read_bytes()).hexdigest()
                                                   for p in files.rglob("*")
                                                   if p.is_file() and p.name != python_core_storage.MARKER)
+              if binary and "/files." in path and start["status"] == 204:
+                  _, email = python_core_file_mail._claim(database)
+                  notice = email.get_body(("plain",)).get_content().splitlines()
+                  result.update(recipient=str(email["To"]), subject=str(email["Subject"]),
+                                notice=[line.strip() for line in notice if line.strip()])
+                  assert python_core_file_mail._claim(database) is None
               if run_deletion and start["status"] == 204:
                   assert python_core_project_jobs.run_next(database)
                   _, email = python_core_project_mail._claim(database)
