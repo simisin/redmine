@@ -40,13 +40,18 @@ def mail_settings(db):
     return settings, f"{scheme}://{host}"
 
 
-def envelope(settings, row, url, stamp, subject, login):
-    message = EmailMessage()
+def set_sender(message, settings):
     message["From"] = settings.get("mail_from", "redmine@example.net")
-    message["To"] = Address(addr_spec=row["address"])
     if len(message["From"].addresses) != 1 or message["From"].defects:
         raise ValueError("Invalid notification sender")
-    message["Subject"] = subject
+    return message["From"].addresses[0]
+
+
+def envelope(settings, row, url, stamp, subject, login):
+    message = EmailMessage()
+    set_sender(message, settings)
+    message["To"] = Address(addr_spec=row["address"])
+    message["Subject"] = " ".join(subject.splitlines())
     message["Message-ID"] = row["message_id"]
     message["Date"] = stamp
     message["Auto-Submitted"] = "auto-generated"

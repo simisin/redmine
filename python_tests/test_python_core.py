@@ -21,6 +21,7 @@ from xml.etree import ElementTree
 import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import python_core_content_mail as content_mail
 import python_core_file_mail as file_mail
 import python_core_project_jobs as project_jobs
 import python_core_storage as storage
@@ -1746,6 +1747,167 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             UPDATE email_addresses SET id=rowid;
         """)
         return oauth, key, root
+
+    def _notice_credentials(self):
+        oauth, key, root = self._file_credentials()
+        self.db.executescript("""
+            UPDATE roles SET permissions='---\n- :manage_news\n- :add_documents\n- :edit_documents\n- :view_news\n- :view_documents\n' WHERE id=9;
+            UPDATE roles SET permissions='---\n- :view_news\n' WHERE id=8;
+            UPDATE oauth_access_tokens SET scopes='manage_news add_documents edit_documents';
+            UPDATE users SET mail_notification='only_my_events',admin=0 WHERE id IN (21,23);
+            INSERT INTO email_addresses VALUES(23,1,'reader@example.test',10,0);
+            INSERT INTO settings VALUES('notified_events','---\n- news_added\n- document_added\n'),
+                ('host_name','redmine.example'),('protocol','https');
+            INSERT INTO groups_users VALUES(22,23);
+            INSERT INTO watchers(watchable_type,watchable_id,user_id)
+                SELECT 'EnabledModule',id,22 FROM enabled_modules WHERE project_id=1 AND name='news';
+        """)
+        content_mail.initialize(self.path)
+        return oauth, key, root
+
+    async def test_content_notice_missing_queue_and_uncertain_smtp(self):
+        oauth, _, root = self._notice_credentials()
+        self.db.executescript("DROP TABLE python_content_notifications;")
+        async with self._account_client(files=root, news_write_mode="oauth", attachment_write_mode="oauth") as client:
+            item = await self._binary(client, oauth, b"x" * 1536, "A&B.txt")
+            payload = {"news": {"title": "One\r\nTwo", "description": "Update", "uploads": [{"token": item["token"]}]}}
+            path = "/projects/1/news.json"
+            self.assertEqual(503, (await client.post(path, headers=oauth, json=payload)).status_code)
+            self.assertEqual((7,), self.db.execute("SELECT count(*) FROM news").fetchone())
+            self.assertEqual((0,), self.db.execute("SELECT count(*) FROM watchers WHERE watchable_type='News'").fetchone())
+            content_mail.initialize(self.path)
+            content_mail.initialize(self.path)
+            self.assertEqual(204, (await client.post(path, headers=oauth, json=payload)).status_code)
+        with patch("python_core_project_mail.smtplib.SMTP") as smtp:
+            relay = smtp.return_value
+            relay.send_message.side_effect = smtplib.SMTPServerDisconnected("No final response")
+            with self.assertRaises(smtplib.SMTPServerDisconnected):
+                content_mail.queue.deliver_next(self.path, 2525)
+            message = relay.send_message.call_args.args[0]
+            self.assertEqual("[Cookbook] News: One Two", message["Subject"])
+            self.assertIn("A&B.txt (1.5 KB)", message.get_body(("plain",)).get_content())
+            self.assertIn("A&amp;B.txt", message.get_body(("html",)).get_content())
+            self.assertFalse(content_mail.queue.deliver_next(self.path, 2525))
+            relay.send_message.assert_called_once()
+            self.assertEqual(("sending",), self.db.execute("SELECT state FROM python_content_notifications").fetchone())
+
+    async def test_content_notice_module_watches_members_and_visibility(self):
+        oauth, _, _ = self._notice_credentials()
+        attrs = {"news": {"title": "Status", "description": "Hello <reader>"}}
+        path = "/projects/1/news.json"
+        sql = "SELECT count(*) FROM python_content_notifications"
+        async with self._account_client(news_write_mode="oauth") as client:
+            self.assertEqual(204, (await client.post(path, headers=oauth, json=attrs)).status_code)
+            self.assertEqual((1,), self.db.execute(sql).fetchone())
+            self.db.executescript("UPDATE projects SET is_public=0 WHERE id=1;")
+            self.assertIsNone(content_mail.queue.claim(self.path)[1])
+            self.assertEqual(204, (await client.post(path, headers=oauth, json=attrs)).status_code)
+            self.assertEqual((1,), self.db.execute(sql).fetchone())
+            self.db.executescript("""
+                INSERT INTO members VALUES(11,23,1,0);
+                INSERT INTO member_roles VALUES(11,9,19,NULL);
+                INSERT INTO watchers(watchable_type,watchable_id,user_id)
+                    SELECT 'EnabledModule',id,23 FROM enabled_modules WHERE project_id=1 AND name='news';
+            """)
+            self.assertEqual(204, (await client.post(path, headers=oauth, json=attrs)).status_code)
+            self.assertEqual((2,), self.db.execute(sql).fetchone())
+            self.db.executescript("UPDATE users SET mail_notification='none' WHERE id=23;")
+            self.assertIsNone(content_mail.queue.claim(self.path)[1])
+            self.db.executescript("""
+                DELETE FROM watchers WHERE watchable_type='EnabledModule';
+                UPDATE users SET mail_notification='only_assigned',language='ja' WHERE id=23;
+            """)
+            self.assertEqual(204, (await client.post(path, headers=oauth, json=attrs)).status_code)
+            _, notice = content_mail.queue.claim(self.path)
+            self.assertEqual("reader@example.test", notice["To"])
+            self.assertEqual("[Cookbook] ニュース: Status", notice["Subject"])
+            self.assertEqual(str(notice["Message-ID"]), str(notice["References"]))
+            self.assertIn("Hello &lt;reader&gt;", notice.get_body(("html",)).get_content())
+            self.assertIsNone(content_mail.queue.claim(self.path))
+
+    async def test_content_notice_document_attachment_permissions_and_callbacks(self):
+        oauth, key, root = self._notice_credentials()
+        self.db.executescript("""
+            INSERT INTO members VALUES(11,23,1,1);
+            INSERT INTO member_roles VALUES(11,9,19,NULL);
+            UPDATE users SET language='ja' WHERE id=23;
+        """)
+        path = "/documents/1/add_attachment"
+        async with self._account_client(files=root, document_write_mode="oauth", attachment_write_mode="oauth") as client:
+            one = await self._binary(client, oauth, b"one")
+            two = await self._binary(client, oauth, b"two")
+            self.assertEqual(404, (await client.post(path, headers=oauth, json={})).status_code)
+            update = {"document": {"uploads": [{"token": one["token"]}]}}
+            self.assertEqual(204, (await client.put("/documents/1.json", headers=oauth, json=update)).status_code)
+            self.assertIsNone(content_mail.queue.claim(self.path))
+        async with self._account_client(files=root, document_attachment_mode="oauth") as client:
+            form = {"attachments[1][token]": two["token"], "attachments[1][filename]": "manual.txt"}
+            self.assertEqual(401, (await client.post(path, data=form)).status_code)
+            self.assertEqual(403, (await client.post(path, headers=key, data=form)).status_code)
+            self.assertEqual(405, (await client.get(path, headers=oauth)).status_code)
+            self.assertEqual(400, (await client.post(path, headers=oauth, data=dict(form, version_id=1))).status_code)
+            self.db.executescript("""
+                UPDATE roles SET permissions='---\n- :edit_documents\n- :view_documents\n' WHERE id=9;
+                UPDATE oauth_access_tokens SET scopes='add_documents';
+            """)
+            self.assertEqual(403, (await client.post(path, headers=oauth, data=form)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='edit_documents';")
+            result = await client.post(path, headers=oauth, data=form)
+            self.assertEqual((302, "https://redmine.example/documents/1"), (result.status_code, result.headers["location"]))
+            self.assertEqual(["no-store"], result.headers.get_list("cache-control"))
+            self.assertEqual(400, (await client.post(path, headers=oauth, data=form)).status_code)
+            _, notice = content_mail.queue.claim(self.path)
+            self.assertEqual("[Cookbook] 新しいファイル: manual.txt", notice["Subject"])
+            text = notice.get_body(("plain",)).get_content()
+            self.assertIn("文書: ", text)
+            self.assertIn("- manual.txt\n\nhttps://redmine.example/documents/1", text)
+            self.assertNotIn("report.txt", text)
+            self.db.executescript("""
+                UPDATE roles SET permissions='---\n- :add_documents\n- :view_documents\n' WHERE id=9;
+                UPDATE oauth_access_tokens SET scopes='add_documents';
+                DELETE FROM settings WHERE name='notified_events';
+            """)
+            async with self._account_client(files=root, attachment_write_mode="oauth") as uploader:
+                extra = await self._binary(uploader, oauth, b"extra")
+            data = {"attachments": [{"token": extra["token"]}]}
+            self.assertEqual(302, (await client.post(path, headers=oauth, json=data)).status_code)
+            self.assertIsNone(content_mail.queue.claim(self.path))
+
+    async def test_content_notice_transaction_and_recipient_revalidation(self):
+        _, key, root = self._notice_credentials()
+        path = "/projects/1/documents.json"
+        payload = {"document": {"title": "Guide", "category_id": 4}}
+        self.db.executescript("""
+            INSERT INTO members VALUES(11,23,1,0);
+            INSERT INTO member_roles VALUES(11,9,19,NULL);
+        """)
+        async with self._account_client(files=root, document_write_mode="oauth+api-key",
+                                        attachment_write_mode="oauth+api-key") as client:
+            self.assertEqual(201, (await client.post(path, headers=key, json=payload)).status_code)
+            self.assertIsNone(content_mail.queue.claim(self.path))
+            item = await self._binary(client, key, b"content")
+            payload["document"]["uploads"] = [{"token": item["token"]}]
+            self.db.executescript("""
+                UPDATE members SET mail_notification=1 WHERE id=11;
+                CREATE TRIGGER unavailable BEFORE INSERT ON python_content_notifications
+                    BEGIN SELECT RAISE(ABORT,'offline'); END;
+            """)
+            self.assertEqual(503, (await client.post(path, headers=key, json=payload)).status_code)
+            self.assertEqual((1,), self.db.execute("SELECT count(*) FROM documents WHERE title='Guide'").fetchone())
+            self.assertEqual((None,), self.db.execute(
+                "SELECT container_id FROM attachments WHERE id=?", (item["id"],)).fetchone())
+            self.db.executescript("DROP TRIGGER unavailable;")
+            created = await client.post(path, headers=key, json=payload)
+            self.assertEqual(201, created.status_code)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :add_documents\n' WHERE id=9;")
+            self.assertIsNone(content_mail.queue.claim(self.path)[1])
+            self.db.executescript("UPDATE roles SET permissions='---\n- :add_documents\n- :view_documents\n' WHERE id=9;")
+            payload["document"].pop("uploads")
+            doc = (await client.post(path, headers=key, json=payload)).json()["document"]["id"]
+            with self.db:
+                self.db.execute("DELETE FROM documents WHERE id=?", (doc,))
+            self.assertIsNone(content_mail.queue.claim(self.path)[1])
+            self.assertIsNone(content_mail.queue.claim(self.path))
 
     async def test_file_write_modes_permissions_and_project_version_ownership(self):
         oauth, key, root = self._file_credentials()
