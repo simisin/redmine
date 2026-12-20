@@ -339,11 +339,19 @@ Successful updates and actions return 204. Keep production traffic, watched modu
 
 #### Optional deletion queue
 
-On a disposable copy only, run `python3 tools/python_core_project_jobs.py init "$DATABASE"` with an absolute canonical SQLite path. This adds the local `python_project_deletions` table. Without setup, DELETE is unavailable. Keep this copy separate from Rails workers.
+On a disposable copy only, run `python3 tools/python_core_project_jobs.py init "$DATABASE"` with an absolute canonical SQLite path. Run it again when upgrading the original queue. It creates or upgrades `python_project_deletions` and adds `python_project_notifications`. Old pending jobs remain limited to empty project trees. Keep this copy separate from Rails workers and protect the database like the original Redmine data. The queues include project names, recipient addresses and the request peer IP when available.
 
 1. Send an empty DELETE to `/projects/{id-or-identifier}.json`. Administrators can schedule a tree. Members need `delete_project` on a leaf. A 204 means the tree is marked for deletion (status 10) and the job has been recorded.
-2. Run `python3 tools/python_core_project_jobs.py run-next "$DATABASE"` to process the oldest pending job. The worker rechecks the active account, permissions, tree identity and dependencies. It removes memberships, project settings, custom values and empty wikis, closes the gap in the tree and records the notification key. It does not send email.
-3. Inspect the job outcome and remaining tree. A failed check leaves the oldest job pending and blocks later jobs. Investigate the cause before retrying or restore the disposable copy. Keep external notifications and deletion of populated projects on Rails. The worker supports up to 256 projects per job and rejects unsupported dependencies such as issues, attachments, Git connections and wiki pages.
+2. Run `python3 tools/python_core_project_jobs.py run-next "$DATABASE"` to process the oldest pending job. The worker rechecks the active account, permissions, tree identity and a digest of the affected records. It deletes the verified rows, clears references to removed versions in surviving projects and issues, closes the tree gap and queues success notices in the same transaction.
+3. Check `completed_on` and `outcome` in `python_project_deletions` and inspect the remaining tree. A failed check or transaction leaves the oldest job pending and blocks later jobs. Investigate the cause or restore the disposable copy. Do not edit the stored digest to force a retry.
+
+The worker supports up to 256 projects and 32,768 related rows per job, subject to the SQLite limits above. It handles memberships, issues and journals, time entries, versions, custom values, queries, wiki history, news, documents, forums and local repository metadata. Check surviving shared-version references and unrelated projects when comparing with Rails. Keep attachment and blob cleanup, cross-project task trees, Git host records, sprint event history and operations requiring deletion webhooks on Rails. Unsupported dependencies return 503 before scheduling or block the worker if added later.
+
+#### Project deletion notifications
+
+Use a local test SMTP receiver that cannot forward mail. Run `python3 tools/python_core_project_jobs.py deliver-next "$DATABASE" --smtp-port 1025` with its port. The command processes one eligible address through `127.0.0.1`. It checks the active actor and the default or notification-enabled address again before sending. It uses the bundled locale labels, site mail settings and the direct peer address. The date uses ISO 8601. Keep production delivery, custom mail layouts and failure notifications on Rails.
+
+Inspect `state`, `message_id` and `sent_on` in `python_project_notifications`. An ineligible address becomes `skipped`. A connection failure or explicit rejection returns the message to `pending`. A relay acknowledgement sets `sent` and records its time. This confirms relay acceptance only. A disconnect during submission or an interrupted worker can leave `sending`. Check that message ID at the relay before considering a manual retry. The worker never retries an uncertain submission automatically.
 
 ### Authenticated project content
 
@@ -414,7 +422,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, extend project deletion to dependent records and notification delivery. Compare rollback, mail and webhook behavior with Rails before enabling these paths. Continue with news and document writes. Keep default traffic on Rails.
+Next, migrate news and document writes, including permission checks, comments and notification behavior. Continue file and attachment lifecycle work for project deletion. Compare callbacks, mail and webhook behavior with Rails before enabling these paths. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

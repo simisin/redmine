@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Inventory dependent rows before removing a project tree in a single SQLite transaction."""
+
+import hashlib
+import re
+
+DIRECT = (
+    "issues", "versions", "time_entries", "enumerations", "queries", "documents", "news", "issue_categories",
+    "boards", "repositories", "projects_webhooks", "issue_board_limits", "project_sprints",
+    "custom_fields_projects", "projects_trackers", "enabled_modules", "members", "wikis",
+)
+INDIRECT = (
+    "journal_details", "reactions", "comments", "watchers", "custom_values", "wiki_content_versions",
+    "wiki_contents", "wiki_pages", "wiki_redirects", "changes", "changeset_parents", "changesets_issues",
+    "changesets", "issue_relations", "issue_sprint_assignments", "queries_roles", "messages", "journals",
+    "member_roles",
+)
+LEGACY = {"custom_fields_projects", "projects_trackers", "enabled_modules", "members", "member_roles", "wikis"}
+PROTECTED = {"git_host_change_request_issue_link_commands", "git_host_change_request_issue_links", "git_host_connections"}
+MAX_RECORDS = 32768
+
+
+def _typed(prefix, owners):
+    return " OR ".join(f"({prefix}_type='{name}' AND {prefix}_id IN ({ids}))" for name, ids in owners.items())
+
+
+def _inventory(ids):
+    # Numbered parameters let nested selectors reuse exactly the same subtree.
+    projects = ",".join(f"?{n}" for n in range(1, len(ids) + 1))
+    owned = f"project_id IN ({projects})"
+    issues = f"SELECT id FROM issues WHERE {owned}"
+    versions = f"SELECT id FROM versions WHERE {owned}"
+    wikis = f"SELECT id FROM wikis WHERE {owned}"
+    pages = f"SELECT id FROM wiki_pages WHERE wiki_id IN ({wikis})"
+    messages = f"SELECT id FROM messages WHERE board_id IN (SELECT id FROM boards WHERE {owned})"
+    news = f"SELECT id FROM news WHERE {owned}"
+    journals = f"journalized_type='Issue' AND journalized_id IN ({issues})"
+    comments = f"commented_type='News' AND commented_id IN ({news})"
+    repos = f"SELECT id FROM repositories WHERE {owned}"
+    changesets = f"SELECT id FROM changesets WHERE repository_id IN ({repos})"
+    sprints = f"SELECT id FROM project_sprints WHERE {owned}"
+    members = f"SELECT id FROM members WHERE {owned}"
+    activities = f"SELECT id FROM enumerations WHERE {owned}"
+    files = dict(Project=projects, Issue=issues, Document=f"SELECT id FROM documents WHERE {owned}",
+                 Message=messages, Version=versions, News=news, WikiPage=pages)
+    values = dict(Project=projects, Issue=issues, Document=files["Document"], Version=versions,
+                  TimeEntry=f"SELECT id FROM time_entries WHERE {owned}", Enumeration=activities)
+    reactions = dict(Journal=f"SELECT id FROM journals WHERE {journals}", Issue=issues, Message=messages,
+                     News=news, Comment=f"SELECT id FROM comments WHERE {comments}")
+    watched = dict(Issue=issues, Message=messages, News=news, Board=f"SELECT id FROM boards WHERE {owned}",
+                   Wiki=wikis, WikiPage=pages)
+    selectors = {
+        "journal_details": f"journal_id IN ({reactions['Journal']})",
+        "reactions": _typed("reactable", reactions),
+        "comments": comments,
+        "watchers": _typed("watchable", watched),
+        "custom_values": _typed("customized", values),
+        "wiki_content_versions": f"wiki_content_id IN (SELECT id FROM wiki_contents WHERE page_id IN ({pages}))",
+        "wiki_contents": f"page_id IN ({pages})",
+        "wiki_pages": f"wiki_id IN ({wikis})",
+        "wiki_redirects": f"wiki_id IN ({wikis}) OR redirects_to_wiki_id IN ({wikis})",
+        "changes": f"changeset_id IN ({changesets})",
+        "changeset_parents": f"changeset_id IN ({changesets}) OR parent_id IN ({changesets})",
+        "changesets_issues": f"changeset_id IN ({changesets}) OR issue_id IN ({issues})",
+        "changesets": f"repository_id IN ({repos})",
+        "issue_relations": f"issue_from_id IN ({issues}) OR issue_to_id IN ({issues})",
+        "issue_sprint_assignments": f"issue_id IN ({issues}) OR project_sprint_id IN ({sprints})",
+        "queries_roles": f"query_id IN (SELECT id FROM queries WHERE {owned})",
+        "messages": f"board_id IN (SELECT id FROM boards WHERE {owned})",
+        "journals": journals,
+        "member_roles": f"member_id IN ({members})",
+        **dict.fromkeys(DIRECT, owned),
+    }
+    blockers = {
+        "attachments": _typed("container", files),
+        "active_storage_attachments": _typed("record", files),
+        "custom_values": f"({_typed('customized', values)}) AND value IS NOT NULL AND value<>'' "
+                         "AND custom_field_id IN (SELECT id FROM custom_fields WHERE field_format='attachment')",
+        "watchers": f"(watchable_type='Project' AND watchable_id IN ({projects})) OR "
+                    f"(watchable_type='EnabledModule' AND watchable_id IN (SELECT id FROM enabled_modules WHERE {owned}))",
+        "project_sprint_events": f"project_sprint_id IN ({sprints})",
+        "issue_sprint_assignments": f"(issue_id IN ({issues})) <> (project_sprint_id IN ({sprints}))",
+        "enumerations": f"({owned} AND type<>'TimeEntryActivity') OR "
+                        f"((project_id IS NULL OR NOT ({owned})) AND parent_id IN ({activities}))",
+        "time_entries": f"(issue_id IS NOT NULL AND ({owned})<>(issue_id IN ({issues}))) OR "
+                        f"(NOT ({owned}) AND activity_id IN ({activities}))",
+        "roles": f"default_time_entry_activity_id IN ({activities})",
+        "issues": f"(parent_id IS NOT NULL AND ({owned})<>(parent_id IN ({issues}))) OR "
+                  f"(NOT ({owned}) AND category_id IN (SELECT id FROM issue_categories WHERE {owned}))",
+        "boards": f"parent_id IS NOT NULL AND ({owned})<>(parent_id IN (SELECT id FROM boards WHERE {owned}))",
+        "messages": f"parent_id IS NOT NULL AND (id IN ({messages}))<>(parent_id IN ({messages}))",
+        "wiki_pages": f"parent_id IS NOT NULL AND (id IN ({pages}))<>(parent_id IN ({pages}))",
+        "member_roles": f"inherited_from IN (SELECT id FROM member_roles WHERE member_id IN ({members})) "
+                        f"AND member_id NOT IN ({members})",
+        "projects": f"id NOT IN ({projects}) AND default_issue_query_id IN (SELECT id FROM queries WHERE {owned})",
+        "git_host_connections": f"{owned} OR repository_id IN ({repos})",
+        "git_host_change_request_issue_links": f"{owned} OR issue_id IN ({issues})",
+        "git_host_change_request_issue_link_commands": owned,
+    }
+    references = {
+        "projects": f"id NOT IN ({projects}) AND default_version_id IN ({versions})",
+        "issues": f"NOT ({owned}) AND fixed_version_id IN ({versions})",
+    }
+    return selectors, blockers, references, repos
+
+
+def _schema_guard(db, blockers, repos):
+    known = set(DIRECT) | PROTECTED | {"python_project_deletions"}
+    tables = db.execute("SELECT name,sql FROM sqlite_master WHERE type='table' LIMIT 513").fetchall()
+    if len(tables) > 512:
+        raise ValueError("Too many tables")
+    for name, ddl in tables:
+        if name not in known and re.search(r"\bproject_id\b", ddl or "", re.I):
+            raise ValueError("Unsupported project table")
+        if name.startswith("git_host_") and re.search(r"\brepository_id\b", ddl or "", re.I):
+            # Restrict dynamic table identifiers to the installed Git integration schema.
+            if not re.fullmatch(r"git_host_[a-z_]+", name):
+                raise ValueError("Unsupported repository table")
+            blockers.setdefault(name, f"repository_id IN ({repos})")
+
+
+def _batches(rows):
+    for start in range(0, len(rows), 256):
+        batch = rows[start:start + 256]
+        yield ",".join("?" for _ in batch), batch
+
+
+class ProjectContent:
+    """Use the same row identities for drift detection and the final mutation."""
+
+    def __init__(self, db, ids, *, legacy=False):
+        selectors, blockers, references, repos = _inventory(ids)
+        _schema_guard(db, blockers, repos)
+        for table, where in blockers.items():
+            if db.execute(f"SELECT 1 FROM {table} WHERE {where} LIMIT 1", ids).fetchone():
+                raise ValueError(f"Project dependency requires Rails ({table})")
+        remaining = MAX_RECORDS
+        digest = hashlib.sha256()
+        # Status changes at scheduling time. An unrelated subtree can shift
+        # the numeric boundaries without changing this project's identity.
+        marks = ",".join("?" for _ in ids)
+        for row in db.execute(f"""
+            SELECT id,description,homepage,is_public,updated_on,inherit_members,default_version_id,
+                   default_assigned_to_id,default_issue_query_id FROM projects WHERE id IN ({marks}) ORDER BY id
+        """, ids):
+            digest.update(repr(tuple(row)).encode())
+        self.removals = {}
+        self.references = {}
+        inventory = [(table, where, False) for table, where in selectors.items()]
+        inventory.extend((table, where, True) for table, where in references.items())
+        for table, where, external in inventory:
+            columns = "id,default_version_id" if external and table == "projects" else "*"
+            query = f"SELECT rowid,{columns} FROM {table} WHERE {where} ORDER BY rowid"
+            found = []
+            for row in db.execute(query, ids):
+                remaining -= 1
+                if remaining < 0:
+                    raise ValueError("Project deletion exceeds the row limit")
+                if legacy and table not in LEGACY and not (
+                    table == "custom_values" and row["customized_type"] == "Project"
+                ):
+                    raise ValueError("Legacy job cannot remove project content")
+                digest.update(repr((table, external, tuple(row))).encode())
+                found.append(row[0])
+            (self.references if external else self.removals)[table] = found
+        if any(self.removals[k] for k in ("issues", "versions", "time_entries", "news", "wiki_pages")):
+            if db.execute("SELECT 1 FROM settings WHERE name='webhooks_enabled' AND value='1'").fetchone():
+                raise ValueError("Project deletion webhooks require Rails")
+        self.digest = digest.hexdigest()
+
+    def remove(self, db):
+        for table, rows in self.references.items():
+            change = ("default_version_id=NULL" if table == "projects"
+                      else "fixed_version_id=NULL,lock_version=lock_version+1")
+            for marks, batch in _batches(rows):
+                changed = db.execute(f"UPDATE {table} SET {change} WHERE rowid IN ({marks})", batch)
+                if changed.rowcount != len(batch):
+                    raise ValueError("Incomplete version detachment")
+        for table, rows in self.removals.items():
+            for marks, batch in _batches(rows):
+                if db.execute(f"DELETE FROM {table} WHERE rowid IN ({marks})", batch).rowcount != len(batch):
+                    raise ValueError("Incomplete project deletion")

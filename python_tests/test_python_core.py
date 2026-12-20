@@ -2,9 +2,12 @@
 """Exercise the standalone HTTP application with no Rails process."""
 
 import asyncio
+import email
+import email.policy
 import hashlib
 import os
 import secrets
+import smtplib
 import sqlite3
 import sys
 import tempfile
@@ -1580,15 +1583,32 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             UPDATE projects SET rgt=lft+CASE WHEN id IN (1,2) THEN 3 ELSE 1 END;
             UPDATE tokens SET user_id=23;
             CREATE TABLE wiki_redirects(wiki_id INTEGER,redirects_to_wiki_id INTEGER);
-            CREATE TABLE news(project_id INTEGER);
-            CREATE TABLE boards(project_id INTEGER);
-            CREATE TABLE documents(project_id INTEGER);
+            CREATE TABLE news(id INTEGER PRIMARY KEY,project_id INTEGER,title TEXT);
+            CREATE TABLE comments(id INTEGER PRIMARY KEY,commented_type TEXT,commented_id INTEGER);
+            CREATE TABLE boards(id INTEGER PRIMARY KEY,project_id INTEGER,parent_id INTEGER);
+            CREATE TABLE messages(id INTEGER PRIMARY KEY,board_id INTEGER,parent_id INTEGER);
+            CREATE TABLE documents(id INTEGER PRIMARY KEY,project_id INTEGER);
             CREATE TABLE projects_webhooks(project_id INTEGER);
             CREATE TABLE issue_board_limits(project_id INTEGER);
-            CREATE TABLE project_sprints(project_id INTEGER);
-            CREATE TABLE git_host_connections(project_id INTEGER);
-            CREATE TABLE git_host_change_request_issue_links(project_id INTEGER);
+            CREATE TABLE project_sprints(id INTEGER PRIMARY KEY,project_id INTEGER);
+            CREATE TABLE project_sprint_events(project_sprint_id INTEGER);
+            CREATE TABLE issue_sprint_assignments(issue_id INTEGER,project_sprint_id INTEGER);
+            CREATE TABLE git_host_connections(project_id INTEGER,repository_id INTEGER);
+            CREATE TABLE git_host_change_request_issue_links(project_id INTEGER,issue_id INTEGER);
             CREATE TABLE git_host_change_request_issue_link_commands(project_id INTEGER);
+            CREATE TABLE active_storage_attachments(record_type TEXT,record_id INTEGER);
+            CREATE TABLE reactions(reactable_type TEXT,reactable_id INTEGER);
+            CREATE TABLE changes(changeset_id INTEGER);
+            CREATE TABLE changeset_parents(changeset_id INTEGER,parent_id INTEGER);
+            CREATE TABLE queries_roles(query_id INTEGER,role_id INTEGER);
+            CREATE TABLE wiki_content_versions(wiki_content_id INTEGER);
+            ALTER TABLE wiki_contents ADD COLUMN id INTEGER;
+            ALTER TABLE time_entries ADD COLUMN id INTEGER;
+            ALTER TABLE time_entries ADD COLUMN activity_id INTEGER;
+            ALTER TABLE roles ADD COLUMN default_time_entry_activity_id INTEGER;
+            ALTER TABLE email_addresses ADD COLUMN id INTEGER;
+            ALTER TABLE email_addresses ADD COLUMN notify INTEGER DEFAULT 0;
+            INSERT INTO email_addresses VALUES(23,1,'owner@example.test',10,0);
         """)
         return credentials
 
@@ -1724,7 +1744,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             project_jobs.initialize(self.path)
             self.db.executescript("CREATE TABLE extra(project_id INTEGER);")
             self.assertEqual(503, (await client.delete(path, headers=key)).status_code)
-            self.db.executescript("DROP TABLE extra; INSERT INTO git_host_connections VALUES(8);")
+            self.db.executescript("DROP TABLE extra; INSERT INTO git_host_connections(project_id) VALUES(8);")
             self.assertEqual(503, (await client.delete(path, headers=key)).status_code)
             self.db.executescript("DELETE FROM git_host_connections;")
             self.assertEqual(204, (await client.delete(path, headers=key)).status_code)
@@ -1735,7 +1755,10 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.db.executescript("UPDATE users SET status=1 WHERE id=23; UPDATE projects SET name='New' WHERE id=8;")
         with self.assertRaisesRegex(ValueError, "tree changed"):
             project_jobs.run_next(self.path)
-        self.db.executescript("UPDATE projects SET name='child' WHERE id=8; INSERT INTO news VALUES(8);")
+        self.db.executescript("UPDATE projects SET name='child',description='Added' WHERE id=8;")
+        with self.assertRaisesRegex(ValueError, "content changed"):
+            project_jobs.run_next(self.path)
+        self.db.executescript("UPDATE projects SET description=NULL WHERE id=8; INSERT INTO news(project_id) VALUES(8);")
         with self.assertRaisesRegex(ValueError, "content"):
             project_jobs.run_next(self.path)
         self.assertEqual([(10,), (10,)], self.db.execute("SELECT status FROM projects WHERE id>6").fetchall())
@@ -1746,6 +1769,162 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.db.execute("SELECT 1 FROM wikis WHERE project_id>6").fetchone())
         self.assertEqual(("mail_destroy_project_with_subprojects_successful",),
                          self.db.execute("SELECT outcome FROM python_project_deletions").fetchone())
+
+    async def test_project_deletion_cascades_scoped_content_and_rechecks_changes(self):
+        _, key = self._project_write_credentials()
+        project_jobs.initialize(self.path)
+        self.db.executescript("""
+            INSERT INTO news VALUES(1,6,'Before'),(2,2,'Other');
+            WITH RECURSIVE batch(n) AS (VALUES(3) UNION ALL SELECT n+1 FROM batch WHERE n<520)
+              INSERT INTO news SELECT n,6,'Multiple batches' FROM batch;
+            INSERT INTO comments VALUES(1,'News',1),(2,'News',2);
+            INSERT INTO reactions VALUES('Comment',1),('News',1),('Issue',1),('Journal',1),('Issue',3);
+            INSERT INTO documents VALUES(1,6);
+            INSERT INTO boards VALUES(1,1,NULL);
+            INSERT INTO messages VALUES(1,1,NULL);
+            INSERT INTO watchers VALUES(4,'Message',1,21),(5,'WikiPage',1,21);
+            INSERT INTO projects_webhooks VALUES(1);
+            INSERT INTO project_sprints VALUES(1,6);
+            INSERT INTO issue_sprint_assignments VALUES(4,1);
+            INSERT INTO issue_board_limits VALUES(1);
+            INSERT INTO queries_roles VALUES(1,9),(3,9);
+            INSERT INTO repositories VALUES(1,1),(2,2);
+            INSERT INTO changesets(id,repository_id) VALUES(1,1),(2,2);
+            INSERT INTO changesets_issues VALUES(1,3),(2,1);
+            INSERT INTO changes VALUES(1),(2);
+            INSERT INTO changeset_parents VALUES(2,1);
+            UPDATE wiki_contents SET id=page_id;
+            INSERT INTO wiki_content_versions VALUES(1),(3);
+            INSERT INTO wiki_redirects VALUES(2,1);
+            UPDATE projects SET default_version_id=9 WHERE id=2;
+            UPDATE versions SET sharing='system' WHERE id=9;
+        """)
+        async with self._account_client("off", project_write_mode="oauth+api-key") as client:
+            path = "/projects/1.json"
+            self.assertEqual(503, (await client.delete(path, headers=key)).status_code)
+            self.db.executescript("DELETE FROM attachments; INSERT INTO project_sprint_events VALUES(1);")
+            self.assertEqual(503, (await client.delete(path, headers=key)).status_code)
+            self.db.executescript("DELETE FROM project_sprint_events; UPDATE issues SET parent_id=1 WHERE id=3;")
+            self.assertEqual(503, (await client.delete(path, headers=key)).status_code)
+            self.db.executescript("UPDATE issues SET parent_id=NULL,category_id=1 WHERE id=3;")
+            self.assertEqual(503, (await client.delete(path, headers=key)).status_code)
+            self.db.executescript("UPDATE issues SET category_id=NULL WHERE id=3; INSERT INTO settings VALUES('webhooks_enabled','1');")
+            self.assertEqual(503, (await client.delete(path, headers=key)).status_code)
+            self.db.executescript("DELETE FROM settings WHERE name='webhooks_enabled';")
+            self.assertEqual(204, (await client.delete(path, headers=key)).status_code)
+        self.db.executescript("UPDATE news SET title='Changed' WHERE id=1;")
+        with self.assertRaisesRegex(ValueError, "content changed"):
+            project_jobs.run_next(self.path)
+        self.db.executescript("""
+            UPDATE news SET title='Before' WHERE id=1;
+            INSERT INTO python_project_notifications(job_id,address_id,address,message_id)
+              VALUES(1,10,'owner@example.test','duplicate');
+        """)
+        with self.assertRaises(sqlite3.IntegrityError):
+            project_jobs.run_next(self.path)
+        self.assertEqual((5,), self.db.execute("SELECT COUNT(*) FROM issues").fetchone())
+        self.assertEqual((9, 0), self.db.execute("SELECT fixed_version_id,lock_version FROM issues WHERE id=3").fetchone())
+        self.db.executescript("DELETE FROM python_project_notifications WHERE message_id='duplicate';")
+        self.assertTrue(project_jobs.run_next(self.path))
+        self.assertEqual([(3, None, 1)], self.db.execute("SELECT id,fixed_version_id,lock_version FROM issues").fetchall())
+        self.assertEqual((None,), self.db.execute("SELECT default_version_id FROM projects WHERE id=2").fetchone())
+        self.assertEqual([(2,)], self.db.execute("SELECT id FROM comments").fetchall())
+        self.assertEqual([(2,)], self.db.execute("SELECT id FROM news").fetchall())
+        self.assertEqual([("Issue", 3)], self.db.execute("SELECT * FROM reactions").fetchall())
+        self.assertEqual([(3,)], self.db.execute("SELECT wiki_content_id FROM wiki_content_versions").fetchall())
+        self.assertEqual([(3, 9)], self.db.execute("SELECT * FROM queries_roles").fetchall())
+        self.assertEqual([(2,)], self.db.execute("SELECT * FROM changes").fetchall())
+        for table in ("time_entries", "documents", "boards", "messages", "issue_relations", "journal_details",
+                      "issue_sprint_assignments", "project_sprints", "issue_board_limits", "projects_webhooks",
+                      "wiki_redirects", "changeset_parents", "changesets_issues"):
+            self.assertIsNone(self.db.execute(f"SELECT 1 FROM {table}").fetchone(), table)
+
+    async def test_project_deletion_upgrade_keeps_old_jobs_limited_to_empty_projects(self):
+        self._project_write_credentials()
+        self.db.executescript("""
+            CREATE TABLE python_project_deletions(id INTEGER PRIMARY KEY,project_id INTEGER,user_id INTEGER,
+                as_admin INTEGER,tree_json TEXT,created_on TEXT,completed_on TEXT,outcome TEXT);
+            INSERT INTO python_project_deletions VALUES(1,4,23,1,
+                '[[4, null, "closed", "2023-01-01 10:11:12.111", "Closed"]]',datetime('now'),NULL,NULL);
+            UPDATE projects SET status=10 WHERE id=4;
+        """)
+        project_jobs.initialize(self.path)
+        project_jobs.initialize(self.path)
+        with self.assertRaisesRegex(ValueError, "Legacy job"):
+            project_jobs.run_next(self.path)
+        self.db.executescript("DELETE FROM versions WHERE project_id=4;")
+        self.assertTrue(project_jobs.run_next(self.path))
+
+    async def test_project_deletion_smtp_delivery_retries_and_rechecks_recipients(self):
+        _, key = self._project_write_credentials()
+        project_jobs.initialize(self.path)
+        self.db.executescript("""
+            INSERT INTO email_addresses VALUES(23,0,'secondary@example.test',11,1),(23,0,'off@example.test',12,0);
+            INSERT INTO email_addresses VALUES(23,0,'owner@example.test',13,1);
+            UPDATE users SET language='ja' WHERE id=23;
+            INSERT INTO settings VALUES('host_name','redmine.example'),('protocol','https');
+        """)
+        async with self._account_client("off", project_write_mode="oauth+api-key") as client:
+            data = {"project": {"name": "Test <A>", "identifier": "test-mail"}}
+            self.assertEqual(201, (await client.post("/projects.json", headers=key, json=data)).status_code)
+            self.assertEqual(204, (await client.delete("/projects/test-mail.json", headers=key)).status_code)
+        self.assertTrue(project_jobs.run_next(self.path))
+        self.db.executescript("UPDATE email_addresses SET notify=0 WHERE id=11;")
+        sql = "SELECT state FROM python_project_notifications ORDER BY id"
+        self.assertEqual([("pending",), ("pending",)], self.db.execute(sql).fetchall())
+        received = []
+
+        async def receiver(reader, writer):
+            writer.write(b"220 localhost\r\n")
+            while line := await reader.readline():
+                if line.startswith(b"rcpt") and not received:
+                    received.append(None)
+                    writer.write(b"450 deferred\r\n")
+                elif line == b"data\r\n":
+                    writer.write(b"354 send mail\r\n")
+                    received.append(await reader.readuntil(b"\r\n.\r\n"))
+                    writer.write(b"250 accepted\r\n")
+                else:
+                    writer.write(b"250 OK\r\n")
+            writer.close()
+            await writer.wait_closed()
+
+        async with await asyncio.start_server(receiver, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            with self.assertRaises(smtplib.SMTPRecipientsRefused):
+                await asyncio.to_thread(project_jobs.deliver_next, self.path, port)
+            self.assertEqual([("pending",), ("pending",)], self.db.execute(sql).fetchall())
+            self.assertTrue(await asyncio.to_thread(project_jobs.deliver_next, self.path, port))
+            self.assertFalse(await asyncio.to_thread(project_jobs.deliver_next, self.path, port))
+        self.assertEqual([("sent",), ("skipped",)], self.db.execute(sql).fetchall())
+        self.assertEqual(2, len(received))
+        msg = email.message_from_bytes(received[1], policy=email.policy.default)
+        self.assertEqual("owner@example.test", msg["To"])
+        self.assertEqual((str(msg["Message-ID"]),), self.db.execute(
+            "SELECT message_id FROM python_project_notifications WHERE state='sent'").fetchone())
+        self.assertEqual("[Redmine] セキュリティ通知", msg["Subject"])
+        self.assertEqual("https://redmine.example/admin/projects", msg["X-Redmine-Url"])
+        plain = msg.get_body(("plain",)).get_content()
+        self.assertIn("プロジェクト Test <A> を削除しました。", plain)
+        self.assertIn("127.0.0.1", plain)
+        self.assertIn("Test &lt;A&gt;", msg.get_body(("html",)).get_content())
+
+    async def test_project_deletion_ambiguous_smtp_result_preserves_claim(self):
+        _, key = self._project_write_credentials()
+        project_jobs.initialize(self.path)
+        async with self._account_client("off", project_write_mode="oauth+api-key") as client:
+            data = {"project": {"name": "Unknown", "identifier": "unknown"}}
+            self.assertEqual(201, (await client.post("/projects.json", headers=key, json=data)).status_code)
+            self.assertEqual(204, (await client.delete("/projects/unknown.json", headers=key)).status_code)
+        self.assertTrue(project_jobs.run_next(self.path))
+        with patch("python_core_project_mail.smtplib.SMTP") as smtp:
+            smtp.return_value.send_message.side_effect = smtplib.SMTPServerDisconnected("No final acknowledgement")
+            with self.assertRaises(smtplib.SMTPServerDisconnected):
+                project_jobs.deliver_next(self.path, 2525)
+            self.assertFalse(project_jobs.deliver_next(self.path, 2525))
+            smtp.return_value.send_message.assert_called_once()
+        self.assertEqual(("sending", None), self.db.execute(
+            "SELECT state,sent_on FROM python_project_notifications").fetchone())
 
     def _group_write_credentials(self):
         credentials = self._account_credentials()

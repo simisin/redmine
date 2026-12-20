@@ -330,7 +330,7 @@ def _save(db, tree, pid, caller, attrs, language, fmt, host, now):
 
 
 def change_project(path: Path, route: re.Match, method: str, credential: tuple[bytes, bytes],
-                   query: bytes, headers: list, body: bytes, language: bytes, *, host: bytes) -> WriteResponse:
+                   query: bytes, headers: list, body: bytes, language: bytes, *, host: bytes, peer=None) -> WriteResponse:
     action = route.groupdict().get("action")
     if query or body and (action or method == "DELETE"):
         raise InvalidProjectQuery
@@ -344,6 +344,6 @@ def change_project(path: Path, route: re.Match, method: str, credential: tuple[b
         if action:
             return _transition(db, tree, pid, action, caller, language, route["format"], stamp)
         if method == "DELETE":
-            schedule(db, tree, pid, caller, stamp)
+            schedule(db, tree, pid, caller, stamp, peer)
             return WriteResponse(204)
         return _save(db, tree, pid, caller, attrs, language, route["format"], host, now)
