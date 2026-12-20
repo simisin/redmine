@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 import zlib
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from unittest.mock import patch
 from xml.etree import ElementTree
@@ -2315,6 +2315,193 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return credentials
 
+    def _time_write_schema(self):
+        self.db.executescript("""
+            ALTER TABLE time_entries ADD COLUMN tyear INTEGER DEFAULT 2025;
+            ALTER TABLE time_entries ADD COLUMN tmonth INTEGER DEFAULT 1;
+            ALTER TABLE time_entries ADD COLUMN tweek INTEGER DEFAULT 1;
+            ALTER TABLE user_preferences ADD COLUMN time_zone TEXT;
+            ALTER TABLE roles ADD COLUMN default_time_entry_activity_id INTEGER;
+            UPDATE roles SET permissions=permissions || '- :log_time\n- :edit_own_time_entries\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='log_time edit_own_time_entries view_time_entries view_issues';
+        """)
+
+    def _time_write_credentials(self):
+        credentials = self._time_credentials()
+        self._field_schema()
+        self._time_write_schema()
+        return credentials
+
+    async def test_time_entry_write_modes_visibility_and_destination(self):
+        oauth, key = self._time_write_credentials()
+        path = "/projects/cookbook/time_entries.json"
+        body = {"time_entry": {"hours": "2:15"}}
+        async with self._account_client("off", time_entry_mode="oauth+api-key") as client:
+            self.assertEqual(405, (await client.post(path, headers=oauth, json=body)).status_code)
+            self.assertEqual(404, (await client.post("/issues/1/time_entries.xml", headers=key, json=body)).status_code)
+        async with self._account_client("off", scheme="http", time_entry_write_mode="oauth") as client:
+            self.assertEqual(403, (await client.post(path, headers=oauth, json=body)).status_code)
+        async with self._account_client("off", time_entry_write_mode="oauth") as client:
+            self.assertEqual(401, (await client.post(path, json=body)).status_code)
+            self.assertEqual(403, (await client.post(path, headers=key, json=body)).status_code)
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            self.assertEqual(405, (await client.delete(path, headers=oauth)).status_code)
+            self.assertEqual(405, (await client.get("/issues/1/time_entries.xml", headers=oauth)).status_code)
+            self.assertEqual(404, (await client.delete("/time_entries/999.xml", headers=oauth)).status_code)
+            self.assertEqual(403, (await client.delete("/time_entries/2.xml", headers=oauth)).status_code)
+            self.assertEqual(400, (await client.post(path + "?x=1", headers=oauth, json=body)).status_code)
+            self.db.executescript("UPDATE issues SET author_id=23 WHERE id=2;")
+            self.assertEqual(403, (await client.post("/issues/2/time_entries.json", headers=oauth, json=body)).status_code)
+            r = await client.patch("/time_entries/1.xml", headers=oauth, json={"time_entry": {"issue_id": 2}})
+            self.assertEqual(422, r.status_code)
+            r = await client.put("/time_entries/1.xml", headers=oauth, json={"time_entry": {"project_id": 2}})
+            self.assertEqual(422, r.status_code)
+            self.assertEqual((1, 1), self.db.execute("SELECT project_id,issue_id FROM time_entries WHERE id=1").fetchone())
+            for sql in (
+                "UPDATE oauth_access_tokens SET scopes='view_time_entries';",
+                "UPDATE oauth_access_tokens SET scopes='admin'; UPDATE users SET admin=1 WHERE id=21; UPDATE projects SET status=5;",
+                "UPDATE projects SET status=1; DELETE FROM enabled_modules WHERE name='time_tracking';",
+            ):
+                self.db.executescript(sql)
+                self.assertEqual(403, (await client.post(path, headers=oauth, json=body)).status_code)
+                self.assertEqual(403, (await client.delete("/time_entries/1.xml", headers=oauth)).status_code)
+
+    async def test_time_entry_activity_overrides_custom_values_and_calendar_buckets(self):
+        oauth, key = self._time_write_credentials()
+        self.db.executescript("""
+            INSERT INTO custom_fields_roles VALUES(30,9);
+            INSERT INTO custom_fields(id,position,type,name,visible,multiple,field_format,is_required)
+              VALUES(31,2,'TimeEntryCustomField','Hidden',0,0,'string',1);
+            INSERT INTO enumerations VALUES(15,3,'TimeEntryActivity',NULL,'Support',0,1,NULL);
+            UPDATE roles SET default_time_entry_activity_id=1 WHERE id=9;
+        """)
+        async with self._account_client("off", time_entry_write_mode="oauth+api-key", time_entry_mode="oauth") as client:
+            xml = b"""<time_entry><spent_on>2021-01-01</spent_on><hours>0.99</hours><comments>Fix &amp; test</comments>
+                <custom_fields type="array"><custom_field id="30"><value>Billing</value></custom_field>
+                <custom_field id="31"><value>Ignored</value></custom_field></custom_fields></time_entry>"""
+            r = await client.post("/issues/1/time_entries.json", headers={**key, "Content-Type": "application/xml"},
+                                  content=xml)
+            self.assertEqual(201, r.status_code)
+            self.assertEqual("https://redmine.example/time_entries/7", r.headers["location"])
+            self.assertIn("no-store", r.headers["cache-control"])
+            self.assertNotIn("etag", r.headers)
+            entry = r.json()["time_entry"]
+            self.assertEqual((2, 0.98, "Fix & test"), (entry["activity"]["id"], entry["hours"], entry["comments"]))
+            self.assertEqual(["Billing"], [f["value"] for f in entry["custom_fields"]])
+            url = "/time_entries/7.json"
+            self.assertEqual(entry, (await client.get(url, headers=oauth)).json()["time_entry"])
+            sql = "SELECT hours,tyear,tmonth,tweek FROM time_entries WHERE id=7"
+            self.assertEqual((0.99, 2021, 1, 53), self.db.execute(sql).fetchone())
+            for aid in (1, 3, 999):
+                r = await client.patch(url, headers=oauth, json={"time_entry": {"activity_id": aid}})
+                self.assertEqual(422, r.status_code)
+            changes = {"time_entry[hours]": "3 hours", "time_entry[spent_on]": "2024-02-29",
+                       "time_entry[custom_field_values][30]": "Updated"}
+            self.assertEqual(204, (await client.put(url, headers=oauth, data=changes)).status_code)
+            self.assertEqual((3, 2024, 2, 9), self.db.execute(sql).fetchone())
+            values = "SELECT value FROM custom_values WHERE customized_type='TimeEntry' AND customized_id=7 ORDER BY id"
+            self.assertEqual([("Updated",), (None,)], self.db.execute(values).fetchall())
+            self.assertEqual(204, (await client.delete(url, headers=key)).status_code)
+            self.assertEqual([], self.db.execute(values).fetchall())
+            self.assertEqual(404, (await client.delete(url, headers=key)).status_code)
+            self.assertIsNotNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+
+    async def test_time_entry_daily_limit_serializes_competing_writes(self):
+        oauth, _ = self._time_write_credentials()
+        self.db.executescript("INSERT INTO settings VALUES('timelog_max_hours_per_day','8');")
+        path = "/time_entries.json"
+        data = {"time_entry": {"hours": "3,5h", "project_id": 1, "activity_id": 2, "spent_on": "2026-04-01"}}
+        async with self._account_client("off", time_entry_write_mode="oauth") as client:
+            results = await asyncio.gather(*(client.post(path, headers=oauth, json=data) for _ in range(3)))
+            self.assertEqual([201, 201, 422], sorted(r.status_code for r in results))
+            error = next(r for r in results if r.status_code == 422)
+            self.assertIn("7:00 hours have already been logged", error.json()["errors"][0])
+            self.assertEqual(7, self.db.execute("SELECT sum(hours) FROM time_entries WHERE spent_on='2026-04-01'").fetchone()[0])
+            r = await client.patch("/time_entries/7.json", headers=oauth, json={"time_entry": {"hours": "4:30"}})
+            self.assertEqual(204, r.status_code)
+            r = await client.patch("/time_entries/1.json", headers=oauth, json={"time_entry": {"spent_on": "2026-04-01"}})
+            self.assertEqual(422, r.status_code)
+            self.assertEqual("2025-01-02", self.db.execute("SELECT spent_on FROM time_entries WHERE id=1").fetchone()[0])
+
+    async def test_time_entry_moves_recheck_activity_and_worker_grants(self):
+        oauth, key = self._time_write_credentials()
+        self.db.executescript("""
+            UPDATE member_roles SET role_id=9 WHERE member_id=5;
+            UPDATE roles SET permissions=permissions || '- :edit_time_entries\n' WHERE id=9;
+            INSERT INTO members VALUES(11,23,2);
+            INSERT INTO member_roles VALUES(11,9,11,NULL);
+            INSERT INTO settings VALUES('timelog_max_hours_per_day','8');
+            INSERT INTO time_entries(id,project_id,user_id,author_id,activity_id,hours,spent_on)
+            VALUES(7,2,23,21,1,8,'2025-01-02');
+        """)
+        async with self._account_client("off", time_entry_write_mode="oauth+api-key") as client:
+            path = "/time_entries/1.json"
+            data = {"time_entry": {"issue_id": 3}}
+            r = await client.patch(path, headers=oauth, json=data)
+            self.assertEqual(["Activity is not included in the list"], r.json()["errors"])
+            data["time_entry"].update(activity_id=1, author_id=23)
+            self.assertEqual(204, (await client.patch(path, headers=oauth, json=data)).status_code)
+            sql = "SELECT project_id,issue_id,activity_id,author_id,user_id FROM time_entries WHERE id=1"
+            self.assertEqual((2, 3, 1, 21, 21), self.db.execute(sql).fetchone())
+            data = {"time_entry": {"user_id": 23}}
+            r = await client.patch(path, headers=key, json=data)
+            self.assertEqual(["User is invalid"], r.json()["errors"])
+            self.db.executescript("UPDATE roles SET permissions=permissions || '- :log_time_for_other_users\n' WHERE id=9;")
+            r = await client.patch(path, headers=key, json=data)
+            self.assertEqual(422, r.status_code)
+            self.assertIn("8:00 hours have already been logged", r.json()["errors"][0])
+            data["time_entry"].update(spent_on="2025-01-03")
+            self.assertEqual(204, (await client.patch(path, headers=key, json=data)).status_code)
+            self.assertEqual((2, 3, 1, 21, 23), self.db.execute(sql).fetchone())
+            self.db.executescript("UPDATE roles SET time_entries_visibility='own' WHERE id=9;")
+            self.assertEqual(403, (await client.delete(path, headers=key)).status_code)
+
+    async def test_time_entry_worker_date_and_project_rules(self):
+        oauth, key = self._time_write_credentials()
+        self.db.executescript("""
+            INSERT INTO user_preferences(user_id,time_zone) VALUES(21,'Tokyo'),(23,'America/New_York');
+            INSERT INTO settings VALUES('timelog_required_fields','---\n- issue_id\n- comments\n'),
+                ('timelog_accept_0_hours','0'),('timelog_accept_closed_issues','0'),('timelog_accept_future_dates','0');
+            INSERT INTO members VALUES(11,23,1);
+            INSERT INTO member_roles VALUES(11,9,11,NULL);
+            UPDATE roles SET permissions=permissions || '- :log_time_for_other_users\n' WHERE id=9;
+        """)
+        async with self._account_client("off", time_entry_write_mode="oauth+api-key") as client:
+            with patch("python_core_time_writes.datetime") as clock:
+                clock.now.return_value = datetime(2026, 2, 1, 17, tzinfo=UTC)
+                path = "/projects/1/time_entries.json"
+                data = {"time_entry": {"hours": 0}}
+                r = await client.post(path, headers=oauth, json=data)
+                self.assertEqual(["Issue cannot be blank", "Comment cannot be blank", "Hours is invalid"],
+                                 r.json()["errors"])
+                data["time_entry"].update(issue_id=5, comments="Review", hours="15 min")
+                r = await client.post(path, headers=oauth, json=data)
+                self.assertEqual(["Cannot log time on a closed issue"], r.json()["errors"])
+                data["time_entry"].update(issue_id=1)
+                r = await client.post(path, headers=oauth, json=data)
+                self.assertEqual("2026-02-02", r.json()["time_entry"]["spent_on"])
+                data["time_entry"].update(user_id=23)
+                r = await client.post(path, headers=key, json=data)
+                self.assertEqual(["Cannot log time on a future date"], r.json()["errors"])
+                data["time_entry"].update(spent_on="2026-02-01")
+                self.assertEqual(422, (await client.post(path, headers=oauth, json=data)).status_code)
+                self.assertEqual(201, (await client.post(path, headers=key, json=data)).status_code)
+                self.assertEqual((21, 23), self.db.execute("SELECT author_id,user_id FROM time_entries WHERE id=8").fetchone())
+                self.assertEqual(403, (await client.delete("/time_entries/8.xml", headers=key)).status_code)
+
+    async def test_time_entry_callback_and_storage_failure_roll_back_key_tracking(self):
+        _, key = self._time_write_credentials()
+        path = "/projects/1/time_entries.json"
+        async with self._account_client("off", time_entry_write_mode="oauth+api-key") as client:
+            for sql in ("INSERT INTO settings VALUES('webhooks_enabled','1');",
+                        """DELETE FROM settings WHERE name='webhooks_enabled';
+                           CREATE TRIGGER fail_field AFTER INSERT ON custom_values BEGIN DELETE FROM users; END;"""):
+                self.db.executescript(sql)
+                r = await client.post(path, headers=key, json={"time_entry": {"hours": 1}})
+                self.assertEqual(503, r.status_code)
+                self.assertIsNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+                self.assertEqual(6, self.db.execute("SELECT count(*) FROM time_entries").fetchone()[0])
+
     async def test_authenticated_time_visibility_and_worker_filters(self):
         oauth, key = self._time_credentials()
         async with self._account_client("off", time_entry_mode="oauth+api-key") as client:
@@ -2679,6 +2866,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                  "REDMINE_PYTHON_CORE_ISSUE_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_WATCHER_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_TIME_ENTRY_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_TIME_ENTRY_WRITE_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_QUERY_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_MEMBERSHIP_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_ROLE_MODE": "oauth+api-key",
@@ -2788,9 +2976,17 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(200, (await client.get(path, headers=oauth)).status_code, path)
                     self.assertEqual(200, (await client.head(path, headers=key)).status_code, path)
                 self._add_account_time_entries()
+                self._time_write_schema()
                 self.db.executescript("""
                     UPDATE roles SET permissions=permissions || '- :view_time_entries\n' WHERE id=9;
                 """)
+                created = await client.post("/projects/1/time_entries.json", headers=oauth,
+                                            json={"time_entry": {"hours": "1h30"}})
+                self.assertEqual(201, created.status_code)
+                url = f"/time_entries/{created.json()['time_entry']['id']}.json"
+                self.assertEqual(204, (await client.patch(url, headers=key, data={"time_entry[hours]": "2"})).status_code)
+                self.assertEqual(2, (await client.get(url, headers=oauth)).json()["time_entry"]["hours"])
+                self.assertEqual(204, (await client.delete(url, headers=oauth)).status_code)
                 self.assertEqual(200, (await client.get("/time_entries/1.json", headers=oauth)).status_code)
                 self.assertEqual(200, (await client.head("/projects/1/time_entries.xml", headers=key)).status_code)
                 self.assertEqual(200, (await client.get("/queries.xml?type=TimeEntryQuery", headers=key)).status_code)

@@ -365,6 +365,23 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "issues", "updated_on"),
     })
     DELETE_RELATION = frozenset(_ISSUE_HISTORY | {(sqlite3.SQLITE_DELETE, "issue_relations", None)})
+    CREATE_TIME_ENTRY = frozenset({
+        (sqlite3.SQLITE_INSERT, "time_entries", None),
+        (sqlite3.SQLITE_INSERT, "custom_values", None),
+    })
+    UPDATE_TIME_ENTRY = frozenset({
+        (sqlite3.SQLITE_UPDATE, "time_entries", column) for column in
+        ("project_id", "issue_id", "user_id", "activity_id", "hours", "comments",
+         "spent_on", "tyear", "tmonth", "tweek", "updated_on")
+    } | {
+        (sqlite3.SQLITE_INSERT, "custom_values", None),
+        (sqlite3.SQLITE_UPDATE, "custom_values", "value"),
+        (sqlite3.SQLITE_DELETE, "custom_values", None),
+    })
+    DELETE_TIME_ENTRY = frozenset({
+        (sqlite3.SQLITE_DELETE, "time_entries", None),
+        (sqlite3.SQLITE_DELETE, "custom_values", None),
+    })
     CREATE_VERSION = frozenset({
         (sqlite3.SQLITE_INSERT, "versions", None),
         (sqlite3.SQLITE_INSERT, "custom_values", None),

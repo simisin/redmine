@@ -32,10 +32,13 @@ def short_filter(kind: str, raw: str) -> tuple[str, list[str]]:
     return operator or "=", values
 
 
-def _hours(value: str) -> float:
+def parse_hours(value: str) -> float:
     value = value.strip()
     if re.fullmatch(r"[0-9]{1,12}(?:[.,][0-9]{1,12})?h?", value):
         return float(value.removesuffix("h").replace(",", "."))
+    hours = re.fullmatch(r"([0-9]{1,12})\s*(?:h|hours?)", value, re.I)
+    if hours:
+        return float(hours[1])
     match = re.fullmatch(r"([0-9]{1,12}):([0-9]{1,12})", value)
     if not match:
         match = re.fullmatch(r"(?:([0-9]{1,12})\s*(?:h|hours?))?\s*([0-9]{1,12})\s*(?:m|min)?", value, re.I)
@@ -53,7 +56,7 @@ def _numeric(kind: str, column: str, operator: str, values: list[str], args: lis
             raise ValueError("Invalid integer filter")
         numbers = list(map(int, parts))
     elif kind == "hour":
-        numbers = [_hours(value) for value in values]
+        numbers = [parse_hours(value) for value in values]
     else:
         if not all(re.fullmatch(r"[+-]?[0-9]{1,18}(?:\.[0-9]{0,18})?", value) for value in values):
             raise ValueError("Invalid decimal filter")

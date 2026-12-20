@@ -33,6 +33,7 @@ from python_core_queries import QUERY_PATH
 from python_core_relation_writes import change_relation
 from python_core_search import SEARCH_PATH, read_search
 from python_core_time_entries import TIME_PATH, read_time_entries
+from python_core_time_writes import TIME_ISSUE_PATH, change_time_entry
 from python_core_users import DEFAULT_AVATAR_SERVER, USER_PATH, read_user, read_user_index
 from python_core_version_writes import change_version
 from python_core_watchers import WATCHER_PATH, change_watchers
@@ -76,7 +77,8 @@ class PythonCore:
                  file_mode: str = "off", attachment_mode: str = "off", search_mode: str = "off",
                  catalog_mode: str = "off", user_index_mode: str = "off", custom_field_mode: str = "off",
                  profile_mode: str = "off", watcher_mode: str = "off", category_write_mode: str = "off",
-                 version_write_mode: str = "off", relation_write_mode: str = "off"):
+                 version_write_mode: str = "off", relation_write_mode: str = "off",
+                 time_entry_write_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -92,7 +94,7 @@ class PythonCore:
                  membership_mode, role_mode, group_mode, relation_mode, category_mode, version_mode,
                  wiki_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
                  catalog_mode, user_index_mode, custom_field_mode, profile_mode, watcher_mode, category_write_mode,
-                 version_write_mode, relation_write_mode)
+                 version_write_mode, relation_write_mode, time_entry_write_mode)
         if any(mode not in AUTH_MODES for mode in modes):
             raise ValueError("Invalid authentication mode")
         self.account_mode = account_mode
@@ -104,6 +106,7 @@ class PythonCore:
         self.project_mode = project_mode
         self.issue_mode = issue_mode
         self.time_entry_mode = time_entry_mode
+        self.time_entry_write_mode = time_entry_write_mode
         self.query_mode = query_mode
         self.membership_mode = membership_mode
         self.role_mode = role_mode
@@ -178,6 +181,7 @@ class PythonCore:
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
         watcher = WATCHER_PATH.fullmatch(path) if self.watcher_mode != "off" else None
         time_entry = TIME_PATH.fullmatch(path)
+        time_issue = TIME_ISSUE_PATH.fullmatch(path) if self.time_entry_write_mode != "off" else None
         # Readers that build absolute URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (NEWS_PATH, read_news),
                                 (DOCUMENT_PATH, read_documents), (WIKI_PATH, read_wiki),
@@ -185,7 +189,7 @@ class PythonCore:
             linked = pattern.fullmatch(path)
             if linked:
                 break
-        dynamic = (project or resource or queries or time_entry or linked or relation or membership
+        dynamic = (project or resource or queries or time_entry or time_issue or linked or relation or membership
                    or role or group or user or account or fields or watcher)
         raw = scope.get("raw_path", path.encode())
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
@@ -200,10 +204,16 @@ class PythonCore:
             write_mode = self.category_write_mode
         elif version:
             write_mode = self.version_write_mode
+        elif time_entry or time_issue:
+            write_mode = self.time_entry_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
         if watcher:
             allowed = ("DELETE",) if watcher["user"] else ("POST",)
+        elif time_issue:
+            allowed = ("POST",)
+        elif resource_write and time_entry:
+            allowed += ("PUT", "PATCH", "DELETE") if time_entry["id"] else ("POST",)
         elif resource_write and relation:
             allowed += ("POST",) if relation["issue"] else ("DELETE",)
         elif resource_write:
@@ -324,8 +334,10 @@ class PythonCore:
                         )
                         return await respond(status)
                     if resource_write:
-                        route = relation or resource
-                        if relation:
+                        route = relation or resource or time_entry or time_issue
+                        if time_entry or time_issue:
+                            writer = partial(change_time_entry, host=self.host)
+                        elif relation:
                             writer = partial(change_relation, host=self.host)
                         elif version:
                             writer = partial(change_version, host=self.host)
@@ -461,6 +473,7 @@ def create_app() -> PythonCore:
         project_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_MODE", "off"),
         issue_mode=os.environ.get("REDMINE_PYTHON_CORE_ISSUE_MODE", "off"),
         time_entry_mode=os.environ.get("REDMINE_PYTHON_CORE_TIME_ENTRY_MODE", "off"),
+        time_entry_write_mode=os.environ.get("REDMINE_PYTHON_CORE_TIME_ENTRY_WRITE_MODE", "off"),
         query_mode=os.environ.get("REDMINE_PYTHON_CORE_QUERY_MODE", "off"),
         membership_mode=os.environ.get("REDMINE_PYTHON_CORE_MEMBERSHIP_MODE", "off"),
         role_mode=os.environ.get("REDMINE_PYTHON_CORE_ROLE_MODE", "off"),

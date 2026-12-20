@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Prepare, validate and persist Redmine version custom values."""
+"""Prepare, validate and persist custom values for standalone writes."""
 
 from __future__ import annotations
 
@@ -12,8 +12,71 @@ from datetime import date, timedelta
 from python_catalog import MAX_ROWS, MAX_VALUES
 from python_core_custom_fields import _list_values, _settings
 from python_core_projects import VERSION_SHARING, InvalidProjectQuery
-from python_core_writes import FieldError, identifier, unique_fields
+from python_core_writes import FieldError, decode_body, identifier, unique_fields
 from python_tracker_xml_route import _text
+
+
+def _json(data, name):
+    if not isinstance(data, dict) or set(data) != {name} or not isinstance(data[name], dict):
+        raise InvalidProjectQuery
+    return data[name]
+
+
+def _scalar(node):
+    if len(node) or (node.tail or "").strip():
+        raise InvalidProjectQuery
+    if node.attrib == {"nil": "true"} and not node.text:
+        return None
+    if node.attrib and node.attrib not in ({"type": "date"}, {"type": "string"}, {"type": "integer"}, {"type": "float"}):
+        raise InvalidProjectQuery
+    return node.text or ""
+
+
+def _xml(root, name):
+    if root.tag != name or root.attrib or (root.text or "").strip():
+        raise InvalidProjectQuery
+    pairs = []
+    for node in root:
+        if node.tag != "custom_fields":
+            pairs.append((node.tag, _scalar(node)))
+            continue
+        if node.attrib != {"type": "array"} or (node.text or "").strip() or (node.tail or "").strip():
+            raise InvalidProjectQuery
+        fields = []
+        for field in node:
+            if field.tag != "custom_field" or "id" not in field.attrib or len(field) != 1 or field[0].tag != "value":
+                raise InvalidProjectQuery
+            value = field[0]
+            if value.attrib == {"type": "array"} and all(v.tag == "value" for v in value):
+                raw = [_scalar(v) for v in value]
+            else:
+                raw = _scalar(value)
+            fields.append({"id": field.attrib["id"], "value": raw})
+        pairs.append((node.tag, fields))
+    return unique_fields(pairs)
+
+
+def _form(pairs, name):
+    fields, custom = [], []
+    for key, value in pairs:
+        scalar = re.fullmatch(rf"{name}\[([a-z_]+)\]", key)
+        field = re.fullmatch(rf"{name}\[custom_field_values\]\[([0-9]+)\]", key)
+        if scalar:
+            fields.append((scalar[1], value))
+        elif field:
+            custom.append((field[1], value))
+        else:
+            raise InvalidProjectQuery
+    if custom:
+        fields.append(("custom_field_values", unique_fields(custom)))
+    return unique_fields(fields)
+
+
+def decode_record(name: str, headers: list, body: bytes) -> dict:
+    if not body:
+        return {}
+    return decode_body(headers, body, json_fields=lambda data: _json(data, name),
+                       xml_fields=lambda root: _xml(root, name), form_fields=lambda pairs: _form(pairs, name))
 
 
 def _values(attrs: dict) -> dict:
@@ -108,29 +171,29 @@ def _validate(db, pid, field, values, previous):
             if value not in previous and not _valid_record(db, pid, field, value):
                 errors.append(FieldError(name, "inclusion", custom=True))
         elif kind != "bool":
-            raise ValueError("Unsupported version field format")
+            raise ValueError("Unsupported custom field format")
     if not errors and field["is_required"] and not any(v and v.strip() for v in values):
         errors.append(FieldError(name, "blank", custom=True))
     return list(dict.fromkeys(errors))
 
 
-def prepare_fields(db: sqlite3.Connection, pid: int, vid: int | None, attrs: dict, roles: list,
-                   admin: bool, today: date, errors: list[FieldError]) -> dict:
+def prepare_fields(db: sqlite3.Connection, model: str, pid: int, record_id: int | None, attrs: dict,
+                   roles: list, admin: bool, today: date, errors: list[FieldError]) -> dict:
     """Apply field visibility before validating submitted data or replacing stored rows."""
     requested = _values(attrs)
-    validate = vid is None or "custom_fields" in attrs or "custom_field_values" in attrs
+    validate = record_id is None or "custom_fields" in attrs or "custom_field_values" in attrs
     fields = db.execute("""
         SELECT id,name,visible,multiple,field_format,default_value,format_store,possible_values,
                is_required,regexp,min_length,max_length
-        FROM custom_fields WHERE type='VersionCustomField' ORDER BY position,id LIMIT ?
-    """, (MAX_ROWS + 1,)).fetchall()
+        FROM custom_fields WHERE type=? ORDER BY position,id LIMIT ?
+    """, (model + "CustomField", MAX_ROWS + 1)).fetchall()
     existing = defaultdict(list)
     rows = db.execute("""
         SELECT id,custom_field_id,value FROM custom_values
-        WHERE customized_type='Version' AND customized_id=? ORDER BY id LIMIT ?
-    """, (vid, MAX_VALUES + 1)).fetchall()
+        WHERE customized_type=? AND customized_id=? ORDER BY id LIMIT ?
+    """, (model, record_id, MAX_VALUES + 1)).fetchall()
     if len(fields) > MAX_ROWS or len(rows) > MAX_VALUES:
-        raise ValueError("Too many version fields")
+        raise ValueError("Too many custom fields")
     for row in rows:
         existing[row["custom_field_id"]].append(row)
     role_ids = {r["id"] for r in roles}
@@ -150,7 +213,7 @@ def prepare_fields(db: sqlite3.Connection, pid: int, vid: int | None, attrs: dic
                 values = list(dict.fromkeys(filter(None, map(_string, raw)))) or [""]
             else:
                 values = [_string(raw)]
-        elif vid is None:
+        elif record_id is None:
             default = field["default_value"]
             if default and field["field_format"] == "date":
                 if _settings(field["format_store"]).get("default_value_mode") == "date_offset":
@@ -161,18 +224,18 @@ def prepare_fields(db: sqlite3.Connection, pid: int, vid: int | None, attrs: dic
             values = previous or [None]
         if field["field_format"] == "attachment" and previous != values and any(previous + values):
             raise ValueError("Attachment storage requires Rails")
-        if validate:
+        if validate and (visible or model == "Version"):
             errors.extend(_validate(db, pid, field, values, previous))
         if previous != values:
             changes[fid] = (old, values, field["multiple"])
     return changes
 
 
-def save_fields(db: sqlite3.Connection, vid: int, changes: dict) -> None:
+def save_fields(db: sqlite3.Connection, model: str, record_id: int, changes: dict) -> None:
     for fid, (rows, values, multiple) in changes.items():
         if rows and not multiple:
             if len(rows) != 1:
-                raise ValueError("Ambiguous version custom value")
+                raise ValueError("Ambiguous custom value")
             db.execute("UPDATE custom_values SET value=? WHERE id=?", (values[0], rows[0]["id"]))
             continue
         # Redmine preserves the IDs of retained choices in multi-value fields.
@@ -183,5 +246,15 @@ def save_fields(db: sqlite3.Connection, vid: int, changes: dict) -> None:
             else:
                 db.execute("DELETE FROM custom_values WHERE id=?", (row["id"],))
         db.executemany("""
-            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES('Version',?,?,?)
-        """, [(vid, fid, value) for value in pending])
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES(?,?,?,?)
+        """, [(model, record_id, fid, value) for value in pending])
+
+
+def delete_fields(db: sqlite3.Connection, model: str, record_id: int) -> None:
+    if db.execute("""
+        SELECT 1 FROM custom_values cv JOIN custom_fields f ON f.id=cv.custom_field_id
+        WHERE cv.customized_type=? AND cv.customized_id=? AND f.field_format='attachment'
+          AND cv.value IS NOT NULL AND cv.value<>''
+    """, (model, record_id)).fetchone():
+        raise ValueError("Attachment storage requires Rails")
+    db.execute("DELETE FROM custom_values WHERE customized_type=? AND customized_id=?", (model, record_id))

@@ -13,9 +13,9 @@ from python_core_auth import Caller, authenticated_snapshot
 from python_core_journals import IssueJournals
 from python_core_projects import VERSION_SHARING, InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
 from python_core_resources import issue_project_access, issue_resource_access
-from python_core_version_fields import prepare_fields, save_fields
+from python_core_write_fields import decode_record, delete_fields, prepare_fields, save_fields
 from python_core_versions import read_versions
-from python_core_writes import FieldError, WriteResponse, decode_body, unique_fields, validation_errors
+from python_core_writes import FieldError, WriteResponse, validation_errors
 from python_tracker_xml_route import _text
 
 SHARING = ("none", "descendants", "hierarchy", "tree", "system")
@@ -25,62 +25,6 @@ OPERATIONS = {
 }
 DEFAULTS = {"name": "", "description": "", "status": "open", "sharing": "none",
             "wiki_page_title": None, "effective_date": None}
-
-
-def _json(data):
-    if not isinstance(data, dict) or set(data) != {"version"} or not isinstance(data["version"], dict):
-        raise InvalidProjectQuery
-    return data["version"]
-
-
-def _scalar(node):
-    if len(node) or (node.tail or "").strip():
-        raise InvalidProjectQuery
-    if node.attrib == {"nil": "true"} and not node.text:
-        return None
-    if node.attrib and node.attrib not in ({"type": "date"}, {"type": "string"}):
-        raise InvalidProjectQuery
-    return node.text or ""
-
-
-def _xml(root):
-    if root.tag != "version" or root.attrib or (root.text or "").strip():
-        raise InvalidProjectQuery
-    pairs = []
-    for node in root:
-        if node.tag != "custom_fields":
-            pairs.append((node.tag, _scalar(node)))
-            continue
-        if node.attrib != {"type": "array"} or (node.text or "").strip() or (node.tail or "").strip():
-            raise InvalidProjectQuery
-        fields = []
-        for field in node:
-            if field.tag != "custom_field" or "id" not in field.attrib or len(field) != 1 or field[0].tag != "value":
-                raise InvalidProjectQuery
-            value = field[0]
-            if value.attrib == {"type": "array"} and all(v.tag == "value" for v in value):
-                raw = [_scalar(v) for v in value]
-            else:
-                raw = _scalar(value)
-            fields.append({"id": field.attrib["id"], "value": raw})
-        pairs.append((node.tag, fields))
-    return unique_fields(pairs)
-
-
-def _form(pairs):
-    fields, custom = [], []
-    for key, value in pairs:
-        scalar = re.fullmatch(r"version\[([a-z_]+)\]", key)
-        field = re.fullmatch(r"version\[custom_field_values\]\[([0-9]+)\]", key)
-        if scalar:
-            fields.append((scalar[1], value))
-        elif field:
-            custom.append((field[1], value))
-        else:
-            raise InvalidProjectQuery
-    if custom:
-        fields.append(("custom_field_values", unique_fields(custom)))
-    return unique_fields(fields)
 
 
 def _allowed_sharing(db, pid, caller, sharing):
@@ -152,14 +96,8 @@ def _delete(db, vid):
                    WHERE f.field_format='version' AND cv.value=?)
     """, (vid, vid, str(vid))).fetchone():
         return WriteResponse(422)
-    if db.execute("""
-        SELECT 1 FROM custom_values cv JOIN custom_fields f ON f.id=cv.custom_field_id
-        WHERE cv.customized_type='Version' AND cv.customized_id=? AND f.field_format='attachment'
-          AND cv.value IS NOT NULL AND cv.value<>''
-    """, (vid,)).fetchone():
-        raise ValueError("Attachment storage requires Rails")
+    delete_fields(db, "Version", vid)
     db.execute("UPDATE projects SET default_version_id=NULL WHERE default_version_id=?", (vid,))
-    db.execute("DELETE FROM custom_values WHERE customized_type='Version' AND customized_id=?", (vid,))
     db.execute("DELETE FROM versions WHERE id=?", (vid,))
     return WriteResponse(204)
 
@@ -185,7 +123,7 @@ def change_version(path: Path, route: re.Match, method: str, credential: tuple[b
                    query: bytes, headers: list, body: bytes, language: bytes, *, host: bytes) -> WriteResponse:
     if query or method == "DELETE" and body:
         raise InvalidProjectQuery
-    attrs = decode_body(headers, body, json_fields=_json, xml_fields=_xml, form_fields=_form) if body else {}
+    attrs = decode_record("version", headers, body)
     with authenticated_snapshot(path, credential, operation=OPERATIONS[method]) as (db, caller):
         try:
             project, roles, modules, grants = issue_resource_access(db, route, caller, versions=True, write=True)
@@ -202,7 +140,7 @@ def change_version(path: Path, route: re.Match, method: str, credential: tuple[b
         now = datetime.now(UTC)
         stamp = now.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
         errors = []
-        changes = prepare_fields(db, pid, vid, attrs, roles, caller.admin, now.date(), errors)
+        changes = prepare_fields(db, "Version", pid, vid, attrs, roles, caller.admin, now.date(), errors)
         current, values = _attributes(db, pid, vid, attrs, caller, errors)
         if errors:
             return validation_errors(db, caller.user["id"], language, errors, route["format"])
@@ -219,7 +157,7 @@ def change_version(path: Path, route: re.Match, method: str, credential: tuple[b
             """, dict(values, vid=vid, stamp=stamp))
             if SHARING.index(current["sharing"]) > SHARING.index(values["sharing"]):
                 _unshare(db, vid, caller, stamp)
-        save_fields(db, vid, changes)
+        save_fields(db, "Version", vid, changes)
         if attrs.get("default_project_version") == "1" or attrs.get("default_project_version") is True:
             db.execute("UPDATE projects SET default_version_id=? WHERE id=?", (vid, pid))
         if method != "POST":

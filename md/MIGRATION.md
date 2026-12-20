@@ -286,6 +286,20 @@ Unauthorized sharing choices are ignored. Tree and hierarchy sharing require man
 
 Keep webhook delivery, issue update mail, attachment-valued fields, Ruby regular expressions and localized decimal input on Rails. The Python route returns 503 when webhooks are enabled, when unlinking issues would require configured mail handling, or when more than 256 issues need unlinking. Keep production writes on Rails while evaluating this subset.
 
+### Time entry writes
+
+Set `REDMINE_PYTHON_CORE_TIME_ENTRY_WRITE_MODE` to `oauth` or `oauth+api-key` on a disposable, plugin-free SQLite database. The default is `off`, independent of time entry reads. Follow the [watcher transport and SQLite requirements](#issue-watcher-writes). Use UTF-8 JSON, XML rooted at `time_entry` or URL-encoded fields with an explicit Content-Length of at most 8 KiB. Omit query strings.
+
+- POST to `/time_entries.json`, `/projects/{id-or-identifier}/time_entries.json` or `/issues/{id}/time_entries.json`. Each route also accepts `.xml`. A global request can use `{"time_entry":{"issue_id":42,"hours":"1:30","spent_on":"2026-12-14","activity_id":9}}`. Use a numeric `project_id` for project-only time. A 201 response includes the entry and an absolute `Location`. Append the format suffix for API requests.
+- PUT or PATCH `/time_entries/{id}.json` or `.xml` to change the project, issue, worker, activity, duration, date, comments or visible custom values. The original author stays unchanged. Successful edits return 204 and validation failures return 422.
+- DELETE the detail with an empty body to remove the entry and its custom values. Success returns 204.
+
+Check the active project's time tracking module, `log_time` and visibility of a newly linked issue. Edits and deletions require entry visibility and either `edit_own_time_entries` for the worker or a member role with `edit_time_entries`. Logging for another worker requires `log_time_for_other_users` and an eligible active member. OAuth callers need the corresponding scopes, including `admin` for administrator overrides.
+
+Compare stored hours separately from API values. Redmine keeps the raw float and rounds to the nearest minute before rendering decimal hours. Check calendar year, month and ISO week separately at year boundaries. Test simultaneous requests against the same daily limit. Python applies stricter checks on moves. It rechecks the daily limit when the date or worker changes even at unchanged hours, and verifies the worker and activity in the destination project.
+
+Keep production writes, plugins, attachment fields, Ruby regular expressions and unsupported time zones on Rails. Enabled webhooks cause Python time entry writes to return 503.
+
 ### Authenticated project content
 
 Enable each resource separately with `oauth` or `oauth+api-key`. All five switches default to `off` and cover GET and HEAD in JSON and XML. Follow the [account transport requirements](#authenticated-account-reads) and [project key usage rules](#authenticated-project-reads). Use the project role and OAuth scope for each operation. Administrators still need an enabled module and an active or closed project.
@@ -353,7 +367,7 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, migrate time entry creation, updates and deletion. Compare own and other user permissions, project and issue access, activities, dates, hour formats, custom fields and validation responses against Rails. Keep default traffic on Rails. Issue notification delivery and webhook callbacks remain prerequisites for enabling native issue changes with those settings.
+Next, migrate project membership creation, updates and deletion. Compare role inheritance, group propagation, permissions, notifications and validation responses against Rails. Keep default traffic on Rails. Issue notification delivery and webhook callbacks remain prerequisites for enabling native issue changes with those settings.
 
 ### Temporary files and post-merge cleanup
 
