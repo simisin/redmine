@@ -63,7 +63,7 @@ def _targets(headers: list, body: bytes) -> list[int]:
     return list(dict.fromkeys(map(identifier, values)))
 
 
-def _visible(db: sqlite3.Connection, issue: int, caller: Caller, permission: str | None = None) -> bool:
+def watcher_visible(db: sqlite3.Connection, issue: int, caller: Caller, permission: str | None = None) -> bool:
     visible, args = project_visibility("p", caller, permission=None)
     project = db.execute(f"""
         SELECT p.id FROM issues i JOIN projects p ON p.id=i.project_id
@@ -85,7 +85,16 @@ def _eligible(db: sqlite3.Connection, issue: int, caller: Caller, uid: int) -> b
         SELECT id, type, admin FROM users WHERE id=? AND status=1 AND type IN ('User','Group')
     """, (uid,)).fetchone()
     return bool(user and principal_visible(db, uid, caller)
-                and (user["type"] == "Group" or _visible(db, issue, Caller(user, None))))
+                and (user["type"] == "Group" or watcher_visible(db, issue, Caller(user, None))))
+
+
+def insert_watcher(db: sqlite3.Connection, issue: int, uid: int) -> None:
+    # Rails checks uniqueness in the model. BEGIN IMMEDIATE serializes the check and insert.
+    db.execute("""
+        INSERT INTO watchers(watchable_type, watchable_id, user_id)
+        SELECT 'Issue', ?, ? WHERE NOT EXISTS (
+            SELECT 1 FROM watchers WHERE watchable_type='Issue' AND watchable_id=? AND user_id=?)
+    """, (issue, uid, issue, uid))
 
 
 def change_watchers(path: Path, match: re.Match, credential: tuple[bytes, bytes], headers: list, body: bytes) -> int:
@@ -96,7 +105,7 @@ def change_watchers(path: Path, match: re.Match, credential: tuple[bytes, bytes]
     permission = "delete_issue_watchers" if remove else "add_issue_watchers"
     with authenticated_snapshot(path, credential, operation=action) as (db, caller):
         # Return denials before any change so a valid API key still records its use.
-        if not _visible(db, issue, caller, permission):
+        if not watcher_visible(db, issue, caller, permission):
             return 403
         if remove:
             uid = targets[0]
@@ -107,10 +116,5 @@ def change_watchers(path: Path, match: re.Match, credential: tuple[bytes, bytes]
         else:
             for uid in targets:
                 if _eligible(db, issue, caller, uid):
-                    # Rails checks uniqueness in the model. BEGIN IMMEDIATE serializes the check and insert.
-                    db.execute("""
-                        INSERT INTO watchers(watchable_type, watchable_id, user_id)
-                        SELECT 'Issue', ?, ? WHERE NOT EXISTS (
-                            SELECT 1 FROM watchers WHERE watchable_type='Issue' AND watchable_id=? AND user_id=?)
-                    """, (issue, uid, issue, uid))
+                    insert_watcher(db, issue, uid)
     return 204

@@ -27,6 +27,95 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     super
   end
 
+  test 'version writes match Rails validation, defaults, sharing and custom values' do
+    https!
+    project = Project.find(1)
+    original = project.default_version_id
+    user = User.generate!(:language => 'en')
+    role = Role.generate!(:permissions => [:manage_versions, :view_time_entries])
+    member = User.add_to_project(user, project, role)
+    version = Version.create!(:project => project, :name => 'Initial')
+    field = VersionCustomField.generate!(:field_format => 'string', :visible => false)
+    field.roles << role
+    hidden = VersionCustomField.generate!(:field_format => 'string', :visible => false)
+    list = "/projects/#{project.identifier}/versions"
+    path = "/versions/#{version.id}"
+    values = [{:id => field.id, :value => 'First & last'}, {:id => hidden.id, :value => 'Ignored'}]
+    steps = [
+      [:post, "#{list}.json", {:name => ' '}, 422],
+      [:post, "#{list}.xml", {:name => 'Initial'}, 422],
+      [:post, "#{list}.json", {:name => 'Bad', :due_date => '2026-02-29', :status => 'pending'}, 422],
+      [:post, "#{list}.xml", {:name => 'x' * 61, :description => 'x' * 256, :wiki_page_title => 'x' * 256}, 422],
+      [:post, "#{list}.json", {:name => 'Release & API', :sharing => 'system', :due_date => '2028-02-29',
+                               :custom_fields => values, :default_project_version => true}, 201],
+      [:post, '/projects/1/versions.xml', {:name => 'Tree', :sharing => 'tree', :wiki_page_title => 'Guide'}, 201],
+      [:put, "#{path}.json", {:name => 'Tree'}, 422],
+      [:patch, "#{path}.json", {:description => 'Before field assignment'}, 204],
+      [:put, "#{path}.xml", {:name => 'Updated', :description => 'Notes', :status => 'locked',
+                             :effective_date => '2028-02-29', :custom_field_values => {field.id.to_s => 'Changed'}}, 204],
+      [:patch, "#{path}.json", {:default_project_version => '1', :due_date => nil}, 204],
+      [:delete, "#{path}.json", nil, 204],
+      [:delete, "#{path}.xml", nil, 404]
+    ]
+    token = nil
+    Rails.logger.silence do
+      token = Token.create!(:user => user, :action => 'api')
+      assert_version_parity(steps, {'X-Redmine-API-Key' => token.value})
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    Version.where(:id => [version&.id, *@created_version_ids]).destroy_all
+    project&.update_column(:default_version_id, original)
+    field&.destroy!
+    hidden&.destroy!
+    member&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
+  test 'version OAuth management protects linked issues and journals reductions in sharing' do
+    https!
+    user = User.generate!
+    role = Role.generate!(:permissions => [:manage_versions])
+    member = User.add_to_project(user, Project.find(2), role)
+    version = Version.create!(:project => Project.find(2), :name => 'Across projects', :sharing => 'system')
+    issue = Issue.generate!(:project => Project.find(1))
+    issue.update_column(:fixed_version_id, version.id)
+    path = "/versions/#{version.id}.json"
+    Rails.logger.silence do
+      application = Doorkeeper::Application.create!(
+        :name => 'Version Test', :redirect_uri => 'http://localhost/callback', :scopes => 'view_issues manage_versions'
+      )
+      begin
+        %w[view_issues manage_versions].each do |scope|
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => user.id, :scopes => scope, :expires_in => 7200
+          )
+          headers = {'Authorization' => "Bearer #{token.plaintext_token}"}
+          with_settings(:notified_events => []) do
+            if scope == 'view_issues'
+              assert_version_parity([[:put, path, {:sharing => 'none'}, 403], [:delete, path, nil, 403]], headers)
+            else
+              steps = [[:delete, path, nil, 422], [:patch, path, {:sharing => 'none'}, 204], [:delete, path, nil, 204]]
+              assert_version_parity(steps, headers)
+            end
+          end
+        end
+      ensure
+        Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+        application.destroy!
+      end
+    end
+  ensure
+    https!(false)
+    issue&.reload&.destroy!
+    Version.where(:id => version&.id).destroy_all
+    member&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
   test 'category writes match Rails responses, assignment and issue locks' do
     https!
     project = Project.find(1)
@@ -2365,27 +2454,49 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
-  def assert_category_parity(steps, headers)
-    @created_category_ids ||= []
-    writes = steps.map {|method, _, attrs, _| [method.upcase, attrs && {:issue_category => attrs}]}
+  def assert_resource_writes(steps, headers, key, created_ids)
+    writes = steps.map {|method, _, attrs, _| [method.upcase, attrs && {key => attrs}]}
     results = native_responses(steps.map(&:second), :auth_headers => headers, :writes => writes)
     steps.zip(results).each do |(method, path, attrs, expected), result|
       if attrs
-        public_send(method, path, :params => JSON.generate(:issue_category => attrs),
+        public_send(method, path, :params => JSON.generate(key => attrs),
                     :headers => headers.merge('CONTENT_TYPE' => 'application/json'))
       else
         delete path, :headers => headers
       end
       if response.status == 201
-        @created_category_ids << Integer(response.headers.fetch('Location').split('/').last)
+        created_ids << Integer(response.headers.fetch('Location').split('/').last)
       end
       assert_equal expected, response.status, path
       assert_equal expected, result['status'], path
       assert_equal Digest::SHA256.hexdigest(response.body), result['digest'], path
       assert_equal response.headers['Location'], result['headers']['location'], path if expected == 201
-      if [201, 422].include?(expected)
+      if [201, 422].include?(expected) && response.body.present?
         assert_equal response.headers['Content-Type'], result['headers']['content-type'], path
       end
+      yield path, result
+    end
+  end
+
+  def assert_version_parity(steps, headers)
+    @created_version_ids ||= []
+    assert_resource_writes(steps, headers, :version, @created_version_ids) do |path, result|
+      rows = Version.order(:id).pluck(:id, :project_id, :name, :description, :effective_date, :status, :sharing, :wiki_page_title)
+      assert_equal rows.as_json, result['versions'], path
+      values = CustomValue.where(:customized_type => 'Version').order(:customized_id, :custom_field_id, :id)
+      assert_equal values.pluck(:customized_id, :custom_field_id, :value), result['values'], path
+      assert_equal Project.order(:id).pluck(:id, :default_version_id), result['defaults'], path
+      assert_equal Issue.order(:id).pluck(:id, :fixed_version_id, :lock_version), result['issues'], path
+      details = JournalDetail.joins(:journal).where(:prop_key => 'fixed_version_id').order(:id)
+      assert_equal details.pluck('journals.journalized_id', 'journals.user_id', :old_value, :value), result['details'], path
+      assert_equal Watcher.where(:watchable_type => 'Issue').order(:watchable_id, :user_id).pluck(:watchable_id, :user_id),
+                   result['watchers'], path
+    end
+  end
+
+  def assert_category_parity(steps, headers)
+    @created_category_ids ||= []
+    assert_resource_writes(steps, headers, :issue_category, @created_category_ids) do |path, result|
       assert_equal IssueCategory.order(:id).pluck(:id, :project_id, :name, :assigned_to_id), result['categories'], path
       assert_equal Issue.order(:id).pluck(:id, :category_id, :lock_version), result['issues'], path
     end
@@ -2419,6 +2530,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       sys.path.insert(0, sys.argv[1])
       from python_core import PythonCore
       import python_core_user_query
+      import python_core_version_writes
 
       class QueryClock(datetime):
           @classmethod
@@ -2429,6 +2541,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       # process can already be in the next week by the time queries run.
       credentials, writes, rails_time = json.load(sys.stdin)
       python_core_user_query.datetime = QueryClock
+      python_core_version_writes.datetime = QueryClock
 
       async def run(directory):
           database = Path(sys.argv[2])
@@ -2445,7 +2558,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            files=Path(sys.argv[5]), avatar_server=sys.argv[6],
                            account_mode=mode, profile_mode=mode, project_mode=mode, issue_mode=mode, watcher_mode=mode,
                            time_entry_mode=mode, query_mode=mode, membership_mode=mode, role_mode=mode, group_mode=mode,
-                           relation_mode=mode, category_mode=mode, category_write_mode=mode, version_mode=mode,
+                           relation_mode=mode, category_mode=mode, category_write_mode=mode,
+                           version_mode=mode, version_write_mode=mode,
                            wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
                            search_mode=mode, catalog_mode=mode, user_index_mode=mode, custom_field_mode=mode)
           output = []
@@ -2477,12 +2591,27 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
               if writes:
                   with closing(sqlite3.connect(database)) as db:
-                      if "issue_categories" in path:
+                      if "/versions" in path:
+                          result["versions"] = db.execute(
+                              "SELECT id,project_id,name,description,effective_date,status,sharing,wiki_page_title "
+                              "FROM versions ORDER BY id"
+                          ).fetchall()
+                          result["values"] = db.execute(
+                              "SELECT customized_id,custom_field_id,value FROM custom_values "
+                              "WHERE customized_type='Version' ORDER BY customized_id,custom_field_id,id"
+                          ).fetchall()
+                          result["defaults"] = db.execute("SELECT id,default_version_id FROM projects ORDER BY id").fetchall()
+                          result["issues"] = db.execute("SELECT id,fixed_version_id,lock_version FROM issues ORDER BY id").fetchall()
+                          result["details"] = db.execute(
+                              "SELECT j.journalized_id,j.user_id,d.old_value,d.value FROM journal_details d "
+                              "JOIN journals j ON j.id=d.journal_id WHERE d.prop_key='fixed_version_id' ORDER BY d.id"
+                          ).fetchall()
+                      elif "issue_categories" in path:
                           result["categories"] = db.execute(
                               "SELECT id,project_id,name,assigned_to_id FROM issue_categories ORDER BY id"
                           ).fetchall()
                           result["issues"] = db.execute("SELECT id,category_id,lock_version FROM issues ORDER BY id").fetchall()
-                      else:
+                      if "issue_categories" not in path:
                           result["watchers"] = db.execute(
                               "SELECT watchable_id,user_id FROM watchers WHERE watchable_type='Issue' ORDER BY 1,2"
                           ).fetchall()
