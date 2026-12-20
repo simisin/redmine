@@ -18,6 +18,7 @@ from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired,
 from python_core_account import ACCOUNT_PATH, read_account
 from python_core_auth import AUTH_MODES, InvalidCredential
 from python_core_attachment_detail import ATTACHMENT_PATH, read_attachment
+from python_core_categories import change_category
 from python_core_custom_fields import FIELD_PATH, read_custom_fields
 from python_core_documents import DOCUMENT_PATH, read_documents
 from python_core_groups import GROUP_PATH, read_groups
@@ -32,7 +33,8 @@ from python_core_queries import QUERY_PATH
 from python_core_search import SEARCH_PATH, read_search
 from python_core_time_entries import TIME_PATH, read_time_entries
 from python_core_users import DEFAULT_AVATAR_SERVER, USER_PATH, read_user, read_user_index
-from python_core_watchers import MAX_BODY as WATCHER_LIMIT, WATCHER_PATH, change_watchers
+from python_core_watchers import WATCHER_PATH, change_watchers
+from python_core_writes import MAX_BODY as WRITE_LIMIT
 from python_core_wiki import WIKI_PATH, WikiRedirect, encoded_wiki_path, read_wiki
 
 CATALOG = {
@@ -71,7 +73,7 @@ class PythonCore:
                  wiki_mode: str = "off", news_mode: str = "off", document_mode: str = "off",
                  file_mode: str = "off", attachment_mode: str = "off", search_mode: str = "off",
                  catalog_mode: str = "off", user_index_mode: str = "off", custom_field_mode: str = "off",
-                 profile_mode: str = "off", watcher_mode: str = "off"):
+                 profile_mode: str = "off", watcher_mode: str = "off", category_write_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -86,12 +88,13 @@ class PythonCore:
         modes = (account_mode, project_mode, issue_mode, time_entry_mode, query_mode,
                  membership_mode, role_mode, group_mode, relation_mode, category_mode, version_mode,
                  wiki_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
-                 catalog_mode, user_index_mode, custom_field_mode, profile_mode, watcher_mode)
+                 catalog_mode, user_index_mode, custom_field_mode, profile_mode, watcher_mode, category_write_mode)
         if any(mode not in AUTH_MODES for mode in modes):
             raise ValueError("Invalid authentication mode")
         self.account_mode = account_mode
         self.profile_mode = profile_mode
         self.watcher_mode = watcher_mode
+        self.category_write_mode = category_write_mode
         self.project_mode = project_mode
         self.issue_mode = issue_mode
         self.time_entry_mode = time_entry_mode
@@ -148,6 +151,8 @@ class PythonCore:
                 headers.append((b"content-length", str(len(body)).encode("ascii")))
             if status >= 400:
                 headers.append((b"cache-control", b"no-store"))
+            elif status in (201, 204):
+                headers.append((b"cache-control", b"private, no-store"))
             await send({"type": "http.response.start", "status": status, "headers": headers})
             await send({"type": "http.response.body", "body": b"" if method == "HEAD" else body})
 
@@ -180,20 +185,23 @@ class PythonCore:
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
                 or raw != path.encode() and not (linked and reader is read_wiki and raw == encoded_wiki_path(linked))):
             return await respond(404)
-        length = 0
+        category = resource and (resource["category"] or resource["index"] == "issue_categories")
+        category_write = category and self.category_write_mode != "off" and method not in ("GET", "HEAD")
+        allowed = ("GET", "HEAD")
         if watcher:
-            allowed = "DELETE" if watcher["user"] else "POST"
-            if method != allowed:
-                return await respond(405, extra=((b"allow", allowed.encode()),))
-            if method == "POST":
-                lengths = [v for k, v in headers if k == b"content-length"]
-                if len(lengths) != 1 or not 1 <= len(lengths[0]) <= 4 or not lengths[0].isdigit():
-                    return await respond(400)
-                length = int(lengths[0])
-                if not 1 <= length <= WATCHER_LIMIT:
-                    return await respond(400)
-        elif method not in ("GET", "HEAD"):
-            return await respond(405, extra=((b"allow", b"GET, HEAD"),))
+            allowed = ("DELETE",) if watcher["user"] else ("POST",)
+        elif category_write:
+            allowed += ("PUT", "PATCH", "DELETE") if resource["category"] else ("POST",)
+        if method not in allowed:
+            return await respond(405, extra=((b"allow", ", ".join(allowed).encode()),))
+        length = 0
+        lengths = [v for k, v in headers if k == b"content-length"]
+        if method in ("POST", "PUT", "PATCH") or category_write and lengths:
+            if len(lengths) != 1 or not 1 <= len(lengths[0]) <= 4 or not lengths[0].isdigit():
+                return await respond(400)
+            length = int(lengths[0])
+            if length > WRITE_LIMIT or not length and method != "DELETE":
+                return await respond(400)
         if (scope.get("query_string") and (not dynamic or fields or watcher)) or any(
             key == b"transfer-encoding" or key == b"content-length" and value != str(length).encode()
             for key, value in headers
@@ -232,7 +240,7 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
-            if watcher and not credentials:
+            if (watcher or category_write) and not credentials:
                 return await respond(401)
             allow_other = False
             if credentials:
@@ -258,8 +266,8 @@ class PythonCore:
                     mode = self.search_mode
                 elif relation:
                     mode = self.relation_mode
-                elif resource and (resource["category"] or resource["index"] == "issue_categories"):
-                    mode = self.category_mode
+                elif category:
+                    mode = self.category_write_mode if category_write else self.category_mode
                 elif resource and (resource["version"] or resource["index"] == "versions"):
                     mode = self.version_mode
                 elif time_entry:
@@ -296,7 +304,19 @@ class PythonCore:
                         status = await asyncio.to_thread(
                             change_watchers, self.database, watcher, credential, headers, bytes(payload),
                         )
-                        return await respond(status, extra=((b"cache-control", b"private, no-store"),) if status == 204 else ())
+                        return await respond(status)
+                    if category_write:
+                        result = await asyncio.to_thread(
+                            change_category, self.database, resource, method, credential, raw_query,
+                            headers, bytes(payload), language,
+                        )
+                        extra = ()
+                        if result.body:
+                            media = b"application/" + resource["format"].encode() + b"; charset=utf-8"
+                            extra = ((b"content-type", media), (b"x-content-type-options", b"nosniff"))
+                        if result.location:
+                            extra += ((b"location", result.location),)
+                        return await respond(result.status, result.body, extra)
                     if project:
                         query = ProjectQuery.parse(project, raw_query, nometa)
                         extension = query.format_name
@@ -354,7 +374,9 @@ class PythonCore:
                             return await respond(302, extra=((b"location", body.location), (b"cache-control", b"no-store")))
                     elif resource:
                         extension = resource["format"]
-                        body = await asyncio.to_thread(read_resource, self.database, resource, raw_query, nometa, credential)
+                        body = await asyncio.to_thread(
+                            read_resource, self.database, resource, raw_query, nometa, credential, language,
+                        )
                     else:
                         root, extension = CATALOG[path]
                         body = await asyncio.to_thread(read_catalog, self.database, root, extension, credential)
@@ -384,7 +406,7 @@ class PythonCore:
         digest = hashlib.sha256(body).hexdigest()[:32].encode("ascii")
         tag = b'"' + digest + b'"'
         cache_headers = ((b"cache-control", CACHE), (b"etag", b"W/" + tag))
-        if linked or time_entry or membership or (role and role["id"]):
+        if linked or time_entry or membership or category or (role and role["id"]):
             cache_headers += ((b"vary", b"Accept-Language"),)
         if any(
             validator.strip() in (b"*", tag, b"W/" + tag)
@@ -420,6 +442,7 @@ def create_app() -> PythonCore:
         group_mode=os.environ.get("REDMINE_PYTHON_CORE_GROUP_MODE", "off"),
         relation_mode=os.environ.get("REDMINE_PYTHON_CORE_RELATION_MODE", "off"),
         category_mode=os.environ.get("REDMINE_PYTHON_CORE_CATEGORY_MODE", "off"),
+        category_write_mode=os.environ.get("REDMINE_PYTHON_CORE_CATEGORY_WRITE_MODE", "off"),
         version_mode=os.environ.get("REDMINE_PYTHON_CORE_VERSION_MODE", "off"),
         wiki_mode=os.environ.get("REDMINE_PYTHON_CORE_WIKI_MODE", "off"),
         news_mode=os.environ.get("REDMINE_PYTHON_CORE_NEWS_MODE", "off"),

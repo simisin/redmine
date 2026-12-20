@@ -3,43 +3,28 @@
 
 from __future__ import annotations
 
-import json
 import re
 import sqlite3
 from pathlib import Path
-from urllib.parse import parse_qsl
-from xml.etree import ElementTree
 
+from python_catalog import WriteOperation
 from python_core_auth import Caller, authenticated_snapshot
 from python_core_issues import access_for_projects
 from python_core_projects import InvalidProjectQuery, project_visibility
 from python_core_users import principal_visible
+from python_core_writes import decode_body, identifier
 
 WATCHER_PATH = re.compile(r"/issues/(?P<issue>[1-9][0-9]{0,18})/watchers(?:/(?P<user>[1-9][0-9]{0,18}))?\.(json|xml)")
-MAX_BODY = 8192
 MAX_USERS = 100
 
 
-def _identifier(value) -> int:
-    if isinstance(value, str) and re.fullmatch("[1-9][0-9]{0,18}", value):
-        value = int(value)
-    if type(value) is not int or not 0 < value < 2**63:
+def _json_ids(data) -> list:
+    if not isinstance(data, dict) or len(data) != 1:
         raise InvalidProjectQuery
-    return value
-
-
-def _single_field(pairs):
-    if len(pairs) != 1:
-        raise InvalidProjectQuery
-    return dict(pairs)
-
-
-def _json_ids(text: str) -> list:
-    data = json.loads(text, object_pairs_hook=_single_field)
-    if isinstance(data, dict) and "user_id" in data:
+    if "user_id" in data:
         return [data["user_id"]]
-    watcher = data.get("watcher") if isinstance(data, dict) else None
-    if isinstance(watcher, dict):
+    watcher = data.get("watcher")
+    if isinstance(watcher, dict) and len(watcher) == 1:
         if "user_id" in watcher:
             return [watcher["user_id"]]
         if isinstance(watcher.get("user_ids"), list):
@@ -47,10 +32,7 @@ def _json_ids(text: str) -> list:
     raise InvalidProjectQuery
 
 
-def _xml_ids(text: str) -> list:
-    if "<!" in text or "\x00" in text:
-        raise InvalidProjectQuery
-    root = ElementTree.fromstring(text)
+def _xml_ids(root) -> list:
     if root.tag != "watcher" or root.attrib or len(root) != 1 or (root.text or "").strip():
         raise InvalidProjectQuery
     field = root[0]
@@ -66,8 +48,7 @@ def _xml_ids(text: str) -> list:
     return [n.text for n in nodes]
 
 
-def _form_ids(text: str) -> list:
-    pairs = parse_qsl(text, keep_blank_values=True, strict_parsing=True, max_num_fields=MAX_USERS)
+def _form_ids(pairs) -> list:
     if len(pairs) == 1 and pairs[0][0] in ("user_id", "watcher[user_id]"):
         return [pairs[0][1]]
     if any(name != "watcher[user_ids][]" for name, _ in pairs):
@@ -76,23 +57,10 @@ def _form_ids(text: str) -> list:
 
 
 def _targets(headers: list, body: bytes) -> list[int]:
-    types = [v.lower() for k, v in headers if k == b"content-type"]
-    if len(types) != 1:
-        raise InvalidProjectQuery
-    media, _, charset = types[0].partition(b";")
-    if charset.strip() not in (b"", b"charset=utf-8"):
-        raise InvalidProjectQuery
-    parser = {b"application/json": _json_ids, b"application/xml": _xml_ids,
-              b"text/xml": _xml_ids, b"application/x-www-form-urlencoded": _form_ids}.get(media.strip())
-    if not parser:
-        raise InvalidProjectQuery
-    try:
-        values = parser(body.decode("utf-8"))
-    except (ValueError, RecursionError, ElementTree.ParseError) as exc:
-        raise InvalidProjectQuery from exc
+    values = decode_body(headers, body, json_fields=_json_ids, xml_fields=_xml_ids, form_fields=_form_ids)
     if not 1 <= len(values) <= MAX_USERS:
         raise InvalidProjectQuery
-    return list(dict.fromkeys(map(_identifier, values)))
+    return list(dict.fromkeys(map(identifier, values)))
 
 
 def _visible(db: sqlite3.Connection, issue: int, caller: Caller, permission: str | None = None) -> bool:
@@ -121,12 +89,12 @@ def _eligible(db: sqlite3.Connection, issue: int, caller: Caller, uid: int) -> b
 
 
 def change_watchers(path: Path, match: re.Match, credential: tuple[bytes, bytes], headers: list, body: bytes) -> int:
-    issue = _identifier(match["issue"])
+    issue = identifier(match["issue"])
     remove = match["user"] is not None
-    targets = [_identifier(match["user"])] if remove else _targets(headers, body)
-    action = sqlite3.SQLITE_DELETE if remove else sqlite3.SQLITE_INSERT
+    targets = [identifier(match["user"])] if remove else _targets(headers, body)
+    action = WriteOperation.REMOVE_WATCHER if remove else WriteOperation.ADD_WATCHER
     permission = "delete_issue_watchers" if remove else "add_issue_watchers"
-    with authenticated_snapshot(path, credential, watcher_action=action) as (db, caller):
+    with authenticated_snapshot(path, credential, operation=action) as (db, caller):
         # Return denials before any change so a valid API key still records its use.
         if not _visible(db, issue, caller, permission):
             return 403

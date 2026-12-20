@@ -9,6 +9,7 @@ from pathlib import Path
 
 from python_catalog import MAX_ROWS, LoginRequired, _identity, document
 from python_core_auth import Caller
+from python_core_locale import caller_language, language_settings, principal_label
 from python_core_projects import (
     ProjectNotFound, ProjectUnavailable, assignees, permissions_for,
     project_roles, project_row, query_parameters, require_visible, resource_snapshot, timestamp,
@@ -86,8 +87,8 @@ def _wiki_pages(db: sqlite3.Connection, project: sqlite3.Row, caller: Caller | N
     return list(pages.values())
 
 
-def _issue_resource(db: sqlite3.Connection, route: re.Match[str], caller: Caller | None,
-                    versions: bool) -> list[dict]:
+def issue_resource_access(db: sqlite3.Connection, route: re.Match[str], caller: Caller | None, *,
+                          versions: bool = False, write: bool = False) -> tuple:
     key = route["key"]
     detail = route["version"] if versions else route["category"]
     if detail is not None:
@@ -104,7 +105,7 @@ def _issue_resource(db: sqlite3.Connection, route: re.Match[str], caller: Caller
         "SELECT DISTINCT name FROM enabled_modules WHERE project_id = ? "
         "AND name IN ('issue_tracking', 'time_tracking')", (pid,),
     )}
-    if "issue_tracking" not in modules:
+    if "issue_tracking" not in modules or write and project["status"] != 1:
         raise ProjectUnavailable
     require_visible(db, project, caller, permission=None)
     roles = project_roles(db, [pid], caller)[pid]
@@ -112,26 +113,42 @@ def _issue_resource(db: sqlite3.Connection, route: re.Match[str], caller: Caller
     if caller and caller.scopes is not None:
         grants.intersection_update(caller.scopes)
     admin = caller is not None and caller.admin
-    if not admin and "view_issues" not in grants:
+    if not admin and (write or "view_issues" not in grants):
         if versions or "manage_categories" not in grants or not any(
             role["builtin"] == 0 and "manage_categories" in permissions_for([role]) for role in roles
         ):
             raise ProjectUnavailable if caller else LoginRequired
+    return project, roles, modules, grants
+
+
+def _issue_resource(db: sqlite3.Connection, route: re.Match[str], caller: Caller | None,
+                    versions: bool, language: bytes) -> list[dict]:
+    project, roles, modules, grants = issue_resource_access(db, route, caller, versions=versions)
     if versions:
+        admin = caller is not None and caller.admin
         hours = "time_tracking" in modules and (admin or "view_time_entries" in grants)
-        return read_versions(db, pid, detail, caller, roles, hours)
-    return _categories(db, _identity(project), detail)
+        return read_versions(db, project["id"], route["version"], caller, roles, hours)
+    return categories(db, _identity(project), route["category"], caller, language)
 
 
-def _categories(db: sqlite3.Connection, project: dict, category: str | None) -> list[dict]:
+def categories(db: sqlite3.Connection, project: dict, category: str | None,
+               caller: Caller | None, language: bytes) -> list[dict]:
     rows = db.execute(
-        "SELECT id, name, assigned_to_id FROM issue_categories WHERE project_id = ? "
-        "AND (? IS NULL OR id = ?) ORDER BY name LIMIT ?",
+        "SELECT c.id, c.name, c.assigned_to_id, u.type FROM issue_categories c "
+        "LEFT JOIN users u ON u.id=c.assigned_to_id WHERE c.project_id = ? "
+        "AND (? IS NULL OR c.id = ?) ORDER BY c.name LIMIT ?",
         (project["id"], category, category, MAX_ROWS + 1),
     ).fetchall()
     if len(rows) > MAX_ROWS or (category is not None and len(rows) != 1):
         raise ValueError("Unexpected category count")
-    names = assignees(db, {_id(row["assigned_to_id"]) for row in rows if row["assigned_to_id"] is not None})
+    builtin = {row["assigned_to_id"]: row["type"] for row in rows
+               if row["type"] in ("AnonymousUser", "GroupAnonymous", "GroupNonMember")}
+    ids = {_id(row["assigned_to_id"]) for row in rows if row["assigned_to_id"] is not None}
+    names = assignees(db, ids - builtin.keys())
+    if builtin:
+        settings = caller_language(db, caller.user["id"] if caller else None, language_settings(db))
+        for uid, kind in builtin.items():
+            names[uid] = {"id": uid, "name": principal_label(settings, language, kind)}
     items = []
     for row in rows:
         item = {"id": _id(row["id"]), "project": project, "name": _text(row["name"], required=True)}
@@ -142,7 +159,7 @@ def _categories(db: sqlite3.Connection, project: dict, category: str | None) -> 
 
 
 def read_resource(path: Path, route: re.Match[str], query: bytes, nometa: bool,
-                  credential: tuple[bytes, bytes] | None = None) -> bytes:
+                  credential: tuple[bytes, bytes] | None = None, language: bytes = b"") -> bytes:
     fmt = route["format"]
     has_count = route["index"] in ("issue_categories", "versions")
     params = query_parameters(query, {"nometa"} if has_count else set())
@@ -151,7 +168,7 @@ def read_resource(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         if route["index"] == "wiki/index":
             items = _wiki_pages(db, project_row(db, route["key"], caller), caller)
             return document("wiki_pages", items, fmt)
-        items = _issue_resource(db, route, caller, versions)
+        items = _issue_resource(db, route, caller, versions, language)
         if not has_count:
             return document("version" if versions else "issue_category", items[0], fmt)
         metadata = {} if nometa or params.get("nometa", "").strip() else {"total_count": len(items)}

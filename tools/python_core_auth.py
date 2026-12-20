@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Share a verified principal and one SQLite transaction across authenticated readers."""
+"""Share a verified principal and one SQLite transaction across authenticated requests."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from python_catalog import ApiDisabled, _boolean, account_snapshot
+from python_catalog import ApiDisabled, WriteOperation, _boolean, account_snapshot
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
@@ -119,11 +119,11 @@ class Caller:
 
 @contextmanager
 def authenticated_snapshot(path: Path, credential: tuple[bytes, bytes], *,
-                           watcher_action: int | None = None) -> Iterator[tuple[sqlite3.Connection, Caller]]:
-    """Commit key usage and any authorized watcher change together."""
+                           operation: WriteOperation | None = None) -> Iterator[tuple[sqlite3.Connection, Caller]]:
+    """Commit key usage and any authorized change together."""
     header, value = credential
     key_auth = header == b"x-redmine-api-key"
-    with account_snapshot(path, record_token_use=key_auth, watcher_action=watcher_action) as db:
+    with account_snapshot(path, record_token_use=key_auth, operation=operation) as db:
         now = datetime.now(UTC)
         if key_auth:
             token = _api_token(db, value)
