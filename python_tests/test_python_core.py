@@ -1847,6 +1847,160 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         content_mail.initialize(self.path)
         return oauth, key, root
 
+    def _comment_credentials(self):
+        oauth, key, _ = self._notice_credentials()
+        self.db.executescript("""
+            ALTER TABLE news ADD COLUMN comments_count INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE comments ADD COLUMN updated_on TEXT;
+            UPDATE news SET comments_count=(SELECT count(*) FROM comments
+                WHERE commented_type='News' AND commented_id=news.id);
+            UPDATE roles SET permissions=permissions || '- :comment_news\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='comment_news view_news';
+            UPDATE settings SET value='---\n- news_comment_added\n' WHERE name='notified_events';
+            INSERT INTO settings VALUES('webhooks_enabled','1');
+        """)
+        return oauth, key
+
+    async def test_news_comment_modes_permissions_and_redirects(self):
+        oauth, key = self._comment_credentials()
+        path = "/news/1/comments"
+        form = {"comment[comments]": "Hello", "comment[author_id]": "23"}
+        async with self._account_client(news_write_mode="oauth+api-key") as client:
+            self.assertEqual(404, (await client.post(path, headers=oauth, data=form)).status_code)
+        async with self._account_client(news_comment_mode="oauth") as client:
+            self.assertEqual(401, (await client.post(path, data=form)).status_code)
+            self.assertEqual(403, (await client.post(path, headers=key, data=form)).status_code)
+            self.assertEqual(405, (await client.delete(path, headers=oauth)).status_code)
+            self.assertEqual(405, (await client.post(path + "/1", headers=oauth, data=form)).status_code)
+            self.assertEqual(400, (await client.post(path + "?a=b", headers=oauth, data=form)).status_code)
+            self.assertEqual(404, (await client.post("/news/888/comments", headers=oauth, data=form)).status_code)
+            for rid in (4, 5, 6):
+                self.assertEqual(403, (await client.post(f"/news/{rid}/comments", headers=oauth, data=form)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='manage_news';")
+            self.assertEqual(403, (await client.post(path, headers=oauth, data=form)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='comment_news';")
+            result = await client.post(path, headers=oauth, data=form)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("https://redmine.example/news/1", result.headers["location"])
+            self.assertEqual(["no-store"], result.headers.get_list("cache-control"))
+            self.assertEqual((21, "Hello", 1), self.db.execute(
+                "SELECT author_id,content,created_on=updated_on FROM comments WHERE id=5").fetchone())
+            self.assertEqual(403, (await client.delete(path + "/5", headers=oauth)).status_code)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_news\n' WHERE id=9;")
+            self.assertEqual(403, (await client.post(path, headers=oauth, data=form)).status_code)
+            self.assertEqual((3,), self.db.execute("SELECT comments_count FROM news WHERE id=1").fetchone())
+
+    async def test_news_comment_public_non_member_and_long_readback(self):
+        oauth, _ = self._comment_credentials()
+        self.db.executescript("""
+            DELETE FROM members WHERE user_id=21 AND project_id=1;
+            UPDATE roles SET permissions='---\n- :comment_news\n- :view_news\n' WHERE id=10;
+            UPDATE oauth_access_tokens SET scopes='comment_news manage_news view_news';
+        """)
+        path = "/news/1/comments"
+        content = "書" * 1500
+        async with self._account_client(news_comment_mode="oauth", news_mode="oauth") as client:
+            # The project's GroupNonMember assignment takes precedence over the built-in role.
+            self.assertEqual(403, (await client.post(path, headers=oauth, json={"comment": {}})).status_code)
+            self.db.executescript("UPDATE roles SET permissions=permissions || '- :comment_news\n- :manage_news\n' WHERE id=8;")
+            response = await client.post(path, headers=oauth, json={"comment": {"comments": content}})
+            self.assertEqual(302, response.status_code)
+            result = await client.get("/news/1.json?include=comments", headers=oauth)
+            self.assertEqual(content, result.json()["news"]["comments"][-1]["content"])
+            self.assertEqual(403, (await client.delete(path + "/5", headers=oauth)).status_code)
+            self.db.executescript("UPDATE projects SET is_public=0 WHERE id=1;")
+            self.assertEqual(403, (await client.post(path, headers=oauth, json={"comment": {}})).status_code)
+
+    async def test_news_comment_blank_and_deletion_scope(self):
+        _, key = self._comment_credentials()
+        path = "/news/1/comments"
+        async with self._account_client(news_comment_mode="oauth+api-key") as client:
+            for fields in ({"comments": " \t　"}, {"content": "Ignored"}, {}):
+                self.assertEqual(302, (await client.post(path, headers=key, json={"comment": fields})).status_code)
+            self.assertEqual(400, (await client.post(path, headers=key, json={"comment": {"comments": []}})).status_code)
+            self.assertEqual(400, (await client.request("DELETE", path + "/2", headers=key, content=b"x")).status_code)
+            for cid in ("3", "4", "999"):
+                self.assertEqual(404, (await client.delete(path + "/" + cid, headers=key)).status_code)
+            self.assertEqual((2,), self.db.execute("SELECT comments_count FROM news WHERE id=1").fetchone())
+            self.assertEqual(302, (await client.delete(path + "/2", headers=key)).status_code)
+            self.assertEqual(404, (await client.delete(path + "/2", headers=key)).status_code)
+            self.assertEqual((1,), self.db.execute("SELECT comments_count FROM news WHERE id=1").fetchone())
+            self.assertEqual([(1,), (3,), (4,)], self.db.execute("SELECT id FROM comments ORDER BY id").fetchall())
+            self.assertEqual([("News", 1), ("Comment", 3)], self.db.execute("SELECT * FROM reactions").fetchall())
+            self.assertIsNone(content_mail.queue.claim(self.path))
+
+    async def test_news_comment_mail_article_watchers_and_stale_comments(self):
+        oauth, key = self._comment_credentials()
+        path = "/news/1/comments"
+        headers = dict(oauth, **{"Content-Type": "application/xml"})
+        body = b"<comment><comments>Review &amp; discuss</comments></comment>"
+        async with self._account_client(news_comment_mode="oauth+api-key") as client:
+            self.assertEqual(302, (await client.post(path, headers=headers, content=body)).status_code)
+            self.assertIsNone(content_mail.queue.claim(self.path))
+            self.db.executescript("""
+                UPDATE users SET language='ja' WHERE id=23;
+                UPDATE news SET created_on='2025-01-02 09:00:00+09:00' WHERE id=1;
+                INSERT INTO watchers(watchable_type,watchable_id,user_id) VALUES('News',1,22),('News',2,23);
+            """)
+            self.assertEqual(302, (await client.post(path, headers=headers, content=body)).status_code)
+            _, message = content_mail.queue.claim(self.path)
+            self.assertEqual("reader@example.test", message["To"])
+            self.assertEqual("Re: [Cookbook] ニュース: Release & notes", message["Subject"])
+            self.assertRegex(str(message["Message-ID"]), r"^<redmine\.comment-6\.\d{14}\.23@")
+            self.assertIn("<redmine.news-1.20250102000000.23@", str(message["References"]))
+            self.assertIn("さんは書きました:", message.get_body(("plain",)).get_content())
+            self.assertIn("Review &amp; discuss", message.get_body(("html",)).get_content())
+            self.db.executescript("INSERT INTO watchers(watchable_type,watchable_id,user_id) VALUES('News',1,23);")
+            self.assertEqual(302, (await client.post(path, headers=headers, content=body)).status_code)
+            self.assertEqual(302, (await client.delete(path + "/7", headers=key)).status_code)
+            self.assertIsNone(content_mail.queue.claim(self.path)[1])
+            self.assertIsNone(content_mail.queue.claim(self.path))
+            self.assertEqual(302, (await client.post(path, headers=headers, content=body)).status_code)
+            self.db.executescript("DELETE FROM watchers WHERE watchable_type='News' AND watchable_id=1;")
+            self.assertIsNone(content_mail.queue.claim(self.path)[1])
+
+    async def test_news_comment_failed_counter_update_restores_reactions(self):
+        _, key = self._comment_credentials()
+        self.db.executescript("""
+            CREATE TRIGGER stop_counter BEFORE UPDATE OF comments_count ON news
+                BEGIN SELECT RAISE(ABORT, 'unavailable'); END;
+        """)
+        async with self._account_client(news_comment_mode="oauth+api-key") as client:
+            self.assertEqual(503, (await client.delete("/news/1/comments/2", headers=key)).status_code)
+        self.assertEqual((2,), self.db.execute("SELECT comments_count FROM news WHERE id=1").fetchone())
+        self.assertEqual((1,), self.db.execute("SELECT commented_id FROM comments WHERE id=2").fetchone())
+        self.assertEqual(("Comment",), self.db.execute("SELECT reactable_type FROM reactions WHERE reactable_id=2").fetchone())
+
+    async def test_news_comment_queue_upgrade_preserves_mail_and_rolls_back(self):
+        oauth, _ = self._comment_credentials()
+        self.db.executescript("""
+            ALTER TABLE python_content_notifications DROP COLUMN comment_id;
+            ALTER TABLE python_content_notifications DROP COLUMN comment_stamp;
+            INSERT INTO watchers(watchable_type,watchable_id,user_id) VALUES('News',1,23);
+            DELETE FROM settings WHERE name='webhooks_enabled';
+            UPDATE settings SET value='---\n- news_added\n- news_comment_added\n' WHERE name='notified_events';
+            UPDATE oauth_access_tokens SET scopes='manage_news comment_news';
+        """)
+        async with self._account_client(news_comment_mode="oauth", news_write_mode="oauth") as client:
+            news = {"news": {"title": "Old queue", "description": "Notice"}}
+            self.assertEqual(204, (await client.post("/projects/1/news.json", headers=oauth, json=news)).status_code)
+            claimed, message = content_mail.queue.claim(self.path)
+            self.assertEqual("[Cookbook] News: Old queue", message["Subject"])
+            self.assertEqual(204, (await client.post("/projects/1/news.json", headers=oauth, json=news)).status_code)
+            path = "/news/1/comments"
+            data = {"comment": {"comments": "New reply"}}
+            self.assertEqual(503, (await client.post(path, headers=oauth, json=data)).status_code)
+            self.assertEqual((2,), self.db.execute("SELECT comments_count FROM news WHERE id=1").fetchone())
+            self.assertEqual((4,), self.db.execute("SELECT count(*) FROM comments").fetchone())
+            content_mail.initialize(self.path)
+            content_mail.initialize(self.path)
+            self.assertEqual(("sending",), self.db.execute(
+                "SELECT state FROM python_content_notifications WHERE id=?", (claimed,)).fetchone())
+            self.assertEqual(302, (await client.post(path, headers=oauth, json=data)).status_code)
+        self.assertEqual("[Cookbook] News: Old queue", content_mail.queue.claim(self.path)[1]["Subject"])
+        self.assertIn("New reply", content_mail.queue.claim(self.path)[1].get_body(("plain",)).get_content())
+        self.assertIsNone(content_mail.queue.claim(self.path))
+
     def _webhook_credentials(self):
         credentials = self._notice_credentials()
         self.db.executescript("""

@@ -10,7 +10,7 @@ from pathlib import Path
 from python_catalog import WriteOperation, _identity
 from python_core_attachments import extension_allowed, sanitize_filename
 from python_core_auth import authenticated_snapshot
-from python_core_content_mail import enqueue as enqueue_notice
+from python_core_content_mail import enqueue as enqueue_notice, enqueue_comment
 from python_core_custom_fields import _list_values
 from python_core_documents import document_detail
 from python_core_file_mail import enqueue as enqueue_files
@@ -30,6 +30,7 @@ from python_news_route import MAX_DESCRIPTION_BYTES as NEWS_LIMIT
 from python_trackers_route import _id
 
 DOCUMENT_ATTACHMENT_PATH = re.compile(r"/documents/(?P<id>[0-9]{1,19})/add_attachment")
+NEWS_COMMENT_PATH = re.compile(r"/news/(?P<id>[0-9]{1,19})/comments(?:/(?P<comment_id>[0-9]{1,19}))?")
 OPERATIONS = {
     "news": {
         "create": (WriteOperation.CREATE_NEWS, "manage_news"),
@@ -52,7 +53,7 @@ def _authorize(db, caller, key, module, permission, *alternatives):
         "SELECT 1 FROM enabled_modules WHERE project_id=? AND name=?", (pid, module),
     ).fetchone():
         raise ProjectUnavailable
-    if module == "news":
+    if permission == "manage_news":
         if not permitted(db, caller, pid, permission):
             raise ProjectUnavailable
         return project, []
@@ -267,6 +268,45 @@ def add_document_attachments(path, route, method, credential, query, headers, bo
         if "document_added" in _list_values(settings.get("notified_events")):
             enqueue_notice(db, project, uid, "attachments", rid, uploads)
         return WriteResponse(302, location=b"https://" + host + f"/documents/{rid}".encode())
+
+
+def change_news_comment(path, route, method, credential, query, headers, body, language, *, host):
+    deleting = method == "DELETE"
+    if query or deleting and body:
+        raise InvalidProjectQuery
+    rid = identifier(route["id"])
+    operation = WriteOperation.DELETE_NEWS_COMMENT if deleting else WriteOperation.CREATE_NEWS_COMMENT
+    permission = "manage_news" if deleting else "comment_news"
+    redirect = WriteResponse(302, location=b"https://" + host + f"/news/{rid}".encode())
+    with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
+        news = db.execute("SELECT project_id,created_on FROM news WHERE id=?", (rid,)).fetchone()
+        if not news:
+            raise ProjectNotFound
+        project, _ = _authorize(db, caller, str(_id(news["project_id"])), "news", permission)
+        if deleting:
+            cid = identifier(route["comment_id"])
+            deleted = db.execute("DELETE FROM comments WHERE id=? AND commented_type='News' AND commented_id=?",
+                                 (cid, rid))
+            if not deleted.rowcount:
+                raise ProjectNotFound
+            db.execute("DELETE FROM reactions WHERE reactable_type='Comment' AND reactable_id=?", (cid,))
+            db.execute("UPDATE news SET comments_count=comments_count-1 WHERE id=?", (rid,))
+        else:
+            attrs = decode_record("comment", headers, body)
+            content = _text_field(attrs.get("comments"))
+            if not (content or "").strip():
+                return redirect
+            uid = caller.user["id"]
+            stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
+            cid = db.execute("""
+                INSERT INTO comments(commented_type,commented_id,author_id,content,created_on,updated_on)
+                VALUES('News',?,?,?,?,?)
+            """, (rid, uid, content, stamp, stamp)).lastrowid
+            # Counter changes bypass News update callbacks in Rails.
+            db.execute("UPDATE news SET comments_count=comments_count+1 WHERE id=?", (rid,))
+            if "news_comment_added" in _list_values(_content_settings(db).get("notified_events")):
+                enqueue_comment(db, project, uid, rid, news["created_on"], cid, stamp)
+    return redirect
 
 
 def change_content(path: Path, route: re.Match, method: str, credential: tuple[bytes, bytes],

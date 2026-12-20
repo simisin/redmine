@@ -40,21 +40,25 @@ def _suppress_self(db, author):
     raise ValueError("Unsupported author preference")
 
 
-def recipients(db, project, author, module, uid=None):
-    """A news subscription can also come from watching the enabled project module."""
+def recipients(db, project, author, module, uid=None, *, watched_news=None):
+    """New articles notify module watchers, replies notify watchers of the specific article."""
     suppress = _suppress_self(db, author)
     membership = "JOIN"
     eligible = "(m.mail_notification=1 OR u.mail_notification='all')"
     if module == "news":
-        membership = "LEFT JOIN" if project["is_public"] == 1 else "JOIN"
+        membership = "LEFT JOIN" if watched_news is not None or project["is_public"] == 1 else "JOIN"
         eligible = """
             u.mail_notification <> 'none' AND (
                 (m.id IS NOT NULL AND trim(u.mail_notification)<>'') OR EXISTS (
-                    SELECT 1 FROM enabled_modules em
-                    JOIN watchers w ON w.watchable_type='EnabledModule' AND w.watchable_id=em.id
+                    SELECT 1 FROM watchers w
                     JOIN users principal ON principal.id=w.user_id AND principal.status=1
                     LEFT JOIN groups_users gu ON principal.type='Group' AND gu.group_id=principal.id
-                    WHERE em.project_id=:pid AND em.name='news' AND (w.user_id=u.id OR gu.user_id=u.id)
+                    WHERE (w.user_id=u.id OR gu.user_id=u.id) AND (
+                        (w.watchable_type='News' AND w.watchable_id=:news) OR
+                        (:news IS NULL AND w.watchable_type='EnabledModule' AND w.watchable_id IN (
+                            SELECT id FROM enabled_modules WHERE project_id=:pid AND name='news'
+                        ))
+                    )
                 )
             )
         """
@@ -67,7 +71,8 @@ def recipients(db, project, author, module, uid=None):
           AND (:suppress=0 OR NOT EXISTS (
               SELECT 1 FROM email_addresses a WHERE a.user_id=:author AND a.address=e.address))
         GROUP BY u.id,e.address ORDER BY u.id,MIN(e.id) LIMIT :limit
-    """, dict(pid=project["id"], uid=uid, suppress=suppress, author=author, limit=MAX_ROWS + 1)).fetchall()
+    """, dict(pid=project["id"], uid=uid, suppress=suppress, author=author, news=watched_news,
+              limit=MAX_ROWS + 1)).fetchall()
     if len(rows) > MAX_ROWS:
         raise ValueError("Too many notification recipients")
     for user in rows:
@@ -88,7 +93,9 @@ def eligible_project(db, row, module, event_name):
     if not project or not author:
         return None
     uid = row["user_id"]
-    if (uid, row["address_id"], row["address"]) not in recipients(db, project, row["author_id"], module, uid):
+    watched_news = row["record_id"] if event_name == "news_comment_added" else None
+    eligible = recipients(db, project, row["author_id"], module, uid, watched_news=watched_news)
+    if (uid, row["address_id"], row["address"]) not in eligible:
         return None
     return project, author[0]
 

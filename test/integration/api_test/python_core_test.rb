@@ -54,7 +54,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     'SELECT id,project_id,category_id,title,description FROM documents ORDER BY id',
     "SELECT customized_id,custom_field_id,value FROM custom_values WHERE customized_type='Document' ORDER BY 1,2,3",
     "SELECT watchable_id,user_id FROM watchers WHERE watchable_type='News' ORDER BY 1,2",
-    "SELECT id,commented_id,content FROM comments WHERE commented_type='News' ORDER BY id",
+    "SELECT id,commented_id,author_id,content,datetime(created_on),datetime(updated_on) FROM comments " \
+    "WHERE commented_type='News' ORDER BY id",
     "SELECT reactable_type,reactable_id,user_id FROM reactions ORDER BY 1,2,3",
     'SELECT id,container_type,container_id,filename,content_type,description FROM attachments ORDER BY id'
   ].freeze
@@ -98,6 +99,36 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     project&.reload&.destroy!
     role&.destroy!
     user&.destroy!
+  end
+
+  test 'content notices for news comments match browser redirects, counters, reactions and mail' do
+    https!
+    password = SecureRandom.base64(24)
+    writer = User.generate!(:language => 'en', :password => password, :password_confirmation => password)
+    writer.pref.update!(:no_self_notified => '1')
+    author = User.generate!(:language => 'en', :mail_notification => 'only_my_events')
+    role = Role.generate!(:permissions => [:view_news, :manage_news, :comment_news])
+    project = Project.generate!(:enabled_module_names => %w[news])
+    [writer, author].each {|member| User.add_to_project(member, project, role)}
+    token = Token.create!(:user => writer, :action => 'api')
+    Rails.logger.silence do
+      with_settings(:notified_events => %w[news_comment_added], :webhooks_enabled => '1', :plain_text_mail => '0',
+                    :protocol => 'https', :host_name => 'redmine.example') do
+        news = News.create!(:project => project, :author => author, :title => 'Report', :description => 'Release')
+        old = Comment.create!(:commented => news, :author => writer, :comments => 'Previous comment')
+        Reaction.create!(:reactable => old, :user => author)
+        clear_enqueued_jobs
+        log_user(writer.login, password)
+        assert_comment_notices(news, old, {'X-Redmine-API-Key' => token.value})
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    project&.reload&.destroy!
+    role&.destroy!
+    author&.destroy!
+    writer&.destroy!
   end
 
   test 'content notices match Rails creation mail and the document attachment action' do
@@ -3336,6 +3367,51 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  def assert_comment_notices(news, old, headers)
+    path = "/news/#{news.id}/comments"
+    steps = [
+      ['POST', path, {:comment => {:comments => '  '}}, 0],
+      ['POST', path, {:comment => {:comments => 'Ready & reviewed', :author_id => news.author_id}}, 1],
+      ['DELETE', "#{path}/#{old.id}", nil, 0]
+    ]
+    writes = steps.map {|method, _, params, _| [method, params]}
+    results = native_responses(steps.map(&:second), :auth_headers => headers, :writes => writes, :stored_state => CONTENT_STATE)
+    steps.zip(results).each do |(method, target, attrs, count), result|
+      before = ActionMailer::Base.deliveries.length
+      perform_enqueued_jobs do
+        if method == 'POST'
+          post target, :params => attrs
+        else
+          delete target
+        end
+      end
+      assert_redirected_to news_path(news)
+      assert_equal 302, result['status']
+      assert_equal response.headers['Location'], result['headers']['location']
+      assert_empty result['hooks']
+      CONTENT_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
+        assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, sql
+      end
+      assert_notice_messages(before, result, count, target, true)
+    end
+  end
+
+  def assert_notice_messages(before, result, count, target, threaded)
+    deliveries = ActionMailer::Base.deliveries.drop(before).sort_by {|message| message.to.first}
+    assert_equal count, deliveries.size, target
+    assert_equal count, result['notices'].size, target
+    deliveries.zip(result['notices']).each do |message, notice|
+      assert_equal message.to, [notice['recipient']]
+      assert_equal message.subject, notice['subject']
+      assert_equal message.text_part.decoded.lines.map(&:strip).reject(&:empty?), notice['text']
+      if threaded
+        assert_equal message.message_id, notice['message_id']
+        assert_equal message.references, notice['references']
+      end
+      yield notice if block_given?
+    end
+  end
+
   def assert_content_notices(headers, user, password, project)
     connection = ActiveRecord::Base.connection
     first = connection.select_value("SELECT seq FROM sqlite_sequence WHERE name='attachments'").to_i + 1
@@ -3372,18 +3448,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       CONTENT_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
         assert_equal connection.select_rows(sql), rows, sql
       end
-      deliveries = ActionMailer::Base.deliveries.drop(before).sort_by {|message| message.to.first}
-      assert_equal count, deliveries.size, target
-      assert_equal count, result['notices'].size, target
-      deliveries.zip(result['notices']).each do |message, notice|
-        assert_equal message.to, [notice['recipient']]
-        assert_equal message.subject, notice['subject']
-        assert_equal message.text_part.decoded.lines.map(&:strip).reject(&:empty?), notice['text']
-        next unless status == 204
-
-        assert_equal message.message_id, notice['message_id']
-        assert_equal message.references, notice['references']
-        assert_includes notice['html'], "/attachments/download/#{first}/notes.txt"
+      assert_notice_messages(before, result, count, target, status == 204) do |notice|
+        assert_includes notice['html'], "/attachments/download/#{first}/notes.txt" if status == 204
       end
     end
   end
@@ -3680,7 +3746,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           mode = "oauth+api-key" if credentials else "off"
           binary = writes and any(path.startswith("/uploads.") for path in sys.argv[7:])
           downloads = writes and any(path.startswith("/attachments/download/") for path in sys.argv[7:])
-          notices = writes and any(path.endswith("/add_attachment") for path in sys.argv[7:])
+          notices = writes and any(path.endswith(("/add_attachment", "/comments")) for path in sys.argv[7:])
           if hooks:
               python_core_webhooks.initialize(database)
           if notices:
@@ -3704,7 +3770,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            membership_write_mode=mode, role_mode=mode, group_mode=mode, group_write_mode=mode,
                            relation_mode=mode, relation_write_mode=mode, category_mode=mode, category_write_mode=mode,
                            version_mode=mode, version_write_mode=mode, project_write_mode=mode,
-                           news_write_mode=mode, document_write_mode=mode,
+                           news_write_mode=mode, news_comment_mode=mode, document_write_mode=mode,
                            wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
                            file_write_mode=mode, document_attachment_mode=mode,
                            search_mode=mode, catalog_mode=mode, user_index_mode=mode, custom_field_mode=mode)

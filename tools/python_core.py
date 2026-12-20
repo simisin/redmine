@@ -21,7 +21,9 @@ from python_core_attachment_detail import ATTACHMENT_PATH, read_attachment
 from python_core_attachment_writes import UPLOAD_PATH, change_attachment, upload
 from python_core_categories import change_category
 from python_core_custom_fields import FIELD_PATH, read_custom_fields
-from python_core_content_writes import DOCUMENT_ATTACHMENT_PATH, add_document_attachments, change_content, create_files
+from python_core_content_writes import (
+    DOCUMENT_ATTACHMENT_PATH, NEWS_COMMENT_PATH, add_document_attachments, change_content, change_news_comment, create_files,
+)
 from python_core_documents import DOCUMENT_PATH, read_documents
 from python_core_downloads import DOWNLOAD_PATH, Download, encoded_download_path, prepare_download
 from python_core_groups import GROUP_PATH, read_groups
@@ -87,7 +89,7 @@ class PythonCore:
                  time_entry_write_mode: str = "off", membership_write_mode: str = "off", group_write_mode: str = "off",
                  project_write_mode: str = "off", news_write_mode: str = "off", document_write_mode: str = "off",
                  attachment_write_mode: str = "off", download_mode: str = "off", file_write_mode: str = "off",
-                 document_attachment_mode: str = "off"):
+                 document_attachment_mode: str = "off", news_comment_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -105,7 +107,7 @@ class PythonCore:
                  catalog_mode, user_index_mode, custom_field_mode, profile_mode, watcher_mode, category_write_mode,
                  version_write_mode, relation_write_mode, time_entry_write_mode, membership_write_mode, group_write_mode,
                  project_write_mode, news_write_mode, document_write_mode, attachment_write_mode, download_mode,
-                 file_write_mode, document_attachment_mode)
+                 file_write_mode, document_attachment_mode, news_comment_mode)
         if any(mode not in AUTH_MODES for mode in modes):
             raise ValueError("Invalid authentication mode")
         self.account_mode = account_mode
@@ -126,6 +128,7 @@ class PythonCore:
         self.group_write_mode = group_write_mode
         self.project_write_mode = project_write_mode
         self.news_write_mode = news_write_mode
+        self.news_comment_mode = news_comment_mode
         self.document_write_mode = document_write_mode
         self.document_attachment_mode = document_attachment_mode
         self.relation_mode = relation_mode
@@ -217,6 +220,7 @@ class PythonCore:
         time_entry = TIME_PATH.fullmatch(path)
         time_issue = TIME_ISSUE_PATH.fullmatch(path) if self.time_entry_write_mode != "off" else None
         document_upload = DOCUMENT_ATTACHMENT_PATH.fullmatch(path) if self.document_attachment_mode != "off" else None
+        comment = NEWS_COMMENT_PATH.fullmatch(path) if self.news_comment_mode != "off" else None
         # Readers that build absolute URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (NEWS_PATH, read_news),
                                 (DOCUMENT_PATH, read_documents), (WIKI_PATH, read_wiki),
@@ -226,7 +230,7 @@ class PythonCore:
                 break
         dynamic = (project or action or resource or queries or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or fields or watcher or binary or download
-                   or document_upload)
+                   or document_upload or comment)
         expected = encoded_download_path(download) if download else path.encode()
         raw = scope.get("raw_path", expected)
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
@@ -251,6 +255,8 @@ class PythonCore:
             write_mode = self.project_write_mode
         elif linked and reader is read_news:
             write_mode = self.news_write_mode
+        elif comment:
+            write_mode = self.news_comment_mode
         elif document_upload:
             write_mode = self.document_attachment_mode
         elif linked and reader is read_documents:
@@ -261,6 +267,8 @@ class PythonCore:
         allowed = ("GET", "HEAD")
         if watcher:
             allowed = ("DELETE",) if watcher["user"] else ("POST",)
+        elif comment:
+            allowed = ("DELETE",) if comment["comment_id"] else ("POST",)
         elif time_issue or binary or document_upload:
             allowed = ("POST",)
         elif group_users:
@@ -399,7 +407,7 @@ class PythonCore:
                         return await respond(status)
                     if resource_write:
                         route = (relation or resource or time_entry or time_issue or membership or group
-                                 or group_users or project or action or linked or binary or document_upload)
+                                 or group_users or project or action or linked or binary or document_upload or comment)
                         storage = self.files if _accepts(self.attachment_write_mode, credential[0]) else None
                         if binary:
                             if self.uploads.locked():
@@ -409,6 +417,8 @@ class PythonCore:
                                                       headers, length, language, receive)
                             if result is None:
                                 return
+                        elif comment:
+                            writer = partial(change_news_comment, host=self.host)
                         elif document_upload:
                             writer = partial(add_document_attachments, files=self.files, host=self.host)
                         elif linked and reader is self.attachment_reader:
@@ -567,6 +577,7 @@ def create_app() -> PythonCore:
         membership_write_mode=os.environ.get("REDMINE_PYTHON_CORE_MEMBERSHIP_WRITE_MODE", "off"),
         project_write_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_WRITE_MODE", "off"),
         news_write_mode=os.environ.get("REDMINE_PYTHON_CORE_NEWS_WRITE_MODE", "off"),
+        news_comment_mode=os.environ.get("REDMINE_PYTHON_CORE_NEWS_COMMENT_MODE", "off"),
         document_write_mode=os.environ.get("REDMINE_PYTHON_CORE_DOCUMENT_WRITE_MODE", "off"),
         document_attachment_mode=os.environ.get("REDMINE_PYTHON_CORE_DOCUMENT_ATTACHMENT_MODE", "off"),
         group_write_mode=os.environ.get("REDMINE_PYTHON_CORE_GROUP_WRITE_MODE", "off"),
