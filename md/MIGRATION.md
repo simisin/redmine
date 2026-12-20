@@ -399,7 +399,7 @@ Each invocation claims at most one pending row. Repeat after `sent` or `skipped`
 
 A rejected destination, connection failure or non-2xx response yields `failed`. A lost response can leave `uncertain` and an interrupted process can leave `sending`. No such row is automatically replayed. Check receiver records before deciding whether another delivery is needed. Stop the worker and route writes back to Rails to disable the trial. Preserve pending rows for reconciliation.
 
-Run `bundle exec rails test test/integration/api_test/python_core_test.rb -i /content_webhooks/` with SQLite to compare the exact Rails job payloads and stored data. Other models and project-wide deletion callbacks remain separate migration work.
+Run `bundle exec rails test test/integration/api_test/python_core_test.rb -i /content_webhooks/` with SQLite to compare the exact Rails job payloads and stored data. When testing a temporary event, use `WebhookPayload.register_model` and restore the original event list in `ensure`. Calling `acts_as_webhookable` again on a shared model duplicates commit callbacks in later tests. Other models and project-wide deletion callbacks remain separate migration work.
 
 #### News and document notifications
 
