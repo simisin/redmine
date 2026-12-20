@@ -164,6 +164,7 @@ class NotificationQueue:
         self.operation = operation
         self.build = build
         self.table = {
+            WriteOperation.DELIVER_ISSUES: "python_issue_notifications",
             WriteOperation.DELIVER_FILES: "python_file_notifications",
             WriteOperation.DELIVER_CONTENT: "python_content_notifications",
         }[operation]

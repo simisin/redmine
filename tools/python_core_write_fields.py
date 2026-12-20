@@ -17,12 +17,13 @@ from python_tracker_xml_route import _text
 
 
 ARRAYS = {
+    "issue": {"watcher_user_ids": ("watcher_user_id", "user_id", "id")},
     "group": {"user_ids": ("user_id", "id")},
     "project": {"tracker_ids": ("tracker_id", "id"), "issue_custom_field_ids": ("issue_custom_field_id", "id"),
                 "enabled_module_names": ("enabled_module_name", "name")},
 }
-BOOLEANS = {"group": {"twofa_required"}, "project": {"is_public", "inherit_members"}}
-ATTACHABLE = {"news", "document"}
+BOOLEANS = {"issue": {"is_private"}, "group": {"twofa_required"}, "project": {"is_public", "inherit_members"}}
+ATTACHABLE = {"issue", "news", "document"}
 
 
 def _json(data, name):
@@ -278,15 +279,24 @@ def _validate(db, pid, field, values, previous):
 
 
 def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_id: int | None, attrs: dict,
-                   roles: list, admin: bool, today: date, errors: list[FieldError]) -> dict:
+                   roles: list, admin: bool, today: date, errors: list[FieldError], *,
+                   tracker=None, rules=None) -> dict:
     """Apply field visibility before validating submitted data or replacing stored rows."""
     requested = _values(attrs)
     validate = record_id is None or "custom_fields" in attrs or "custom_field_values" in attrs
-    fields = db.execute("""
+    scope = ""
+    bindings = [model + "CustomField"]
+    if model == "Issue":
+        scope = """
+            AND (is_for_all=1 OR id IN (SELECT custom_field_id FROM custom_fields_projects WHERE project_id=?))
+            AND id IN (SELECT custom_field_id FROM custom_fields_trackers WHERE tracker_id=?)
+        """
+        bindings.extend((pid, tracker))
+    fields = db.execute(f"""
         SELECT id,name,visible,multiple,field_format,default_value,format_store,possible_values,
                is_required,regexp,min_length,max_length
-        FROM custom_fields WHERE type=? ORDER BY position,id LIMIT ?
-    """, (model + "CustomField", MAX_ROWS + 1)).fetchall()
+        FROM custom_fields WHERE type=? {scope} ORDER BY position,id LIMIT ?
+    """, (*bindings, MAX_ROWS + 1)).fetchall()
     existing = defaultdict(list)
     rows = db.execute("""
         SELECT id,custom_field_id,value FROM custom_values
@@ -302,6 +312,11 @@ def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_i
         fid = field["id"]
         visible = admin or field["visible"] or any(r[0] in role_ids for r in db.execute(
             "SELECT role_id FROM custom_fields_roles WHERE custom_field_id=?", (fid,)))
+        rule = (rules or {}).get(str(fid))
+        if rule == "readonly":
+            visible = False
+        elif rule == "required":
+            field = dict(field, is_required=True)
         old = existing[fid]
         previous = [r["value"] for r in old]
         if visible and fid in requested:

@@ -29,7 +29,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
   end
 
   def queue_adapter_for_test
-    prefixes = %w[test_project_writes_ test_project_deletion_ test_file_writes_ test_content_notices_ test_content_webhooks_]
+    prefixes = %w[test_project_writes_ test_project_deletion_ test_file_writes_ test_content_notices_ test_content_webhooks_
+                  test_issue_creation_]
     ActiveJob::QueueAdapters::TestAdapter.new if name.start_with?(*prefixes)
   end
 
@@ -48,6 +49,135 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     'SELECT j.journalized_id,j.user_id,d.old_value,d.value FROM journal_details d ' \
     "JOIN journals j ON j.id=d.journal_id WHERE d.prop_key='fixed_version_id' ORDER BY d.id"
   ].freeze
+
+  ISSUE_STATE = [
+    'SELECT id,project_id,author_id,tracker_id,status_id,priority_id,subject,description,assigned_to_id,category_id,' \
+    'fixed_version_id,estimated_hours,done_ratio,start_date,due_date,is_private,root_id,lft,rgt,parent_id,lock_version,' \
+    'datetime(created_on),datetime(updated_on),datetime(closed_on) FROM issues ORDER BY id',
+    "SELECT customized_id,custom_field_id,value FROM custom_values WHERE customized_type='Issue' ORDER BY 1,2,3",
+    "SELECT watchable_id,user_id FROM watchers WHERE watchable_type='Issue' ORDER BY 1,2",
+    "SELECT journalized_id,user_id,notes FROM journals WHERE journalized_type='Issue' ORDER BY id"
+  ].freeze
+
+  test 'issue creation matches Rails defaults, fields, watchers and WIP rejection' do
+    https!
+    user = User.generate!(:language => 'en')
+    user.pref.update!(:auto_watch_on => %w[issue_created])
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues, :add_issues, :add_issue_watchers, :set_own_issues_private])
+    User.add_to_project(user, project, role)
+    token = Token.create!(:user => user, :action => 'api')
+    field = IssueCustomField.generate!(:project_ids => [project.id], :tracker_ids => [1], :default_value => 'stable')
+    version = Version.create!(:project => project, :name => 'Next')
+    project.update!(:default_version_id => version.id)
+    IssueBoardLimit.create!(:project => project, :issue_status => Tracker.find(1).default_status, :maximum_issues => 2)
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0',
+                    :default_issue_start_date_to_creation_date => '1', :default_issue_due_date_offset => '3') do
+        path = "/projects/#{project.identifier}/issues.json"
+        attrs = {:subject => 'Release & review', :description => "One\nTwo", :tracker_id => 2, :status_id => 5,
+                 :author_id => 1, :assigned_to_id => 'me', :estimated_hours => '1:30', :is_private => true,
+                 :custom_fields => [{:id => field.id, :value => 'beta'}]}
+        steps = [
+          [:post, '/issues.json', {:subject => 'Missing project', :project_id => 999_999}, 422],
+          [:post, path, {:subject => ''}, 422],
+          [:post, path, {:subject => 'Invalid', :start_date => '2025-01-03', :due_date => '2025-01-01'}, 422],
+          [:post, path, attrs, 201],
+          [:post, '/issues.xml', {:project_id => project.id, :subject => 'Default'}, 201],
+          [:post, path, {:subject => 'Full'}, 422]
+        ]
+        assert_issue_creation(steps, {'X-Redmine-API-Key' => token.value})
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    field&.destroy!
+    project&.reload&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
+  test 'issue creation compares admin mail and webhook payloads with Rails' do
+    https!
+    user = User.generate!(:language => 'en', :admin => true)
+    user.pref.update!(:no_self_notified => '1')
+    reader = User.generate!(:language => 'en', :mail_notification => 'all')
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues, :use_webhooks])
+    User.add_to_project(reader, project, role)
+    token = Token.create!(:user => user, :action => 'api')
+    hook = Webhook.new(:user => reader, :events => %w[issue.created], :active => true, :url => 'https://receiver.example/new')
+    hook.save!(:validate => false)
+    hook.projects << project
+    Rails.logger.silence do
+      with_settings(:notified_events => %w[issue_added], :webhooks_enabled => '1', :plain_text_mail => '0',
+                    :protocol => 'https', :host_name => 'redmine.example') do
+        clear_enqueued_jobs
+        attrs = {:project_id => project.id, :subject => 'Release & review', :description => 'New issue',
+                 :watcher_user_ids => [reader.id], :done_ratio => 40}
+        steps = [[:post, '/issues.json', attrs, 201], [:post, '/issues.json', attrs.merge(:subject => ''), 422]]
+        # Mail may run inline during POST or through the test queue.
+        before = ActionMailer::Base.deliveries.size
+        assert_resource_writes(steps, {'X-Redmine-API-Key' => token.value}, :issue, []) do |path, result|
+          jobs = enqueued_jobs.select {|job| job[:job] == WebhookJob}
+          assert_equal jobs.pluck(:args), result.fetch('hooks'), path
+          assert_equal 1, jobs.size
+          perform_enqueued_jobs(:only => Mailer::DeliveryJob)
+          messages = ActionMailer::Base.deliveries.drop(before)
+          before += messages.size
+          assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('issue_mail')
+          assert_equal [reader.mail], messages.flat_map(&:to) if response.status == 201
+        end
+      end
+    end
+  ensure
+    https!(false)
+    hook&.destroy!
+    token&.destroy!
+    project&.reload&.destroy!
+    role&.destroy!
+    reader&.destroy!
+    user&.destroy!
+  end
+
+  test 'issue creation requires the OAuth write scope and honors workflow rules' do
+    https!
+    user = User.generate!(:language => 'en')
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues, :add_issues])
+    User.add_to_project(user, project, role)
+    WorkflowTransition.create!(:role_id => role.id, :tracker_id => 1, :old_status_id => 0, :new_status_id => 5)
+    WorkflowPermission.create!(:role_id => role.id, :tracker_id => 1, :old_status_id => 5,
+                               :field_name => 'description', :rule => 'required')
+    application = Doorkeeper::Application.create!(
+      :name => 'Create Issue', :redirect_uri => 'http://localhost/callback', :scopes => 'view_issues add_issues'
+    )
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0') do
+        %w[view_issues add_issues].each do |scope|
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => user.id, :scopes => scope, :expires_in => 7200
+          )
+          attrs = {:subject => 'Workflow', :project_id => project.id}
+          steps = [
+            [:post, '/issues.json', attrs, scope == 'add_issues' ? 422 : 403],
+            [:post, '/issues.json', attrs.merge(:description => 'Required'), scope == 'add_issues' ? 201 : 403]
+          ]
+          assert_issue_creation(steps, {'Authorization' => "Bearer #{token.plaintext_token}"})
+        end
+      end
+    end
+  ensure
+    https!(false)
+    if application
+      Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+      application.destroy!
+    end
+    project&.reload&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
 
   CONTENT_STATE = [
     'SELECT id,project_id,author_id,title,summary,description,comments_count FROM news ORDER BY id',
@@ -3338,11 +3468,20 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  def assert_issue_creation(steps, headers)
+    assert_resource_writes(steps, headers, :issue, []) do |path, result|
+      ISSUE_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
+        assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, path
+      end
+    end
+  end
+
   def assert_resource_writes(steps, headers, key, created_ids)
     writes = steps.map do |method, path, attrs, _|
       payload = attrs && (path.include?('/users.') ? attrs : {key => attrs})
       [method.upcase, payload]
     end
+    state = ISSUE_STATE if key == :issue
     state = PROJECT_STATE if key == :project
     state = CONTENT_STATE if [:news, :document].include?(key)
     results = native_responses(steps.map(&:second), :auth_headers => headers, :writes => writes, :stored_state => state)
@@ -3705,6 +3844,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       from python_core import PythonCore
       import python_core_attachment_writes
       import python_core_storage
+      import python_core_issue_writes
+      import python_core_issue_mail
       import python_core_content_writes
       import python_core_content_mail
       import python_core_webhooks
@@ -3726,6 +3867,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       credentials, writes, rails_time, stored_state, run_deletion, project_queue, hooks = json.load(sys.stdin)
       python_core_project_writes.datetime = QueryClock
       python_core_content_writes.datetime = QueryClock
+      python_core_issue_writes.datetime = QueryClock
       python_core_attachment_writes.datetime = QueryClock
       python_core_user_query.datetime = QueryClock
       python_core_time_writes.datetime = QueryClock
@@ -3747,6 +3889,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           binary = writes and any(path.startswith("/uploads.") for path in sys.argv[7:])
           downloads = writes and any(path.startswith("/attachments/download/") for path in sys.argv[7:])
           notices = writes and any(path.endswith(("/add_attachment", "/comments")) for path in sys.argv[7:])
+          creation = writes and any(method == "POST" and path.split("?")[0].endswith(("/issues.json", "/issues.xml"))
+                                    for (method, _), path in zip(writes, sys.argv[7:]))
+          if creation:
+              python_core_issue_mail.initialize(database)
           if hooks:
               python_core_webhooks.initialize(database)
           if notices:
@@ -3770,7 +3916,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            membership_write_mode=mode, role_mode=mode, group_mode=mode, group_write_mode=mode,
                            relation_mode=mode, relation_write_mode=mode, category_mode=mode, category_write_mode=mode,
                            version_mode=mode, version_write_mode=mode, project_write_mode=mode,
-                           news_write_mode=mode, news_comment_mode=mode, document_write_mode=mode,
+                           issue_write_mode=mode, news_write_mode=mode, news_comment_mode=mode, document_write_mode=mode,
                            wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
                            file_write_mode=mode, document_attachment_mode=mode,
                            search_mode=mode, catalog_mode=mode, user_index_mode=mode, custom_field_mode=mode)
@@ -3812,6 +3958,12 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   result["disk_digests"] = sorted(hashlib.sha256(p.read_bytes()).hexdigest()
                                                   for p in files.rglob("*")
                                                   if p.is_file() and p.name != python_core_storage.MARKER)
+              if creation:
+                  result["issue_mail"] = []
+                  while claim := python_core_issue_mail.queue.claim(database):
+                      _, email = claim
+                      assert email is not None
+                      result["issue_mail"].append([str(email["To"]), str(email["Subject"])])
               if notices:
                   result["notices"] = []
                   while claim := python_core_content_mail.queue.claim(database):
@@ -3937,7 +4089,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       thumbnails, language.to_s, File.expand_path(Attachment.storage_path),
       Redmine::Configuration['avatar_server_url'], *paths,
       :stdin_data => JSON.generate([auth_headers, writes, Time.current.to_i, stored_state, run_deletion,
-                                    run_deletion || stored_state == PROJECT_STATE, stored_state == CONTENT_STATE])
+                                    run_deletion || stored_state == PROJECT_STATE, [CONTENT_STATE, ISSUE_STATE].include?(stored_state)])
     )
     assert status.success?, error.lines.last
     JSON.parse(output)

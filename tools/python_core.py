@@ -33,6 +33,7 @@ from python_core_projects import (
     PROJECT_PATH, InvalidProjectQuery, ProjectNotFound, ProjectQuery, ProjectUnavailable, read_projects, resource_snapshot,
 )
 from python_core_resources import RESOURCE_PATH, read_resource
+from python_core_issue_writes import create_issue
 from python_core_issues import ISSUE_PATH, RELATION_PATH, read_issues, read_queries, read_relations
 from python_core_memberships import MEMBERSHIP_PATH, ROLE_PATH, read_memberships, read_roles
 from python_core_membership_writes import change_membership
@@ -77,7 +78,7 @@ class PythonCore:
     def __init__(self, database: Path, public_host: str, *, thumbnails: str = "none",
                  public_scheme: str | None = None, files: Path | None = None,
                  avatar_server: str = DEFAULT_AVATAR_SERVER, account_mode: str = "off",
-                 project_mode: str = "off", issue_mode: str = "off",
+                 project_mode: str = "off", issue_mode: str = "off", issue_write_mode: str = "off",
                  time_entry_mode: str = "off", query_mode: str = "off",
                  membership_mode: str = "off", role_mode: str = "off", group_mode: str = "off",
                  relation_mode: str = "off", category_mode: str = "off", version_mode: str = "off",
@@ -101,7 +102,7 @@ class PythonCore:
         if public_scheme not in (None, "http", "https"):
             raise ValueError("Invalid public scheme")
         self.public_scheme = public_scheme
-        modes = (account_mode, project_mode, issue_mode, time_entry_mode, query_mode,
+        modes = (account_mode, project_mode, issue_mode, issue_write_mode, time_entry_mode, query_mode,
                  membership_mode, role_mode, group_mode, relation_mode, category_mode, version_mode,
                  wiki_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
                  catalog_mode, user_index_mode, custom_field_mode, profile_mode, watcher_mode, category_write_mode,
@@ -118,6 +119,7 @@ class PythonCore:
         self.relation_write_mode = relation_write_mode
         self.project_mode = project_mode
         self.issue_mode = issue_mode
+        self.issue_write_mode = issue_write_mode
         self.time_entry_mode = time_entry_mode
         self.time_entry_write_mode = time_entry_write_mode
         self.query_mode = query_mode
@@ -255,6 +257,8 @@ class PythonCore:
             write_mode = self.project_write_mode
         elif linked and reader is read_news:
             write_mode = self.news_write_mode
+        elif linked and reader is read_issues and not linked["id"]:
+            write_mode = self.issue_write_mode
         elif comment:
             write_mode = self.news_comment_mode
         elif document_upload:
@@ -425,6 +429,8 @@ class PythonCore:
                             writer = partial(change_attachment, files=storage)
                         elif linked and reader is read_documents and linked["index"] == "files":
                             writer = partial(create_files, files=self.files)
+                        elif linked and reader is read_issues:
+                            writer = partial(create_issue, files=storage, host=self.host, thumbnails=self.thumbnails)
                         elif linked:
                             writer = partial(change_content, files=storage, news=reader is read_news, host=self.host,
                                              thumbnails=self.thumbnails)
@@ -571,6 +577,7 @@ def create_app() -> PythonCore:
         profile_mode=os.environ.get("REDMINE_PYTHON_CORE_PROFILE_MODE", "off"),
         watcher_mode=os.environ.get("REDMINE_PYTHON_CORE_WATCHER_MODE", "off"),
         project_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_MODE", "off"),
+        issue_write_mode=os.environ.get("REDMINE_PYTHON_CORE_ISSUE_WRITE_MODE", "off"),
         issue_mode=os.environ.get("REDMINE_PYTHON_CORE_ISSUE_MODE", "off"),
         time_entry_mode=os.environ.get("REDMINE_PYTHON_CORE_TIME_ENTRY_MODE", "off"),
         time_entry_write_mode=os.environ.get("REDMINE_PYTHON_CORE_TIME_ENTRY_WRITE_MODE", "off"),
