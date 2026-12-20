@@ -300,6 +300,20 @@ Compare stored hours separately from API values. Redmine keeps the raw float and
 
 Keep production writes, plugins, attachment fields, Ruby regular expressions and unsupported time zones on Rails. Enabled webhooks cause Python time entry writes to return 503.
 
+### Project membership writes
+
+Set `REDMINE_PYTHON_CORE_MEMBERSHIP_WRITE_MODE` to `oauth` or `oauth+api-key` on a disposable, plugin-free SQLite database. The default is `off`, independent of membership reads. Follow the [watcher transport and SQLite requirements](#issue-watcher-writes). Send UTF-8 JSON, XML rooted at `membership` or URL-encoded fields. Supply Content-Length, stay within 8 KiB and omit query strings.
+
+- POST to `/projects/{id-or-identifier}/memberships.json` or `.xml` with a body such as `{"membership":{"user_id":7,"role_ids":[2,3]}}`. Use a group ID in the same field or `user_ids` for a batch. A 201 response contains the first membership and an absolute `Location`. Append a format suffix for API requests.
+- PUT or PATCH `/memberships/{id}.json` or `.xml` with `role_ids` to replace the editable roles. The principal stays the same. Inherited roles and roles outside the caller's management rights are preserved. Success returns 204.
+- DELETE the detail with an empty body. Success returns 204. Any inherited or unmanaged role prevents deletion and returns 422.
+
+The caller needs an active project, a member role with `manage_members` and the corresponding OAuth scope when using OAuth. Only administrators with the appropriate credentials can override role restrictions. OAuth administrators need the `admin` scope.
+
+Compare individual `member_roles.inherited_from` values after group and parent project changes. Users who join a group later can inherit a role from the group in a child project as well as through the parent. Removal follows each source separately. Removing the last role clears matching project and category defaults. Existing mail preferences stay intact.
+
+Python validates the entire batch before creating memberships. It also preserves the original membership when an edit would leave no roles. In the Rails comparison, an invalid final role returned 422 after deleting the membership. Python returns 422 without that deletion. Limit each input list to 256 IDs. More than 2,048 grant changes or inconsistent inheritance links during removal cause rollback and a 503 response. Keep larger operations, plugins and production writes on Rails.
+
 ### Authenticated project content
 
 Enable each resource separately with `oauth` or `oauth+api-key`. All five switches default to `off` and cover GET and HEAD in JSON and XML. Follow the [account transport requirements](#authenticated-account-reads) and [project key usage rules](#authenticated-project-reads). Use the project role and OAuth scope for each operation. Administrators still need an enabled module and an active or closed project.
@@ -367,7 +381,7 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, migrate project membership creation, updates and deletion. Compare role inheritance, group propagation, permissions, notifications and validation responses against Rails. Keep default traffic on Rails. Issue notification delivery and webhook callbacks remain prerequisites for enabling native issue changes with those settings.
+Next, migrate group creation, updates, deletion and user assignment. Compare built-in group restrictions, custom values, inherited project roles and removal of group references against Rails. Keep default traffic on Rails. Issue notification delivery and webhook callbacks remain prerequisites for enabling native issue changes with those settings.
 
 ### Temporary files and post-merge cleanup
 

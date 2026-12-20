@@ -27,6 +27,107 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     super
   end
 
+  test 'membership writes propagate group grants to users and nested projects and clear assignments' do
+    https!
+    manager = User.generate!(:language => 'en')
+    role = Role.generate!(:permissions => [:manage_members])
+    project = Project.generate!
+    User.add_to_project(manager, project, role)
+    child = Project.generate_with_parent!(project, :inherit_members => true)
+    leaf = Project.generate_with_parent!(child, :inherit_members => true)
+    group = Group.generate!
+    user = User.generate!
+    second = User.generate!
+    group.users << user
+    path = "/projects/#{project.identifier}/memberships.xml"
+    token = nil
+    Rails.logger.silence do
+      token = Token.create!(:user => manager, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      assert_membership_parity(
+        [
+          [:post, path, {}, 422],
+          [:post, path, {:user_id => 9999999, :role_ids => [1]}, 422],
+          [:post, path, {:user_id => manager.id, :role_ids => [2]}, 422],
+          [:post, path, {:user_id => group.id, :role_ids => [9999999]}, 422],
+          [:post, path, {:user_id => group.id, :role_ids => [3, 2]}, 201]
+        ], headers
+      )
+      group_path = "/memberships/#{@membership_ids.last}.json"
+      group.users << second
+      inherited = Member.find_by!(:project => leaf, :user_id => user.id)
+      leaf.update_column(:default_assigned_to_id, user.id)
+      category = IssueCategory.create!(:project => leaf, :name => 'Queue')
+      category.update_column(:assigned_to_id, user.id)
+      assert_membership_parity(
+        [
+          [:delete, "/memberships/#{inherited.id}.xml", nil, 422],
+          [:patch, group_path, {:role_ids => [2, 1]}, 204],
+          [:put, group_path, {:role_ids => [1]}, 204],
+          [:delete, group_path, nil, 204],
+          [:delete, group_path, nil, 404],
+          [:post, "/projects/#{project.id}/memberships.json", {:user_ids => [user.id, second.id], :role_ids => [2]}, 201]
+        ], headers
+      )
+      assert_nil leaf.reload.default_assigned_to_id
+      assert_nil category.reload.assigned_to_id
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    project&.destroy!
+    group&.destroy!
+    user&.destroy!
+    second&.destroy!
+    role&.destroy!
+    manager&.destroy!
+  end
+
+  test 'membership OAuth writes preserve unmanaged roles and require the management scope' do
+    https!
+    manager = User.generate!(:language => 'en')
+    role = Role.generate!(:permissions => [:manage_members], :all_roles_managed => false)
+    role.managed_roles = [Role.find(2), Role.find(3)]
+    project = Project.generate!
+    User.add_to_project(manager, project, role)
+    user = User.generate!
+    path = "/projects/#{project.id}/memberships.json"
+    Rails.logger.silence do
+      application = Doorkeeper::Application.create!(
+        :name => 'Membership Test', :redirect_uri => 'http://localhost/callback', :scopes => 'view_members manage_members'
+      )
+      begin
+        %w[view_members manage_members].each do |scope|
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => manager.id, :scopes => scope, :expires_in => 7200
+          )
+          headers = {'Authorization' => "Bearer #{token.plaintext_token}"}
+          attrs = {:user_id => user.id, :role_ids => [1, 2]}
+          if scope == 'view_members'
+            assert_membership_parity([[:post, path, attrs, 403]], headers)
+          else
+            assert_membership_parity([[:post, path, attrs, 201]], headers)
+            detail = "/memberships/#{@membership_ids.last}.xml"
+            target = Member.find(@membership_ids.last)
+            assert_equal [2], target.role_ids
+            target.member_roles.create!(:role_id => 1)
+            assert_membership_parity([[:put, detail, {:role_ids => [3]}, 204], [:delete, detail, nil, 422]], headers)
+            assert_equal [1, 3], target.reload.role_ids.sort
+          end
+        end
+      ensure
+        Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+        application.destroy!
+      end
+    end
+  ensure
+    https!(false)
+    project&.destroy!
+    user&.destroy!
+    role&.destroy!
+    manager&.destroy!
+  end
+
   test 'time entry writes match Rails validation, defaults, hours and custom values' do
     https!
     project = Project.find(1)
@@ -2690,6 +2791,16 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  def assert_membership_parity(steps, headers)
+    @membership_ids ||= []
+    assert_resource_writes(steps, headers, :membership, @membership_ids) do |path, result|
+      assert_equal Member.order(:id).pluck(:id, :project_id, :user_id, :mail_notification), result['members'], path
+      assert_equal MemberRole.order(:id).pluck(:id, :member_id, :role_id, :inherited_from), result['grants'], path
+      assert_equal Project.order(:id).pluck(:id, :default_assigned_to_id), result['defaults'], path
+      assert_equal IssueCategory.order(:id).pluck(:id, :assigned_to_id), result['assignees'], path
+    end
+  end
+
   def assert_time_write_parity(steps, headers)
     @created_time_ids ||= []
     assert_resource_writes(steps, headers, :time_entry, @created_time_ids) do |path, result|
@@ -2798,7 +2909,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            files=Path(sys.argv[5]), avatar_server=sys.argv[6],
                            account_mode=mode, profile_mode=mode, project_mode=mode, issue_mode=mode, watcher_mode=mode,
                            time_entry_mode=mode, time_entry_write_mode=mode, query_mode=mode, membership_mode=mode,
-                           role_mode=mode, group_mode=mode,
+                           membership_write_mode=mode, role_mode=mode, group_mode=mode,
                            relation_mode=mode, relation_write_mode=mode, category_mode=mode, category_write_mode=mode,
                            version_mode=mode, version_write_mode=mode,
                            wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
@@ -2832,7 +2943,18 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
               if writes:
                   with closing(sqlite3.connect(database)) as db:
-                      if "/time_entries" in path:
+                      if "/memberships" in path:
+                          result["members"] = [
+                              [mid, pid, uid, bool(mail)] for mid, pid, uid, mail in db.execute(
+                                  "SELECT id,project_id,user_id,mail_notification FROM members ORDER BY id"
+                              )
+                          ]
+                          result["grants"] = db.execute(
+                              "SELECT id,member_id,role_id,inherited_from FROM member_roles ORDER BY id"
+                          ).fetchall()
+                          result["defaults"] = db.execute("SELECT id,default_assigned_to_id FROM projects ORDER BY id").fetchall()
+                          result["assignees"] = db.execute("SELECT id,assigned_to_id FROM issue_categories ORDER BY id").fetchall()
+                      elif "/time_entries" in path:
                           result["entries"] = db.execute(
                               "SELECT id,project_id,issue_id,user_id,author_id,activity_id,hours,comments,spent_on,"
                               "tyear,tmonth,tweek FROM time_entries ORDER BY id"

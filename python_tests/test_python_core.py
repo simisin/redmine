@@ -1387,6 +1387,146 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             (files / "2024" / "05" / "stored.bin").unlink()
             self.assertEqual(404, (await client.get(path, headers=key)).status_code)
 
+    def _membership_write_schema(self):
+        self.db.executescript("""
+            ALTER TABLE roles ADD COLUMN all_roles_managed INTEGER DEFAULT 1;
+            CREATE TABLE roles_managed_roles(role_id INTEGER,managed_role_id INTEGER);
+            ALTER TABLE members ADD COLUMN created_on TEXT;
+            ALTER TABLE members ADD COLUMN mail_notification INTEGER DEFAULT 0;
+            CREATE UNIQUE INDEX principal_project ON members(user_id,project_id);
+            ALTER TABLE member_roles RENAME TO previous_grants;
+            CREATE TABLE member_roles(id INTEGER PRIMARY KEY,member_id INTEGER,role_id INTEGER,inherited_from INTEGER);
+            INSERT INTO member_roles SELECT id,member_id,role_id,inherited_from FROM previous_grants;
+            DROP TABLE previous_grants;
+            CREATE TABLE IF NOT EXISTS groups_users(group_id INTEGER,user_id INTEGER);
+            UPDATE roles SET permissions=permissions || '- :manage_members\n' WHERE id=9;
+        """)
+
+    async def test_membership_write_modes_grants_and_role_filtering(self):
+        oauth, key = self._account_credentials()
+        self._membership_write_schema()
+        path = "/projects/cookbook/memberships.json"
+        data = {"membership": {"user_id": 23, "role_ids": [8, 9, 8, 5]}}
+        self.assertEqual(405, (await self.client.post(path, json=data)).status_code)
+        async with self._account_client("off", scheme="http", membership_write_mode="oauth") as client:
+            self.assertEqual(403, (await client.post(path, headers=oauth, json=data)).status_code)
+        async with self._account_client("off", membership_write_mode="oauth") as client:
+            self.assertEqual(401, (await client.post(path, json=data)).status_code)
+            self.assertEqual(403, (await client.post(path, headers=key, json=data)).status_code)
+            self.assertEqual(403, (await client.post(path, headers=oauth, json=data)).status_code)
+            self.db.executescript("""
+                UPDATE oauth_access_tokens SET scopes='manage_members';
+                UPDATE roles SET all_roles_managed=0 WHERE id=9;
+                INSERT INTO roles_managed_roles VALUES(9,8);
+            """)
+            self.assertEqual(403, (await client.post("/projects/2/memberships.json", headers=oauth, json=data)).status_code)
+            self.assertEqual(400, (await client.post(path + "?x=1", headers=oauth, json=data)).status_code)
+            self.assertEqual(405, (await client.patch(path, headers=oauth, json=data)).status_code)
+            result = await client.post(path, headers=oauth, json=data)
+            self.assertEqual(201, result.status_code)
+            self.assertEqual([8], [r["id"] for r in result.json()["membership"]["roles"]])
+            self.assertEqual("https://redmine.example/memberships/9", result.headers["location"])
+            url = "/memberships/9.json"
+            self.assertEqual(403, (await client.get(url, headers=oauth)).status_code)
+            invalid = {"membership": {"role_ids": [9]}}
+            self.assertEqual(422, (await client.put(url, headers=oauth, json=invalid)).status_code)
+            self.assertEqual([(8,)], self.db.execute("SELECT role_id FROM member_roles WHERE member_id=9").fetchall())
+            self.assertEqual(422, (await client.delete("/memberships/1.json", headers=oauth)).status_code)
+            self.db.executescript("UPDATE projects SET status=5 WHERE id=1;")
+            self.assertEqual(403, (await client.delete(url, headers=oauth)).status_code)
+            self.db.executescript("UPDATE projects SET status=1; UPDATE roles SET permissions='' WHERE id=9;")
+            self.assertEqual(403, (await client.delete(url, headers=oauth)).status_code)
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
+            self.assertEqual(403, (await client.delete(url, headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='admin';")
+            self.assertEqual(204, (await client.delete(url, headers=oauth)).status_code)
+
+    async def test_membership_overlapping_grants_and_inherited_assignment_cleanup(self):
+        _, key = self._account_credentials()
+        self._membership_write_schema()
+        self.db.executescript("""
+            INSERT INTO groups_users VALUES(22,23);
+            UPDATE projects SET inherit_members=1,default_assigned_to_id=23 WHERE id=6;
+            UPDATE projects SET default_assigned_to_id=23 WHERE id=1;
+            UPDATE issue_categories SET assigned_to_id=23 WHERE id=1;
+            INSERT INTO issue_categories VALUES(3,6,'Child',23);
+            INSERT INTO members(id,project_id,user_id) VALUES(9,1,23);
+            INSERT INTO member_roles(member_id,role_id) VALUES(9,9);
+        """)
+        async with self._account_client("off", membership_write_mode="oauth+api-key") as client:
+            path = "/memberships/2.xml"
+            edit = {"membership": {"role_ids": [8, 9]}}
+            self.assertEqual(204, (await client.patch(path, headers=key, json=edit)).status_code)
+            self.assertEqual(2, self.db.execute("SELECT count(*) FROM member_roles WHERE member_id=9").fetchone()[0])
+            self.assertEqual(422, (await client.delete("/memberships/9.xml", headers=key)).status_code)
+            edit["membership"]["role_ids"] = [8]
+            self.assertEqual(204, (await client.put(path, headers=key, json=edit)).status_code)
+            self.assertEqual([(9, None)], self.db.execute(
+                "SELECT role_id,inherited_from FROM member_roles WHERE member_id=9").fetchall())
+            self.assertEqual([(23,), (None,)], self.db.execute(
+                "SELECT default_assigned_to_id FROM projects WHERE id IN (1,6) ORDER BY id").fetchall())
+            self.assertEqual([(23,), (None,)], self.db.execute(
+                "SELECT assigned_to_id FROM issue_categories WHERE id IN (1,3) ORDER BY id").fetchall())
+            self.assertEqual(204, (await client.delete("/memberships/9.xml", headers=key)).status_code)
+            self.assertIsNone(self.db.execute("SELECT default_assigned_to_id FROM projects WHERE id=1").fetchone()[0])
+
+    async def test_membership_roleless_delete_and_inconsistent_inheritance_rollback(self):
+        _, key = self._account_credentials()
+        self._membership_write_schema()
+        self.db.executescript("""
+            UPDATE users SET admin=1 WHERE id=21;
+            UPDATE projects SET default_assigned_to_id=23 WHERE id=2;
+            UPDATE issue_categories SET assigned_to_id=23 WHERE project_id=2;
+            INSERT INTO member_roles(member_id,role_id,inherited_from) VALUES(2,9,NULL);
+            INSERT INTO member_roles(member_id,role_id,inherited_from) VALUES(999,8,1);
+        """)
+        async with self._account_client("off", membership_write_mode="oauth+api-key") as client:
+            self.assertEqual(204, (await client.delete("/memberships/8.json", headers=key)).status_code)
+            self.assertIsNone(self.db.execute("SELECT id FROM members WHERE id=8").fetchone())
+            self.assertIsNone(self.db.execute("SELECT default_assigned_to_id FROM projects WHERE id=2").fetchone()[0])
+            self.assertIsNone(self.db.execute("SELECT assigned_to_id FROM issue_categories WHERE project_id=2").fetchone()[0])
+            before = self.db.execute("SELECT * FROM member_roles ORDER BY id").fetchall()
+            self.assertEqual(503, (await client.delete("/memberships/2.json", headers=key)).status_code)
+            self.assertEqual(before, self.db.execute("SELECT * FROM member_roles ORDER BY id").fetchall())
+
+    async def test_membership_atomic_batch_limits_and_concurrent_additions(self):
+        _, key = self._account_credentials()
+        self._membership_write_schema()
+        self.db.executescript("UPDATE users SET admin=1 WHERE id=21; UPDATE projects SET inherit_members=1 WHERE id=6;")
+        async with self._account_client("off", membership_write_mode="oauth+api-key") as client:
+            path = "/projects/1/memberships.json"
+            for users in ([23, 21], [23, 23], [23, 9999]):
+                data = {"membership": {"user_ids": users, "role_ids": [9]}}
+                self.assertEqual(422, (await client.post(path, headers=key, json=data)).status_code)
+            data = {"membership": {"user_id": 23, "role_ids": [8]}}
+            with patch("python_core_membership_writes.MAX_VALUES", 1):
+                self.assertEqual(503, (await client.post(path, headers=key, json=data)).status_code)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM members WHERE id>8").fetchone())
+            requests = [client.post(path, headers=key, json=data) for _ in range(3)]
+            self.assertEqual([201, 422, 422], sorted(r.status_code for r in await asyncio.gather(*requests)))
+            self.assertEqual([(1,), (6,)], self.db.execute("SELECT project_id FROM members WHERE id>8 ORDER BY id").fetchall())
+            with patch("python_core_membership_writes.MAX_VALUES", 1):
+                self.assertEqual(503, (await client.delete("/memberships/9.json", headers=key)).status_code)
+            self.assertEqual(2, self.db.execute("SELECT count(*) FROM members WHERE id>8").fetchone()[0])
+
+    async def test_membership_xml_and_form_roles(self):
+        _, key = self._account_credentials()
+        self._membership_write_schema()
+        async with self._account_client("off", membership_write_mode="oauth+api-key") as client:
+            path = "/projects/1/memberships.xml"
+            xml = b'<membership><user_id>23</user_id><role_ids type="array"><role_id>8</role_id></role_ids></membership>'
+            headers = {**key, "Content-Type": "application/xml"}
+            self.assertEqual(400, (await client.post(path, headers=headers, content=xml.replace(b"array", b"text"))).status_code)
+            result = await client.post(path, headers=headers, content=xml)
+            self.assertEqual(201, result.status_code)
+            self.assertEqual("8", ElementTree.fromstring(result.content).find("roles/role").get("id"))
+            url = result.headers["location"] + ".xml"
+            self.assertEqual(204, (await client.put(url, headers=key, data={"membership[role_ids][]": ["", 9]})).status_code)
+            self.assertEqual([(9,)], self.db.execute("SELECT role_id FROM member_roles WHERE member_id=9").fetchall())
+            for attrs in ({"role_ids": 1}, {"role_ids": [True]}, {"user_id": 23}, {"role_ids": [9], "project_id": 2}):
+                self.assertEqual(400, (await client.put(url, headers=key, json={"membership": attrs})).status_code)
+            self.assertEqual(204, (await client.delete(url, headers=key)).status_code)
+
     async def test_authenticated_memberships_recheck_scope_inherited_access_and_locale(self):
         oauth, key = self._account_credentials()
         self.db.executescript("""
@@ -2849,6 +2989,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
     async def test_standalone_uvicorn_without_a_ruby_runtime(self):
         files = self._attachment_storage()
         oauth, key = self._account_credentials()
+        self._membership_write_schema()
         self._field_schema()
         self.db.executescript("""
             UPDATE custom_fields SET searchable=1;
@@ -2869,6 +3010,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                  "REDMINE_PYTHON_CORE_TIME_ENTRY_WRITE_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_QUERY_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_MEMBERSHIP_MODE": "oauth+api-key",
+                 "REDMINE_PYTHON_CORE_MEMBERSHIP_WRITE_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_ROLE_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_GROUP_MODE": "oauth+api-key",
                  "REDMINE_PYTHON_CORE_RELATION_MODE": "oauth+api-key",
@@ -2930,6 +3072,15 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("api_key", result.json()["user"])
                 self.assertEqual(200, (await client.head("/users/23.xml", headers=key)).status_code)
                 self.db.executescript("UPDATE tokens SET user_id=23;")
+                created = await client.post("/projects/1/memberships.json", headers=key,
+                                            json={"membership": {"user_id": 23, "role_ids": [8]}})
+                self.assertEqual(201, created.status_code)
+                url = f"/memberships/{created.json()['membership']['id']}"
+                self.assertEqual("https://redmine.example" + url, created.headers["location"])
+                url += ".json"
+                self.assertEqual(204, (await client.patch(url, headers=key, json={"membership": {"role_ids": [9]}})).status_code)
+                self.assertEqual(9, (await client.get(url, headers=key)).json()["membership"]["roles"][0]["id"])
+                self.assertEqual(204, (await client.delete(url, headers=key)).status_code)
                 added = await client.post("/issues/1/watchers.json", headers=key, json={"user_id": 23})
                 self.assertEqual(204, added.status_code)
                 self.assertIn(("Issue", 1, 23), self._watchers())

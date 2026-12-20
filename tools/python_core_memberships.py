@@ -53,8 +53,8 @@ def add_member_roles(db: sqlite3.Connection, items: dict[int, dict]) -> None:
         items[row["member_id"]]["roles"].append(role)
 
 
-def _members(db: sqlite3.Connection, project: dict, identifier: int | None,
-             offset: int, limit: int, language: bytes, uid: int | None) -> list[dict]:
+def membership_items(db: sqlite3.Connection, project: dict, identifier: int | None,
+                     offset: int, limit: int, language: bytes, uid: int | None) -> list[dict]:
     condition = "m.project_id=?"
     args = [project["id"]]
     if identifier is not None:
@@ -111,7 +111,7 @@ def read_memberships(path: Path, route: re.Match[str], query: bytes, nometa: boo
             total = db.execute("SELECT count(*) FROM members WHERE project_id=?", (project["id"],)).fetchone()[0]
             metadata = {"total_count": total, "offset": offset, "limit": limit}
         uid = caller.user["id"] if caller else None
-        items = _members(db, _identity(project), identifier, offset, limit, language, uid)
+        items = membership_items(db, _identity(project), identifier, offset, limit, language, uid)
         if detail:
             if len(items) != 1:
                 raise ValueError("Inconsistent membership lookup")
