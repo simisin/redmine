@@ -27,6 +27,110 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     super
   end
 
+  test 'group writes match Rails for custom values, user replacement, builtins and deletion' do
+    https!
+    admin = User.generate!(:admin => true, :language => 'en')
+    field = GroupCustomField.generate!(:name => 'Group code', :field_format => 'string', :visible => true)
+    hidden = GroupCustomField.generate!(:name => 'Private code', :field_format => 'string', :visible => false)
+    values = [{:id => field.id, :value => 'Ops & QA'}, {:id => hidden.id, :value => 'Internal'}]
+    attrs = {:name => 'Release team', :twofa_required => true, :user_ids => [2, 3], :custom_fields => values}
+    token = nil
+    project = nil
+    Rails.logger.silence do
+      token = Token.create!(:user => admin, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      assert_group_parity(
+        [
+          [:post, '/groups.xml', {:name => ''}, 422],
+          [:post, '/groups.json', {:name => 'A TEAM'}, 422],
+          [:post, '/groups.json', {:name => 'x' * 256}, 422],
+          [:put, '/groups/12.xml', {:name => 'Protected'}, 204],
+          [:delete, '/groups/13.json', nil, 204],
+          [:post, '/groups.xml', attrs, 201]
+        ], headers
+      )
+      group = Group.find(@group_ids.last)
+      project = Project.generate!
+      User.add_to_project(group, project, Role.find(2))
+      issue = Issue.generate!(:project => project)
+      issue.update_column(:assigned_to_id, group.id)
+      Watcher.create!(:watchable => issue, :user => group)
+      category = IssueCategory.create!(:project => project, :name => 'Assigned')
+      category.update_column(:assigned_to_id, group.id)
+      project.update_column(:default_assigned_to_id, group.id)
+      path = "/groups/#{group.id}"
+      assert_group_parity(
+        [
+          [:put, "#{path}.json", {:name => 'Release', :user_ids => [3, 5], :twofa_required => false}, 204],
+          [:patch, "#{path}.xml", {:custom_field_values => {field.id.to_s => 'New'}}, 204],
+          [:patch, "#{path}.json", {:name => ''}, 422],
+          [:delete, "#{path}.xml", nil, 204]
+        ], headers
+      )
+      assert_nil issue.reload.assigned_to_id
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    project&.destroy!
+    Group.where(:id => @group_ids).destroy_all if @group_ids
+    field&.destroy!
+    hidden&.destroy!
+    admin&.destroy!
+  end
+
+  test 'group OAuth assignments maintain nested grants when users join and leave' do
+    https!
+    admin = User.generate!(:admin => true, :language => 'en')
+    first = User.generate!
+    second = User.generate!
+    project = Project.generate!
+    group = Group.generate!
+    User.add_to_project(first, project, Role.find(2))
+    User.add_to_project(group, project, [Role.find(2), Role.find(3)])
+    Project.generate_with_parent!(project, :inherit_members => true)
+    users = "/groups/#{group.id}/users"
+    Rails.logger.silence do
+      application = Doorkeeper::Application.create!(
+        :name => 'Group Test', :redirect_uri => 'http://localhost/callback', :scopes => 'view_members admin'
+      )
+      begin
+        %w[view_members admin].each do |scope|
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => admin.id, :scopes => scope, :expires_in => 7200
+          )
+          headers = {'Authorization' => "Bearer #{token.plaintext_token}"}
+          if scope == 'view_members'
+            assert_group_parity([[:post, "#{users}.json", {:user_id => first.id}, 403]], headers)
+          else
+            assert_group_parity(
+              [
+                [:post, "#{users}.xml", {:user_id => first.id}, 204],
+                [:post, "#{users}.json", {:user_id => first.id}, 422],
+                [:post, "#{users}.json", {:user_ids => [first.id, second.id]}, 204],
+                [:delete, "#{users}/#{first.id}.xml", nil, 204],
+                [:delete, "#{users}.json", {:user_ids => [second.id]}, 204],
+                [:post, "#{users}.json", {:user_id => first.id}, 204],
+                [:delete, "/groups/#{group.id}.json", nil, 204]
+              ], headers
+            )
+            assert_equal [2], Member.find_by!(:project => project, :user_id => first.id).role_ids
+          end
+        end
+      ensure
+        Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+        application.destroy!
+      end
+    end
+  ensure
+    https!(false)
+    project&.destroy!
+    Group.find_by(:id => group.id)&.destroy! if group
+    first&.destroy!
+    second&.destroy!
+    admin&.destroy!
+  end
+
   test 'membership writes propagate group grants to users and nested projects and clear assignments' do
     https!
     manager = User.generate!(:language => 'en')
@@ -2768,11 +2872,14 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
   end
 
   def assert_resource_writes(steps, headers, key, created_ids)
-    writes = steps.map {|method, _, attrs, _| [method.upcase, attrs && {key => attrs}]}
+    writes = steps.map do |method, path, attrs, _|
+      payload = attrs && (path.include?('/users.') ? attrs : {key => attrs})
+      [method.upcase, payload]
+    end
     results = native_responses(steps.map(&:second), :auth_headers => headers, :writes => writes)
-    steps.zip(results).each do |(method, path, attrs, expected), result|
-      if attrs
-        public_send(method, path, :params => JSON.generate(key => attrs),
+    steps.zip(results, writes).each do |(method, path, _, expected), result, (_, payload)|
+      if payload
+        public_send(method, path, :params => JSON.generate(payload),
                     :headers => headers.merge('CONTENT_TYPE' => 'application/json'))
       else
         delete path, :headers => headers
@@ -2794,10 +2901,28 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
   def assert_membership_parity(steps, headers)
     @membership_ids ||= []
     assert_resource_writes(steps, headers, :membership, @membership_ids) do |path, result|
-      assert_equal Member.order(:id).pluck(:id, :project_id, :user_id, :mail_notification), result['members'], path
-      assert_equal MemberRole.order(:id).pluck(:id, :member_id, :role_id, :inherited_from), result['grants'], path
-      assert_equal Project.order(:id).pluck(:id, :default_assigned_to_id), result['defaults'], path
-      assert_equal IssueCategory.order(:id).pluck(:id, :assigned_to_id), result['assignees'], path
+      assert_membership_rows(path, result)
+    end
+  end
+
+  def assert_membership_rows(path, result)
+    assert_equal Member.order(:id).pluck(:id, :project_id, :user_id, :mail_notification), result['members'], path
+    assert_equal MemberRole.order(:id).pluck(:id, :member_id, :role_id, :inherited_from), result['grants'], path
+    assert_equal Project.order(:id).pluck(:id, :default_assigned_to_id), result['defaults'], path
+    assert_equal IssueCategory.order(:id).pluck(:id, :assigned_to_id), result['assignees'], path
+  end
+
+  def assert_group_parity(steps, headers)
+    @group_ids ||= []
+    assert_resource_writes(steps, headers, :group, @group_ids) do |path, result|
+      assert_membership_rows(path, result)
+      assert_equal Group.order(:id).pluck(:id, :type, :lastname, :twofa_required, :status, :admin), result['groups'], path
+      links = Group.connection.select_rows('SELECT group_id,user_id FROM groups_users ORDER BY group_id,user_id')
+      assert_equal links, result['links'], path
+      fields = CustomValue.where(:customized_type => 'Principal').order(:customized_id, :custom_field_id, :id)
+      assert_equal fields.pluck(:customized_id, :custom_field_id, :value), result['values'], path
+      assert_equal Issue.order(:id).pluck(:id, :assigned_to_id, :lock_version), result['issues'], path
+      assert_equal Watcher.order(:id).pluck(:id, :user_id), result['subscriptions'], path
     end
   end
 
@@ -2909,7 +3034,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            files=Path(sys.argv[5]), avatar_server=sys.argv[6],
                            account_mode=mode, profile_mode=mode, project_mode=mode, issue_mode=mode, watcher_mode=mode,
                            time_entry_mode=mode, time_entry_write_mode=mode, query_mode=mode, membership_mode=mode,
-                           membership_write_mode=mode, role_mode=mode, group_mode=mode,
+                           membership_write_mode=mode, role_mode=mode, group_mode=mode, group_write_mode=mode,
                            relation_mode=mode, relation_write_mode=mode, category_mode=mode, category_write_mode=mode,
                            version_mode=mode, version_write_mode=mode,
                            wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
@@ -2943,7 +3068,21 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
               if writes:
                   with closing(sqlite3.connect(database)) as db:
-                      if "/memberships" in path:
+                      if path.startswith("/groups"):
+                          result["groups"] = [
+                              [gid, kind, name, bool(required), status, bool(admin)]
+                              for gid, kind, name, required, status, admin in db.execute(
+                                  "SELECT id,type,lastname,twofa_required,status,admin FROM users WHERE type LIKE 'Group%' ORDER BY id"
+                              )
+                          ]
+                          result["links"] = db.execute("SELECT group_id,user_id FROM groups_users ORDER BY 1,2").fetchall()
+                          result["values"] = db.execute(
+                              "SELECT customized_id,custom_field_id,value FROM custom_values "
+                              "WHERE customized_type='Principal' ORDER BY customized_id,custom_field_id,id"
+                          ).fetchall()
+                          result["issues"] = db.execute("SELECT id,assigned_to_id,lock_version FROM issues ORDER BY id").fetchall()
+                          result["subscriptions"] = db.execute("SELECT id,user_id FROM watchers ORDER BY id").fetchall()
+                      if "/memberships" in path or path.startswith("/groups"):
                           result["members"] = [
                               [mid, pid, uid, bool(mail)] for mid, pid, uid, mail in db.execute(
                                   "SELECT id,project_id,user_id,mail_notification FROM members ORDER BY id"

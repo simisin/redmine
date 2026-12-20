@@ -1564,6 +1564,157 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(403, (await client.get("/memberships/7.json", headers=oauth)).status_code)
             self.assertEqual(404, (await client.get("/memberships/999.xml", headers=key)).status_code)
 
+    def _group_write_credentials(self):
+        credentials = self._account_credentials()
+        self._membership_write_schema()
+        self._field_schema()
+        self.db.executescript("""
+            ALTER TABLE users ADD COLUMN twofa_required INTEGER DEFAULT 0;
+            ALTER TABLE user_preferences ADD COLUMN time_zone TEXT;
+            CREATE TABLE watchers(id INTEGER PRIMARY KEY, watchable_type TEXT, watchable_id INTEGER, user_id INTEGER);
+            INSERT INTO custom_fields(id,position,type,name,visible,multiple,field_format) VALUES
+                (43,1,'GroupCustomField','Code',1,0,'string'),(44,2,'GroupCustomField','Private',0,0,'string');
+            UPDATE tokens SET user_id=23;
+        """)
+        return credentials
+
+    async def test_group_write_modes_and_admin_scope(self):
+        oauth, key = self._group_write_credentials()
+        data = {"group": {"name": "New group"}}
+        path = "/groups.json"
+        self.assertEqual(405, (await self.client.post(path, headers=key, json=data)).status_code)
+        self.assertEqual(404, (await self.client.post("/groups/22/users.xml", headers=key, json={"user_id": 21})).status_code)
+        async with self._account_client("off", scheme="http", group_write_mode="oauth") as client:
+            self.assertEqual(403, (await client.post(path, headers=oauth, json=data)).status_code)
+        async with self._account_client("off", group_write_mode="oauth") as client:
+            self.assertEqual(401, (await client.post(path, json=data)).status_code)
+            self.assertEqual(403, (await client.post(path, headers=key, json=data)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='admin';")
+            self.assertEqual(403, (await client.post(path, headers=oauth, json=data)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET resource_owner_id=23,scopes='view_members';")
+            self.assertEqual(403, (await client.delete("/groups/22.xml", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='admin';")
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            self.assertEqual(405, (await client.get("/groups/22/users.xml", headers=oauth)).status_code)
+            self.assertEqual(404, (await client.delete("/groups/21.xml", headers=oauth)).status_code)
+            self.assertEqual(204, (await client.patch("/groups/13.xml", headers=oauth, json=data)).status_code)
+            self.assertEqual(204, (await client.delete("/groups/14.json", headers=oauth)).status_code)
+            result = await client.post("/groups/13/users.json", headers=oauth, json={"user_id": 21})
+            self.assertEqual(403, result.status_code)
+            self.assertEqual(2, self.db.execute("SELECT count(*) FROM users WHERE id IN (13,14)").fetchone()[0])
+            results = await asyncio.gather(*(client.post(path, headers=oauth, json=data) for _ in range(3)))
+            self.assertEqual([201, 422, 422], sorted(r.status_code for r in results))
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=23;")
+            self.assertEqual(403, (await client.delete("/groups/22.json", headers=oauth)).status_code)
+
+    async def test_group_write_custom_values_replacement_and_validation(self):
+        _, key = self._group_write_credentials()
+        async with self._account_client("off", group_write_mode="oauth+api-key", group_mode="oauth+api-key") as client:
+            attrs = {"name": "Engineering", "twofa_required": True, "user_ids": [21],
+                     "custom_field_values": {"43": "Public", "44": "Internal"}}
+            created = await client.post("/groups.json", headers=key, json={"group": attrs})
+            self.assertEqual(201, created.status_code)
+            self.assertEqual("https://redmine.example/groups/24", created.headers["location"])
+            self.assertEqual([{"id": 43, "name": "Code", "value": "Public"}], created.json()["group"]["custom_fields"])
+            url = "/groups/24.xml"
+            self.assertEqual([("Principal", "Public"), ("Principal", "Internal")], self.db.execute(
+                "SELECT customized_type,value FROM custom_values WHERE customized_id=24 ORDER BY custom_field_id").fetchall())
+            for invalid, status in [({"name": "qa & ops"}, 422), ({"user_ids": [9999]}, 404),
+                                    ({"name": " "}, 422), ({"admin": True}, 400), ({"user_ids": [False]}, 400)]:
+                result = await client.put(url, headers=key, json={"group": {"user_ids": [], **invalid}})
+                self.assertEqual(status, result.status_code)
+            self.assertEqual([(24, 21)], self.db.execute("SELECT * FROM groups_users").fetchall())
+            form = {"group[name]": "Engineering II", "group[user_ids][]": ["", 23], "group[twofa_required]": "0"}
+            self.assertEqual(204, (await client.patch(url, headers=key, data=form)).status_code)
+            self.assertEqual([("Engineering II", 0)], self.db.execute(
+                "SELECT lastname,twofa_required FROM users WHERE id=24").fetchall())
+            self.assertEqual([(24, 23)], self.db.execute("SELECT * FROM groups_users").fetchall())
+            self.assertEqual(204, (await client.delete(url, headers=key)).status_code)
+            self.assertEqual(404, (await client.delete(url, headers=key)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM custom_values WHERE customized_id=24").fetchall())
+
+    async def test_group_write_xml_and_incremental_user_routes(self):
+        _, key = self._group_write_credentials()
+        async with self._account_client("off", group_write_mode="oauth+api-key") as client:
+            headers = {**key, "Content-Type": "application/xml"}
+            xml = (b'<group><name>Design</name><twofa_required type="boolean">true</twofa_required>'
+                   b'<user_ids type="array"><user_id>21</user_id></user_ids></group>')
+            created = await client.post("/groups.xml", headers=headers, content=xml)
+            self.assertEqual(201, created.status_code)
+            self.assertEqual("Design", ElementTree.fromstring(created.content).findtext("name"))
+            users = "/groups/24/users.json"
+            result = await client.post(users, headers=key, json={"user_id": 21})
+            self.assertEqual(422, result.status_code)
+            self.assertEqual(["User is invalid"], result.json()["errors"])
+            self.assertEqual(204, (await client.post(users, headers=headers, content=b"<user_id>23</user_id>")).status_code)
+            self.assertEqual(204, (await client.delete(users + "?user_ids[]=21&user_ids[]=23", headers=key)).status_code)
+            self.assertEqual(404, (await client.delete("/groups/24/users/21.json", headers=key)).status_code)
+            self.assertEqual(204, (await client.post(users, headers=key, data={"user_id": 21})).status_code)
+            self.assertEqual(204, (await client.delete("/groups/24/users/21.xml", headers=key)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM groups_users").fetchall())
+
+    async def test_group_user_removal_checks_origins_and_preserves_parallel_grants(self):
+        _, key = self._group_write_credentials()
+        self.db.executescript("""
+            INSERT INTO users(id,type,lastname,status,admin) VALUES(24,'Group','Support',1,0);
+            INSERT INTO members(id,project_id,user_id) VALUES(9,1,24);
+            INSERT INTO member_roles(id,member_id,role_id) VALUES(11,9,8);
+            DELETE FROM member_roles WHERE inherited_from IS NOT NULL;
+        """)
+        async with self._account_client("off", group_write_mode="oauth+api-key") as client:
+            for gid in (22, 24):
+                result = await client.post(f"/groups/{gid}/users.json", headers=key, json={"user_id": 23})
+                self.assertEqual(204, result.status_code)
+            sql = "SELECT role_id,inherited_from FROM member_roles WHERE inherited_from IS NOT NULL ORDER BY id"
+            self.assertEqual([(8, 1), (8, 11)], self.db.execute(sql).fetchall())
+            path = "/groups/22/users/23.json"
+            self.db.executescript("UPDATE member_roles SET role_id=9 WHERE inherited_from=1;")
+            self.assertEqual(503, (await client.delete(path, headers=key)).status_code)
+            self.assertEqual([(9, 1), (8, 11)], self.db.execute(sql).fetchall())
+            self.db.executescript("UPDATE member_roles SET role_id=8 WHERE inherited_from=1;")
+            self.assertEqual(204, (await client.delete(path, headers=key)).status_code)
+            self.assertEqual([(8, 11)], self.db.execute(sql).fetchall())
+            self.assertEqual([(24, 23)], self.db.execute("SELECT * FROM groups_users").fetchall())
+
+    async def test_group_user_changes_in_large_groups(self):
+        _, key = self._group_write_credentials()
+        with self.db:
+            self.db.executemany("INSERT INTO users(id,type,status,admin) VALUES(?,'User',1,0)",
+                                [(uid,) for uid in range(100, 2200)])
+            self.db.execute("INSERT INTO groups_users SELECT 22,id FROM users WHERE id>=100")
+        async with self._account_client("off", group_write_mode="oauth+api-key") as client:
+            result = await client.post("/groups/22/users.json", headers=key, json={"user_id": 23})
+            self.assertEqual(204, result.status_code)
+            self.assertEqual(204, (await client.delete("/groups/22/users/23.xml", headers=key)).status_code)
+            self.assertEqual(2100, self.db.execute("SELECT count(*) FROM groups_users").fetchone()[0])
+
+    async def test_group_write_grant_rollback_and_scoped_cleanup(self):
+        _, key = self._group_write_credentials()
+        self.db.executescript("""
+            UPDATE projects SET inherit_members=1 WHERE id=6;
+            UPDATE projects SET default_assigned_to_id=22 WHERE id=1;
+            UPDATE issue_categories SET assigned_to_id=22 WHERE id=1;
+            UPDATE issues SET assigned_to_id=22 WHERE id=1;
+            INSERT INTO watchers VALUES(1,'Issue',1,22),(2,'Issue',1,21);
+            DELETE FROM member_roles WHERE inherited_from IS NOT NULL;
+        """)
+        async with self._account_client("off", group_write_mode="oauth+api-key") as client:
+            path = "/groups/22.json"
+            attrs = {"group": {"name": "Release team", "user_ids": [23]}}
+            with patch("python_core_membership_writes.MAX_VALUES", 1):
+                self.assertEqual(503, (await client.put(path, headers=key, json=attrs)).status_code)
+            self.assertEqual("QA & Ops", self.db.execute("SELECT lastname FROM users WHERE id=22").fetchone()[0])
+            self.assertFalse(self.db.execute("SELECT 1 FROM groups_users").fetchall())
+            self.assertEqual(204, (await client.put(path, headers=key, json=attrs)).status_code)
+            self.assertEqual(2, self.db.execute("SELECT count(*) FROM member_roles WHERE inherited_from IS NOT NULL").fetchone()[0])
+            self.assertEqual(204, (await client.delete(path, headers=key)).status_code)
+            self.assertEqual([(21,)], self.db.execute("SELECT user_id FROM watchers").fetchall())
+            self.assertFalse(self.db.execute("SELECT 1 FROM member_roles WHERE inherited_from IS NOT NULL").fetchall())
+            self.assertFalse(self.db.execute("SELECT 1 FROM members WHERE user_id=22 OR id>8").fetchall())
+            for table, column in (("issues", "assigned_to_id"), ("issue_categories", "assigned_to_id"),
+                                  ("projects", "default_assigned_to_id")):
+                self.assertIsNone(self.db.execute(f"SELECT {column} FROM {table} WHERE id=1").fetchone()[0])
+
     def _group_credentials(self):
         credentials = self._account_credentials()
         self.db.executescript("""

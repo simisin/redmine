@@ -340,6 +340,11 @@ ISSUE_FIELD_SCOPE = """
 """
 
 
+def field_owner(model: str) -> str:
+    """User and group custom values belong to the Principal base class."""
+    return "Principal" if model in ("User", "Group") else model
+
+
 def add_custom_fields(db: sqlite3.Connection, model: str, items: dict, roles_by_item: dict,
                       *, admin: bool = False) -> None:
     """Apply field grants in the owning project of each record."""
@@ -379,12 +384,10 @@ def add_custom_fields(db: sqlite3.Connection, model: str, items: dict, roles_by_
             and (admin or _boolean(field["visible"]) or role_ids & field_roles[field["id"]])
         }
     values = defaultdict(list)
-    # User and group custom fields are stored against the Principal base class.
-    owner_type = "Principal" if model in ("User", "Group") else model
     rows = db.execute(
         "SELECT customized_id, custom_field_id, value FROM custom_values "
         f"WHERE customized_type=? AND customized_id IN ({marks}) ORDER BY id LIMIT ?",
-        (owner_type, *items, MAX_VALUES + 1),
+        (field_owner(model), *items, MAX_VALUES + 1),
     ).fetchall()
     for index, (item_id, field_id, value) in enumerate(rows):
         if index >= MAX_VALUES:

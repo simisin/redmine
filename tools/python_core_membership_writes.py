@@ -82,7 +82,7 @@ def _parameters(method, headers, body):
     return [identifier(v) if v not in (None, "") else None for v in users or [None]], list(dict.fromkeys(ids))
 
 
-def _bounded(db, sql, args, limit=MAX_VALUES):
+def bounded_rows(db, sql, args, limit=MAX_VALUES):
     rows = db.execute(sql + " LIMIT ?", (*args, limit + 1)).fetchall()
     if len(rows) > limit:
         raise ValueError("Membership operation exceeds row limit")
@@ -95,7 +95,7 @@ def _editable(db, caller, project):
     sql = "SELECT id FROM roles WHERE builtin=0"
     args = ()
     if not caller.admin:
-        rows = _bounded(db, """
+        rows = bounded_rows(db, """
             SELECT DISTINCT r.id,r.permissions,r.all_roles_managed FROM members m
             JOIN member_roles mr ON mr.member_id=m.id JOIN roles r ON r.id=mr.role_id
             WHERE m.project_id=? AND m.user_id=? AND r.builtin=0
@@ -107,7 +107,7 @@ def _editable(db, caller, project):
             args = tuple(r["id"] for r in managers)
             marks = ",".join("?" for _ in args)
             sql += f" AND id IN (SELECT managed_role_id FROM roles_managed_roles WHERE role_id IN ({marks}))"
-    return {row[0] for row in _bounded(db, sql, args)}
+    return {row[0] for row in bounded_rows(db, sql, args)}
 
 
 def _member(db, pid, uid):
@@ -131,21 +131,21 @@ def _validate_batch(db, pid, users, roles):
         occupied.add(uid)
         if principal[0] == "Group":
             # A group earlier in the batch can create a later user's membership.
-            occupied.update(r[0] for r in _bounded(db, "SELECT user_id FROM groups_users WHERE group_id=?", (uid,)))
+            occupied.update(r[0] for r in bounded_rows(db, "SELECT user_id FROM groups_users WHERE group_id=?", (uid,)))
             if len(occupied) > MAX_VALUES:
                 raise ValueError("Too many group members")
     return []
 
 
-class _Grants:
+class GrantChanges:
     def __init__(self, db: sqlite3.Connection):
         self.db = db
         self.remaining = MAX_VALUES
 
-    def add(self, pid, uid, role):
+    def add(self, pid, uid, role, *, inherited_from=None):
         # Match MemberRole callbacks in depth-first order. Only a direct group
         # grant expands users. Each user's grant reaches subprojects separately.
-        stack = [(pid, uid, None)]
+        stack = [(pid, uid, inherited_from)]
         while stack:
             project, principal, origin = stack.pop()
             self.remaining -= 1
@@ -160,14 +160,14 @@ class _Grants:
             grant = self.db.execute(
                 "INSERT INTO member_roles(member_id,role_id,inherited_from) VALUES(?,?,?)", (mid, role, origin),
             ).lastrowid
-            children = _bounded(self.db, """
+            children = bounded_rows(self.db, """
                 SELECT id FROM projects WHERE parent_id=? AND inherit_members=1 ORDER BY lft
             """, (project,), self.remaining - len(stack))
             stack.extend((r[0], principal, grant) for r in reversed(children))
             if origin is None and self.db.execute(
                 "SELECT 1 FROM users WHERE id=? AND type='Group'", (principal,),
             ).fetchone():
-                users = _bounded(self.db, """
+                users = bounded_rows(self.db, """
                     SELECT gu.user_id,u.type FROM groups_users gu LEFT JOIN users u ON u.id=gu.user_id
                     WHERE gu.group_id=? ORDER BY gu.user_id
                 """, (principal,), self.remaining - len(stack))
@@ -183,7 +183,7 @@ class _Grants:
             if self.remaining < len(stack):
                 raise ValueError("Too many grant removals")
             mid, pid, uid = row["member_id"], row["project_id"], row["user_id"]
-            children = _bounded(self.db, GRANTS + " WHERE mr.inherited_from=?", (row["id"],),
+            children = bounded_rows(self.db, GRANTS + " WHERE mr.inherited_from=?", (row["id"],),
                                 self.remaining - len(stack))
             for child in children:
                 # Group#user_added also grants roles from inherited groups to later joiners.
@@ -234,7 +234,7 @@ def change_membership(path: Path, route: re.Match, method: str, credential: tupl
         pid = project["id"]
         editable = _editable(db, caller, project)
         roles = [role for role in requested if role in editable]
-        grants = _Grants(db)
+        grants = GrantChanges(db)
         if method == "POST":
             errors = _validate_batch(db, pid, users, roles)
             if errors:
@@ -247,7 +247,7 @@ def change_membership(path: Path, route: re.Match, method: str, credential: tupl
             location = b"https://" + host + f"/memberships/{mid}".encode()
             return WriteResponse(201, document("membership", item, route["format"]), location)
 
-        rows = _bounded(db, GRANTS + " WHERE mr.member_id=?", (mid,))
+        rows = bounded_rows(db, GRANTS + " WHERE mr.member_id=?", (mid,))
         if member["type"] not in PRINCIPALS:
             raise ValueError("Missing membership principal")
         existing = {r["role_id"] for r in rows}
