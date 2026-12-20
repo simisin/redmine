@@ -10,9 +10,10 @@ from pathlib import Path
 from python_catalog import WriteOperation, _identity
 from python_core_attachments import extension_allowed, sanitize_filename
 from python_core_auth import authenticated_snapshot
+from python_core_content_mail import enqueue as enqueue_notice
 from python_core_custom_fields import _list_values
 from python_core_documents import document_detail
-from python_core_file_mail import enqueue
+from python_core_file_mail import enqueue as enqueue_files
 from python_core_project_tree import permitted
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, permissions_for, project_roles, project_row,
@@ -27,6 +28,7 @@ from python_news_detail_xml_route import _text
 from python_news_route import MAX_DESCRIPTION_BYTES as NEWS_LIMIT
 from python_trackers_route import _id
 
+DOCUMENT_ATTACHMENT_PATH = re.compile(r"/documents/(?P<id>[0-9]{1,19})/add_attachment")
 OPERATIONS = {
     "news": {
         "create": (WriteOperation.CREATE_NEWS, "manage_news"),
@@ -41,10 +43,10 @@ OPERATIONS = {
 }
 
 
-def _authorize(db, caller, key, module, permission):
+def _authorize(db, caller, key, module, permission, *alternatives):
     project = project_row(db, key, caller)
     pid = project["id"]
-    require_visible(db, project, caller, permission)
+    require_visible(db, project, caller, None)
     if project["status"] != 1 or not db.execute(
         "SELECT 1 FROM enabled_modules WHERE project_id=? AND name=?", (pid, module),
     ).fetchone():
@@ -54,7 +56,8 @@ def _authorize(db, caller, key, module, permission):
             raise ProjectUnavailable
         return project, []
     roles = project_roles(db, [pid], caller)[pid]
-    if not caller.admin and permission not in permissions_for(roles):
+    granted = permissions_for(roles)
+    if not caller.admin and not any(p in granted and caller.permits_scope(p) for p in (permission, *alternatives)):
         raise ProjectUnavailable
     return project, roles
 
@@ -238,8 +241,31 @@ def create_files(path, route, method, credential, query, headers, body, language
         FileChanges(path, files).inventory(db, uploads)
         _bind(db, uid, "Version" if version else "Project", version or pid, uploads)
         if "file_added" in _list_values(settings.get("notified_events")):
-            enqueue(db, project, version, uid, uploads)
+            enqueue_files(db, project, version, uid, uploads)
         return WriteResponse(204)
+
+
+def add_document_attachments(path, route, method, credential, query, headers, body, language, *, files, host):
+    if query:
+        raise InvalidProjectQuery
+    rid = identifier(route["id"])
+    with authenticated_snapshot(path, credential, operation=WriteOperation.ADD_DOCUMENT_ATTACHMENTS) as (db, caller):
+        doc = db.execute("SELECT project_id FROM documents WHERE id=?", (rid,)).fetchone()
+        if not doc:
+            raise ProjectNotFound
+        project, _ = _authorize(db, caller, str(_id(doc[0])), "documents", "add_documents", "edit_documents")
+        settings = _content_settings(db)
+        _, raw = decode_files(headers, body, {}, attachments_only=True)
+        errors = []
+        uid = caller.user["id"]
+        uploads = _uploads(db, uid, raw, settings, errors)
+        if errors or not uploads:
+            raise InvalidProjectQuery
+        FileChanges(path, files).inventory(db, uploads)
+        _bind(db, uid, "Document", rid, uploads)
+        if "document_added" in _list_values(settings.get("notified_events")):
+            enqueue_notice(db, project, uid, "attachments", rid, uploads)
+        return WriteResponse(302, location=b"https://" + host + f"/documents/{rid}".encode())
 
 
 def change_content(path: Path, route: re.Match, method: str, credential: tuple[bytes, bytes],
@@ -281,12 +307,15 @@ def change_content(path: Path, route: re.Match, method: str, credential: tuple[b
             fields = prepare_fields(db, model, pid, rid, attrs, roles, caller.admin, local_day(db, uid, now), errors)
         if errors:
             return validation_errors(db, uid, language, errors, route["format"])
-        if action == "create" and model.lower() + "_added" in _list_values(settings.get("notified_events")):
-            raise ValueError("Content mail requires Rails")
+        notify = action == "create" and model.lower() + "_added" in _list_values(settings.get("notified_events"))
+        if notify and uploads:
+            storage.inventory(db, uploads)
         rid = _save(db, news, rid, pid, uid, values, now)
         if not news:
             save_fields(db, model, rid, fields)
         _bind(db, uid, model, rid, uploads)
+        if notify:
+            enqueue_notice(db, project, uid, module, rid)
         if not news and action == "create":
             origin = "https://" + host.decode("ascii")
             result = document_detail(db, _identity(project), rid, route["format"], "include" in params,

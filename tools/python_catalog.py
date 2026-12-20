@@ -362,6 +362,7 @@ _PROJECT_ADD = _TREE | _ADD_GRANTS | {
 _PROJECT_REMOVE = {(sqlite3.SQLITE_DELETE, table, None) for table in (*_PROJECT_LINKS, "custom_values")}
 _BIND_UPLOADS = {(sqlite3.SQLITE_UPDATE, "attachments", column) for column in
                  ("container_type", "container_id", "filename", "content_type", "description")}
+_CONTENT_NOTICE = {(sqlite3.SQLITE_INSERT, "python_content_notifications", None)}
 _REMOVE_FILES = frozenset({
     (sqlite3.SQLITE_DELETE, "attachments", None), (sqlite3.SQLITE_INSERT, "python_attachment_removals", None),
 })
@@ -381,7 +382,10 @@ class WriteOperation(Enum):
     CREATE_FILES = frozenset(_BIND_UPLOADS | {(sqlite3.SQLITE_INSERT, "python_file_notifications", None)})
     DELIVER_FILES = frozenset((sqlite3.SQLITE_UPDATE, "python_file_notifications", column)
                               for column in ("state", "sent_on"))
-    CREATE_NEWS = frozenset(_BIND_UPLOADS | {
+    DELIVER_CONTENT = frozenset((sqlite3.SQLITE_UPDATE, "python_content_notifications", column)
+                               for column in ("state", "sent_on"))
+    ADD_DOCUMENT_ATTACHMENTS = frozenset(_BIND_UPLOADS | _CONTENT_NOTICE)
+    CREATE_NEWS = frozenset(_BIND_UPLOADS | _CONTENT_NOTICE | {
         (sqlite3.SQLITE_INSERT, "news", None), (sqlite3.SQLITE_INSERT, "watchers", None),
     })
     UPDATE_NEWS = frozenset(_BIND_UPLOADS | {
@@ -390,7 +394,7 @@ class WriteOperation(Enum):
     DELETE_NEWS = _REMOVE_FILES | {
         (sqlite3.SQLITE_DELETE, table, None) for table in ("news", "watchers", "comments", "reactions")
     }
-    CREATE_DOCUMENT = frozenset(_BIND_UPLOADS | {
+    CREATE_DOCUMENT = frozenset(_BIND_UPLOADS | _CONTENT_NOTICE | {
         (sqlite3.SQLITE_INSERT, "documents", None), (sqlite3.SQLITE_INSERT, "custom_values", None),
     })
     UPDATE_DOCUMENT = frozenset(_BIND_UPLOADS | {

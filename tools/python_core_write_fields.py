@@ -137,7 +137,7 @@ def decode_record(name: str, headers: list, body: bytes) -> dict:
                        xml_fields=lambda root: _xml(root, name), form_fields=lambda pairs: _form(pairs, name))
 
 
-def decode_files(headers: list, body: bytes, params: dict):
+def decode_files(headers: list, body: bytes, params: dict, *, attachments_only=False):
     """Accept a single file or the indexed attachments used by the Files form."""
     def form(pairs):
         fields, attachments = [], defaultdict(list)
@@ -158,6 +158,8 @@ def decode_files(headers: list, body: bytes, params: dict):
     data = decode_body(headers, body, json_fields=lambda value: value,
                        xml_fields=lambda root: {"file": _xml(root, "file")}, form_fields=form)
     if not isinstance(data, dict):
+        raise InvalidProjectQuery
+    if attachments_only and set(data) != {"attachments"}:
         raise InvalidProjectQuery
     versions = [source["version_id"] for source in (params, data) if "version_id" in source]
     if data.keys() - {"version_id"} == {"file"} and isinstance(data["file"], dict):

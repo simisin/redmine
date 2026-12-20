@@ -371,7 +371,29 @@ Create a document with `{"document":{"title":"Guide","category_id":1}}`. Omit th
 
 For staged files, pass an `uploads` array inside the record or a single top-level `attachments` collection. Use the token from a [binary upload](#binary-uploads-and-attachment-writes) on the same test copy. Only the uploader can claim an unbound attachment. A repeated, unavailable or disallowed file returns 422 without saving the record. Verify the record, watcher, custom values and attachment links together after a failed request. Run `bundle exec rails test test/integration/api_test/python_core_test.rb -i '/content_write|content_OAuth/'` with the test SQLite database to compare responses and stored rows.
 
-Keep multipart requests and browser comments on Rails. Deleting a record with linked files requires initialized attachment writes. Otherwise the service returns 503. It also returns 503 for news writes with webhooks enabled and creates requiring `news_added` or `document_added` mail. Keep those operations on Rails until their side effects are supported.
+Keep browser sessions, multipart requests, comments and news writes with webhooks enabled on Rails. The standalone core returns 503 for news writes with webhooks enabled. Deleting a record with linked files or creating one with uploads and notifications requires [initialized attachment writes](#binary-uploads-and-attachment-writes) for the same credential type.
+
+#### News and document notifications
+
+Use a disposable, plugin-free SQLite database with test addresses and a local SMTP capture service. Before enabling writes with `news_added` or `document_added` in Redmine's notification settings, run the following command. It is safe to repeat.
+
+```sh
+python3 tools/python_core_content_mail.py init "$DATABASE"
+```
+
+Creation queues messages in `python_content_notifications` in the same transaction as the record, watcher and upload changes. A missing queue when mail is required returns 503 and rolls back the write. Ordinary edits do not trigger creation mail. Protect the database and backups because the queue contains addresses.
+
+To add files to an existing document, set `REDMINE_PYTHON_CORE_DOCUMENT_ATTACHMENT_MODE` to `oauth` or `oauth+api-key` and restart. The default is `off`. This independent credential-based adaptation of the Rails browser action accepts only `POST /documents/{id}/add_attachment` without a suffix or query. Use staged tokens from the same uploader and initialized file store. Send JSON such as `{"attachments":[{"token":"..."}]}` or indexed form fields such as `attachments[0][token]`. A non-admin needs `add_documents` or `edit_documents` on the active project with Documents enabled. The OAuth scope must match a granted permission. Success redirects to the document with 302 and queues an attachment summary when `document_added` is enabled.
+
+News considers subscribed members and direct or group watchers of the News module. Documents use project mail preferences. The queue checks up to 256 candidate addresses, applies self-notification preferences and requires view permission. Delivery rechecks the event, project, author, recipient, address, visibility and record identity. It skips stale entries and checks the saved file list for document attachment notices.
+
+```sh
+python3 tools/python_core_content_mail.py deliver-next "$DATABASE" --smtp-port 2525
+```
+
+Each invocation sends at most one message to the relay on `127.0.0.1`. Repeat until `Empty`. A connection failure or explicit SMTP rejection returns the row to `pending`. If the relay may have accepted a message, the row stays in `sending`. Check the relay's records before any manual retry to avoid duplicates.
+
+Run `bundle exec rails test test/integration/api_test/python_core_test.rb -i /content_notices/` with SQLite. Compare stored rows, redirects, recipients, subjects, nonblank text lines and news threading headers. HTML uses simplified escaped markup. Labels fall back to English and file size units use English.
 
 ### Binary uploads and attachment writes
 
@@ -486,7 +508,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, migrate news and document notifications, including attachment notices. Reuse the file notification checks where the recipient rules agree. Continue news webhooks, browser comments and issue creation. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, migrate news webhooks, then browser comments and issue creation. Use the [notification checks](#news-and-document-notifications) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 
