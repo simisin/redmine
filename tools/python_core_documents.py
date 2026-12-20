@@ -88,6 +88,17 @@ def _document(row: sqlite3.Row, project: dict) -> dict:
     return item
 
 
+def document_detail(db, project, identifier, fmt, attachments, origin, thumbnails, language, caller):
+    row = db.execute(DOCUMENTS + " AND d.id=?", (project["id"], identifier)).fetchone()
+    if row is None:
+        raise ProjectNotFound
+    items = {identifier: _document(row, project)}
+    add_custom_fields(db, "Document", items, {identifier: []})
+    if attachments:
+        add_attachments(db, "Document", items, origin, thumbnails, author_resolver(db, language, caller))
+    return document("document", items[identifier], fmt)
+
+
 def read_documents(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                    origin: str, thumbnails: str, language: bytes,
                    credential: tuple[bytes, bytes] | None = None) -> bytes:
@@ -117,18 +128,14 @@ def read_documents(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         if files:
             return document("files", _files(db, pid, order, origin, thumbnails, language, caller), route["format"])
         if detail:
-            rows = db.execute(DOCUMENTS + " AND d.id=?", (pid, int(detail))).fetchall()
-        else:
-            if not (nometa or params.get("nometa", "").strip()):
-                count = db.execute("SELECT count(*) FROM documents WHERE project_id=?", (pid,)).fetchone()[0]
-                metadata = {"total_count": count, "offset": offset, "limit": limit}
-            rows = db.execute(DOCUMENTS + " ORDER BY d.created_on DESC, d.id DESC LIMIT ? OFFSET ?",
-                              (pid, limit, offset)).fetchall()
+            return document_detail(db, project, int(detail), route["format"], includes, origin, thumbnails,
+                                   language, caller)
+        if not (nometa or params.get("nometa", "").strip()):
+            count = db.execute("SELECT count(*) FROM documents WHERE project_id=?", (pid,)).fetchone()[0]
+            metadata = {"total_count": count, "offset": offset, "limit": limit}
+        rows = db.execute(DOCUMENTS + " ORDER BY d.created_on DESC, d.id DESC LIMIT ? OFFSET ?",
+                          (pid, limit, offset)).fetchall()
         items = {row["id"]: _document(row, project) for row in rows}
         # Document serialization checks CustomFieldValue#visible? even for administrators.
         add_custom_fields(db, "Document", items, {identifier: [] for identifier in items})
-        if includes:
-            add_attachments(db, "Document", items, origin, thumbnails, author_resolver(db, language, caller))
-        if detail:
-            return document("document", items[int(detail)], route["format"])
         return document("documents", list(items.values()), route["format"], **metadata)

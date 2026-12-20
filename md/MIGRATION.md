@@ -353,6 +353,26 @@ Use a local test SMTP receiver that cannot forward mail. Run `python3 tools/pyth
 
 Inspect `state`, `message_id` and `sent_on` in `python_project_notifications`. An ineligible address becomes `skipped`. A connection failure or explicit rejection returns the message to `pending`. A relay acknowledgement sets `sent` and records its time. This confirms relay acceptance only. A disconnect during submission or an interrupted worker can leave `sending`. Check that message ID at the relay before considering a manual retry. The worker never retries an uncertain submission automatically.
 
+### News and document writes
+
+On a disposable, plugin-free SQLite copy, set `REDMINE_PYTHON_CORE_NEWS_WRITE_MODE` or `REDMINE_PYTHON_CORE_DOCUMENT_WRITE_MODE` to `oauth` or `oauth+api-key`. Both default to `off` independently of read access. Follow the [watcher transport and SQLite requirements](#issue-watcher-writes). Use UTF-8 JSON, XML or URL-encoded fields and an explicit Content-Length up to 8 KiB. All paths accept either `.json` or `.xml`. The project must be active with the corresponding module enabled.
+
+| Operation | Path | Required permission | Success |
+| --- | --- | --- | --- |
+| POST | `/projects/{key}/news.json` or `/news.json?project_id={key}` | `manage_news` | 204 |
+| PUT, PATCH, DELETE | `/news/{id}.json` | `manage_news` | 204 |
+| POST | `/projects/{key}/documents.json` | `add_documents` | 201 with the document and an absolute Location |
+| PUT, PATCH | `/documents/{id}.json` | `edit_documents` | 204 |
+| DELETE | `/documents/{id}.json` | `delete_documents` | 204 |
+
+Use a project ID or identifier for `{key}`. Send an empty body for DELETE. News requires a member with the permission or an administrator. Create news with `{"news":{"title":"Release","description":"Ready for review"}}` and check the author's watcher row. Editing preserves comments. Deletion removes the news, its watchers, direct reactions and comments. As in Rails, bulk comment deletion leaves reactions to the comments in place.
+
+Create a document with `{"document":{"title":"Guide","category_id":1}}`. Omit the category only when a default exists. Compare custom values and the response timestamp, which uses the last attachment time when available. Add `?include=attachments` to document creation to include attachment metadata.
+
+For staged files, pass an `uploads` array inside the record or a single top-level `attachments` collection. Use the upload token returned by Rails on the matching test copy. Only the uploader can claim an unbound attachment. A repeated, unavailable or disallowed file returns 422 without saving the record. Verify the record, watcher, custom values and attachment links together after a failed request. Run `bundle exec rails test test/integration/api_test/python_core_test.rb -i '/content_write|content_OAuth/'` with the test SQLite database to compare responses and stored rows.
+
+Keep binary uploads, multipart requests, browser comments and physical file deletion on Rails. The Python writer returns 503 for deletes with linked files, news writes with webhooks enabled and creates requiring `news_added` or `document_added` mail. Keep those operations on Rails until their side effects are supported.
+
 ### Authenticated project content
 
 Enable each resource separately with `oauth` or `oauth+api-key`. All five switches default to `off` and cover GET and HEAD in JSON and XML. Follow the [account transport requirements](#authenticated-account-reads) and [project key usage rules](#authenticated-project-reads). Use the project role and OAuth scope for each operation. Administrators still need an enabled module and an active or closed project.
@@ -422,7 +442,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, migrate news and document writes, including permission checks, comments and notification behavior. Continue file and attachment lifecycle work for project deletion. Compare callbacks, mail and webhook behavior with Rails before enabling these paths. Keep default traffic on Rails.
+Next, migrate binary uploads and attachment lifecycle operations. Verify file metadata, shared disk files, rollback, deletion and project cleanup on isolated copies. Continue news and document notifications, webhooks and browser comments. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

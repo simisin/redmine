@@ -20,6 +20,7 @@ from python_core_auth import AUTH_MODES, InvalidCredential
 from python_core_attachment_detail import ATTACHMENT_PATH, read_attachment
 from python_core_categories import change_category
 from python_core_custom_fields import FIELD_PATH, read_custom_fields
+from python_core_content_writes import change_content
 from python_core_documents import DOCUMENT_PATH, read_documents
 from python_core_groups import GROUP_PATH, read_groups
 from python_core_group_writes import GROUP_USERS_PATH, change_group
@@ -82,7 +83,7 @@ class PythonCore:
                  profile_mode: str = "off", watcher_mode: str = "off", category_write_mode: str = "off",
                  version_write_mode: str = "off", relation_write_mode: str = "off",
                  time_entry_write_mode: str = "off", membership_write_mode: str = "off", group_write_mode: str = "off",
-                 project_write_mode: str = "off"):
+                 project_write_mode: str = "off", news_write_mode: str = "off", document_write_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -99,7 +100,7 @@ class PythonCore:
                  wiki_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
                  catalog_mode, user_index_mode, custom_field_mode, profile_mode, watcher_mode, category_write_mode,
                  version_write_mode, relation_write_mode, time_entry_write_mode, membership_write_mode, group_write_mode,
-                 project_write_mode)
+                 project_write_mode, news_write_mode, document_write_mode)
         if any(mode not in AUTH_MODES for mode in modes):
             raise ValueError("Invalid authentication mode")
         self.account_mode = account_mode
@@ -119,6 +120,8 @@ class PythonCore:
         self.group_mode = group_mode
         self.group_write_mode = group_write_mode
         self.project_write_mode = project_write_mode
+        self.news_write_mode = news_write_mode
+        self.document_write_mode = document_write_mode
         self.relation_mode = relation_mode
         self.category_mode = category_mode
         self.version_mode = version_mode
@@ -222,6 +225,10 @@ class PythonCore:
             write_mode = self.group_write_mode
         elif project or action:
             write_mode = self.project_write_mode
+        elif linked and reader is read_news:
+            write_mode = self.news_write_mode
+        elif linked and reader is read_documents and linked["index"] != "files":
+            write_mode = self.document_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
         if watcher:
@@ -234,8 +241,8 @@ class PythonCore:
             allowed = ("POST", "PUT")
         elif resource_write and project:
             allowed += ("PUT", "PATCH", "DELETE") if project["key"] else ("POST",)
-        elif resource_write and (time_entry or membership or group):
-            allowed += ("PUT", "PATCH", "DELETE") if (time_entry or membership or group)["id"] else ("POST",)
+        elif resource_write and (time_entry or membership or group or linked):
+            allowed += ("PUT", "PATCH", "DELETE") if (time_entry or membership or group or linked)["id"] else ("POST",)
         elif resource_write and relation:
             allowed += ("POST",) if relation["issue"] else ("DELETE",)
         elif resource_write:
@@ -298,7 +305,9 @@ class PythonCore:
                 mode = "off"
                 if watcher:
                     mode = self.watcher_mode
-                elif project and not resource_write:
+                elif resource_write:
+                    mode = write_mode
+                elif project:
                     mode = self.project_mode
                 elif linked and reader is read_issues:
                     mode = self.issue_mode
@@ -312,8 +321,6 @@ class PythonCore:
                     mode = self.attachment_mode
                 elif linked and reader is read_search:
                     mode = self.search_mode
-                elif resource_write:
-                    mode = write_mode
                 elif relation:
                     mode = self.relation_mode
                 elif category:
@@ -357,8 +364,11 @@ class PythonCore:
                         return await respond(status)
                     if resource_write:
                         route = (relation or resource or time_entry or time_issue or membership or group
-                                 or group_users or project or action)
-                        if project or action:
+                                 or group_users or project or action or linked)
+                        if linked:
+                            writer = partial(change_content, news=reader is read_news, host=self.host,
+                                             thumbnails=self.thumbnails)
+                        elif project or action:
                             writer = partial(change_project, host=self.host, peer=scope.get("client"))
                         elif group or group_users:
                             writer = partial(change_group, host=self.host)
@@ -505,6 +515,8 @@ def create_app() -> PythonCore:
         time_entry_write_mode=os.environ.get("REDMINE_PYTHON_CORE_TIME_ENTRY_WRITE_MODE", "off"),
         membership_write_mode=os.environ.get("REDMINE_PYTHON_CORE_MEMBERSHIP_WRITE_MODE", "off"),
         project_write_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_WRITE_MODE", "off"),
+        news_write_mode=os.environ.get("REDMINE_PYTHON_CORE_NEWS_WRITE_MODE", "off"),
+        document_write_mode=os.environ.get("REDMINE_PYTHON_CORE_DOCUMENT_WRITE_MODE", "off"),
         group_write_mode=os.environ.get("REDMINE_PYTHON_CORE_GROUP_WRITE_MODE", "off"),
         query_mode=os.environ.get("REDMINE_PYTHON_CORE_QUERY_MODE", "off"),
         membership_mode=os.environ.get("REDMINE_PYTHON_CORE_MEMBERSHIP_MODE", "off"),
