@@ -16,10 +16,13 @@ LOCALES = {path.stem.lower(): path for path in (Path(__file__).resolve().parents
 
 
 @lru_cache(maxsize=512)
-def label(locale: str, key: str, *, indent: int = 2) -> str:
+def label(locale: str, key: str, *, indent: int = 2, form: str | None = None) -> str:
     # Only the single-line plain and quoted labels used in the distribution.
     source = LOCALES[locale].read_text(encoding="utf-8")
-    labels = re.findall(rf"^{' ' * indent}{key}: (.+)$", source, re.M)
+    prefix = rf"^{' ' * indent}{re.escape(key)}:"
+    if form is not None:
+        prefix += rf"\n(?:    .+\n)*?    {re.escape(form)}:"
+    labels = re.findall(prefix + r" (.+)$", source, re.M)
     if not labels and key == "too_long" and indent == 8:
         # Some bundled validation messages use a separate non-singular form.
         labels = re.findall(r"^        too_long:\n(?:          .+\n)*?          other: +(.+)$", source, re.M)

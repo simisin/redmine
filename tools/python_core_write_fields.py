@@ -137,6 +137,46 @@ def decode_record(name: str, headers: list, body: bytes) -> dict:
                        xml_fields=lambda root: _xml(root, name), form_fields=lambda pairs: _form(pairs, name))
 
 
+def decode_files(headers: list, body: bytes, params: dict):
+    """Accept a single file or the indexed attachments used by the Files form."""
+    def form(pairs):
+        fields, attachments = [], defaultdict(list)
+        for key, value in pairs:
+            item = re.fullmatch(r"attachments\[([0-9]+)\]\[([a-z_]+)\]", key)
+            if item:
+                attachments[item[1]].append((item[2], value))
+            else:
+                fields.append((key, value))
+        data = unique_fields(fields)
+        version = {"version_id": data.pop("version_id")} if "version_id" in data else {}
+        if attachments:
+            if data:
+                raise InvalidProjectQuery
+            return dict(version, attachments={key: unique_fields(parts) for key, parts in attachments.items()})
+        return dict(version, file=_form(data.items(), "file"))
+
+    data = decode_body(headers, body, json_fields=lambda value: value,
+                       xml_fields=lambda root: {"file": _xml(root, "file")}, form_fields=form)
+    if not isinstance(data, dict):
+        raise InvalidProjectQuery
+    versions = [source["version_id"] for source in (params, data) if "version_id" in source]
+    if data.keys() - {"version_id"} == {"file"} and isinstance(data["file"], dict):
+        item = data["file"]
+        if "version_id" in item:
+            versions.append(item.pop("version_id"))
+        uploads = [item]
+    elif data.keys() - {"version_id"} == {"attachments"}:
+        uploads = data["attachments"]
+    else:
+        raise InvalidProjectQuery
+    if len(versions) > 1:
+        raise InvalidProjectQuery
+    version = versions[0] if versions else None
+    if isinstance(version, str) and not version.strip():
+        version = None
+    return (None if version is None else identifier(version)), uploads
+
+
 def _values(attrs: dict) -> dict:
     if "custom_fields" in attrs:
         rows = attrs["custom_fields"]

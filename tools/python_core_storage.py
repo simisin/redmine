@@ -53,6 +53,18 @@ def initialize(path, root):
                 digest TEXT NOT NULL, filesize INTEGER NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL,
                 changed_ns INTEGER NOT NULL, UNIQUE(disk_directory,disk_filename))
         """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS python_file_notifications(
+                id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, version_id INTEGER,
+                author_id INTEGER NOT NULL, attachments TEXT NOT NULL, user_id INTEGER NOT NULL,
+                address_id INTEGER NOT NULL, address TEXT NOT NULL, message_id TEXT NOT NULL UNIQUE,
+                state TEXT NOT NULL DEFAULT 'pending', created_on TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                sent_on TEXT)
+        """)
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS python_file_notifications_pending ON python_file_notifications(id)
+            WHERE state='pending'
+        """)
         inserted = db.execute("INSERT OR IGNORE INTO python_attachment_storage VALUES(1,?,?,?,?,?,?)", binding)
         if inserted.rowcount:
             with _directory(root, binding[-2:], "") as parent:
@@ -240,9 +252,9 @@ class FileChanges:
         return chunks
 
     def inventory(self, db, ids):
-        """Include verified disk identities in scheduled project fingerprints."""
+        """Verify the distinct files referenced by a batch of attachment IDs."""
         if len(ids) > MAX_VALUES:
-            raise ValueError("Too many attachment removals")
+            raise ValueError("Too many attachments to verify")
         expected = self.check(db)
         files = {}
         total = 0
