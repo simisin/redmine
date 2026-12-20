@@ -30,6 +30,19 @@ class AttachmentTest < ActiveSupport::TestCase
     Attachment.clear_markdownized_previews
   end
 
+  def test_fixture_attachment_deletion_preserves_upload_inputs
+    set_fixtures_attachments_directory
+    attachment = Attachment.find(16)
+    source = Rails.root.join('test', 'fixtures', 'files', attachment.disk_directory, attachment.disk_filename)
+    assert_not File.identical?(source, attachment.diskfile)
+    bytes = source.binread
+    assert_equal bytes, File.binread(attachment.diskfile)
+    File.delete(attachment.diskfile)
+    set_fixtures_attachments_directory
+    assert_not File.exist?(attachment.diskfile)
+    assert_equal bytes, source.binread
+  end
+
   def test_container_for_new_attachment_should_be_nil
     assert_nil Attachment.new.container
   end

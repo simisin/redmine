@@ -36,6 +36,7 @@ include ObjectHelpers
 require 'net/ldap'
 require 'mocha/minitest'
 require 'fileutils'
+require 'tmpdir'
 
 $redmine_tmp_attachments_directory = "#{Rails.root}/tmp/test/attachments"
 FileUtils.mkdir_p $redmine_tmp_attachments_directory
@@ -120,7 +121,19 @@ class ActiveSupport::TestCase
   end
 
   def set_fixtures_attachments_directory
-    Attachment.storage_path = "#{Rails.root}/test/fixtures/files"
+    # Attachment callbacks can delete files, including during rollback.
+    unless @attachment_fixture_directory
+      @attachment_fixture_directory = Dir.mktmpdir('attachment-fixtures-', Rails.root.join('tmp', 'test'))
+      FileUtils.cp_r(Rails.root.join('test', 'fixtures', 'files').children, @attachment_fixture_directory, :preserve => true)
+    end
+    Attachment.storage_path = @attachment_fixture_directory
+  end
+
+  teardown do
+    if @attachment_fixture_directory
+      set_tmp_attachments_directory
+      FileUtils.remove_entry(@attachment_fixture_directory)
+    end
   end
 
   def with_settings(options, &)

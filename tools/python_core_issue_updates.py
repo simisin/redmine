@@ -9,11 +9,12 @@ from python_core_auth import authenticated_snapshot
 from python_core_content_writes import _bind, _content_settings, _text_field, _uploads
 from python_core_issue_includes import _allowed_statuses, _rows, workflow_roles
 from python_core_issue_mail import enqueue_update
+from python_core_issue_moves import after_project_change, allowed, destination, editable
 from python_core_issue_policy import CORE_FIELDS, _optional, _rules, flag_value, values_for
 from python_core_issue_writes import _over_limit, auto_watchers
 from python_core_issues import project_access
 from python_core_projects import (
-    InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, permissions_for, project_row, tracker_ids,
+    InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row,
 )
 from python_core_storage import FileChanges
 from python_core_time_policy import local_day
@@ -22,30 +23,19 @@ from python_core_write_fields import decode_record, prepare_fields, save_fields
 from python_core_writes import FieldError, WriteResponse, identifier, validation_errors
 
 
-def _allowed(access, issue, permission):
-    pid = issue["project_id"]
-    if access.admin:
-        return True
-    if not access.caller.permits_scope(permission):
-        return False
-    for role in access.roles[pid]:
-        if permission in permissions_for([role]):
-            ids = tracker_ids(role["settings"], permission)
-            if ids is None or issue["tracker_id"] in ids:
-                return True
-    return False
-
-
-def _attributes(db, access, issue, attrs):
+def _authorize_source(db, access, issue):
     pid = issue["project_id"]
     visible, args = access.visible()
     if not db.execute(f"SELECT 1 FROM issues i WHERE i.id=? AND {visible}", (issue["id"], *args)).fetchone():
         raise ProjectUnavailable
     if not any(access.permits(pid, p) for p in ("edit_issues", "edit_own_issues", "add_issue_notes")):
         raise ProjectUnavailable
-    own = issue["author_id"] == access.uid
-    edit = _allowed(access, issue, "edit_issues") or own and _allowed(access, issue, "edit_own_issues")
-    comment = _allowed(access, issue, "add_issue_notes")
+
+
+def _attributes(access, issue, attrs):
+    pid = issue["project_id"]
+    edit = editable(access, issue)
+    comment = allowed(access, issue, "add_issue_notes")
     if not edit:
         attrs = {k: v for k, v in attrs.items() if k in ("notes", "private_notes", "uploads", "is_private")}
     if not comment:
@@ -54,15 +44,9 @@ def _attributes(db, access, issue, attrs):
         attrs.pop("uploads", None)
     if not access.permits(pid, "set_notes_private"):
         attrs.pop("private_notes", None)
-    if "tracker_id" in attrs and _optional(attrs["tracker_id"]) != issue["tracker_id"]:
-        if access.permits(pid, "add_issues"):
-            raise InvalidProjectQuery
-        attrs.pop("tracker_id")
-    if "project_id" in attrs and str(attrs["project_id"]) != str(pid):
-        raise InvalidProjectQuery
     if "parent_issue_id" in attrs and _optional(attrs["parent_issue_id"]) != issue["parent_id"]:
         raise InvalidProjectQuery
-    return {key: "" if value == "none" else value for key, value in attrs.items()}
+    return attrs
 
 
 def _transition(db, access, issue, attrs):
@@ -74,7 +58,7 @@ def _transition(db, access, issue, attrs):
     requested = _optional(attrs.get("status_id"))
     if requested and requested != old and rules.get("status_id") != "readonly":
         item = {"id": issue["id"], "project": {"id": pid}}
-        _allowed_statuses(db, access, item)
+        _allowed_statuses(db, access, item, tracker=tid, initial=old)
         if any(s["id"] == requested for s in item["allowed_statuses"]):
             selected = requested
             rules = _rules(db, roles, tid, selected)
@@ -86,7 +70,7 @@ def _transition(db, access, issue, attrs):
 
 def _check_effects(db, issue, values, status, settings, errors):
     changed = {name for name in values if issue[name] != values[name]}
-    if changed & {"priority_id", "done_ratio", "start_date", "due_date", "estimated_hours", "status_id"}:
+    if changed & {"project_id", "tracker_id", "priority_id", "done_ratio", "start_date", "due_date", "estimated_hours", "status_id"}:
         if issue["parent_id"] or issue["rgt"] > issue["lft"] + 1:
             raise ValueError("Hierarchy recalculation requires Rails")
     if changed & {"start_date", "due_date"} and db.execute("""
@@ -95,8 +79,6 @@ def _check_effects(db, issue, values, status, settings, errors):
         raise ValueError("Dependency scheduling requires Rails")
     if "status_id" not in changed:
         return
-    if _over_limit(db, issue["project_id"], status["id"], new_slots=1):
-        errors.append(FieldError("status", "error_kanban_wip_limit_reached"))
     if not issue["was_closed"] and status["is_closed"] and settings.get("close_duplicate_issues", "1") == "1":
         if db.execute("""
             SELECT 1 FROM issue_relations r JOIN issues i ON i.id=r.issue_from_id
@@ -121,10 +103,12 @@ def _string(value, name):
 def _details(issue, values, tracker, fields):
     # Rails records core attributes in schema order, then custom fields in display order.
     disabled = {name for bit, name in enumerate(CORE_FIELDS) if (tracker["fields_bits"] or 0) & (1 << bit)}
-    for name in issue.keys():
-        if name not in values or name in disabled:
+    previous = {name for bit, name in enumerate(CORE_FIELDS) if issue["previous_bits"] & (1 << bit)}
+    names = [name for name in issue.keys() if name in values]
+    for name in sorted(names, key=disabled.__contains__):
+        if name in disabled and name in previous:
             continue
-        old, new = issue[name], values[name]
+        old, new = None if name in previous else issue[name], values[name]
         if old != new and not (old in (None, "") and new in (None, "")):
             yield "attr", name, _string(old, name), _string(new, name)
     for fid, (rows, after, multiple) in fields.items():
@@ -196,6 +180,8 @@ def _save(db, storage, project, access, issue, attrs, values, fields, tracker, s
         """, (*changes.values(), iid, issue["lock_version"]))
         if saved.rowcount != 1:
             raise ValueError("Issue changed during update")
+    if "project_id" in changes:
+        after_project_change(db, issue, project["id"], settings, stamp)
     save_fields(db, "Issue", iid, fields)
     _bind(db, access.uid, "Issue", iid, uploads)
     storage.remove(db, removals)
@@ -211,7 +197,7 @@ def _save(db, storage, project, access, issue, attrs, values, fields, tracker, s
             enqueue_update(db, iid, access.caller, jid)
     if settings.get("webhooks_enabled") == "1" and (changes or journals):
         enqueue_issue(db, project, iid, journal=journals[-1] if journals else None, event="issue.updated")
-    if issue["status_id"] != status["id"] and _over_limit(db, project["id"], status["id"], new_slots=0):
+    if changes.keys() & {"status_id", "project_id"} and _over_limit(db, project["id"], status["id"], new_slots=0):
         raise ValueError("Board capacity changed during issue update")
     return WriteResponse(204)
 
@@ -223,34 +209,45 @@ def update_issue(path, route, method, credential, query, headers, body, language
     with (FileChanges(path, files) as storage,
           authenticated_snapshot(path, credential, operation=WriteOperation.UPDATE_ISSUE) as (db, caller)):
         issue = db.execute("""
-            SELECT i.*,s.is_closed AS was_closed FROM issues i JOIN issue_statuses s ON s.id=i.status_id WHERE i.id=?
+            SELECT i.*,s.is_closed AS was_closed,coalesce(t.fields_bits,0) AS previous_bits
+            FROM issues i JOIN issue_statuses s ON s.id=i.status_id JOIN trackers t ON t.id=i.tracker_id WHERE i.id=?
         """, (iid,)).fetchone()
         if not issue:
             raise ProjectNotFound
-        pid, tid = issue["project_id"], issue["tracker_id"]
+        pid = issue["project_id"]
         project = project_row(db, str(pid), caller)
         if project["status"] != 1:
             raise ProjectUnavailable
         access = project_access(db, caller=caller, project_id=pid)
-        attrs = _attributes(db, access, issue, decode_record("issue", headers, body))
-        tracker = db.execute("SELECT * FROM trackers WHERE id=?", (tid,)).fetchone()
-        if not tracker:
-            raise ValueError("Missing issue tracker")
-        status, rules = _transition(db, access, issue, attrs)
+        _authorize_source(db, access, issue)
+        attrs = decode_record("issue", headers, body)
+        attrs = {key: "" if value == "none" else value for key, value in attrs.items()}
+        # Preserve a supplied lock across moves even when the destination only permits creation.
+        move_lock = attrs.get("lock_version", issue["lock_version"])
+        project, access, target, tracker = destination(db, project, access, issue, attrs)
+        pid, tid = target["project_id"], target["tracker_id"]
+        original = (issue["project_id"], issue["tracker_id"])
+        attrs = _attributes(access, target, attrs)
+        status, rules = _transition(db, access, target, attrs)
+        if (pid, status["id"]) != (issue["project_id"], issue["status_id"]):
+            if _over_limit(db, pid, status["id"], new_slots=1):
+                return validation_errors(db, access.uid, language,
+                                         [FieldError("status", "error_kanban_wip_limit_reached")], route["format"])
         settings = _content_settings(db)
         settings.update(db.execute("""
-            SELECT name,value FROM settings WHERE name IN ('issue_group_assignment','issue_done_ratio','close_duplicate_issues')
+            SELECT name,value FROM settings WHERE name IN
+                ('issue_group_assignment','issue_done_ratio','close_duplicate_issues','cross_project_issue_relations')
         """))
         now = datetime.now(UTC)
         today = local_day(db, access.uid, now)
         errors = []
-        values = values_for(db, project, access, attrs, tracker, status, rules, today, settings, errors, current=issue)
-        values["status_id"] = status["id"]
+        values = values_for(db, project, access, attrs, tracker, status, rules, today, settings, errors, current=target)
+        values.update(project_id=pid, tracker_id=tid, status_id=status["id"])
         fields = prepare_fields(db, "Issue", pid, iid, attrs, access.roles[pid], caller.admin, today, errors,
-                                tracker=tid, rules=rules)
+                                tracker=tid, rules=rules, moved_from=original if original != (pid, tid) else None)
         uploads = _uploads(db, access.uid, attrs.get("uploads", []), settings, errors)
         _check_effects(db, issue, values, status, settings, errors)
-        lock = str(attrs.get("lock_version", issue["lock_version"]))
+        lock = str(move_lock if original != (pid, tid) else attrs.get("lock_version", issue["lock_version"]))
         if not re.fullmatch(r"[0-9]{1,19}", lock):
             raise InvalidProjectQuery
         if errors or int(lock) != issue["lock_version"]:

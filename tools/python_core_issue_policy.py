@@ -92,7 +92,7 @@ def _version(db, pid, vid=None):
     return db.execute("""
         SELECT v.id FROM versions v JOIN projects owner ON owner.id=v.project_id
         JOIN projects target ON target.id=? WHERE v.status='open' AND (v.id=? OR ? IS NULL)
-        AND (owner.id=target.id OR owner.status=1)
+        AND (owner.id=target.id OR owner.status<>9)
     """ + VERSION_SHARING + " LIMIT 1", (pid, vid, vid)).fetchone()
 
 
@@ -155,7 +155,7 @@ def values_for(db, project, access, attrs, tracker, status, rules, today, settin
     attrs = {k: v for k, v in attrs.items() if k not in disabled and rules.get(k) != "readonly"}
     if current:
         # A partial edit inherits stored values, including fields the actor cannot edit.
-        existing = {field: current[field] for field in CORE_FIELDS if field != "parent_issue_id"}
+        existing = {field: current[field] for field in CORE_FIELDS if field != "parent_issue_id" and field not in disabled}
         attrs = {**existing, "subject": current["subject"], **attrs}
     subject = _text_field(attrs.get("subject"))
     if not subject or not subject.strip():

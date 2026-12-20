@@ -1,0 +1,129 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Resolve a single issue's destination before validation and apply move callbacks after saving."""
+
+import re
+
+from python_core_content_writes import _authorize
+from python_core_issue_includes import _rows, workflow_roles
+from python_core_issue_policy import _optional, _rules
+from python_core_issues import project_access
+from python_core_projects import (
+    InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, VERSION_SHARING, permissions_for, tracker_ids,
+)
+
+
+def allowed(access, issue, permission):
+    if access.admin:
+        return True
+    if not access.caller.permits_scope(permission):
+        return False
+    for role in access.roles[issue["project_id"]]:
+        if permission in permissions_for([role]):
+            ids = tracker_ids(role["settings"], permission)
+            if ids is None or issue["tracker_id"] in ids:
+                return True
+    return False
+
+
+def editable(access, issue):
+    return allowed(access, issue, "edit_issues") or (
+        issue["author_id"] == access.uid and allowed(access, issue, "edit_own_issues")
+    )
+
+
+def _remap(db, target, attrs):
+    pid = target["project_id"]
+    category = target["category_id"]
+    if category:
+        match = db.execute("""
+            SELECT dest.id FROM issue_categories src JOIN issue_categories dest ON dest.name=src.name
+            WHERE src.id=? AND dest.project_id=? ORDER BY dest.id LIMIT 1
+        """, (category, pid)).fetchone()
+        target["category_id"] = match[0] if match else None
+        if str(attrs.get("category_id")) == str(category):
+            attrs.pop("category_id")
+    version = target["fixed_version_id"]
+    if version and not db.execute("""
+        SELECT 1 FROM versions v JOIN projects owner ON owner.id=v.project_id
+        JOIN projects target ON target.id=? WHERE v.id=? AND (owner.id=target.id OR owner.status<>9)
+    """ + VERSION_SHARING, (pid, version)).fetchone():
+        target["fixed_version_id"] = None
+
+
+def initial_status(db, issue, previous, tracker):
+    old = issue["status_id"]
+    if previous["id"] == tracker["id"]:
+        return old
+    if old == previous["default_status_id"] or not db.execute("""
+        SELECT 1 FROM workflows WHERE type='WorkflowTransition' AND tracker_id=?
+        AND old_status_id<>new_status_id AND ? IN (old_status_id,new_status_id)
+    """, (tracker["id"], old)).fetchone():
+        return tracker["default_status_id"]
+    return old
+
+
+def _destination(db, access, key):
+    if type(key) not in (int, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", str(key)):
+        raise InvalidProjectQuery
+    try:
+        project, _ = _authorize(db, access.caller, str(key), "issue_tracking", "add_issues")
+    except (ProjectNotFound, ProjectUnavailable):
+        # Rails ignores targets outside allowed_target_projects.
+        return None
+    trackers = _rows(db, """
+        SELECT t.* FROM trackers t JOIN projects_trackers pt ON pt.tracker_id=t.id
+        WHERE pt.project_id=? ORDER BY t.position,t.id
+    """, (project["id"],))
+    if trackers:
+        return project, trackers
+    return None
+
+
+def destination(db, project, access, issue, attrs):
+    target = dict(issue)
+    tracker = db.execute("SELECT * FROM trackers WHERE id=?", (issue["tracker_id"],)).fetchone()
+    if not tracker:
+        raise ValueError("Missing issue tracker")
+    key = attrs.pop("project_id", None)
+    requested = attrs.pop("tracker_id", None)
+    move = key not in (None, "", project["identifier"], str(project["id"]), project["id"])
+    if not (move or requested) or not editable(access, issue):
+        return project, access, target, tracker
+
+    requested = _optional(requested)
+    original = tracker
+    rules = _rules(db, workflow_roles(db, access, project["id"]), tracker["id"], issue["status_id"])
+    found = _destination(db, access, key) if move and rules.get("project_id") != "readonly" else None
+    if found:
+        project, trackers = found
+        target["project_id"] = project["id"]
+        access = project_access(db, caller=access.caller, project_id=project["id"])
+        _remap(db, target, attrs)
+        if not any(t["id"] == tracker["id"] for t in trackers):
+            tracker = trackers[0]
+            target["tracker_id"] = tracker["id"]
+            target["status_id"] = initial_status(db, issue, original, tracker)
+        rules = _rules(db, workflow_roles(db, access, project["id"]), target["tracker_id"], target["status_id"])
+    if (requested and requested != target["tracker_id"] and rules.get("tracker_id") != "readonly"
+            and editable(access, target) and allowed(access, dict(target, tracker_id=requested), "add_issues")):
+        selected = db.execute("""
+            SELECT t.* FROM trackers t JOIN projects_trackers pt ON pt.tracker_id=t.id
+            WHERE pt.project_id=? AND t.id=?
+        """, (project["id"], requested)).fetchone()
+        if selected:
+            tracker = selected
+            target["tracker_id"] = tracker["id"]
+            target["status_id"] = initial_status(db, issue, original, tracker)
+    return project, access, target, tracker
+
+
+def after_project_change(db, issue, pid, settings, stamp):
+    iid = issue["id"]
+    db.execute("DELETE FROM issue_sprint_assignments WHERE issue_id=?", (iid,))
+    db.execute("""
+        UPDATE git_host_change_request_issue_links SET active=0,last_move_version=version,updated_at=?
+        WHERE issue_id=? AND project_id IN (?,?)
+    """, (stamp, iid, issue["project_id"], pid))
+    db.execute("UPDATE time_entries SET project_id=? WHERE issue_id=?", (pid, iid))
+    if settings.get("cross_project_issue_relations") != "1":
+        db.execute("DELETE FROM issue_relations WHERE issue_from_id=? OR issue_to_id=?", (iid, iid))
