@@ -18,6 +18,8 @@ from xml.etree import ElementTree
 import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import python_core_project_jobs as project_jobs
+from python_core_projects import ProjectUnavailable
 from python_core import CATALOG, PythonCore, create_app
 
 
@@ -1563,6 +1565,187 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(200, (await client.get(private, headers=oauth)).status_code)
             self.assertEqual(403, (await client.get("/memberships/7.json", headers=oauth)).status_code)
             self.assertEqual(404, (await client.get("/memberships/999.xml", headers=key)).status_code)
+
+    def _project_write_credentials(self):
+        self.db.executescript(ISSUE_INCLUDES)
+        credentials = self._account_credentials()
+        self._membership_write_schema()
+        self._field_schema()
+        self.db.executescript("""
+            ALTER TABLE projects ADD COLUMN default_issue_query_id INTEGER;
+            ALTER TABLE issues ADD COLUMN lock_version INTEGER DEFAULT 0;
+            ALTER TABLE user_preferences ADD COLUMN time_zone TEXT;
+            UPDATE projects SET lft=CASE id WHEN 1 THEN 1 WHEN 6 THEN 2 WHEN 2 THEN 5 WHEN 3 THEN 6
+                WHEN 4 THEN 9 ELSE 11 END;
+            UPDATE projects SET rgt=lft+CASE WHEN id IN (1,2) THEN 3 ELSE 1 END;
+            UPDATE tokens SET user_id=23;
+            CREATE TABLE wiki_redirects(wiki_id INTEGER,redirects_to_wiki_id INTEGER);
+            CREATE TABLE news(project_id INTEGER);
+            CREATE TABLE boards(project_id INTEGER);
+            CREATE TABLE documents(project_id INTEGER);
+            CREATE TABLE projects_webhooks(project_id INTEGER);
+            CREATE TABLE issue_board_limits(project_id INTEGER);
+            CREATE TABLE project_sprints(project_id INTEGER);
+            CREATE TABLE git_host_connections(project_id INTEGER);
+            CREATE TABLE git_host_change_request_issue_links(project_id INTEGER);
+            CREATE TABLE git_host_change_request_issue_link_commands(project_id INTEGER);
+        """)
+        return credentials
+
+    async def test_project_write_permissions_modes_and_creator(self):
+        oauth, key = self._project_write_credentials()
+        path = "/projects.json"
+        data = {"project": {"name": "Example", "identifier": "example", "is_public": False,
+                            "enabled_module_names": [], "inherit_members": True}}
+        self.assertEqual(405, (await self.client.post(path, json=data)).status_code)
+        self.assertEqual(404, (await self.client.put("/projects/1/close.xml")).status_code)
+        async with self._account_client("off", scheme="http", project_write_mode="oauth") as client:
+            self.assertEqual(403, (await client.post(path, headers=oauth, json=data)).status_code)
+        async with self._account_client("off", project_write_mode="oauth") as client:
+            self.assertEqual(401, (await client.post(path, json=data)).status_code)
+            self.assertEqual(403, (await client.post(path, headers=key, json=data)).status_code)
+            self.assertEqual(403, (await client.post(path, headers=oauth, json=data)).status_code)
+            self.db.executescript("""
+                UPDATE roles SET permissions='---\n- :add_project\n- :edit_project\n- :select_project_publicity\n'
+                  WHERE id=9;
+                UPDATE oauth_access_tokens SET scopes='add_project';
+            """)
+            response = await client.post(path, headers=oauth, json=data)
+            self.assertEqual(201, response.status_code)
+            self.assertEqual("https://redmine.example/projects/7", response.headers["location"])
+            self.assertTrue(response.json()["project"]["is_public"])
+            self.assertFalse(response.json()["project"]["inherit_members"])
+            self.assertEqual((21, 9), self.db.execute("""
+                SELECT m.user_id,r.role_id FROM members m JOIN member_roles r ON m.id=r.member_id WHERE m.project_id=7
+            """).fetchone())
+            self.assertEqual(403, (await client.patch("/projects/example.json", headers=oauth, json=data)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='edit_project select_project_publicity';")
+            self.assertEqual(204, (await client.patch("/projects/example.json", headers=oauth, json=data)).status_code)
+            self.assertEqual((0,), self.db.execute("SELECT is_public FROM projects WHERE id=7").fetchone())
+            self.assertEqual(403, (await client.put("/projects/7/archive.json", headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get("/projects/7.json", headers=oauth)).status_code)
+
+    async def test_project_write_parallel_creation_and_formats(self):
+        _, key = self._project_write_credentials()
+        async with self._account_client("off", project_write_mode="oauth+api-key") as client:
+            xml = ('<project><name>API</name><identifier>api9</identifier><is_public type="boolean">false</is_public>'
+                   '<tracker_ids type="array"><tracker_id>2</tracker_id></tracker_ids>'
+                   '<custom_fields type="array"><custom_field id="14"><value>Test</value></custom_field></custom_fields>'
+                   '</project>')
+            headers = {**key, "Content-Type": "application/xml"}
+            pair = await asyncio.gather(*(client.post("/projects.xml", headers=headers, content=xml) for _ in range(2)))
+            self.assertEqual([201, 422], sorted(r.status_code for r in pair))
+            self.assertEqual([(2,)], self.db.execute("SELECT tracker_id FROM projects_trackers WHERE project_id=7").fetchall())
+            self.assertEqual(("Test",), self.db.execute("SELECT value FROM custom_values WHERE customized_id=7").fetchone())
+            self.db.executescript("INSERT INTO settings VALUES('sequential_project_identifiers','1');")
+            result = await client.post("/projects.json", headers=key, data={
+                "project[name]": "Another", "project[enabled_module_names][]": "wiki",
+                "project[issue_custom_field_ids][]": "51", "project[parent_id]": "7",
+            })
+            self.assertEqual("apj0", result.json()["project"]["identifier"])
+            self.assertEqual((51,), self.db.execute(
+                "SELECT custom_field_id FROM custom_fields_projects WHERE project_id=8").fetchone())
+            self.assertEqual(("Wiki",), self.db.execute("SELECT start_page FROM wikis WHERE project_id=8").fetchone())
+            path = "/projects/7/close.json"
+            self.assertEqual(400, (await client.put(path, headers=key, json={})).status_code)
+            self.assertEqual(400, (await client.put(path + "?a=b", headers=key)).status_code)
+            self.assertEqual(405, (await client.get(path, headers=key)).status_code)
+            self.assertEqual(422, (await client.put("/projects/1/archive.json", headers=key)).status_code)
+            self.assertEqual(204, (await client.put(path, headers=key)).status_code)
+            self.assertEqual([(5,), (5,)], self.db.execute("SELECT status FROM projects WHERE id>6").fetchall())
+
+    async def test_project_lifecycle_reparent_unshares_versions_atomically(self):
+        _, key = self._project_write_credentials()
+        async with self._account_client("off", project_write_mode="oauth+api-key") as client:
+            updates = {"project": {"parent_id": 2, "inherit_members": True}}
+            path = "/projects/nested.json"
+            tree = "SELECT id,parent_id,lft,rgt FROM projects ORDER BY id"
+            initial = self.db.execute(tree).fetchall()
+            self.assertEqual(503, (await client.put(path, headers=key, json=updates)).status_code)
+            self.assertEqual(initial, self.db.execute(tree).fetchall())
+            self.db.executescript("INSERT INTO settings VALUES('notified_events','--- []\n');")
+            self.db.executescript("INSERT INTO settings VALUES('webhooks_enabled','1');")
+            self.assertEqual(503, (await client.put(path, headers=key, json=updates)).status_code)
+            self.assertEqual(initial, self.db.execute(tree).fetchall())
+            self.db.executescript("DELETE FROM settings WHERE name='webhooks_enabled';")
+            self.assertEqual(204, (await client.put(path, headers=key, json=updates)).status_code)
+            self.assertEqual([(None, 1), (None, 1)], self.db.execute(
+                "SELECT fixed_version_id,lock_version FROM issues WHERE id IN (4,5)").fetchall())
+            self.assertEqual([("9",), ("13",)], self.db.execute(
+                "SELECT old_value FROM journal_details WHERE prop_key='fixed_version_id' ORDER BY id").fetchall())
+            self.assertEqual((6, 2, 4, 5), self.db.execute(tree).fetchall()[-1])
+            self.assertEqual((10,), self.db.execute("""
+                SELECT r.inherited_from FROM member_roles r JOIN members m ON m.id=r.member_id WHERE m.project_id=6
+            """).fetchone())
+            self.db.executescript("UPDATE projects SET rgt=3 WHERE id=6;")
+            self.assertEqual(503, (await client.put(path, headers=key, json=updates)).status_code)
+
+    async def test_project_write_defaults_and_rollback(self):
+        _, key = self._project_write_credentials()
+        sql = "SELECT default_version_id,default_assigned_to_id,default_issue_query_id,name FROM projects WHERE id=1"
+        async with self._account_client("off", project_write_mode="oauth+api-key") as client:
+            path = "/projects/1.json"
+            attrs = {"default_version_id": 9, "default_assigned_to_id": 21, "default_issue_query_id": 1}
+            self.assertEqual(204, (await client.patch(path, headers=key, json={"project": attrs})).status_code)
+            for field, invalid in (("default_version_id", 11), ("default_assigned_to_id", 23),
+                                   ("default_issue_query_id", 6)):
+                body = {"project": {"name": "Not saved", field: invalid}}
+                self.assertEqual(503, (await client.patch(path, headers=key, json=body)).status_code)
+                self.assertEqual((9, 21, 1, "Cookbook"), self.db.execute(sql).fetchone())
+
+    async def test_project_deletion_rechecks_leaf_role_before_execution(self):
+        oauth, key = self._project_write_credentials()
+        project_jobs.initialize(self.path)
+        self.db.executescript("""
+            UPDATE roles SET permissions='---\n- :delete_project\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='delete_project';
+        """)
+        async with self._account_client("off", project_write_mode="oauth+api-key") as client:
+            self.assertEqual(403, (await client.delete("/projects/1.json", headers=oauth)).status_code)
+            data = {"project": {"name": "Leaf", "identifier": "leaf", "parent_id": 1, "inherit_members": True}}
+            self.assertEqual(201, (await client.post("/projects.json", headers=key, json=data)).status_code)
+            self.assertEqual(204, (await client.delete("/projects/leaf.json", headers=oauth)).status_code)
+            self.assertEqual(403, (await client.patch("/projects/1.json", headers=key, json=data)).status_code)
+        self.db.executescript("UPDATE roles SET permissions='--- []' WHERE id=9;")
+        with self.assertRaises(ProjectUnavailable):
+            project_jobs.run_next(self.path)
+        self.assertEqual((10,), self.db.execute("SELECT status FROM projects WHERE id=7").fetchone())
+
+    async def test_project_deletion_rechecks_actor_tree_dependencies_and_closes_gap(self):
+        _, key = self._project_write_credentials()
+        path = "/projects/7.json"
+        async with self._account_client("off", project_write_mode="oauth+api-key") as client:
+            for name, parent in (("top", None), ("child", 7)):
+                result = await client.post("/projects.json", headers=key, json={
+                    "project": {"name": name, "identifier": name, "parent_id": parent},
+                })
+                self.assertEqual(201, result.status_code)
+            self.assertEqual(503, (await client.delete(path, headers=key)).status_code)
+            project_jobs.initialize(self.path)
+            self.db.executescript("CREATE TABLE extra(project_id INTEGER);")
+            self.assertEqual(503, (await client.delete(path, headers=key)).status_code)
+            self.db.executescript("DROP TABLE extra; INSERT INTO git_host_connections VALUES(8);")
+            self.assertEqual(503, (await client.delete(path, headers=key)).status_code)
+            self.db.executescript("DELETE FROM git_host_connections;")
+            self.assertEqual(204, (await client.delete(path, headers=key)).status_code)
+            self.assertEqual(403, (await client.put("/projects/8/archive.json", headers=key)).status_code)
+        self.db.executescript("UPDATE users SET status=3 WHERE id=23;")
+        with self.assertRaises(ProjectUnavailable):
+            project_jobs.run_next(self.path)
+        self.db.executescript("UPDATE users SET status=1 WHERE id=23; UPDATE projects SET name='New' WHERE id=8;")
+        with self.assertRaisesRegex(ValueError, "tree changed"):
+            project_jobs.run_next(self.path)
+        self.db.executescript("UPDATE projects SET name='child' WHERE id=8; INSERT INTO news VALUES(8);")
+        with self.assertRaisesRegex(ValueError, "content"):
+            project_jobs.run_next(self.path)
+        self.assertEqual([(10,), (10,)], self.db.execute("SELECT status FROM projects WHERE id>6").fetchall())
+        self.db.executescript("DELETE FROM news;")
+        self.assertTrue(project_jobs.run_next(self.path))
+        self.assertFalse(project_jobs.run_next(self.path))
+        self.assertEqual((6, 12), self.db.execute("SELECT COUNT(*),MAX(rgt) FROM projects").fetchone())
+        self.assertFalse(self.db.execute("SELECT 1 FROM wikis WHERE project_id>6").fetchone())
+        self.assertEqual(("mail_destroy_project_with_subprojects_successful",),
+                         self.db.execute("SELECT outcome FROM python_project_deletions").fetchone())
 
     def _group_write_credentials(self):
         credentials = self._account_credentials()

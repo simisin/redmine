@@ -6,6 +6,7 @@ require_relative '../../test_helper'
 require 'open3'
 
 class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
+  include ActiveJob::TestHelper
   self.use_transactional_tests = false
 
   CATALOG = %w[
@@ -25,6 +26,137 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
   def teardown
     Setting.login_required = @previous_login if @previous_login
     super
+  end
+
+  def queue_adapter_for_test
+    ActiveJob::QueueAdapters::TestAdapter.new if name.start_with?('test_project_writes_')
+  end
+
+  PROJECT_STATE = [
+    'SELECT id,name,identifier,description,homepage,parent_id,lft,rgt,status,is_public,inherit_members,' \
+    'default_version_id,default_assigned_to_id,default_issue_query_id FROM projects ORDER BY id',
+    'SELECT project_id,name FROM enabled_modules ORDER BY 1,2',
+    'SELECT project_id,tracker_id FROM projects_trackers ORDER BY 1,2',
+    'SELECT project_id,custom_field_id FROM custom_fields_projects ORDER BY 1,2',
+    'SELECT project_id,start_page FROM wikis ORDER BY 1,2',
+    "SELECT customized_id,custom_field_id,value FROM custom_values WHERE customized_type='Project' ORDER BY 1,2,3",
+    'SELECT m.project_id,m.user_id,r.role_id,source.project_id,source.user_id FROM members m ' \
+    'JOIN member_roles r ON r.member_id=m.id LEFT JOIN member_roles origin ON origin.id=r.inherited_from ' \
+    'LEFT JOIN members source ON source.id=origin.member_id ORDER BY 1,2,3,4,5',
+    'SELECT id,fixed_version_id,lock_version FROM issues ORDER BY id',
+    'SELECT j.journalized_id,j.user_id,d.old_value,d.value FROM journal_details d ' \
+    "JOIN journals j ON j.id=d.journal_id WHERE d.prop_key='fixed_version_id' ORDER BY d.id"
+  ].freeze
+
+  test 'project writes match Rails validation, defaults, reparenting, actions and scheduled removal' do
+    https!
+    admin = User.generate!(:admin => true, :language => 'en')
+    parent = Project.generate!
+    User.add_to_project(User.find(2), parent, Role.find(2))
+    token = nil
+    root = '/projects/api-root'
+    child = '/projects/api-child'
+    ids = []
+    Rails.logger.silence do
+      token = Token.create!(:user => admin, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      assert_project_parity(
+        [
+          [:post, '/projects.json', {}, 422],
+          [:post, '/projects.xml', {:name => 'Reserved', :identifier => 'new'}, 422],
+          [:post, '/projects.json', {:name => 'Invalid', :identifier => '123'}, 422],
+          [:post, '/projects.json', {:name => 'Root', :identifier => 'api-root'}, 201],
+          [:post, '/projects.xml', {:name => 'Duplicate', :identifier => 'api-root'}, 422],
+          [:post, '/projects.xml', {:name => 'Child', :identifier => 'api-child', :parent_id => parent.id,
+                                    :is_public => false, :inherit_members => true, :tracker_ids => [1],
+                                    :enabled_module_names => %w[issue_tracking]}, 201],
+          [:patch, "#{child}.json", {:name => 'Updated', :identifier => 'ignored', :status => 9,
+                                     :description => 'Test & verify', :enabled_module_names => %w[wiki]}, 204],
+          [:put, "#{child}.xml", {:name => ''}, 422]
+        ], headers, ids
+      )
+      assert_project_parity(
+        [
+          [:patch, "#{child}.json", {:parent_id => ids.first}, 204],
+          [:put, "#{root}.xml", {:parent_id => ids.last}, 422],
+          [:put, "#{root}/close.xml", nil, 204],
+          [:post, "#{child}/archive.json", nil, 204],
+          [:put, "#{child}/unarchive.xml", nil, 204],
+          [:put, "#{root}/reopen.xml", nil, 204],
+          [:put, "#{root}/archive.json", nil, 204],
+          [:put, "#{child}/unarchive.json", nil, 204],
+          [:delete, "#{root}.xml", nil, 204]
+        ], headers, ids
+      )
+      assert_enqueued_with(:job => DestroyProjectJob, :args => ->(args) {args.first == ids.first})
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    ids&.reverse_each {|id| Project.find_by(:id => id)&.destroy!}
+    parent&.reload&.destroy!
+    admin&.destroy!
+  end
+
+  test 'project lifecycle journals a version removed by a move' do
+    https!
+    admin = User.generate!(:admin => true, :language => 'en')
+    parent = Project.generate!
+    child = Project.generate_with_parent!(parent)
+    version = Version.create!(:project => parent, :name => 'Shared', :sharing => 'descendants')
+    issue = Issue.generate!(:project => child)
+    issue.update_column(:fixed_version_id, version.id)
+    token = nil
+    Rails.logger.silence do
+      token = Token.create!(:user => admin, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      with_settings(:notified_events => []) do
+        assert_project_parity([[:patch, "/projects/#{child.id}.json", {:parent_id => nil}, 204]], headers, [])
+      end
+      assert_nil issue.reload.fixed_version_id
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    child&.reload&.destroy!
+    parent&.reload&.destroy!
+    admin&.destroy!
+  end
+
+  test 'project OAuth grants respect scope and default creator membership' do
+    https!
+    user = User.generate!(:language => 'en')
+    role = Role.generate!(:permissions => [:add_project, :edit_project, :select_project_publicity])
+    project = Project.generate!
+    User.add_to_project(user, project, role)
+    ids = []
+    application = nil
+    Rails.logger.silence do
+      application = Doorkeeper::Application.create!(
+        :name => 'Project Test', :redirect_uri => 'http://localhost/callback', :scopes => 'view_project add_project'
+      )
+      with_settings(:new_project_user_role_id => role.id.to_s) do
+        %w[view_project add_project].each do |scope|
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => user.id, :scopes => scope, :expires_in => 7200
+          )
+          headers = {'Authorization' => "Bearer #{token.plaintext_token}"}
+          attrs = {:name => 'Created', :identifier => 'api-user', :is_public => false}
+          assert_project_parity([[:post, '/projects.json', attrs, scope == 'add_project' ? 201 : 403]], headers, ids)
+        end
+      end
+      assert_equal [role.id], Member.find_by!(:project_id => ids.first, :user => user).role_ids
+    end
+  ensure
+    https!(false)
+    if application
+      Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+      application.destroy!
+    end
+    ids&.each {|id| Project.find_by(:id => id)&.destroy!}
+    project&.reload&.destroy!
+    role&.destroy!
+    user&.destroy!
   end
 
   test 'group writes match Rails for custom values, user replacement, builtins and deletion' do
@@ -2876,13 +3008,14 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       payload = attrs && (path.include?('/users.') ? attrs : {key => attrs})
       [method.upcase, payload]
     end
-    results = native_responses(steps.map(&:second), :auth_headers => headers, :writes => writes)
+    state = PROJECT_STATE if key == :project
+    results = native_responses(steps.map(&:second), :auth_headers => headers, :writes => writes, :project_state => state)
     steps.zip(results, writes).each do |(method, path, _, expected), result, (_, payload)|
       if payload
         public_send(method, path, :params => JSON.generate(payload),
                     :headers => headers.merge('CONTENT_TYPE' => 'application/json'))
       else
-        delete path, :headers => headers
+        public_send(method, path, :headers => headers)
       end
       if response.status == 201
         created_ids << Integer(response.headers.fetch('Location').split('/').last)
@@ -2895,6 +3028,14 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
         assert_equal response.headers['Content-Type'], result['headers']['content-type'], path
       end
       yield path, result
+    end
+  end
+
+  def assert_project_parity(steps, headers, ids)
+    assert_resource_writes(steps, headers, :project, ids) do |path, result|
+      PROJECT_STATE.zip(result.fetch('project_state')).each do |sql, rows|
+        assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, "#{path} #{sql}"
+      end
     end
   end
 
@@ -2993,7 +3134,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
-  def native_responses(paths, language = nil, auth_headers: nil, writes: nil)
+  def native_responses(paths, language = nil, auth_headers: nil, writes: nil, project_state: nil)
     database = Rails.root.join(ActiveRecord::Base.connection_db_config.database)
     script = <<~PYTHON
       import asyncio, hashlib, json, sqlite3, sys, tempfile
@@ -3003,6 +3144,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       from urllib.parse import unquote
       sys.path.insert(0, sys.argv[1])
       from python_core import PythonCore
+      import python_core_project_writes
+      import python_core_project_jobs
       import python_core_time_writes
       import python_core_user_query
       import python_core_version_writes
@@ -3014,7 +3157,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
 
       # The Rails suite freezes time before loading fixtures. A separate
       # process can already be in the next week by the time queries run.
-      credentials, writes, rails_time = json.load(sys.stdin)
+      credentials, writes, rails_time, project_state = json.load(sys.stdin)
+      python_core_project_writes.datetime = QueryClock
       python_core_user_query.datetime = QueryClock
       python_core_time_writes.datetime = QueryClock
       python_core_version_writes.datetime = QueryClock
@@ -3029,6 +3173,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       source.backup(target)
                       target.execute("PRAGMA journal_mode=DELETE")
               database = snapshot
+              if project_state:
+                  python_core_project_jobs.initialize(database)
           mode = "oauth+api-key" if credentials else "off"
           app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3],
                            files=Path(sys.argv[5]), avatar_server=sys.argv[6],
@@ -3036,7 +3182,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            time_entry_mode=mode, time_entry_write_mode=mode, query_mode=mode, membership_mode=mode,
                            membership_write_mode=mode, role_mode=mode, group_mode=mode, group_write_mode=mode,
                            relation_mode=mode, relation_write_mode=mode, category_mode=mode, category_write_mode=mode,
-                           version_mode=mode, version_write_mode=mode,
+                           version_mode=mode, version_write_mode=mode, project_write_mode=mode,
                            wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
                            search_mode=mode, catalog_mode=mode, user_index_mode=mode, custom_field_mode=mode)
           output = []
@@ -3068,6 +3214,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
               if writes:
                   with closing(sqlite3.connect(database)) as db:
+                      if project_state:
+                          result["project_state"] = [db.execute(sql).fetchall() for sql in project_state]
                       if path.startswith("/groups"):
                           result["groups"] = [
                               [gid, kind, name, bool(required), status, bool(admin)]
@@ -3159,7 +3307,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     output, error, status = Open3.capture3(
       'python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s, database.to_s,
       thumbnails, language.to_s, File.expand_path(Attachment.storage_path),
-      Redmine::Configuration['avatar_server_url'], *paths, :stdin_data => JSON.generate([auth_headers, writes, Time.current.to_i])
+      Redmine::Configuration['avatar_server_url'], *paths, :stdin_data => JSON.generate([auth_headers, writes, Time.current.to_i, project_state])
     )
     assert status.success?, error.lines.last
     JSON.parse(output)

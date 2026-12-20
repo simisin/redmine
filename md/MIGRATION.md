@@ -327,6 +327,24 @@ Successful changes to existing groups return 204. Built-in groups remain unchang
 
 Limit submitted arrays to 256 IDs. Use incremental changes for large groups. Replacing more than 2,048 existing links or changing more than 2,048 role grants in one transaction returns 503. Keep production writes, plugin callbacks, attachment-valued fields and Ruby regular expressions on Rails.
 
+### Project writes
+
+Set `REDMINE_PYTHON_CORE_PROJECT_WRITE_MODE` to `oauth` or `oauth+api-key` on a disposable, plugin-free SQLite copy. It defaults to `off` independently of project reads. Follow the [watcher transport and SQLite requirements](#issue-watcher-writes). Use UTF-8 JSON, XML or URL-encoded fields with an explicit Content-Length up to 8 KiB. Omit query parameters. All routes accept either `.json` or `.xml`.
+
+- POST to `/projects.json` with `{"project":{"name":"Release","identifier":"release"}}`. Expect 201, a project and an absolute `Location`. Root creation requires `add_project`. For a child, supply `parent_id` and grant `add_subprojects` on the active parent. Check the creator's membership, tracker defaults, custom values and Wiki start page.
+- PUT or PATCH `/projects/{id-or-identifier}.json` with `edit_project` on an active project. The identifier remains fixed. Use `parent_id` to move the subtree. Compare nested positions, inherited roles and journals for issues that lose access to shared versions. Changes to publicity, module selection and member inheritance require their respective permissions and OAuth scopes. Invalid names, identifiers and parent choices return 422.
+- POST or PUT an empty body to `/projects/{id-or-identifier}/close.json` or `reopen.json` with `close_project`. These actions include descendants. Administrators can use `archive.json` and `unarchive.json`. Archiving fails if outside issues reference versions in the subtree. Unarchiving restores archived ancestors and preserves a closed ancestor's restriction.
+
+Successful updates and actions return 204. Keep production traffic, watched module removal, attachment fields and Ruby validation expressions on Rails. The standalone writer accepts at most 2,048 projects in a consistent nested set and 256 entries per submitted association list. Use visible shared versions, assignable members and public issue queries for new defaults. A move requiring issue mail or webhooks returns 503 and rolls back.
+
+#### Optional deletion queue
+
+On a disposable copy only, run `python3 tools/python_core_project_jobs.py init "$DATABASE"` with an absolute canonical SQLite path. This adds the local `python_project_deletions` table. Without setup, DELETE is unavailable. Keep this copy separate from Rails workers.
+
+1. Send an empty DELETE to `/projects/{id-or-identifier}.json`. Administrators can schedule a tree. Members need `delete_project` on a leaf. A 204 means the tree is marked for deletion (status 10) and the job has been recorded.
+2. Run `python3 tools/python_core_project_jobs.py run-next "$DATABASE"` to process the oldest pending job. The worker rechecks the active account, permissions, tree identity and dependencies. It removes memberships, project settings, custom values and empty wikis, closes the gap in the tree and records the notification key. It does not send email.
+3. Inspect the job outcome and remaining tree. A failed check leaves the oldest job pending and blocks later jobs. Investigate the cause before retrying or restore the disposable copy. Keep external notifications and deletion of populated projects on Rails. The worker supports up to 256 projects per job and rejects unsupported dependencies such as issues, attachments, Git connections and wiki pages.
+
 ### Authenticated project content
 
 Enable each resource separately with `oauth` or `oauth+api-key`. All five switches default to `off` and cover GET and HEAD in JSON and XML. Follow the [account transport requirements](#authenticated-account-reads) and [project key usage rules](#authenticated-project-reads). Use the project role and OAuth scope for each operation. Administrators still need an enabled module and an active or closed project.
@@ -394,9 +412,9 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/groups_test.rb test/unit/group_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
+On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, migrate project creation, updates, status transitions and deletion. Compare nested project relationships, role inheritance, enabled modules, trackers, custom fields and dependent records against Rails. Keep default traffic on Rails. Issue notification delivery and webhook callbacks remain prerequisites for enabling native issue changes with those settings.
+Next, extend project deletion to dependent records and notification delivery. Compare rollback, mail and webhook behavior with Rails before enabling these paths. Continue with news and document writes. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

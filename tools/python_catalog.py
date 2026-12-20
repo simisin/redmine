@@ -353,6 +353,12 @@ _REMOVE_GRANTS = {
 }
 _ADD_GROUP_USERS = _ADD_GRANTS | {(sqlite3.SQLITE_INSERT, "groups_users", None)}
 _REMOVE_GROUP_USERS = _REMOVE_GRANTS | {(sqlite3.SQLITE_DELETE, "groups_users", None)}
+_TREE = {(sqlite3.SQLITE_UPDATE, "projects", column) for column in ("lft", "rgt")}
+_PROJECT_LINKS = ("enabled_modules", "projects_trackers", "custom_fields_projects")
+_PROJECT_ADD = _TREE | _ADD_GRANTS | {
+    (sqlite3.SQLITE_INSERT, table, None) for table in (*_PROJECT_LINKS, "wikis", "custom_values")
+}
+_PROJECT_REMOVE = {(sqlite3.SQLITE_DELETE, table, None) for table in (*_PROJECT_LINKS, "custom_values")}
 
 
 class WriteOperation(Enum):
@@ -360,6 +366,31 @@ class WriteOperation(Enum):
 
     ADD_WATCHER = frozenset({(sqlite3.SQLITE_INSERT, "watchers", None)})
     REMOVE_WATCHER = frozenset({(sqlite3.SQLITE_DELETE, "watchers", None)})
+    CREATE_PROJECT = frozenset(_PROJECT_ADD | {(sqlite3.SQLITE_INSERT, "projects", None)})
+    UPDATE_PROJECT = frozenset(_PROJECT_ADD | _PROJECT_REMOVE | _REMOVE_GRANTS | _ISSUE_HISTORY | {
+        (sqlite3.SQLITE_UPDATE, "projects", column) for column in
+        ("name", "description", "homepage", "parent_id", "is_public", "inherit_members",
+         "default_version_id", "default_issue_query_id", "updated_on")
+    } | {
+        (sqlite3.SQLITE_UPDATE, "custom_values", "value"),
+        (sqlite3.SQLITE_UPDATE, "issues", "fixed_version_id"),
+        (sqlite3.SQLITE_UPDATE, "issues", "updated_on"),
+        (sqlite3.SQLITE_UPDATE, "issues", "lock_version"),
+    })
+    PROJECT_STATUS = frozenset({
+        (sqlite3.SQLITE_UPDATE, "projects", "status"),
+        (sqlite3.SQLITE_UPDATE, "projects", "updated_on"),
+    })
+    SCHEDULE_PROJECT = frozenset({
+        (sqlite3.SQLITE_UPDATE, "projects", "status"),
+        (sqlite3.SQLITE_INSERT, "python_project_deletions", None),
+    })
+    DELETE_PROJECT = frozenset(_TREE | _PROJECT_REMOVE | {
+        (sqlite3.SQLITE_DELETE, table, None) for table in ("members", "member_roles", "projects", "wikis")
+    } | {
+        (sqlite3.SQLITE_UPDATE, "python_project_deletions", "completed_on"),
+        (sqlite3.SQLITE_UPDATE, "python_project_deletions", "outcome"),
+    })
     CREATE_MEMBERSHIP = frozenset(_ADD_GRANTS)
     UPDATE_MEMBERSHIP = frozenset(_ADD_GRANTS | _REMOVE_GRANTS)
     DELETE_MEMBERSHIP = frozenset(_REMOVE_GRANTS)

@@ -21,7 +21,7 @@ from python_core_auth import Caller, UnknownApiKey, authenticated_snapshot
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
-PROJECT_PATH = re.compile(r"/projects(?:/([a-zA-Z0-9_-]{1,100}))?\.(json|xml)")
+PROJECT_PATH = re.compile(r"/projects(?:/(?P<key>[a-zA-Z0-9_-]{1,100}))?\.(?P<format>json|xml)")
 SORT_COLUMNS = {
     "name": "name", "status": "status", "short_description": "description",
     "homepage": "homepage", "identifier": "identifier", "is_public": "is_public",
@@ -277,18 +277,23 @@ AND (owner.id = target.id OR v.sharing = 'system'
 """
 
 
+def default_version(db, pid, vid, caller):
+    # Apply Project#shared_versions within the visible project tree.
+    visible, args = project_visibility("owner", caller)
+    version = db.execute(
+        "SELECT v.id, v.name FROM versions v JOIN projects owner ON owner.id = v.project_id "
+        "JOIN projects target ON target.id = ? "
+        f"WHERE v.id = ? AND {visible} AND owner.status IN (1, 5) "
+        + VERSION_SHARING, (pid, _id(vid), *args),
+    ).fetchone()
+    if version is None:
+        raise ValueError("Unsupported default version")
+    return version
+
+
 def _defaults(db: sqlite3.Connection, row: sqlite3.Row, item: dict, caller: Caller | None) -> None:
     if row["default_version_id"] is not None:
-        # Apply Project#shared_versions within the visible project tree.
-        visible, args = project_visibility("owner", caller)
-        version = db.execute(
-            "SELECT v.id, v.name FROM versions v JOIN projects owner ON owner.id = v.project_id "
-            "JOIN projects target ON target.id = ? "
-            f"WHERE v.id = ? AND {visible} AND owner.status IN (1, 5) "
-            + VERSION_SHARING, (row["id"], _id(row["default_version_id"]), *args),
-        ).fetchone()
-        if version is None:
-            raise ValueError("Unsupported default version")
+        version = default_version(db, row["id"], row["default_version_id"], caller)
         item["default_version"] = _identity(version)
     if row["default_assigned_to_id"] is not None:
         identifier = _id(row["default_assigned_to_id"])
@@ -560,7 +565,10 @@ def _includes(db: sqlite3.Connection, items: dict, roles: dict, requested: froze
 
 
 def _projects(db: sqlite3.Connection, query: ProjectQuery, caller: Caller | None = None) -> bytes:
-    rows, metadata = _select(db, query, caller)
+    return render_projects(db, query, caller, *_select(db, query, caller))
+
+
+def render_projects(db, query, caller, rows, metadata) -> bytes:
     if not rows:
         return document("projects", [], query.format_name, **metadata)
     items = {}

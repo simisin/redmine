@@ -23,6 +23,7 @@ from python_core_custom_fields import FIELD_PATH, read_custom_fields
 from python_core_documents import DOCUMENT_PATH, read_documents
 from python_core_groups import GROUP_PATH, read_groups
 from python_core_group_writes import GROUP_USERS_PATH, change_group
+from python_core_project_writes import PROJECT_ACTION_PATH, change_project
 from python_core_projects import (
     PROJECT_PATH, InvalidProjectQuery, ProjectNotFound, ProjectQuery, ProjectUnavailable, read_projects, resource_snapshot,
 )
@@ -80,7 +81,8 @@ class PythonCore:
                  catalog_mode: str = "off", user_index_mode: str = "off", custom_field_mode: str = "off",
                  profile_mode: str = "off", watcher_mode: str = "off", category_write_mode: str = "off",
                  version_write_mode: str = "off", relation_write_mode: str = "off",
-                 time_entry_write_mode: str = "off", membership_write_mode: str = "off", group_write_mode: str = "off"):
+                 time_entry_write_mode: str = "off", membership_write_mode: str = "off", group_write_mode: str = "off",
+                 project_write_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -96,7 +98,8 @@ class PythonCore:
                  membership_mode, role_mode, group_mode, relation_mode, category_mode, version_mode,
                  wiki_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
                  catalog_mode, user_index_mode, custom_field_mode, profile_mode, watcher_mode, category_write_mode,
-                 version_write_mode, relation_write_mode, time_entry_write_mode, membership_write_mode, group_write_mode)
+                 version_write_mode, relation_write_mode, time_entry_write_mode, membership_write_mode, group_write_mode,
+                 project_write_mode)
         if any(mode not in AUTH_MODES for mode in modes):
             raise ValueError("Invalid authentication mode")
         self.account_mode = account_mode
@@ -115,6 +118,7 @@ class PythonCore:
         self.role_mode = role_mode
         self.group_mode = group_mode
         self.group_write_mode = group_write_mode
+        self.project_write_mode = project_write_mode
         self.relation_mode = relation_mode
         self.category_mode = category_mode
         self.version_mode = version_mode
@@ -174,6 +178,7 @@ class PythonCore:
             return await respond(400)
         path = scope["path"]
         project = PROJECT_PATH.fullmatch(path)
+        action = PROJECT_ACTION_PATH.fullmatch(path) if self.project_write_mode != "off" else None
         resource = RESOURCE_PATH.fullmatch(path)
         queries = QUERY_PATH.fullmatch(path)
         relation = RELATION_PATH.fullmatch(path)
@@ -194,7 +199,7 @@ class PythonCore:
             linked = pattern.fullmatch(path)
             if linked:
                 break
-        dynamic = (project or resource or queries or time_entry or time_issue or linked or relation or membership
+        dynamic = (project or action or resource or queries or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or fields or watcher)
         raw = scope.get("raw_path", path.encode())
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
@@ -215,6 +220,8 @@ class PythonCore:
             write_mode = self.membership_write_mode
         elif group or group_users:
             write_mode = self.group_write_mode
+        elif project or action:
+            write_mode = self.project_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
         if watcher:
@@ -223,6 +230,10 @@ class PythonCore:
             allowed = ("POST",)
         elif group_users:
             allowed = ("DELETE",) if group_users["user"] else ("POST", "DELETE")
+        elif action:
+            allowed = ("POST", "PUT")
+        elif resource_write and project:
+            allowed += ("PUT", "PATCH", "DELETE") if project["key"] else ("POST",)
         elif resource_write and (time_entry or membership or group):
             allowed += ("PUT", "PATCH", "DELETE") if (time_entry or membership or group)["id"] else ("POST",)
         elif resource_write and relation:
@@ -233,11 +244,11 @@ class PythonCore:
             return await respond(405, extra=((b"allow", ", ".join(allowed).encode()),))
         length = 0
         lengths = [v for k, v in headers if k == b"content-length"]
-        if method in ("POST", "PUT", "PATCH") or resource_write and lengths:
+        if (not action and method in ("POST", "PUT", "PATCH")) or resource_write and lengths:
             if len(lengths) != 1 or not 1 <= len(lengths[0]) <= 4 or not lengths[0].isdigit():
                 return await respond(400)
             length = int(lengths[0])
-            if length > WRITE_LIMIT or not length and method != "DELETE":
+            if length > WRITE_LIMIT or not length and method != "DELETE" and not action:
                 return await respond(400)
         if (scope.get("query_string") and (not dynamic or fields or watcher)) or any(
             key == b"transfer-encoding" or key == b"content-length" and value != str(length).encode()
@@ -287,7 +298,7 @@ class PythonCore:
                 mode = "off"
                 if watcher:
                     mode = self.watcher_mode
-                elif project:
+                elif project and not resource_write:
                     mode = self.project_mode
                 elif linked and reader is read_issues:
                     mode = self.issue_mode
@@ -345,8 +356,11 @@ class PythonCore:
                         )
                         return await respond(status)
                     if resource_write:
-                        route = relation or resource or time_entry or time_issue or membership or group or group_users
-                        if group or group_users:
+                        route = (relation or resource or time_entry or time_issue or membership or group
+                                 or group_users or project or action)
+                        if project or action:
+                            writer = partial(change_project, host=self.host)
+                        elif group or group_users:
                             writer = partial(change_group, host=self.host)
                         elif membership:
                             writer = partial(change_membership, host=self.host)
@@ -490,6 +504,7 @@ def create_app() -> PythonCore:
         time_entry_mode=os.environ.get("REDMINE_PYTHON_CORE_TIME_ENTRY_MODE", "off"),
         time_entry_write_mode=os.environ.get("REDMINE_PYTHON_CORE_TIME_ENTRY_WRITE_MODE", "off"),
         membership_write_mode=os.environ.get("REDMINE_PYTHON_CORE_MEMBERSHIP_WRITE_MODE", "off"),
+        project_write_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_WRITE_MODE", "off"),
         group_write_mode=os.environ.get("REDMINE_PYTHON_CORE_GROUP_WRITE_MODE", "off"),
         query_mode=os.environ.get("REDMINE_PYTHON_CORE_QUERY_MODE", "off"),
         membership_mode=os.environ.get("REDMINE_PYTHON_CORE_MEMBERSHIP_MODE", "off"),

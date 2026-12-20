@@ -16,6 +16,14 @@ from python_core_writes import FieldError, decode_body, identifier, unique_field
 from python_tracker_xml_route import _text
 
 
+ARRAYS = {
+    "group": {"user_ids": ("user_id", "id")},
+    "project": {"tracker_ids": ("tracker_id", "id"), "issue_custom_field_ids": ("issue_custom_field_id", "id"),
+                "enabled_module_names": ("enabled_module_name", "name")},
+}
+BOOLEANS = {"group": {"twofa_required"}, "project": {"is_public", "inherit_members"}}
+
+
 def _json(data, name):
     if not isinstance(data, dict) or set(data) != {name} or not isinstance(data[name], dict):
         raise InvalidProjectQuery
@@ -37,10 +45,10 @@ def _xml(root, name):
         raise InvalidProjectQuery
     pairs = []
     for node in root:
-        if name == "group" and node.tag == "user_ids":
-            pairs.append((node.tag, user_array(node)))
+        if node.tag in ARRAYS.get(name, {}):
+            pairs.append((node.tag, _array(node, ARRAYS[name][node.tag])))
             continue
-        if name == "group" and node.tag == "twofa_required" and node.attrib == {"type": "boolean"}:
+        if node.tag in BOOLEANS.get(name, ()) and node.attrib == {"type": "boolean"}:
             if len(node) or (node.tail or "").strip():
                 raise InvalidProjectQuery
             pairs.append((node.tag, node.text))
@@ -65,19 +73,24 @@ def _xml(root, name):
 
 
 def user_array(node):
+    return _array(node, ARRAYS["group"]["user_ids"])
+
+
+def _array(node, tags):
     if (node.attrib != {"type": "array"} or (node.text or "").strip() or (node.tail or "").strip()
-            or any(child.tag not in ("user_id", "id") for child in node)):
+            or any(child.tag not in tags for child in node)):
         raise InvalidProjectQuery
     return [_scalar(child) for child in node]
 
 
 def _form(pairs, name):
-    fields, custom, users = [], [], []
+    fields, custom, arrays = [], [], defaultdict(list)
     for key, value in pairs:
         scalar = re.fullmatch(rf"{name}\[([a-z_]+)\]", key)
         field = re.fullmatch(rf"{name}\[custom_field_values\]\[([0-9]+)\]", key)
-        if name == "group" and key == "group[user_ids][]":
-            users.append(value)
+        array = re.fullmatch(rf"{name}\[([a-z_]+)\]\[\]", key)
+        if array and array[1] in ARRAYS.get(name, {}):
+            arrays[array[1]].append(value)
         elif scalar:
             fields.append((scalar[1], value))
         elif field:
@@ -86,8 +99,7 @@ def _form(pairs, name):
             raise InvalidProjectQuery
     if custom:
         fields.append(("custom_field_values", unique_fields(custom)))
-    if users:
-        fields.append(("user_ids", users))
+    fields.extend(arrays.items())
     return unique_fields(fields)
 
 
