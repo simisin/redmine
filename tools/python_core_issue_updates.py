@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Single issue edits with optimistic locks and transactional Redmine history."""
+"""Issue edits and subtree transfers with optimistic locks and transactional Redmine history."""
 
 from datetime import UTC, datetime
 import re
@@ -9,10 +9,11 @@ from python_core_auth import authenticated_snapshot
 from python_core_content_writes import _bind, _content_settings, _text_field, _uploads
 from python_core_issue_includes import _allowed_statuses, _rows, workflow_roles
 from python_core_issue_mail import enqueue_update
-from python_core_issue_moves import after_project_change, allowed, destination, editable
-from python_core_issue_policy import CORE_FIELDS, _optional, _rules, flag_value, values_for
+from python_core_issue_moves import (
+    after_project_change, allowed, destination, editable, move_subtasks, prepare_subtasks,
+)
+from python_core_issue_policy import CORE_FIELDS, _optional, _rules, board_slots, flag_value, values_for
 from python_core_issue_tree import IssueTree, protect_derived_fields
-from python_core_issue_writes import _over_limit
 from python_core_journals import auto_watchers, record_journal
 from python_core_issues import project_access
 from python_core_projects import (
@@ -70,9 +71,6 @@ def _transition(db, access, issue, attrs):
 
 def _check_effects(db, issue, values, status, settings, errors):
     changed = {name for name in values if issue[name] != values[name]}
-    if changed & {"project_id", "tracker_id"}:
-        if issue["parent_id"] or issue["rgt"] > issue["lft"] + 1:
-            raise ValueError("Project or tracker transfers of nested issues require Rails")
     if changed & {"start_date", "due_date"} and db.execute("""
         SELECT 1 FROM issue_relations WHERE relation_type='precedes' AND (issue_from_id=? OR issue_to_id=?)
     """, (issue["id"], issue["id"])).fetchone():
@@ -139,7 +137,7 @@ def _removals(db, iid, requested):
     }
 
 
-def _save(db, storage, project, access, issue, attrs, values, fields, tracker, status, uploads, settings, tree):
+def _save(db, storage, project, access, issue, attrs, values, fields, tracker, status, uploads, settings, tree, subtasks):
     iid = issue["id"]
     notes = _text_field(attrs.get("notes", ""))
     has_notes = bool(notes and notes.strip())
@@ -170,9 +168,10 @@ def _save(db, storage, project, access, issue, attrs, values, fields, tracker, s
         if saved.rowcount != 1:
             raise ValueError("Issue changed during update")
     if "project_id" in changes:
-        after_project_change(db, issue, project["id"], settings, stamp)
+        after_project_change(db, iid, issue["project_id"], project["id"], settings, stamp)
     save_fields(db, "Issue", iid, fields)
-    tree.apply(iid)
+    move_subtasks(db, project["id"], subtasks, tree)
+    tree.apply(iid, parents=(child.parent for child in reversed(subtasks)))
     _bind(db, access.uid, "Issue", iid, uploads)
     storage.remove(db, removals)
     journals = []
@@ -189,8 +188,10 @@ def _save(db, storage, project, access, issue, attrs, values, fields, tracker, s
     if settings.get("webhooks_enabled") == "1" and (changes or journals):
         enqueue_issue(db, project, iid, journal=journals[-1] if journals else None, event="issue.updated")
     tree.notify_rollups()
-    if changes.keys() & {"status_id", "project_id"} and _over_limit(db, project["id"], status["id"], new_slots=0):
-        raise ValueError("Board capacity changed during issue update")
+    if changes.keys() & {"status_id", "project_id"}:
+        affected = {status["id"]} | {child.status for child in subtasks}
+        if any(board_slots(db, project["id"], sid) < 0 for sid in affected):
+            raise ValueError("Board capacity changed during issue update")
     return WriteResponse(204)
 
 
@@ -222,7 +223,7 @@ def update_issue(path, route, method, credential, query, headers, body, language
         attrs = _attributes(access, target, attrs)
         status, rules = _transition(db, access, target, attrs)
         if (pid, status["id"]) != (issue["project_id"], issue["status_id"]):
-            if _over_limit(db, pid, status["id"], new_slots=1):
+            if board_slots(db, pid, status["id"]) < 1:
                 return validation_errors(db, access.uid, language,
                                          [FieldError("status", "error_kanban_wip_limit_reached")], route["format"])
         settings = _content_settings(db)
@@ -249,4 +250,8 @@ def update_issue(path, route, method, credential, query, headers, body, language
         if errors or int(lock) != issue["lock_version"]:
             return validation_errors(db, access.uid, language, errors, route["format"])
         tree.validate(values)
-        return _save(db, storage, project, access, issue, attrs, values, fields, tracker, status, uploads, settings, tree)
+        subtasks = prepare_subtasks(db, project, access, issue, status, today, settings, language, errors)
+        if errors:
+            return validation_errors(db, access.uid, language, errors, route["format"])
+        return _save(db, storage, project, access, issue, attrs, values, fields, tracker, status, uploads,
+                     settings, tree, subtasks)

@@ -116,6 +116,95 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'issue updates transfer a branch and reject a disabled grandchild tracker' do
+    https!
+    user = User.generate!(:language => 'en')
+    role = Role.generate!(:permissions => [:view_issues, :add_issues, :edit_issues])
+    source, target = Array.new(2) do
+      Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1, 2])
+    end
+    limited = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    [source, target, limited].each {|project| User.add_to_project(user, project, role)}
+    token = Token.create!(:user => user, :action => 'api')
+    from = IssueCategory.create!(:project => source, :name => 'Tests')
+    to = IssueCategory.create!(:project => target, :name => from.name)
+    version = Version.generate!(:project => source)
+    field = IssueCustomField.generate!(:project_ids => [target.id], :tracker_ids => [2], :default_value => 'new')
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0', :cross_project_subtasks => 'disabled') do
+        attrs = {:project => source, :author => user, :tracker_id => 1, :status_id => 1}
+        root = Issue.generate!(attrs.dup)
+        branch = Issue.generate!(attrs.merge(:parent_issue_id => root.id))
+        child = Issue.generate!(attrs.merge(:parent_issue_id => branch.id, :category => from))
+        leaf = Issue.generate!(attrs.merge(:parent_issue_id => child.id, :tracker_id => 2, :fixed_version => version,
+                                          :done_ratio => 65, :start_date => '2026-10-01'))
+        entry = TimeEntry.generate!(:issue => leaf)
+        Issue.where(:project => source).update_all(:updated_on => 1.hour.ago)
+        path = "/issues/#{branch.id}"
+        limit = IssueBoardLimit.create!(:project => limited, :issue_status_id => 1, :maximum_issues => 2)
+        assert_issue_changes([[:put, "#{path}.xml", {:project_id => limited.id}, 422]], {'X-Redmine-API-Key' => token.value})
+        limit.update!(:project => target)
+        assert_issue_changes([[:put, "#{path}.xml", {:project_id => target.id}, 422]], {'X-Redmine-API-Key' => token.value})
+        limit.destroy!
+        steps = [
+          [:patch, "#{path}.json", {:project_id => limited.id}, 422],
+          [:put, "#{path}.xml", {:project_id => target.identifier}, 204],
+          [:patch, "#{path}.json", {:tracker_id => 2}, 204]
+        ]
+        assert_issue_changes(steps, {'X-Redmine-API-Key' => token.value})
+        assert_empty root.reload.children
+        assert_nil branch.reload.parent_id
+        assert_equal target, child.reload.project
+        assert_equal to, child.category
+        assert_equal target, entry.reload.project
+        assert_equal branch.id, leaf.reload.root_id
+        assert_nil leaf.fixed_version
+        assert_equal 'new', leaf.custom_field_value(field)
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    field&.destroy!
+    limited&.reload&.destroy!
+    target&.reload&.destroy!
+    source&.reload&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
+  test 'issue updates preserve valid parent links and skip other project branches' do
+    https!
+    user = User.generate!(:language => 'en', :admin => true)
+    source, target, other = Array.new(3) do
+      Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    end
+    token = Token.create!(:user => user, :action => 'api')
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0', :cross_project_subtasks => 'system') do
+        attrs = {:project => source, :author => user, :tracker_id => 1, :status_id => 1}
+        root = Issue.generate!(attrs.dup)
+        branch = Issue.generate!(attrs.merge(:parent_issue_id => root.id))
+        child = Issue.generate!(attrs.merge(:parent_issue_id => branch.id))
+        external = Issue.generate!(attrs.merge(:parent_issue_id => branch.id, :project => other))
+        leaf = Issue.generate!(attrs.merge(:parent_issue_id => external.id))
+        path = "/issues/#{branch.id}.json"
+        assert_issue_changes([[:patch, path, {:project_id => target.id}, 204]], {'X-Redmine-API-Key' => token.value})
+        assert_equal root.id, branch.reload.parent_id
+        assert_equal target, child.reload.project
+        assert_equal other, external.reload.project
+        assert_equal source, leaf.reload.project
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    target&.reload&.destroy!
+    other&.reload&.destroy!
+    source&.reload&.destroy!
+    user&.destroy!
+  end
+
   test 'issue updates enforce destination limits and tracker workflow on moves' do
     https!
     user = User.generate!(:language => 'en')
@@ -299,17 +388,22 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     hook = Webhook.new(:user => reader, :events => %w[issue.updated], :active => true, :url => 'https://receiver.example/edit')
     hook.save!(:validate => false)
     hook.projects << project
+    destination = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    User.add_to_project(reader, destination, role)
+    hook.projects << destination
     Rails.logger.silence do
       with_settings(:notified_events => %w[issue_updated], :webhooks_enabled => '1', :plain_text_mail => '0',
                     :protocol => 'https', :host_name => 'redmine.example') do
         issue = Issue.generate!(:project => project, :author => user, :tracker_id => 1, :status_id => 1)
-        issue.update_columns(:updated_on => 1.hour.ago)
+        Issue.generate!(:project => project, :author => user, :tracker_id => 1, :parent_issue_id => issue.id)
+        issue.reload.update_columns(:updated_on => 1.hour.ago)
         path = "/issues/#{issue.id}.json"
         clear_enqueued_jobs
         steps = [
           [:patch, path, {:subject => 'Update & review', :notes => 'Ready'}, 204],
           [:put, path, {:subject => 'Revised', :notes => 'Hidden', :private_notes => true}, 204],
-          [:put, path, {:subject => ''}, 422]
+          [:put, path, {:subject => ''}, 422],
+          [:patch, path, {:project_id => destination.id}, 204]
         ]
         before = ActionMailer::Base.deliveries.size
         assert_resource_writes(steps, {'X-Redmine-API-Key' => token.value}, :issue, []) do |target, result|
@@ -321,13 +415,14 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('issue_mail')
           assert_equal [reader.mail], messages.flat_map(&:to) if response.status == 204
         end
-        assert_equal 2, enqueued_jobs.count {|job| job[:job] == WebhookJob}
+        assert_equal 4, enqueued_jobs.count {|job| job[:job] == WebhookJob}
       end
     end
   ensure
     https!(false)
     hook&.destroy!
     token&.destroy!
+    destination&.reload&.destroy!
     project&.reload&.destroy!
     role&.destroy!
     reader&.destroy!

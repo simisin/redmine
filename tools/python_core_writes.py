@@ -73,8 +73,7 @@ class FieldError:
     substitutions: tuple[tuple[str, str], ...] = ()
 
 
-def validation_errors(db: sqlite3.Connection, uid: int, language: bytes,
-                      errors: list[FieldError], fmt: str) -> WriteResponse:
+def validation_messages(db: sqlite3.Connection, uid: int, language: bytes, errors: list[FieldError]) -> list[str]:
     locale = anonymous_locale(caller_language(db, uid, language_settings(db)), language)
     messages = []
     for error in errors:
@@ -99,6 +98,12 @@ def validation_errors(db: sqlite3.Connection, uid: int, language: bytes,
         if error.count is not None:
             text = text.replace("%{count}", str(error.count))
         messages.append(name + " " + text)
+    return messages
+
+
+def validation_errors(db: sqlite3.Connection, uid: int, language: bytes,
+                      errors: list[FieldError], fmt: str) -> WriteResponse:
+    messages = validation_messages(db, uid, language, errors)
     if fmt == "json":
         body = document("errors", messages, fmt)
     else:

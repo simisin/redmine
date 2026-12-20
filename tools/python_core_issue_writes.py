@@ -9,7 +9,7 @@ from python_core_auth import authenticated_snapshot
 from python_core_content_writes import _authorize, _bind, _content_settings, _uploads
 from python_core_issue_includes import issue_includes
 from python_core_issue_mail import enqueue as enqueue_mail, mail_enabled
-from python_core_issue_policy import values_for, workflow
+from python_core_issue_policy import board_slots, values_for, workflow
 from python_core_issues import access_for_projects, issue_item
 from python_core_issue_tree import IssueTree
 from python_core_journals import auto_watchers
@@ -22,21 +22,6 @@ from python_core_watchers import MAX_USERS, _eligible, insert_watcher
 from python_core_webhooks import enqueue_issue
 from python_core_write_fields import decode_record, prepare_fields, save_fields
 from python_core_writes import FieldError, WriteResponse, identifier, validation_errors
-
-
-def _over_limit(db, pid, status, *, new_slots):
-    row = db.execute("""
-        SELECT maximum_issues FROM issue_board_limits WHERE project_id=? AND issue_status_id=?
-    """, (pid, status)).fetchone()
-    if not row:
-        return False
-    if type(row[0]) is not int or not 1 <= row[0] <= 10000:
-        raise ValueError("Invalid board limit")
-    # BEGIN IMMEDIATE serializes writers. Private issues consume capacity as well.
-    occupied = db.execute("""
-        SELECT count(*) FROM (SELECT id FROM issues WHERE project_id=? AND status_id=? LIMIT ?)
-    """, (pid, status, row[0] + 1)).fetchone()[0]
-    return occupied + new_slots > row[0]
 
 
 def _watchers(db, access, pid, iid, assigned, requested):
@@ -99,7 +84,7 @@ def create_issue(path, route, method, credential, query, headers, body, language
         if not tracker or not status:
             raise ProjectUnavailable
         uid = access.uid
-        if _over_limit(db, pid, status["id"], new_slots=1):
+        if board_slots(db, pid, status["id"]) < 1:
             return validation_errors(db, uid, language, [FieldError("status", "error_kanban_wip_limit_reached")], fmt)
         settings = _content_settings(db)
         settings.update(db.execute("""
@@ -132,7 +117,7 @@ def create_issue(path, route, method, credential, query, headers, body, language
         if settings.get("webhooks_enabled") == "1":
             enqueue_issue(db, project, iid)
         tree.notify_rollups()
-        if _over_limit(db, pid, status["id"], new_slots=0):
+        if board_slots(db, pid, status["id"]) < 0:
             raise ValueError("Board capacity changed during issue creation")
         item = issue_item(db, iid, access, language=language, requested=requested, origin=origin, thumbnails=thumbnails)
         return WriteResponse(201, document("issue", item, fmt), f"{origin}/issues/{iid}".encode())

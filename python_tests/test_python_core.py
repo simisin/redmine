@@ -1847,6 +1847,61 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return credentials
 
+    def _subtree_credentials(self):
+        credentials = self._move_credentials()
+        self.db.executescript("""
+            INSERT INTO projects_trackers VALUES(2,1);
+            UPDATE issues SET rgt=6 WHERE id=1;
+            UPDATE issues SET root_id=1,parent_id=1,lft=2,rgt=5,category_id=1 WHERE id=2;
+            UPDATE issues SET root_id=1,parent_id=2,lft=3,rgt=4,status_id=2 WHERE id=5;
+            DELETE FROM custom_values WHERE customized_type='Issue' AND customized_id IN (2,5);
+            DELETE FROM issue_relations;
+        """)
+        return credentials
+
+    async def test_issue_update_subtree_moves_once_including_private_children(self):
+        oauth, key, _ = self._subtree_credentials()
+        data = {"issue": {"project_id": 2, "lock_version": 0}}
+        async with self._account_client(issue_update_mode="oauth+api-key") as client:
+            results = await asyncio.gather(*(client.patch("/issues/1.json", headers=h, json=data) for h in (key, oauth)))
+            self.assertEqual([204, 422], sorted(r.status_code for r in results))
+        self.assertEqual([(1, 2, 1, 3, 1), (2, 2, 1, 3, 1), (5, 2, 2, 3, 1)], self.db.execute(
+            "SELECT id,project_id,tracker_id,category_id,lock_version FROM issues WHERE root_id=1 ORDER BY lft").fetchall())
+        self.assertEqual([(1, 2), (2, 2), (5, 2)], self.db.execute(
+            "SELECT issue_id,project_id FROM time_entries ORDER BY issue_id").fetchall())
+        self.assertEqual([], self.db.execute("SELECT * FROM issue_sprint_assignments").fetchall())
+        self.assertEqual((0, 1), self.db.execute(
+            "SELECT active,last_move_version FROM git_host_change_request_issue_links WHERE issue_id=2").fetchone())
+        self.assertEqual([(1,)], self.db.execute("SELECT journalized_id FROM journals WHERE id>4").fetchall())
+
+    async def test_issue_update_subtree_rejection_and_late_queue_failure_are_atomic(self):
+        oauth, _, _ = self._subtree_credentials()
+        self.db.executescript("INSERT INTO issue_board_limits VALUES(2,2,3);")
+        data = {"issue": {"project_id": 2}}
+        async with self._account_client(issue_update_mode="oauth") as client:
+            before = list(self.db.iterdump())
+            response = await client.patch("/issues/1.json", headers=oauth, json=data)
+            self.assertEqual(422, response.status_code)
+            self.assertIn("Subtask #5", response.json()["errors"][0])
+            self.assertEqual(before, list(self.db.iterdump()))
+            self.db.executescript("""
+                DELETE FROM issue_board_limits;
+                DELETE FROM projects_trackers WHERE project_id=2 AND tracker_id=2;
+            """)
+            before = list(self.db.iterdump())
+            response = await client.put("/issues/1.xml", headers=oauth, json=data)
+            self.assertEqual(422, response.status_code)
+            self.assertIn("Tracker is not included in the list", response.text)
+            self.assertEqual(before, list(self.db.iterdump()))
+            self.db.executescript("""
+                INSERT INTO projects_trackers VALUES(2,2);
+                INSERT INTO projects_webhooks VALUES(2,3);
+                DROP TABLE python_webhook_deliveries;
+            """)
+            before = list(self.db.iterdump())
+            self.assertEqual(503, (await client.put("/issues/1.xml", headers=oauth, json=data)).status_code)
+            self.assertEqual(before, list(self.db.iterdump()))
+
     async def test_issue_update_move_callbacks_defaults_and_history(self):
         oauth, _, _ = self._move_credentials()
         async with self._account_client(issue_update_mode="oauth") as client:

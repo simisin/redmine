@@ -17,6 +17,21 @@ CORE_FIELDS = ("assigned_to_id", "category_id", "fixed_version_id", "parent_issu
                "start_date", "due_date", "estimated_hours", "done_ratio", "description", "priority_id")
 
 
+def board_slots(db, pid, status):
+    row = db.execute("""
+        SELECT maximum_issues FROM issue_board_limits WHERE project_id=? AND issue_status_id=?
+    """, (pid, status)).fetchone()
+    if not row:
+        return float("inf")
+    if type(row[0]) is not int or not 1 <= row[0] <= 10000:
+        raise ValueError("Invalid board limit")
+    # BEGIN IMMEDIATE serializes writers. Private issues consume capacity as well.
+    occupied = db.execute("""
+        SELECT count(*) FROM (SELECT id FROM issues WHERE project_id=? AND status_id=? LIMIT ?)
+    """, (pid, status, row[0] + 1)).fetchone()[0]
+    return row[0] - occupied
+
+
 def _optional(value):
     return None if value in (None, "") else identifier(value)
 
