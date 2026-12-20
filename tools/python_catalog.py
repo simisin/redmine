@@ -377,6 +377,7 @@ class WriteOperation(Enum):
                                   for column in ("filename", "content_type", "description"))
     DELETE_ATTACHMENT = frozenset(_REMOVE_FILES | _ISSUE_HISTORY)
     CLEAN_ATTACHMENT = frozenset({(sqlite3.SQLITE_DELETE, "python_attachment_removals", None)})
+    DOWNLOAD = frozenset({(sqlite3.SQLITE_UPDATE, "attachments", "downloads")})
     CREATE_NEWS = frozenset(_BIND_UPLOADS | {
         (sqlite3.SQLITE_INSERT, "news", None), (sqlite3.SQLITE_INSERT, "watchers", None),
     })

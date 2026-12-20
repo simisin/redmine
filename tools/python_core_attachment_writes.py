@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import mimetypes
 import re
 import secrets
 from datetime import UTC, datetime
@@ -13,7 +12,7 @@ from pathlib import Path
 
 from python_catalog import WriteOperation, document
 from python_core_attachment_detail import CONTAINERS, _container_project, _visible_issue
-from python_core_attachments import extension_allowed, sanitize_filename
+from python_core_attachments import attachment_type, extension_allowed, sanitize_filename
 from python_core_auth import authenticated_snapshot
 from python_core_journals import IssueJournals
 from python_core_projects import (
@@ -32,20 +31,6 @@ UPLOAD_GRANTS = (
     "add_documents", "edit_documents", "manage_files", "edit_wiki_pages", "add_messages", "edit_messages",
     "edit_own_messages",
 )
-# Preserve the overrides in lib/redmine/mime_type.rb before falling back to common extensions.
-TYPES = {
-    suffix: media for media, suffixes in {
-        "text/plain": "txt tpl properties patch diff ini readme install upgrade sql",
-        "text/css": "css", "text/html": "html htm xhtml", "text/jsp": "jsp", "text/x-c": "c cpp cc h hh",
-        "text/x-csharp": "cs", "text/x-java": "java", "text/x-html-template": "rhtml", "text/x-perl": "pl pm",
-        "text/x-php": "php php3 php4 php5", "text/x-python": "py", "text/x-ruby": "rb rbw ruby rake erb",
-        "text/x-csh": "csh", "text/x-sh": "sh", "text/x-textile": "textile", "text/xml": "xml xsd mxml",
-        "text/yaml": "yml yaml", "text/csv": "csv", "text/x-po": "po", "image/avif": "avif", "image/gif": "gif",
-        "image/jpeg": "jpg jpeg jpe", "image/png": "png", "image/tiff": "tiff tif", "image/webp": "webp",
-        "image/x-ms-bmp": "bmp", "application/illustrator": "ai", "application/javascript": "js",
-        "application/pdf": "pdf", "video/mp4": "mp4", "video/webm": "webm",
-    }.items() for suffix in suffixes.split()
-}
 
 
 def _settings(db):
@@ -134,8 +119,7 @@ async def upload(path, root, route, credential, query, headers, length, language
     filename = _name(raw if raw.strip() else secrets.token_hex(16))
     media = params.get("content_type", "")
     if not media.strip():
-        suffix = Path(filename).suffix.lower()
-        media = TYPES.get(suffix[1:]) or mimetypes.types_map.get(suffix)
+        media = attachment_type(filename)
     elif len(media) > 255:
         media = None
     fields = filename, media, route["format"], language

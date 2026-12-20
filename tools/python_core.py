@@ -23,6 +23,7 @@ from python_core_categories import change_category
 from python_core_custom_fields import FIELD_PATH, read_custom_fields
 from python_core_content_writes import change_content
 from python_core_documents import DOCUMENT_PATH, read_documents
+from python_core_downloads import DOWNLOAD_PATH, Download, encoded_download_path, prepare_download
 from python_core_groups import GROUP_PATH, read_groups
 from python_core_group_writes import GROUP_USERS_PATH, change_group
 from python_core_project_writes import PROJECT_ACTION_PATH, change_project
@@ -85,7 +86,7 @@ class PythonCore:
                  version_write_mode: str = "off", relation_write_mode: str = "off",
                  time_entry_write_mode: str = "off", membership_write_mode: str = "off", group_write_mode: str = "off",
                  project_write_mode: str = "off", news_write_mode: str = "off", document_write_mode: str = "off",
-                 attachment_write_mode: str = "off"):
+                 attachment_write_mode: str = "off", download_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -102,7 +103,7 @@ class PythonCore:
                  wiki_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
                  catalog_mode, user_index_mode, custom_field_mode, profile_mode, watcher_mode, category_write_mode,
                  version_write_mode, relation_write_mode, time_entry_write_mode, membership_write_mode, group_write_mode,
-                 project_write_mode, news_write_mode, document_write_mode, attachment_write_mode)
+                 project_write_mode, news_write_mode, document_write_mode, attachment_write_mode, download_mode)
         if any(mode not in AUTH_MODES for mode in modes):
             raise ValueError("Invalid authentication mode")
         self.account_mode = account_mode
@@ -144,6 +145,8 @@ class PythonCore:
         self.attachment_write_mode = attachment_write_mode
         self.files = files
         self.uploads = asyncio.Semaphore(2)
+        self.download_mode = download_mode
+        self.downloads = asyncio.Semaphore(2)
         self.attachment_reader = partial(read_attachment, files=files)
         origin = urlsplit(avatar_server)
         if origin.scheme not in ("http", "https") or not origin.hostname or origin.port == 0 or any(
@@ -165,9 +168,17 @@ class PythonCore:
         elif scope["type"] == "websocket":
             await send({"type": "websocket.close", "code": 1008})
         elif scope["type"] == "http":
-            await self._http(scope, receive, send)
+            download = DOWNLOAD_PATH.fullmatch(scope["path"]) if self.download_mode != "off" else None
+            if not download:
+                return await self._http(scope, receive, send)
+            if self.downloads.locked():
+                return await Download(503, [(b"cache-control", b"no-store"), (b"content-length", b"0")], []).send(send)
+            async with self.downloads:
+                response = await self._http(scope, receive, send, download)
+                if response is not None:
+                    await response.send(send)
 
-    async def _http(self, scope: dict, receive: Any, send: Any) -> None:
+    async def _http(self, scope: dict, receive: Any, send: Any, download=None) -> Download | None:
         method = scope["method"]
 
         async def respond(status: int, body: bytes = b"", extra: tuple = ()) -> None:
@@ -209,10 +220,11 @@ class PythonCore:
             if linked:
                 break
         dynamic = (project or action or resource or queries or time_entry or time_issue or linked or relation or membership
-                   or role or group or group_users or user or account or fields or watcher or binary)
-        raw = scope.get("raw_path", path.encode())
+                   or role or group or group_users or user or account or fields or watcher or binary or download)
+        expected = encoded_download_path(download) if download else path.encode()
+        raw = scope.get("raw_path", expected)
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
-                or raw != path.encode() and not (linked and reader is read_wiki and raw == encoded_wiki_path(linked))):
+                or raw != expected and not (linked and reader is read_wiki and raw == encoded_wiki_path(linked))):
             return await respond(404)
         category = resource and (resource["category"] or resource["index"] == "issue_categories")
         version = resource and (resource["version"] or resource["index"] == "versions")
@@ -265,7 +277,7 @@ class PythonCore:
             length = int(lengths[0])
             if not binary and (length > WRITE_LIMIT or not length and method != "DELETE" and not action):
                 return await respond(400)
-        if (scope.get("query_string") and (not dynamic or fields or watcher)) or any(
+        if (scope.get("query_string") and (not dynamic or fields or watcher or download)) or any(
             key == b"transfer-encoding" or key == b"content-length" and value != str(length).encode()
             for key, value in headers
         ):
@@ -304,7 +316,7 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
-            if (watcher or resource_write) and not credentials:
+            if (watcher or resource_write or download) and not credentials:
                 return await respond(401)
             allow_other = False
             if credentials:
@@ -312,7 +324,9 @@ class PythonCore:
                     return await respond(403)
                 header = credentials[0][0]
                 mode = "off"
-                if watcher:
+                if download:
+                    mode = self.download_mode
+                elif watcher:
                     mode = self.watcher_mode
                 elif resource_write:
                     mode = write_mode
@@ -366,6 +380,10 @@ class PythonCore:
                     nometa = any(k == b"x-redmine-nometa" for k, _ in headers)
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
+                    if download:
+                        return await asyncio.to_thread(
+                            prepare_download, self.database, self.files, download, method, credential, headers,
+                        )
                     if watcher:
                         status = await asyncio.to_thread(
                             change_watchers, self.database, watcher, credential, headers, bytes(payload),
@@ -554,6 +572,7 @@ def create_app() -> PythonCore:
         document_mode=os.environ.get("REDMINE_PYTHON_CORE_DOCUMENT_MODE", "off"),
         file_mode=os.environ.get("REDMINE_PYTHON_CORE_FILE_MODE", "off"),
         attachment_write_mode=os.environ.get("REDMINE_PYTHON_CORE_ATTACHMENT_WRITE_MODE", "off"),
+        download_mode=os.environ.get("REDMINE_PYTHON_CORE_DOWNLOAD_MODE", "off"),
         attachment_mode=os.environ.get("REDMINE_PYTHON_CORE_ATTACHMENT_MODE", "off"),
         search_mode=os.environ.get("REDMINE_PYTHON_CORE_SEARCH_MODE", "off"),
         catalog_mode=os.environ.get("REDMINE_PYTHON_CORE_CATALOG_MODE", "off"),

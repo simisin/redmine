@@ -118,7 +118,7 @@ def _identity(info):
     return (*_owned(info), info.st_ctime_ns)
 
 
-def _inspect(parent, name, size, digest, *, data=None):
+def _inspect(parent, name, size, digest, *, data=None, collect=None):
     if (not isinstance(name, str) or not DISK_NAME.fullmatch(name) or type(size) is not int
             or not 0 <= size <= MAX_UPLOAD or not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest)):
         raise ValueError("Unsupported attachment metadata")
@@ -134,8 +134,10 @@ def _inspect(parent, name, size, digest, *, data=None):
             if offset + len(chunk) > size or data is not None and chunk != data[offset:offset + len(chunk)]:
                 raise ValueError("Attachment bytes differ")
             sha.update(chunk)
+            if collect is not None:
+                collect(offset, chunk)
             offset += len(chunk)
-        if sha.hexdigest() != digest or _identity(os.fstat(fd)) != identity:
+        if offset != size or sha.hexdigest() != digest or _identity(os.fstat(fd)) != identity:
             raise ValueError("Attachment digest or identity changed")
     return identity
 
@@ -220,6 +222,22 @@ class FileChanges:
 
     def check(self, db):
         return _check_binding(db, self.path, self.root)
+
+    def read_verified(self, db, row, start, stop):
+        """Retain only the requested interval and verify the entire file before returning it."""
+        expected = self.check(db)
+        chunks = []
+
+        def collect(offset, chunk):
+            if start < offset + len(chunk) and offset < stop:
+                chunks.append(chunk[max(0, start - offset):stop - offset])
+
+        try:
+            with _directory(self.root, expected, row["disk_directory"] or "") as parent:
+                _inspect(parent, row["disk_filename"], row["filesize"], row["digest"], collect=collect)
+        except FileNotFoundError:
+            return None
+        return chunks
 
     def inventory(self, db, ids):
         """Include verified disk identities in scheduled project fingerprints."""

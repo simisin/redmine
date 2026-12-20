@@ -1732,6 +1732,131 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(f"{item['id']}.{hashlib.sha256(content).hexdigest()}", item["token"])
             return item
 
+    async def test_attachment_download_modes_and_storage(self):
+        oauth, key = self._content_credentials()
+        root = self._file_storage()
+        async with self._account_client(files=root, attachment_write_mode="oauth", download_mode="oauth") as client:
+            item = await self._binary(client, oauth, b"plain", "café 1.txt")
+            aid = item["id"]
+            path = f"/attachments/download/{aid}"
+            self.assertEqual(404, (await self.client.get(path)).status_code)
+            self.assertEqual(401, (await client.get(path)).status_code)
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            self.assertEqual(405, (await client.post(path, headers=oauth)).status_code)
+            self.assertEqual(400, (await client.get(path + "?a=1", headers=oauth)).status_code)
+            self.assertEqual(404, (await client.get(path + "/other", headers=oauth)).status_code)
+            self.assertEqual(404, (await client.get(path + "%2Fcaf%C3%A9%201.txt", headers=oauth)).status_code)
+            response = await client.get(path + "/caf%C3%A9%201.txt", headers=oauth)
+            self.assertEqual((200, b"plain"), (response.status_code, response.content))
+            self.assertEqual("text/plain", response.headers["content-type"])
+            self.assertEqual("attachment; filename=\"cafe 1.txt\"; filename*=UTF-8''caf%C3%A9%201.txt",
+                             response.headers["content-disposition"])
+            self.assertEqual("private, no-store", response.headers["cache-control"])
+            self.assertIn("sandbox", response.headers["content-security-policy"])
+            self.assertEqual("nosniff", response.headers["x-content-type-options"])
+            with self.db:
+                self.db.execute("UPDATE attachments SET author_id=22 WHERE id=?", (aid,))
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            self.assertEqual((0,), self.db.execute("SELECT downloads FROM attachments WHERE id=?", (aid,)).fetchone())
+
+    async def test_attachment_download_project_and_version_visibility(self):
+        oauth, key = self._content_credentials()
+        root = self._file_storage()
+        async with self._account_client(files=root, attachment_write_mode="oauth", download_mode="oauth+api-key") as client:
+            aid = (await self._binary(client, oauth, b"content", "manual.pdf"))["id"]
+            path = f"/attachments/download/{aid}"
+            with self.db:
+                self.db.execute("UPDATE attachments SET container_id=1,container_type='Project' WHERE id=?", (aid,))
+                self.db.execute("UPDATE roles SET permissions='---\n- :view_files\n' WHERE id=9")
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_files view_project';")
+            response = await client.get(path, headers=oauth)
+            self.assertEqual(200, response.status_code)
+            self.assertTrue(response.headers["content-disposition"].startswith("inline;"))
+            headers = {**oauth, "If-None-Match": response.headers["etag"], "Range": "bytes=2-3"}
+            self.assertEqual(304, (await client.get(path, headers=headers)).status_code)
+            with self.db:
+                self.db.execute("UPDATE attachments SET container_id=17,container_type='Version' WHERE id=?", (aid,))
+            head = await client.head(path, headers=key)
+            self.assertEqual((200, "7", b""), (head.status_code, head.headers["content-length"], head.content))
+            partial = await client.get(path, headers={**key, "Range": "bytes=1-3"})
+            self.assertEqual((206, b"ont"), (partial.status_code, partial.content))
+            self.assertEqual(416, (await client.get(path, headers={**key, "Range": "bytes=7-"})).status_code)
+            self.db.executescript("DELETE FROM enabled_modules WHERE name='files';")
+            self.assertEqual(403, (await client.get(path, headers=headers)).status_code)
+            self.db.executescript("INSERT INTO enabled_modules(project_id,name) VALUES(1,'files');")
+            disk = self._disk_file(root, aid)
+            disk.write_bytes(b"contenX")
+            self.assertEqual(503, (await client.get(path, headers={**key, "Range": "bytes=0-1"})).status_code)
+            self.assertEqual(503, (await client.get(path, headers=headers)).status_code)
+            disk.unlink()
+            self.assertEqual(404, (await client.get(path, headers=key)).status_code)
+            self.assertEqual((4,), self.db.execute("SELECT downloads FROM attachments WHERE id=?", (aid,)).fetchone())
+
+    async def test_attachment_download_slow_clients_release_database_and_transfer_slots(self):
+        _, key = self._content_credentials()
+        root = self._file_storage()
+        async with self._account_client(files=root, attachment_write_mode="oauth+api-key") as client:
+            aid = (await self._binary(client, key, b"data", "資料.txt"))["id"]
+        app = PythonCore(self.path, "redmine.example", files=root, download_mode="oauth+api-key")
+        scope = {"type": "http", "method": "GET", "scheme": "https", "path": f"/attachments/download/{aid}/資料.txt",
+                 "headers": [(b"host", b"redmine.example"), (b"x-redmine-api-key", key["X-Redmine-API-Key"].encode())]}
+        started = asyncio.Queue()
+        resume = asyncio.Event()
+
+        async def receive():
+            return {"type": "http.request", "body": b""}
+
+        async def send(event):
+            if event["type"] == "http.response.start":
+                started.put_nowait(event["status"])
+            elif event["body"]:
+                self.assertEqual(b"data", event["body"])
+                await resume.wait()
+
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(app(scope, receive, send))
+            tasks.create_task(app(scope, receive, send))
+            self.assertEqual(200, await started.get())
+            self.assertEqual(200, await started.get())
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+            await app(scope, receive, send)
+            self.assertEqual(503, await started.get())
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            tasks.create_task(app(scope, receive, send))
+            self.assertEqual(200, await started.get())
+            resume.set()
+
+    async def test_attachment_download_ranges(self):
+        _, key = self._content_credentials()
+        root = self._file_storage()
+        async with self._account_client(files=root, attachment_write_mode="oauth+api-key",
+                                        download_mode="oauth+api-key") as client:
+            data = bytes(range(256)) * 1025
+            aid = (await self._binary(client, key, data))["id"]
+            path = f"/attachments/download/{aid}"
+            full = await client.get(path, headers=key)
+            self.assertEqual(data, full.content)
+            for interval, start, stop in (("0-0", 0, 1), ("131070-131080", 131070, 131081), ("200000-", 200000, len(data)),
+                                          ("-5", len(data) - 5, len(data)), ("3-999999", 3, len(data))):
+                response = await client.get(path, headers={**key, "Range": "bytes=" + interval})
+                self.assertEqual(206, response.status_code)
+                self.assertEqual(f"bytes {start}-{stop - 1}/{len(data)}", response.headers["content-range"])
+                self.assertEqual(str(stop - start), response.headers["content-length"])
+                self.assertEqual(data[start:stop], response.content)
+            for request in ({"Range": "bytes=1-3", "If-Range": full.headers["etag"]},
+                            {"Range": "items=2-3"}, {"Range": "bytes=0-1,4-5"}):
+                self.assertEqual(data, (await client.get(path, headers={**key, **request})).content)
+            empty = (await self._binary(client, key, b""))["id"]
+            path = f"/attachments/download/{empty}"
+            self.assertEqual(200, (await client.get(path, headers=key)).status_code)
+            response = await client.get(path, headers={**key, "Range": "bytes=-5"})
+            self.assertEqual(416, response.status_code)
+            self.assertEqual("bytes */0", response.headers["content-range"])
+
     async def test_binary_upload_access_and_revalidation(self):
         oauth, key = self._content_credentials()
         root = self._file_storage()
