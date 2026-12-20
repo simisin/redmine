@@ -11,7 +11,9 @@ from python_core_issue_includes import _allowed_statuses, _rows, workflow_roles
 from python_core_issue_mail import enqueue_update
 from python_core_issue_moves import after_project_change, allowed, destination, editable
 from python_core_issue_policy import CORE_FIELDS, _optional, _rules, flag_value, values_for
-from python_core_issue_writes import _over_limit, auto_watchers
+from python_core_issue_tree import IssueTree, protect_derived_fields
+from python_core_issue_writes import _over_limit
+from python_core_journals import auto_watchers, record_journal
 from python_core_issues import project_access
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row,
@@ -44,8 +46,6 @@ def _attributes(access, issue, attrs):
         attrs.pop("uploads", None)
     if not access.permits(pid, "set_notes_private"):
         attrs.pop("private_notes", None)
-    if "parent_issue_id" in attrs and _optional(attrs["parent_issue_id"]) != issue["parent_id"]:
-        raise InvalidProjectQuery
     return attrs
 
 
@@ -70,9 +70,9 @@ def _transition(db, access, issue, attrs):
 
 def _check_effects(db, issue, values, status, settings, errors):
     changed = {name for name in values if issue[name] != values[name]}
-    if changed & {"project_id", "tracker_id", "priority_id", "done_ratio", "start_date", "due_date", "estimated_hours", "status_id"}:
+    if changed & {"project_id", "tracker_id"}:
         if issue["parent_id"] or issue["rgt"] > issue["lft"] + 1:
-            raise ValueError("Hierarchy recalculation requires Rails")
+            raise ValueError("Project or tracker transfers of nested issues require Rails")
     if changed & {"start_date", "due_date"} and db.execute("""
         SELECT 1 FROM issue_relations WHERE relation_type='precedes' AND (issue_from_id=? OR issue_to_id=?)
     """, (issue["id"], issue["id"])).fetchone():
@@ -126,17 +126,6 @@ def _details(issue, values, tracker, fields):
                 yield "cf", str(fid), old, after[0]
 
 
-def _journal(db, issue, uid, stamp, notes, private, details):
-    jid = db.execute("""
-        INSERT INTO journals(journalized_type,journalized_id,user_id,notes,created_on,updated_on,private_notes)
-        VALUES('Issue',?,?,?,?,?,?)
-    """, (issue, uid, notes, stamp, stamp, private)).lastrowid
-    db.executemany("""
-        INSERT INTO journal_details(journal_id,property,prop_key,old_value,value) VALUES(?,?,?,?,?)
-    """, [(jid, *row) for row in details])
-    return jid
-
-
 def _removals(db, iid, requested):
     if not isinstance(requested, list):
         raise InvalidProjectQuery
@@ -150,7 +139,7 @@ def _removals(db, iid, requested):
     }
 
 
-def _save(db, storage, project, access, issue, attrs, values, fields, tracker, status, uploads, settings, now):
+def _save(db, storage, project, access, issue, attrs, values, fields, tracker, status, uploads, settings, tree):
     iid = issue["id"]
     notes = _text_field(attrs.get("notes", ""))
     has_notes = bool(notes and notes.strip())
@@ -159,7 +148,7 @@ def _save(db, storage, project, access, issue, attrs, values, fields, tracker, s
     details = [("attachment", str(aid), None, data[0]) for aid, data in uploads.items()]
     details.extend(("attachment", str(aid), name, None) for aid, name in removals.items())
     details.extend(_details(issue, values, tracker, fields))
-    stamp = now.strftime("%Y-%m-%d %H:%M:%S.%f")
+    stamp = tree.stamp
     changes = {k: v for k, v in values.items() if issue[k] != v}
     if not issue["was_closed"] and status["is_closed"]:
         changes["closed_on"] = stamp
@@ -183,20 +172,23 @@ def _save(db, storage, project, access, issue, attrs, values, fields, tracker, s
     if "project_id" in changes:
         after_project_change(db, issue, project["id"], settings, stamp)
     save_fields(db, "Issue", iid, fields)
+    tree.apply(iid)
     _bind(db, access.uid, "Issue", iid, uploads)
     storage.remove(db, removals)
     journals = []
     if private and details:
-        journals.append(_journal(db, iid, access.uid, stamp, None, False, details))
+        journals.append(record_journal(db, iid, access.uid, stamp, None, False, details))
         details = []
     if details or has_notes:
-        journals.append(_journal(db, iid, access.uid, stamp, notes, private, details))
+        journals.append(record_journal(db, iid, access.uid, stamp, notes, private, details))
     if journals:
         auto_watchers(db, access.uid, iid, values["assigned_to_id"], "issue_contributed_to")
         for jid in journals:
             enqueue_update(db, iid, access.caller, jid)
+    tree.journal_parents(iid)
     if settings.get("webhooks_enabled") == "1" and (changes or journals):
         enqueue_issue(db, project, iid, journal=journals[-1] if journals else None, event="issue.updated")
+    tree.notify_rollups()
     if changes.keys() & {"status_id", "project_id"} and _over_limit(db, project["id"], status["id"], new_slots=0):
         raise ValueError("Board capacity changed during issue update")
     return WriteResponse(204)
@@ -236,13 +228,17 @@ def update_issue(path, route, method, credential, query, headers, body, language
         settings = _content_settings(db)
         settings.update(db.execute("""
             SELECT name,value FROM settings WHERE name IN
-                ('issue_group_assignment','issue_done_ratio','close_duplicate_issues','cross_project_issue_relations')
+                ('issue_group_assignment','issue_done_ratio','close_duplicate_issues','cross_project_issue_relations',
+                 'cross_project_subtasks','parent_issue_dates','parent_issue_priority','parent_issue_done_ratio')
         """))
         now = datetime.now(UTC)
         today = local_day(db, access.uid, now)
         errors = []
+        protect_derived_fields(attrs, issue, settings)
         values = values_for(db, project, access, attrs, tracker, status, rules, today, settings, errors, current=target)
-        values.update(project_id=pid, tracker_id=tid, status_id=status["id"])
+        tree = IssueTree(db, access, settings, now, issue)
+        values.update(project_id=pid, tracker_id=tid, status_id=status["id"],
+                      parent_id=tree.select(attrs, pid, tracker, status, rules, errors))
         fields = prepare_fields(db, "Issue", pid, iid, attrs, access.roles[pid], caller.admin, today, errors,
                                 tracker=tid, rules=rules, moved_from=original if original != (pid, tid) else None)
         uploads = _uploads(db, access.uid, attrs.get("uploads", []), settings, errors)
@@ -252,4 +248,5 @@ def update_issue(path, route, method, credential, query, headers, body, language
             raise InvalidProjectQuery
         if errors or int(lock) != issue["lock_version"]:
             return validation_errors(db, access.uid, language, errors, route["format"])
-        return _save(db, storage, project, access, issue, attrs, values, fields, tracker, status, uploads, settings, now)
+        tree.validate(values)
+        return _save(db, storage, project, access, issue, attrs, values, fields, tracker, status, uploads, settings, tree)

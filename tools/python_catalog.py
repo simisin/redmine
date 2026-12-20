@@ -347,6 +347,14 @@ _ISSUE_HISTORY = {
 }
 
 
+_ISSUE_TREE = _ISSUE_HISTORY | {
+    (sqlite3.SQLITE_INSERT, "python_issue_updates", None),
+    (sqlite3.SQLITE_INSERT, "custom_values", None),
+} | {(sqlite3.SQLITE_UPDATE, "issues", column) for column in (
+    "parent_id", "root_id", "lft", "rgt", "priority_id", "start_date", "due_date", "done_ratio", "updated_on", "lock_version",
+)}
+
+
 _ADD_GRANTS = {
     (sqlite3.SQLITE_INSERT, "members", None),
     (sqlite3.SQLITE_INSERT, "member_roles", None),
@@ -385,22 +393,18 @@ class WriteOperation(Enum):
     DELETE_ATTACHMENT = frozenset(_REMOVE_FILES | _ISSUE_HISTORY)
     CLEAN_ATTACHMENT = frozenset({(sqlite3.SQLITE_DELETE, "python_attachment_removals", None)})
     DOWNLOAD = frozenset({(sqlite3.SQLITE_UPDATE, "attachments", "downloads")})
-    CREATE_ISSUE = frozenset(_BIND_UPLOADS | _WEBHOOK | {
-        (sqlite3.SQLITE_INSERT, "issues", None), (sqlite3.SQLITE_UPDATE, "issues", "root_id"),
-        (sqlite3.SQLITE_INSERT, "watchers", None), (sqlite3.SQLITE_INSERT, "custom_values", None),
-        (sqlite3.SQLITE_INSERT, "python_issue_notifications", None),
+    CREATE_ISSUE = frozenset(_ISSUE_TREE | _BIND_UPLOADS | _WEBHOOK | {
+        (sqlite3.SQLITE_INSERT, "issues", None), (sqlite3.SQLITE_INSERT, "python_issue_notifications", None),
     })
-    UPDATE_ISSUE = frozenset(_ISSUE_HISTORY | _BIND_UPLOADS | _REMOVE_FILES | _WEBHOOK | {
-        (sqlite3.SQLITE_INSERT, "custom_values", None), (sqlite3.SQLITE_UPDATE, "custom_values", "value"),
-        (sqlite3.SQLITE_DELETE, "custom_values", None), (sqlite3.SQLITE_INSERT, "python_issue_updates", None),
+    UPDATE_ISSUE = frozenset(_ISSUE_TREE | _BIND_UPLOADS | _REMOVE_FILES | _WEBHOOK | {
+        (sqlite3.SQLITE_UPDATE, "custom_values", "value"), (sqlite3.SQLITE_DELETE, "custom_values", None),
         (sqlite3.SQLITE_DELETE, "issue_sprint_assignments", None), (sqlite3.SQLITE_DELETE, "issue_relations", None),
         (sqlite3.SQLITE_UPDATE, "time_entries", "project_id"),
     } | {(sqlite3.SQLITE_UPDATE, "git_host_change_request_issue_links", name)
          for name in ("active", "last_move_version", "updated_at")
     } | {(sqlite3.SQLITE_UPDATE, "issues", name) for name in (
-        "project_id", "tracker_id",
-        "subject", "description", "priority_id", "status_id", "assigned_to_id", "category_id", "fixed_version_id",
-        "start_date", "due_date", "done_ratio", "estimated_hours", "is_private", "closed_on", "updated_on", "lock_version",
+        "project_id", "tracker_id", "subject", "description", "status_id", "assigned_to_id", "category_id",
+        "fixed_version_id", "estimated_hours", "is_private", "closed_on",
     )})
     DELIVER_ISSUE_UPDATES = frozenset((sqlite3.SQLITE_UPDATE, "python_issue_updates", column)
                                       for column in ("state", "sent_on"))

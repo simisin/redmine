@@ -238,7 +238,7 @@ The switch defaults to `off`. Select `oauth+api-key` to accept either credential
 
 The caller needs `add_issues` in an active project with issue tracking enabled. Check tracker restrictions on the roles granting creation. The initial workflow uses old status zero and the reporter as author. Check field permissions across applicable roles and apply tracker, category, project, date and custom field defaults. The author always comes from authentication. Explicit watchers require `add_issue_watchers` and accept up to 100 IDs. For staged uploads enable [attachment writes](#binary-uploads-and-attachment-writes) for the same credential and bind the verified files directory.
 
-Count all issues in the destination column, including private issues. Keep the capacity checks, root bounds, initial lock version of one, custom values, watcher rows, upload claims and queued events in the same immediate transaction. Compare stored rows as well as response bytes. Test competing requests for the last slot and rollback with a missing queue. A rejected WIP or field validation returns 422. A storage or queue failure returns 503.
+Count all issues in the destination column, including private issues. Keep the capacity checks, tree bounds, initial lock version (one for a root and zero for a child), custom values, watcher rows, upload claims and queued events in the same immediate transaction. Compare stored rows as well as response bytes. Test competing requests for the last slot and rollback with a missing queue. A rejected WIP or field validation returns 422. A storage or queue failure returns 503.
 
 For Rails comparisons, record the delivery count before POST and drain only `Mailer::DeliveryJob` after each request. A prior test may leave the mail adapter in inline mode. Counting from after POST would miss those deliveries. Compare new recipients and subjects even on validation failures.
 
@@ -248,7 +248,7 @@ Run the mail worker against a local test relay until it reports an empty queue. 
 python3 tools/python_core_issue_mail.py deliver-next "$DATABASE" --smtp-port "$SMTP_PORT"
 ```
 
-For `issue.created`, use the [shared webhook policy and delivery command](#news-webhooks). Compare the stored payload with Rails for each subscriber. The worker skips stale snapshots when the visible data or access changes. Keep parent assignments, copies, additional includes, Ruby-only field validation, full mail template rendering and plugin callbacks on Rails. Complex mention syntax and mail formatting still need broader comparisons. This switch does not change default routing.
+For `issue.created`, use the [shared webhook policy and delivery command](#news-webhooks). Compare the stored payload with Rails for each subscriber. The worker skips stale snapshots when the visible data or access changes. For parent assignments, follow the [subtask checks](#parent-and-child-issues). Keep copies, additional includes, Ruby-only field validation, full mail template rendering and plugin callbacks on Rails. Complex mention syntax and mail formatting still need broader comparisons. This switch does not change default routing.
 
 ### Issue updates
 
@@ -270,7 +270,17 @@ Drain update mail separately from creation mail using the local relay. Keep the 
 python3 tools/python_core_issue_mail.py deliver-update-next "$DATABASE" --smtp-port "$SMTP_PORT"
 ```
 
-Keep hierarchy recalculation, cascading closures, dependent date changes, combined time logging, deletion and plugin callbacks on Rails. The standalone worker uses simplified mail formatting. Full template, mention and multi-attachment callback parity still need comparison. Default routing remains on Rails.
+Keep cascading closures, dependent date changes, combined time logging, deletion and plugin callbacks on Rails. The standalone worker uses simplified mail formatting. Full template, mention and multi-attachment callback parity still need comparison. Default routing remains on Rails.
+
+#### Parent and child issues
+
+On plugin-free SQLite, use the [creation](#issue-creation) or [update](#issue-updates) switch. Set `parent_issue_id` to a visible issue ID or a string such as `"#42"`. For example, PATCH `/issues/57.json` with `{"issue":{"parent_issue_id":42,"lock_version":2}}`. To detach the subtree, send `null` for the parent with the current lock version. Omitting the field keeps the existing parent. Check the stored parent after success because the actor needs `manage_subtasks` and the tracker and workflow must allow the field.
+
+Verify the cross-project subtask policy, closed parents, invalid ancestors and scheduling conflicts. A move preserves sibling order by ID, removes relations that now connect descendants to ancestors and recalculates both ancestor chains. Check tree bounds before and after the move. Keep trees exceeding 2,048 issues or 32 levels below the root on Rails.
+
+For derived fields, compare the earliest start, latest due date and highest priority among open children. If all children are closed, check the default priority. Progress uses total estimated hours as weights, substitutes the average positive estimate for missing weights and counts closed children as complete. Compare manual settings and status-based progress separately.
+
+Initialize both mail queues with the [creation command](#issue-creation) even when only creating children. Run both mail workers. Compare the child's `parent_id` history on moves and each visible parent's `child_id` entry. Check [webhook](#news-webhooks) ordering for a parent journal, the child event and any ancestor updates. A failed queue write must roll back the hierarchy, locks, history and pending deliveries together. Keep changes requiring dependent rescheduling, recursive project transfers and plugin callbacks on Rails.
 
 #### Project and tracker changes
 
@@ -611,7 +621,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, extend [issue creation](#issue-creation) and [issue updates](#issue-updates) to parent assignments, nested-set maintenance and ancestor rollups. Compare parent journals, derived dates, progress and priority with Rails. Extend [project and tracker changes](#project-and-tracker-changes) to subtrees, including rollback when a child cannot move. Verify dependent scheduling, cascading closures, copying and deletion separately. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, extend [project and tracker changes](#project-and-tracker-changes) to [subtrees](#parent-and-child-issues). Compare affected descendants, parent journals and derived fields with Rails. Verify rollback when any child cannot move. Verify dependent scheduling, cascading closures, copying and deletion separately. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

@@ -11,7 +11,7 @@ from datetime import date, timedelta
 
 from python_catalog import MAX_ROWS, MAX_VALUES
 from python_core_custom_fields import _list_values, _settings
-from python_core_projects import VERSION_SHARING, InvalidProjectQuery, field_owner
+from python_core_projects import ISSUE_FIELD_SCOPE, VERSION_SHARING, InvalidProjectQuery, field_owner
 from python_core_writes import FieldError, decode_body, identifier, unique_fields
 from python_tracker_xml_route import _text
 
@@ -364,6 +364,23 @@ def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_i
     if source:
         changes = {fid: changes[fid] for fid in source if fid in changes} | changes
     return changes
+
+
+def materialize_issue_fields(db, iid):
+    # Saving an existing issue materializes missing rows without new-issue defaults.
+    missing = db.execute(f"""
+        SELECT f.id {ISSUE_FIELD_SCOPE} AND i.id=? AND NOT EXISTS (
+            SELECT 1 FROM custom_values v WHERE v.customized_type='Issue'
+            AND v.customized_id=i.id AND v.custom_field_id=f.id
+        ) ORDER BY f.position,f.id
+    """, (iid,)).fetchmany(MAX_ROWS + 1)
+    if len(missing) > MAX_ROWS:
+        raise ValueError("Too many missing issue fields")
+    db.executemany("""
+        INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value)
+        VALUES('Issue',?,?,NULL)
+    """, [(iid, fid) for fid, in missing])
+    return bool(missing)
 
 
 def save_fields(db: sqlite3.Connection, model: str, record_id: int, changes: dict) -> None:

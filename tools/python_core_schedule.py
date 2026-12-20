@@ -10,7 +10,7 @@ from python_catalog import MAX_ROWS
 from python_core_custom_fields import _list_values
 from python_core_issue_includes import MAX_DEPTH, _rows
 from python_core_journals import IssueJournals
-from python_core_projects import ISSUE_FIELD_SCOPE
+from python_core_write_fields import materialize_issue_fields
 
 
 def circular(db: sqlite3.Connection, source: int, target: int, kind: str) -> bool:
@@ -143,17 +143,7 @@ class Schedule:
         self.db.execute("""
             UPDATE issues SET start_date=?,due_date=?,updated_on=?,lock_version=lock_version+1 WHERE id=?
         """, (start, due, self.history.stamp, iid))
-        # Saving an existing issue materializes missing rows without new-issue defaults.
-        missing = _rows(self.db, f"""
-            SELECT f.id {ISSUE_FIELD_SCOPE} AND i.id=? AND NOT EXISTS (
-                SELECT 1 FROM custom_values v WHERE v.customized_type='Issue'
-                AND v.customized_id=i.id AND v.custom_field_id=f.id
-            ) ORDER BY f.position,f.id
-        """, (iid,))
-        self.db.executemany("""
-            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value)
-            VALUES('Issue',?,?,NULL)
-        """, [(iid, fid) for fid, in missing])
+        materialize_issue_fields(self.db, iid)
         for child, delay in _rows(self.db, """
             SELECT issue_to_id,delay FROM issue_relations
             WHERE issue_from_id=? AND relation_type='precedes' AND delay IS NOT NULL ORDER BY id

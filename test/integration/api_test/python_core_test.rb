@@ -334,6 +334,86 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'issue creation validates parents and rolls up subtask values' do
+    https!
+    user = User.generate!(:language => 'en')
+    role = Role.generate!(:permissions => [:view_issues, :add_issues, :edit_issues, :manage_subtasks])
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    User.add_to_project(user, project, role)
+    token = Token.create!(:user => user, :action => 'api')
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0', :parent_issue_done_ratio => 'derived',
+                    :parent_issue_dates => 'derived', :parent_issue_priority => 'derived') do
+        parent = Issue.generate!(:project => project, :author => user, :tracker_id => 1, :status_id => 1)
+        closed = Issue.generate!(:project => project, :author => user, :tracker_id => 1, :status_id => 5)
+        parent.update_columns(:updated_on => 1.hour.ago)
+        attrs = {:project_id => project.id, :subject => 'Child', :parent_issue_id => "##{parent.id}",
+                 :start_date => '2026-10-07', :due_date => '2026-10-15', :estimated_hours => 3, :done_ratio => 60}
+        steps = [
+          [:post, '/issues.json', attrs.merge(:parent_issue_id => 999_999), 422],
+          [:post, '/issues.xml', attrs.merge(:parent_issue_id => closed.id), 422],
+          [:post, '/issues.json', attrs, 201],
+          [:post, '/issues.xml', attrs.merge(:priority_id => 5, :estimated_hours => 1, :done_ratio => 10), 201]
+        ]
+        assert_issue_changes(steps, {'X-Redmine-API-Key' => token.value})
+        assert_equal 2, parent.reload.children.count
+        assert_equal 47, parent.done_ratio
+        assert_equal 5, parent.priority_id
+        assert_equal Date.new(2026, 10, 7), parent.start_date
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    project&.reload&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
+  test 'issue updates move subtrees in sibling order and journal both parents' do
+    https!
+    user = User.generate!(:language => 'en')
+    role = Role.generate!(:permissions => [:view_issues, :edit_issues, :manage_subtasks, :add_issue_notes])
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    User.add_to_project(user, project, role)
+    token = Token.create!(:user => user, :action => 'api')
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0', :parent_issue_done_ratio => 'derived',
+                    :parent_issue_dates => 'derived', :parent_issue_priority => 'derived') do
+        attrs = {:project => project, :author => user, :tracker_id => 1, :status_id => 1}
+        root = Issue.generate!(attrs.dup)
+        branch = Issue.generate!(attrs.merge(:parent_issue_id => root.id))
+        leaf = Issue.generate!(attrs.merge(:parent_issue_id => branch.id, :estimated_hours => 3, :done_ratio => 20))
+        sibling = Issue.generate!(attrs.merge(:parent_issue_id => root.id, :estimated_hours => 2, :done_ratio => 70))
+        target = Issue.generate!(attrs.dup)
+        IssueRelation.create!(:issue_from => target, :issue_to => leaf, :relation_type => 'relates')
+        Issue.where(:project => project).update_all(:updated_on => 1.hour.ago)
+        path = "/issues/#{branch.id}.json"
+        steps = [
+          [:put, path, {:parent_issue_id => leaf.id}, 422],
+          [:patch, "/issues/#{leaf.id}.xml", {:done_ratio => 50, :due_date => '2026-12-15', :priority_id => 5}, 204],
+          [:put, path, {:parent_issue_id => target.id, :notes => 'Reparent'}, 204],
+          [:patch, path, {:parent_issue_id => "##{root.id}"}, 204],
+          [:put, path, {:parent_issue_id => sibling.id}, 204],
+          [:patch, "/issues/#{leaf.id}.json", {:parent_issue_id => root.id}, 204],
+          [:put, "/issues/#{leaf.id}.xml", {:parent_issue_id => branch.id}, 204],
+          [:patch, path, {:parent_issue_id => nil}, 204]
+        ]
+        assert_issue_changes(steps, {'X-Redmine-API-Key' => token.value})
+        assert_nil branch.reload.parent_id
+        assert_equal branch.id, leaf.reload.root_id
+        assert_equal [sibling.id], root.reload.children.pluck(:id)
+        assert_empty target.reload.relations
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    project&.reload&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
   test 'issue creation matches Rails defaults, fields, watchers and WIP rejection' do
     https!
     user = User.generate!(:language => 'en')
@@ -403,6 +483,22 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           before += messages.size
           assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('issue_mail')
           assert_equal [reader.mail], messages.flat_map(&:to) if response.status == 201
+        end
+
+        parent = project.issues.first
+        hook.update_column(:events, %w[issue.created issue.updated])
+        clear_enqueued_jobs
+        with_settings(:notified_events => %w[issue_added issue_updated]) do
+          child = attrs.merge(:parent_issue_id => parent.id, :subject => 'Subtask', :done_ratio => 25)
+          steps = [[:post, '/issues.json', child, 201]]
+          assert_resource_writes(steps, {'X-Redmine-API-Key' => token.value}, :issue, []) do |path, result|
+            jobs = enqueued_jobs.select {|job| job[:job] == WebhookJob}
+            assert_equal jobs.pluck(:args), result.fetch('hooks'), path
+            perform_enqueued_jobs(:only => Mailer::DeliveryJob)
+            messages = ActionMailer::Base.deliveries.drop(before)
+            assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('issue_mail')
+            assert_equal [reader.mail, reader.mail], messages.flat_map(&:to)
+          end
         end
       end
     end
@@ -4119,6 +4215,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       from python_core import PythonCore
       import python_core_attachment_writes
       import python_core_storage
+      import python_core_issue_tree
       import python_core_issue_updates
       import python_core_issue_writes
       import python_core_issue_mail
@@ -4143,6 +4240,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       credentials, writes, rails_time, stored_state, run_deletion, project_queue, hooks = json.load(sys.stdin)
       python_core_project_writes.datetime = QueryClock
       python_core_content_writes.datetime = QueryClock
+      python_core_issue_tree.datetime = QueryClock
       python_core_issue_updates.datetime = QueryClock
       python_core_issue_writes.datetime = QueryClock
       python_core_attachment_writes.datetime = QueryClock
@@ -4240,11 +4338,11 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                                                   if p.is_file() and p.name != python_core_storage.MARKER)
               if creation or updating:
                   result["issue_mail"] = []
-                  queue = python_core_issue_mail.updates if method in ("PUT", "PATCH") else python_core_issue_mail.queue
-                  while claim := queue.claim(database):
-                      _, email = claim
-                      assert email is not None
-                      result["issue_mail"].append([str(email["To"]), str(email["Subject"])])
+                  for queue in (python_core_issue_mail.updates, python_core_issue_mail.queue):
+                      while claim := queue.claim(database):
+                          _, email = claim
+                          assert email is not None
+                          result["issue_mail"].append([str(email["To"]), str(email["Subject"])])
               if notices:
                   result["notices"] = []
                   while claim := python_core_content_mail.queue.claim(database):
