@@ -341,11 +341,26 @@ _ISSUE_HISTORY = {
 }
 
 
+_ADD_GRANTS = {
+    (sqlite3.SQLITE_INSERT, "members", None),
+    (sqlite3.SQLITE_INSERT, "member_roles", None),
+}
+_REMOVE_GRANTS = {
+    (sqlite3.SQLITE_DELETE, "members", None),
+    (sqlite3.SQLITE_DELETE, "member_roles", None),
+    (sqlite3.SQLITE_UPDATE, "projects", "default_assigned_to_id"),
+    (sqlite3.SQLITE_UPDATE, "issue_categories", "assigned_to_id"),
+}
+
+
 class WriteOperation(Enum):
     """Each authenticated mutation grants only its direct SQLite operations."""
 
     ADD_WATCHER = frozenset({(sqlite3.SQLITE_INSERT, "watchers", None)})
     REMOVE_WATCHER = frozenset({(sqlite3.SQLITE_DELETE, "watchers", None)})
+    CREATE_MEMBERSHIP = frozenset(_ADD_GRANTS)
+    UPDATE_MEMBERSHIP = frozenset(_ADD_GRANTS | _REMOVE_GRANTS)
+    DELETE_MEMBERSHIP = frozenset(_REMOVE_GRANTS)
     CREATE_CATEGORY = frozenset({(sqlite3.SQLITE_INSERT, "issue_categories", None)})
     UPDATE_CATEGORY = frozenset({
         (sqlite3.SQLITE_UPDATE, "issue_categories", "name"),

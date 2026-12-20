@@ -28,6 +28,7 @@ from python_core_projects import (
 from python_core_resources import RESOURCE_PATH, read_resource
 from python_core_issues import ISSUE_PATH, RELATION_PATH, read_issues, read_queries, read_relations
 from python_core_memberships import MEMBERSHIP_PATH, ROLE_PATH, read_memberships, read_roles
+from python_core_membership_writes import change_membership
 from python_core_news import NEWS_PATH, read_news
 from python_core_queries import QUERY_PATH
 from python_core_relation_writes import change_relation
@@ -78,7 +79,7 @@ class PythonCore:
                  catalog_mode: str = "off", user_index_mode: str = "off", custom_field_mode: str = "off",
                  profile_mode: str = "off", watcher_mode: str = "off", category_write_mode: str = "off",
                  version_write_mode: str = "off", relation_write_mode: str = "off",
-                 time_entry_write_mode: str = "off"):
+                 time_entry_write_mode: str = "off", membership_write_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -94,7 +95,7 @@ class PythonCore:
                  membership_mode, role_mode, group_mode, relation_mode, category_mode, version_mode,
                  wiki_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
                  catalog_mode, user_index_mode, custom_field_mode, profile_mode, watcher_mode, category_write_mode,
-                 version_write_mode, relation_write_mode, time_entry_write_mode)
+                 version_write_mode, relation_write_mode, time_entry_write_mode, membership_write_mode)
         if any(mode not in AUTH_MODES for mode in modes):
             raise ValueError("Invalid authentication mode")
         self.account_mode = account_mode
@@ -109,6 +110,7 @@ class PythonCore:
         self.time_entry_write_mode = time_entry_write_mode
         self.query_mode = query_mode
         self.membership_mode = membership_mode
+        self.membership_write_mode = membership_write_mode
         self.role_mode = role_mode
         self.group_mode = group_mode
         self.relation_mode = relation_mode
@@ -206,14 +208,16 @@ class PythonCore:
             write_mode = self.version_write_mode
         elif time_entry or time_issue:
             write_mode = self.time_entry_write_mode
+        elif membership:
+            write_mode = self.membership_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
         if watcher:
             allowed = ("DELETE",) if watcher["user"] else ("POST",)
         elif time_issue:
             allowed = ("POST",)
-        elif resource_write and time_entry:
-            allowed += ("PUT", "PATCH", "DELETE") if time_entry["id"] else ("POST",)
+        elif resource_write and (time_entry or membership):
+            allowed += ("PUT", "PATCH", "DELETE") if (time_entry or membership)["id"] else ("POST",)
         elif resource_write and relation:
             allowed += ("POST",) if relation["issue"] else ("DELETE",)
         elif resource_write:
@@ -334,8 +338,10 @@ class PythonCore:
                         )
                         return await respond(status)
                     if resource_write:
-                        route = relation or resource or time_entry or time_issue
-                        if time_entry or time_issue:
+                        route = relation or resource or time_entry or time_issue or membership
+                        if membership:
+                            writer = partial(change_membership, host=self.host)
+                        elif time_entry or time_issue:
                             writer = partial(change_time_entry, host=self.host)
                         elif relation:
                             writer = partial(change_relation, host=self.host)
@@ -474,6 +480,7 @@ def create_app() -> PythonCore:
         issue_mode=os.environ.get("REDMINE_PYTHON_CORE_ISSUE_MODE", "off"),
         time_entry_mode=os.environ.get("REDMINE_PYTHON_CORE_TIME_ENTRY_MODE", "off"),
         time_entry_write_mode=os.environ.get("REDMINE_PYTHON_CORE_TIME_ENTRY_WRITE_MODE", "off"),
+        membership_write_mode=os.environ.get("REDMINE_PYTHON_CORE_MEMBERSHIP_WRITE_MODE", "off"),
         query_mode=os.environ.get("REDMINE_PYTHON_CORE_QUERY_MODE", "off"),
         membership_mode=os.environ.get("REDMINE_PYTHON_CORE_MEMBERSHIP_MODE", "off"),
         role_mode=os.environ.get("REDMINE_PYTHON_CORE_ROLE_MODE", "off"),
