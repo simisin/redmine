@@ -27,6 +27,112 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     super
   end
 
+  test 'relation writes match Rails validation, direction, batches, dates and journals' do
+    https!
+    user = User.generate!(:language => 'en')
+    role = Role.generate!(:permissions => [:view_issues, :manage_issue_relations, :add_issue_watchers])
+    member = User.add_to_project(user, Project.find(1), role)
+    issues = Array.new(6) do
+      Issue.generate!(:project => Project.find(1), :start_date => '2026-12-18', :due_date => '2026-12-21')
+    end
+    a, b, c, d, e, f = issues.map(&:id)
+    child = Issue.generate!(:parent_issue_id => e, :start_date => '2026-12-18', :due_date => '2026-12-21')
+    field = IssueCustomField.generate!(:is_for_all => true, :tracker_ids => [issues.first.tracker_id],
+                                       :field_format => 'string', :default_value => 'Only for new issues')
+    path = "/issues/#{a}/relations.json"
+    steps = [
+      [:post, path, {:issue_to_id => 'unknown'}, 422],
+      [:post, path, {:issue_to_id => a}, 422],
+      [:post, path, {:issue_to_id => b, :relation_type => ''}, 422],
+      [:post, path, {:issue_to_id => b, :delay => 'invalid'}, 422],
+      [:post, "/issues/#{c}/relations.xml", {:issue_to_id => b, :relation_type => 'follows'}, 201],
+      [:post, path, {:issue_to_id => " ##{b} ", :relation_type => 'precedes', :delay => 4}, 201],
+      [:post, path, {:issue_to_id => b}, 422],
+      [:post, "/issues/#{b}/relations.json", {:issue_to_id => a, :relation_type => 'follows'}, 422],
+      [:post, "/issues/#{c}/relations.xml", {:issue_to_id => a, :relation_type => 'precedes'}, 422],
+      [:post, "/issues/#{e}/relations.json", {:issue_to_id => child.id}, 422],
+      [:post, "/issues/#{b}/relations.xml", {:issue_to_id => e, :relation_type => 'precedes'}, 201],
+      [:post, "/issues/#{child.id}/relations.json", {:issue_to_id => b, :relation_type => 'precedes'}, 422],
+      [:post, path, {:issue_to_id => "#{d},#{e}", :relation_type => 'blocked', :delay => 7}, 201],
+      [:post, "/issues/#{f}/relations.xml", {:issue_to_id => a}, 201],
+      [:post, "/issues/#{f}/relations.json", {:issue_to_id => a}, 422],
+      [:post, "/issues/#{d}/relations.xml", {:issue_to_id => e, :relation_type => 'copied_from'}, 201],
+      [:post, "/issues/#{f}/relations.json", {:issue_to_id => [d, 'unknown'], :relation_type => 'duplicated'}, 422]
+    ]
+    token = nil
+    Rails.logger.silence do
+      token = Token.create!(:user => user, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      with_settings(:notified_events => [], :non_working_week_days => %w[6 7]) do
+        assert_relation_parity(steps, headers)
+        relation = IssueRelation.find_by!(:issue_from_id => a, :issue_to_id => b)
+        detail = "/relations/#{relation.id}.xml"
+        assert_relation_parity([[:delete, detail, nil, 204], [:delete, detail, nil, 404]], headers)
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    field&.destroy!
+    child&.reload&.destroy!
+    issues&.each {|issue| issue.reload.destroy!}
+    member&.destroy!
+    user&.destroy!
+    role&.destroy!
+  end
+
+  test 'relation OAuth writes require endpoint visibility and management on the requested project' do
+    https!
+    user = User.generate!(:language => 'en')
+    role = Role.generate!(:permissions => [:view_issues, :manage_issue_relations])
+    other = Role.generate!(:permissions => [:view_issues])
+    one = User.add_to_project(user, Project.find(1), role)
+    two = User.add_to_project(user, Project.find(2), other)
+    source = Issue.generate!(:project => Project.find(1))
+    target = Issue.generate!(:project => Project.find(2))
+    source_path = "/issues/#{source.id}/relations.json"
+    target_path = "/issues/#{target.id}/relations.xml"
+    attrs = {:issue_to_id => target.id, :relation_type => 'blocked'}
+    Rails.logger.silence do
+      application = Doorkeeper::Application.create!(
+        :name => 'Relation Test', :redirect_uri => 'http://localhost/callback', :scopes => 'view_issues manage_issue_relations'
+      )
+      begin
+        ['view_issues', 'manage_issue_relations', 'view_issues manage_issue_relations'].each do |scope|
+          token = Doorkeeper::AccessToken.create!(
+            :application_id => application.id, :resource_owner_id => user.id, :scopes => scope, :expires_in => 7200
+          )
+          headers = {'Authorization' => "Bearer #{token.plaintext_token}"}
+          if scope.include?(' ')
+            with_settings(:cross_project_issue_relations => '0') do
+              assert_relation_parity([[:post, source_path, attrs, 422]], headers)
+            end
+            with_settings(:notified_events => [], :cross_project_issue_relations => '1') do
+              assert_relation_parity([[:post, target_path, {:issue_to_id => source.id}, 403],
+                                      [:post, source_path, attrs, 201]], headers)
+              relation = IssueRelation.find_by!(:issue_from_id => target.id, :issue_to_id => source.id)
+              assert_relation_parity([[:delete, "/relations/#{relation.id}.json", nil, 204]], headers)
+            end
+          else
+            assert_relation_parity([[:post, source_path, attrs, 403]], headers)
+          end
+        end
+      ensure
+        Doorkeeper::AccessToken.where(:application_id => application.id).delete_all
+        application.destroy!
+      end
+    end
+  ensure
+    https!(false)
+    source&.destroy!
+    target&.destroy!
+    one&.destroy!
+    two&.destroy!
+    user&.destroy!
+    role&.destroy!
+    other&.destroy!
+  end
+
   test 'version writes match Rails validation, defaults, sharing and custom values' do
     https!
     project = Project.find(1)
@@ -2478,6 +2584,21 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  def assert_relation_parity(steps, headers)
+    assert_resource_writes(steps, headers, :relation, []) do |path, result|
+      rows = IssueRelation.order(:id).pluck(:id, :issue_from_id, :issue_to_id, :relation_type, :delay)
+      assert_equal rows, result['relations'], path
+      assert_equal Issue.order(:id).pluck(:id, :start_date, :due_date, :lock_version).as_json, result['issues'], path
+      values = CustomValue.where(:customized_type => 'Issue').order(:customized_id, :custom_field_id, :id)
+      assert_equal values.pluck(:customized_id, :custom_field_id, :value), result['values'], path
+      details = JournalDetail.joins(:journal).where(:journals => {:journalized_type => 'Issue'}).order(:id)
+      assert_equal details.pluck(:journal_id, 'journals.journalized_id', 'journals.user_id', :property,
+                                 :prop_key, :old_value, :value), result['details'], path
+      assert_equal Watcher.where(:watchable_type => 'Issue').order(:watchable_id, :user_id).pluck(:watchable_id, :user_id),
+                   result['watchers'], path
+    end
+  end
+
   def assert_version_parity(steps, headers)
     @created_version_ids ||= []
     assert_resource_writes(steps, headers, :version, @created_version_ids) do |path, result|
@@ -2558,7 +2679,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            files=Path(sys.argv[5]), avatar_server=sys.argv[6],
                            account_mode=mode, profile_mode=mode, project_mode=mode, issue_mode=mode, watcher_mode=mode,
                            time_entry_mode=mode, query_mode=mode, membership_mode=mode, role_mode=mode, group_mode=mode,
-                           relation_mode=mode, category_mode=mode, category_write_mode=mode,
+                           relation_mode=mode, relation_write_mode=mode, category_mode=mode, category_write_mode=mode,
                            version_mode=mode, version_write_mode=mode,
                            wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
                            search_mode=mode, catalog_mode=mode, user_index_mode=mode, custom_field_mode=mode)
@@ -2591,7 +2712,23 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
               if writes:
                   with closing(sqlite3.connect(database)) as db:
-                      if "/versions" in path:
+                      if "/relations" in path:
+                          result["relations"] = db.execute(
+                              "SELECT id,issue_from_id,issue_to_id,relation_type,delay FROM issue_relations ORDER BY id"
+                          ).fetchall()
+                          result["issues"] = db.execute(
+                              "SELECT id,start_date,due_date,lock_version FROM issues ORDER BY id"
+                          ).fetchall()
+                          result["values"] = db.execute(
+                              "SELECT customized_id,custom_field_id,value FROM custom_values "
+                              "WHERE customized_type='Issue' ORDER BY customized_id,custom_field_id,id"
+                          ).fetchall()
+                          result["details"] = db.execute(
+                              "SELECT d.journal_id,j.journalized_id,j.user_id,d.property,d.prop_key,d.old_value,d.value "
+                              "FROM journal_details d JOIN journals j ON j.id=d.journal_id "
+                              "WHERE j.journalized_type='Issue' ORDER BY d.id"
+                          ).fetchall()
+                      elif "/versions" in path:
                           result["versions"] = db.execute(
                               "SELECT id,project_id,name,description,effective_date,status,sharing,wiki_page_title "
                               "FROM versions ORDER BY id"

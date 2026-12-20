@@ -30,6 +30,7 @@ from python_core_issues import ISSUE_PATH, RELATION_PATH, read_issues, read_quer
 from python_core_memberships import MEMBERSHIP_PATH, ROLE_PATH, read_memberships, read_roles
 from python_core_news import NEWS_PATH, read_news
 from python_core_queries import QUERY_PATH
+from python_core_relation_writes import change_relation
 from python_core_search import SEARCH_PATH, read_search
 from python_core_time_entries import TIME_PATH, read_time_entries
 from python_core_users import DEFAULT_AVATAR_SERVER, USER_PATH, read_user, read_user_index
@@ -75,7 +76,7 @@ class PythonCore:
                  file_mode: str = "off", attachment_mode: str = "off", search_mode: str = "off",
                  catalog_mode: str = "off", user_index_mode: str = "off", custom_field_mode: str = "off",
                  profile_mode: str = "off", watcher_mode: str = "off", category_write_mode: str = "off",
-                 version_write_mode: str = "off"):
+                 version_write_mode: str = "off", relation_write_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -91,7 +92,7 @@ class PythonCore:
                  membership_mode, role_mode, group_mode, relation_mode, category_mode, version_mode,
                  wiki_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
                  catalog_mode, user_index_mode, custom_field_mode, profile_mode, watcher_mode, category_write_mode,
-                 version_write_mode)
+                 version_write_mode, relation_write_mode)
         if any(mode not in AUTH_MODES for mode in modes):
             raise ValueError("Invalid authentication mode")
         self.account_mode = account_mode
@@ -99,6 +100,7 @@ class PythonCore:
         self.watcher_mode = watcher_mode
         self.category_write_mode = category_write_mode
         self.version_write_mode = version_write_mode
+        self.relation_write_mode = relation_write_mode
         self.project_mode = project_mode
         self.issue_mode = issue_mode
         self.time_entry_mode = time_entry_mode
@@ -191,11 +193,19 @@ class PythonCore:
             return await respond(404)
         category = resource and (resource["category"] or resource["index"] == "issue_categories")
         version = resource and (resource["version"] or resource["index"] == "versions")
-        write_mode = self.category_write_mode if category else self.version_write_mode if version else "off"
+        write_mode = "off"
+        if relation:
+            write_mode = self.relation_write_mode
+        elif category:
+            write_mode = self.category_write_mode
+        elif version:
+            write_mode = self.version_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
         if watcher:
             allowed = ("DELETE",) if watcher["user"] else ("POST",)
+        elif resource_write and relation:
+            allowed += ("POST",) if relation["issue"] else ("DELETE",)
         elif resource_write:
             allowed += ("POST",) if resource["index"] else ("PUT", "PATCH", "DELETE")
         if method not in allowed:
@@ -270,10 +280,10 @@ class PythonCore:
                     mode = self.attachment_mode
                 elif linked and reader is read_search:
                     mode = self.search_mode
-                elif relation:
-                    mode = self.relation_mode
                 elif resource_write:
                     mode = write_mode
+                elif relation:
+                    mode = self.relation_mode
                 elif category:
                     mode = self.category_mode
                 elif version:
@@ -314,14 +324,20 @@ class PythonCore:
                         )
                         return await respond(status)
                     if resource_write:
-                        writer = change_category if category else partial(change_version, host=self.host)
+                        route = relation or resource
+                        if relation:
+                            writer = partial(change_relation, host=self.host)
+                        elif version:
+                            writer = partial(change_version, host=self.host)
+                        else:
+                            writer = change_category
                         result = await asyncio.to_thread(
-                            writer, self.database, resource, method, credential, raw_query,
+                            writer, self.database, route, method, credential, raw_query,
                             headers, bytes(payload), language,
                         )
                         extra = ()
                         if result.body:
-                            media = b"application/" + resource["format"].encode() + b"; charset=utf-8"
+                            media = b"application/" + route["format"].encode() + b"; charset=utf-8"
                             extra = ((b"content-type", media), (b"x-content-type-options", b"nosniff"))
                         if result.location:
                             extra += ((b"location", result.location),)
@@ -450,6 +466,7 @@ def create_app() -> PythonCore:
         role_mode=os.environ.get("REDMINE_PYTHON_CORE_ROLE_MODE", "off"),
         group_mode=os.environ.get("REDMINE_PYTHON_CORE_GROUP_MODE", "off"),
         relation_mode=os.environ.get("REDMINE_PYTHON_CORE_RELATION_MODE", "off"),
+        relation_write_mode=os.environ.get("REDMINE_PYTHON_CORE_RELATION_WRITE_MODE", "off"),
         category_mode=os.environ.get("REDMINE_PYTHON_CORE_CATEGORY_MODE", "off"),
         category_write_mode=os.environ.get("REDMINE_PYTHON_CORE_CATEGORY_WRITE_MODE", "off"),
         version_mode=os.environ.get("REDMINE_PYTHON_CORE_VERSION_MODE", "off"),

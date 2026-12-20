@@ -247,6 +247,19 @@ Each switch defaults to `off` independently of issue and project reads. Choose `
 
 Apply OAuth scopes to the corresponding grants. Administrators need the `admin` scope for administrator access through OAuth. A version detail includes both totals only when time tracking is enabled and the caller can view time entries on the owning project. Apply issue privacy and tracker grants across contributing projects to estimates. Rails sums all logged hours on the version even when the role can list only its own entries.
 
+### Issue relation writes
+
+Set `REDMINE_PYTHON_CORE_RELATION_WRITE_MODE` to `oauth` or `oauth+api-key` on a disposable database. It defaults to `off` independently of relation reads. Follow the [watcher transport and SQLite requirements](#issue-watcher-writes). Keep production writes on Rails. **The default Redmine issue update mail setting prevents native relation changes.** If `issue_updated` notifications or webhooks are enabled, a change returns 503 and the transaction rolls back. Use isolated fixtures with notifications disabled for comparisons.
+
+- POST to `/issues/{id}/relations.json` or `.xml` with a body such as `{"relation":{"issue_to_id":42,"relation_type":"precedes","delay":2}}`. Use UTF-8 JSON, XML rooted at `relation` or URL-encoded form fields. Supply Content-Length up to 8 KiB and omit query strings. A 201 response includes the stored relation and an absolute Location.
+- DELETE `/relations/{id}.json` or `.xml` with an empty body. Success returns 204. Deletion records the removal on both issues and leaves their dates intact.
+
+Both issues must be visible. Creation requires `manage_issue_relations` on the source issue's active project. Cross-project creation also requires the project setting. Deletion accepts the grant on either active endpoint project. Check both `view_issues` and `manage_issue_relations` OAuth scopes, or `admin` for the administrator override. An absent or invisible target produces the same validation error. Keep orphan cleanup on Rails because Python refuses to delete a relation with a missing endpoint.
+
+The default `relates` orders issues by ID. Reverse names `duplicated`, `blocked`, `follows` and `copied_from` swap the endpoints and become `duplicates`, `blocks`, `precedes` and `copied_to`. Only `precedes` stores a delay. Compare both issues' journals, watcher rows, locks, custom values and dates after scheduling. Check indirect cycles through ancestors and leaf tasks as well as direct edges. Dependency traversal is limited to 256 issues and scheduling to 256 visits with a maximum depth of 32.
+
+**A 422 response can follow successful changes.** For up to 100 targets in an array or comma-separated string, the response describes the last target. Inspect the stored relations before retrying. Earlier valid targets remain linked after a later validation error. In a batch ending with a duplicate detected after reversing the endpoints, Rails can attempt to generate a URL for an unsaved row and return 500. Python returns 422 without a Location. Database and callback errors roll back the transaction.
+
 ### Issue category writes
 
 Set `REDMINE_PYTHON_CORE_CATEGORY_WRITE_MODE` to `oauth` or `oauth+api-key`. It defaults to `off` independently of category reads. Apply the [watcher transport and SQLite requirements](#issue-watcher-writes). Keep production traffic on Rails during evaluation.
@@ -340,7 +353,7 @@ Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI int
 
 Start from the latest green `main` and rerun the standalone tests above with a disposable SQLite fixture database. Give each concurrent test suite its own private temporary directory. The Git launcher tests compare metadata for the full path of each synthetic file, including its parent directories.
 
-Next, migrate issue relation creation and deletion. Compare endpoint visibility, reverse relation types, duplicate and circular dependencies, scheduling and journal effects with Rails on disposable fixtures. Keep default traffic on Rails while verifying each route.
+Next, migrate time entry creation, updates and deletion. Compare own and other user permissions, project and issue access, activities, dates, hour formats, custom fields and validation responses against Rails. Keep default traffic on Rails. Issue notification delivery and webhook callbacks remain prerequisites for enabling native issue changes with those settings.
 
 ### Temporary files and post-merge cleanup
 

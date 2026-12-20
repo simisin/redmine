@@ -331,6 +331,15 @@ def project_roles(db: sqlite3.Connection, ids: list[int], caller: Caller | None)
     return {pid: overrides.get((pid, uid)) or overrides.get((pid, group_id)) or builtin for pid in ids}
 
 
+ISSUE_FIELD_SCOPE = """
+    FROM issues i JOIN custom_fields f ON f.type='IssueCustomField'
+    WHERE EXISTS (SELECT 1 FROM custom_fields_trackers ct
+                  WHERE ct.tracker_id=i.tracker_id AND ct.custom_field_id=f.id)
+      AND (f.is_for_all=1 OR EXISTS (SELECT 1 FROM custom_fields_projects cp
+                                    WHERE cp.project_id=i.project_id AND cp.custom_field_id=f.id))
+"""
+
+
 def add_custom_fields(db: sqlite3.Connection, model: str, items: dict, roles_by_item: dict,
                       *, admin: bool = False) -> None:
     """Apply field grants in the owning project of each record."""
@@ -359,11 +368,7 @@ def add_custom_fields(db: sqlite3.Connection, model: str, items: dict, roles_by_
     applicable = set()
     if model == "Issue":
         applicable = set(map(tuple, db.execute(
-            "SELECT i.id, f.id FROM issues i JOIN custom_fields f ON f.type = 'IssueCustomField' "
-            f"WHERE i.id IN ({marks}) AND EXISTS (SELECT 1 FROM custom_fields_trackers ct "
-            "WHERE ct.tracker_id = i.tracker_id AND ct.custom_field_id = f.id) "
-            "AND (f.is_for_all = 1 OR EXISTS (SELECT 1 FROM custom_fields_projects cp "
-            "WHERE cp.project_id = i.project_id AND cp.custom_field_id = f.id))", tuple(items),
+            f"SELECT i.id, f.id {ISSUE_FIELD_SCOPE} AND i.id IN ({marks})", tuple(items),
         )))
     visible = {}
     for item_id in items:
