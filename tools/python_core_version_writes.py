@@ -104,16 +104,20 @@ def _delete(db, vid):
 
 def _unshare(db, vid, caller, stamp):
     issues = db.execute("""
-        SELECT i.id,i.assigned_to_id FROM issues i JOIN projects target ON target.id=i.project_id
+        SELECT i.id,i.assigned_to_id,i.fixed_version_id FROM issues i JOIN projects target ON target.id=i.project_id
         WHERE i.fixed_version_id=? AND NOT EXISTS (
             SELECT 1 FROM versions v JOIN projects owner ON owner.id=v.project_id WHERE v.id=?
     """ + VERSION_SHARING + ") ORDER BY i.id LIMIT ?", (vid, vid, MAX_ROWS + 1)).fetchall()
+    unlink_versions(db, issues, caller, stamp)
+
+
+def unlink_versions(db, issues, caller, stamp):
     if not issues:
         return
     if len(issues) > MAX_ROWS:
         raise ValueError("Bulk issue changes require Rails")
     history = IssueJournals(db, caller, stamp, fixed_version=True)
-    for issue, assigned in issues:
+    for issue, assigned, vid in issues:
         db.execute("UPDATE issues SET fixed_version_id=NULL,updated_on=?,lock_version=lock_version+1 WHERE id=?",
                    (stamp, issue))
         history.add(issue, assigned, "attr", "fixed_version_id", str(vid), None)
