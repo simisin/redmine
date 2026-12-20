@@ -308,7 +308,7 @@ Apply tracker and issue privacy grants together before matching text or attachme
 
 ### Verification
 
-Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI interface and real Uvicorn socket. With a disposable SQLite Rails test database, run `bundle exec rails test test/integration/api_test/python_core_test.rb` to compare response bytes, content types and public cache validators against Redmine. Compare private responses by digest and test their cache policy separately. Use an isolated SQLite backup for both OAuth and API key writes. Compare watcher rows after every operation, including denials and repeated requests. Check rollback and concurrent additions separately.
+Run `python3 -m unittest python_tests.test_python_core` to exercise the ASGI interface and real Uvicorn socket. With a disposable SQLite Rails test database, run `bundle exec rails test test/integration/api_test/python_core_test.rb` to compare response bytes, content types and public cache validators against Redmine. Compare private responses by digest and test their cache policy separately. Use an isolated SQLite backup for both OAuth and API key writes. Compare watcher rows after every operation, including denials and repeated requests. Check rollback and concurrent additions separately. Use the frozen Rails date for relative week filters in the comparison subprocess. A suite that crosses midnight can otherwise compare two different weeks. Set same-day fixture timestamps explicitly when testing activity and grouping near midnight.
 
 ## Resuming the migration
 

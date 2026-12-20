@@ -229,6 +229,8 @@ class MyControllerTest < Redmine::ControllerTest
     user.pref.my_page_layout = {'top' => ['activity']}
     user.pref.time_zone = 'UTC'
     user.pref.save!
+    # The link starts on the most recent activity date, even at midnight.
+    Issue.generate!(:project => Project.find(1), :author => user)
 
     get :page
     assert_response :success

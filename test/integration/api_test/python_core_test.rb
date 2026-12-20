@@ -2299,13 +2299,24 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     script = <<~PYTHON
       import asyncio, hashlib, json, sqlite3, sys, tempfile
       from contextlib import closing
+      from datetime import datetime
       from pathlib import Path
       from urllib.parse import unquote
       sys.path.insert(0, sys.argv[1])
       from python_core import PythonCore
+      import python_core_user_query
+
+      class QueryClock(datetime):
+          @classmethod
+          def now(cls, tz=None):
+              return datetime.fromtimestamp(rails_time, tz)
+
+      # The Rails suite freezes time before loading fixtures. A separate
+      # process can already be in the next week by the time queries run.
+      credentials, writes, rails_time = json.load(sys.stdin)
+      python_core_user_query.datetime = QueryClock
 
       async def run(directory):
-          credentials, writes = json.load(sys.stdin)
           database = Path(sys.argv[2])
           if writes or credentials and "X-Redmine-API-Key" in credentials:
               # Native writes must not change the shared Rails fixture database.
@@ -2372,7 +2383,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     output, error, status = Open3.capture3(
       'python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s, database.to_s,
       thumbnails, language.to_s, File.expand_path(Attachment.storage_path),
-      Redmine::Configuration['avatar_server_url'], *paths, :stdin_data => JSON.generate([auth_headers, writes])
+      Redmine::Configuration['avatar_server_url'], *paths, :stdin_data => JSON.generate([auth_headers, writes, Time.current.to_i])
     )
     assert status.success?, error.lines.last
     JSON.parse(output)
