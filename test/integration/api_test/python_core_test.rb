@@ -58,6 +58,34 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     'SELECT id,container_type,container_id,filename,content_type,description FROM attachments ORDER BY id'
   ].freeze
 
+  test 'attachment downloads match Rails bytes headers and download counters' do
+    https!
+    set_tmp_attachments_directory
+    user = User.generate!
+    role = Role.generate!(:permissions => [:view_files])
+    project = Project.generate!(:enabled_module_names => %w[files])
+    User.add_to_project(user, project, role)
+    version = Version.generate!(:project => project)
+    token = Token.create!(:user => user, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    Rails.logger.silence do
+      [[project, 'café 1.txt'], [version, 'file.pdf'], [nil, 'draft.js']].each do |container, name|
+        file = mock_file_with_options(:original_filename => name, :content_type => 'application/octet-stream',
+                                      :content => (0...32).to_a.pack('C*'))
+        attachment = Attachment.create!(:author => user, :file => file, :container => container)
+        assert_download_parity(headers, attachment)
+      end
+    end
+  ensure
+    https!(false)
+    Attachment.where(:author => user).destroy_all if user
+    set_fixtures_attachments_directory
+    token&.destroy!
+    project&.reload&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
   test 'binary uploads and attachment writes match Rails metadata and shared disk files' do
     https!
     set_tmp_attachments_directory
@@ -3206,6 +3234,37 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  def assert_download_parity(headers, attachment)
+    path = "/attachments/download/#{attachment.id}"
+    named = "#{path}/#{ERB::Util.url_encode(attachment.filename)}"
+    get path, :headers => headers
+    assert_response :success
+    etag = response.headers.fetch('ETag')
+    sql = "SELECT downloads FROM attachments WHERE id=#{attachment.id}"
+    paths = [named, path, named, path, "#{path}/wrong.txt"]
+    requests = [['GET', nil], ['HEAD', nil], ['GET', {'If-None-Match' => etag}], ['GET', {'Range' => 'bytes=1-3'}], ['GET', nil]]
+    native = native_responses(paths, :auth_headers => headers, :writes => requests, :stored_state => [sql])
+    compared_headers = %w[Content-Type Content-Disposition Content-Security-Policy ETag]
+    paths.zip(requests, native, [200, 200, 304, 200, 404]).each do |target, (method, extra), result, expected|
+      public_send(method.downcase, target, :headers => headers.merge(extra || {}))
+      assert_equal expected, response.status, target
+      assert_equal [[attachment.reload.downloads]], result['stored_state'].first, target
+      if extra&.key?('Range')
+        # The test Rack stack returns the full file. The standalone server handles a single range.
+        assert_equal 206, result['status']
+        assert_equal Digest::SHA256.hexdigest(response.body.byteslice(1, 3)), result['digest']
+      else
+        assert_equal expected, result['status'], target
+        assert_equal Digest::SHA256.hexdigest(response.body), result['digest'], target unless expected == 404
+      end
+      next unless expected == 200
+
+      compared_headers.each do |key|
+        assert_equal response.headers.fetch(key), result['headers'][key.downcase], "#{key} #{target}"
+      end
+    end
+  end
+
   def assert_binary_lifecycle(headers, user)
     connection = ActiveRecord::Base.connection
     first = connection.select_value("SELECT seq FROM sqlite_sequence WHERE name='attachments'").to_i + 1
@@ -3376,7 +3435,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
   def native_responses(paths, language = nil, auth_headers: nil, writes: nil, stored_state: nil, run_deletion: false)
     database = Rails.root.join(ActiveRecord::Base.connection_db_config.database)
     script = <<~PYTHON
-      import asyncio, hashlib, json, sqlite3, sys, tempfile
+      import asyncio, hashlib, json, shutil, sqlite3, sys, tempfile
       from contextlib import closing
       from datetime import datetime
       from pathlib import Path
@@ -3422,12 +3481,20 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   python_core_project_jobs.initialize(database)
           mode = "oauth+api-key" if credentials else "off"
           binary = writes and any(path.startswith("/uploads.") for path in sys.argv[7:])
+          downloads = writes and any(path.startswith("/attachments/download/") for path in sys.argv[7:])
           files = Path(sys.argv[5])
-          if binary:
+          if binary or downloads:
               files = Path(directory).resolve() / "files"
               files.mkdir(mode=0o700)
               python_core_storage.initialize(database, files)
-          app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3],
+              if downloads:
+                  with closing(sqlite3.connect(database)) as db:
+                      for aid in {p.split("/")[3] for p in sys.argv[7:] if p.startswith("/attachments/download/")}:
+                          row = db.execute("SELECT disk_directory,disk_filename FROM attachments WHERE id=?", (aid,)).fetchone()
+                          if row:
+                              (files / row[0]).mkdir(parents=True, exist_ok=True)
+                              shutil.copyfile(Path(sys.argv[5]).joinpath(*row), files.joinpath(*row))
+          app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3], download_mode=mode,
                            files=files, avatar_server=sys.argv[6], attachment_write_mode=mode if binary else "off",
                            account_mode=mode, profile_mode=mode, project_mode=mode, issue_mode=mode, watcher_mode=mode,
                            time_entry_mode=mode, time_entry_write_mode=mode, query_mode=mode, membership_mode=mode,
@@ -3449,7 +3516,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               method, body = "GET", b""
               if writes:
                   method, params = writes[index]
-                  if params is not None:
+                  if method in ("GET", "HEAD") and params:
+                      request_headers.extend((k.lower().encode(), v.encode()) for k, v in params.items())
+                  elif params is not None:
                       if path.startswith("/uploads."):
                           body, media = params.encode(), b"application/octet-stream"
                       else:
@@ -3465,7 +3534,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                          "query_string": query.encode(),
                          "scheme": "https" if credentials else "http", "method": method,
                          "headers": request_headers}, receive, send)
-              start, response = messages
+              start, *parts = messages
+              assert not parts[-1].get("more_body")
+              response = b"".join(part["body"] for part in parts)
               result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
               if binary:
                   result["disk_digests"] = sorted(hashlib.sha256(p.read_bytes()).hexdigest()
@@ -3555,9 +3626,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                               "SELECT watchable_id,user_id FROM watchers WHERE watchable_type='Issue' ORDER BY 1,2"
                           ).fetchall()
               if credentials:
-                  result["digest"] = hashlib.sha256(response["body"]).hexdigest()
+                  result["digest"] = hashlib.sha256(response).hexdigest()
               else:
-                  result["body"] = response["body"].decode()
+                  result["body"] = response.decode()
               output.append(result)
           print(json.dumps(output))
 

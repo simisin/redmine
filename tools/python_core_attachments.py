@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import mimetypes
 import re
 import sqlite3
 from collections.abc import Callable
 from functools import partial
+from pathlib import Path
 from urllib.parse import quote
 
 from python_catalog import MAX_ROWS
@@ -18,6 +20,31 @@ from python_trackers_route import _id
 
 ResolveNames = Callable[[set[int]], dict[int, dict]]
 IMAGE_TYPES = {"avif", "bmp", "gif", "jpg", "jpe", "jpeg", "png", "webp"}
+
+
+# Preserve the overrides in lib/redmine/mime_type.rb before falling back to common extensions.
+TYPES = {
+    suffix: media for media, suffixes in {
+        "text/plain": "txt tpl properties patch diff ini readme install upgrade sql",
+        "text/css": "css", "text/html": "html htm xhtml", "text/jsp": "jsp", "text/x-c": "c cpp cc h hh",
+        "text/x-csharp": "cs", "text/x-java": "java", "text/x-html-template": "rhtml", "text/x-perl": "pl pm",
+        "text/x-php": "php php3 php4 php5", "text/x-python": "py", "text/x-ruby": "rb rbw ruby rake erb",
+        "text/x-csh": "csh", "text/x-sh": "sh", "text/x-textile": "textile", "text/xml": "xml xsd mxml",
+        "text/yaml": "yml yaml", "text/csv": "csv", "text/x-po": "po", "image/avif": "avif", "image/gif": "gif",
+        "image/jpeg": "jpg jpeg jpe", "image/png": "png", "image/tiff": "tiff tif", "image/webp": "webp",
+        "image/x-ms-bmp": "bmp", "application/illustrator": "ai", "application/javascript": "js",
+        "application/pdf": "pdf", "video/mp4": "mp4", "video/webm": "webm",
+    }.items() for suffix in suffixes.split()
+}
+
+
+def attachment_type(filename: str) -> str | None:
+    suffix = Path(filename).suffix.lower()
+    return TYPES.get(suffix[1:]) or mimetypes.types_map.get(suffix)
+
+
+def encoded_filename(filename: str) -> str:
+    return quote(filename, safe="!$&'()*+,;=:@")
 
 
 def extension_allowed(filename, settings):
@@ -48,7 +75,7 @@ def attachment_metadata(row: sqlite3.Row, authors: dict, origin: str, thumbnails
         raise ValueError("Invalid attachment name")
     if type(row["filesize"]) is not int or row["filesize"] < 0:
         raise ValueError("Invalid attachment size")
-    encoded = quote(filename, safe="!$&'()*+,;=:@")
+    encoded = encoded_filename(filename)
     attachment = {
         "id": identifier, "filename": filename, "filesize": row["filesize"],
         "content_type": _text(row["content_type"]), "description": _text(row["description"]),

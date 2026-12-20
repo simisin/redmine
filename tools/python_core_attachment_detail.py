@@ -161,6 +161,16 @@ def _authorize(db: sqlite3.Connection, row: sqlite3.Row, caller: Caller | None) 
         raise LoginRequired
 
 
+def authorize_attachment(db: sqlite3.Connection, row: sqlite3.Row, caller: Caller | None) -> None:
+    try:
+        _authorize(db, row, caller)
+    except (LoginRequired, ProjectNotFound, ProjectUnavailable) as exc:
+        # AttachmentsController denies access when the parent is not visible.
+        if caller:
+            raise ProjectUnavailable from exc
+        raise LoginRequired from exc
+
+
 def read_attachment(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                     origin: str, thumbnails: str, language: bytes, *, files: Path | None,
                     credential: tuple[bytes, bytes] | None = None) -> bytes:
@@ -180,12 +190,6 @@ def read_attachment(path: Path, route: re.Match[str], query: bytes, nometa: bool
         if row is None:
             raise ProjectNotFound
         _check_file(files, row["disk_directory"], row["disk_filename"])
-        try:
-            _authorize(db, row, caller)
-        except (LoginRequired, ProjectNotFound, ProjectUnavailable) as exc:
-            # AttachmentsController denies access when the parent is not visible.
-            if caller:
-                raise ProjectUnavailable from exc
-            raise LoginRequired from exc
+        authorize_attachment(db, row, caller)
         authors = author_resolver(db, language, caller)({_id(row["author_id"])}) if row["author_id"] is not None else {}
         return document("attachment", attachment_metadata(row, authors, origin, thumbnails), route["format"])
