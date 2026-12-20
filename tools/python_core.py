@@ -18,6 +18,7 @@ from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired,
 from python_core_account import ACCOUNT_PATH, read_account
 from python_core_auth import AUTH_MODES, InvalidCredential
 from python_core_attachment_detail import ATTACHMENT_PATH, read_attachment
+from python_core_attachment_writes import UPLOAD_PATH, change_attachment, upload
 from python_core_categories import change_category
 from python_core_custom_fields import FIELD_PATH, read_custom_fields
 from python_core_content_writes import change_content
@@ -83,7 +84,8 @@ class PythonCore:
                  profile_mode: str = "off", watcher_mode: str = "off", category_write_mode: str = "off",
                  version_write_mode: str = "off", relation_write_mode: str = "off",
                  time_entry_write_mode: str = "off", membership_write_mode: str = "off", group_write_mode: str = "off",
-                 project_write_mode: str = "off", news_write_mode: str = "off", document_write_mode: str = "off"):
+                 project_write_mode: str = "off", news_write_mode: str = "off", document_write_mode: str = "off",
+                 attachment_write_mode: str = "off"):
         if not database.is_absolute():
             raise ValueError("A full database path is required")
         if not public_host or not public_host.isascii() or any(
@@ -100,7 +102,7 @@ class PythonCore:
                  wiki_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
                  catalog_mode, user_index_mode, custom_field_mode, profile_mode, watcher_mode, category_write_mode,
                  version_write_mode, relation_write_mode, time_entry_write_mode, membership_write_mode, group_write_mode,
-                 project_write_mode, news_write_mode, document_write_mode)
+                 project_write_mode, news_write_mode, document_write_mode, attachment_write_mode)
         if any(mode not in AUTH_MODES for mode in modes):
             raise ValueError("Invalid authentication mode")
         self.account_mode = account_mode
@@ -139,6 +141,9 @@ class PythonCore:
         self.thumbnails = thumbnails
         if files is not None and (not files.is_absolute() or ".." in files.parts or files == files.parent):
             raise ValueError("An absolute attachment directory is required")
+        self.attachment_write_mode = attachment_write_mode
+        self.files = files
+        self.uploads = asyncio.Semaphore(2)
         self.attachment_reader = partial(read_attachment, files=files)
         origin = urlsplit(avatar_server)
         if origin.scheme not in ("http", "https") or not origin.hostname or origin.port == 0 or any(
@@ -180,6 +185,7 @@ class PythonCore:
         if [v.lower() for k, v in headers if k == b"host"] != [self.host]:
             return await respond(400)
         path = scope["path"]
+        binary = UPLOAD_PATH.fullmatch(path) if self.attachment_write_mode != "off" else None
         project = PROJECT_PATH.fullmatch(path)
         action = PROJECT_ACTION_PATH.fullmatch(path) if self.project_write_mode != "off" else None
         resource = RESOURCE_PATH.fullmatch(path)
@@ -203,7 +209,7 @@ class PythonCore:
             if linked:
                 break
         dynamic = (project or action or resource or queries or time_entry or time_issue or linked or relation or membership
-                   or role or group or group_users or user or account or fields or watcher)
+                   or role or group or group_users or user or account or fields or watcher or binary)
         raw = scope.get("raw_path", path.encode())
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
                 or raw != path.encode() and not (linked and reader is read_wiki and raw == encoded_wiki_path(linked))):
@@ -229,11 +235,13 @@ class PythonCore:
             write_mode = self.news_write_mode
         elif linked and reader is read_documents and linked["index"] != "files":
             write_mode = self.document_write_mode
+        elif binary or linked and reader is self.attachment_reader:
+            write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
         if watcher:
             allowed = ("DELETE",) if watcher["user"] else ("POST",)
-        elif time_issue:
+        elif time_issue or binary:
             allowed = ("POST",)
         elif group_users:
             allowed = ("DELETE",) if group_users["user"] else ("POST", "DELETE")
@@ -252,10 +260,10 @@ class PythonCore:
         length = 0
         lengths = [v for k, v in headers if k == b"content-length"]
         if (not action and method in ("POST", "PUT", "PATCH")) or resource_write and lengths:
-            if len(lengths) != 1 or not 1 <= len(lengths[0]) <= 4 or not lengths[0].isdigit():
+            if len(lengths) != 1 or not 1 <= len(lengths[0]) <= (9 if binary else 4) or not lengths[0].isdigit():
                 return await respond(400)
             length = int(lengths[0])
-            if length > WRITE_LIMIT or not length and method != "DELETE" and not action:
+            if not binary and (length > WRITE_LIMIT or not length and method != "DELETE" and not action):
                 return await respond(400)
         if (scope.get("query_string") and (not dynamic or fields or watcher)) or any(
             key == b"transfer-encoding" or key == b"content-length" and value != str(length).encode()
@@ -264,24 +272,25 @@ class PythonCore:
             return await respond(400)
         # Complete the bounded request before acquiring a database lock.
         payload = bytearray()
-        try:
-            async with asyncio.timeout(5):
-                for _ in range(16):
-                    event = await receive()
-                    if event["type"] == "http.disconnect":
-                        return
-                    chunk = event.get("body", b"")
-                    if event["type"] != "http.request" or len(payload) + len(chunk) > length:
+        if not binary:
+            try:
+                async with asyncio.timeout(5):
+                    for _ in range(16):
+                        event = await receive()
+                        if event["type"] == "http.disconnect":
+                            return
+                        chunk = event.get("body", b"")
+                        if event["type"] != "http.request" or len(payload) + len(chunk) > length:
+                            return await respond(400)
+                        payload.extend(chunk)
+                        if not event.get("more_body"):
+                            break
+                    else:
                         return await respond(400)
-                    payload.extend(chunk)
-                    if not event.get("more_body"):
-                        break
-                else:
-                    return await respond(400)
-        except TimeoutError:
-            return await respond(408)
-        if len(payload) != length:
-            return await respond(400)
+            except TimeoutError:
+                return await respond(408)
+            if len(payload) != length:
+                return await respond(400)
 
         if path in HEALTH:
             wants_json = path == "/up.json" or (
@@ -364,12 +373,23 @@ class PythonCore:
                         return await respond(status)
                     if resource_write:
                         route = (relation or resource or time_entry or time_issue or membership or group
-                                 or group_users or project or action or linked)
-                        if linked:
-                            writer = partial(change_content, news=reader is read_news, host=self.host,
+                                 or group_users or project or action or linked or binary)
+                        storage = self.files if _accepts(self.attachment_write_mode, credential[0]) else None
+                        if binary:
+                            if self.uploads.locked():
+                                return await respond(503)
+                            async with self.uploads:
+                                result = await upload(self.database, storage, route, credential, raw_query,
+                                                      headers, length, language, receive)
+                            if result is None:
+                                return
+                        elif linked and reader is self.attachment_reader:
+                            writer = partial(change_attachment, files=storage)
+                        elif linked:
+                            writer = partial(change_content, files=storage, news=reader is read_news, host=self.host,
                                              thumbnails=self.thumbnails)
                         elif project or action:
-                            writer = partial(change_project, host=self.host, peer=scope.get("client"))
+                            writer = partial(change_project, host=self.host, peer=scope.get("client"), files=storage)
                         elif group or group_users:
                             writer = partial(change_group, host=self.host)
                         elif membership:
@@ -379,13 +399,14 @@ class PythonCore:
                         elif relation:
                             writer = partial(change_relation, host=self.host)
                         elif version:
-                            writer = partial(change_version, host=self.host)
+                            writer = partial(change_version, host=self.host, files=storage)
                         else:
                             writer = change_category
-                        result = await asyncio.to_thread(
-                            writer, self.database, route, method, credential, raw_query,
-                            headers, bytes(payload), language,
-                        )
+                        if not binary:
+                            result = await asyncio.to_thread(
+                                writer, self.database, route, method, credential, raw_query,
+                                headers, bytes(payload), language,
+                            )
                         extra = ()
                         if result.body:
                             media = b"application/" + route["format"].encode() + b"; charset=utf-8"
@@ -532,6 +553,7 @@ def create_app() -> PythonCore:
         news_mode=os.environ.get("REDMINE_PYTHON_CORE_NEWS_MODE", "off"),
         document_mode=os.environ.get("REDMINE_PYTHON_CORE_DOCUMENT_MODE", "off"),
         file_mode=os.environ.get("REDMINE_PYTHON_CORE_FILE_MODE", "off"),
+        attachment_write_mode=os.environ.get("REDMINE_PYTHON_CORE_ATTACHMENT_WRITE_MODE", "off"),
         attachment_mode=os.environ.get("REDMINE_PYTHON_CORE_ATTACHMENT_MODE", "off"),
         search_mode=os.environ.get("REDMINE_PYTHON_CORE_SEARCH_MODE", "off"),
         catalog_mode=os.environ.get("REDMINE_PYTHON_CORE_CATALOG_MODE", "off"),

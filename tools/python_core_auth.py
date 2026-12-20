@@ -119,11 +119,11 @@ class Caller:
 
 @contextmanager
 def authenticated_snapshot(path: Path, credential: tuple[bytes, bytes], *,
-                           operation: WriteOperation | None = None) -> Iterator[tuple[sqlite3.Connection, Caller]]:
+                           operation: WriteOperation | None = None, record_usage: bool = True) -> Iterator[tuple[sqlite3.Connection, Caller]]:
     """Commit key usage and any authorized change together."""
     header, value = credential
     key_auth = header == b"x-redmine-api-key"
-    with account_snapshot(path, record_token_use=key_auth, operation=operation) as db:
+    with account_snapshot(path, record_token_use=key_auth and record_usage, operation=operation) as db:
         now = datetime.now(UTC)
         if key_auth:
             token = _api_token(db, value)
@@ -140,5 +140,5 @@ def authenticated_snapshot(path: Path, credential: tuple[bytes, bytes], *,
                 raise UnknownApiKey from None
             raise
         yield db, Caller(user, scopes)
-        if key_auth:
+        if key_auth and record_usage:
             _record_usage(db, token, now)

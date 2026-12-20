@@ -362,6 +362,9 @@ _PROJECT_ADD = _TREE | _ADD_GRANTS | {
 _PROJECT_REMOVE = {(sqlite3.SQLITE_DELETE, table, None) for table in (*_PROJECT_LINKS, "custom_values")}
 _BIND_UPLOADS = {(sqlite3.SQLITE_UPDATE, "attachments", column) for column in
                  ("container_type", "container_id", "filename", "content_type", "description")}
+_REMOVE_FILES = frozenset({
+    (sqlite3.SQLITE_DELETE, "attachments", None), (sqlite3.SQLITE_INSERT, "python_attachment_removals", None),
+})
 
 
 class WriteOperation(Enum):
@@ -369,14 +372,20 @@ class WriteOperation(Enum):
 
     ADD_WATCHER = frozenset({(sqlite3.SQLITE_INSERT, "watchers", None)})
     REMOVE_WATCHER = frozenset({(sqlite3.SQLITE_DELETE, "watchers", None)})
+    UPLOAD = frozenset({(sqlite3.SQLITE_INSERT, "attachments", None)})
+    UPDATE_ATTACHMENT = frozenset((sqlite3.SQLITE_UPDATE, "attachments", column)
+                                  for column in ("filename", "content_type", "description"))
+    DELETE_ATTACHMENT = frozenset(_REMOVE_FILES | _ISSUE_HISTORY)
+    CLEAN_ATTACHMENT = frozenset({(sqlite3.SQLITE_DELETE, "python_attachment_removals", None)})
     CREATE_NEWS = frozenset(_BIND_UPLOADS | {
         (sqlite3.SQLITE_INSERT, "news", None), (sqlite3.SQLITE_INSERT, "watchers", None),
     })
     UPDATE_NEWS = frozenset(_BIND_UPLOADS | {
         (sqlite3.SQLITE_UPDATE, "news", column) for column in ("title", "summary", "description")
     })
-    DELETE_NEWS = frozenset((sqlite3.SQLITE_DELETE, table, None)
-                            for table in ("news", "watchers", "comments", "reactions"))
+    DELETE_NEWS = _REMOVE_FILES | {
+        (sqlite3.SQLITE_DELETE, table, None) for table in ("news", "watchers", "comments", "reactions")
+    }
     CREATE_DOCUMENT = frozenset(_BIND_UPLOADS | {
         (sqlite3.SQLITE_INSERT, "documents", None), (sqlite3.SQLITE_INSERT, "custom_values", None),
     })
@@ -386,7 +395,9 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_INSERT, "custom_values", None), (sqlite3.SQLITE_UPDATE, "custom_values", "value"),
         (sqlite3.SQLITE_DELETE, "custom_values", None),
     })
-    DELETE_DOCUMENT = frozenset((sqlite3.SQLITE_DELETE, table, None) for table in ("documents", "custom_values"))
+    DELETE_DOCUMENT = _REMOVE_FILES | {
+        (sqlite3.SQLITE_DELETE, table, None) for table in ("documents", "custom_values")
+    }
     CREATE_PROJECT = frozenset(_PROJECT_ADD | {(sqlite3.SQLITE_INSERT, "projects", None)})
     UPDATE_PROJECT = frozenset(_PROJECT_ADD | _PROJECT_REMOVE | _REMOVE_GRANTS | _ISSUE_HISTORY | {
         (sqlite3.SQLITE_UPDATE, "projects", column) for column in
@@ -406,7 +417,7 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "projects", "status"),
         (sqlite3.SQLITE_INSERT, "python_project_deletions", None),
     })
-    DELETE_PROJECT = frozenset(_TREE | {
+    DELETE_PROJECT = frozenset(_TREE | _REMOVE_FILES | {
         (sqlite3.SQLITE_DELETE, table, None) for table in ("projects", *DIRECT, *INDIRECT)
     } | {
         (sqlite3.SQLITE_UPDATE, "issues", "fixed_version_id"),
@@ -497,7 +508,7 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "issues", "lock_version"),
         (sqlite3.SQLITE_UPDATE, "issues", "updated_on"),
     } | _ISSUE_HISTORY)
-    DELETE_VERSION = frozenset({
+    DELETE_VERSION = frozenset(_REMOVE_FILES | {
         (sqlite3.SQLITE_UPDATE, "projects", "default_version_id"),
         (sqlite3.SQLITE_DELETE, "versions", None),
         (sqlite3.SQLITE_DELETE, "custom_values", None),

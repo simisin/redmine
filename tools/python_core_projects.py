@@ -432,7 +432,7 @@ RELATED = {
 }
 
 
-def tracker_ids(raw: str | None) -> set[int] | None:
+def tracker_ids(raw: str | None, permission: str = "view_issues") -> set[int] | None:
     """Accept the two tracker maps emitted by Role#set_permission_trackers."""
     if raw in (None, "", "--- {}\n"):
         return None
@@ -461,7 +461,7 @@ def tracker_ids(raw: str | None) -> set[int] | None:
             raise ValueError("Unsupported tracker settings")
     if flags.keys() != trackers.keys() or not flags:
         raise ValueError("Incomplete tracker settings")
-    return trackers["view_issues"] if flags.get("view_issues") == "0" else None
+    return trackers[permission] if flags.get(permission) == "0" else None
 
 
 def permissions_for(roles: list[sqlite3.Row]) -> set[str]:

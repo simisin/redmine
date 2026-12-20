@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from python_catalog import WriteOperation, _identity
+from python_core_attachments import extension_allowed, sanitize_filename
 from python_core_auth import authenticated_snapshot
 from python_core_custom_fields import _list_values
 from python_core_documents import document_detail
@@ -16,6 +17,7 @@ from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, permissions_for, project_roles, project_row,
     query_parameters, require_visible,
 )
+from python_core_storage import FileChanges
 from python_core_time_policy import local_day
 from python_core_write_fields import decode_record, delete_fields, prepare_fields, save_fields
 from python_core_writes import MAX_BODY, FieldError, WriteResponse, identifier, validation_errors
@@ -106,17 +108,6 @@ def _attributes(db, news, attrs, record, errors):
     return title, description, extra
 
 
-def _extension_allowed(filename, settings):
-    def extensions(value):
-        return {item.strip().lower().lstrip(".") for item in (value or "").split(",")} - {""}
-
-    stem, _, ext = filename.rpartition(".")
-    ext = ext.lower() if stem.strip(".") else ""
-    allowed = settings.get("attachment_extensions_allowed")
-    denied = settings.get("attachment_extensions_denied")
-    return ext not in extensions(denied) and (not (allowed or "").strip() or ext in extensions(allowed))
-
-
 def _upload(db, uid, item, settings):
     if not isinstance(item, dict) or item.keys() - {"token", "filename", "content_type", "description"}:
         raise InvalidProjectQuery
@@ -141,11 +132,10 @@ def _upload(db, uid, item, settings):
     if size > int(settings.get("attachment_max_size") or "5120") * 1024:
         return None
     if filename and filename.strip():
-        filename = re.split(r"[/\\]", filename)[-1]
-        filename = re.sub(r"""[?%*:|"'<>\n\r]+""", "_", filename)
+        filename = sanitize_filename(filename)
     else:
         filename = _text(row["filename"], MAX_BODY, required=True)
-    if filename != row["filename"] and not _extension_allowed(filename, settings):
+    if filename != row["filename"] and not extension_allowed(filename, settings):
         return None
     if not media or not media.strip():
         media = _text(row["content_type"], MAX_BODY)
@@ -174,9 +164,8 @@ def _uploads(db, uid, raw, settings, errors):
     return files
 
 
-def _delete(db, news, model, rid):
-    if db.execute("SELECT 1 FROM attachments WHERE container_type=? AND container_id=?", (model, rid)).fetchone():
-        raise ValueError("Physical attachment cleanup requires Rails")
+def _delete(db, news, model, rid, storage):
+    storage.remove_container(db, model, rid)
     if news:
         db.execute("DELETE FROM watchers WHERE watchable_type='News' AND watchable_id=?", (rid,))
         db.execute("DELETE FROM reactions WHERE reactable_type='News' AND reactable_id=?", (rid,))
@@ -210,7 +199,7 @@ def _save(db, news, rid, pid, uid, values, now):
 
 def change_content(path: Path, route: re.Match, method: str, credential: tuple[bytes, bytes],
                    query: bytes, headers: list, body: bytes, language: bytes, *,
-                   news: bool, host: bytes, thumbnails: str) -> WriteResponse:
+                   news: bool, host: bytes, thumbnails: str, files: Path | None = None) -> WriteResponse:
     module, model = ("news", "News") if news else ("documents", "Document")
     action = "create" if method == "POST" else "delete" if method == "DELETE" else "update"
     operation, permission = OPERATIONS[module][action]
@@ -218,7 +207,8 @@ def change_content(path: Path, route: re.Match, method: str, credential: tuple[b
     params = query_parameters(query, allowed if action == "create" else set())
     if params.get("include", "attachments") != "attachments" or action == "delete" and body:
         raise InvalidProjectQuery
-    with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
+    with (FileChanges(path, files) as storage,
+          authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
         uid = caller.user["id"]
         rid = record = None
         key = route["key"] or params.get("project_id")
@@ -240,11 +230,11 @@ def change_content(path: Path, route: re.Match, method: str, credential: tuple[b
         if news and settings.get("webhooks_enabled") == "1":
             raise ValueError("News webhooks require Rails")
         if action == "delete":
-            return _delete(db, news, model, rid)
+            return _delete(db, news, model, rid, storage)
         attrs = decode_record(model.lower(), headers, body)
         errors = []
         now = datetime.now(UTC)
-        files = _uploads(db, uid, attrs.get("uploads", []), settings, errors)
+        uploads = _uploads(db, uid, attrs.get("uploads", []), settings, errors)
         values = _attributes(db, news, attrs, record, errors)
         if not news:
             fields = prepare_fields(db, model, pid, rid, attrs, roles, caller.admin, local_day(db, uid, now), errors)
@@ -255,7 +245,7 @@ def change_content(path: Path, route: re.Match, method: str, credential: tuple[b
         rid = _save(db, news, rid, pid, uid, values, now)
         if not news:
             save_fields(db, model, rid, fields)
-        for aid, metadata in files.items():
+        for aid, metadata in uploads.items():
             changed = db.execute("""
                 UPDATE attachments SET container_type=?,container_id=?,filename=?,content_type=?,description=?
                 WHERE id=? AND author_id=? AND container_type IS NULL AND container_id IS NULL
