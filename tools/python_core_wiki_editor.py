@@ -16,7 +16,8 @@ from python_core_project_tree import permitted
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, query_parameters
 from python_core_resources import resource_permissions
 from python_core_wiki import WIKI_ROOT, WIKI_TITLE, WikiRedirect, _content, _page, _redirect, _titleize, bounded_text, MAX_TEXT
-from python_core_wiki_export import WikiDocument, _render, editable, wiki_base, wiki_format
+from python_core_wiki_export import WikiDocument, _render, editable, wiki_format
+from python_core_wiki_links import resolve_links, wiki_base
 from python_core_wiki_render import _path, _pretty, _start
 from python_core_wiki_sections import extract_sections, section_hash
 from python_core_wiki_writes import _access, change_wiki, editor_text, has_wiki_alias
@@ -112,7 +113,7 @@ def _attachments(db, page):
     return [dict(id=_id(row["id"]), filename=_text(row["filename"], required=True)) for row in rows]
 
 
-def _preview(db, caller, page, title, base, body, headers, files, downloads):
+def _preview(db, caller, access, page, title, body, headers, files, downloads):
     params = {}
     data = decode_wiki(headers, body, params, preview=True)
     if data.keys() - {"text", "comments", "version", "uploads", "deleted_attachment_ids"}:
@@ -136,7 +137,9 @@ def _preview(db, caller, page, title, base, body, headers, files, downloads):
         for aid, name in names.items():
             if IMAGE.fullmatch(name):
                 images[name] = f"/attachments/download/{aid}"
-    return dict(preview=True, title=title, base=base, text=text, formatting=wiki_format(db), images=images)
+    links = resolve_links(db, caller, access.project, access.wiki, [text])
+    return dict(preview=True, title=title, text=text, formatting=wiki_format(db), images=images,
+                links=links, parent=title if page else None)
 
 
 def _draft(db, caller, access, page, title, params, grants, uploads):
@@ -204,7 +207,8 @@ def wiki_editor(path, route, method, credential, query, headers, body, language,
         if page:
             title = _text(page["title"], required=True)
         else:
-            redirect = _redirect(db, access.wid, title, "https://" + host.decode("ascii"), "edit", caller)
+            redirect = _redirect(db, access.wid, title, "https://" + host.decode("ascii"), "edit", caller,
+                                 check_wiki=True)
             if redirect:
                 if route["preview"]:
                     raise ProjectNotFound
@@ -212,7 +216,7 @@ def wiki_editor(path, route, method, credential, query, headers, body, language,
         if not editable(db, caller, grants, page, title):
             raise ProjectUnavailable
         if route["preview"]:
-            payload = _preview(db, caller, page, title, base, body, headers, files, downloads)
+            payload = _preview(db, caller, access, page, title, body, headers, files, downloads)
         else:
             draft = _draft(db, caller, access, page, title, params, grants, files is not None)
     if route["preview"]:

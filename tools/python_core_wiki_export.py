@@ -14,6 +14,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from python_catalog import MAX_BODY, LoginRequired, _identity
@@ -27,6 +28,8 @@ from python_core_time_policy import ZONES
 from python_core_wiki import (
     MAX_TEXT, WIKI_ROOT, WIKI_TITLE, WIKI_VERSION, WikiRedirect, _content, _one, _page, _redirect,
 )
+from python_core_wiki_links import resolve_links, wiki_base
+from python_core_wiki_names import SEGMENT_SAFE, _titleize
 from python_core_wiki_render import MAX_OUTPUT, index_html
 from python_core_wiki_sections import section_levels
 from python_news_detail_xml_route import _text as bounded_text
@@ -125,13 +128,6 @@ def _render(payload):
     return result.stdout
 
 
-def wiki_base(project):
-    key = _text(project["identifier"]) or str(_id(project["id"]))
-    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", key):
-        raise ValueError("Invalid Wiki project identifier")
-    return "/projects/" + (str(project["id"]) if key.isdigit() else key) + "/wiki/"
-
-
 def wiki_format(db):
     setting = _one(db.execute("SELECT value FROM settings WHERE name='text_formatting' LIMIT 2").fetchall())
     return setting[0] if setting else "common_mark"
@@ -151,7 +147,12 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
     listing = index in ("index", "date_index")
     if (listing and fmt != "html") or (index == "export" and fmt == "txt") or (not index and fmt == "zip"):
         raise ProjectNotFound
-    params = query_parameters(query, set() if index or route["version"] else {"version"})
+    allowed = set() if index or route["version"] else {"version"}
+    if not index and not route["version"] and not route["format"]:
+        allowed.add("parent")
+    params = query_parameters(query, allowed)
+    if "version" in params and "parent" in params:
+        raise InvalidProjectQuery
     version = route["version"] or params.get("version")
     if version is not None and not re.fullmatch(r"[0-9]{1,19}", version):
         raise InvalidProjectQuery
@@ -183,9 +184,16 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             title = route["title"] or _text(wiki["start_page"], required=True)
             page = _page(db, wiki_id, title)
             if page is None:
-                redirect = _redirect(db, wiki_id, title, origin, route["version"], caller)
+                redirect = _redirect(db, wiki_id, title, origin, route["version"], caller, check_wiki=True)
                 if redirect:
                     return redirect
+                normalized = _titleize(title)
+                if (create and not download and not version and title.strip() and re.fullmatch(WIKI_TITLE, normalized)
+                        and editable(db, caller, grants, None, normalized)):
+                    location = base + quote(normalized, safe=SEGMENT_SAFE) + "/edit"
+                    if params.get("parent"):
+                        location += "?parent=" + quote(params["parent"], safe="")
+                    return WikiRedirect(location.encode("ascii"))
                 raise ProjectNotFound
             pid = _id(page["id"])
             row, text = _content(db, pid, version)
@@ -204,6 +212,7 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             add_attachments(db, "WikiPage", pages, origin, thumbnails, author_resolver(db, language, caller))
         if not listing and fmt in ("html", "pdf"):
             formatting = wiki_format(db)
+            links = resolve_links(db, caller, project, wiki, (p["text"] for p in pages.values()))
 
     # Release the snapshot and token-use transaction before compression or layout.
     items = list(pages.values())
@@ -217,6 +226,6 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         if not download and not version and items[0].get("edit"):
             items[0]["sections"] = section_levels(items[0]["text"], formatting)
         content = _render(dict(pages=items, project=name, base=base, formatting=formatting, pdf=fmt == "pdf",
-                               create=create and not download,
+                               create=create and not download, links=links, origin=origin,
                                multiple=bool(index), inline=not download, export=export, edits=edits, version=version))
     return WikiDocument(content, fmt, filename)
