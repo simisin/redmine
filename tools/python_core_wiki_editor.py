@@ -19,6 +19,7 @@ from python_core_wiki import WIKI_ROOT, WIKI_TITLE, WikiRedirect, _content, _pag
 from python_core_wiki_attachments import preview_images
 from python_core_wiki_export import WikiDocument, _render, editable, wiki_format
 from python_core_wiki_links import resolve_links, wiki_base
+from python_core_wiki_recent import resolve_recent
 from python_core_wiki_render import _path, _pretty, _start
 from python_core_wiki_sections import extract_sections, section_hash
 from python_core_wiki_writes import _access, change_wiki, editor_text, has_wiki_alias
@@ -133,7 +134,8 @@ def _preview(db, caller, access, page, title, body, headers, files, downloads):
     images = preview_images(db, page, staged, excluded) if downloads else {}
     links = resolve_links(db, caller, access.project, access.wiki, [(title if page else None, text)])
     return dict(preview=True, title=title, text=text, formatting=wiki_format(db), images=images,
-                links=links, parent=title if page else None)
+                links=links, parent=title if page else None,
+                recent=resolve_recent(db, caller, access.project, [text]))
 
 
 def _draft(db, caller, access, page, title, params, grants, uploads):

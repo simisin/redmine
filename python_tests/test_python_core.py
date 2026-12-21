@@ -5392,6 +5392,140 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             repeated = await client.post(root + "/preview", headers=key, json={"text": "[[abc]] " * 300})
             self.assertEqual(300, repeated.text.count('class="wiki-page"'))
 
+    async def test_wiki_recent_pages_time_window_history_preview_and_exports(self):
+        oauth, key = self._wiki_export_credentials()
+        root = "/projects/1/wiki/"
+        source = "{{recent_pages(time=true)}}\n\n!{{recent_pages}}\n\n~~~\n{{recent_pages}}\n~~~"
+        self.db.executescript("""
+            UPDATE wiki_pages SET title='Guide_&_Notes' WHERE id=1;
+            UPDATE wiki_contents SET updated_on='2026-01-01 12:00:00.123456' WHERE page_id=1;
+            UPDATE wiki_contents SET updated_on='2026-01-08 11:00:00.000000' WHERE page_id=2;
+            INSERT INTO wiki_pages(id,wiki_id,title,created_on) VALUES
+                (4,1,'Outside','2025-01-01'),(5,1,'Tied','2025-01-02');
+            INSERT INTO wiki_contents(page_id,version,text,updated_on) VALUES
+                (4,1,'Old','2026-01-01 12:00:00.123455'),(5,1,'New','2026-01-08 11:00:00');
+            UPDATE wiki_content_versions SET data='{{recent_pages(days=2, limit=1)}}' WHERE version=2;
+        """)
+        with self.db:
+            self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2", (source,))
+        with patch("python_core_wiki_recent.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 1, 8, 12, 0, 0, 123456, tzinfo=UTC)
+            async with self._editor_client() as client:
+                view = await client.get(root + "abc", headers=oauth)
+                self.assertEqual(200, view.status_code)
+                self.assertEqual(1, view.text.count('class="recent-pages"'))
+                self.assertLess(view.text.index(">Tied</a>"), view.text.index(">abc</a>"))
+                self.assertIn('href="/projects/cookbook/wiki/Guide_&amp;_Notes">Guide &amp; Notes</a>', view.text)
+                self.assertEqual(2, view.text.count("(about 1 hour)"))
+                self.assertIn("(7 days)", view.text)
+                self.assertNotIn("Outside", view.text)
+                self.assertEqual(2, view.text.count("{{recent_pages}}"))
+                old = await client.get(root + "abc/2", headers=key)
+                self.assertIn(">Tied</a>", old.text)
+                self.assertNotIn(">abc</a>", old.text)
+                self.assertNotIn("(about 1 hour)", old.text)
+                single = await client.get(root + "abc.html", headers=key)
+                self.assertIn('href="Tied.html">Tied</a>', single.text)
+                combined = await client.get(root + "export.html", headers=oauth)
+                self.assertEqual(2, combined.text.count('href="#Tied">Tied</a>'))
+                self.assertEqual(200, (await client.get(root + "abc.pdf", headers=key)).status_code)
+                self.assertEqual(source, (await client.get(root + "abc.txt", headers=key)).text)
+                self.db.executescript("INSERT INTO settings VALUES('text_formatting','textile');")
+                text = '{{RECENT_PAGES(days="8", limit=4)}}\n\n@{{recent_pages}}@\n\n{{child_pages(parent=1)}}'
+                preview = await client.post(root + "Draft/preview", headers=oauth, json={"text": text})
+                self.assertIn(">Outside</a>", preview.text)
+                self.assertIn("<code>{{recent_pages}}</code>", preview.text)
+                self.assertIn("can be called from wiki pages only", preview.text)
+
+    async def test_wiki_recent_pages_filter_projects_before_limiting_and_preserve_destinations(self):
+        oauth, key = self._wiki_export_credentials()
+        root = "/projects/1/wiki/"
+        source = "{{recent_pages(include_subprojects=true, limit=1)}}"
+        self.db.executescript("""
+            UPDATE projects SET parent_id=1,lft=4,rgt=5 WHERE id=2;
+            UPDATE wiki_contents SET updated_on='2026-01-06 10:00:00' WHERE page_id=2;
+            UPDATE wiki_contents SET updated_on='2026-01-07 12:00:00' WHERE page_id=3;
+        """)
+        with self.db:
+            self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2", (source,))
+        with patch("python_core_wiki_recent.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 1, 8, tzinfo=UTC)
+            async with self._editor_client() as client:
+                disabled = await client.get(root + "abc", headers=key)
+                self.assertIn(">abc</a>", disabled.text)
+                self.assertNotIn("Hidden", disabled.text)
+                self.db.executescript("INSERT INTO enabled_modules(project_id,name) VALUES(2,'wiki');")
+                visible = await client.get(root + "abc", headers=oauth)
+                self.assertIn('href="/projects/private/wiki/Hidden">Hidden</a>', visible.text)
+                self.assertNotIn(">abc</a>", visible.text)
+                for path in ("abc.html", "export.html"):
+                    download = await client.get(root + path, headers=key)
+                    self.assertIn('href="https://redmine.example/projects/private/wiki/Hidden"', download.text)
+                text = "{{recent_pages(project=private)}}\n\n{{recent_pages(project=Internal)}}"
+                preview = await client.post(root + "abc/preview", headers=key, json={"text": text})
+                self.assertEqual(1, preview.text.count(">Hidden</a>"))
+                self.assertNotIn("Private", preview.text)
+                self.db.executescript("DELETE FROM member_roles WHERE member_id=5;")
+                denied = await client.get(root + "abc", headers=key)
+                self.assertIn(">abc</a>", denied.text)
+                self.assertNotIn("Hidden", denied.text)
+                denied = await client.post(root + "abc/preview", headers=oauth, json={"text": text})
+                self.assertNotIn("Hidden", denied.text)
+                self.assertNotIn("recent-pages", denied.text)
+
+    async def test_wiki_recent_pages_relative_times_and_subsecond_order(self):
+        _, key = self._wiki_export_credentials()
+        path = "/projects/1/wiki/abc/preview"
+        with self.db:
+            self.db.execute("UPDATE wiki_contents SET updated_on='2026-01-08 11:59:59.999999' WHERE page_id=1")
+            self.db.execute("UPDATE wiki_contents SET updated_on='2026-01-08 11:59:59.999998' WHERE page_id=2")
+        with patch("python_core_wiki_recent.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 1, 8, 12, tzinfo=UTC)
+            async with self._editor_client() as client:
+                query = {"text": "{{recent_pages(time=true, limit=1)}}"}
+                result = await client.post(path, headers=key, json=query)
+                self.assertIn("Start &amp; &quot;help&quot;", result.text)
+                self.assertIn("(less than a minute)", result.text)
+                self.assertNotIn(">abc</a>", result.text)
+                with self.db:
+                    self.db.execute("UPDATE wiki_contents SET updated_on='2026-01-08 11:59:30' WHERE page_id=1")
+                    self.db.execute("UPDATE wiki_contents SET updated_on='2026-01-06 18:00:00' WHERE page_id=2")
+                result = await client.post(path, headers=key, json={"text": "{{recent_pages(time=true)}}"})
+                self.assertIn("(1 minute)", result.text)
+                self.assertIn("(2 days)", result.text)
+                with self.db:
+                    self.db.execute("UPDATE wiki_contents SET updated_on='2025-12-08 12:00:00' WHERE page_id=1")
+                    self.db.execute("UPDATE wiki_contents SET updated_on='2024-01-08 12:00:00' WHERE page_id=2")
+                query = {"text": "{{recent_pages(days=731, time=true)}}"}
+                result = await client.post(path, headers=key, json=query)
+                self.assertIn("(about 1 month)", result.text)
+                self.assertIn("(about 2 years)", result.text)
+
+    async def test_wiki_recent_pages_limits_and_empty_lists(self):
+        _, key = self._wiki_export_credentials()
+        path = "/projects/1/wiki/abc/preview"
+        with self.db:
+            self.db.executemany("INSERT INTO wiki_pages(id,wiki_id,title) VALUES(?,1,?)",
+                                ((i, f"Item_{i}") for i in range(10, 270)))
+            self.db.execute("INSERT INTO wiki_contents(page_id,version,updated_on) "
+                            "SELECT id,1,'2026-01-07 00:00:00' FROM wiki_pages WHERE id>=10")
+        with patch("python_core_wiki_recent.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 1, 8, tzinfo=UTC)
+            async with self._editor_client() as client:
+                full = await client.post(path, headers=key, json={"text": "{{recent_pages}}"})
+                self.assertEqual(503, full.status_code)
+                sample = "{{recent_pages(limit=2)}}\n\n~~~\n{{recent_pages}}\n~~~"
+                short = await client.post(path, headers=key, json={"text": sample})
+                self.assertIn(">Item 269</a>", short.text)
+                self.assertIn(">Item 268</a>", short.text)
+                self.assertNotIn(">Item 267</a>", short.text)
+                self.assertIn("<code>{{recent_pages}}", short.text)
+                for raw in ("limit=0", "days=0", "days=-1"):
+                    empty = await client.post(path, headers=key, json={"text": "{{recent_pages(" + raw + ")}}"})
+                    self.assertIn('<ul class="recent-pages"></ul>', empty.text)
+                many = {"text": "{{recent_pages(limit=200)}}\n\n" * 800}
+                self.assertEqual(503, (await client.post(path, headers=key, json=many)).status_code)
+
     async def test_wiki_child_pages_depth_order_history_preview_and_exports(self):
         oauth, key = self._wiki_export_credentials()
         root = "/projects/1/wiki/"

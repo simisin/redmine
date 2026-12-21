@@ -32,6 +32,7 @@ from python_core_wiki import (
 from python_core_wiki_attachments import prepare_images
 from python_core_wiki_links import resolve_links, wiki_base
 from python_core_wiki_names import SEGMENT_SAFE, _titleize
+from python_core_wiki_recent import resolve_recent
 from python_core_wiki_render import MAX_OUTPUT, index_html
 from python_core_wiki_sections import section_levels
 from python_news_detail_xml_route import _text as bounded_text
@@ -217,6 +218,7 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             if files is not None:
                 prepare_images(db, pages, storage=FileChanges(path, files) if download else None)
             formatting = wiki_format(db)
+            recent = resolve_recent(db, caller, project, (p["text"] for p in pages.values()))
             links = resolve_links(db, caller, project, wiki, ((p["title"], p["text"]) for p in pages.values()))
 
     # Release the snapshot and token-use transaction before compression or layout.
@@ -231,7 +233,7 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         if not download and not version and items[0].get("edit"):
             items[0]["sections"] = section_levels(items[0]["text"], formatting)
         content = _render(dict(pages=items, project=name, base=base, formatting=formatting, pdf=fmt == "pdf",
-                               create=create and not download, links=links, origin=origin,
+                               create=create and not download, links=links, recent=recent, origin=origin,
                                multiple=bool(index), inline=not download, export=export, edits=edits, version=version))
     policy = CSP
     if files is not None and fmt == "html" and not listing:
