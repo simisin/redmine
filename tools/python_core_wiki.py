@@ -18,6 +18,7 @@ from python_core_projects import (
     query_parameters, resource_snapshot, timestamp,
 )
 from python_core_resources import project_wiki, resource_permissions
+from python_core_wiki_names import SEGMENT_SAFE, _titleize
 from python_news_detail_xml_route import _text as bounded_text
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
@@ -34,7 +35,6 @@ WIKI_ACTION_PATH = re.compile(
     + WIKI_VERSION + r"(?:\.(?:json|xml))?)"
 )
 MAX_TEXT = 48 * 1024
-SEGMENT_SAFE = "!$&'()*+,;=:@"
 
 
 @dataclass(frozen=True)
@@ -44,11 +44,6 @@ class WikiRedirect:
 
 def encoded_wiki_path(route: re.Match[str]) -> bytes:
     return quote(route[0], safe="/" + SEGMENT_SAFE).encode("ascii")
-
-
-def _titleize(title: str) -> str:
-    title = re.sub(r"\s+", "_", title, flags=re.ASCII).translate(str.maketrans("", "", ",./?;|:"))
-    return title[:1].upper() + title[1:]
 
 
 def _one(rows: list[sqlite3.Row]) -> sqlite3.Row | None:

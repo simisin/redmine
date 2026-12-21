@@ -3950,6 +3950,44 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     redirect&.destroy!
   end
 
+  test 'native wiki date index and archives match Rails order, timestamps and revision text' do
+    user = User.find(2)
+    original = user.pref.time_zone
+    user.pref.update!(:time_zone => 'Tokyo')
+    token = Token.create!(:user => user, :action => 'api')
+    root = '/projects/ecookbook/wiki'
+    paths = %w[date_index export.zip CookBook_documentation/2.txt].map {|name| "#{root}/#{name}"}
+    index, archive, text = native_responses(paths, :auth_headers => {'X-Redmine-API-Key' => token.value})
+    [index, archive, text].each {|result| assert_equal 200, result['status']}
+    log_user('jsmith', 'jsmith')
+    get paths.first
+    assert_response :success
+    rails_titles = css_select('#content h3 + ul li a').map(&:text)
+    assert_equal Project.find(1).wiki.pages.count, rails_titles.size
+    assert_equal rails_titles, Nokogiri::HTML(index['index_html']).css('main h2 + ul li a').map(&:text)
+    get paths.second
+    assert_response :success
+    assert_equal response.headers['Content-Disposition'], archive['headers']['content-disposition']
+    entries = lambda do |bytes|
+      values = []
+      Zip::InputStream.open(StringIO.new(bytes)) do |io|
+        while (entry = io.get_next_entry)
+          local = entry.instance_variable_get(:@time)
+          values << [entry.name.b, io.read.b, local.to_a.first(6), entry.extra[:universaltime].mtime.to_i]
+        end
+      end
+      values
+    end
+    assert_equal entries.call(response.body), entries.call(Base64.strict_decode64(archive['archive']))
+    get paths.last
+    assert_response :success
+    assert_equal Digest::SHA256.hexdigest(response.body), text['digest']
+    assert_equal response.headers['Content-Disposition'], text['headers']['content-disposition']
+  ensure
+    token&.destroy!
+    user&.pref&.update!(:time_zone => original)
+  end
+
   test 'native wiki history matches Rails word comparisons and line authors' do
     token = Token.create!(:user => User.find(1), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -5660,7 +5698,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
   def native_responses(paths, language = nil, auth_headers: nil, writes: nil, stored_state: nil, run_deletion: false, seed: nil)
     database = Rails.root.join(ActiveRecord::Base.connection_db_config.database)
     script = <<~PYTHON
-      import asyncio, hashlib, json, shutil, sqlite3, sys, tempfile
+      import asyncio, base64, hashlib, json, shutil, sqlite3, sys, tempfile
       from contextlib import closing
       from datetime import datetime
       from pathlib import Path
@@ -5926,6 +5964,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           ).fetchall()
               if credentials:
                   result["digest"] = hashlib.sha256(response).hexdigest()
+                  if path.endswith("/wiki/date_index"):
+                      result["index_html"] = response.decode()
+                  if path.endswith("/wiki/export.zip"):
+                      result["archive"] = base64.b64encode(response).decode()
                   if "/wiki/" in path and path.endswith(("/history.json", "/diff.json", "/annotate.json")) and response:
                       result["data"] = json.loads(response)
               else:

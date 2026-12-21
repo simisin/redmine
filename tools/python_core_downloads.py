@@ -41,8 +41,8 @@ class Download:
         await send({"type": "http.response.body", "body": b""})
 
 
-def _disposition(name, media):
-    kind = "inline" if name.lower().endswith(".pdf") and media.lower() == "application/pdf" else "attachment"
+def _disposition(name, media, *, attachment=False):
+    kind = "inline" if not attachment and name.lower().endswith(".pdf") and media.lower() == "application/pdf" else "attachment"
     # ActionDispatch supplies both an ASCII fallback and the original UTF-8 filename.
     normalized = unicodedata.normalize("NFKD", name)
     fallback = "".join(c for c in normalized if not unicodedata.combining(c)).encode("ascii", "replace")

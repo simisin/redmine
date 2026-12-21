@@ -36,7 +36,7 @@ def resource_permissions(db: sqlite3.Connection, project: sqlite3.Row, module: s
     permission = {"wiki": "view_wiki_pages", "news": "view_news", "boards": "view_messages",
                   "documents": "view_documents", "files": "view_files", "issue_tracking": "view_issues"}[module]
     if caller and caller.admin:
-        return {permission, "view_wiki_edits"} if module == "wiki" else {permission}
+        return {permission, "view_wiki_edits", "export_wiki_pages"} if module == "wiki" else {permission}
     granted = permissions_for(project_roles(db, [pid], caller)[pid])
     if caller and caller.scopes is not None:
         granted.intersection_update(caller.scopes)
@@ -62,6 +62,10 @@ def project_wiki(db: sqlite3.Connection, project: sqlite3.Row) -> sqlite3.Row:
 def _wiki_pages(db: sqlite3.Connection, project: sqlite3.Row, caller: Caller | None) -> list[dict]:
     wiki = project_wiki(db, project)
     identity = authorize_resource(db, project, "wiki", caller)
+    return list(wiki_page_rows(db, _id(wiki["id"]), identity).values())
+
+
+def wiki_page_rows(db: sqlite3.Connection, wiki_id: int, identity: dict) -> dict[int, dict]:
     # Finish the bounded read before validating rows so errors release the SQLite cursor.
     rows = db.execute(
         """
@@ -71,7 +75,7 @@ def _wiki_pages(db: sqlite3.Connection, project: sqlite3.Row, caller: Caller | N
         LEFT JOIN wiki_pages parent ON parent.id = p.parent_id AND parent.wiki_id = p.wiki_id
         LEFT JOIN wiki_contents c ON c.page_id = p.id
         WHERE p.wiki_id = ? ORDER BY lower(p.title) LIMIT ?
-        """, (_id(wiki["id"]), MAX_ROWS + 1),
+        """, (wiki_id, MAX_ROWS + 1),
     ).fetchall()
     pages = {}
     for row in rows:
@@ -84,7 +88,7 @@ def _wiki_pages(db: sqlite3.Connection, project: sqlite3.Row, caller: Caller | N
         page.update(version=_id(row["version"]), project=identity,
                     created_on=timestamp(row["created_on"]), updated_on=timestamp(row["updated_on"]))
         pages[page_id] = page
-    return list(pages.values())
+    return pages
 
 
 def issue_resource_access(db: sqlite3.Connection, route: re.Match[str], caller: Caller | None, *,

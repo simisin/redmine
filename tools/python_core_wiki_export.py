@@ -1,0 +1,195 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Authenticated Wiki navigation and download snapshots for the Python core."""
+
+from __future__ import annotations
+
+import io
+import json
+import re
+import struct
+import subprocess
+import sys
+import zipfile
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from python_catalog import MAX_BODY, LoginRequired, _identity
+from python_core_attachments import add_attachments, author_resolver
+from python_core_downloads import CSP, _disposition
+from python_core_projects import (
+    InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row, query_parameters, resource_snapshot,
+)
+from python_core_resources import project_wiki, resource_permissions, wiki_page_rows
+from python_core_time_policy import ZONES
+from python_core_wiki import (
+    MAX_TEXT, WIKI_ROOT, WIKI_TITLE, WIKI_VERSION, WikiRedirect, _content, _one, _page, _redirect,
+)
+from python_core_wiki_render import MAX_OUTPUT, index_html
+from python_news_detail_xml_route import _text as bounded_text
+from python_tracker_xml_route import _text
+from python_trackers_route import _id
+
+WIKI_VIEW_PATH = re.compile(
+    WIKI_ROOT + r"(?:/(?:(?P<index>date_index|index|export)|(?!(?:index|new|date_index|export)(?:[/.]|$))"
+    + WIKI_TITLE + r"(?:/" + WIKI_VERSION + r")?))?(?:\.(?P<format>html|pdf|zip|txt))?"
+)
+MEDIA = {
+    "html": b"text/html; charset=utf-8", "txt": b"text/plain; charset=utf-8",
+    "zip": b"application/zip", "pdf": b"application/pdf",
+}
+
+
+@dataclass(frozen=True)
+class WikiDocument:
+    content: bytes
+    format: str
+    filename: str | None
+
+    def headers(self):
+        media = MEDIA[self.format]
+        headers = [
+            (b"content-type", media), (b"cache-control", b"private, no-store"),
+            (b"x-content-type-options", b"nosniff"), (b"x-frame-options", b"SAMEORIGIN"),
+            (b"content-security-policy", CSP),
+        ]
+        if self.filename:
+            headers.append((b"content-disposition", _disposition(self.filename, media.decode(), attachment=True)))
+        return headers
+
+
+def _user_zone(db, uid):
+    row = _one(db.execute("SELECT time_zone FROM user_preferences WHERE user_id=? LIMIT 2", (uid,)).fetchall())
+    if row is None:
+        row = _one(db.execute("SELECT value FROM settings WHERE name='default_users_time_zone' LIMIT 2").fetchall())
+    name = row[0] if row and row[0] else "UTC"
+    try:
+        return ZoneInfo(ZONES.get(name, name))
+    except ZoneInfoNotFoundError as error:
+        raise ValueError("Unknown Wiki export timezone") from error
+
+
+def _zip(pages, zone):
+    output = io.BytesIO()
+    used = set()
+    with zipfile.ZipFile(output, "w") as archive:
+        for page in pages:
+            stem = re.sub(r"""[/?%*:|"'<>\n\r\x00]+""", "_", page["title"].replace("\\", "_"))
+            filename = stem + ".txt"
+            count = 0
+            while filename in used:
+                count += 1
+                filename = f"{stem}({count}).txt"
+            used.add(filename)
+            stamp = datetime.fromisoformat(page["updated_on"])
+            local = stamp.astimezone(zone)
+            if not 1980 <= local.year <= 2107 or not 0 <= stamp.timestamp() <= 0xffffffff:
+                raise ValueError("Wiki timestamp outside ZIP range")
+            entry = zipfile.ZipInfo(filename, local.timetuple()[:6])
+            # Info-ZIP universal time (UTC) complements the DOS local wall clock.
+            entry.extra = struct.pack("<HHBI", 0x5455, 5, 1, int(stamp.timestamp()))
+            archive.writestr(entry, page["text"].encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+    return output.getvalue()
+
+
+def _texts(db, wiki_id, pages):
+    remaining = MAX_BODY
+    with closing(db.execute("""
+        SELECT c.page_id, c.text FROM wiki_contents c JOIN wiki_pages p ON c.page_id=p.id WHERE p.wiki_id=?
+    """, (wiki_id,))) as rows:
+        for row in rows:
+            text = bounded_text(row["text"], min(MAX_TEXT, remaining))
+            if text is None:
+                raise ValueError("Missing Wiki page body")
+            remaining -= len(text.encode("utf-8"))
+            pages[row["page_id"]]["text"] = text
+
+
+def _render(payload):
+    worker = Path(__file__).with_name("python_core_wiki_render.py")
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", str(worker)], input=json.dumps(payload, ensure_ascii=False).encode(),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=True,
+        )
+    except subprocess.SubprocessError as error:
+        raise ValueError("Wiki rendering unavailable") from error
+    if not result.stdout or len(result.stdout) > MAX_OUTPUT:
+        raise ValueError("Invalid Wiki output size")
+    return result.stdout
+
+
+def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool, origin: str,
+                   thumbnails: str, language: bytes, credential=None) -> WikiDocument | WikiRedirect:
+    index, fmt = route["index"], route["format"] or "html"
+    listing = index in ("index", "date_index")
+    if (listing and fmt != "html") or (index == "export" and fmt == "txt") or (not index and fmt == "zip"):
+        raise ProjectNotFound
+    params = query_parameters(query, set() if index or route["version"] else {"version"})
+    version = route["version"] or params.get("version")
+    if version is not None and not re.fullmatch(r"[0-9]{1,19}", version):
+        raise InvalidProjectQuery
+    download = index == "export" or (not index and route["format"] is not None)
+    filename = None
+    with resource_snapshot(path, credential) as (db, caller):
+        if caller is None:
+            raise LoginRequired
+        project = project_row(db, route["key"], caller)
+        wiki = project_wiki(db, project)
+        wiki_id = _id(wiki["id"])
+        grants = resource_permissions(db, project, "wiki", caller)
+        export = "export_wiki_pages" in grants
+        edits = "view_wiki_edits" in grants
+        if (download and not export) or (version and not edits):
+            raise ProjectUnavailable
+        key = _text(project["identifier"]) or str(_id(project["id"]))
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", key):
+            raise ValueError("Invalid Wiki project identifier")
+        base = "/projects/" + (str(project["id"]) if key.isdigit() else key) + "/wiki/"
+        name = _text(project["name"], required=True)
+        if index:
+            pages = wiki_page_rows(db, wiki_id, _identity(project))
+            if any(not page["updated_on"] for page in pages.values()):
+                raise ValueError("Missing Wiki update time")
+            if not listing:
+                _texts(db, wiki_id, pages)
+                filename = {"html": "wiki.html", "zip": key + "-wiki.zip", "pdf": key + ".pdf"}[fmt]
+        else:
+            title = route["title"] or _text(wiki["start_page"], required=True)
+            page = _page(db, wiki_id, title)
+            if page is None:
+                redirect = _redirect(db, wiki_id, title, origin, route["version"], caller)
+                if redirect:
+                    return redirect
+                raise ProjectNotFound
+            pid = _id(page["id"])
+            row, text = _content(db, pid, version)
+            title = _text(page["title"], required=True)
+            body = bounded_text(text, MAX_TEXT)
+            if body is None:
+                raise ValueError("Missing Wiki page body")
+            pages = {pid: dict(title=title, version=_id(row["version"]), text=body)}
+            if download:
+                filename = title + "." + fmt
+        if fmt == "zip":
+            zone = _user_zone(db, caller.user["id"])
+        elif fmt == "pdf":
+            add_attachments(db, "WikiPage", pages, origin, thumbnails, author_resolver(db, language, caller))
+        if not listing and fmt in ("html", "pdf"):
+            setting = _one(db.execute("SELECT value FROM settings WHERE name='text_formatting' LIMIT 2").fetchall())
+            formatting = setting[0] if setting else "common_mark"
+
+    # Release the snapshot and token-use transaction before compression or layout.
+    items = list(pages.values())
+    if listing:
+        content = index_html(items, name, base, index, export)
+    elif fmt == "zip":
+        content = _zip(items, zone)
+    elif fmt == "txt":
+        content = items[0]["text"].encode("utf-8")
+    else:
+        content = _render(dict(pages=items, project=name, base=base, formatting=formatting, pdf=fmt == "pdf",
+                               multiple=bool(index), inline=not download, export=export, edits=edits, version=version))
+    return WikiDocument(content, fmt, filename)

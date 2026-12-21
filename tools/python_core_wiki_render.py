@@ -1,0 +1,261 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Wiki navigation and isolated, offline HTML/PDF rendering."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from collections import Counter, defaultdict
+from html import escape, unescape
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import quote
+
+if __name__ == "__main__":
+    # Isolated mode excludes the script directory. Import only from this installed tool directory.
+    sys.path.append(str(Path(__file__).resolve().parent))
+
+from python_core_wiki_names import SEGMENT_SAFE, _titleize, title_key
+
+MAX_OUTPUT = 8 * 1024 * 1024
+STYLE = """
+@page {size:A4;margin:18mm;@bottom-center{content:counter(page) " / " counter(pages);font-size:9pt}}
+body{margin:2rem auto;padding:0 1rem;max-width:64rem;color:#172d42;font:1rem/1.6 system-ui;overflow-wrap:anywhere}
+nav{display:flex;flex-wrap:wrap;gap:1rem;padding:.75rem 0;border-block:1px solid #dbe4ec}
+a{color:#155e9c;text-underline-offset:.2em}
+h1,h2,h3{line-height:1.25;break-after:avoid}
+li{padding:.2rem 0}ul.pages-hierarchy{border-left:2px solid #dbe4ec;list-style:none;padding-left:1.2rem}
+time,small{color:#536a7a}pre,code{background:#f2f5f8;white-space:pre-wrap}pre{padding:1rem}
+table{border-collapse:collapse}td,th{padding:.4rem;border:1px solid #cddae6}
+article{margin:2rem 0;border-top:1px solid #cedbe7}
+@media print{body{margin:0;padding:0;font-size:10pt;font-family:"DejaVu Sans","Noto Sans CJK JP",sans-serif}article+article{break-before:page}article{margin:0}}
+"""
+WIKI_LINK = re.compile(r"(!)?\[\[([^\n|\[\]]+)(?:\|([^\n|\[\]]+))?\]\]")
+BLOCKS = frozenset(
+    "p blockquote pre code kbd em strong b i del s ins sub sup ul ol li table thead tbody tr th td "
+    "h1 h2 h3 h4 h5 h6 a dl dt dd".split()
+)
+
+
+def _pretty(title):
+    return escape(title.replace("_", " "))
+
+
+def _path(title):
+    return quote(title, safe=SEGMENT_SAFE)
+
+
+def _start(title):
+    return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<title>{escape(title)}</title><style>{STYLE}</style></head><body><main>')
+
+
+def _nav(base, export, page=None, edits=False, version=None):
+    links = [(base + "index", "By title"), (base + "date_index", "By date")]
+    if page and edits:
+        links.append((base + _path(page) + "/history", "History"))
+    if export:
+        stem = base + _path(page) if page else base + "export"
+        if version:
+            stem += "/" + str(int(version))
+        for fmt in ("html", "pdf", "txt" if page else "zip"):
+            links.append((stem + "." + fmt, fmt.upper()))
+    return '<nav aria-label="Wiki">' + "".join(f'<a href="{escape(url)}">{label}</a>' for url, label in links) + "</nav>"
+
+
+def _hierarchy(pages, base):
+    children = defaultdict(list)
+    for page in pages:
+        children[page.get("parent", {}).get("title")].append(page)
+    order = []
+    seen = set()
+
+    def branch(parent):
+        if parent not in children:
+            return ""
+        parts = ['<ul class="pages-hierarchy">']
+        for page in children[parent]:
+            title = page["title"]
+            if title in seen:
+                raise ValueError("Ambiguous Wiki hierarchy")
+            seen.add(title)
+            order.append(page)
+            url = base + _path(title) if base else "#" + title
+            parts.append(f'<li><a href="{escape(url)}">{_pretty(title)}</a>{branch(title)}</li>')
+        return "".join(parts) + "</ul>"
+
+    tree = branch(None)
+    if len(order) != len(pages):
+        raise ValueError("Incomplete Wiki hierarchy")
+    return tree, order
+
+
+def index_html(pages, project, base, index, export):
+    parts = [_start(project), f'<h1>{escape(project)} · Wiki</h1>', _nav(base, export and pages)]
+    if not pages:
+        parts.append("<p>No pages yet.</p>")
+    elif index == "date_index":
+        dates = defaultdict(list)
+        for page in pages:
+            dates[page["updated_on"][:10]].append(page["title"])
+        for day in sorted(dates, reverse=True):
+            parts.append(f'<h2><time datetime="{day}">{day}</time></h2><ul>')
+            for title in dates[day]:
+                parts.append(f'<li><a href="{escape(base + _path(title))}">{_pretty(title)}</a></li>')
+            parts.append("</ul>")
+    else:
+        parts.append(_hierarchy(pages, base)[0])
+    return ("".join(parts) + "</main></body></html>").encode()
+
+
+def _anchor(text):
+    return re.sub(r"\s+(?:-+\s*)?", "-", re.sub(r"[^\s\w-]", "", text))
+
+
+class WikiMarkup(HTMLParser):
+    """Keep document structure and text, without formatter-supplied styles or embedded resources."""
+
+    def __init__(self, page, base, multiple, titles):
+        super().__init__()
+        self.titles = titles
+        self.page, self.base, self.multiple = page, base, multiple
+        self.parts = []
+        self.literal = 0
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if tag == "img":
+            self.parts.append(escape(attributes.get("alt") or ""))
+        if tag in ("hr", "br"):
+            self.parts.append(f"<{tag}>")
+        if tag not in BLOCKS:
+            return
+        if tag in ("code", "pre", "kbd", "a"):
+            self.literal += 1
+        href = attributes.get("href") or ""
+        if tag == "a" and href.startswith(("https://", "http://", "mailto:", "#")):
+            self.parts.append(f'<a href="{escape(href)}">')
+        else:
+            self.parts.append(f"<{tag}>")
+
+    def handle_endtag(self, tag):
+        if tag in ("code", "pre", "kbd", "a"):
+            self.literal = max(0, self.literal - 1)
+        if tag in BLOCKS:
+            self.parts.append(f"</{tag}>")
+
+    def handle_data(self, data):
+        pos = 0
+        if not self.literal:
+            for match in WIKI_LINK.finditer(data):
+                self.parts.append(escape(data[pos:match.start()]))
+                target, _, section = match[2].partition("#")
+                if match[1] or ":" in target:
+                    self.parts.append(escape(match[0].removeprefix("!")))
+                else:
+                    normalized = _titleize(target)
+                    title = self.titles.get(title_key(normalized), normalized)
+                    suffix = _anchor(section)
+                    if self.multiple:
+                        href = "#" + (title or self.page) + ("_" + suffix if suffix else "")
+                    elif not title or (title == self.page and suffix):
+                        href = "#" + suffix
+                    else:
+                        href = self.base + _path(title) + ("" if self.base else ".html")
+                        if suffix:
+                            href += "#" + suffix
+                    self.parts.append(f'<a class="wiki-page" href="{escape(href)}">{escape(match[3] or match[2])}</a>')
+                pos = match.end()
+        self.parts.append(escape(data[pos:]))
+
+    def result(self):
+        self.close()
+        counts = Counter()
+
+        def heading(match):
+            label = unescape(re.sub("<[^>]+>", "", match[2])).strip()
+            name = (self.page + "_" if self.multiple else "") + _anchor(label)
+            counts[name] += 1
+            if counts[name] > 1:
+                name += "-" + str(counts[name])
+            return f'<h{match[1]} id="{escape(name)}">{match[2]}</h{match[1]}>'
+
+        return re.sub(r"<h([1-6])>(.*?)</h\1>", heading, "".join(self.parts), flags=re.S)
+
+
+def _format(text, formatting):
+    if formatting == "common_mark":
+        from markdown_it import MarkdownIt
+        return MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"]).render(text)
+    if formatting == "textile":
+        from textile import Textile
+        return Textile(restricted=True, get_sizes=False).parse(text)
+    if formatting in ("", "none"):
+        return "<p>" + escape(text).replace("\n", "<br>") + "</p>"
+    raise ValueError("Unknown Wiki formatter")
+
+
+def _article(page, formatting, base, multiple, pdf, inline, titles):
+    title = page["title"]
+    parser = WikiMarkup(title, base, multiple, titles)
+    parser.feed(_format(page["text"], formatting))
+    parts = ['<article>']
+    markup = parser.result()
+    if multiple:
+        parts.append(f'<a name="{escape(title)}"></a>')
+    first = re.match(r'\s*<h([1-6]) [^>]+>(.*?)</h\1>', markup, flags=re.S)
+    heading = unescape(re.sub("<[^>]+>", "", first[2])).strip() if first else None
+    if (multiple or inline or pdf) and heading != title.replace("_", " "):
+        tag = "h2" if multiple else "h1"
+        parts.append(f'<{tag}>{_pretty(title)}</{tag}>')
+    parts.append(markup)
+    if pdf and page.get("attachments"):
+        parts.append("<h3>Attachments</h3><table>")
+        for item in page["attachments"]:
+            author = item.get("author", {}).get("name", "")
+            parts.append(f'<tr><td>{escape(item["filename"])}</td><td>{item["filesize"]} B</td>'
+                         f'<td>{escape((item["created_on"] or "")[:10])}</td><td>{escape(author)}</td></tr>')
+        parts.append("</table>")
+    return "".join(parts) + "</article>"
+
+
+def render(pages, project, base, formatting, pdf, multiple, inline, export, edits, version):
+    title = project if multiple else pages[0]["title"].replace("_", " ")
+    output = bytearray(_start(title).encode())
+    if multiple:
+        tree, order = _hierarchy(pages, "")
+        output.extend(f'<h1>{escape(project)}</h1>'.encode())
+        if pdf:
+            pages = order
+        else:
+            output.extend(tree.encode())
+    elif inline or pdf:
+        output.extend(f'<small>{escape(project)} · v{pages[0]["version"]}</small>'.encode())
+        if inline:
+            output.extend(_nav(base, export, pages[0]["title"], edits, version).encode())
+    titles = {title_key(page["title"]): page["title"] for page in pages}
+    if len(titles) != len(pages):
+        raise ValueError("Ambiguous Wiki link targets")
+    for page in pages:
+        output.extend(_article(page, formatting, base if inline else "", multiple, pdf, inline, titles).encode())
+        if len(output) > MAX_OUTPUT:
+            raise ValueError("Excessive markup")
+    output.extend(b"</main></body></html>")
+    if pdf:
+        from weasyprint import HTML
+        from weasyprint.urls import URLFetcher
+        offline = URLFetcher(allowed_protocols=(), allow_redirects=False, fail_on_errors=True)
+        return HTML(string=output.decode(), url_fetcher=offline).write_pdf()
+    return bytes(output)
+
+
+if __name__ == "__main__":
+    import resource
+    resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
+    resource.setrlimit(resource.RLIMIT_AS, (1536 << 20, 1536 << 20))
+    result = render(**json.load(sys.stdin))
+    if len(result) > MAX_OUTPUT:
+        raise ValueError("Excessive Wiki output")
+    sys.stdout.buffer.write(result)
