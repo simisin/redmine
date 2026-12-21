@@ -51,6 +51,7 @@ from python_core_watchers import WATCHER_PATH, change_watchers
 from python_core_writes import MAX_BODY as WRITE_LIMIT
 from python_core_wiki_writes import change_wiki, change_wiki_action
 from python_core_wiki import WIKI_ACTION_PATH, WIKI_PATH, WikiRedirect, encoded_wiki_path, read_wiki
+from python_core_wiki_export import WIKI_VIEW_PATH, WikiDocument, read_wiki_view
 from python_core_wiki_history import WIKI_HISTORY_PATH, read_wiki_history
 
 CATALOG = {
@@ -240,8 +241,10 @@ class PythonCore:
         # Readers that build absolute URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (NEWS_PATH, read_news),
                                 (DOCUMENT_PATH, read_documents), (WIKI_PATH, read_wiki),
-                                (WIKI_HISTORY_PATH, read_wiki_history),
+                                (WIKI_HISTORY_PATH, read_wiki_history), (WIKI_VIEW_PATH, read_wiki_view),
                                 (ATTACHMENT_PATH, self.attachment_reader), (SEARCH_PATH, read_search)):
+            if wiki_action and reader is read_wiki_view:
+                continue
             linked = pattern.fullmatch(path)
             if linked:
                 break
@@ -250,10 +253,10 @@ class PythonCore:
                    or document_upload or comment or wiki_action)
         expected = encoded_download_path(download) if download else path.encode()
         raw = scope.get("raw_path", expected)
-        history = linked and reader is read_wiki_history
-        if history and self.wiki_mode == "off":
+        wiki_view = linked and reader in (read_wiki_history, read_wiki_view)
+        if wiki_view and self.wiki_mode == "off":
             return await respond(404)
-        wiki_route = wiki_action or (linked if reader is read_wiki or history else None)
+        wiki_route = wiki_action or (linked if reader is read_wiki or wiki_view else None)
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
                 or raw != expected and not (wiki_route and raw == encoded_wiki_path(wiki_route))):
             return await respond(404)
@@ -380,7 +383,7 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
-            if (watcher or resource_write or download or history) and not credentials:
+            if (watcher or resource_write or download or wiki_view) and not credentials:
                 return await respond(401)
             allow_other = False
             if credentials:
@@ -398,7 +401,7 @@ class PythonCore:
                     mode = self.project_mode
                 elif linked and reader is read_issues:
                     mode = self.issue_mode
-                elif history or (linked and reader is read_wiki) or (resource and resource["index"] == "wiki/index"):
+                elif wiki_view or (linked and reader is read_wiki) or (resource and resource["index"] == "wiki/index"):
                     mode = self.wiki_mode
                 elif linked and reader is read_news:
                     mode = self.news_mode
@@ -567,6 +570,8 @@ class PythonCore:
                         body = await asyncio.to_thread(
                             reader, self.database, linked, raw_query, nometa, origin, self.thumbnails, language,
                         )
+                        if isinstance(body, WikiDocument):
+                            return await respond(200, body.content, body.headers())
                         if isinstance(body, WikiRedirect):
                             return await respond(302, extra=((b"location", body.location),))
                     elif resource:

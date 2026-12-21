@@ -420,6 +420,21 @@ The project must be active with issue tracking enabled. Require `manage_categori
 
 For create and update, send a UTF-8 JSON object such as `{"issue_category":{"name":"Testing","assigned_to_id":3}}`, an XML `issue_category` element or URL-encoded fields such as `issue_category[name]`. Use an explicit Content-Length up to 8 KiB. Only name and assignee are editable. The API accepts a positive principal ID independently of the UI choices. Send null or an empty value to clear it. Blank names, names over 60 characters and exact duplicates within the same project return 422. Check localized validation messages and built-in principal names with the caller's language.
 
+### Wiki navigation and exports
+
+Use a disposable plugin-free SQLite copy in UTC. Set `REDMINE_PYTHON_CORE_WIKI_MODE=oauth` or `oauth+api-key`. Supply the credential over HTTPS on every GET or HEAD, including navigation. Require `view_wiki_pages` and add `view_wiki_edits` for stored revisions and `export_wiki_pages` for downloads. To roll back, set the mode to `off` and restart. This also disables other authenticated Wiki reads.
+
+| Path under `/projects/{project}/wiki` | Result |
+| --- | --- |
+| `/index`, `/date_index` | HTML hierarchy or latest day first, with titles sorted within each day |
+| Empty path, `/{title}`, `/{title}/{version}` | Start page, named page or stored revision with navigation |
+| Append `.txt`, `.html` or `.pdf` to a page | Original UTF-8 text or a formatted download. A query such as `?version=2` also selects a stored revision. |
+| `/export`, `/export.html`, `/export.pdf`, `/export.zip` | Linked single HTML document, hierarchical PDF with attachment metadata, or a ZIP of current page sources |
+
+Install `python -m pip install -r requirements-python-wiki.txt` in the service environment for formatted page views, HTML and PDF. Use Linux with Pango and fonts covering the project languages. The date and title indexes, TXT and ZIP do not use these packages. The rendering process has a 30-second deadline, a 20-second CPU limit and a 1.5 GiB address space limit. Allow at most 256 pages, 48 KiB per page, 1 MiB of source per export and 8 MiB of output. Missing render dependencies, invalid hierarchies and exceeded limits return 503.
+
+Test the same Wiki with `bundle exec rails test test/integration/api_test/python_core_test.rb -i /native_wiki_date_index/`. Compare page order, historical TXT, archive names, entry bytes, local DOS timestamps and UTC extra fields. Check PDF text and installed fonts with a multilingual fixture. The offline renderer supports CommonMark, Textile and plain text. It keeps text, document structure and same-project Wiki links. Keep Rails for browser sessions, plugins, macros, embedded images, cross-project link resolution and exact Rails formatting.
+
 ### Wiki history
 
 For a plugin-free SQLite copy, enable `REDMINE_PYTHON_CORE_WIKI_MODE=oauth` or `oauth+api-key`. Use HTTPS and require both `view_wiki_pages` and `view_wiki_edits`. Send a credential header on every request, including navigation. Keep session-based browsing on Rails. Set the mode back to `off` and restart to disable these routes and authenticated Wiki reads.
@@ -691,7 +706,7 @@ Enable each resource separately with `oauth` or `oauth+api-key`. All five switch
 
 | Switch | Paths | Access |
 | --- | --- | --- |
-| `REDMINE_PYTHON_CORE_WIKI_MODE` | Project wiki index, start page, named pages, numbered revisions and [history actions](#wiki-history) | Require `view_wiki_pages` and add `view_wiki_edits` for explicit revisions. An old title redirects only when the caller can view the destination project. |
+| `REDMINE_PYTHON_CORE_WIKI_MODE` | Project wiki index, start page, named pages, numbered revisions, [history actions](#wiki-history) and [exports](#wiki-navigation-and-exports) | Require `view_wiki_pages` and add `view_wiki_edits` for explicit revisions. An old title redirects only when the caller can view the destination project. |
 | `REDMINE_PYTHON_CORE_NEWS_MODE` | `/news`, `/projects/{id-or-identifier}/news`, `/news/{id}` | Require `view_news`. Check the global grant for an unscoped list and apply project access before counting and paging. |
 | `REDMINE_PYTHON_CORE_DOCUMENT_MODE` | `/projects/{id-or-identifier}/documents`, `/documents/{id}` | Require `view_documents`. Rails omits hidden document fields even for administrators. |
 | `REDMINE_PYTHON_CORE_FILE_MODE` | `/projects/{id-or-identifier}/files` | Require `view_files`. Include files belonging to the project and its own versions. |
@@ -754,7 +769,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, migrate the Wiki date index and export formats. Compare page order, visibility, links and archive contents with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, migrate Wiki preview and editor navigation. Reuse the display formatter and compare section boundaries, permissions and attachment previews with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

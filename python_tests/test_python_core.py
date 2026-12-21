@@ -6,6 +6,7 @@ import email
 import email.policy
 import hashlib
 import hmac
+import io
 import json
 import os
 import secrets
@@ -15,6 +16,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+import zipfile
 import zlib
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -4921,6 +4923,156 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         wiki_mail.initialize(self.path)
         return credentials
 
+    def _wiki_export_credentials(self):
+        oauth, key, _ = self._wiki_credentials()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :export_wiki_pages\n' WHERE id IN (8,9);
+            UPDATE oauth_access_tokens SET scopes=scopes || ' export_wiki_pages';
+            UPDATE user_preferences SET time_zone='Tokyo' WHERE user_id=21;
+            UPDATE wiki_contents SET text='Private' WHERE page_id=3;
+            UPDATE wiki_contents SET text='Guide', updated_on='2025-01-01 18:01:03' WHERE page_id=1;
+        """)
+        return oauth, key
+
+    async def test_wiki_views_require_auth_and_distinguish_export_and_history_permissions(self):
+        oauth, key, _ = self._wiki_credentials()
+        root = "/projects/1/wiki/"
+        async with self._account_client() as client:
+            self.assertEqual(404, (await client.get(root + "date_index", headers=key)).status_code)
+        async with self._account_client(wiki_mode="oauth+api-key", wiki_action_mode="oauth+api-key") as client:
+            for suffix in ("index", "date_index", "abc", "export.zip", "abc.txt"):
+                self.assertEqual(401, (await client.get(root + suffix)).status_code)
+                self.assertEqual(405, (await client.delete(root + suffix, headers=key)).status_code)
+            date_index = await client.get(root + "date_index", headers=oauth)
+            self.assertEqual(200, date_index.status_code)
+            self.assertNotIn("export.zip", date_index.text)
+            for suffix in ("export", "export.zip", "export.pdf", "abc.txt", "abc/2.html"):
+                self.assertEqual(403, (await client.get(root + suffix, headers=key)).status_code, suffix)
+            self.db.executescript("UPDATE roles SET permissions=permissions || '- :export_wiki_pages\n' WHERE id=9;")
+            self.assertEqual(403, (await client.get(root + "abc.txt", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_wiki_pages export_wiki_pages';")
+            self.assertEqual(200, (await client.get(root + "abc.txt", headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get(root + "abc/2.txt", headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get(root + "abc.txt?version=2", headers=oauth)).status_code)
+            self.assertEqual(404, (await client.get(root + "abc.zip", headers=key)).status_code)
+            self.assertEqual(400, (await client.get(root + "export.zip?version=2", headers=key)).status_code)
+            self.assertEqual(400, (await client.get(root + "abc/3.txt?version=2", headers=key)).status_code)
+            self.db.executescript("DELETE FROM enabled_modules WHERE name='wiki';")
+            self.assertEqual(403, (await client.get(root + "export.zip", headers=key)).status_code)
+
+    async def test_wiki_views_order_dates_hierarchy_and_use_numbered_snapshots(self):
+        oauth, key = self._wiki_export_credentials()
+        root = "/projects/1/wiki/"
+        with self.db:
+            self.db.execute("UPDATE wiki_content_versions SET data=?,compression='gzip' WHERE version=3",
+                            (zlib.compress("履歴\r\n".encode()),))
+        async with self._account_client(wiki_mode="oauth+api-key") as client:
+            index = (await client.get(root + "date_index", headers=oauth)).text
+            self.assertLess(index.index("2025-04-01"), index.index("2025-01-01"))
+            self.assertLess(index.index(">abc</a>"), index.index("Start &amp;"))
+            self.assertIn('/projects/cookbook/wiki/export.zip', index)
+            self.assertNotIn("Hidden", index)
+            self.assertNotIn("Current", index)
+            tree = (await client.get(root + "index.html", headers=key)).text
+            self.assertLess(tree.index("Start &amp;"), tree.index(">abc</a>"))
+            self.assertEqual(2, tree.count('class="pages-hierarchy"'))
+            self.assertEqual("Current", (await client.get(root[:-1] + ".txt", headers=key)).text)
+            for path in ("abc.txt?version=3", "abc/3.txt"):
+                result = await client.get(root + path, headers=oauth)
+                self.assertEqual("履歴\r\n".encode(), result.content)
+                self.assertEqual('attachment; filename="abc.txt"; filename*=UTF-8\'\'abc.txt',
+                                 result.headers["content-disposition"])
+            self.assertEqual(404, (await client.get(root + "abc/1.txt", headers=oauth)).status_code)
+            redirect = await client.get(root + "Old/3.txt", headers=key)
+            self.assertEqual("https://redmine.example/projects/cookbook/wiki/abc/3", redirect.headers["location"])
+
+    async def test_wiki_views_zip_names_text_and_both_timestamps(self):
+        oauth, key = self._wiki_export_credentials()
+        root = "/projects/1/wiki/"
+        with self.db:
+            for i, title in enumerate(("A?", "A*", "A%", "日本語"), 4):
+                self.db.execute("INSERT INTO wiki_pages(id,wiki_id,title,created_on) VALUES(?,1,?,'2025-03-02')",
+                                (i, title))
+                self.db.execute("INSERT INTO wiki_contents(page_id,version,text,updated_on) VALUES(?,1,?,'2025-03-02')",
+                                (i, title + "\r\n"))
+        async with self._account_client(wiki_mode="oauth+api-key") as client:
+            response = await client.get(root + "export.zip", headers=oauth)
+            self.assertEqual(200, response.status_code)
+            self.assertIn('filename="cookbook-wiki.zip"', response.headers["content-disposition"])
+            self.assertEqual("application/zip", response.headers["content-type"])
+            self.assertEqual("private, no-store", response.headers["cache-control"])
+            with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+                self.assertEqual(["A_.txt", "A_(1).txt", "A_(2).txt", "abc.txt", "Start & _help_.txt", "日本語.txt"],
+                                 archive.namelist())
+                self.assertEqual(b"A%\r\n", archive.read("A_.txt"))
+                self.assertEqual("日本語\r\n".encode(), archive.read("日本語.txt"))
+                entry = archive.getinfo("Start & _help_.txt")
+                self.assertEqual((2025, 1, 2, 3, 1, 2), entry.date_time)
+                self.assertEqual(b"UT\x05\x00\x01", entry.extra[:5])
+                stamp = datetime(2025, 1, 1, 18, 1, 3, tzinfo=UTC)
+                self.assertEqual(int(stamp.timestamp()), int.from_bytes(entry.extra[5:], "little"))
+            head = await client.head(root + "export.zip", headers=key)
+            self.assertEqual(str(len(response.content)), head.headers["content-length"])
+            self.assertEqual(b"", head.content)
+
+    async def test_wiki_views_render_links_headings_and_pdfs(self):
+        oauth, key = self._wiki_export_credentials()
+        root = "/projects/1/wiki/"
+        with self.db:
+            text = "# Setup\n\n[[Other page#Read this|Next]]\n\n<script>bad</script>\n\n" + chr(96) + "[[Code]]" + chr(96)
+            self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2", (text,))
+            self.db.execute("UPDATE wiki_pages SET title='Other_page' WHERE id=1")
+            self.db.execute("UPDATE wiki_contents SET text='# Read this' WHERE page_id=1")
+        async with self._account_client(wiki_mode="oauth+api-key") as client:
+            single = await client.get(root + "abc.html", headers=oauth)
+            self.assertIn('href="Other_page.html#Read-this"', single.text)
+            self.assertIn('<code>[[Code]]</code>', single.text)
+            self.assertNotIn("<script>", single.text)
+            self.assertIn('filename="abc.html"', single.headers["content-disposition"])
+            live = await client.get(root + "abc", headers=key)
+            self.assertNotIn("content-disposition", live.headers)
+            self.assertIn('href="/projects/cookbook/wiki/Other_page#Read-this"', live.text)
+            self.assertIn('href="/projects/cookbook/wiki/abc/history"', live.text)
+            with self.db:
+                self.db.execute("UPDATE wiki_contents SET text='[[OTHER PAGE#Read this|Next]]' WHERE page_id=2")
+            full = await client.get(root + "export", headers=key)
+            self.assertIn('href="#Other_page_Read-this"', full.text)
+            self.assertIn('id="Other_page_Read-this"', full.text)
+            with self.db:
+                self.db.execute("UPDATE wiki_contents SET text='# Other page' WHERE page_id=1")
+            dedup = await client.get(root + "export.html", headers=key)
+            self.assertEqual(1, dedup.text.count(">Other page</h"))
+            self.assertNotIn("Private", full.text)
+            self.db.executescript("INSERT INTO settings VALUES('text_formatting','textile');")
+            with self.db:
+                self.db.execute("UPDATE wiki_content_versions SET data='h1. Old title' WHERE version=2")
+            old = await client.get(root + "abc/2.html", headers=key)
+            self.assertIn('<h1 id="Old-title">Old title</h1>', old.text)
+            for path, name in (("export.pdf", "cookbook.pdf"), ("abc/2.pdf", "abc.pdf")):
+                result = await client.get(root + path, headers=oauth)
+                self.assertEqual(200, result.status_code)
+                self.assertEqual("application/pdf", result.headers["content-type"])
+                self.assertTrue(result.content.startswith(b"%PDF-"))
+                self.assertIn(f'attachment; filename="{name}"', result.headers["content-disposition"])
+
+    async def test_wiki_views_reject_invalid_hierarchies_and_excess_output(self):
+        _, key = self._wiki_export_credentials()
+        root = "/projects/1/wiki/"
+        async with self._account_client(wiki_mode="oauth+api-key") as client:
+            with self.db:
+                self.db.execute("UPDATE wiki_pages SET parent_id=2 WHERE id=1")
+            self.assertEqual(503, (await client.get(root + "index", headers=key)).status_code)
+            self.assertEqual(503, (await client.get(root + "export", headers=key)).status_code)
+            with self.db:
+                self.db.execute("UPDATE wiki_pages SET parent_id=NULL WHERE id=1")
+                self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2", ("x" * 49153,))
+            self.assertEqual(503, (await client.get(root + "export.zip", headers=key)).status_code)
+            self.assertEqual(200, (await client.get(root + "date_index", headers=key)).status_code)
+            with self.db:
+                self.db.execute("UPDATE wiki_contents SET text='Hello' WHERE page_id=2")
+                self.db.execute("INSERT INTO settings VALUES('text_formatting','unsupported')")
+            self.assertEqual(503, (await client.get(root + "export.html", headers=key)).status_code)
+
     async def test_wiki_history_requires_credentials_and_both_grants(self):
         oauth, key, _ = self._wiki_credentials()
         root = "/projects/1/wiki/abc/"
@@ -5230,9 +5382,11 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             INSERT INTO wiki_content_versions VALUES(99,2,1,'Orphan','',21,NULL,'2025-02-01');
             DELETE FROM attachments WHERE container_type='WikiPage' AND container_id=2;
         """)
-        async with self._account_client(wiki_action_mode="oauth+api-key") as client:
+        async with self._account_client(wiki_mode="oauth+api-key", wiki_action_mode="oauth+api-key") as client:
             path = "/projects/1/wiki/abc/"
+            self.assertEqual(200, (await client.get(path + "2", headers=key)).status_code)
             self.assertEqual(302, (await client.delete(path + "2", headers=key)).status_code)
+            self.assertEqual(404, (await client.get(path + "2", headers=key)).status_code)
             self.assertEqual(("Current", 3), self.db.execute(
                 "SELECT text,version FROM wiki_contents WHERE page_id=2").fetchone())
             self.assertEqual(503, (await client.delete(path + "3", headers=key)).status_code)
