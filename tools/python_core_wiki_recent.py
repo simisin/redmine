@@ -11,7 +11,7 @@ from python_core_auth import _utc
 from python_core_projects import permissions_for, project_roles, project_visibility
 from python_core_wiki import WIKI_TITLE
 from python_core_wiki_links import MAX_PROJECTS, wiki_base
-from python_core_wiki_names import PAGE_LIST, macro_options
+from python_core_wiki_names import WIKI_MACRO, macro_options
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
@@ -115,7 +115,7 @@ def resolve_recent(db, caller, project, texts):
     """Share one clock and one ordered query per project selection across the document."""
     requests = defaultdict(dict)
     for text in texts:
-        for call in PAGE_LIST.finditer(text):
+        for call in WIKI_MACRO.finditer(text):
             if call["escaped"] or call["block"] or call["name"].lower() != "recent_pages":
                 continue
             raw = call["args"] or ""

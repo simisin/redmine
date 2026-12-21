@@ -34,8 +34,9 @@ def link_name(reference):
     return project, page, section
 
 
-PAGE_LIST = re.compile(
-    r"(?P<escaped>!)?\{\{(?P<name>child_pages|recent_pages)(?:\((?P<args>[^\r\n]{0,1024}?)\))?"
+MAX_INCLUDE_DEPTH = 16
+WIKI_MACRO = re.compile(
+    r"(?P<escaped>!)?\{\{(?P<name>child_pages|recent_pages|include)(?:\((?P<args>[^\r\n]{0,1024}?)\))?"
     r"(?P<block>\r?\n[\s\S]*?\r?\n)?\}\}", re.I | re.ASCII
 )
 
@@ -69,13 +70,19 @@ def macro_options(raw, keys):
     return args, options
 
 
+def _page_target(name):
+    project, sep, page = name.partition(":")
+    return (project, page) if project and sep else ("", name)
+
+
+def include_target(match):
+    args = _macro_args(match["args"] or "")
+    return _page_target(args[0] if args else "")
+
+
 def child_options(match, current):
     args, options = macro_options(match["args"] or "", ("depth", "parent"))
     number = re.match(r"\s*\+?([0-9]+)", options.get("depth", ""))
     depth = int(number[1]) if number else 0
-    if args:
-        project, sep, page = args[0].partition(":")
-        target = (project, page) if project and sep else ("", args[0])
-    else:
-        target = ("", current) if current else None
+    target = _page_target(args[0]) if args else current
     return target, "parent" in options, depth

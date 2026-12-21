@@ -5392,6 +5392,155 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             repeated = await client.post(root + "/preview", headers=key, json={"text": "[[abc]] " * 300})
             self.assertEqual(300, repeated.text.count('class="wiki-page"'))
 
+    async def test_wiki_include_nested_headings_and_host_sections_across_formats(self):
+        oauth, key = self._wiki_export_credentials()
+        root = "/projects/1/wiki/"
+        source = '# Intro\n\n{{toc}}\n\n{{INCLUDE("Guide")}}\n\n## Setup\n\n!{{include(Guide)}}\n\n' \
+                 '~~~\n{{include(Guide)}}\n~~~\n\n![{{include(Guide)}}](absent.png)'
+        self.db.executescript("""
+            UPDATE wiki_pages SET title='Guide' WHERE id=1;
+            INSERT INTO wiki_pages(id,wiki_id,title,created_on) VALUES(4,1,'Steps','2025-01-01');
+            INSERT INTO wiki_contents(page_id,version,text,updated_on)
+                VALUES(4,1,'## Setup\n\n**Instructions** [[abc]]','2025-01-02');
+            UPDATE wiki_contents SET text='{{include(Steps)}}\n\n{{child_pages}}\n\n{{recent_pages(days=99999,limit=1)}}'
+                WHERE page_id=1;
+            UPDATE wiki_content_versions SET data='{{include}}' WHERE version=2;
+        """)
+        with self.db:
+            self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2", (source,))
+        async with self._editor_client() as client:
+            for suffix in ("abc", "abc/2", "abc.html", "export.html"):
+                response = await client.get(root + suffix, headers=oauth)
+                self.assertEqual(200, response.status_code, suffix)
+                prefix = "abc_" if suffix == "export.html" else ""
+                self.assertIn("<strong>Instructions</strong>", response.text)
+                self.assertIn('class="recent-pages"', response.text)
+                self.assertIn('class="pages-hierarchy"', response.text)
+                for target in ("Setup", "Setup-2"):
+                    self.assertIn(f'<a href="#{prefix}{target}">Setup</a>', response.text)
+                    self.assertIn(f'<h2 id="{prefix}{target}">', response.text)
+                if suffix == "abc":
+                    self.assertEqual(1, response.text.count("edit?section="))
+                    self.assertIn("edit?section=2", response.text)
+                    self.assertEqual(3, response.text.count("{{include(Guide)}}"))
+                    self.assertNotIn("!{{", response.text)
+                else:
+                    self.assertNotIn("edit?section=", response.text)
+            self.assertEqual(source, (await client.get(root + "abc.txt", headers=key)).text)
+            self.assertEqual(200, (await client.get(root + "export.pdf", headers=key)).status_code)
+            self.db.executescript("INSERT INTO settings VALUES('text_formatting','textile');")
+            preview = await client.post(root + "New/preview", headers=key,
+                                        json={"text": "{{include(Steps)}}\n\n@{{include(Guide)}}@"})
+            self.assertIn("Instructions", preview.text)
+            self.assertIn("<code>{{include(Guide)}}</code>", preview.text)
+
+    async def test_wiki_include_cross_project_nested_permissions_and_redirects(self):
+        oauth, key = self._wiki_export_credentials()
+        path = "/projects/1/wiki/abc/preview"
+        self.db.executescript("""
+            UPDATE wiki_pages SET title='Guide' WHERE id=1;
+            UPDATE wiki_contents SET text='Shared instructions' WHERE page_id=1;
+            UPDATE wiki_contents SET text='Private [[abc]]\n\n{{include(Guide)}}\n\n{{child_pages}}' WHERE page_id=3;
+            INSERT INTO wiki_pages(id,wiki_id,title,parent_id) VALUES(4,2,'Restricted_child',3),(5,1,'No_content',1);
+            INSERT INTO wiki_contents(page_id,version,text) VALUES(4,1,'Private contents');
+        """)
+        source = {"text": "{{include(Internal:Hidden)}}\n\n{{include(private:)}}\n\n{{include(Moved)}}\n\n"
+                          "{{include(No_content)}}\n\n{{include(Chain)}}\n\n{{include(Missing)}}"}
+        async with self._editor_client() as client:
+            disabled = await client.post(path, headers=key, json=source)
+            self.assertEqual(6, disabled.text.count("Page not found"))
+            self.db.executescript("INSERT INTO enabled_modules(project_id,name) VALUES(2,'wiki');")
+            for credential, count in ((oauth, 2), (key, 3)):
+                visible = await client.post(path, headers=credential, json=source)
+                self.assertEqual(count, visible.text.count("Shared instructions"))
+                self.assertEqual(count, visible.text.count('href="/projects/private/wiki/Restricted_child"'))
+                self.assertEqual(count, visible.text.count('href="/projects/cookbook/wiki/Abc">abc</a>'))
+                self.assertEqual(6 - count, visible.text.count("Page not found"))
+                self.assertNotIn("Private contents", visible.text)
+            self.db.executescript("DELETE FROM member_roles WHERE member_id=5;")
+            denied = await client.post(path, headers=key, json=source)
+            self.assertEqual(disabled.text, denied.text)
+            self.assertNotIn("Private", denied.text)
+
+    async def test_wiki_include_cycles_use_ids_and_repeats_share_limits(self):
+        _, key = self._wiki_export_credentials()
+        path = "/projects/1/wiki/abc"
+        self.db.executescript("""
+            UPDATE wiki_pages SET title='Guide' WHERE id=1;
+            UPDATE wiki_contents SET text='One\n\n{{include(Old)}}' WHERE page_id=1;
+            UPDATE wiki_contents SET text='Two\n\n{{include(Guide)}}' WHERE page_id=2;
+        """)
+        async with self._editor_client() as client:
+            current = await client.get(path, headers=key)
+            self.assertEqual(1, current.text.count("Circular inclusion detected"))
+            self.assertEqual(2, current.text.count("<p>Two</p>"))
+            self.assertEqual(1, current.text.count("<p>One</p>"))
+            source = "{{include}}\n\n{{include(Old)}}\n\n{{include(Guide)\nblock\n}}"
+            repeated = await client.post(path + "/preview", headers=key, json={"text": source})
+            self.assertEqual(2, repeated.text.count("Circular inclusion detected"))
+            self.assertIn("This macro does not accept a block of text", repeated.text)
+            self.db.executescript("UPDATE wiki_contents SET text='Small' WHERE page_id=1;")
+            for count, status in ((256, 200), (257, 503)):
+                response = await client.post(path + "/preview", headers=key, json={"text": "{{include(Guide)}}\n\n" * count})
+                self.assertEqual(status, response.status_code)
+            with self.db:
+                self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=1", ("a" * 48000,))
+            large = await client.post(path + "/preview", headers=key, json={"text": "{{include(Guide)}}\n\n" * 22})
+            self.assertEqual(503, large.status_code)
+
+    async def test_wiki_include_depth_limit_applies_only_to_rendered_calls(self):
+        _, key = self._wiki_export_credentials()
+        path = "/projects/1/wiki/abc/preview"
+        with self.db:
+            for level in range(1, 18):
+                self.db.execute("INSERT INTO wiki_pages(id,wiki_id,title) VALUES(?,1,?)", (level + 10, f"Part_{level}"))
+                text = "{{include(Part %d)}}" % (level + 1) if level < 17 else "Last page"
+                self.db.execute("INSERT INTO wiki_contents(page_id,version,text) VALUES(?,1,?)", (level + 10, text))
+        async with self._editor_client() as client:
+            valid = await client.post(path, headers=key, json={"text": "{{include(Part 2)}}"})
+            self.assertIn("Last page", valid.text)
+            source = {"text": "{{include(Part 1)}}"}
+            self.assertEqual(503, (await client.post(path, headers=key, json=source)).status_code)
+            with self.db:
+                self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=26", ("~~~\n{{include(Part 17)}}\n~~~",))
+            literal = await client.post(path, headers=key, json=source)
+            self.assertIn("<code>{{include(Part 17)}}", literal.text)
+            self.assertNotIn("Last page", literal.text)
+
+    async def test_wiki_include_images_stay_with_their_page_and_version(self):
+        oauth, key = self._wiki_export_credentials()
+        files = self.path.parent / "files"
+        path = "/projects/1/wiki/abc"
+        png = (Path(__file__).resolve().parents[1] / "test/fixtures/files/2010/11/101123161450_testfile_1.png").read_bytes()
+        self.db.executescript("""
+            UPDATE wiki_pages SET title='Guide' WHERE id=1;
+            UPDATE wiki_contents SET text='![Child](map.png)' WHERE page_id=1;
+            UPDATE wiki_contents SET text='{{include(Guide)}}' WHERE page_id=2;
+            UPDATE wiki_content_versions SET data='{{include(abc)}}' WHERE version=2;
+            DELETE FROM attachments WHERE container_type='WikiPage' AND container_id=2;
+        """)
+        async with self._editor_client(files=files, download_mode="oauth", attachment_write_mode="oauth+api-key") as client:
+            child = await self._binary(client, key, png, "map.png")
+            with self.db:
+                self.db.execute("UPDATE attachments SET container_type='WikiPage',container_id=1 WHERE id=?", (child["id"],))
+            view = await client.get(path, headers=oauth)
+            self.assertIn("img-src 'self'", view.headers["content-security-policy"])
+            self.assertNotIn("allow-downloads", view.headers["content-security-policy"])
+            self.assertNotIn("Attachments (", view.text)
+            self.assertNotIn("<img", (await client.get(path, headers=key)).text)
+            host = await self._binary(client, key, png, "map.png")
+            source = "![Host](map.png)\n\n{{include(Guide)}}"
+            with self.db:
+                self.db.execute("UPDATE attachments SET container_type='WikiPage',container_id=2 WHERE id=?", (host["id"],))
+                self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2", (source,))
+            preview = await client.post(path + "/preview", headers=oauth, json={"text": source})
+            self.assertIn(f'/download/{child["id"]}/map.png" alt="Child"', preview.text)
+            self.assertIn(f'/download/{host["id"]}/map.png" alt="Host"', preview.text)
+            export = await client.get(path + "/2.html", headers=oauth)
+            self.assertEqual(2, export.text.count("data:image/png;base64,"))
+            self.assertNotIn("/attachments/download", export.text)
+            self.assertEqual(200, (await client.get(path + ".pdf", headers=oauth)).status_code)
+
     async def test_wiki_recent_pages_time_window_history_preview_and_exports(self):
         oauth, key = self._wiki_export_credentials()
         root = "/projects/1/wiki/"

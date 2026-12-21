@@ -56,22 +56,46 @@ def preview_images(db, page, staged, excluded):
     return image_index(items)
 
 
-def prepare_images(db, pages, *, storage: FileChanges | None):
+def _included_images(db, ids, limit):
+    if not ids:
+        return {}
+    marks = ",".join("?" for _ in ids)
+    rows = db.execute(f"""
+        SELECT id, container_id, filename, description FROM attachments
+        WHERE container_type='WikiPage' AND container_id IN ({marks})
+        ORDER BY created_on, id LIMIT ?
+    """, (*ids, limit + 1)).fetchall()
+    if len(rows) > limit:
+        raise ValueError("Too many included Wiki attachments")
+    items = {pid: [] for pid in ids}
+    for row in rows:
+        items[row["container_id"]].append(dict(id=_id(row["id"]), filename=_text(row["filename"], required=True),
+                                               description=_text(row["description"])))
+    return items
+
+
+def prepare_images(db, pages, includes, *, storage: FileChanges | None):
     """Restrict each export to verified image candidates from the same Wiki page."""
     candidates = {}
-    for pid, page in pages.items():
-        images = image_index(page["attachments"])
+    attachments = {pid: page["attachments"] for pid, page in pages.items()}
+    limit = MAX_ROWS - sum(map(len, attachments.values()))
+    attachments.update(_included_images(db, includes.keys() - pages.keys(), limit))
+    for pid, rows in attachments.items():
+        images = image_index(rows)
+        # A historical version may include the current version of the same page.
+        index = images if storage is None else {}
+        sources = [group[pid] for group in (pages, includes) if pid in group]
+        for page in sources:
+            page["images"] = index
         if storage is None:
-            page["images"] = images
             continue
-        page["images"] = {}
-        text = page["text"]
+        text = "\n".join(page["text"] for page in sources)
         if not images or "!" not in text:
             continue
         decoded = unquote_plus(unescape(text)).casefold()
         for name, item in images.items():
             if name in decoded:
-                candidates[item["id"]] = (pid, name, item["description"])
+                candidates[item["id"]] = (pid, index, name, item["description"])
     if not candidates:
         return
 
@@ -82,7 +106,7 @@ def prepare_images(db, pages, *, storage: FileChanges | None):
     """, tuple(candidates)).fetchall()
     remaining = MAX_IMAGE_BYTES
     for row in rows:
-        pid, name, description = candidates[row["id"]]
+        pid, index, name, description = candidates[row["id"]]
         digest = row["digest"]
         if row["container_id"] != pid or not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
             continue
@@ -93,4 +117,4 @@ def prepare_images(db, pages, *, storage: FileChanges | None):
         chunks = storage.read_verified(db, row, 0, size)
         if chunks:
             data = base64.b64encode(b"".join(chunks)).decode("ascii")
-            pages[pid]["images"][name] = dict(description=description, data=data)
+            index[name] = dict(description=description, data=data)

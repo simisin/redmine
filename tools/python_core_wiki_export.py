@@ -213,13 +213,14 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         if fmt == "zip":
             zone = _user_zone(db, caller.user["id"])
         elif not listing and fmt in ("html", "pdf"):
+            links, includes = resolve_links(db, caller, project, wiki, ((p["title"], p["text"]) for p in pages.values()))
             if fmt == "pdf" or files is not None:
                 add_attachments(db, "WikiPage", pages, "", thumbnails, author_resolver(db, language, caller))
             if files is not None:
-                prepare_images(db, pages, storage=FileChanges(path, files) if download else None)
+                prepare_images(db, pages, includes, storage=FileChanges(path, files) if download else None)
             formatting = wiki_format(db)
-            recent = resolve_recent(db, caller, project, (p["text"] for p in pages.values()))
-            links = resolve_links(db, caller, project, wiki, ((p["title"], p["text"]) for p in pages.values()))
+            texts = (page["text"] for group in (pages, includes) for page in group.values())
+            recent = resolve_recent(db, caller, project, texts)
 
     # Release the snapshot and token-use transaction before compression or layout.
     items = list(pages.values())
@@ -233,7 +234,7 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         if not download and not version and items[0].get("edit"):
             items[0]["sections"] = section_levels(items[0]["text"], formatting)
         content = _render(dict(pages=items, project=name, base=base, formatting=formatting, pdf=fmt == "pdf",
-                               create=create and not download, links=links, recent=recent, origin=origin,
+                               create=create and not download, links=links, includes=includes, recent=recent, origin=origin,
                                multiple=bool(index), inline=not download, export=export, edits=edits, version=version))
     policy = CSP
     if files is not None and fmt == "html" and not listing:
@@ -241,4 +242,6 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             policy += b"; img-src data:"
         elif items[0].get("attachments"):
             policy += b" allow-downloads; img-src 'self'"
+        elif any(page.get("images") for page in includes.values()):
+            policy += b"; img-src 'self'"
     return WikiDocument(content, fmt, filename, policy)
