@@ -523,7 +523,7 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "issues", "lock_version"),
         (sqlite3.SQLITE_DELETE, "issue_categories", None),
     })
-    CREATE_RELATION = frozenset(_ISSUE_HISTORY | {
+    CREATE_RELATION = frozenset(_ISSUE_UPDATES | _WEBHOOK | {
         (sqlite3.SQLITE_INSERT, "issue_relations", None),
         (sqlite3.SQLITE_INSERT, "custom_values", None),
         (sqlite3.SQLITE_UPDATE, "issues", "start_date"),
@@ -531,7 +531,7 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "issues", "lock_version"),
         (sqlite3.SQLITE_UPDATE, "issues", "updated_on"),
     })
-    DELETE_RELATION = frozenset(_ISSUE_HISTORY | {(sqlite3.SQLITE_DELETE, "issue_relations", None)})
+    DELETE_RELATION = frozenset(_ISSUE_UPDATES | {(sqlite3.SQLITE_DELETE, "issue_relations", None)})
     CREATE_TIME_ENTRY = frozenset(_WEBHOOK | {
         (sqlite3.SQLITE_INSERT, "time_entries", None),
         (sqlite3.SQLITE_INSERT, "custom_values", None),

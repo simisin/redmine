@@ -3759,6 +3759,26 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((1, None), issue_mail.updates.claim(self.path))
         self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
 
+    async def test_attachment_write_same_second_addition_precedes_direct_removal(self):
+        oauth, key, root = self._update_credentials()
+        async with self._account_client(files=root, issue_mode="oauth+api-key", issue_update_mode="oauth+api-key",
+                                        attachment_write_mode="oauth+api-key") as client:
+            upload = await self._binary(client, oauth, b"rapid")
+            data = {"issue": {"uploads": [{"token": upload["token"], "filename": "rapid.txt"}]}}
+            added = datetime(2026, 12, 21, 12, 0, 0, 123456, tzinfo=UTC)
+            with patch("python_core_issue_updates.datetime") as clock:
+                clock.now.return_value = added
+                self.assertEqual(204, (await client.put("/issues/1.json", headers=oauth, json=data)).status_code)
+            with patch("python_core_attachment_writes.datetime") as clock:
+                clock.now.return_value = added.replace(microsecond=123457)
+                self.assertEqual(204, (await client.delete(f"/attachments/{upload['id']}.json", headers=key)).status_code)
+            result = await client.get("/issues/1.json?include=journals", headers=oauth)
+            journals = result.json()["issue"]["journals"][-2:]
+        self.assertEqual([5, 6], [entry["id"] for entry in journals])
+        self.assertEqual("rapid.txt", journals[-1]["details"][0]["old_value"])
+        self.assertEqual([(5,), (6,)], self.db.execute(
+            "SELECT journal_id FROM python_issue_updates ORDER BY journal_stamp,id").fetchall())
+
     async def test_attachment_write_issue_removal_is_not_an_addition(self):
         oauth, key, root = self._update_credentials()
         self.db.executescript("""
@@ -4735,6 +4755,113 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("location", r.headers)
             self.assertTrue(self.db.execute(
                 "SELECT 1 FROM issue_relations WHERE issue_from_id=5 AND issue_to_id=9").fetchone())
+
+    def _relation_notifications(self):
+        oauth, key, _ = self._update_credentials()
+        self.db.executescript("""
+            DELETE FROM issue_relations;
+            DELETE FROM settings WHERE name='notified_events';
+            UPDATE roles SET permissions=permissions || '- :manage_issue_relations\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='view_issues manage_issue_relations';
+            UPDATE roles SET permissions=permissions || '- :use_webhooks\n' WHERE id=8;
+            UPDATE webhooks SET user_id=23 WHERE id=3;
+            UPDATE issues SET is_private=0,tracker_id=1,assigned_to_id=NULL,status_id=2;
+            UPDATE issues SET due_date='2026-12-18' WHERE id=1;
+        """)
+        return oauth, key
+
+    async def test_relation_callbacks_schedule_once_and_recheck_recipient(self):
+        oauth, key = self._relation_notifications()
+        self.db.executescript("""
+            INSERT INTO groups_users VALUES(22,21);
+            INSERT INTO watchers(watchable_type,watchable_id,user_id) VALUES('Issue',1,22);
+        """)
+        path = "/issues/5/relations.json"
+        data = {"relation": {"issue_to_id": 1, "relation_type": "follows"}}
+        async with self._account_client(relation_write_mode="oauth+api-key") as client:
+            results = await asyncio.gather(*(client.post(path, headers=h, json=data) for h in (oauth, key)))
+            self.assertEqual([201, 422], sorted(r.status_code for r in results))
+        self.assertEqual([(1, 22), (5, 21)], self.db.execute(
+            "SELECT watchable_id,user_id FROM watchers WHERE watchable_type='Issue' ORDER BY 1").fetchall())
+        self.assertEqual([(1, 23), (5, 23)], self.db.execute(
+            "SELECT issue_id,user_id FROM python_issue_updates ORDER BY issue_id").fetchall())
+        [(payload,)] = self.db.execute("SELECT payload FROM python_webhook_deliveries")
+        event = json.loads(payload)
+        self.assertEqual("issue.updated", event["type"])
+        self.assertEqual(5, event["data"]["issue"]["id"])
+        self.assertEqual(["due_date", "start_date", "follows"],
+                         [d["prop_key"] for d in event["data"]["journal"]["details"]])
+        self.db.executescript("UPDATE roles SET permissions='--- []\n' WHERE id=8;")
+        self.assertEqual((1, None), issue_mail.updates.claim(self.path))
+        self.assertEqual((2, None), issue_mail.updates.claim(self.path))
+        self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
+
+    async def test_relation_callbacks_recheck_only_the_remote_project(self):
+        oauth, _ = self._relation_notifications()
+        self.db.executescript("""
+            INSERT INTO settings VALUES('cross_project_issue_relations','1');
+            INSERT INTO enabled_modules(project_id,name) VALUES(2,'issue_tracking');
+            UPDATE member_roles SET role_id=9 WHERE member_id=5;
+            INSERT INTO member_roles VALUES(8,8,11,NULL);
+            UPDATE issues SET due_date='2026-12-18' WHERE id=3;
+        """)
+        async with self._account_client(relation_write_mode="oauth") as client:
+            data = {"relation": {"issue_to_id": 1, "relation_type": "precedes"}}
+            result = await client.post("/issues/3/relations.json", headers=oauth, json=data)
+            self.assertEqual(201, result.status_code)
+        [(payload,)] = self.db.execute("SELECT payload FROM python_webhook_deliveries")
+        details = json.loads(payload)["data"]["journal"]["details"]
+        self.assertEqual("3", details[-1]["value"])
+        self.db.executescript("DELETE FROM member_roles WHERE member_id=8;")
+        self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
+        _, email = issue_mail.updates.claim(self.path)
+        body = email.get_body(("plain",)).get_content()
+        self.assertIn("start_date", body)
+        self.assertNotIn("follows", body)
+
+    async def test_relation_callbacks_partial_validation_and_deletion_without_date_changes(self):
+        oauth, key = self._relation_notifications()
+        self.db.executescript("DROP TABLE python_webhook_deliveries;")
+        async with self._account_client(relation_write_mode="oauth+api-key") as client:
+            data = {"relation": {"issue_to_id": [2, 5, "missing"], "relation_type": "blocked"}}
+            response = await client.post("/issues/1/relations.json", headers=oauth, json=data)
+            self.assertEqual(422, response.status_code)
+            self.assertEqual([(1,), (2,), (5,)], self.db.execute(
+                "SELECT issue_id FROM python_issue_updates ORDER BY issue_id").fetchall())
+            self.assertEqual([("2",), ("5",)], self.db.execute(
+                "SELECT value FROM journal_details WHERE journal_id>4 AND prop_key='blocked' ORDER BY id").fetchall())
+            rid, = self.db.execute("SELECT id FROM issue_relations WHERE issue_from_id=2").fetchone()
+            path = f"/relations/{rid}.xml"
+            self.assertEqual(204, (await client.delete(path, headers=key)).status_code)
+            self.assertEqual(404, (await client.delete(path, headers=key)).status_code)
+        self.assertEqual([(1, 2), (2, 2), (5, 1)], self.db.execute(
+            "SELECT issue_id,count(*) FROM python_issue_updates GROUP BY issue_id ORDER BY issue_id").fetchall())
+        self.assertFalse(self.db.execute("SELECT 1 FROM issues WHERE lock_version<>0").fetchone())
+
+    async def test_relation_callbacks_roll_back_schedule_and_both_queues(self):
+        oauth, key = self._relation_notifications()
+        path = "/issues/1/relations.json"
+        data = {"relation": {"issue_to_id": [2, 5], "relation_type": "precedes"}}
+        self.db.executescript("""
+            UPDATE issues SET start_date='2026-12-21' WHERE id=2;
+            DROP TABLE python_webhook_deliveries;
+        """)
+        async with self._account_client(relation_write_mode="oauth+api-key") as client:
+            self.assertEqual(503, (await client.post(path, headers=oauth, json=data)).status_code)
+            self.assertEqual((None, 0), self.db.execute("SELECT due_date,lock_version FROM issues WHERE id=5").fetchone())
+            for table in ("issue_relations", "journals WHERE id>4", "journal_details WHERE journal_id>4",
+                          "watchers WHERE watchable_type='Issue'", "python_issue_updates"):
+                self.assertIsNone(self.db.execute(f"SELECT 1 FROM {table}").fetchone(), table)
+            webhooks.initialize(self.path)
+            response = await client.post(path, headers=key, json=data)
+            self.assertEqual(201, response.status_code)
+            rid = response.json()["relation"]["id"]
+            self.db.executescript("DROP TABLE python_issue_updates;")
+            self.assertEqual(503, (await client.delete(f"/relations/{rid}.json", headers=oauth)).status_code)
+            self.assertEqual((2,), self.db.execute("SELECT count(*) FROM issue_relations").fetchone())
+            self.assertIsNone(self.db.execute(
+                "SELECT 1 FROM journal_details WHERE journal_id>4 AND property='relation' AND old_value IS NOT NULL"
+            ).fetchone())
 
     async def test_relation_schedule_and_history_rollback_on_callback_or_sql_failure(self):
         _, key = self._relation_credentials()

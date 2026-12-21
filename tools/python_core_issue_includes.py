@@ -244,7 +244,7 @@ def visible_journal(db, access, issue, jid, *, mail=False):
         return None
     if row["private_notes"] and not access.permits(pid, "view_private_notes") and (mail or access.uid != row["user_id"]):
         return None
-    details = _journal_details(db, access, access.roles[pid], [row])[jid]
+    details = _journal_details(db, access.journal_access(db, pid, jid), access.roles[pid], [row])[jid]
     if mail and not details and not (row["notes"] or "").strip():
         return None
     user = access.resolve_names(db, {}, b"")({row["user_id"]})[row["user_id"]]

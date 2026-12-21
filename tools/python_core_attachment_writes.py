@@ -218,7 +218,7 @@ def change_attachment(path, route, method, credential, query, headers, body, lan
                 # Direct removal saves the journal without saving or touching the issue.
                 iid = row["container_id"]
                 pid, assigned = db.execute("SELECT project_id,assigned_to_id FROM issues WHERE id=?", (iid,)).fetchone()
-                stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
+                stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
                 jid = journal_update(db, caller, stamp, iid, assigned, [("attachment", str(aid), row["filename"], None)])
                 if settings.get("webhooks_enabled") == "1":
                     enqueue_issue(db, {"id": pid}, iid, journal=jid, event="issue.updated")
