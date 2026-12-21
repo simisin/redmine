@@ -6,11 +6,13 @@ from collections import defaultdict
 from html import unescape
 from urllib.parse import quote
 
-from python_catalog import MAX_ROWS
+from python_catalog import MAX_BODY, MAX_ROWS
 from python_core_projects import ProjectNotFound, ProjectUnavailable, project_row
 from python_core_resources import project_wiki, resource_permissions
-from python_core_wiki import WIKI_TITLE
-from python_core_wiki_names import PAGE_LIST, SEGMENT_SAFE, WIKI_LINK, _titleize, child_options, link_name, title_key
+from python_core_wiki import MAX_TEXT, WIKI_TITLE, bounded_text
+from python_core_wiki_names import (
+    MAX_INCLUDE_DEPTH, SEGMENT_SAFE, WIKI_LINK, WIKI_MACRO, _titleize, child_options, include_target, link_name, title_key,
+)
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
@@ -25,19 +27,24 @@ def wiki_base(project):
     return "/projects/" + (str(project["id"]) if key.isdigit() else key) + "/wiki/"
 
 
-def _references(pages):
+def _references(pages, depths):
     refs = set()
-    depths = {}
+    includes = set()
     for current, text in pages:
-        for call in PAGE_LIST.finditer(text):
-            if call["escaped"] or call["block"] or call["name"].lower() != "child_pages":
+        for call in WIKI_MACRO.finditer(text):
+            if call["escaped"] or call["block"]:
                 continue
-            target, _, depth = child_options(call, current)
-            if target:
+            if call["name"].lower() == "include":
+                target = include_target(call)
+                includes.add(target)
                 refs.add(target)
-                depths[target] = max(depths.get(target, 0), min(depth or MAX_ROWS, MAX_ROWS))
-                if len(refs) > MAX_ROWS:
-                    raise ValueError("Too many Wiki link destinations")
+            elif call["name"].lower() == "child_pages":
+                target, _, depth = child_options(call, current)
+                if target:
+                    refs.add(target)
+                    depths[target] = max(depths.get(target, 0), min(depth or MAX_ROWS, MAX_ROWS))
+            if len(refs) > MAX_ROWS:
+                raise ValueError("Too many Wiki link destinations")
         for match in WIKI_LINK.finditer(text):
             if match[1]:
                 continue
@@ -49,7 +56,7 @@ def _references(pages):
                 refs.add((project, page))
                 if len(refs) > MAX_ROWS:
                     raise ValueError("Too many Wiki link destinations")
-    return refs, depths
+    return refs, includes
 
 
 def _project_id(db, name):
@@ -118,15 +125,9 @@ def _descendants(db, wid, root, depth):
     return tree
 
 
-def resolve_links(db, caller, project, wiki, sources):
-    """Return approved paths and titles, never target content or credentials."""
-    refs, depths = _references(sources)
-    if not refs:
-        return {}
+def _destinations(db, caller, project, wiki):
+    """Share project permissions and Wiki metadata across all levels of an inclusion."""
     source = _id(wiki["id"])
-    names = {name for name, _ in refs if name}
-    if len(names) > MAX_PROJECTS:
-        raise ValueError("Too many linked projects")
     projects = {project["id"]: source}
     bases = {source: wiki_base(project)}
     starts = {source: wiki["start_page"]}
@@ -149,6 +150,11 @@ def resolve_links(db, caller, project, wiki, sources):
                 projects[pid] = None
         return projects[pid]
 
+    return destination, bases, starts
+
+
+def _resolve_batch(db, caller, refs, source, destination, bases, starts):
+    names = {name for name, _ in refs if name}
     wikis = {name: destination(_project_id(db, name)) for name in names}
     wikis[""] = source
     targets = {}
@@ -184,7 +190,6 @@ def resolve_links(db, caller, project, wiki, sources):
                 next_page[key] = (wid, name)
     redirected = _lookup(db, moved)
     result = {}
-    remaining = MAX_CHILD_ROWS
     for (name, page), (wid, key, path) in targets.items():
         row = pages.get((wid, key))
         local = wid == source
@@ -198,6 +203,59 @@ def resolve_links(db, caller, project, wiki, sources):
         item = {"path": path, "missing": row is None, "local": local}
         if local and row:
             item["title"] = row["title"]
+        result[name, page] = item, wid, row
+    return result
+
+
+def _read_includes(db, requested, remaining):
+    marks = ",".join("?" for _ in requested)
+    pages = {}
+    for row in db.execute(f"SELECT page_id, text FROM wiki_contents WHERE page_id IN ({marks})", tuple(requested)):
+        pid = row["page_id"]
+        text = bounded_text(row["text"], min(MAX_TEXT, remaining))
+        if pid in pages or text is None:
+            raise ValueError("Invalid included Wiki content")
+        remaining -= len(text.encode())
+        pages[pid] = dict(text=text, current=requested[pid])
+    return pages, remaining
+
+
+def resolve_links(db, caller, project, wiki, sources):
+    """Read only authorized destinations, once per target and once per included page ID."""
+    source = _id(wiki["id"])
+    destination, bases, starts = _destinations(db, caller, project, wiki)
+    pending = [(("", title) if title else None, text) for title, text in sources]
+    remaining = MAX_BODY - sum(len(text.encode()) for _, text in pending)
+    seen, loaded = set(), set()
+    resolved, depths, includes = {}, {}, {}
+    for level in range(MAX_INCLUDE_DEPTH + 1):
+        refs, calls = _references(pending, depths)
+        new = refs - seen
+        seen.update(new)
+        if len(seen) > MAX_ROWS or len({name for name, _ in seen if name}) > MAX_PROJECTS:
+            raise ValueError("Too many Wiki destinations")
+        if new:
+            resolved.update(_resolve_batch(db, caller, new, source, destination, bases, starts))
+        requested = {}
+        for target in sorted(calls):
+            if target in resolved:
+                item, _, row = resolved[target]
+                if row:
+                    pid = _id(row["id"])
+                    item["include"] = pid
+                    if pid not in loaded:
+                        requested[pid] = target
+        # The renderer distinguishes real calls from examples in code at the depth limit.
+        if not requested or level == MAX_INCLUDE_DEPTH:
+            break
+        batch, remaining = _read_includes(db, requested, remaining)
+        loaded.update(requested)
+        includes.update(batch)
+        pending = [(page["current"], page["text"]) for page in batch.values()]
+
+    result = {}
+    remaining = MAX_CHILD_ROWS
+    for (name, page), (item, wid, row) in resolved.items():
         if row and (name, page) in depths:
             tree = _descendants(db, wid, row, depths[name, page])
             if tree:
@@ -206,4 +264,4 @@ def resolve_links(db, caller, project, wiki, sources):
                     raise ValueError("Excessive Wiki child hierarchies")
                 item["children"] = dict(tree, base=bases[wid])
         result.setdefault(name, {})[page] = item
-    return result
+    return result, includes

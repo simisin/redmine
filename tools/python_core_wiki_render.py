@@ -20,7 +20,9 @@ if __name__ == "__main__":
     # Isolated mode excludes the script directory. Import only from this installed tool directory.
     sys.path.append(str(Path(__file__).resolve().parent))
 
-from python_core_wiki_names import PAGE_LIST, SEGMENT_SAFE, WIKI_LINK, child_options, link_name, title_key
+from python_core_wiki_names import (
+    MAX_INCLUDE_DEPTH, SEGMENT_SAFE, WIKI_LINK, WIKI_MACRO, child_options, include_target, link_name, title_key,
+)
 
 MAX_OUTPUT = 8 * 1024 * 1024
 STYLE = """
@@ -243,13 +245,32 @@ class HeadingTargets:
         return re.sub(rb'data-wiki-section="([0-9]+)"', href, output)
 
 
+class Inclusions:
+    """Share expansion limits across the entire document, including repeated sibling calls."""
+
+    def __init__(self, pages):
+        self.pages = {int(pid): page for pid, page in (pages or {}).items()}
+        self.calls = 256
+        self.source = 1024 * 1024
+        self.output = MAX_OUTPUT
+
+    def consume(self, text):
+        self.calls -= 1
+        self.source -= len(text.encode())
+        if self.calls < 0 or self.source < 0:
+            raise ValueError("Excessive Wiki inclusions")
+
+
 class WikiMarkup(HTMLParser):
     """Keep document structure and text, without formatter-supplied styles or embedded resources."""
 
     def __init__(self, page, links, *, targets=None, origin=None, parent=None, images=None, local_files=False,
-                 recent=None):
+                 recent=None, inclusions=None, stack=()):
         super().__init__()
         self.page, self.links = page, links
+        self.inclusions = inclusions or Inclusions(None)
+        self.stack = stack
+        self.nested_bytes = 0
         self.targets = targets or HeadingTargets()
         self.origin, self.parent = origin, parent
         self.local_files = local_files
@@ -266,16 +287,20 @@ class WikiMarkup(HTMLParser):
 
     def feed_source(self, text, formatting, *, draft=False):
         # Protect macro arguments from emphasis, links and typographic substitutions.
-        self.current = None if draft else self.page
-        if PAGE_LIST.search(text):
-            prefix = "rmlist" + secrets.token_hex(12)
+        self.formatting = formatting
+        if self.stack:
+            self.current = tuple(self.inclusions.pages[self.stack[-1]]["current"])
+        else:
+            self.current = None if draft else ("", self.page)
+        if WIKI_MACRO.search(text):
+            prefix = "rmmacro" + secrets.token_hex(12)
             self.tokens = re.compile(r"(<p>)?" + prefix + r"([0-9]+)z(?(1)</p>)")
 
             def reserve(match):
                 self.calls.append(match)
                 return f"{prefix}{len(self.calls) - 1}z"
 
-            text = PAGE_LIST.sub(reserve, text)
+            text = WIKI_MACRO.sub(reserve, text)
         self.feed(_format(text, formatting))
 
     def _literal(self, text):
@@ -283,7 +308,30 @@ class WikiMarkup(HTMLParser):
             return self.tokens.sub(lambda match: self.calls[int(match[2])][0], text)
         return text
 
-    def _page_list(self, match):
+    def _include(self, call, error):
+        project, title = include_target(call)
+        pid = self.links.get(project, {}).get(title, {}).get("include")
+        if pid in self.stack:
+            return error("Circular inclusion detected")
+        if pid is not None and len(self.stack) >= MAX_INCLUDE_DEPTH:
+            raise ValueError("Excessive Wiki inclusion depth")
+        page = self.inclusions.pages.get(pid)
+        if page is None:
+            return error("Page not found")
+        self.inclusions.consume(page["text"])
+        child = WikiMarkup(self.page, self.links, targets=self.targets, origin=self.origin, parent=self.parent,
+                           local_files=self.local_files, images=page.get("images"), recent=self.recent,
+                           inclusions=self.inclusions, stack=(*self.stack, pid))
+        child.feed_source(page["text"], self.formatting)
+        fragment = child._fragment()
+        size = len(fragment.encode())
+        self.nested_bytes += size
+        self.inclusions.output -= size - child.nested_bytes
+        if self.inclusions.output < 0:
+            raise ValueError("Excessive Wiki inclusion output")
+        return fragment
+
+    def _macro(self, match):
         call = self.calls[int(match[2])]
         if call["escaped"]:
             literal = escape(call[0][1:])
@@ -297,6 +345,8 @@ class WikiMarkup(HTMLParser):
 
         if call["block"]:
             return error("This macro does not accept a block of text")
+        if name == "include":
+            return self._include(call, error)
         if name == "recent_pages":
             raw = call["args"] or ""
             return self._cached_list((name, raw), self._recent_list, self.recent.get(raw))
@@ -458,9 +508,17 @@ class WikiMarkup(HTMLParser):
         css = "wiki-page new" if missing else "wiki-page"
         return f'<a class="{css}" {destination}>{match[3] or escape(label)}</a>'
 
-    def result(self):
+    def _fragment(self, base=None, page=None):
         self.close()
         self._flush()
+        markup = "".join(self.parts)
+        # Edit numbers refer only to the host source. Heading IDs and the TOC cover the expanded page.
+        if page and page.get("sections"):
+            markup = _section_links(markup, base, page)
+        return self.tokens.sub(self._macro, markup) if self.tokens else markup
+
+    def result(self, base=None, page=None):
+        markup = self._fragment(base, page)
         headings = []
 
         def heading(match):
@@ -473,9 +531,6 @@ class WikiMarkup(HTMLParser):
             link = f'<a class="wiki-anchor" href="#{target}" aria-label="Link to {item}"></a>'
             return f'<h{level} id="{target}">{match[2]}{link}</h{level}>'
 
-        markup = "".join(self.parts)
-        if self.tokens:
-            markup = self.tokens.sub(self._page_list, markup)
         markup = re.sub(r"<h([1-6])>(.*?)</h\1>", heading, markup, flags=re.S)
         return _replace_toc(markup, headings)
 
@@ -492,16 +547,17 @@ def _format(text, formatting):
     raise ValueError("Unknown Wiki formatter")
 
 
-def preview(title, text, formatting, images, links, parent, recent=None):
+def preview(title, text, formatting, images, links, parent, recent=None, includes=None):
     targets = HeadingTargets(PREVIEW_IDS)
-    parser = WikiMarkup(title, links, targets=targets, parent=parent, images=images, recent=recent)
+    parser = WikiMarkup(title, links, targets=targets, parent=parent, images=images, recent=recent,
+                        inclusions=Inclusions(includes))
     if text.strip():
         parser.feed_source(text, formatting, draft=parent is None)
     return targets.resolve(parser.result().encode()) or b'<p class="empty-preview">Nothing to preview</p>'
 
 
 def _section_links(markup, base, page):
-    headings = list(re.finditer(r'<h([1-6]) id="', markup))
+    headings = list(re.finditer(r'<h([1-6])>', markup))
     if [int(match[1]) for match in headings] != page["sections"]:
         return markup
     url = escape(base + _path(page["title"]) + "/edit?section=")
@@ -528,19 +584,19 @@ def _file_list(attachments):
     return "".join(parts) + "</ul></section>"
 
 
-def _article(page, formatting, base, targets, pdf, inline, links, origin, version, recent):
+def _article(page, formatting, base, targets, pdf, inline, links, origin, version, recent, inclusions):
     multiple = targets.multiple
     title = page["title"]
     parser = WikiMarkup(title, links, targets=targets, origin=None if inline else origin,
                         parent=title if inline and not version else None, local_files=not inline and not pdf,
-                        images=page.get("images"), recent=recent)
+                        images=page.get("images"), recent=recent, inclusions=inclusions)
     parser.feed_source(page["text"], formatting)
     parts = ['<article>']
     if inline and page.get("attachments"):
         targets.used.add("files-heading")
     if page.get("sections"):
         targets.used.update(f"section-{number}" for number in range(2, len(page["sections"]) + 1))
-    markup = parser.result()
+    markup = parser.result(base, page)
     if multiple:
         parts.append(f'<a name="{escape(title)}"></a>')
     first = re.match(r'\s*<h([1-6]) [^>]+>(.*?)</h\1>', markup, flags=re.S)
@@ -548,7 +604,7 @@ def _article(page, formatting, base, targets, pdf, inline, links, origin, versio
     if (multiple or inline or pdf) and heading != title.replace("_", " "):
         tag = "h2" if multiple else "h1"
         parts.append(f'<{tag}>{_pretty(title)}</{tag}>')
-    parts.append(_section_links(markup, base, page) if page.get("sections") else markup)
+    parts.append(markup)
     if inline and page.get("attachments"):
         parts.append(_file_list(page["attachments"]))
     if pdf and page.get("attachments"):
@@ -562,7 +618,7 @@ def _article(page, formatting, base, targets, pdf, inline, links, origin, versio
 
 
 def render(pages, project, base, formatting, pdf, multiple, inline, export, edits, version, links, origin,
-           create=False, recent=None):
+           create=False, recent=None, includes=None):
     title = project if multiple else pages[0]["title"].replace("_", " ")
     output = bytearray(_start(title).encode())
     if multiple:
@@ -579,8 +635,10 @@ def render(pages, project, base, formatting, pdf, multiple, inline, export, edit
     if len({title_key(page["title"]) for page in pages}) != len(pages):
         raise ValueError("Ambiguous Wiki link targets")
     targets = HeadingTargets((page["title"] for page in pages) if multiple else (), multiple)
+    inclusions = Inclusions(includes)
     for page in pages:
-        output.extend(_article(page, formatting, base, targets, pdf, inline, links, origin, version, recent).encode())
+        article = _article(page, formatting, base, targets, pdf, inline, links, origin, version, recent, inclusions)
+        output.extend(article.encode())
         if len(output) > MAX_OUTPUT:
             raise ValueError("Excessive markup")
     output.extend(b"</main></body></html>")

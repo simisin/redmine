@@ -3950,6 +3950,42 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     redirect&.destroy!
   end
 
+  test 'native wiki includes match Rails for nested calls, repeated pages and cycles' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    path = '/projects/ecookbook/wiki/Another_page'
+    contents = WikiContent.where(:page_id => [2, 5, 6]).index_by(&:page_id)
+    previous = contents.transform_values(&:text)
+    contents.fetch(2).update_column(:text, <<~TEXT)
+      {{include(Child 1)}}
+
+      {{include(ecookbook:Child_1)}}
+
+      {{include(Absent)}}
+
+      !{{include(Child 2)}}
+    TEXT
+    contents.fetch(5).update_column(:text, "First fragment\n\n{{include(Child 2)}}")
+    contents.fetch(6).update_column(:text, "Second fragment\n\n{{include(Child 1)}}")
+    log_user('jsmith', 'jsmith')
+    with_settings(:text_formatting => 'none') do
+      get path
+      assert_response :success
+      fragments = lambda do |page|
+        page.text.scan(/First fragment|Second fragment|Circular inclusion detected|Page not found|\{\{include\(Child 2\)\}\}/)
+      end
+      expected = fragments.call(css_select('.wiki.wiki-page').first)
+      assert_equal 8, expected.size
+      assert_equal 2, expected.count('Circular inclusion detected')
+      result = native_responses([path], :auth_headers => headers).first
+      assert_equal 200, result['status']
+      assert_equal expected, fragments.call(Nokogiri::HTML(result['wiki_html']).at_css('article'))
+    end
+  ensure
+    previous&.each {|id, text| contents.fetch(id).update_column(:text, text)}
+    token&.destroy!
+  end
+
   test 'native wiki recent pages match Rails time labels, limits and tied updates' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}

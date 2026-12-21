@@ -16,7 +16,7 @@ from python_core_project_tree import permitted
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, query_parameters
 from python_core_resources import resource_permissions
 from python_core_wiki import WIKI_ROOT, WIKI_TITLE, WikiRedirect, _content, _page, _redirect, _titleize, bounded_text, MAX_TEXT
-from python_core_wiki_attachments import preview_images
+from python_core_wiki_attachments import prepare_images, preview_images
 from python_core_wiki_export import WikiDocument, _render, editable, wiki_format
 from python_core_wiki_links import resolve_links, wiki_base
 from python_core_wiki_recent import resolve_recent
@@ -132,10 +132,13 @@ def _preview(db, caller, access, page, title, body, headers, files, downloads):
         raise InvalidProjectQuery
     excluded = {identifier(value) for value in removed}
     images = preview_images(db, page, staged, excluded) if downloads else {}
-    links = resolve_links(db, caller, access.project, access.wiki, [(title if page else None, text)])
+    links, includes = resolve_links(db, caller, access.project, access.wiki, [(title if page else None, text)])
+    if downloads and includes:
+        prepare_images(db, {}, includes, storage=None)
+    texts = [text, *(page["text"] for page in includes.values())]
     return dict(preview=True, title=title, text=text, formatting=wiki_format(db), images=images,
-                links=links, parent=title if page else None,
-                recent=resolve_recent(db, caller, access.project, [text]))
+                links=links, includes=includes, parent=title if page else None,
+                recent=resolve_recent(db, caller, access.project, texts))
 
 
 def _draft(db, caller, access, page, title, params, grants, uploads):
