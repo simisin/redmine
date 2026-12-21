@@ -10,7 +10,7 @@ module Redmine
   module NewsGlobalIndexXmlOwnerGuard
     SOURCE_SHA256 = Redmine::NewsDetailXmlOwnerGuard::SOURCE_SHA256.merge(
       'app/views/news/index.api.rsb' => '8575f500c07fb9930339f697c04c7eb7164df9dafe564b0d8337faf2d2c63c1f', # gitleaks:allow -- public source SHA-256
-      'lib/redmine/news_detail_xml_owner_guard.rb' => 'c217268c11a8fd089107668234759e4a13676b1f22d813741ab3cf56f24887b7',
+      'lib/redmine/news_detail_xml_owner_guard.rb' => 'f15388bf7d5ab82e17bb48ac2487f72c15a64d0c0b34955a531d11b7a2d64cb5',
       'tools/python_project_news_index_xml_route.py' => 'f5b0bd8c9bc6e3df5c0de8c3abc83fbe48b19e7699649c6b4ca85f5654d8107c',
       'tools/python_news_global_index_xml_route.py' => '1cae527097e771860a7fe9f8c4fbe35c1319d1b11e84b961931786e0995cf811'
     ).freeze

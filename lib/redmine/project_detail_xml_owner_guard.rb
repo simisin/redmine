@@ -8,7 +8,7 @@ require 'redmine/projects_xml_owner_guard'
 module Redmine
   module ProjectDetailXmlOwnerGuard
     SOURCE_SHA256 = {
-      'Gemfile' => '43e3d57338d7f898a2318700cab2a1c3ea1f82c254b4de1f29c5ee439dde3f34', # gitleaks:allow -- public source SHA-256
+      'Gemfile' => '36ce1a2a78f027b8b7aaa546d05cfd7ea1379a13a3c45589c1d4d1bb57308819', # gitleaks:allow -- public source SHA-256
       'app/controllers/application_controller.rb' => 'fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7', # gitleaks:allow -- public source SHA-256
       'app/controllers/projects_controller.rb' => '3ced76a29bf3bf34c6c4727b2bdedfc4d4c638e4e73bd95386caf7503d2a2a5d', # gitleaks:allow -- public source SHA-256
       'app/controllers/trackers_controller.rb' => '5b1ae4554903acb34f9945540622c64da3d5bfef91333ebad98ea91bc87e20b2', # gitleaks:allow -- public source SHA-256
@@ -56,7 +56,7 @@ module Redmine
       'lib/redmine/plugin_loader.rb' => '2985dd12a247836c7f33fe486441cf6716f0cf07c0d8f2c7d993ef2d25699ac2', # gitleaks:allow -- public source SHA-256
       'lib/redmine/preparation.rb' => '3f47ea2cd281012d8351c88537bebb76650e9f7db400b8cd56526edae10a389c', # gitleaks:allow -- public source SHA-256
       'lib/redmine/project_jump_box.rb' => 'e5dc6e7dfe44954d4e6d949bb3055c470bc47a5dc141093bd81cf1445c7ad0f9', # gitleaks:allow -- public source SHA-256
-      'lib/redmine/projects_xml_owner_guard.rb' => 'f2c8a036c905df0fb1c7ac9602ece7b6fd924731b090d90023c6d02b411f52ab', # gitleaks:allow -- public source SHA-256
+      'lib/redmine/projects_xml_owner_guard.rb' => '4b9535dd0755eca69db505b47b0ee008af55c1bd044f26ae26906eee9cc75ec4', # gitleaks:allow -- public source SHA-256
       'lib/redmine/sudo_mode.rb' => '67b387c23c01b5f9b38eb34a797c66334c4a068bd3c595a34bb4ad0da83a2b21', # gitleaks:allow -- public source SHA-256
       'lib/redmine/tracker_xml_owner_guard.rb' => 'ccb22f5f9695369cd8b1ff178d0b94e06dadb56f5081e77954440a43618bf664', # gitleaks:allow -- public source SHA-256
       'lib/redmine/views/api_template_handler.rb' => '845549c27cf86acc68f0b8bdde7282e7a68a1e11fcb6baa77e21b506c213fbbc', # gitleaks:allow -- public source SHA-256
