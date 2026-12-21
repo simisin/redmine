@@ -132,6 +132,33 @@ def _form(pairs, name):
     return unique_fields(fields)
 
 
+def decode_creation(headers, body, params, options):
+    """Extract controller options without exposing them as writable issue attributes."""
+    def extract(pairs):
+        fields = []
+        for key, value in pairs:
+            if key in options:
+                if key in params or type(value) not in (str, int, bool):
+                    raise InvalidProjectQuery
+                params[key] = value
+            else:
+                fields.append((key, value))
+        return fields
+
+    def json_fields(data):
+        if not isinstance(data, dict):
+            raise InvalidProjectQuery
+        fields = dict(extract(data.items()))
+        if "copy_from" in params and not fields:
+            return {}
+        return _json(fields, "issue")
+
+    if not body:
+        return {}
+    return decode_body(headers, body, json_fields=json_fields, xml_fields=lambda root: _xml(root, "issue"),
+                       form_fields=lambda pairs: _form(extract(pairs), "issue"))
+
+
 def decode_record(name: str, headers: list, body: bytes) -> dict:
     if not body:
         return {}
@@ -281,7 +308,7 @@ def _validate(db, pid, field, values, previous):
 
 def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_id: int | None, attrs: dict,
                    roles: list, admin: bool, today: date, errors: list[FieldError], *,
-                   tracker=None, rules=None, moved_from=None) -> dict:
+                   tracker=None, rules=None, moved_from=None, copied=None) -> dict:
     """Apply field visibility before validating submitted data or replacing stored rows."""
     requested = _values(attrs)
     validate = record_id is None or moved_from is not None or "custom_fields" in attrs or "custom_field_values" in attrs
@@ -346,6 +373,8 @@ def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_i
                 values = list(dict.fromkeys(filter(None, map(_string, raw)))) or [""]
             else:
                 values = [_string(raw)]
+        elif copied and fid in copied:
+            values = copied[fid]
         elif record_id is None or (moved_from is not None and fid not in source and not old):
             default = field["default_value"]
             if default and field["field_format"] == "date":

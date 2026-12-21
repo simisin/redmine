@@ -411,15 +411,20 @@ def _items(db, rows, access, settings, resolve):
     return list(items.values())
 
 
-def issue_item(db, iid, access, *, language=b"", requested=(), origin="", thumbnails=""):
+def issue_row(db, iid):
+    row = db.execute(COLUMNS + BASE + LINKS + " WHERE i.id=?", (iid,)).fetchone()
+    if not row:
+        raise ProjectNotFound
+    return row
+
+
+def issue_item(db, iid, access, *, language=b"", requested=(), origin="", thumbnails="", created_row=None):
     """Render an issue inside the caller's transaction after checking access."""
     settings = dict(db.execute("""
         SELECT name,value FROM settings WHERE name IN
         ('issue_done_ratio','default_language','force_default_language_for_anonymous')
     """))
-    row = db.execute(COLUMNS + BASE + LINKS + " WHERE i.id=?", (iid,)).fetchone()
-    if not row:
-        raise ProjectNotFound
+    row = created_row if created_row is not None else issue_row(db, iid)
     resolve = access.resolve_names(db, settings, language)
     items = _items(db, [row], access, settings, resolve)
     if requested:

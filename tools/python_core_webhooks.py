@@ -82,13 +82,13 @@ def enqueue_news(db, project, rid, action, now):
     _enqueue(db, project, event, render)
 
 
-def _issue_payload(db, project, iid, hook, event, journal):
+def _issue_payload(db, project, iid, hook, event, journal, created_row=None):
     access = project_access(db, caller=Caller(hook, None), project_id=project["id"])
     visible, args = access.visible()
     if not db.execute(f"SELECT 1 FROM issues i WHERE i.id=? AND i.project_id=? AND {visible}",
                       (iid, project["id"], *args)).fetchone():
         return None
-    data = issue_item(db, iid, access)
+    data = issue_item(db, iid, access, created_row=created_row)
     stamp = data["created_on"] if event == "issue.created" else data["updated_on"]
     payload = {"issue": data}
     if journal:
@@ -99,8 +99,8 @@ def _issue_payload(db, project, iid, hook, event, journal):
     return json_bytes({"type": event, "timestamp": stamp, "data": payload})
 
 
-def enqueue_issue(db, project, iid, *, event="issue.created", journal=None):
-    _enqueue(db, project, event, lambda hook: _issue_payload(db, project, iid, hook, event, journal))
+def enqueue_issue(db, project, iid, *, event="issue.created", journal=None, created_row=None):
+    _enqueue(db, project, event, lambda hook: _issue_payload(db, project, iid, hook, event, journal, created_row))
 
 
 def _enqueue(db, project, event, render):

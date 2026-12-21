@@ -248,7 +248,29 @@ Run the mail worker against a local test relay until it reports an empty queue. 
 python3 tools/python_core_issue_mail.py deliver-next "$DATABASE" --smtp-port "$SMTP_PORT"
 ```
 
-For `issue.created`, use the [shared webhook policy and delivery command](#news-webhooks). Compare the stored payload with Rails for each subscriber. The worker skips stale snapshots when the visible data or access changes. For parent assignments, follow the [subtask checks](#parent-and-child-issues). Keep copies, additional includes, Ruby-only field validation, full mail template rendering and plugin callbacks on Rails. Complex mention syntax and mail formatting still need broader comparisons. This switch does not change default routing.
+For `issue.created`, use the [shared webhook policy and delivery command](#news-webhooks). Compare the stored payload with Rails for each subscriber. The worker skips stale snapshots when the visible data or access changes. For parent assignments, follow the [subtask checks](#parent-and-child-issues). Keep bulk copies, additional includes, Ruby-only field validation, full mail template rendering and plugin callbacks on Rails. Complex mention syntax and mail formatting still need broader comparisons. This switch does not change default routing.
+
+#### Copying issues
+
+Enable [issue creation](#issue-creation) on a disposable plugin-free SQLite database. Initialize both issue mail queues and, when enabled, the webhook queue. To copy issue 42 into project 7, POST to `/projects/7/issues.json` with the following body.
+
+```json
+{
+  "copy_from": 42,
+  "link_copy": "1",
+  "copy_attachments": "1",
+  "copy_subtasks": "1",
+  "issue": {"subject": "Follow-up"}
+}
+```
+
+Place copy options outside `issue`. Use top-level JSON or form fields, or query parameters with any supported body format. Supply each option once. The caller needs `view_issues` and `copy_issues` on the source and `add_issues` on the destination. A hidden source returns 404. Missing copy permission on a visible source returns 403. The caller becomes the author. Check the new tracker, initial status, category mapping by name, valid assignees, destination version, custom fields and explicit overrides.
+
+- Settings `link_copied_issue` and `copy_attachments_on_issue_copy` accept `yes`, `no` and `ask`. With `ask`, pass the string `"1"` to request the option. Links use `copied_to` from the original and require cross-project relations when projects differ. Each attachment gets a new record with zero downloads and shares the existing file.
+- Use the project route or a top-level project query parameter to inherit active visible watchers. Rails makes that decision before applying `issue.project_id`. The caller needs `add_issue_watchers` on the destination. Explicit `watcher_user_ids` replace the inherited selection. Automatic subscriptions still apply.
+- Omit `copy_subtasks` to copy a single issue. A nonempty string requests descendants, including the string `"0"`. Hidden or invalid branches are skipped. Verify a full destination column rejects the root with 422. Keep copies above 256 descendants, trees above 2,048 nodes or depth above 32 on Rails.
+
+The 201 response and queued creation event use the initial issue fields. Read the new issue again to verify dates, priority, progress and total hours after child rollups. Check relation journals before the parent journals and verify the message order within each independent [creation](#issue-creation) and [update](#issue-updates) queue. The webhook worker rechecks current data and skips stale events, including snapshots changed by rollups. A queue write failure rolls back the entire copy, including attachment records and journals on the originals.
 
 ### Issue updates
 
@@ -645,7 +667,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, extend [issue creation](#issue-creation) to copying issues. Compare source visibility, destination permissions, field selection, attachments, relations and subtask options with Rails. Verify deletion and combined time logging separately. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, implement issue deletion. Compare issue and descendant permissions, time entry handling, attachment cleanup, nested set changes, related journals, notifications and transaction rollback with Rails. Verify combined time logging separately. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

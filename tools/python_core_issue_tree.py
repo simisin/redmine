@@ -136,7 +136,7 @@ class IssueTree:
         self.related_journals = {}
         self.all_access = None
 
-    def select(self, attrs, pid, tracker, status, rules, errors):
+    def select(self, attrs, pid, tracker, status, rules, errors, *, inherited=None):
         policy = self.settings.get("cross_project_subtasks", "tree")
         if self.old and pid != self.issue["project_id"]:
             previous = self.db.execute("SELECT project_id FROM issues WHERE id=?", (self.old,)).fetchone()
@@ -145,11 +145,14 @@ class IssueTree:
             if not _valid_project(self.db, pid, previous[0], policy):
                 # Project assignment clears an invalid parent before manual field permissions apply.
                 self.new = None
-        if ("parent_issue_id" not in attrs or not self.access.permits(pid, "manage_subtasks")
-                or (tracker["fields_bits"] or 0) & (1 << CORE_FIELDS.index("parent_issue_id"))
-                or rules.get("parent_issue_id") == "readonly"):
+        if ("parent_issue_id" in attrs and self.access.permits(pid, "manage_subtasks")
+                and not (tracker["fields_bits"] or 0) & (1 << CORE_FIELDS.index("parent_issue_id"))
+                and rules.get("parent_issue_id") != "readonly"):
+            key = attrs["parent_issue_id"]
+        elif inherited:
+            key = inherited
+        else:
             return self.new
-        key = attrs["parent_issue_id"]
         if key is None or isinstance(key, str) and not key.strip():
             self.new = None
             return None
@@ -312,8 +315,12 @@ class IssueTree:
         if self.settings.get("webhooks_enabled") == "1":
             enqueue_issue(self.db, {"id": pid}, iid, journal=journal, event="issue.updated")
 
-    def notify_rollups(self):
+    def notify_rollups(self, registered=None):
         for ancestor, pid in self.updated.items():
+            if registered is not None:
+                if ancestor in registered:
+                    continue
+                registered.add(ancestor)
             self._hook(ancestor, pid, self.related_journals.get(ancestor))
 
     def journal_parents(self, iid):
