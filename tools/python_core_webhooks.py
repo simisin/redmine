@@ -21,7 +21,7 @@ from python_core_locale import language_settings
 from python_core_time_entries import BASE, COLUMNS, time_items
 from python_core_news import SELECT, news_item
 from python_core_project_tree import permitted
-from python_core_projects import ProjectUnavailable
+from python_core_projects import ProjectUnavailable, add_custom_fields
 from python_core_resources import resource_permissions
 from python_project_route import _sqlite_file
 
@@ -107,7 +107,7 @@ def enqueue_issue(db, project, iid, *, event="issue.created", journal=None, crea
     _enqueue(db, project, event, lambda hook: _issue_payload(db, project, iid, hook, event, journal, created_row))
 
 
-def _time_payload(db, project, tid, hook):
+def _time_payload(db, project, tid, hook, event, deleted_at=None):
     access = project_access(db, caller=Caller(hook, None), project_id=project["id"], time_only=True)
     scope, args = access.time_scope()
     rows = db.execute(COLUMNS + BASE + f" WHERE t.id=? AND t.project_id=? AND {scope}",
@@ -115,11 +115,31 @@ def _time_payload(db, project, tid, hook):
     if not rows:
         return None
     data = time_items(db, rows, access, language_settings(db), b"")[tid]
-    return json_bytes({"type": "time_entry.created", "timestamp": data["created_on"], "data": {"time_entry": data}})
+    if deleted_at:
+        # Rails renders the destroyed model after dependent custom values are gone.
+        for field in data.get("custom_fields", []):
+            field["value"] = [] if field.get("multiple") else None
+    stamp = deleted_at or data["created_on" if event == "time_entry.created" else "updated_on"]
+    return json_bytes({"type": event, "timestamp": stamp, "data": {"time_entry": data}})
 
 
-def enqueue_time_entry(db, project, tid):
-    _enqueue(db, project, "time_entry.created", lambda hook: _time_payload(db, project, tid, hook))
+def enqueue_time_entry(db, project, tid, event="time_entry.created", now=None):
+    stamp = now.astimezone().isoformat(timespec="seconds") if now else None
+    _enqueue(db, project, event, lambda hook: _time_payload(db, project, tid, hook, event, stamp))
+
+
+def _deleted_time_visible(db, project, hook, item):
+    pid, tid = project["id"], item["id"]
+    if item["project"]["id"] != pid or db.execute("SELECT 1 FROM time_entries WHERE id=?", (tid,)).fetchone():
+        return False
+    access = project_access(db, caller=Caller(hook, None), project_id=pid, time_only=True)
+    if pid not in access.show_hours or pid not in access.time_projects and item["user"]["id"] != access.uid:
+        return False
+    # The deleted values no longer exist. Rebuild only the subscriber's visible field list.
+    current = {}
+    add_custom_fields(db, "TimeEntry", {tid: current}, {tid: access.roles[pid]}, admin=access.admin)
+    visible = {field["id"] for field in current.get("custom_fields", [])}
+    return all(field["id"] in visible for field in item.get("custom_fields", []))
 
 
 class DeletionEvents:
@@ -129,8 +149,47 @@ class DeletionEvents:
         self.db = db
         self.removed = set(ids)
         self.stamp = now.astimezone().isoformat(timespec="seconds")
-        self.by_issue = {}
+        self.deliveries = {}
         self.size = self.count = 0
+
+    def _account(self, batch):
+        self.size += sum(len(entry[-1]) for entry in batch)
+        self.count += len(batch)
+        if self.size > 8 * 1024 * 1024 or self.count > MAX_ROWS:
+            raise ValueError("Too many deletion events")
+
+    def capture_time(self):
+        """Collect only visible time deletions, in entry and subscription order."""
+        event = "time_entry.deleted"
+        ids = sorted(self.removed)
+        linked = f"t.issue_id IN ({_marks(ids)})"
+        projects = self.db.execute(f"""
+            SELECT DISTINCT t.project_id FROM time_entries t WHERE {linked} LIMIT ?
+        """, (*ids, MAX_ROWS + 1)).fetchall()
+        if len(projects) > MAX_ROWS:
+            raise ValueError("Too many time projects")
+        targets = {}
+        remaining = MAX_ROWS
+        for pid, in projects:
+            project = {"id": pid}
+            for hook, endpoint in _subscriptions(self.db, project, event):
+                access = project_access(self.db, caller=Caller(hook, None), project_id=pid, time_only=True)
+                scope, args = access.time_scope()
+                entries = self.db.execute(f"""
+                    SELECT t.id,t.issue_id FROM time_entries t
+                    WHERE {linked} AND t.project_id=? AND {scope} LIMIT ?
+                """, (*ids, pid, *args, remaining + 1)).fetchall()
+                remaining -= len(entries)
+                if remaining < 0:
+                    raise ValueError("Too many time deletion callbacks")
+                for tid, iid in entries:
+                    targets.setdefault((tid, iid, pid), []).append((hook, endpoint))
+        for (tid, iid, pid), subscriptions in sorted(targets.items()):
+            project = {"id": pid}
+            batch = _deliveries(self.db, project, event, lambda hook: _time_payload(
+                self.db, project, tid, hook, event, self.stamp), subscriptions)
+            self._account(batch)
+            self.deliveries.setdefault(("time", iid), []).extend(batch)
 
     def capture(self, row):
         event = "issue.deleted"
@@ -150,17 +209,16 @@ class DeletionEvents:
             return json_bytes({"type": event, "timestamp": self.stamp, "data": {"issue": data}})
 
         batch = _deliveries(self.db, {"id": pid}, event, render)
-        self.size += sum(len(entry[-1]) for entry in batch)
-        self.count += len(batch)
-        if self.size > 8 * 1024 * 1024 or self.count > MAX_ROWS:
-            raise ValueError("Too many deletion events")
-        self.by_issue[iid] = batch
+        self._account(batch)
+        self.deliveries[iid] = batch
 
 
-def _deliveries(db, project, event, render):
+def _deliveries(db, project, event, render, subscriptions=None):
     deliveries = []
     total = 0
-    for hook, endpoint in _subscriptions(db, project, event):
+    if subscriptions is None:
+        subscriptions = _subscriptions(db, project, event)
+    for hook, endpoint in subscriptions:
         payload = render(hook)
         if payload is None:
             continue
@@ -220,14 +278,18 @@ def _target(db, row):
     project = db.execute("SELECT id,status,is_public FROM projects WHERE id=? AND status=1",
                          (row["project_id"],)).fetchone()
     if not project or row["event"] not in (
-        "issue.created", "issue.updated", "issue.deleted", "time_entry.created", "news.created", "news.updated", "news.deleted",
+        "issue.created", "issue.updated", "issue.deleted", "news.created", "news.updated", "news.deleted",
+        "time_entry.created", "time_entry.updated", "time_entry.deleted",
     ):
         return None
     for hook, endpoint in _subscriptions(db, project, row["event"], row["webhook_id"]):
         if hook["id"] == row["user_id"] and endpoint == row["endpoint_hash"]:
-            if row["event"] == "time_entry.created":
-                tid = json.loads(row["payload"])["data"]["time_entry"]["id"]
-                if _time_payload(db, project, tid, hook) != row["payload"]:
+            if row["event"].startswith("time_entry."):
+                item = json.loads(row["payload"])["data"]["time_entry"]
+                if row["event"] == "time_entry.deleted":
+                    if not _deleted_time_visible(db, project, hook, item):
+                        return None
+                elif _time_payload(db, project, item["id"], hook, row["event"]) != row["payload"]:
                     return None
             if row["event"].startswith("issue."):
                 data = json.loads(row["payload"])["data"]

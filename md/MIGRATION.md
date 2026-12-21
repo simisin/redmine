@@ -362,6 +362,8 @@ As in Rails, a nonpositive total bypasses the time choices and entries are delet
 
 Verify the surviving tree, parent progress, child removal journals and mail. Check that relations, changeset associations, reactions, watchers, journal details, sprint assignments and Git host issue links disappear only for deleted records. For ordinary attachments enable [attachment writes](#binary-uploads-and-attachment-writes) with the same credentials and verified storage. Shared files remain until the last reference is gone. [Physical cleanup](#physical-cleanup) follows commit.
 
+Time entries destroyed with an issue also emit [time deletion callbacks](#time-entry-webhooks). Nullifying or reassigning retained entries uses bulk SQL and emits no time events. Count visible issue and time deliveries together against the batch limit. Check at most 256 distinct time projects. Each issue registers its deletion before its children and dependent time callbacks after its children.
+
 For `issue.deleted` compare per-subscriber snapshots and event order with Rails. The [worker](#news-webhooks) checks the active subscription, endpoint, current issue and field permissions and absence of the deleted ID before delivery. Protect queue data because it can include deleted content. An unsuccessful database write rolls back tree changes, time handling, attachment jobs and deliveries together.
 
 Keep larger operations on Rails. Limits include 256 issues per deletion, 2,048 nodes in the original tree, 32 levels below its root, 2,048 ordinary attachments, 32,768 dependent records and 256 deletion deliveries totaling at most 8 MiB. Inconsistent trees, unsupported Active Storage or attachment custom values and missing required queues return 503.
@@ -440,7 +442,15 @@ Check the active project's time tracking module, `log_time` and visibility of a 
 
 Compare stored hours separately from API values. Redmine keeps the raw float and rounds to the nearest minute before rendering decimal hours. Check calendar year, month and ISO week separately at year boundaries. Test simultaneous requests against the same daily limit. Python applies stricter checks on moves. It rechecks the daily limit when the date or worker changes even at unchanged hours, and verifies the worker and activity in the destination project.
 
-Keep production writes, plugins, attachment fields, Ruby regular expressions and unsupported time zones on Rails. Enabled webhooks cause separate time entry endpoints to return 503. [Combined edits](#log-time-with-an-issue-update) support creation events.
+Keep production writes, plugins, attachment fields, Ruby regular expressions and unsupported time zones on Rails.
+
+#### Time entry webhooks
+
+Initialize and run the [webhook worker](#news-webhooks) on a disposable database with `webhooks_enabled` set to `1`. Subscribe to `time_entry.created`, `time_entry.updated` and `time_entry.deleted`. Upgrade both writers and workers before testing. Include [combined edits](#log-time-with-an-issue-update) and [issue deletion](#issue-deletion) in the comparison.
+
+Each successful save queues a snapshot for each eligible subscriber in the destination project. Check `use_webhooks`, `view_time_entries`, worker visibility and custom field grants independently for each owner. Compare the response, persisted values and exact Rails jobs with `bundle exec rails test test/integration/api_test/python_core_test.rb -i /time_entry_webhooks/`. Test worker reassignment, moves and edits without attribute changes. An invalid write leaves no delivery. A required queue failure rolls back the write and API key usage together.
+
+The worker skips superseded creation and update snapshots. Deleted time entries retain visible field definitions with empty values. Before delivering deleted data, the worker checks the subscription, project, time visibility for the original worker, disclosed field IDs and absence of the deleted ID. Protect queued content even after removing the source records.
 
 ### Project membership writes
 
@@ -695,7 +705,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, extend [time entry writes](#time-entry-writes) to support enabled webhooks for creation, edits and deletion. Compare visibility for own and all time, custom field access, project and worker changes and event ordering with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, support issue attachment edits and removals with issue mail and webhooks enabled. Compare attachment journals, updated timestamps, locks, recipients, subscriber visibility and deferred physical removal with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

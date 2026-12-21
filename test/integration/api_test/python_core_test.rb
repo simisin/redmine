@@ -30,7 +30,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
 
   def queue_adapter_for_test
     prefixes = %w[test_project_writes_ test_project_deletion_ test_file_writes_ test_content_notices_ test_content_webhooks_
-                  test_issue_creation_ test_issue_updates_ test_issue_deletion_]
+                  test_issue_creation_ test_issue_updates_ test_issue_deletion_ test_time_entry_webhooks_]
     ActiveJob::QueueAdapters::TestAdapter.new if name.start_with?(*prefixes)
   end
 
@@ -49,6 +49,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     'SELECT j.journalized_id,j.user_id,d.old_value,d.value FROM journal_details d ' \
     "JOIN journals j ON j.id=d.journal_id WHERE d.prop_key='fixed_version_id' ORDER BY d.id"
   ].freeze
+
+  TIME_STATE = ['SELECT id,datetime(created_on),datetime(updated_on) FROM time_entries ORDER BY id'].freeze
 
   ISSUE_STATE = [
     'SELECT id,project_id,author_id,tracker_id,status_id,priority_id,subject,description,assigned_to_id,category_id,' \
@@ -159,11 +161,11 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user = User.generate!(:language => 'en', :admin => true)
     user.pref.update!(:no_self_notified => '1')
     reader = User.generate!(:language => 'en', :mail_notification => 'all')
-    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
-    role = Role.generate!(:permissions => [:view_issues, :use_webhooks])
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues, :view_time_entries, :use_webhooks], :time_entries_visibility => 'all')
     User.add_to_project(reader, project, role)
     token = Token.create!(:user => user, :action => 'api')
-    hook = Webhook.new(:user => reader, :events => %w[issue.deleted issue.updated], :active => true,
+    hook = Webhook.new(:user => reader, :events => %w[issue.deleted issue.updated time_entry.deleted], :active => true,
                        :url => 'https://receiver.example/deletions')
     hook.save!(:validate => false)
     hook.projects << project
@@ -173,8 +175,11 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
         attrs = {:project => project, :tracker_id => 1, :author => user, :status_id => 1}
         parent = Issue.generate!(attrs.merge(:subject => 'Remaining'))
         branch = Issue.generate!(attrs.merge(:parent_issue_id => parent.id, :subject => 'Branch'))
-        Issue.generate!(attrs.merge(:parent_issue_id => branch.id, :subject => 'Leaf', :estimated_hours => 2,
-                                    :start_date => '2026-12-05', :done_ratio => 80))
+        leaf = Issue.generate!(attrs.merge(:parent_issue_id => branch.id, :subject => 'Leaf', :estimated_hours => 2,
+                                           :start_date => '2026-12-05', :done_ratio => 80))
+        [leaf, branch, branch].each do |issue|
+          TimeEntry.generate!(:issue => issue, :user => user, :project => project, :hours => 1, :activity_id => 9)
+        end
         Issue.generate!(attrs.merge(:parent_issue_id => branch.id, :subject => 'Second', :estimated_hours => 1,
                                     :start_date => '2026-12-06', :done_ratio => 20))
         Issue.where(:project => project).update_all(:updated_on => 1.hour.ago)
@@ -185,6 +190,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           jobs = enqueued_jobs.select {|job| job[:job] == WebhookJob}
           assert_equal jobs.pluck(:args), result.fetch('hooks'), path
           assert_equal 3, jobs.count {|job| JSON.parse(job[:args].last)['type'] == 'issue.deleted'}
+          assert_equal 3, jobs.count {|job| JSON.parse(job[:args].last)['type'] == 'time_entry.deleted'}
           perform_enqueued_jobs(:only => Mailer::DeliveryJob)
           messages = ActionMailer::Base.deliveries.drop(before)
           assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('issue_mail')
@@ -1838,6 +1844,71 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
     role&.destroy!
     manager&.destroy!
+  end
+
+  test 'time entry webhooks follow the worker and destination and match Rails job arguments' do
+    https!
+    author = User.generate!(:language => 'en', :admin => true)
+    worker = User.generate!(:language => 'en')
+    token = Token.create!(:user => author, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    other = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_time_entries, :log_time, :use_webhooks], :time_entries_visibility => 'own')
+    User.add_to_project(worker, project, role)
+    User.add_to_project(worker, other, role)
+    field = TimeEntryCustomField.generate!(:visible => false, :role_ids => [role.id])
+    hidden = TimeEntryCustomField.generate!(:visible => false, :role_ids => [Role.find_by_name('Manager').id])
+    hooks = []
+    [author, worker].each do |user|
+      hook = Webhook.new(:user => user, :events => %w[time_entry.created time_entry.updated time_entry.deleted],
+                         :active => true, :url => "https://receiver.example/time/#{user.id}")
+      hook.save!(:validate => false)
+      hooks << hook
+      hook.projects << project
+      hook.projects << other if user == worker
+    end
+    Rails.logger.silence do
+      with_settings(:webhooks_enabled => '1') do
+        issue = Issue.generate!(:project => project, :tracker_id => 1)
+        values = [{:id => field.id, :value => 'Billable'}, {:id => hidden.id, :value => 'Restricted'}]
+        attrs = {:hours => '25m', :comments => 'Review & test', :activity_id => 9, :user_id => worker.id,
+                 :custom_fields => values}
+        clear_enqueued_jobs
+        create = [[:post, "/issues/#{issue.id}/time_entries.json", attrs, 201]]
+        assert_time_write_parity(create, headers)
+        assert_equal 2, enqueued_jobs.count {|job| job[:job] == WebhookJob}
+        clear_enqueued_jobs
+        entry = TimeEntry.find(@created_time_ids.first)
+        entry.update_columns(:updated_on => 1.hour.ago)
+        path = "/time_entries/#{entry.id}"
+        edits = [
+          [:patch, "#{path}.json", {:hours => -1}, 422],
+          [:put, "#{path}.xml", {:comments => attrs[:comments]}, 204],
+          [:patch, "#{path}.json", {:custom_field_values => {field.id.to_s => 'Updated'}}, 204],
+          [:patch, "#{path}.json", {:user_id => author.id}, 204],
+          [:put, "#{path}.xml", {:user_id => worker.id, :hours => '1:15'}, 204],
+          [:patch, "#{path}.json", {:project_id => other.id, :issue_id => ''}, 204],
+          [:delete, "#{path}.json", nil, 204],
+          [:delete, "#{path}.json", nil, 404]
+        ]
+        assert_time_write_parity(edits, headers)
+        jobs = enqueued_jobs.select {|job| job[:job] == WebhookJob}
+        assert_equal hooks.last.id, jobs.last[:args].first
+        assert_equal 'time_entry.deleted', JSON.parse(jobs.last[:args].last)['type']
+      end
+    end
+  ensure
+    https!(false)
+    hooks&.each(&:destroy!)
+    token&.destroy!
+    project&.reload&.destroy!
+    other&.reload&.destroy!
+    hidden&.destroy!
+    field&.destroy!
+    role&.destroy!
+    worker&.destroy!
+    author&.destroy!
   end
 
   test 'time entry writes match Rails validation, defaults, hours and custom values' do
@@ -4493,6 +4564,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       payload = (payload || {}).merge(:time_entry => time) if time
       [method.upcase, payload]
     end
+    state = TIME_STATE if key == :time_entry
     state = ISSUE_STATE if key == :issue
     state = PROJECT_STATE if key == :project
     state = CONTENT_STATE if [:news, :document].include?(key)
@@ -4788,6 +4860,13 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       rows = TimeEntry.order(:id).pluck(:id, :project_id, :issue_id, :user_id, :author_id, :activity_id,
                                         :hours, :comments, :spent_on, :tyear, :tmonth, :tweek)
       assert_equal rows.as_json, result['entries'], path
+      TIME_STATE.zip(result.fetch('stored_state')).each do |sql, records|
+        assert_equal ActiveRecord::Base.connection.select_rows(sql), records, path
+      end
+      if Webhook.enabled?
+        jobs = enqueued_jobs.select {|job| job[:job] == WebhookJob}
+        assert_equal jobs.pluck(:args), result.fetch('hooks'), path
+      end
       values = CustomValue.where(:customized_type => 'TimeEntry').order(:customized_id, :custom_field_id, :id)
       assert_equal values.pluck(:customized_id, :custom_field_id, :value), result['values'], path
     end
@@ -5116,7 +5195,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       thumbnails, language.to_s, File.expand_path(Attachment.storage_path),
       Redmine::Configuration['avatar_server_url'], *paths,
       :stdin_data => JSON.generate([auth_headers, writes, Time.current.to_i, stored_state, run_deletion,
-                                    run_deletion || stored_state == PROJECT_STATE, [CONTENT_STATE, ISSUE_STATE].include?(stored_state)])
+                                    run_deletion || stored_state == PROJECT_STATE,
+                                    [CONTENT_STATE, ISSUE_STATE, TIME_STATE].include?(stored_state)])
     )
     assert status.success?, error.lines.last
     JSON.parse(output)
