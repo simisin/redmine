@@ -9,7 +9,7 @@ module Redmine
   module ProjectsXmlOwnerGuard
     CONTROLLER_SHA256 = '3ced76a29bf3bf34c6c4727b2bdedfc4d4c638e4e73bd95386caf7503d2a2a5d'
     SOURCE_SHA256 = {
-      'Gemfile' => '43e3d57338d7f898a2318700cab2a1c3ea1f82c254b4de1f29c5ee439dde3f34', # gitleaks:allow -- public source SHA-256
+      'Gemfile' => '36ce1a2a78f027b8b7aaa546d05cfd7ea1379a13a3c45589c1d4d1bb57308819', # gitleaks:allow -- public source SHA-256
       'app/controllers/application_controller.rb' => 'fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7', # gitleaks:allow -- public source SHA-256
       'app/controllers/trackers_controller.rb' => '5b1ae4554903acb34f9945540622c64da3d5bfef91333ebad98ea91bc87e20b2', # gitleaks:allow -- public source SHA-256
       'app/helpers/application_helper.rb' => '46d0656476f8373d51f0fb5162a18790e7ae21fd8d9ce5b16fa14574e6a24947', # gitleaks:allow -- public source SHA-256
