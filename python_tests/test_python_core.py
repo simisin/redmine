@@ -4921,6 +4921,142 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         wiki_mail.initialize(self.path)
         return credentials
 
+    async def test_wiki_actions_rename_permissions_placement_and_aliases(self):
+        oauth, key, _ = self._wiki_move_credentials()
+        path = "/projects/1/wiki/abc/rename"
+        attrs = {"wiki_page": {"title": "New guide", "wiki_id": 2}}
+        async with self._account_client(wiki_write_mode="oauth+api-key") as client:
+            self.assertEqual(404, (await client.post(path, headers=key, json=attrs)).status_code)
+        async with self._account_client(wiki_action_mode="oauth+api-key") as client:
+            self.assertEqual(401, (await client.post(path, json=attrs)).status_code)
+            self.assertEqual(405, (await client.delete(path, headers=key)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='edit_wiki_pages';")
+            self.assertEqual(403, (await client.post(path, headers=oauth, json=attrs)).status_code)
+            self.db.executescript("""
+                UPDATE oauth_access_tokens SET scopes='manage_wiki';
+                UPDATE wikis SET start_page='Other' WHERE id=1;
+            """)
+            # A Wiki manager can designate a start page without being allowed to move it.
+            form = {"wiki_page[title]": "Other name", "wiki_page[wiki_id]": "2", "wiki_page[is_start_page]": "1"}
+            result = await client.post(path, headers=oauth, data=form)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("https://redmine.example/projects/cookbook/wiki/abc", result.headers["location"])
+            self.assertEqual(("abc",), self.db.execute("SELECT start_page FROM wikis WHERE id=1").fetchone())
+            self.db.executescript("""
+                UPDATE oauth_access_tokens SET scopes='rename_wiki_pages';
+                UPDATE wiki_pages SET protected=1 WHERE id=2;
+            """)
+            self.assertEqual(403, (await client.post(path, headers=oauth, json=attrs)).status_code)
+            self.db.executescript("UPDATE wiki_pages SET protected=0 WHERE id=2;")
+            result = await client.post(path, headers=oauth, data=form)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("https://redmine.example/projects/private/wiki/Other_name", result.headers["location"])
+            self.assertEqual(("Hidden",), self.db.execute("SELECT start_page FROM wikis WHERE id=2").fetchone())
+            result = await client.post(path, headers=key, json=attrs)
+            self.assertEqual(302, result.status_code)
+            self.assertTrue(result.headers["location"].endswith("/wiki/Other_name/rename"))
+            self.assertEqual((2, "Other_name", None), self.db.execute(
+                "SELECT wiki_id,title,parent_id FROM wiki_pages WHERE id=2").fetchone())
+            self.assertEqual([(1,), (2,)], self.db.execute(
+                "SELECT project_id FROM python_webhook_deliveries ORDER BY id").fetchall())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_wiki_notifications").fetchone())
+
+    async def test_wiki_actions_rename_conflicts_and_failed_callbacks_are_atomic(self):
+        _, key, _ = self._wiki_move_credentials()
+        path = "/projects/1/wiki/abc/rename"
+        async with self._account_client(wiki_action_mode="oauth+api-key") as client:
+            for attrs, status in (({"title": ""}, 422), ({"wiki_id": 2, "title": "Hidden"}, 422),
+                                  ({"parent_id": 2}, 422), ({"parent_title": "Unknown"}, 422),
+                                  ({"text": "No edit"}, 400), ({"uploads": []}, 400), ({}, 400)):
+                response = await client.post(path, headers=key, json={"wiki_page": attrs})
+                self.assertEqual(status, response.status_code, attrs)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_webhook_deliveries").fetchone())
+            self.db.executescript("DROP TABLE python_webhook_deliveries;")
+            xml = b"<wiki_page><title>Manual</title><wiki_id>2</wiki_id><is_start_page>1</is_start_page></wiki_page>"
+            headers = {**key, "Content-Type": "application/xml"}
+            self.assertEqual(503, (await client.post(path, headers=headers, content=xml)).status_code)
+            self.assertEqual((1, "abc", 1), self.db.execute(
+                "SELECT wiki_id,title,parent_id FROM wiki_pages WHERE id=2").fetchone())
+            self.assertEqual(("abc",), self.db.execute("SELECT redirects_to FROM wiki_redirects WHERE title='Old'").fetchone())
+            self.assertEqual(("Hidden",), self.db.execute("SELECT start_page FROM wikis WHERE id=2").fetchone())
+            webhooks.initialize(self.path)
+            self.db.executescript("UPDATE member_roles SET role_id=8 WHERE member_id=5;")
+            # As on Rails, an unauthorized Wiki target is ignored and other permitted fields still apply.
+            result = await client.post(path, headers=headers, content=xml)
+            self.assertEqual(302, result.status_code)
+            self.assertTrue(result.headers["location"].endswith("/cookbook/wiki/Manual"))
+            self.assertEqual(("Current", 3, "New"), self.db.execute(
+                "SELECT text,version,comments FROM wiki_contents WHERE page_id=2").fetchone())
+
+    async def test_wiki_actions_staged_files_are_bound_once_and_never_edit_content(self):
+        oauth, key, root = self._wiki_credentials()
+        path = "/projects/1/wiki/abc/add_attachment"
+        async with self._account_client(wiki_action_mode="oauth+api-key", attachment_write_mode="oauth+api-key",
+                                        files=root) as client:
+            foreign = await self._binary(client, key, b"Other user")
+            with self.db:
+                self.db.execute("UPDATE attachments SET author_id=23 WHERE id=?", (foreign["id"],))
+            ignored = await client.post(path, headers=key, json={"attachments": [{"token": foreign["token"]}]})
+            self.assertEqual(302, ignored.status_code)
+            self.assertEqual((None,), self.db.execute(
+                "SELECT container_id FROM attachments WHERE id=?", (foreign["id"],)).fetchone())
+            first = await self._binary(client, key, b"Report")
+            second = await self._binary(client, key, b"Notes")
+            invalid = {"attachments": [{"token": first["token"]}, {"token": second["token"], "invalid": 1}]}
+            self.assertEqual(400, (await client.post(path, headers=key, json=invalid)).status_code)
+            form = {"attachments[p0][token]": first["token"], "attachments[p0][description]": "  Report  ",
+                    "attachments[p0][filename]": "manual.txt", "attachments[2][token]": "99999.abc",
+                    "attachments[3][token]": "", "attachments[dummy][file]": ""}
+            self.db.executescript("UPDATE wiki_pages SET protected=1 WHERE id=2;")
+            self.assertEqual(403, (await client.post(path, headers=oauth, data=form)).status_code)
+            self.db.executescript("UPDATE wiki_pages SET protected=0 WHERE id=2;")
+            async with self._account_client(wiki_action_mode="oauth+api-key") as no_storage:
+                self.assertEqual(503, (await no_storage.post(path, headers=key, data=form)).status_code)
+            result = await client.post(path, headers=oauth, data=form)
+            self.assertEqual(302, result.status_code)
+            self.assertTrue(result.headers["location"].endswith("/wiki/abc"))
+            self.assertEqual(("WikiPage", 2, "manual.txt", "Report"), self.db.execute(
+                "SELECT container_type,container_id,filename,description FROM attachments WHERE id=?",
+                (first["id"],)).fetchone())
+            self.db.executescript("UPDATE wiki_pages SET title='Alternate' WHERE id=1;")
+            other = "/projects/1/wiki/Alternate/add_attachment"
+            batch = {"attachments": [{"token": second["token"]}]}
+            results = await asyncio.gather(*(client.post(url, headers=key, json=batch) for url in (path, other)))
+            self.assertEqual([302, 302], [result.status_code for result in results])
+            owner = self.db.execute("SELECT container_id FROM attachments WHERE id=?", (second["id"],)).fetchone()[0]
+            self.assertIn(owner, (1, 2))
+            retry = await client.post(other if owner == 2 else path, headers=key, json=batch)
+            self.assertEqual(302, retry.status_code)
+            self.assertEqual((owner,), self.db.execute(
+                "SELECT container_id FROM attachments WHERE id=?", (second["id"],)).fetchone())
+            self.assertEqual(("Current", 3), self.db.execute("SELECT text,version FROM wiki_contents WHERE page_id=2").fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_webhook_deliveries").fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_wiki_notifications").fetchone())
+
+    async def test_wiki_actions_rename_requires_page_visibility_to_remove_attachments(self):
+        oauth, _, _ = self._wiki_credentials()
+        self.db.executescript("UPDATE oauth_access_tokens SET scopes='rename_wiki_pages delete_wiki_pages_attachments';")
+        async with self._account_client(wiki_action_mode="oauth") as client:
+            attrs = {"wiki_page": {"title": "Renamed", "deleted_attachment_ids": [3]}}
+            result = await client.post("/projects/1/wiki/abc/rename", headers=oauth, json=attrs)
+            self.assertEqual(302, result.status_code)
+            self.assertTrue(result.headers["location"].endswith("/wiki/Renamed"))
+            self.assertEqual((2,), self.db.execute("SELECT container_id FROM attachments WHERE id=3").fetchone())
+
+    async def test_wiki_actions_protected_move_requires_target_rights_to_remove_attachments(self):
+        _, key, _ = self._wiki_move_credentials()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :protect_wiki_pages\n' WHERE id=8;
+            UPDATE wiki_pages SET protected=1 WHERE id=2;
+        """)
+        async with self._account_client(wiki_action_mode="oauth+api-key") as client:
+            data = {"wiki_page": {"wiki_id": 2, "deleted_attachment_ids": [3]}}
+            result = await client.post("/projects/1/wiki/abc/rename", headers=key, json=data)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual((2, 1), self.db.execute("SELECT wiki_id,protected FROM wiki_pages WHERE id=2").fetchone())
+            self.assertEqual(("WikiPage", 2), self.db.execute(
+                "SELECT container_type,container_id FROM attachments WHERE id=3").fetchone())
+
     async def test_wiki_actions_modes_permissions_and_redirects(self):
         oauth, key, _ = self._wiki_credentials()
         page = "/projects/1/wiki/abc"

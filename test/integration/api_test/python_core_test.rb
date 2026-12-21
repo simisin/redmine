@@ -2442,23 +2442,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     Rails.logger.silence do
       with_settings(:webhooks_enabled => '1', :notified_events => %w[wiki_content_updated]) do
         log_user(user.login, password)
-        clear_enqueued_jobs
-        headers = {'X-Redmine-API-Key' => token.value}
-        writes = steps.map {|verb, _, params, _| [verb.upcase, params]}
-        results = native_responses(steps.map(&:second), :auth_headers => headers, :writes => writes,
-                                   :stored_state => WIKI_STATE, :seed => [attachment.id, data])
-        steps.zip(results).each do |(verb, target, params, status), result|
-          public_send(verb, target, :params => params)
-          assert_equal status, response.status, target
-          assert_equal status, result['status'], target
-          assert_equal response.headers['Location'], result['headers']['location'], target if status == 302
-          WIKI_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
-            assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, "#{target} #{sql}"
-          end
-          assert_equal enqueued_jobs.select {|job| job[:job] == WebhookJob}.pluck(:args), result.fetch('hooks'), target
-          assert_empty result.fetch('notification_mail')
-          assert_no_enqueued_jobs :only => Mailer::DeliveryJob
-        end
+        results = assert_wiki_actions(steps, token, [attachment.id, data])
         assert_nil child.reload.parent_id
         assert_not WikiPage.exists?(page.id)
         assert_not Attachment.exists?(attachment.id)
@@ -2470,6 +2454,70 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     hook&.destroy!
     token&.destroy!
     project&.reload&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
+  test 'wiki writes compare staged attachments, renames and moves with browser actions' do
+    https!
+    set_tmp_attachments_directory
+    password = SecureRandom.base64(24)
+    user = User.generate!(:language => 'en', :password => password, :password_confirmation => password)
+    role = Role.generate!(:permissions => [:view_wiki_pages, :edit_wiki_pages, :rename_wiki_pages, :manage_wiki,
+                                           :delete_wiki_pages_attachments, :use_webhooks])
+    source = Project.generate!(:enabled_module_names => %w[wiki])
+    target = Project.generate!(:enabled_module_names => %w[wiki], :is_public => false)
+    [source, target].each do |project|
+      User.add_to_project(user, project, role)
+      Wiki.create!(:project => project, :start_page => 'Wiki') unless project.wiki
+    end
+    page = WikiPage.create!(:wiki => source.wiki, :title => 'Guide')
+    child = WikiPage.create!(:wiki => source.wiki, :parent => page, :title => 'Child')
+    parent = WikiPage.create!(:wiki => target.wiki, :title => 'Manual')
+    [page, child, parent].each do |entry|
+      WikiContent.create!(:page => entry, :text => entry.title, :comments => 'Original', :author => user)
+    end
+    page.add_watcher(user)
+    data = SecureRandom.hex(32)
+    file = mock_file_with_options(:original_filename => 'draft.txt', :content_type => 'text/plain',
+                                  :content => data, :size => data.bytesize)
+    attachment = Attachment.create!(:author => user, :file => file)
+    hook = Webhook.new(:user => user, :events => %w[wiki_page.updated], :active => true, :url => 'https://receiver.example/wiki')
+    hook.save!(:validate => false)
+    hook.projects << [source, target]
+    token = Token.create!(:user => user, :action => 'api')
+    old = "/projects/#{source.id}/wiki/Guide"
+    moved = "/projects/#{target.id}/wiki/New_guide"
+    files = {'1' => {:token => attachment.token, :filename => 'guide.txt', :description => ' Notes '},
+             '2' => {:token => '999999.abc'}}
+    steps = [
+      [:post, "#{old}/add_attachment", {:attachments => files}, 302],
+      [:post, "#{old}/rename", {:wiki_page => {:wiki_id => target.wiki.id, :title => 'New guide',
+                                               :parent_id => parent.id, :is_start_page => '1'}}, 302],
+      [:post, "#{old}/rename", {:wiki_page => {:title => 'Ignore'}}, 302],
+      [:post, "#{moved}/rename", {:wiki_page => {:title => 'Final', :redirect_existing_links => '0',
+                                                 :parent_id => '', :deleted_attachment_ids => [attachment.id]}}, 302]
+    ]
+    Rails.logger.silence do
+      with_settings(:webhooks_enabled => '1', :notified_events => %w[wiki_content_updated]) do
+        log_user(user.login, password)
+        results = assert_wiki_actions(steps, token, [attachment.id, data])
+        assert_equal [Digest::SHA256.hexdigest(data)], results.first.fetch('disk_digests')
+        assert_empty results.last.fetch('disk_digests')
+        assert_equal 'Final', target.wiki.reload.start_page
+        assert_equal target.wiki, child.reload.wiki
+        assert_equal page, child.parent
+        assert_equal 'Guide', page.reload.content.text
+        assert_equal 1, page.content.version
+        assert_not Attachment.exists?(attachment.id)
+      end
+    end
+  ensure
+    https!(false)
+    hook&.destroy!
+    token&.destroy!
+    source&.reload&.destroy!
+    target&.reload&.destroy!
     role&.destroy!
     user&.destroy!
   end
@@ -5478,6 +5526,27 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       values = CustomValue.where(:customized_type => 'TimeEntry').order(:customized_id, :custom_field_id, :id)
       assert_equal values.pluck(:customized_id, :custom_field_id, :value), result['values'], path
     end
+  end
+
+  def assert_wiki_actions(steps, token, seed)
+    clear_enqueued_jobs
+    headers = {'X-Redmine-API-Key' => token.value}
+    writes = steps.map {|verb, _, params, _| [verb.upcase, params]}
+    results = native_responses(steps.map(&:second), :auth_headers => headers, :writes => writes,
+                               :stored_state => WIKI_STATE, :seed => seed)
+    steps.zip(results).each do |(verb, target, params, status), result|
+      public_send(verb, target, :params => params)
+      assert_equal status, response.status, target
+      assert_equal status, result['status'], target
+      assert_equal response.headers['Location'], result['headers']['location'], target if status == 302
+      WIKI_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
+        assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, "#{target} #{sql}"
+      end
+      assert_equal enqueued_jobs.select {|job| job[:job] == WebhookJob}.pluck(:args), result.fetch('hooks'), target
+      assert_empty result.fetch('notification_mail')
+      assert_no_enqueued_jobs :only => Mailer::DeliveryJob
+    end
+    results
   end
 
   def assert_write_callbacks(steps, headers, key, seed: nil)

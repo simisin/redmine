@@ -30,7 +30,8 @@ WIKI_PATH = re.compile(
     + r"(?:/" + WIKI_VERSION + r")?)?\.(?P<format>json|xml)"
 )
 WIKI_ACTION_PATH = re.compile(
-    WIKI_ROOT + "/" + WIKI_TITLE + "/(?:protect|" + WIKI_VERSION + r"(?:\.(?:json|xml))?)"
+    WIKI_ROOT + "/" + WIKI_TITLE + "/(?:(?P<action>protect|rename|add_attachment)|"
+    + WIKI_VERSION + r"(?:\.(?:json|xml))?)"
 )
 MAX_TEXT = 48 * 1024
 SEGMENT_SAFE = "!$&'()*+,;=:@"
