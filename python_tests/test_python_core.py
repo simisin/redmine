@@ -5811,6 +5811,147 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("/attachments/download", export.text)
             self.assertEqual(200, (await client.get(path + ".pdf", headers=oauth)).status_code)
 
+    def _wiki_issue_credentials(self):
+        oauth, key = self._wiki_export_credentials()
+        self.db.executescript("""
+            ALTER TABLE enumerations ADD COLUMN position_name TEXT;
+            UPDATE enumerations SET position_name='default' WHERE id=8;
+            UPDATE wiki_contents SET text='{{issue(1)}}' WHERE page_id=2;
+            UPDATE issues SET subject='Hidden subject' WHERE id=2;
+            UPDATE issues SET description='Use <code> & check' WHERE id=1;
+        """)
+        return oauth, key
+
+    async def test_wiki_issue_link_permissions_and_read_only_html_destination(self):
+        oauth, key = self._wiki_issue_credentials()
+        path = "/projects/1/wiki/abc"
+        async with self._editor_client() as client:
+            self.assertEqual(404, (await client.get("/issues/1", headers=key)).status_code)
+            self.assertIn("<p>#1</p>", (await client.get(path, headers=key)).text)
+        async with self._editor_client(issue_mode="oauth") as client:
+            self.assertEqual(403, (await client.get("/issues/1", headers=key)).status_code)
+            self.assertIn("<p>#1</p>", (await client.get(path, headers=key)).text)
+        async with self._editor_client(issue_mode="oauth+api-key", issue_update_mode="oauth+api-key") as client:
+            self.assertEqual(401, (await client.get("/issues/1")).status_code)
+            self.assertEqual(405, (await client.put("/issues/1", headers=key)).status_code)
+            self.assertEqual(400, (await client.get("/issues/1?include=children", headers=key)).status_code)
+            self.assertEqual(404, (await client.get("/issues/999", headers=key)).status_code)
+            self.assertEqual(403, (await client.get("/issues/1", headers=oauth)).status_code)
+            self.assertIn("<p>#1</p>", (await client.get(path, headers=oauth)).text)
+            self.db.executescript("""
+                UPDATE oauth_access_tokens SET scopes=scopes || ' view_issues';
+                UPDATE settings SET value='0' WHERE name='login_required';
+                INSERT INTO journals VALUES(5,'Issue',1,23,'Restricted note','2025-01-06','2025-01-06',NULL,1);
+                UPDATE issues SET rgt=6 WHERE id=1;
+                UPDATE issues SET root_id=1,parent_id=1,lft=2,rgt=3 WHERE id=2;
+                UPDATE issues SET root_id=1,parent_id=1,lft=4,rgt=5,subject='Visible child' WHERE id=5;
+            """)
+            invalid = {"X-Redmine-API-Key": "a" * 40}
+            self.assertEqual(401, (await client.get("/issues/1", headers=invalid)).status_code)
+            for headers in (key, oauth):
+                view = await client.get(path, headers=headers)
+                self.assertIn('href="/issues/1">Bug #1</a>: Lunch &amp; dinner', view.text)
+                result = await client.get("/issues/1", headers=headers)
+                self.assertEqual(200, result.status_code)
+                self.assertEqual("private, no-store", result.headers["cache-control"])
+                self.assertIn("sandbox", result.headers["content-security-policy"])
+                self.assertIn("<h1>Lunch &amp; dinner</h1>", result.text)
+                self.assertIn("Use &lt;code&gt; &amp; check", result.text)
+                self.assertIn('href="/issues/5">#5 Visible child', result.text)
+                self.assertNotIn("Hidden subject", result.text)
+                self.assertNotIn("Restricted note", result.text)
+                self.assertNotIn("/attachments/", result.text)
+                head = await client.head("/issues/1.html", headers=headers)
+                self.assertEqual(200, head.status_code)
+                self.assertEqual(b"", head.content)
+                api = await client.get("/issues/1.json", headers=headers)
+                self.assertEqual("Lunch & dinner", api.json()["issue"]["subject"])
+                self.assertNotIn("journals", api.json()["issue"])
+                self.assertEqual(403, (await client.get("/issues/2", headers=headers)).status_code)
+
+    async def test_wiki_issue_options_history_includes_preview_and_exports(self):
+        _, key = self._wiki_issue_credentials()
+        path = "/projects/1/wiki/abc"
+        self.db.executescript("""
+            UPDATE wiki_pages SET title='Guide' WHERE id=1;
+            UPDATE wiki_contents SET text='{{issue(01, project=true, tracker=false)}}' WHERE page_id=1;
+            UPDATE wiki_contents SET text='{{include(Guide)}}' WHERE page_id=2;
+            UPDATE wiki_content_versions SET data='{{issue(5,subject=false)}}' WHERE version=2;
+            UPDATE issues SET assigned_to_id=21,due_date='2001-02-03',start_date='2001-01-01' WHERE id=1;
+            INSERT INTO groups_users VALUES(22,21);
+        """)
+        async with self._editor_client(issue_mode="oauth+api-key") as client:
+            page = await client.get(path, headers=key)
+            self.assertIn('Cookbook - <a class="issue tracker-1 status-2 priority-8 priority-default overdue '
+                          'behind-schedule created-by-me assigned-to-me" href="/issues/1">#1</a>: Lunch &amp;', page.text)
+            for target in (path + ".html", "/projects/1/wiki/export.html"):
+                self.assertIn('href="https://redmine.example/issues/1"', (await client.get(target, headers=key)).text)
+            self.assertEqual("{{include(Guide)}}", (await client.get(path + ".txt", headers=key)).text.strip())
+            history = await client.get(path + "/2", headers=key)
+            self.assertIn('closed created-by-me assigned-to-my-group" href="/issues/5" title="Lunch &amp; dinner">Task #5', history.text)
+            source = ("{{collapse\n{{issue(1,subject=bad)}} {{issue(2)}} {{issue(999)}}\n}}\n\n"
+                      "!{{issue(1)}}\n\n~~~\n{{issue(1)}}\n~~~\n\n{{issue(<tag>)}} {{issue}}")
+            preview = await client.post(path + "/preview", headers=key, json={"text": source})
+            self.assertIn("Bug #1</a>: Lunch &amp; dinner #2 #999", preview.text)
+            self.assertNotIn("Hidden subject", preview.text)
+            self.assertEqual(2, preview.text.count("{{issue(1)}}"))
+            self.assertIn("#&lt;tag&gt; #", preview.text)
+            with self.db:
+                self.db.execute("UPDATE issues SET subject=? WHERE id=1", ("長" * 61,))
+            result = await client.post(path + "/preview", headers=key, json={"text": "{{issue(1, subject=false)}}"})
+            self.assertIn('title="' + "長" * 57 + '...">Bug #1</a>', result.text)
+
+    async def test_wiki_issue_schedule_in_viewer_zone_and_cross_project_visibility(self):
+        _, key = self._wiki_issue_credentials()
+        self.db.executescript("""
+            INSERT INTO enabled_modules(project_id,name) VALUES(2,'issue_tracking');
+            UPDATE issues SET subject='Internal task' WHERE id=3;
+            UPDATE wiki_contents SET text='{{issue(1)}} {{issue(3,project=true)}}' WHERE page_id=2;
+            UPDATE issues SET start_date='2026-01-01',due_date='2026-01-02' WHERE id=1;
+            UPDATE issue_statuses SET default_done_ratio=100 WHERE id=2;
+            INSERT INTO settings VALUES('issue_done_ratio','issue_status');
+        """)
+        path = "/projects/1/wiki/abc"
+        with patch("python_core_wiki_issues.datetime", wraps=datetime) as clock:
+            clock.now.side_effect = lambda zone: datetime(2026, 1, 2, 16, tzinfo=UTC).astimezone(zone)
+            async with self._editor_client(issue_mode="oauth+api-key") as client:
+                page = await client.get(path, headers=key)
+                self.assertIn('overdue behind-schedule created-by-me"', page.text)
+                self.assertIn('Internal - <a class="issue', page.text)
+                self.assertIn('href="/issues/3">Bug #3</a>: Internal task', page.text)
+                self.db.executescript("""
+                    UPDATE user_preferences SET time_zone='UTC' WHERE user_id=21;
+                    DELETE FROM enabled_modules WHERE name='issue_tracking' AND project_id=2;
+                """)
+                page = await client.get(path, headers=key)
+                self.assertIn('priority-default created-by-me" href="/issues/1"', page.text)
+                self.assertIn("dinner #3", page.text)
+                self.assertNotIn("Internal task", page.text)
+                self.assertEqual(403, (await client.get("/issues/3", headers=key)).status_code)
+
+    async def test_wiki_issue_reference_limits_and_tracker_grants(self):
+        _, key = self._wiki_issue_credentials()
+        self.db.executescript("""
+            UPDATE roles SET issues_visibility='all',
+              settings='---\npermissions_all_trackers:\n  view_issues: ''0''\npermissions_tracker_ids:\n  view_issues:\n  - 2\n'
+              WHERE id=8;
+            UPDATE roles SET issues_visibility='own' WHERE id=9;
+            UPDATE issues SET is_private=1 WHERE id=5;
+        """)
+        async with self._editor_client(issue_mode="oauth+api-key") as client:
+            async def preview(text):
+                return await client.post("/projects/1/wiki/abc/preview", headers=key, json={"text": text})
+
+            result = await preview("{{issue(2)}} {{issue(5)}} {{issue(9223372036854775808)}}")
+            self.assertIn('<p>#2 <a class="issue tracker-2', result.text)
+            self.assertIn('private created-by-me" href="/issues/5"', result.text)
+            self.assertIn("#9223372036854775808", result.text)
+            self.assertEqual(503, (await preview(" ".join("{{issue(%d)}}" % n for n in range(1, 258)))).status_code)
+            self.assertEqual(257, (await preview("{{issue(1)}}" * 257)).text.count('href="/issues/1"'))
+            with self.db:
+                self.db.execute("UPDATE issues SET subject=? WHERE id=1", ("&" * 4000,))
+            self.assertEqual(503, (await preview("{{issue(1)}}" * 500)).status_code)
+
     async def test_wiki_recent_pages_time_window_history_preview_and_exports(self):
         oauth, key = self._wiki_export_credentials()
         root = "/projects/1/wiki/"

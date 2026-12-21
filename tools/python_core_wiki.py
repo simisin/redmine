@@ -9,6 +9,7 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from python_catalog import LoginRequired, _identity, document
 from python_core_auth import Caller
@@ -18,6 +19,7 @@ from python_core_projects import (
     query_parameters, resource_snapshot, timestamp,
 )
 from python_core_resources import project_wiki, resource_permissions
+from python_core_time_policy import ZONES
 from python_core_wiki_names import SEGMENT_SAFE, _titleize
 from python_news_detail_xml_route import _text as bounded_text
 from python_tracker_xml_route import _text
@@ -50,6 +52,17 @@ def _one(rows: list[sqlite3.Row]) -> sqlite3.Row | None:
     if len(rows) > 1:
         raise ValueError("Ambiguous wiki record")
     return rows[0] if rows else None
+
+
+def user_zone(db, uid):
+    row = _one(db.execute("SELECT time_zone FROM user_preferences WHERE user_id=? LIMIT 2", (uid,)).fetchall())
+    if row is None:
+        row = _one(db.execute("SELECT value FROM settings WHERE name='default_users_time_zone' LIMIT 2").fetchall())
+    name = row[0] if row and row[0] else "UTC"
+    try:
+        return ZoneInfo(ZONES.get(name, name))
+    except ZoneInfoNotFoundError as error:
+        raise ValueError("Unknown Wiki timezone") from error
 
 
 def _page(db: sqlite3.Connection, wiki: int, title: str) -> sqlite3.Row | None:

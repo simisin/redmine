@@ -38,6 +38,7 @@ from python_core_resources import RESOURCE_PATH, read_resource
 from python_core_issue_deletion import delete_issue
 from python_core_issue_updates import update_issue
 from python_core_issue_writes import create_issue
+from python_core_issue_view import ISSUE_VIEW_PATH, read_issue_view
 from python_core_issues import ISSUE_PATH, RELATION_PATH, read_issues, read_queries, read_relations
 from python_core_memberships import MEMBERSHIP_PATH, ROLE_PATH, read_memberships, read_roles
 from python_core_membership_writes import change_membership
@@ -249,7 +250,8 @@ class PythonCore:
         if self.wiki_action_mode != "off" and method not in ("GET", "HEAD"):
             wiki_action = WIKI_ACTION_PATH.fullmatch(path)
         # Readers that build absolute URLs share the same origin and locale policy.
-        for pattern, reader in ((ISSUE_PATH, read_issues), (NEWS_PATH, read_news),
+        for pattern, reader in ((ISSUE_PATH, read_issues), (ISSUE_VIEW_PATH, read_issue_view),
+                                (NEWS_PATH, read_news),
                                 (DOCUMENT_PATH, read_documents), (WIKI_PATH, read_wiki),
                                 (WIKI_HISTORY_PATH, read_wiki_history), (WIKI_VIEW_PATH, read_wiki_view),
                                 (ATTACHMENT_PATH, self.attachment_reader), (SEARCH_PATH, read_search)):
@@ -264,6 +266,9 @@ class PythonCore:
         expected = encoded_download_path(download) if download and download.re is DOWNLOAD_PATH else path.encode()
         raw = scope.get("raw_path", expected)
         wiki_view = linked and reader in (read_wiki_history, read_wiki_view)
+        issue_view = linked and reader is read_issue_view
+        if issue_view and self.issue_mode == "off":
+            return await respond(404)
         if wiki_view and self.wiki_mode == "off":
             return await respond(404)
         wiki_route = editor or wiki_action or (linked if reader is read_wiki or wiki_view else None)
@@ -396,7 +401,7 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
-            if (watcher or resource_write or download or wiki_view or editor) and not credentials:
+            if (watcher or resource_write or download or wiki_view or issue_view or editor) and not credentials:
                 return await respond(401)
             allow_other = False
             if credentials:
@@ -416,7 +421,7 @@ class PythonCore:
                     mode = write_mode
                 elif project:
                     mode = self.project_mode
-                elif linked and reader is read_issues:
+                elif issue_view or (linked and reader is read_issues):
                     mode = self.issue_mode
                 elif wiki_view or (linked and reader is read_wiki) or (resource and resource["index"] == "wiki/index"):
                     mode = self.wiki_mode
@@ -469,6 +474,7 @@ class PythonCore:
                         result = await asyncio.to_thread(
                             wiki_editor, self.database, editor, method, credential, raw_query, headers, bytes(payload),
                             language, host=self.host, files=storage, thumbnails=self.thumbnails,
+                            issue_links=_accepts(self.issue_mode, header),
                             downloads=self.files is not None and _accepts(self.download_mode, header),
                         )
                         if isinstance(result, WikiDocument):
@@ -593,8 +599,12 @@ class PythonCore:
                             return await respond(400)
                         origin = f"{scheme}://{self.host.decode('ascii')}"
                         if credential:
-                            if reader is read_wiki_view:
-                                reader = partial(reader, editor_enabled=_accepts(self.wiki_write_mode, header),
+                            if issue_view:
+                                reader = partial(reader, downloads=self.files is not None
+                                                 and _accepts(self.download_mode, header))
+                            elif reader is read_wiki_view:
+                                reader = partial(reader, issue_links=_accepts(self.issue_mode, header),
+                                                 editor_enabled=_accepts(self.wiki_write_mode, header),
                                                  files=self.files if _accepts(self.download_mode, header) else None)
                             reader = partial(reader, credential=credential)
                         body = await asyncio.to_thread(

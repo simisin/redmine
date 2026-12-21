@@ -218,6 +218,8 @@ Project responses never include the key. Redmine tracks a valid key even when pr
 
 Set `REDMINE_PYTHON_CORE_ISSUE_MODE` to `oauth` or `oauth+api-key` to enable GET and HEAD on `/issues`, `/projects/{id-or-identifier}/issues` and `/issues/{id}` in JSON and XML. It defaults to `off` independently of project and account reads. Use the [account transport and database requirements](#authenticated-account-reads) and the [project rules for key usage and anonymous fallback](#authenticated-project-reads). Standalone relations and [attachment details](#authenticated-project-content) have separate switches.
 
+The same switch enables authenticated GET and HEAD on `/issues/{id}` and `/issues/{id}.html`. This read-only summary shows visible fields, description and notes as plain text, direct subtasks and file links when downloads are enabled. It requires a valid credential even for a public issue. Editing, field history and full Rails screen parity remain pending.
+
 Check `view_issues` independently of `view_project`. Apply the tracker and issue visibility restrictions of each role together before combining grants. Otherwise a broad privacy grant on one tracker could extend to another tracker. Count and page only visible issues. The reader considers up to 256 visible active or closed projects with issue or time tracking enabled. Check logged hours separately, including own-only access.
 
 Use `me` with author, assignee, watcher and journal user filters. Assignee and watcher matching includes the user's groups. Looking up another user's subscriptions requires `view_issue_watchers` in each project. Rails ignores the short `is_private` filter without permission to mark issues private. Supported saved filters also work with personal and role-shared queries. Global sharing excludes memberships on archived projects, while closed projects still count.
@@ -492,6 +494,12 @@ Allow 256 rows per subtree including the root and 4,096 across a render request.
 Place `{{toc}}`, `{{<toc}}` or `{{>toc}}` in a separate paragraph in CommonMark or Textile. The left and right layouts stack on narrow screens and in print. The outline includes levels 1 through 4. All six levels have a permalink. Repeated headings receive numeric suffixes starting at 2. Combined exports prefix heading targets with the stored page title and keep each outline on its own page.
 
 Compare the rendered hierarchy and destinations with `bundle exec rails test test/integration/api_test/python_core_test.rb -i /native_wiki_toc/`. Check preview, revisions and exports with `python -m unittest python_tests.test_python_core -k wiki_toc`. Keep raw text and ZIP sources unchanged. Count repeated outlines toward the 8 MiB output limit.
+
+#### Wiki issue links
+
+Enable both the Wiki and issue readers for the same credential. Use `{{issue(123, project=true, tracker=false, subject=false)}}` to display the project and ticket number with the subject in a tooltip. The default shows the tracker, number and subject. Disabled issue reads, missing tickets and denied references display only the number. Links in HTML and PDF exports use the configured origin. Following a link requires authentication again.
+
+Page views, history, included pages and previews resolve up to 256 distinct positive issue IDs per document using the reader's snapshot. The status and schedule classes reflect the current issue and the viewer's time zone. Text and ZIP exports preserve the source.
 
 #### Wiki thumbnails
 
@@ -865,7 +873,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, migrate the Wiki issue macro. Compare issue visibility, status, labels, options and link destinations with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, migrate inline Wiki issue references such as `#123` and `##123`. Compare escaping, visibility, titles and destinations with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

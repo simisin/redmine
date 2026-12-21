@@ -22,7 +22,7 @@ if __name__ == "__main__":
 
 from python_core_thumbnail import MAX_PIXELS, RASTERS, thumbnail_png, thumbnail_size
 from python_core_wiki_names import (
-    MAX_INCLUDE_DEPTH, SEGMENT_SAFE, WIKI_LINK, WIKI_MACRO, child_options, collapse_labels, include_target, link_name,
+    MAX_INCLUDE_DEPTH, SEGMENT_SAFE, WIKI_LINK, WIKI_MACRO, child_options, collapse_labels, include_target, issue_options, link_name,
     thumbnail_options, title_key,
 )
 
@@ -32,6 +32,7 @@ STYLE = """
 body{margin:2rem auto;padding:0 1rem;max-width:64rem;color:#172d42;font:1rem/1.6 system-ui;overflow-wrap:anywhere}
 nav{display:flex;flex-wrap:wrap;gap:1rem;padding:.75rem 0;border-block:1px solid #dbe4ec}
 a{color:#155e9c;text-underline-offset:.2em}.wiki-page.new{color:#9f361f;text-decoration-style:dashed}
+.issue.closed{text-decoration:line-through}.issue.overdue{color:#9f361f}.issue.assigned-to-me{font-weight:700}
 .thumbnail{display:inline-block;max-width:100%;vertical-align:middle;border:1px solid #c5d5e3;border-radius:.4rem}
 .thumbnail img{display:block;border-radius:.4rem}.thumbnail:focus-visible{outline:3px solid #155e9c;outline-offset:2px}
 .section-edit{float:right;font-size:.875rem;margin-left:1rem}img{max-width:100%;height:auto}
@@ -81,10 +82,10 @@ def _path(title):
     return quote(title, safe=SEGMENT_SAFE)
 
 
-def _start(title):
+def _start(title, extra_style=""):
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
-            f'<title>{escape(title)}</title><style>{STYLE}</style></head><body><main>')
+            f'<title>{escape(title)}</title><style>{STYLE}{extra_style}</style></head><body><main>')
 
 
 def _nav(base, export, page=None, edits=False, version=None, create=False, edit=False):
@@ -259,7 +260,9 @@ class HeadingTargets:
 class Expansions:
     """Share expansion limits across the entire document, including repeated sibling calls."""
 
-    def __init__(self, pages, *, pdf=False):
+    def __init__(self, pages, *, pdf=False, issues=None):
+        self.issues = {int(iid): issue for iid, issue in (issues or {}).items()}
+        self.issue_bytes = 0
         self.pdf = pdf
         self.blocks = 256
         self.thumbnails = {}
@@ -366,6 +369,28 @@ class WikiMarkup(HTMLParser):
             raise ValueError("Excessive Wiki macro output")
         return fragment
 
+    def _issue(self, call):
+        raw, iid, options = issue_options(call)
+        item = self.expansions.issues.get(iid)
+        if not item:
+            return "#" + escape(raw)
+        project = escape(item["project"]) + " - " if options.get("project") == "true" else ""
+        tracker = "" if options.get("tracker") == "false" else escape(item["tracker"]) + " "
+        subject = item["subject"]
+        title = suffix = ""
+        if options.get("subject") == "false":
+            short = subject[:57] + "..." if len(subject) > 60 else subject
+            title = f' title="{escape(short)}"'
+        else:
+            suffix = ": " + escape(subject)
+        href = escape(self.origin or "") + f"/issues/{iid}"
+        markup = (f'{project}<a class="{escape(item["classes"])}" href="{href}"{title}>'
+                  f'{tracker}#{iid}</a>{suffix}')
+        self.expansions.issue_bytes += len(markup.encode())
+        if self.expansions.issue_bytes > MAX_OUTPUT:
+            raise ValueError("Excessive Wiki issue output")
+        return markup
+
     def _thumbnail(self, call, error):
         filename, size, title = thumbnail_options(call)
         if not filename.strip():
@@ -416,6 +441,9 @@ class WikiMarkup(HTMLParser):
             return self._collapse(call)
         if call["block"]:
             return error("This macro does not accept a block of text")
+        if name == "issue":
+            markup = self._issue(call)
+            return f"<p>{markup}</p>" if match[1] else markup
         if name == "thumbnail":
             markup = self._thumbnail(call, error)
             return f"<p>{markup}</p>" if match[1] and markup.startswith("<a ") else markup
@@ -619,14 +647,15 @@ def _format(text, formatting):
         from textile import Textile
         return Textile(restricted=True, get_sizes=False).parse(text)
     if formatting in ("", "none"):
-        return "<p>" + escape(text).replace("\n", "<br>") + "</p>"
+        paragraphs = re.split(r"\n{2,}", escape(text).replace("\r\n", "\n").replace("\r", "\n"))
+        return "\n\n".join("<p>" + part.replace("\n", "<br>") + "</p>" for part in paragraphs if part)
     raise ValueError("Unknown Wiki formatter")
 
 
-def preview(title, text, formatting, images, links, parent, recent=None, includes=None):
+def preview(title, text, formatting, images, links, parent, recent=None, includes=None, issues=None):
     targets = HeadingTargets(PREVIEW_IDS)
     parser = WikiMarkup(title, links, targets=targets, parent=parent, images=images, recent=recent,
-                        expansions=Expansions(includes))
+                        expansions=Expansions(includes, issues=issues))
     if text.strip():
         parser.feed_source(text, formatting, draft=parent is None)
     return targets.resolve(parser.result().encode()) or b'<p class="empty-preview">Nothing to preview</p>'
@@ -694,7 +723,7 @@ def _article(page, formatting, base, targets, pdf, inline, links, origin, versio
 
 
 def render(pages, project, base, formatting, pdf, multiple, inline, export, edits, version, links, origin,
-           create=False, recent=None, includes=None):
+           create=False, recent=None, includes=None, issues=None):
     title = project if multiple else pages[0]["title"].replace("_", " ")
     output = bytearray(_start(title).encode())
     if multiple:
@@ -711,7 +740,7 @@ def render(pages, project, base, formatting, pdf, multiple, inline, export, edit
     if len({title_key(page["title"]) for page in pages}) != len(pages):
         raise ValueError("Ambiguous Wiki link targets")
     targets = HeadingTargets((page["title"] for page in pages) if multiple else (), multiple)
-    expansions = Expansions(includes, pdf=pdf)
+    expansions = Expansions(includes, pdf=pdf, issues=issues)
     for page in pages:
         article = _article(page, formatting, base, targets, pdf, inline, links, origin, version, recent, expansions)
         output.extend(article.encode())

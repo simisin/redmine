@@ -18,6 +18,7 @@ from python_core_resources import resource_permissions
 from python_core_wiki import WIKI_ROOT, WIKI_TITLE, WikiRedirect, _content, _page, _redirect, _titleize, bounded_text, MAX_TEXT
 from python_core_wiki_attachments import prepare_images, preview_images
 from python_core_wiki_export import WikiDocument, _render, editable, wiki_format
+from python_core_wiki_issues import resolve_issues
 from python_core_wiki_links import resolve_links, wiki_base
 from python_core_wiki_recent import resolve_recent
 from python_core_wiki_render import _path, _pretty, _start
@@ -114,7 +115,7 @@ def _attachments(db, page):
     return [dict(id=_id(row["id"]), filename=_text(row["filename"], required=True)) for row in rows]
 
 
-def _preview(db, caller, access, page, title, body, headers, files, downloads, thumbnails):
+def _preview(db, caller, access, page, title, body, headers, files, downloads, thumbnails, issue_links):
     params = {}
     data = decode_wiki(headers, body, params, preview=True)
     if data.keys() - {"text", "comments", "version", "uploads", "deleted_attachment_ids"}:
@@ -138,6 +139,7 @@ def _preview(db, caller, access, page, title, body, headers, files, downloads, t
     texts = [text, *(page["text"] for page in includes.values())]
     return dict(preview=True, title=title, text=text, formatting=wiki_format(db), images=images,
                 links=links, includes=includes, parent=title if page else None,
+                issues=resolve_issues(db, caller, texts) if issue_links else {},
                 recent=resolve_recent(db, caller, access.project, texts))
 
 
@@ -185,7 +187,8 @@ def _draft(db, caller, access, page, title, params, grants, uploads):
     return draft
 
 
-def wiki_editor(path, route, method, credential, query, headers, body, language, *, host, files, thumbnails, downloads):
+def wiki_editor(path, route, method, credential, query, headers, body, language,
+                *, host, files, thumbnails, downloads, issue_links=False):
     if method == "POST" and not route["new"] and not route["preview"]:
         if query:
             raise InvalidProjectQuery
@@ -215,7 +218,7 @@ def wiki_editor(path, route, method, credential, query, headers, body, language,
         if not editable(db, caller, grants, page, title):
             raise ProjectUnavailable
         if route["preview"]:
-            payload = _preview(db, caller, access, page, title, body, headers, files, downloads, thumbnails)
+            payload = _preview(db, caller, access, page, title, body, headers, files, downloads, thumbnails, issue_links)
         else:
             draft = _draft(db, caller, access, page, title, params, grants, files is not None)
     if route["preview"]:
