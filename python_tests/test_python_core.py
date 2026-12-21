@@ -2430,6 +2430,40 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.db.executescript("UPDATE issues SET root_id=2 WHERE id=2;")
             self.assertEqual(503, (await client.delete(path, headers=oauth)).status_code)
 
+    async def test_issue_delete_time_entry_webhook_limits_and_retention(self):
+        oauth, _, _ = self._deletion_credentials()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :view_time_entries\n' WHERE id=9;
+            UPDATE webhooks SET events='---\n- issue.deleted\n- time_entry.deleted\n- time_entry.updated\n' WHERE id=3;
+            INSERT INTO issues(id,project_id,is_private,root_id) VALUES(7,1,0,7);
+            ALTER TABLE time_entries ADD COLUMN user_id INTEGER DEFAULT 21;
+            ALTER TABLE time_entries ADD COLUMN activity_id INTEGER DEFAULT 1;
+            ALTER TABLE time_entries ADD COLUMN comments TEXT;
+            ALTER TABLE time_entries ADD COLUMN spent_on TEXT DEFAULT '2025-01-01';
+            ALTER TABLE time_entries ADD COLUMN created_on TEXT DEFAULT '2025-01-01 10:00:00';
+            ALTER TABLE time_entries ADD COLUMN updated_on TEXT DEFAULT '2025-01-01 10:00:00';
+        """)
+        baseline = sqlite3.connect(":memory:")
+        self.addCleanup(baseline.close)
+        self.db.backup(baseline)
+        async with self._account_client(issue_delete_mode="oauth") as client:
+            path = "/issues/1.json"
+            before = list(self.db.iterdump())
+            with patch("python_core_webhooks.MAX_ROWS", 5):
+                self.assertEqual(503, (await client.delete(path, headers=oauth)).status_code)
+            self.assertEqual(before, list(self.db.iterdump()))
+            rejected = await client.delete(path + "?todo=reassign&reassign_to_id=4", headers=oauth)
+            self.assertEqual(406, rejected.status_code)
+            self.assertEqual(before, list(self.db.iterdump()))
+            for suffix, target in (("?todo=nullify", None), ("?todo=reassign&reassign_to_id=7", 7)):
+                self.assertEqual(204, (await client.delete(path + suffix, headers=oauth)).status_code)
+                self.assertEqual([(target,)] * 3, self.db.execute("SELECT issue_id FROM time_entries").fetchall())
+                self.assertEqual([("issue.deleted",)] * 3, self.db.execute("SELECT event FROM python_webhook_deliveries").fetchall())
+                baseline.backup(self.db)
+            self.assertEqual(204, (await client.delete(path, headers=oauth)).status_code)
+            events = self.db.execute("SELECT event FROM python_webhook_deliveries ORDER BY id").fetchall()
+            self.assertEqual([("issue.deleted",)] * 3 + [("time_entry.deleted",)] * 3, events)
+
     async def test_issue_delete_subtree_race_and_delivery_revocation(self):
         oauth, key, _ = self._deletion_credentials()
         async with self._account_client(issue_delete_mode="oauth+api-key") as client:
@@ -5314,6 +5348,84 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(201, (await client.post(path, headers=key, json=data)).status_code)
                 self.assertEqual((21, 23), self.db.execute("SELECT author_id,user_id FROM time_entries WHERE id=8").fetchone())
                 self.assertEqual(403, (await client.delete("/time_entries/8.xml", headers=key)).status_code)
+
+    def _time_webhook_credentials(self):
+        oauth, key, _ = self._issue_log_credentials()
+        self.db.executescript("""
+            UPDATE member_roles SET role_id=8 WHERE member_id=6;
+            DELETE FROM custom_fields_roles WHERE custom_field_id=30;
+            UPDATE roles SET permissions=permissions || '- :edit_own_time_entries\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='view_time_entries edit_own_time_entries log_time view_issues';
+            UPDATE webhooks SET events='---\n- time_entry.created\n- time_entry.updated\n- time_entry.deleted\n' WHERE id=3;
+        """)
+        return oauth, key
+
+    async def test_time_entry_webhook_skips_obsolete_events_and_claims_delete_once(self):
+        oauth, key = self._time_webhook_credentials()
+        async with self._account_client(time_entry_write_mode="oauth+api-key") as client:
+            attrs = {"hours": "25m", "comments": "First", "custom_field_values": {"30": "Internal"}}
+            result = await client.post("/projects/1/time_entries.json", headers=oauth, json={"time_entry": attrs})
+            self.assertEqual(201, result.status_code)
+            path = "/time_entries/7.xml"
+            self.assertEqual(204, (await client.patch(path, headers=key, data={"time_entry[comments]": "Next"})).status_code)
+            with patch("python_core_webhook_http.post", return_value="sent") as send:
+                self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
+                self.assertEqual("sent", webhooks.deliver_next(self.path, None))
+                event = json.loads(send.call_args.args[2])
+                self.assertEqual("time_entry.updated", event["type"])
+                self.assertEqual("Next", event["data"]["time_entry"]["comments"])
+                self.assertEqual("Internal", event["data"]["time_entry"]["custom_fields"][0]["value"])
+                self.assertEqual(204, (await client.delete(path, headers=oauth)).status_code)
+                outcomes = await asyncio.gather(*(asyncio.to_thread(webhooks.deliver_next, self.path, None) for _ in range(2)))
+                self.assertEqual(["empty", "sent"], sorted(outcomes))
+                self.assertEqual(2, send.call_count)
+                event = json.loads(send.call_args.args[2])
+                self.assertEqual("time_entry.deleted", event["type"])
+                self.assertEqual(7, event["data"]["time_entry"]["id"])
+                self.assertIsNone(event["data"]["time_entry"]["custom_fields"][0]["value"])
+
+    async def test_time_entry_webhook_rechecks_deleted_worker_fields_and_reused_ids(self):
+        _, key = self._time_webhook_credentials()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :edit_time_entries\n',time_entries_visibility='all' WHERE id=9;
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES('TimeEntry',2,30,'Work');
+        """)
+        baseline = sqlite3.connect(":memory:")
+        self.addCleanup(baseline.close)
+        self.db.backup(baseline)
+        async with self._account_client(time_entry_write_mode="oauth+api-key") as client:
+            for change in (
+                "UPDATE roles SET time_entries_visibility='own'",
+                "UPDATE roles SET permissions='---\n- :use_webhooks\n' WHERE id=9",
+                "DELETE FROM enabled_modules WHERE name='time_tracking'",
+                "UPDATE custom_fields SET visible=0 WHERE id=30",
+                "DELETE FROM custom_fields WHERE id=30",
+                "INSERT INTO time_entries(id,project_id,user_id) VALUES(2,2,21)",
+                "UPDATE webhooks SET active=0",
+            ):
+                self.assertEqual(204, (await client.delete("/time_entries/2.json", headers=key)).status_code)
+                self.assertEqual((1,), self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone())
+                with self.db:
+                    self.db.execute(change)
+                with patch("python_core_webhook_http.post") as send:
+                    self.assertEqual("skipped", webhooks.deliver_next(self.path, None), change)
+                    send.assert_not_called()
+                baseline.backup(self.db)
+
+    async def test_time_entry_webhook_queue_failure_rolls_back_all_writes(self):
+        _, key = self._time_webhook_credentials()
+        self.db.executescript("DROP TABLE python_webhook_deliveries;")
+        async with self._account_client(time_entry_write_mode="oauth+api-key") as client:
+            data = {"time_entry": {"comments": "Unsaved", "hours": 1, "custom_field_values": {"30": "Lost"}}}
+            for method, path in (("POST", "/projects/1/time_entries.json"), ("PATCH", "/time_entries/1.json"),
+                                 ("DELETE", "/time_entries/1.json")):
+                response = await client.request(method, path, headers=key, json=None if method == "DELETE" else data)
+                self.assertEqual(503, response.status_code, method)
+                self.assertIsNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+                self.assertEqual((6,), self.db.execute("SELECT count(*) FROM time_entries").fetchone())
+                self.assertEqual(("Test & verify",), self.db.execute("SELECT comments FROM time_entries WHERE id=1").fetchone())
+                self.assertEqual([("Task & test",)], self.db.execute(
+                    "SELECT value FROM custom_values WHERE customized_type='TimeEntry'").fetchall())
 
     async def test_time_entry_callback_and_storage_failure_roll_back_key_tracking(self):
         _, key = self._time_write_credentials()

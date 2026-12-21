@@ -154,8 +154,10 @@ def delete_issue(path, route, method, credential, query, headers, body, language
         """))
         now = datetime.now(UTC)
         tree = IssueTree(db, access, settings, now, issue)
-        _remove_dependents(db, storage, ids, marks, retained)
         events = DeletionEvents(db, ids, now) if settings.get("webhooks_enabled") == "1" else None
+        if events and not retained:
+            events.capture_time()
+        _remove_dependents(db, storage, ids, marks, retained)
         snapshots = {} if events else None
         # Register callbacks on entry. Delete each issue after its children.
         pending = iter(rows)
@@ -167,6 +169,10 @@ def delete_issue(path, route, method, credential, query, headers, body, language
                         if entering["id"] == row["id"]:
                             break
                 events.capture(row)
+                # Register dependent time callbacks on exit, after the child issues.
+                time_key = ("time", row["id"])
+                if time_key in events.deliveries:
+                    snapshots[time_key] = None
             if db.execute("DELETE FROM issues WHERE id=?", (row["id"],)).rowcount != 1:
                 raise ValueError("Incomplete issue deletion")
             if row["id"] != iid:
@@ -175,7 +181,7 @@ def delete_issue(path, route, method, credential, query, headers, body, language
         if events:
             for ancestor, snapshot in snapshots.items():
                 if snapshot is None:
-                    save_deliveries(db, events.by_issue[ancestor])
+                    save_deliveries(db, events.deliveries[ancestor])
                 else:
                     enqueue_issue(db, {"id": snapshot["project_id"]}, ancestor, event="issue.updated",
                                   created_row=snapshot)

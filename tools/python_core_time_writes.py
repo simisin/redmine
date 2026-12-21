@@ -14,6 +14,7 @@ from python_core_locale import language_settings
 from python_core_projects import InvalidProjectQuery, global_permission, permissions_for
 from python_core_time_entries import BASE, COLUMNS, time_items
 from python_core_time_policy import activities, assignable, default_activity, duration, local_day, spent_date, validate_time
+from python_core_webhooks import enqueue_time_entry
 from python_core_write_fields import decode_record, delete_fields, prepare_fields, save_fields
 from python_core_writes import FieldError, WriteResponse, validation_errors
 from python_tracker_xml_route import _text
@@ -240,14 +241,15 @@ def change_time_entry(path: Path, route: re.Match, method: str, credential: tupl
         if isinstance(initial, WriteResponse):
             return initial
         settings = _time_settings(db)
-        if settings.get("webhooks_enabled") == "1":
-            raise ValueError("Time entry webhooks require Rails")
+        hooks = settings.get("webhooks_enabled") == "1"
+        now = datetime.now(UTC)
         tid = initial.get("id")
         if method == "DELETE":
+            if hooks:
+                enqueue_time_entry(db, {"id": initial["project_id"]}, tid, "time_entry.deleted", now)
             delete_fields(db, "TimeEntry", tid)
             db.execute("DELETE FROM time_entries WHERE id=?", (tid,))
             return WriteResponse(204)
-        now = datetime.now(UTC)
         errors = []
         result = _attributes(db, access, initial, attrs, settings, now, errors)
         if errors:
@@ -265,6 +267,9 @@ def change_time_entry(path: Path, route: re.Match, method: str, credential: tupl
                     tyear=:tyear,tmonth=:tmonth,tweek=:tweek,updated_on=:stamp WHERE id=:id
             """, dict(values, stamp=stamp))
             save_fields(db, "TimeEntry", tid, changes)
+        if hooks:
+            event = "time_entry.created" if method == "POST" else "time_entry.updated"
+            enqueue_time_entry(db, {"id": values["project_id"]}, tid, event)
         if method != "POST":
             return WriteResponse(204)
         rows = db.execute(COLUMNS + BASE + " WHERE t.id=?", (tid,)).fetchall()
