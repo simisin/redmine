@@ -5067,7 +5067,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("empty-preview", empty.text)
             self.db.executescript("INSERT INTO settings VALUES('text_formatting','textile');")
             new = await client.put("/projects/1/wiki/Draft/preview", headers=key, data={"content[text]": "h1. New title"})
-            self.assertIn('<h1 id="New-title">New title</h1>', new.text)
+            self.assertIn('<h1 id="New-title">New title<a class="wiki-anchor" href="#New-title" aria-label="Link to New title"></a></h1>', new.text)
             self.assertEqual(400, (await client.post(path, headers=key, json={"text": "x" * 49153})).status_code)
             self.assertEqual(400, (await client.post(path, headers=key, json={"text": "x", "content": {"text": "y"}})).status_code)
             self.assertEqual(2, self.db.execute("SELECT count(*) FROM wiki_content_versions WHERE page_id=2").fetchone()[0])
@@ -5367,7 +5367,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             full = await client.get(root + "export", headers=key)
             self.assertIn('href="#Other_page_日本-語"', full.text)
             self.assertIn('id="Other_page_日本-語"', full.text)
-            self.assertEqual(2, full.text.count('href="#abc_Setup"'))
+            self.assertEqual(2, full.text.count('class="wiki-page" href="#abc_Setup"'))
             accent = "Cafe\u0301"
             fragment = await client.post(root + "abc/preview", headers=key,
                                          json={"text": f"## {accent}\n\n[[#{accent}]]"})
@@ -5391,6 +5391,80 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(source, (await client.get(root + ".txt", headers=key)).text)
             repeated = await client.post(root + "/preview", headers=key, json={"text": "[[abc]] " * 300})
             self.assertEqual(300, repeated.text.count('class="wiki-page"'))
+
+    async def test_wiki_toc_links_match_page_headings_and_export_scope(self):
+        oauth, key = self._wiki_export_credentials()
+        root = "/projects/1/wiki/"
+        source = ("# Guide\n\n{{>TOC}}\n\n### 日本 **語** & [[abc|Next]]\n\n## Setup\n\n## Setup\n\n"
+                  "#### Detail\n\n##### Hidden\n\n###### End\n\nInline {{toc}}\n\n~~~\n{{toc}}\n~~~")
+        with self.db:
+            self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2", (source,))
+            self.db.execute("UPDATE wiki_contents SET text='# Setup' WHERE page_id=1")
+        async with self._editor_client() as client:
+            for suffix in ("abc", "abc.html", "export.html"):
+                response = await client.get(root + suffix, headers=oauth)
+                self.assertEqual(200, response.status_code)
+                prefix = "abc_" if suffix == "export.html" else ""
+                self.assertEqual(1, response.text.count('<ul class="toc right">'))
+                table = response.text.split('<ul class="toc right">')[1].split("<h3")[0]
+                self.assertEqual(5, table.count("<a href="))
+                self.assertIn(f'<ul><li><ul><li><a href="#{prefix}日本-語-Next">日本 語 &amp; Next</a>', table)
+                self.assertNotIn("Hidden", table)
+                for name in ("Guide", "日本-語-Next", "Setup", "Setup-2", "Detail", "Hidden", "End"):
+                    self.assertEqual(1, response.text.count(f'id="{prefix}{name}"'))
+                    self.assertIn(f'class="wiki-anchor" href="#{prefix}{name}"', response.text)
+                self.assertEqual(2, response.text.count("{{toc}}"))
+                if suffix == "abc":
+                    self.assertIn("edit?section=4", response.text)
+            self.assertEqual(source, (await client.get(root + "abc.txt", headers=key)).text)
+            self.assertEqual(200, (await client.get(root + "export.pdf", headers=key)).status_code)
+            self.db.executescript("INSERT INTO settings VALUES('text_formatting','textile');")
+            old = "{{<toc}}\n\nh2. Old\n\nh2. Old"
+            with self.db:
+                self.db.execute("UPDATE wiki_content_versions SET data=? WHERE version=2", (old,))
+            revision = await client.get(root + "abc/2", headers=key)
+            self.assertIn('<ul class="toc left">', revision.text)
+            self.assertIn('<a href="#Old-2">Old</a>', revision.text)
+            self.assertNotIn("edit?section=", revision.text)
+
+    async def test_wiki_toc_combined_export_keeps_page_and_section_destinations_distinct(self):
+        _, key = self._wiki_export_credentials()
+        with self.db:
+            self.db.execute("UPDATE wiki_pages SET title='abc_Setup' WHERE id=1")
+            self.db.execute("UPDATE wiki_contents SET text='[[abc#Setup|Heading]]' WHERE page_id=1")
+            self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2",
+                            ("# Setup\n\n{{toc}}\n\n[[abc Setup|Page]]\n\n[[#Setup|Local]]",))
+        async with self._editor_client() as client:
+            combined = await client.get("/projects/1/wiki/export.html", headers=key)
+            self.assertEqual(200, combined.status_code)
+            self.assertIn('<a name="abc_Setup"></a>', combined.text)
+            self.assertIn('href="#abc_Setup">Page</a>', combined.text)
+            self.assertIn('id="abc_Setup-2"', combined.text)
+            for label in ("Heading", "Local", "Setup"):
+                self.assertIn(f'href="#abc_Setup-2">{label}</a>', combined.text)
+            self.assertNotIn("data-wiki-section", combined.text)
+
+    async def test_wiki_toc_preview_handles_multiple_tables_collisions_and_limits(self):
+        oauth, key = self._wiki_export_credentials()
+        path = "/projects/1/wiki/abc/preview"
+        async with self._editor_client() as client:
+            source = ("{{toc}}\n\n[[#preview|Jump]]\n\n## preview\n\n# Name\n\n# Name\n\n# Name-2\n\n# !!!\n\n"
+                      "# <test> \"quoted\"\n\n{{<toc}}\n\n" + chr(96) + "{{toc}}" + chr(96))
+            result = await client.post(path, headers=key, json={"text": source})
+            self.assertIn('<ul class="toc">', result.text)
+            self.assertIn('<ul class="toc left">', result.text)
+            self.assertIn('<code>{{toc}}</code>', result.text)
+            self.assertNotIn("<test>", result.text)
+            self.assertIn('class="wiki-page" href="#preview-2">Jump</a>', result.text)
+            for name in ("preview-2", "Name", "Name-2", "Name-2-2", "heading", "test-quoted"):
+                self.assertEqual(1, result.text.count(f'id="{name}"'))
+                self.assertEqual(2, result.text.count(f'<a href="#{name}">'))
+            empty = await client.post(path, headers=oauth, json={"text": "{{toc}}\n\n##### Deep"})
+            self.assertNotIn("{{toc}}", empty.text)
+            self.assertNotIn('class="toc"', empty.text)
+            self.assertIn('href="#Deep"', empty.text)
+            oversized = "{{toc}}\n\n" * 300 + "# Long heading\n\n" * 700
+            self.assertEqual(503, (await client.post(path, headers=key, json={"text": oversized})).status_code)
 
     async def test_wiki_views_render_links_headings_and_pdfs(self):
         oauth, key = self._wiki_export_credentials()
@@ -5418,13 +5492,14 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             with self.db:
                 self.db.execute("UPDATE wiki_contents SET text='# Other page' WHERE page_id=1")
             dedup = await client.get(root + "export.html", headers=key)
-            self.assertEqual(1, dedup.text.count(">Other page</h"))
+            self.assertEqual(1, dedup.text.count('>Other page<a class="wiki-anchor"'))
+            self.assertNotIn("<h2>Other page</h2>", dedup.text)
             self.assertNotIn("Private", full.text)
             self.db.executescript("INSERT INTO settings VALUES('text_formatting','textile');")
             with self.db:
                 self.db.execute("UPDATE wiki_content_versions SET data='h1. Old title' WHERE version=2")
             old = await client.get(root + "abc/2.html", headers=key)
-            self.assertIn('<h1 id="Old-title">Old title</h1>', old.text)
+            self.assertIn('<h1 id="Old-title">Old title<a class="wiki-anchor" href="#Old-title" aria-label="Link to Old title"></a></h1>', old.text)
             for path, name in (("export.pdf", "cookbook.pdf"), ("abc/2.pdf", "abc.pdf")):
                 result = await client.get(root + path, headers=oauth)
                 self.assertEqual(200, result.status_code)
