@@ -10,7 +10,7 @@ from python_catalog import MAX_VALUES
 from python_core_issue_includes import MAX_DEPTH, _rows
 from python_core_issue_mail import enqueue_update
 from python_core_issue_policy import CORE_FIELDS
-from python_core_issues import project_access
+from python_core_issues import issue_row, project_access
 from python_core_journals import auto_watchers, record_journal
 from python_core_schedule import Schedule, circular
 from python_core_webhooks import enqueue_issue
@@ -237,7 +237,8 @@ class IssueTree:
             FROM issues i JOIN issue_statuses s ON s.id=i.status_id JOIN enumerations p ON p.id=i.priority_id
             WHERE i.parent_id=? ORDER BY i.lft
         """, (parent["id"],), MAX_VALUES)
-        if not children:
+        # A nested destroy keeps the original bounds until the last child is gone.
+        if not children and parent["rgt"] == parent["lft"] + 1:
             return {}
         values = {}
         if _derived(self.settings, "priority"):
@@ -259,11 +260,11 @@ class IssueTree:
         by_status = self.settings.get("issue_done_ratio") == "issue_status"
         if by_status and parent["default_done_ratio"] is not None:
             values["done_ratio"] = parent["default_done_ratio"]
-        elif _derived(self.settings, "done_ratio"):
+        elif children and _derived(self.settings, "done_ratio"):
             values["done_ratio"] = _progress(children, self._totals(children, parent["id"]), by_status)
         return {key: value for key, value in values.items() if value != parent[key]}
 
-    def roll_up(self, parent_id, *, recursive=True):
+    def roll_up(self, parent_id, *, recursive=True, snapshots=None, removing=()):
         seen = set()
         while parent_id:
             if parent_id in seen or len(seen) >= MAX_DEPTH:
@@ -275,7 +276,8 @@ class IssueTree:
             if not parent:
                 raise ValueError("Missing parent")
             values = self._derived_values(parent)
-            missing = materialize_issue_fields(self.db, parent_id)
+            # The deletion inventory already removed the subtree's custom values.
+            missing = parent_id not in removing and materialize_issue_fields(self.db, parent_id)
             if values or missing:
                 values["updated_on"] = self.stamp
                 columns = ",".join(f"{key}=?" for key in values)
@@ -285,6 +287,8 @@ class IssueTree:
                 if values.keys() & {"due_date", "start_date"}:
                     self.schedule.successors(parent_id, values.get("start_date", parent["start_date"]),
                                              values.get("due_date", parent["due_date"]), journal=False)
+            if snapshots is not None and parent_id not in removing and parent_id not in snapshots:
+                snapshots[parent_id] = issue_row(self.db, parent_id)
             if not recursive:
                 return
             parent_id = parent["parent_id"]
@@ -310,6 +314,19 @@ class IssueTree:
                 """, (iid,))
             self.roll_up(self.old)
         self.roll_up(self.new)
+
+    def removed(self, iid, snapshots):
+        """Close the gap left by a deleted subtree and refresh its surviving ancestors."""
+        if self.old:
+            left, right = self.issue["lft"], self.issue["rgt"]
+            width = right - left + 1
+            self.db.execute("""
+                UPDATE issues SET lft=lft-(lft>?)*?,rgt=rgt-(rgt>?)*? WHERE root_id=? AND rgt>?
+            """, (right, width, right, width, self.issue["root_id"], right))
+            _verify(self.db, self.issue["root_id"])
+            self.new = None
+            self.roll_up(self.old, snapshots=snapshots)
+            self.journal_parents(iid)
 
     def _hook(self, iid, pid, journal=None):
         if self.settings.get("webhooks_enabled") == "1":

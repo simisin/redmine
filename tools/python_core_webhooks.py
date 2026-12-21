@@ -16,7 +16,7 @@ from python_core_attachments import author_resolver
 from python_core_auth import Caller
 from python_core_custom_fields import _list_values
 from python_core_issue_includes import visible_journal
-from python_core_issues import issue_item, project_access
+from python_core_issues import _marks, issue_item, project_access
 from python_core_news import SELECT, news_item
 from python_core_project_tree import permitted
 from python_core_projects import ProjectUnavailable
@@ -103,7 +103,41 @@ def enqueue_issue(db, project, iid, *, event="issue.created", journal=None, crea
     _enqueue(db, project, event, lambda hook: _issue_payload(db, project, iid, hook, event, journal, created_row))
 
 
-def _enqueue(db, project, event, render):
+class DeletionEvents:
+    """Capture per-subscriber snapshots before deletion and bound the entire batch."""
+
+    def __init__(self, db, ids, now):
+        self.db = db
+        self.removed = set(ids)
+        self.stamp = now.astimezone().isoformat(timespec="seconds")
+        self.by_issue = {}
+        self.size = self.count = 0
+
+    def capture(self, row):
+        event = "issue.deleted"
+        iid, pid = row["id"], row["project_id"]
+
+        def render(hook):
+            access = project_access(self.db, caller=Caller(hook, None), project_id=pid)
+            visible, args = access.visible()
+            if not self.db.execute(f"SELECT 1 FROM issues i WHERE i.id=? AND {visible}", (iid, *args)).fetchone():
+                return None
+            data = issue_item(self.db, iid, access)
+            if row["parent_id"] in self.removed:
+                data.pop("parent", None)
+            if row["rgt"] > row["lft"] + 1:
+                data["total_estimated_hours"] = 0.0
+            return json_bytes({"type": event, "timestamp": self.stamp, "data": {"issue": data}})
+
+        batch = _deliveries(self.db, {"id": pid}, event, render)
+        self.size += sum(len(entry[-1]) for entry in batch)
+        self.count += len(batch)
+        if self.size > 8 * 1024 * 1024 or self.count > MAX_ROWS:
+            raise ValueError("Too many deletion events")
+        self.by_issue[iid] = batch
+
+
+def _deliveries(db, project, event, render):
     deliveries = []
     total = 0
     for hook, endpoint in _subscriptions(db, project, event):
@@ -114,10 +148,50 @@ def _enqueue(db, project, event, render):
         if len(payload) > 60 * 1024 or total > 8 * 1024 * 1024:
             raise ValueError("Webhook payload limit exceeded")
         deliveries.append((project["id"], hook["hook_id"], hook["id"], endpoint, event, payload))
+    return deliveries
+
+
+def _enqueue(db, project, event, render):
+    save_deliveries(db, _deliveries(db, project, event, render))
+
+
+def save_deliveries(db, deliveries):
     db.executemany("""
         INSERT INTO python_webhook_deliveries(project_id,webhook_id,user_id,endpoint_hash,event,payload)
         VALUES(?,?,?,?,?,?)
     """, deliveries)
+
+
+def _deleted_visible(db, project, hook, item):
+    # The live row is gone. Apply the current tracker, membership and privacy rules
+    # to the original issue attributes before releasing its deletion snapshot.
+    pid = project["id"]
+    if item["project"]["id"] != pid or db.execute("SELECT 1 FROM issues WHERE id=?", (item["id"],)).fetchone():
+        return False
+    access = project_access(db, caller=Caller(hook, None), project_id=pid)
+    visible, args = access.visible()
+    original = (pid, item["tracker"]["id"], item["is_private"],
+                item.get("author", {}).get("id"), item.get("assigned_to", {}).get("id"))
+    if not db.execute(f"""
+        SELECT 1 FROM (SELECT ? AS project_id,? AS tracker_id,? AS is_private,? AS author_id,? AS assigned_to_id) i
+        WHERE {visible}
+    """, (*original, *args)).fetchone():
+        return False
+    if "spent_hours" in item and pid not in access.show_hours:
+        return False
+    roles = [role["id"] for role in access.roles[pid]]
+    fields = [field["id"] for field in item.get("custom_fields", [])]
+    if fields:
+        count = db.execute(f"""
+            SELECT count(*) FROM custom_fields f WHERE f.type='IssueCustomField' AND f.id IN ({_marks(fields)})
+            AND (f.is_for_all=1 OR f.id IN (SELECT custom_field_id FROM custom_fields_projects WHERE project_id=?))
+            AND f.id IN (SELECT custom_field_id FROM custom_fields_trackers WHERE tracker_id=?)
+            AND (? OR f.visible=1 OR f.id IN (SELECT custom_field_id FROM custom_fields_roles
+                                             WHERE role_id IN ({_marks(roles)})))
+        """, (*fields, pid, original[1], access.admin, *roles)).fetchone()[0]
+        if count != len(fields):
+            return False
+    return True
 
 
 def _target(db, row):
@@ -125,14 +199,19 @@ def _target(db, row):
         return None
     project = db.execute("SELECT id,status,is_public FROM projects WHERE id=? AND status=1",
                          (row["project_id"],)).fetchone()
-    if not project or row["event"] not in ("issue.created", "issue.updated", "news.created", "news.updated", "news.deleted"):
+    if not project or row["event"] not in (
+        "issue.created", "issue.updated", "issue.deleted", "news.created", "news.updated", "news.deleted",
+    ):
         return None
     for hook, endpoint in _subscriptions(db, project, row["event"], row["webhook_id"]):
         if hook["id"] == row["user_id"] and endpoint == row["endpoint_hash"]:
             if row["event"].startswith("issue."):
                 data = json.loads(row["payload"])["data"]
                 jid = data.get("journal", {}).get("id")
-                if _issue_payload(db, project, data["issue"]["id"], hook, row["event"], jid) != row["payload"]:
+                if row["event"] == "issue.deleted":
+                    if not _deleted_visible(db, project, hook, data["issue"]):
+                        return None
+                elif _issue_payload(db, project, data["issue"]["id"], hook, row["event"], jid) != row["payload"]:
                     return None
             secret = db.execute("SELECT secret FROM webhooks WHERE id=?", (hook["hook_id"],)).fetchone()[0]
             return hook["url"], secret, row["payload"]
