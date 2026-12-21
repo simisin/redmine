@@ -160,6 +160,41 @@ def decode_creation(headers, body, params, options):
                        form_fields=lambda pairs: _form(extract(pairs), "issue"))
 
 
+def decode_wiki(headers, body, params):
+    """Keep the controller's section selector separate from page attributes."""
+    def fields(pairs, form):
+        page, content = [], []
+        for key, value in pairs:
+            if key in ("section", "section_hash"):
+                if key in params:
+                    raise InvalidProjectQuery
+                params[key] = value
+            elif (form and key.startswith("content[")) or (not form and key == "content"):
+                content.append((key, value))
+            else:
+                page.append((key, value))
+        if not content:
+            return _form(page, "wiki_page") if form else _json(dict(page), "wiki_page")
+        if "section" not in params:
+            raise InvalidProjectQuery
+        attrs = _form(page, "wiki_page") if form else _json({"wiki_page": {}, **dict(page)}, "wiki_page")
+        edit = _form(content, "content") if form else _json(dict(content), "content")
+        names = {"text", "version", "comments"}
+        if attrs.keys() & names or edit.keys() - names:
+            raise InvalidProjectQuery
+        return {**attrs, **edit}
+
+    def json_fields(data):
+        if not isinstance(data, dict):
+            raise InvalidProjectQuery
+        return fields(data.items(), False)
+
+    if not body:
+        return {}
+    return decode_body(headers, body, json_fields=json_fields, xml_fields=lambda root: _xml(root, "wiki_page"),
+                       form_fields=lambda pairs: fields(pairs, True))
+
+
 def decode_issue_update(headers, body):
     """Rails accepts time_entry alongside issue, never inside its attributes."""
     def json_fields(data):

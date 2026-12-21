@@ -32,6 +32,7 @@ import python_core_storage as storage
 import python_core_webhook_http as webhook_http
 import python_core_webhooks as webhooks
 import python_core_wiki_mail as wiki_mail
+from python_core_wiki_sections import section_hash
 from python_core_locale import LOCALES, format_date
 from python_core_projects import ProjectUnavailable
 from python_core import CATALOG, PythonCore, create_app
@@ -4919,6 +4920,85 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         wiki_mail.initialize(self.path)
         return credentials
+
+    async def test_wiki_sections_concurrent_edits_and_conflicts(self):
+        oauth, key, _ = self._wiki_credentials()
+        path = "/projects/1/wiki/abc.json"
+        first, last = "# One\n\n## Child\n\n##1", "# Last"
+        with self.db:
+            self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2", (first + "\n\n" + last,))
+        async with self._account_client(wiki_mode="oauth+api-key", wiki_write_mode="oauth+api-key") as client:
+            edits = await asyncio.gather(
+                client.patch(path, headers=oauth, json={"section": 1, "section_hash": section_hash(first),
+                                                        "content": {"version": 3, "text": "# Updated\n\n## Child"}}),
+                client.put(path, headers=key, data={"section": "3", "section_hash": section_hash(last),
+                                                    "wiki_page[version]": "3", "wiki_page[text]": "# Done"}))
+            # Keep section numbers stable across the two concurrent edits.
+            self.assertEqual([204, 204], [edit.status_code for edit in edits])
+            page = (await client.get(path, headers=key)).json()["wiki_page"]
+            self.assertEqual((5, "# Updated\n\n## Child\n\n# Done"), (page["version"], page["text"]))
+            token = section_hash("# Done")
+            edits = await asyncio.gather(*(client.patch(path, headers=oauth, json={
+                "section": 3, "section_hash": token, "wiki_page": {"text": f"# Draft {n}"}}) for n in range(2)))
+            self.assertEqual([204, 409], sorted(edit.status_code for edit in edits))
+            self.assertEqual((6,), self.db.execute("SELECT version FROM wiki_contents WHERE page_id=2").fetchone())
+            self.assertEqual((3,), self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone())
+            old = await client.get("/projects/1/wiki/abc/5.json", headers=key)
+            self.assertEqual(page["text"], old.json()["wiki_page"]["text"])
+
+    async def test_wiki_sections_textile_form_xml_and_deletion(self):
+        oauth, key, _ = self._wiki_credentials()
+        path = "/projects/1/wiki/abc"
+        section = "h2.\tSub\r\n\r\n<pre>\r\n\r\nh2. Hidden\r\n</pre>"
+        with self.db:
+            self.db.execute("INSERT INTO settings VALUES('text_formatting','textile')")
+            self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2",
+                            ("h1. Book\r\n\r\n" + section + "\r\n\r\nh2. End",))
+        async with self._account_client(wiki_mode="oauth+api-key", wiki_write_mode="oauth+api-key") as client:
+            edit = {"section": "2", "section_hash": section_hash(section), "content[text]": "h2. New",
+                    "content[comments]": "Notes", "content[version]": "1"}
+            response = await client.put(path + ".json", headers=key, data=edit)
+            self.assertEqual(204, response.status_code)
+            self.assertEqual(("h1. Book\n\nh2. New\n\nh2. End", "Notes", 4), self.db.execute(
+                "SELECT text,comments,version FROM wiki_contents WHERE page_id=2").fetchone())
+            headers = {**oauth, "Content-Type": "application/xml"}
+            response = await client.patch(path + ".xml?section=2", headers=headers,
+                                          content=b"<wiki_page><text/></wiki_page>")
+            self.assertEqual(204, response.status_code)
+            page = (await client.get(path + ".json", headers=key)).json()["wiki_page"]
+            self.assertEqual("h1. Book\n\nh2. End", page["text"])
+            response = await client.patch(path + ".json?section=1", headers=key, json={"wiki_page": {"text": " "}})
+            self.assertEqual(422, response.status_code)
+
+    async def test_wiki_sections_reject_invalid_edits_without_side_effects(self):
+        oauth, key, _ = self._wiki_credentials()
+        path = "/projects/1/wiki/abc.json"
+        attrs = {"wiki_page": {"text": "Partial", "title": "Discarded"}}
+        self.db.executescript("UPDATE wiki_contents SET text='# Start' WHERE page_id=2;")
+        async with self._account_client(wiki_write_mode="oauth+api-key") as client:
+            for query, extra, expected in (
+                ("?section=1", {"section": 1}, 400), ("?section_hash=old", {}, 400),
+                ("?section=1&section_hash=old", {"section_hash": "old"}, 400),
+                ("?section=1", {"content": {"text": "Other"}}, 400),
+                ("", {"section": True}, 400), ("", {"section": 0}, 400), ("", {"section_hash": []}, 400),
+                ("?section=2", {}, 404), ("?section=2&section_hash=old", {}, 409),
+                ("?section=1", {"section_hash": "old"}, 409),
+            ):
+                response = await client.patch(path + query, headers=key, json={**attrs, **extra})
+                self.assertEqual(expected, response.status_code, (query, extra))
+            create = await client.put("/projects/1/wiki/New_page.json?section=1", headers=oauth, json=attrs)
+            self.assertEqual(404, create.status_code)
+            self.db.executescript("INSERT INTO settings VALUES('text_formatting','none');")
+            self.assertEqual(400, (await client.put(path + "?section=1", headers=key, json=attrs)).status_code)
+            with self.db:
+                self.db.execute("UPDATE settings SET value='common_mark' WHERE name='text_formatting'")
+                self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2", ("あ" * 16382 + "\n# X",))
+            self.assertEqual(400, (await client.put(path + "?section=1", headers=key, json=attrs)).status_code)
+            self.assertEqual(("abc", 3), self.db.execute(
+                "SELECT title,version FROM wiki_pages JOIN wiki_contents ON page_id=wiki_pages.id WHERE page_id=2"
+            ).fetchone())
+            for table in ("python_wiki_notifications", "python_webhook_deliveries"):
+                self.assertIsNone(self.db.execute(f"SELECT 1 FROM {table}").fetchone())
 
     async def test_wiki_writes_modes_protection_and_history(self):
         oauth, key, _ = self._wiki_credentials()
