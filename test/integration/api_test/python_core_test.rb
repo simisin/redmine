@@ -4026,6 +4026,44 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native wiki issue links match Rails classes, labels, titles and destinations' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    path = '/projects/ecookbook/wiki/Another_page'
+    content = WikiPage.find(2).content
+    previous = content.text
+    source = <<~TEXT
+      {{issue(1)}}
+
+      {{issue(1, project=true, tracker=false)}}
+
+      {{issue(1, subject=false, tracker=false)}}
+
+      {{issue(2, subject=invalid, project=false)}}
+
+      {{issue(999999)}}
+    TEXT
+    content.update_column(:text, source)
+    log_user('jsmith', 'jsmith')
+    with_settings(:text_formatting => 'none') do
+      get path
+      assert_response :success
+      links = lambda do |page|
+        page.css('a.issue').map {|a| [a['href'], a['class'], a['title'], a.text, a.parent.text.strip]}
+      end
+      expected = links.call(css_select('.wiki.wiki-page').first)
+      assert_equal 4, expected.size
+      result = native_responses([path], :auth_headers => headers).first
+      assert_equal 200, result['status']
+      article = Nokogiri::HTML(result['wiki_html']).at_css('article')
+      assert_equal expected, links.call(article)
+      assert_includes article.text, '#999999'
+    end
+  ensure
+    content.update_column(:text, previous) if content && previous
+    token&.destroy!
+  end
+
   test 'native wiki recent pages match Rails time labels, limits and tied updates' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}

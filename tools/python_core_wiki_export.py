@@ -15,7 +15,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from python_catalog import MAX_BODY, LoginRequired, _identity
 from python_core_attachments import add_attachments, author_resolver
@@ -25,11 +24,11 @@ from python_core_projects import (
 )
 from python_core_resources import project_wiki, resource_permissions, wiki_page_rows
 from python_core_storage import FileChanges
-from python_core_time_policy import ZONES
 from python_core_wiki import (
-    MAX_TEXT, WIKI_ROOT, WIKI_TITLE, WIKI_VERSION, WikiRedirect, _content, _one, _page, _redirect,
+    MAX_TEXT, WIKI_ROOT, WIKI_TITLE, WIKI_VERSION, WikiRedirect, _content, _one, _page, _redirect, user_zone,
 )
 from python_core_wiki_attachments import prepare_images
+from python_core_wiki_issues import resolve_issues
 from python_core_wiki_links import resolve_links, wiki_base
 from python_core_wiki_names import SEGMENT_SAFE, _titleize
 from python_core_wiki_recent import resolve_recent
@@ -68,17 +67,6 @@ class WikiDocument:
         if self.filename:
             headers.append((b"content-disposition", _disposition(self.filename, media.decode(), attachment=True)))
         return headers
-
-
-def _user_zone(db, uid):
-    row = _one(db.execute("SELECT time_zone FROM user_preferences WHERE user_id=? LIMIT 2", (uid,)).fetchall())
-    if row is None:
-        row = _one(db.execute("SELECT value FROM settings WHERE name='default_users_time_zone' LIMIT 2").fetchall())
-    name = row[0] if row and row[0] else "UTC"
-    try:
-        return ZoneInfo(ZONES.get(name, name))
-    except ZoneInfoNotFoundError as error:
-        raise ValueError("Unknown Wiki export timezone") from error
 
 
 def _zip(pages, zone):
@@ -145,7 +133,7 @@ def editable(db, caller, grants, page, title):
 
 
 def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool, origin: str,
-                   thumbnails: str, language: bytes, credential=None, *, editor_enabled=False,
+                   thumbnails: str, language: bytes, credential=None, *, editor_enabled=False, issue_links=False,
                    files: Path | None = None) -> WikiDocument | WikiRedirect:
     index, fmt = route["index"], route["format"] or "html"
     listing = index in ("index", "date_index")
@@ -211,7 +199,7 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             elif create and editable(db, caller, grants, page, title):
                 pages[pid]["edit"] = True
         if fmt == "zip":
-            zone = _user_zone(db, caller.user["id"])
+            zone = user_zone(db, caller.user["id"])
         elif not listing and fmt in ("html", "pdf"):
             links, includes = resolve_links(db, caller, project, wiki, ((p["title"], p["text"]) for p in pages.values()))
             if fmt == "pdf" or files is not None:
@@ -220,7 +208,8 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 storage = FileChanges(path, files) if download else None
                 prepare_images(db, pages, includes, storage=storage, thumbnails=thumbnails)
             formatting = wiki_format(db)
-            texts = (page["text"] for group in (pages, includes) for page in group.values())
+            texts = [page["text"] for group in (pages, includes) for page in group.values()]
+            issues = resolve_issues(db, caller, texts) if issue_links else {}
             recent = resolve_recent(db, caller, project, texts)
 
     # Release the snapshot and token-use transaction before compression or layout.
@@ -236,7 +225,8 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             items[0]["sections"] = section_levels(items[0]["text"], formatting)
         content = _render(dict(pages=items, project=name, base=base, formatting=formatting, pdf=fmt == "pdf",
                                create=create and not download, links=links, includes=includes, recent=recent, origin=origin,
-                               multiple=bool(index), inline=not download, export=export, edits=edits, version=version))
+                               issues=issues, multiple=bool(index), inline=not download, export=export,
+                               edits=edits, version=version))
     policy = CSP
     if files is not None and fmt == "html" and not listing:
         if download:

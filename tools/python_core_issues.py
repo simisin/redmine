@@ -391,6 +391,12 @@ def _hours(value):
     return float(value) if value is not None else None
 
 
+def done_ratio(row, settings):
+    if settings.get("issue_done_ratio") == "issue_status" and row["default_done_ratio"] is not None:
+        return row["default_done_ratio"]
+    return row["done_ratio"]
+
+
 def _items(db, rows, access, settings, resolve):
     estimates, times = _totals(db, rows, access)
     people = resolve({_id(r[k]) for r in rows for k in ("author_id", "assigned_to_id") if r[k]})
@@ -409,12 +415,9 @@ def _items(db, rows, access, settings, resolve):
         item["status"]["is_closed"] = _boolean(row["is_closed"])
         if row["parent_id"] is not None:
             item["parent"] = {"id": _id(row["parent_id"])}
-        ratio = row["done_ratio"]
-        if settings.get("issue_done_ratio") == "issue_status" and row["default_done_ratio"] is not None:
-            ratio = row["default_done_ratio"]
         item.update(subject=_text(row["subject"], required=True), description=_text(row["description"]),
                     start_date=_date(row["start_date"]), due_date=_date(row["due_date"]),
-                    done_ratio=ratio, is_private=_boolean(row["is_private"]), estimated_hours=_hours(row["estimated_hours"]),
+                    done_ratio=done_ratio(row, settings), is_private=_boolean(row["is_private"]), estimated_hours=_hours(row["estimated_hours"]),
                     total_estimated_hours=_hours(estimates.get(iid, row["estimated_hours"])))
         if row["project_id"] in access.show_hours:
             spent, total = times.get(iid, (0.0, 0.0))
@@ -508,13 +511,13 @@ def read_queries(path: Path, extension: str, query: bytes, nometa: bool,
 
 def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 origin: str, thumbnails: str, language: bytes = b"",
-                *, credential: tuple[bytes, bytes] | None = None) -> bytes:
+                *, credential: tuple[bytes, bytes] | None = None, render_detail=None):
     detail = route["id"]
     allowed = {"include"} if detail else PARAMS | {"include"} | CONDITIONS
     params = query_parameters(query, allowed, extra=None if detail else CUSTOM_FIELD)
     direct = {k: v for k, v in params.items() if k in CONDITIONS or CUSTOM_FIELD.fullmatch(k)}
     requested = issue_includes(params.pop("include", ""), bool(detail))
-    if (route["key"] and "project_id" in params) or params.get("project_id") == "":
+    if (not detail and route["key"] and "project_id" in params) or params.get("project_id") == "":
         raise InvalidProjectQuery
     offset, limit = pagination(params)
     if "query_id" in params and (direct or params.keys() & (FILTERS | {"issue_id", "subproject_id"})):
@@ -522,6 +525,8 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
     metadata = {}
     group = group_field = None
     with resource_snapshot(path, credential) as (db, caller):
+        if render_detail and caller is None:
+            raise LoginRequired
         policy = db.execute(
             "SELECT name, value FROM settings WHERE name IN ('display_subprojects_issues','issue_done_ratio',"
             "'default_language','force_default_language_for_anonymous') LIMIT 5"
@@ -567,5 +572,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         if items and requested:
             add_includes(db, access, items, requested, bool(detail), origin, thumbnails, resolve)
         if detail:
+            if render_detail:
+                return render_detail(items[0])
             return document("issue", items[0], route["format"])
         return document("issues", items, route["format"], **metadata)
