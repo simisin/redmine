@@ -2294,6 +2294,118 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 (str(iid),)).fetchall())
             self.assertEqual([(3,)], self.db.execute("SELECT id FROM attachments WHERE id IN (?,3)", (iid,)).fetchall())
 
+    def _deletion_credentials(self):
+        credentials = self._subtree_credentials()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :delete_issues\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='view_issues delete_issues';
+            UPDATE webhooks SET events='---\n- issue.deleted\n- issue.updated\n' WHERE id=3;
+            UPDATE issues SET is_private=0 WHERE id=2;
+            DELETE FROM attachments WHERE container_type='Issue';
+            CREATE TABLE active_storage_attachments(record_type TEXT,record_id INTEGER);
+            ALTER TABLE time_entries ADD COLUMN id INTEGER;
+            UPDATE time_entries SET id=rowid;
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value)
+                VALUES('TimeEntry',1,51,'entry');
+            INSERT INTO watchers(watchable_type,watchable_id,user_id) VALUES('Issue',2,21);
+            INSERT INTO changesets_issues VALUES(1,1),(1,5),(1,3);
+            INSERT INTO reactions VALUES('Issue',2),('Journal',1),('Issue',3);
+            INSERT INTO issue_relations VALUES(4,3,2,'relates',NULL);
+        """)
+        return credentials
+
+    async def test_issue_delete_modes_scopes_and_invalid_time_choices(self):
+        oauth, key, _ = self._deletion_credentials()
+        path = "/issues/1.json"
+        async with self._account_client(issue_update_mode="oauth+api-key") as client:
+            self.assertEqual(405, (await client.delete(path, headers=oauth)).status_code)
+        async with self._account_client(issue_delete_mode="oauth") as client:
+            self.assertEqual(401, (await client.delete(path)).status_code)
+            self.assertEqual(403, (await client.delete(path, headers=key)).status_code)
+            unsupported = await client.patch(path, headers=oauth)
+            self.assertEqual(405, unsupported.status_code)
+            self.assertEqual("GET, HEAD, DELETE", unsupported.headers["allow"])
+            self.assertEqual(404, (await client.delete("/issues/404.xml", headers=oauth)).status_code)
+            for scope in ("view_issues", "delete_issues"):
+                self.db.execute("UPDATE oauth_access_tokens SET scopes=?", (scope,))
+                self.db.commit()
+                self.assertEqual(403, (await client.delete(path, headers=oauth)).status_code)
+            self.db.executescript("""
+                UPDATE oauth_access_tokens SET scopes='view_issues delete_issues';
+                INSERT INTO settings VALUES('timelog_required_fields','---\n- issue_id\n');
+            """)
+            before = list(self.db.iterdump())
+            for suffix, status in (("?todo=reassign&reassign_to_id=5", 406), ("?todo=reassign&reassign_to_id=3", 406),
+                                   ("?todo=nullify", 406), ("?todo=unknown", 400), ("?todo=destroy&todo=nullify", 400)):
+                self.assertEqual(status, (await client.delete(path + suffix, headers=oauth)).status_code, suffix)
+                self.assertEqual(before, list(self.db.iterdump()))
+            with patch("python_core_issue_deletion.MAX_RECORDS", 2):
+                response = await client.delete(path + "?todo=reassign&reassign_to_id=4", headers=oauth)
+                self.assertEqual(503, response.status_code)
+                self.assertEqual(before, list(self.db.iterdump()))
+            self.db.executescript("UPDATE issues SET root_id=2 WHERE id=2;")
+            self.assertEqual(503, (await client.delete(path, headers=oauth)).status_code)
+
+    async def test_issue_delete_subtree_race_and_delivery_revocation(self):
+        oauth, key, _ = self._deletion_credentials()
+        async with self._account_client(issue_delete_mode="oauth+api-key") as client:
+            results = await asyncio.gather(*(client.delete("/issues/1.json", headers=h) for h in (oauth, key)))
+            self.assertEqual([204, 404], sorted(result.status_code for result in results))
+        self.assertEqual([(3,), (4,)], self.db.execute("SELECT id FROM issues ORDER BY id").fetchall())
+        for table in ("time_entries", "journals", "journal_details", "issue_relations", "issue_sprint_assignments",
+                      "git_host_change_request_issue_links"):
+            self.assertEqual([], self.db.execute(f"SELECT * FROM {table}").fetchall(), table)
+        self.assertEqual([(1, 3)], self.db.execute("SELECT * FROM changesets_issues").fetchall())
+        self.assertEqual([("Issue", 3)], self.db.execute(
+            "SELECT * FROM reactions WHERE reactable_type IN ('Issue','Journal')").fetchall())
+        self.assertEqual([], self.db.execute(
+            "SELECT id FROM custom_values WHERE customized_type='TimeEntry' AND customized_id=1").fetchall())
+        self.assertEqual([], self.db.execute(
+            "SELECT id FROM custom_values WHERE customized_type='Issue' AND customized_id IN (1,2,5)").fetchall())
+        self.assertEqual([], self.db.execute("SELECT id FROM watchers WHERE watchable_type='Issue'").fetchall())
+        with patch("python_core_webhook_http.post", return_value="sent") as send:
+            self.assertEqual("sent", webhooks.deliver_next(self.path, None))
+            payload = json.loads(send.call_args.args[2])
+            self.assertEqual("issue.deleted", payload["type"])
+            self.db.executescript("UPDATE roles SET permissions='---\n- :use_webhooks\n' WHERE id IN (8,9);")
+            self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
+            self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
+            self.assertEqual("empty", webhooks.deliver_next(self.path, None))
+            self.assertEqual(1, send.call_count)
+
+    async def test_issue_delete_shared_files_and_transaction_rollback(self):
+        oauth, key, root = self._deletion_credentials()
+        async with self._account_client(files=root, issue_delete_mode="oauth+api-key",
+                                        attachment_write_mode="oauth+api-key") as client:
+            upload = await self._binary(client, key, b"shared file")
+            filename = self._disk_file(root, upload["id"])
+            self.db.execute("UPDATE attachments SET container_type='Issue',container_id=1 WHERE id=?", (upload["id"],))
+            self.db.execute("""
+                INSERT INTO attachments(container_type,container_id,disk_filename,disk_directory,digest,filesize)
+                SELECT 'Issue',3,disk_filename,disk_directory,digest,filesize FROM attachments WHERE id=?
+            """, (upload["id"],))
+            self.db.executescript("DROP TABLE python_webhook_deliveries;")
+            before = list(self.db.iterdump())
+            result = await client.request("DELETE", "/issues/1.xml", headers=oauth, json={"todo": "nullify"})
+            self.assertEqual(503, result.status_code)
+            self.assertEqual(before, list(self.db.iterdump()))
+            self.assertEqual(b"shared file", filename.read_bytes())
+            webhooks.initialize(self.path)
+            result = await client.request("DELETE", "/issues/1.xml", headers=key, data={"todo": "nullify"})
+            self.assertEqual(204, result.status_code)
+            self.assertEqual([(None,)] * 3, self.db.execute("SELECT issue_id FROM time_entries").fetchall())
+            self.assertEqual([("entry",)], self.db.execute(
+                "SELECT value FROM custom_values WHERE customized_type='TimeEntry' AND customized_id=1").fetchall())
+            self.assertEqual(b"shared file", filename.read_bytes())
+            self.db.executescript("UPDATE issues SET project_id=1 WHERE id=3; DROP TABLE python_webhook_deliveries;")
+            before = list(self.db.iterdump())
+            self.assertEqual(503, (await client.delete("/issues/3.json", headers=oauth)).status_code)
+            self.assertEqual(before, list(self.db.iterdump()))
+            self.assertEqual(b"shared file", filename.read_bytes())
+            webhooks.initialize(self.path)
+            self.assertEqual(204, (await client.delete("/issues/3.json", headers=oauth)).status_code)
+            self.assertFalse(filename.exists())
+
     def _copy_credentials(self):
         credentials = self._tree_credentials()
         self.db.executescript("""

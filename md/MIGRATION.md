@@ -292,7 +292,7 @@ Drain update mail separately from creation mail using the local relay. Keep the 
 python3 tools/python_core_issue_mail.py deliver-update-next "$DATABASE" --smtp-port "$SMTP_PORT"
 ```
 
-Keep combined time logging, deletion and plugin callbacks on Rails. The standalone worker uses simplified mail formatting. Full template, mention and multi-attachment callback parity still need comparison. Default routing remains on Rails.
+Keep combined time logging and plugin callbacks on Rails. The standalone worker uses simplified mail formatting. Full template, mention and multi-attachment callback parity still need comparison. Default routing remains on Rails.
 
 #### Parent and child issues
 
@@ -337,6 +337,28 @@ When moving a branch, check the original parent against the destination's cross-
 Each following child keeps its tracker. If that tracker is unavailable in the destination, the entire move fails with HTTP 422. Validate each child's fields before checking the destination column's WIP limit. Include the selected issue and previously accepted children when counting slots. Compare the nested error messages and verify that the original projects, locks, tree bounds and queued events remain intact after a rejection.
 
 Check custom values, categories, versions, time entries, sprint assignments and Git links for every moved issue. Recalculate parent fields from the bottom up. Compare the selected issue's journal and any affected parent history with Rails. Automatically moved children can produce update webhooks without separate user edit journals.
+
+### Issue deletion
+
+Use a disposable plugin-free SQLite copy and the [authenticated transport](#authenticated-account-reads). Initialize the [issue update mail queue](#issue-updates) and the [webhook queue](#news-webhooks) if subscriptions are enabled. Set `REDMINE_PYTHON_CORE_ISSUE_DELETE_MODE=oauth` or `oauth+api-key` to opt in. The default is `off`. Read, create and update switches do not enable deletion.
+
+**DELETE removes the entire subtree, including descendants in other projects.** Rails checks visibility and tracker-level `delete_issues` on the requested issue in an active project. Descendant removal runs as a model callback without a separate delete permission check on each child. OAuth also needs the corresponding scopes, including `view_issues`.
+
+Send DELETE to `/issues/{id}.json` or `/issues/{id}.xml`. For example, `DELETE /issues/42.json?todo=reassign&reassign_to_id=57` moves the logged time to issue 57 and deletes issue 42 and its descendants. Pass each option once using query parameters, top-level JSON or form fields. A successful request returns 204. Repeating it returns 404.
+
+| Time option | Effect when the subtree has positive total hours |
+| --- | --- |
+| Omitted or `todo=destroy` | Delete time entries and their custom values. |
+| `todo=nullify` | Keep entries on their projects and clear the issue links. The site must allow time without an issue. |
+| `todo=reassign` | Move entries to `reassign_to_id` in the requested issue's project. The target must be outside the deleted subtree. |
+
+As in Rails, a nonpositive total bypasses the time choices and entries are deleted with their issues. Required issue links and invalid reassignment destinations return 406 without changes. The standalone API returns an empty body for this status. Unknown options and malformed identifiers return 400.
+
+Verify the surviving tree, parent progress, child removal journals and mail. Check that relations, changeset associations, reactions, watchers, journal details, sprint assignments and Git host issue links disappear only for deleted records. For ordinary attachments enable [attachment writes](#binary-uploads-and-attachment-writes) with the same credentials and verified storage. Shared files remain until the last reference is gone. [Physical cleanup](#physical-cleanup) follows commit.
+
+For `issue.deleted` compare per-subscriber snapshots and event order with Rails. The [worker](#news-webhooks) checks the active subscription, endpoint, current issue and field permissions and absence of the deleted ID before delivery. Protect queue data because it can include deleted content. An unsuccessful database write rolls back tree changes, time handling, attachment jobs and deliveries together.
+
+Keep larger operations on Rails. Limits include 256 issues per deletion, 2,048 nodes in the original tree, 32 levels below its root, 2,048 ordinary attachments, 32,768 dependent records and 256 deletion deliveries totaling at most 8 MiB. Inconsistent trees, unsupported Active Storage or attachment custom values and missing required queues return 503.
 
 ### Issue watcher writes
 
@@ -667,7 +689,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, implement issue deletion. Compare issue and descendant permissions, time entry handling, attachment cleanup, nested set changes, related journals, notifications and transaction rollback with Rails. Verify combined time logging separately. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, extend [issue updates](#issue-updates) to include [time entry writes](#time-entry-writes) in the same transaction. Compare role and tracker grants, time validation, custom fields, journal changes and rollback with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

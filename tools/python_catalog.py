@@ -409,6 +409,12 @@ class WriteOperation(Enum):
         "project_id", "tracker_id", "subject", "description", "status_id", "assigned_to_id", "category_id",
         "fixed_version_id", "estimated_hours", "is_private", "closed_on",
     )})
+    DELETE_ISSUE = frozenset(_ISSUE_TREE | _REMOVE_FILES | _WEBHOOK | {
+        (sqlite3.SQLITE_UPDATE, "time_entries", "issue_id"), (sqlite3.SQLITE_UPDATE, "time_entries", "project_id"),
+    } | {(sqlite3.SQLITE_DELETE, table, None) for table in (
+        "issues", "issue_relations", "time_entries", "journal_details", "journals", "custom_values", "watchers",
+        "changesets_issues", "reactions", "issue_sprint_assignments", "git_host_change_request_issue_links",
+    )})
     DELIVER_ISSUE_UPDATES = frozenset((sqlite3.SQLITE_UPDATE, "python_issue_updates", column)
                                       for column in ("state", "sent_on"))
     DELIVER_ISSUES = frozenset((sqlite3.SQLITE_UPDATE, "python_issue_notifications", column)

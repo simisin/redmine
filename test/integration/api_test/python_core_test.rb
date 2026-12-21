@@ -30,7 +30,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
 
   def queue_adapter_for_test
     prefixes = %w[test_project_writes_ test_project_deletion_ test_file_writes_ test_content_notices_ test_content_webhooks_
-                  test_issue_creation_ test_issue_updates_]
+                  test_issue_creation_ test_issue_updates_ test_issue_deletion_]
     ActiveJob::QueueAdapters::TestAdapter.new if name.start_with?(*prefixes)
   end
 
@@ -60,12 +60,146 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     "WHERE journalized_type='Issue' ORDER BY id",
     'SELECT journal_id,property,prop_key,old_value,value FROM journal_details ORDER BY id',
     'SELECT id,issue_id,project_id FROM time_entries ORDER BY id',
+    "SELECT customized_id,custom_field_id,value FROM custom_values WHERE customized_type='TimeEntry' ORDER BY 1,2,3",
+    'SELECT changeset_id,issue_id FROM changesets_issues ORDER BY 1,2',
+    "SELECT reactable_type,reactable_id,user_id FROM reactions WHERE reactable_type IN ('Issue','Journal') ORDER BY id",
     'SELECT id,issue_from_id,issue_to_id,relation_type,delay FROM issue_relations ORDER BY id',
     "SELECT id,container_id,filename,disk_filename,disk_directory,digest,downloads,author_id,datetime(created_on) " \
     "FROM attachments WHERE container_type='Issue' ORDER BY id",
     'SELECT issue_id,project_sprint_id FROM issue_sprint_assignments ORDER BY issue_id',
     'SELECT id,issue_id,project_id,active,version,last_move_version FROM git_host_change_request_issue_links ORDER BY id'
   ].freeze
+
+  test 'issue deletion removes nested dependencies and preserves unrelated records' do
+    https!
+    user = User.generate!(:language => 'en')
+    role = Role.generate!(:permissions => [:view_issues, :delete_issues], :issues_visibility => 'default')
+    role.set_permission_trackers :delete_issues, [1]
+    role.save!
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1, 2])
+    User.add_to_project(user, project, role)
+    token = Token.create!(:user => user, :action => 'api')
+    sprint = ProjectSprint.create!(:project => project, :name => 'Work', :starts_on => Date.current,
+                                   :ends_on => Date.current + 7)
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0', :parent_issue_done_ratio => 'derived') do
+        attrs = {:project => project, :tracker_id => 1, :author => user, :status_id => 1}
+        parent = Issue.generate!(attrs.dup)
+        branch = Issue.generate!(attrs.merge(:parent_issue_id => parent.id))
+        child = Issue.generate!(attrs.merge(:tracker_id => 2, :parent_issue_id => branch.id, :done_ratio => 75))
+        sibling = Issue.generate!(attrs.merge(:parent_issue_id => parent.id, :done_ratio => 15))
+        IssueRelation.create!(:issue_from => child, :issue_to => sibling, :relation_type => 'relates')
+        IssueSprintAssignment.create!(:issue => child, :project_sprint => sprint)
+        child.add_watcher(user)
+        child.init_journal(user, 'Work')
+        child.update!(:subject => 'Revised')
+        entry = TimeEntry.generate!(:issue => child, :custom_field_values => {10 => '1'})
+        Issue.where(:project => project).update_all(:updated_on => 1.hour.ago)
+        steps = [
+          [:delete, "/issues/#{child.id}.json", nil, 403],
+          [:delete, "/issues/#{branch.id}.xml", nil, 204],
+          [:delete, "/issues/#{branch.id}.json", nil, 404]
+        ]
+        assert_issue_changes(steps, {'X-Redmine-API-Key' => token.value})
+        assert_not TimeEntry.exists?(entry.id)
+        assert_equal [sibling.id], parent.reload.children.ids
+        assert_equal 15, parent.done_ratio
+        assert_equal branch.id.to_s, parent.journals.last.details.first.old_value
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    project&.reload&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
+  test 'issue deletion keeps or reassigns time for entire branches' do
+    https!
+    user = User.generate!(:language => 'en', :admin => true)
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    token = Token.create!(:user => user, :action => 'api')
+    remote = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0', :timelog_required_fields => [],
+                    :cross_project_subtasks => 'system') do
+        attrs = {:project => project, :tracker_id => 1, :author => user, :status_id => 1}
+        source, target, other = Array.new(3) {Issue.generate!(attrs.dup)}
+        nested = Issue.generate!(attrs.merge(:project => remote, :parent_issue_id => source.id))
+        entries = [source, nested, other].map {|issue| TimeEntry.generate!(:issue => issue, :hours => 1)}
+        with_settings(:timelog_required_fields => ['issue_id']) do
+          steps = [
+            [:delete, "/issues/#{source.id}.json?todo=nullify", nil, 406],
+            [:delete, "/issues/#{source.id}.json?todo=reassign&reassign_to_id=#{nested.id}", nil, 406],
+            [:delete, "/issues/#{source.id}.json?todo=reassign&reassign_to_id=999999", nil, 406]
+          ]
+          assert_issue_changes(steps, {'X-Redmine-API-Key' => token.value})
+        end
+        steps = [
+          [:delete, "/issues/#{source.id}.json?todo=reassign&reassign_to_id=#{target.id}", nil, 204],
+          [:delete, "/issues/#{other.id}.xml?todo=nullify", nil, 204]
+        ]
+        assert_issue_changes(steps, {'X-Redmine-API-Key' => token.value})
+        assert_equal [target.id, target.id, nil], entries.map {|entry| entry.reload.issue_id}
+        assert_equal [project.id], entries.map(&:project_id).uniq
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    remote&.reload&.destroy!
+    project&.reload&.destroy!
+    user&.destroy!
+  end
+
+  test 'issue deletion compares parent mail and subscriber events with Rails' do
+    https!
+    user = User.generate!(:language => 'en', :admin => true)
+    user.pref.update!(:no_self_notified => '1')
+    reader = User.generate!(:language => 'en', :mail_notification => 'all')
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues, :use_webhooks])
+    User.add_to_project(reader, project, role)
+    token = Token.create!(:user => user, :action => 'api')
+    hook = Webhook.new(:user => reader, :events => %w[issue.deleted issue.updated], :active => true,
+                       :url => 'https://receiver.example/deletions')
+    hook.save!(:validate => false)
+    hook.projects << project
+    Rails.logger.silence do
+      with_settings(:notified_events => %w[issue_updated], :webhooks_enabled => '1',
+                    :protocol => 'https', :host_name => 'redmine.example') do
+        attrs = {:project => project, :tracker_id => 1, :author => user, :status_id => 1}
+        parent = Issue.generate!(attrs.merge(:subject => 'Remaining'))
+        branch = Issue.generate!(attrs.merge(:parent_issue_id => parent.id, :subject => 'Branch'))
+        Issue.generate!(attrs.merge(:parent_issue_id => branch.id, :subject => 'Leaf', :estimated_hours => 2,
+                                    :start_date => '2026-12-05', :done_ratio => 80))
+        Issue.generate!(attrs.merge(:parent_issue_id => branch.id, :subject => 'Second', :estimated_hours => 1,
+                                    :start_date => '2026-12-06', :done_ratio => 20))
+        Issue.where(:project => project).update_all(:updated_on => 1.hour.ago)
+        clear_enqueued_jobs
+        before = ActionMailer::Base.deliveries.size
+        steps = [[:delete, "/issues/#{branch.id}.json", nil, 204]]
+        assert_resource_writes(steps, {'X-Redmine-API-Key' => token.value}, :issue, []) do |path, result|
+          jobs = enqueued_jobs.select {|job| job[:job] == WebhookJob}
+          assert_equal jobs.pluck(:args), result.fetch('hooks'), path
+          assert_equal 3, jobs.count {|job| JSON.parse(job[:args].last)['type'] == 'issue.deleted'}
+          perform_enqueued_jobs(:only => Mailer::DeliveryJob)
+          messages = ActionMailer::Base.deliveries.drop(before)
+          assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('issue_mail')
+          assert_equal [reader.mail], messages.flat_map(&:to)
+        end
+      end
+    end
+  ensure
+    https!(false)
+    hook&.destroy!
+    token&.destroy!
+    project&.reload&.destroy!
+    role&.destroy!
+    reader&.destroy!
+    user&.destroy!
+  end
 
   test 'issue updates move between projects and remap fields and dependent rows' do
     https!
@@ -4273,7 +4407,12 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       end
       assert_equal expected, response.status, path
       assert_equal expected, result['status'], path
-      assert_equal Digest::SHA256.hexdigest(response.body), result['digest'], path
+      if expected == 406 && key == :issue && method == :delete
+        # Rails renders an environment-specific HTML exception page for invalid time choices.
+        assert_equal Digest::SHA256.hexdigest(''), result['digest'], path
+      else
+        assert_equal Digest::SHA256.hexdigest(response.body), result['digest'], path
+      end
       assert_equal response.headers['Location'], result['headers']['location'], path if expected == 201
       if [201, 422].include?(expected) && response.body.present?
         assert_equal response.headers['Content-Type'], result['headers']['content-type'], path
@@ -4621,6 +4760,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       import python_core_attachment_writes
       import python_core_storage
       import python_core_issue_tree
+      import python_core_issue_deletion
       import python_core_issue_updates
       import python_core_issue_writes
       import python_core_issue_mail
@@ -4646,6 +4786,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       python_core_project_writes.datetime = QueryClock
       python_core_content_writes.datetime = QueryClock
       python_core_issue_tree.datetime = QueryClock
+      python_core_issue_deletion.datetime = QueryClock
       python_core_issue_updates.datetime = QueryClock
       python_core_issue_writes.datetime = QueryClock
       python_core_attachment_writes.datetime = QueryClock
@@ -4671,7 +4812,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           notices = writes and any(path.endswith(("/add_attachment", "/comments")) for path in sys.argv[7:])
           creation = writes and any(method == "POST" and path.split("?")[0].endswith(("/issues.json", "/issues.xml"))
                                     for (method, _), path in zip(writes, sys.argv[7:]))
-          updating = writes and any(method in ("PUT", "PATCH") and path.startswith("/issues/")
+          updating = writes and any(method in ("PUT", "PATCH", "DELETE") and path.startswith("/issues/")
                                     for (method, _), path in zip(writes, sys.argv[7:]))
           if creation or updating:
               python_core_issue_mail.initialize(database)
@@ -4698,7 +4839,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            membership_write_mode=mode, role_mode=mode, group_mode=mode, group_write_mode=mode,
                            relation_mode=mode, relation_write_mode=mode, category_mode=mode, category_write_mode=mode,
                            version_mode=mode, version_write_mode=mode, project_write_mode=mode,
-                           issue_write_mode=mode, issue_update_mode=mode,
+                           issue_write_mode=mode, issue_update_mode=mode, issue_delete_mode=mode,
                            news_write_mode=mode, news_comment_mode=mode, document_write_mode=mode,
                            wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
                            file_write_mode=mode, document_attachment_mode=mode,
