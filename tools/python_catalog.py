@@ -435,6 +435,25 @@ class WriteOperation(Enum):
     })
     DELIVER_WEBHOOK = frozenset((sqlite3.SQLITE_UPDATE, "python_webhook_deliveries", column)
                                 for column in ("state", "finished_at"))
+    SAVE_WIKI = frozenset(_BIND_UPLOADS | _REMOVE_FILES | _WEBHOOK | {
+        (sqlite3.SQLITE_INSERT, table, None) for table in
+        ("wiki_pages", "wiki_contents", "wiki_content_versions", "wiki_redirects", "python_wiki_notifications")
+    } | {
+        (sqlite3.SQLITE_UPDATE, "wiki_contents", column) for column in
+        ("author_id", "text", "comments", "version", "updated_on")
+    } | {
+        (sqlite3.SQLITE_UPDATE, "wiki_pages", "parent_id"),
+        (sqlite3.SQLITE_UPDATE, "wiki_pages", "title"),
+        (sqlite3.SQLITE_UPDATE, "wikis", "start_page"),
+        (sqlite3.SQLITE_UPDATE, "wiki_redirects", "redirects_to"),
+        (sqlite3.SQLITE_DELETE, "wiki_redirects", None),
+    })
+    DELETE_WIKI = frozenset(_REMOVE_FILES | _WEBHOOK | {
+        (sqlite3.SQLITE_DELETE, table, None) for table in
+        ("wiki_pages", "wiki_contents", "wiki_content_versions", "wiki_redirects", "watchers")
+    } | {(sqlite3.SQLITE_UPDATE, "wiki_pages", "parent_id")})
+    DELIVER_WIKI = frozenset((sqlite3.SQLITE_UPDATE, "python_wiki_notifications", column)
+                             for column in ("state", "sent_on"))
     CREATE_NEWS = frozenset(_BIND_UPLOADS | _CONTENT_NOTICE | _WEBHOOK | {
         (sqlite3.SQLITE_INSERT, "news", None), (sqlite3.SQLITE_INSERT, "watchers", None),
     })

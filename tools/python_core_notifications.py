@@ -40,8 +40,9 @@ def _suppress_self(db, author):
     raise ValueError("Unsupported author preference")
 
 
-def recipients(db, project, author, module, uid=None, *, watched_news=None):
-    """New articles notify module watchers, replies notify watchers of the specific article."""
+def recipients(db, project, author, module, uid=None, *, watched_news=None, wiki=None):
+    """Combine project recipients with event-specific watchers and mentions."""
+    extra = {}
     suppress = _suppress_self(db, author)
     membership = "JOIN"
     eligible = "(m.mail_notification=1 OR u.mail_notification='all')"
@@ -62,6 +63,24 @@ def recipients(db, project, author, module, uid=None, *, watched_news=None):
                 )
             )
         """
+    elif module == "wiki":
+        membership = "LEFT JOIN"
+        wiki_id, page_id, mentions = wiki
+        extra = {"wiki": wiki_id, "page": page_id}
+        names = {f"mention{i}": value for i, value in enumerate(mentions)}
+        placeholders = ",".join(":" + key for key in names) or "NULL"
+        extra.update(names)
+        eligible = f"""
+            ((m.id IS NOT NULL AND {eligible}) OR (u.mail_notification<>'none' AND
+                (u.id IN ({placeholders}) OR EXISTS (
+                    SELECT 1 FROM watchers w JOIN users principal ON principal.id=w.user_id AND principal.status=1
+                    LEFT JOIN groups_users gu ON principal.type='Group' AND gu.group_id=principal.id
+                    WHERE (w.user_id=u.id OR gu.user_id=u.id) AND (
+                        (w.watchable_type='Wiki' AND w.watchable_id=:wiki) OR
+                        (w.watchable_type='WikiPage' AND w.watchable_id=:page)
+                    )
+                ))))
+        """
     rows = db.execute(f"""
         SELECT u.id,u.admin,MIN(e.id) AS address_id,e.address FROM users u
         {membership} members m ON m.user_id=u.id AND m.project_id=:pid
@@ -72,7 +91,7 @@ def recipients(db, project, author, module, uid=None, *, watched_news=None):
               SELECT 1 FROM email_addresses a WHERE a.user_id=:author AND a.address=e.address))
         GROUP BY u.id,e.address ORDER BY u.id,MIN(e.id) LIMIT :limit
     """, dict(pid=project["id"], uid=uid, suppress=suppress, author=author, news=watched_news,
-              limit=MAX_ROWS + 1)).fetchall()
+              limit=MAX_ROWS + 1, **extra)).fetchall()
     if len(rows) > MAX_ROWS:
         raise ValueError("Too many notification recipients")
     for user in rows:
@@ -83,7 +102,7 @@ def recipients(db, project, author, module, uid=None, *, watched_news=None):
         yield user["id"], user["address_id"], user["address"]
 
 
-def eligible_project(db, row, module, event_name):
+def eligible_project(db, row, module, event_name, *, wiki=None):
     event = db.execute("SELECT value FROM settings WHERE name='notified_events'").fetchone()
     if not event or event_name not in _list_values(event[0]):
         return None
@@ -94,7 +113,7 @@ def eligible_project(db, row, module, event_name):
         return None
     uid = row["user_id"]
     watched_news = row["record_id"] if event_name == "news_comment_added" else None
-    eligible = recipients(db, project, row["author_id"], module, uid, watched_news=watched_news)
+    eligible = recipients(db, project, row["author_id"], module, uid, watched_news=watched_news, wiki=wiki)
     if (uid, row["address_id"], row["address"]) not in eligible:
         return None
     return project, author[0]
@@ -166,6 +185,7 @@ class NotificationQueue:
         self.table = {
             WriteOperation.DELIVER_ISSUE_UPDATES: "python_issue_updates",
             WriteOperation.DELIVER_ISSUES: "python_issue_notifications",
+            WriteOperation.DELIVER_WIKI: "python_wiki_notifications",
             WriteOperation.DELIVER_FILES: "python_file_notifications",
             WriteOperation.DELIVER_CONTENT: "python_content_notifications",
         }[operation]

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Snapshot and deliver standalone issue, time entry and news webhooks on a plugin-free SQLite copy."""
+"""Snapshot and deliver standalone webhooks on a plugin-free SQLite copy."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from python_core_project_tree import permitted
 from python_core_projects import ProjectNotFound, ProjectUnavailable, add_custom_fields, project_roles
 from python_core_resources import resource_permissions
 from python_core_versions import read_versions
+from python_core_wiki import _page, wiki_item
 from python_project_route import _sqlite_file
 
 
@@ -39,6 +40,11 @@ def initialize(path):
                 payload BLOB NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, finished_at TEXT)
         """)
+        columns = {row[1] for row in db.execute("PRAGMA table_info(python_webhook_deliveries)")}
+        if "wiki_page_id" not in columns:
+            db.execute("ALTER TABLE python_webhook_deliveries ADD COLUMN wiki_page_id INTEGER")
+        if "wiki_snapshot" not in columns:
+            db.execute("ALTER TABLE python_webhook_deliveries ADD COLUMN wiki_snapshot BLOB")
         db.execute("""
             CREATE INDEX IF NOT EXISTS python_webhook_pending ON python_webhook_deliveries(id)
             WHERE state='pending'
@@ -60,8 +66,8 @@ def _subscriptions(db, project, event, hook_id=None):
         caller = Caller(hook, None)
         if event not in _list_values(hook["events"]) or not permitted(db, caller, project["id"], "use_webhooks"):
             continue
-        if event.startswith(("news.", "version.")):
-            module = "news" if event.startswith("news.") else "issue_tracking"
+        module = {"news": "news", "version": "issue_tracking", "wiki_page": "wiki"}.get(event.partition(".")[0])
+        if module:
             try:
                 resource_permissions(db, project, module, caller)
             except ProjectUnavailable:
@@ -107,6 +113,53 @@ def _issue_payload(db, project, iid, hook, event, journal, created_row=None):
 
 def enqueue_issue(db, project, iid, *, event="issue.created", journal=None, created_row=None):
     _enqueue(db, project, event, lambda hook: _issue_payload(db, project, iid, hook, event, journal, created_row))
+
+
+def _wiki_payload(db, project, page, hook, event, deleted=None, submitted=None):
+    resolve = author_resolver(db, b"", Caller(hook, None))
+    item = wiki_item(db, project, page, resolve)
+    if submitted:
+        # Rails renders the unsaved content object after a page-only update.
+        uid, comments, version = submitted
+        item.update(author=resolve({uid})[uid], comments=comments, version=version)
+    stamp = deleted or item["created_on" if event == "wiki_page.created" else "updated_on"]
+    return json_bytes({"type": event, "timestamp": stamp, "data": {"wiki_page": item}})
+
+
+def enqueue_wiki(db, project, page, event, now=None, *, submitted=None, limit=None):
+    deleted = now.astimezone().isoformat(timespec="seconds") if now else None
+    snapshots = {}
+
+    def render(hook):
+        stored = _wiki_payload(db, project, page, hook, event, deleted)
+        snapshots[hook["hook_id"]] = hashlib.sha256(stored).digest()
+        if submitted:
+            return _wiki_payload(db, project, page, hook, event, submitted=submitted)
+        return stored
+
+    rows = _deliveries(db, project, event, render)
+    if limit:
+        limit.account(rows)
+    if rows:
+        db.executemany("""
+            INSERT INTO python_webhook_deliveries(project_id,webhook_id,user_id,endpoint_hash,event,payload,
+                                                  wiki_page_id,wiki_snapshot)
+            VALUES(?,?,?,?,?,?,?,?)
+        """, [(*row, page["id"], snapshots[row[1]]) for row in rows])
+
+
+def _wiki_current(db, project, hook, row):
+    item = json.loads(row["payload"])["data"]["wiki_page"]
+    wiki = db.execute("SELECT id FROM wikis WHERE project_id=? LIMIT 2", (project["id"],)).fetchall()
+    if len(wiki) != 1 or not row["wiki_page_id"] or item["project"]["id"] != project["id"]:
+        return False
+    page = _page(db, wiki[0][0], item["title"])
+    if row["event"] == "wiki_page.deleted":
+        return not page and not db.execute("SELECT 1 FROM wiki_pages WHERE id=?", (row["wiki_page_id"],)).fetchone()
+    if not page or page["id"] != row["wiki_page_id"]:
+        return False
+    stored = _wiki_payload(db, project, page, hook, row["event"])
+    return hashlib.sha256(stored).digest() == row["wiki_snapshot"]
 
 
 def _version_payload(db, project, vid, hook, event, deleted_at=None):
@@ -174,6 +227,17 @@ def _deleted_time_visible(db, project, hook, item):
     return _deleted_fields_visible(db, "TimeEntry", item, access.roles[pid], access.admin)
 
 
+class DeliveryLimit:
+    def __init__(self):
+        self.size = self.count = 0
+
+    def account(self, batch):
+        self.size += sum(len(entry[-1]) for entry in batch)
+        self.count += len(batch)
+        if self.size > 8 * 1024 * 1024 or self.count > MAX_ROWS:
+            raise ValueError("Too many deletion events")
+
+
 class DeletionEvents:
     """Capture per-subscriber snapshots before deletion and bound the entire batch."""
 
@@ -182,13 +246,7 @@ class DeletionEvents:
         self.removed = set(ids)
         self.stamp = now.astimezone().isoformat(timespec="seconds")
         self.deliveries = {}
-        self.size = self.count = 0
-
-    def _account(self, batch):
-        self.size += sum(len(entry[-1]) for entry in batch)
-        self.count += len(batch)
-        if self.size > 8 * 1024 * 1024 or self.count > MAX_ROWS:
-            raise ValueError("Too many deletion events")
+        self.limit = DeliveryLimit()
 
     def capture_time(self):
         """Collect only visible time deletions, in entry and subscription order."""
@@ -220,7 +278,7 @@ class DeletionEvents:
             project = {"id": pid}
             batch = _deliveries(self.db, project, event, lambda hook: _time_payload(
                 self.db, project, tid, hook, event, self.stamp), subscriptions)
-            self._account(batch)
+            self.limit.account(batch)
             self.deliveries.setdefault(("time", iid), []).extend(batch)
 
     def capture(self, row):
@@ -241,7 +299,7 @@ class DeletionEvents:
             return json_bytes({"type": event, "timestamp": self.stamp, "data": {"issue": data}})
 
         batch = _deliveries(self.db, {"id": pid}, event, render)
-        self._account(batch)
+        self.limit.account(batch)
         self.deliveries[iid] = batch
 
 
@@ -307,16 +365,19 @@ def _deleted_visible(db, project, hook, item):
 def _target(db, row):
     if not db.execute("SELECT 1 FROM settings WHERE name='webhooks_enabled' AND value='1'").fetchone():
         return None
-    project = db.execute("SELECT id,status,is_public FROM projects WHERE id=? AND status=1",
+    project = db.execute("SELECT id,name,status,is_public FROM projects WHERE id=? AND status=1",
                          (row["project_id"],)).fetchone()
     if not project or row["event"] not in (
         "issue.created", "issue.updated", "issue.deleted", "news.created", "news.updated", "news.deleted",
         "time_entry.created", "time_entry.updated", "time_entry.deleted",
         "version.created", "version.updated", "version.deleted",
+        "wiki_page.created", "wiki_page.updated", "wiki_page.deleted",
     ):
         return None
     for hook, endpoint in _subscriptions(db, project, row["event"], row["webhook_id"]):
         if hook["id"] == row["user_id"] and endpoint == row["endpoint_hash"]:
+            if row["event"].startswith("wiki_page.") and not _wiki_current(db, project, hook, row):
+                return None
             if row["event"].startswith("version."):
                 item = json.loads(row["payload"])["data"]["version"]
                 if row["event"] == "version.deleted":

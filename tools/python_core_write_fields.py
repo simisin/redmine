@@ -17,6 +17,7 @@ from python_tracker_xml_route import _text
 
 
 ARRAYS = {
+    "wiki_page": {"deleted_attachment_ids": ("deleted_attachment_id", "attachment_id", "id")},
     "issue": {"watcher_user_ids": ("watcher_user_id", "user_id", "id"),
               "deleted_attachment_ids": ("deleted_attachment_id", "attachment_id", "id")},
     "group": {"user_ids": ("user_id", "id")},
@@ -24,7 +25,7 @@ ARRAYS = {
                 "enabled_module_names": ("enabled_module_name", "name")},
 }
 BOOLEANS = {"issue": {"is_private", "private_notes"}, "group": {"twofa_required"}, "project": {"is_public", "inherit_members"}}
-ATTACHABLE = {"issue", "news", "document"}
+ATTACHABLE = {"wiki_page", "issue", "news", "document"}
 
 
 def _json(data, name):

@@ -131,6 +131,24 @@ def _content(db: sqlite3.Connection, page_id: int, version: str | None) -> tuple
     return row, _revision_text(row["data"], row["compression"])
 
 
+def wiki_item(db, project, page, resolve, version=None):
+    page_id = _id(page["id"])
+    content, text = _content(db, page_id, version)
+    item = {"title": _text(page["title"], required=True)}
+    if page["parent_id"] is not None:
+        item["parent"] = {"title": _text(page["parent_title"], required=True)}
+    item.update(text=bounded_text(text, MAX_TEXT), version=_id(content["version"]))
+    if content["author_id"] is not None:
+        author_id = _id(content["author_id"])
+        authors = resolve({author_id})
+        if author_id not in authors:
+            raise ValueError("Missing wiki author")
+        item["author"] = authors[author_id]
+    item.update(comments=_text(content["comments"]), project=_identity(project),
+                created_on=timestamp(page["created_on"] or None), updated_on=timestamp(content["updated_on"] or None))
+    return item
+
+
 def read_wiki(path: Path, route: re.Match[str], query: bytes, nometa: bool,
               origin: str, thumbnails: str, language: bytes,
               credential: tuple[bytes, bytes] | None = None) -> bytes | WikiRedirect:
@@ -159,20 +177,8 @@ def read_wiki(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         if page is None:
             raise ProjectNotFound
         page_id = _id(page["id"])
-        content, text = _content(db, page_id, version)
-        item = {"title": _text(page["title"], required=True)}
-        if page["parent_id"] is not None:
-            item["parent"] = {"title": _text(page["parent_title"], required=True)}
-        item.update(text=bounded_text(text, MAX_TEXT), version=_id(content["version"]))
         resolve = author_resolver(db, language, caller)
-        if content["author_id"] is not None:
-            author_id = _id(content["author_id"])
-            authors = resolve({author_id})
-            if author_id not in authors:
-                raise ValueError("Missing wiki author")
-            item["author"] = authors[author_id]
-        item.update(comments=_text(content["comments"]), project=_identity(project),
-                    created_on=timestamp(page["created_on"] or None), updated_on=timestamp(content["updated_on"] or None))
+        item = wiki_item(db, project, page, resolve, version)
         if includes:
             add_attachments(db, "WikiPage", {page_id: item}, origin, thumbnails, resolve)
         return document("wiki_page", item, route["format"])
