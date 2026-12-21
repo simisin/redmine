@@ -4026,6 +4026,40 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native wiki inline references and issue history match Rails anchors' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    path = '/projects/ecookbook/wiki/Another_page'
+    content = WikiPage.find(2).content
+    previous = content.text
+    content.update_column(:text, '#1, [##2], (#1-1) ##1#note-2. !#1 !##1 #01 ##02 #999999 abc#1 #1/guide')
+    log_user('jsmith', 'jsmith')
+    with_settings(:text_formatting => 'none') do
+      get path
+      assert_response :success
+      links = lambda do |page|
+        page.css('a.issue').map {|a| [a['href'], a['class'], a['title'], a.text]}
+      end
+      expected = links.call(css_select('.wiki.wiki-page').first)
+      assert_equal 4, expected.size
+      get '/issues/1'
+      assert_response :success
+      expected_notes = css_select('#history .note').pluck('id')
+      assert_includes expected_notes, 'note-2'
+      wiki, issue = native_responses([path, '/issues/1'], :auth_headers => headers)
+      assert_equal [200, 200], [wiki['status'], issue['status']]
+      article = Nokogiri::HTML(wiki['wiki_html']).at_css('article')
+      assert_equal expected, links.call(article)
+      assert_includes article.text, '#1 ##1 #01 ##02 #999999 abc#1 #1/guide'
+      summary = Nokogiri::HTML(issue['issue_html'])
+      assert_equal expected_notes, summary.css('#history .note').pluck('id')
+      assert_equal ['/issues/2'], summary.css('#history a.issue').pluck('href')
+    end
+  ensure
+    content.update_column(:text, previous) if content && previous
+    token&.destroy!
+  end
+
   test 'native wiki issue links match Rails classes, labels, titles and destinations' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -6368,6 +6402,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           ).fetchall()
               if credentials:
                   result["digest"] = hashlib.sha256(response).hexdigest()
+                  if path == "/issues/1":
+                      result["issue_html"] = response.decode()
                   if path.endswith("/wiki/Another_page"):
                       result["wiki_html"] = response.decode()
                   if path.endswith("/wiki/date_index"):

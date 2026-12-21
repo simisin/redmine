@@ -115,7 +115,7 @@ def _attachments(db, page):
     return [dict(id=_id(row["id"]), filename=_text(row["filename"], required=True)) for row in rows]
 
 
-def _preview(db, caller, access, page, title, body, headers, files, downloads, thumbnails, issue_links):
+def _preview(db, caller, access, page, title, body, headers, files, downloads, thumbnails, issue_links, language):
     params = {}
     data = decode_wiki(headers, body, params, preview=True)
     if data.keys() - {"text", "comments", "version", "uploads", "deleted_attachment_ids"}:
@@ -137,9 +137,10 @@ def _preview(db, caller, access, page, title, body, headers, files, downloads, t
     if downloads and includes:
         prepare_images(db, {}, includes, storage=None, thumbnails=thumbnails)
     texts = [text, *(page["text"] for page in includes.values())]
-    return dict(preview=True, title=title, text=text, formatting=wiki_format(db), images=images,
+    formatting = wiki_format(db)
+    return dict(preview=True, title=title, text=text, formatting=formatting, images=images,
                 links=links, includes=includes, parent=title if page else None,
-                issues=resolve_issues(db, caller, texts) if issue_links else {},
+                issues=resolve_issues(db, caller, texts, language, formatting) if issue_links else {},
                 recent=resolve_recent(db, caller, access.project, texts))
 
 
@@ -218,7 +219,8 @@ def wiki_editor(path, route, method, credential, query, headers, body, language,
         if not editable(db, caller, grants, page, title):
             raise ProjectUnavailable
         if route["preview"]:
-            payload = _preview(db, caller, access, page, title, body, headers, files, downloads, thumbnails, issue_links)
+            payload = _preview(db, caller, access, page, title, body, headers, files, downloads, thumbnails,
+                               issue_links, language)
         else:
             draft = _draft(db, caller, access, page, title, params, grants, files is not None)
     if route["preview"]:

@@ -570,9 +570,10 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         resolve = access.resolve_names(db, settings, language)
         items = _items(db, rows, access, settings, resolve)
         if items and requested:
-            add_includes(db, access, items, requested, bool(detail), origin, thumbnails, resolve)
+            add_includes(db, access, items, requested, bool(detail), origin, thumbnails, resolve,
+                         numbered=render_detail is not None)
         if detail:
             if render_detail:
-                return render_detail(items[0])
+                return render_detail(db, caller, items[0], language)
             return document("issue", items[0], route["format"])
         return document("issues", items, route["format"], **metadata)

@@ -209,7 +209,7 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 prepare_images(db, pages, includes, storage=storage, thumbnails=thumbnails)
             formatting = wiki_format(db)
             texts = [page["text"] for group in (pages, includes) for page in group.values()]
-            issues = resolve_issues(db, caller, texts) if issue_links else {}
+            issues = resolve_issues(db, caller, texts, language, formatting) if issue_links else {}
             recent = resolve_recent(db, caller, project, texts)
 
     # Release the snapshot and token-use transaction before compression or layout.
