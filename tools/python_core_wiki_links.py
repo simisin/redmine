@@ -10,11 +10,12 @@ from python_catalog import MAX_ROWS
 from python_core_projects import ProjectNotFound, ProjectUnavailable, project_row
 from python_core_resources import project_wiki, resource_permissions
 from python_core_wiki import WIKI_TITLE
-from python_core_wiki_names import SEGMENT_SAFE, WIKI_LINK, _titleize, link_name, title_key
+from python_core_wiki_names import CHILD_PAGES, SEGMENT_SAFE, WIKI_LINK, _titleize, child_options, link_name, title_key
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
 MAX_PROJECTS = 32
+MAX_CHILD_ROWS = 4096
 
 
 def wiki_base(project):
@@ -24,9 +25,19 @@ def wiki_base(project):
     return "/projects/" + (str(project["id"]) if key.isdigit() else key) + "/wiki/"
 
 
-def _references(texts):
+def _references(pages):
     refs = set()
-    for text in texts:
+    depths = {}
+    for current, text in pages:
+        for call in CHILD_PAGES.finditer(text):
+            if call[1] or call[3]:
+                continue
+            target, _, depth = child_options(call, current)
+            if target:
+                refs.add(target)
+                depths[target] = max(depths.get(target, 0), min(depth or MAX_ROWS, MAX_ROWS))
+                if len(refs) > MAX_ROWS:
+                    raise ValueError("Too many Wiki link destinations")
         for match in WIKI_LINK.finditer(text):
             if match[1]:
                 continue
@@ -38,7 +49,7 @@ def _references(texts):
                 refs.add((project, page))
                 if len(refs) > MAX_ROWS:
                     raise ValueError("Too many Wiki link destinations")
-    return refs
+    return refs, depths
 
 
 def _project_id(db, name):
@@ -54,7 +65,7 @@ def _project_id(db, name):
 def _lookup(db, requested, *, redirects=False):
     """Read titles once per Wiki, even if many pages link to the same target."""
     table = "wiki_redirects" if redirects else "wiki_pages"
-    columns = "title, redirects_to_wiki_id, redirects_to" if redirects else "title"
+    columns = "title, redirects_to_wiki_id, redirects_to" if redirects else "id, title"
     result = {}
     for wid, keys in requested.items():
         if not keys:
@@ -72,9 +83,44 @@ def _lookup(db, requested, *, redirects=False):
     return result
 
 
-def resolve_links(db, caller, project, wiki, texts):
-    """Return requested paths and local canonical titles, never target content or credentials."""
-    refs = _references(texts)
+def _descendants(db, wid, root, depth):
+    """Use ordinary snapshot reads, batching all parents at a given level."""
+    if not db.execute("SELECT page_id FROM wiki_contents WHERE page_id=? LIMIT 1", (root["id"],)).fetchone():
+        return None
+    parents = {_id(root["id"]): root["title"]}
+    pages = [dict(title=root["title"], level=0)]
+    tree = dict(root=root["title"], pages=pages)
+    seen = {title_key(root["title"])}
+    for level in range(1, depth + 1):
+        marks = ",".join("?" for _ in parents)
+        rows = db.execute(
+            f"SELECT id, title, parent_id FROM wiki_pages WHERE wiki_id=? AND parent_id IN ({marks}) "
+            "ORDER BY title LIMIT ?", (wid, *parents, MAX_ROWS + 1 - len(pages)),
+        ).fetchall()
+        if not rows:
+            break
+        # Source scanning also sees examples in code. Only the renderer knows
+        # whether a call actually needs this level.
+        if len(pages) + len(rows) > MAX_ROWS:
+            tree["incomplete"] = level
+            break
+        children = {}
+        for row in rows:
+            title = _text(row["title"], required=True)
+            key = title_key(title)
+            if key in seen or not re.fullmatch(WIKI_TITLE, title):
+                tree["incomplete"] = level
+                return tree
+            seen.add(key)
+            children[_id(row["id"])] = title
+            pages.append(dict(title=title, level=level, parent={"title": parents[row["parent_id"]]}))
+        parents = children
+    return tree
+
+
+def resolve_links(db, caller, project, wiki, sources):
+    """Return approved paths and titles, never target content or credentials."""
+    refs, depths = _references(sources)
     if not refs:
         return {}
     source = _id(wiki["id"])
@@ -138,6 +184,7 @@ def resolve_links(db, caller, project, wiki, texts):
                 next_page[key] = (wid, name)
     redirected = _lookup(db, moved)
     result = {}
+    remaining = MAX_CHILD_ROWS
     for (name, page), (wid, key, path) in targets.items():
         row = pages.get((wid, key))
         local = wid == source
@@ -146,9 +193,17 @@ def resolve_links(db, caller, project, wiki, texts):
             row = redirected.get(target)
             if row is None:
                 continue
-            local = target[0] == source
+            wid = target[0]
+            local = wid == source
         item = {"path": path, "missing": row is None, "local": local}
         if local and row:
             item["title"] = row["title"]
+        if row and (name, page) in depths:
+            tree = _descendants(db, wid, row, depths[name, page])
+            if tree:
+                remaining -= len(tree["pages"])
+                if remaining < 0:
+                    raise ValueError("Excessive Wiki child hierarchies")
+                item["children"] = dict(tree, base=bases[wid])
         result.setdefault(name, {})[page] = item
     return result

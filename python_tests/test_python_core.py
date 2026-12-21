@@ -5392,6 +5392,108 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             repeated = await client.post(root + "/preview", headers=key, json={"text": "[[abc]] " * 300})
             self.assertEqual(300, repeated.text.count('class="wiki-page"'))
 
+    async def test_wiki_child_pages_depth_order_history_preview_and_exports(self):
+        oauth, key = self._wiki_export_credentials()
+        root = "/projects/1/wiki/"
+        source = "{{child_pages}}\n\n## Instructions\n\n!{{child_pages}}\n\n~~~\n{{child_pages}}\n~~~"
+        self.db.executescript("""
+            INSERT INTO wiki_pages(id,wiki_id,title,parent_id,created_on) VALUES
+                (4,1,'Z_guide',2,'2025-03-02'),(5,1,'A_guide',2,'2025-03-02'),
+                (6,1,'日本_&_"notes"',5,'2025-03-03'),(7,2,'Foreign',2,'2025-03-02');
+            INSERT INTO wiki_contents(page_id,version,text,updated_on)
+                SELECT id,1,'Details','2025-03-04' FROM wiki_pages WHERE id>=4;
+            UPDATE wiki_content_versions SET data='{{child_pages(parent=1, depth=1)}}' WHERE version=2;
+        """)
+        with self.db:
+            self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2", (source,))
+        async with self._editor_client() as client:
+            view = await client.get(root + "abc", headers=oauth)
+            self.assertEqual(200, view.status_code)
+            self.assertIn('href="/projects/cookbook/wiki/A_guide">A guide</a><ul class="pages-hierarchy">', view.text)
+            self.assertLess(view.text.index("日本 &amp; &quot;notes&quot;"), view.text.index(">Z guide</a>"))
+            self.assertNotIn("Foreign", view.text)
+            self.assertEqual(2, view.text.count("{{child_pages}}"))
+            self.assertIn("<p>{{child_pages}}</p>", view.text)
+            self.assertNotIn("!{{", view.text)
+            old = await client.get(root + "abc/2", headers=key)
+            self.assertIn('href="/projects/cookbook/wiki/abc">abc</a>', old.text)
+            self.assertIn(">Z guide</a>", old.text)
+            self.assertNotIn("日本", old.text)
+            single = await client.get(root + "abc.html", headers=key)
+            self.assertIn('href="A_guide.html">A guide</a>', single.text)
+            combined = await client.get(root + "export.html", headers=oauth)
+            self.assertEqual(2, combined.text.count('href="#A_guide">A guide</a>'))
+            self.assertIn('<a name="A_guide"></a>', combined.text)
+            self.assertEqual(200, (await client.get(root + "export.pdf", headers=oauth)).status_code)
+            self.assertEqual(source, (await client.get(root + "abc.txt", headers=key)).text)
+            self.db.executescript("INSERT INTO settings VALUES('text_formatting','textile');")
+            text = '{{CHILD_PAGES("A guide", parent=1, depth="1")}}\n\n@{{child_pages}}@'
+            preview = await client.post(root + "New/preview", json={"text": text}, headers=key)
+            self.assertIn(">A guide</a>", preview.text)
+            self.assertIn("日本 &amp;", preview.text)
+            self.assertIn('<code>{{child_pages}}</code>', preview.text)
+            self.assertNotIn("Z guide", preview.text)
+            new = await client.post(root + "New/preview", json={"text": "{{child_pages}}"}, headers=key)
+            self.assertIn("can be called from wiki pages only", new.text)
+
+    async def test_wiki_child_pages_require_visible_destinations_including_redirects(self):
+        oauth, key = self._wiki_export_credentials()
+        path = "/projects/1/wiki/abc/preview"
+        self.db.executescript("""
+            INSERT INTO wiki_pages(id,wiki_id,title,parent_id) VALUES(4,2,'Restricted_child',3);
+            INSERT INTO wiki_contents(page_id,version,text) VALUES(4,1,'Private contents');
+        """)
+        source = {"text": "{{child_pages(Internal:Hidden)}}\n\n{{child_pages(private:)}}\n\n"
+                          "{{child_pages(Moved)}}\n\n{{child_pages(Missing)}}"}
+        async with self._editor_client() as client:
+            unavailable = await client.post(path, headers=key, json=source)
+            self.assertEqual(4, unavailable.text.count("Page not found"))
+            self.assertNotIn("Restricted", unavailable.text)
+            self.db.executescript("INSERT INTO enabled_modules(project_id,name) VALUES(2,'wiki');")
+            visible = await client.post(path, headers=key, json=source)
+            link = 'href="/projects/private/wiki/Restricted_child">Restricted child</a>'
+            self.assertEqual(3, visible.text.count(link))
+            self.assertNotIn("Private contents", visible.text)
+            limited = await client.post(path, headers=oauth, json=source)
+            self.assertEqual(2, limited.text.count(link))
+            self.assertEqual(2, limited.text.count("Page not found"))
+            self.db.executescript("DELETE FROM member_roles WHERE member_id=5;")
+            denied = await client.post(path, headers=key, json=source)
+            self.assertEqual(4, denied.text.count("Page not found"))
+            self.assertNotIn("Restricted", denied.text)
+
+    async def test_wiki_child_pages_bound_traversal_and_output(self):
+        _, key = self._wiki_export_credentials()
+        path = "/projects/1/wiki/abc"
+        async with self._editor_client() as client:
+            self.db.executescript("""
+                UPDATE wiki_pages SET parent_id=2 WHERE id=1;
+                UPDATE wiki_contents SET text='{{child_pages(depth=0)}}' WHERE page_id=2;
+            """)
+            self.assertEqual(503, (await client.get(path, headers=key)).status_code)
+            code = chr(96) + "{{child_pages}}" + chr(96)
+            literal = await client.post(path + "/preview", headers=key, json={"text": code})
+            self.assertIn("<code>{{child_pages}}</code>", literal.text)
+            self.assertEqual("{{child_pages(depth=0)}}", (await client.get(path + ".txt", headers=key)).text)
+            self.db.executescript("UPDATE wiki_pages SET parent_id=NULL WHERE id=1;")
+            empty = await client.get(path, headers=key)
+            self.assertEqual(200, empty.status_code)
+            self.assertNotIn("{{child_pages", empty.text)
+            with self.db:
+                self.db.execute("INSERT INTO wiki_pages(id,wiki_id,parent_id,title) VALUES(4,1,2,'First')")
+                self.db.executemany("INSERT INTO wiki_pages(id,wiki_id,parent_id,title) VALUES(?,1,4,?)",
+                                    ((i, f"Child_{i}") for i in range(5, 260)))
+            self.assertEqual(503, (await client.get(path, headers=key)).status_code)
+            example = "{{child_pages(depth=1)}}\n\n~~~\n{{child_pages}}\n~~~"
+            shallow = await client.post(path + "/preview", headers=key, json={"text": example})
+            self.assertEqual(200, shallow.status_code)
+            self.assertIn(">First</a>", shallow.text)
+            self.assertIn("<code>{{child_pages}}", shallow.text)
+            self.assertNotIn("Child 5", shallow.text)
+            self.db.executescript("DELETE FROM wiki_pages WHERE id>200;")
+            many = {"text": "{{child_pages}}\n\n" * 800}
+            self.assertEqual(503, (await client.post(path + "/preview", headers=key, json=many)).status_code)
+
     async def test_wiki_toc_links_match_page_headings_and_export_scope(self):
         oauth, key = self._wiki_export_credentials()
         root = "/projects/1/wiki/"

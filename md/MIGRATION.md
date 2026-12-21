@@ -445,6 +445,14 @@ Install `python -m pip install -r requirements-python-wiki.txt` in the service e
 
 Test the same Wiki with `bundle exec rails test test/integration/api_test/python_core_test.rb -i /native_wiki_date_index/`. Compare page order, historical TXT, archive names, entry bytes, local DOS timestamps and UTC extra fields. Check PDF text and installed fonts with a multilingual fixture. The offline renderer supports CommonMark, Textile and plain text. Keep Rails for browser sessions, plugins, other macros and exact Rails formatting.
 
+#### Wiki child pages
+
+Use `{{child_pages}}` for the current page, `{{child_pages(Guide, parent=1, depth=2)}}` for a named subtree or `{{child_pages(project:Guide)}}` for another visible Wiki. A new draft needs an explicit page name. Use `!{{child_pages}}` for a literal example. Siblings follow title order. A positive depth counts levels below the root. Omitted or zero depth visits the whole subtree. Any supplied parent value includes the root, as in Rails.
+
+Revisions use the current hierarchy. The reader checks the destination Wiki and one-hop redirects in the same snapshot as the page. Missing and inaccessible roots return the same page error. Combined exports link to local pages by anchor. Single-page HTML links to sibling files. PDF and external project links use the server URL. Raw TXT and ZIP preserve the source.
+
+Allow 256 rows per subtree including the root and 4,096 across a render request. Cycles, excessive traversal and oversized output return 503. Compare nesting and destinations with `bundle exec rails test test/integration/api_test/python_core_test.rb -i /native_wiki_child_pages/` and run `python -m unittest python_tests.test_python_core -k wiki_child_pages`.
+
 #### Wiki table of contents
 
 Place `{{toc}}`, `{{<toc}}` or `{{>toc}}` in a separate paragraph in CommonMark or Textile. The left and right layouts stack on narrow screens and in print. The outline includes levels 1 through 4. All six levels have a permalink. Repeated headings receive numeric suffixes starting at 2. Combined exports prefix heading targets with the stored page title and keep each outline on its own page.
@@ -801,7 +809,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, migrate the Wiki child_pages macro. Compare visibility, parent selection, ordering and recursion with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, migrate the Wiki recent_pages macro. Compare time windows, subproject visibility, sorting and limits with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

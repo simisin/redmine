@@ -217,7 +217,7 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             if files is not None:
                 prepare_images(db, pages, storage=FileChanges(path, files) if download else None)
             formatting = wiki_format(db)
-            links = resolve_links(db, caller, project, wiki, (p["text"] for p in pages.values()))
+            links = resolve_links(db, caller, project, wiki, ((p["title"], p["text"]) for p in pages.values()))
 
     # Release the snapshot and token-use transaction before compression or layout.
     items = list(pages.values())

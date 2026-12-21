@@ -3950,6 +3950,44 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     redirect&.destroy!
   end
 
+  test 'native wiki child pages match Rails link order, depth and parent selection' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    path = '/projects/ecookbook/wiki/Another_page'
+    content = WikiPage.find(2).content
+    previous = content.text
+    source = <<~TEXT
+      {{child_pages}}
+
+      {{child_pages(Another page, depth=1, parent=1)}}
+
+      {{child_pages(ecookbook:Another_page, depth=1)}}
+
+      {{child_pages(Child_1, parent=0)}}
+
+      !{{child_pages}}
+    TEXT
+    content.update_column(:text, source)
+    log_user('jsmith', 'jsmith')
+    with_settings(:text_formatting => 'none') do
+      get path
+      assert_response :success
+      hierarchy = lambda do |page|
+        page.css('ul.pages-hierarchy a').map {|a| [a['href'], a.text, a.ancestors('ul').size]}
+      end
+      expected = hierarchy.call(css_select('.wiki.wiki-page').first)
+      assert_equal 10, expected.size
+      result = native_responses([path], :auth_headers => headers).first
+      assert_equal 200, result['status']
+      article = Nokogiri::HTML(result['wiki_html']).at_css('article')
+      assert_equal expected, hierarchy.call(article)
+      assert_equal 1, article.text.scan('{{child_pages}}').size
+    end
+  ensure
+    content.update_column(:text, previous) if content && previous
+    token&.destroy!
+  end
+
   test 'native wiki toc matches Rails nesting, labels, alignment and heading links' do
     content = WikiPage.find(2).content
     previous = content.text
