@@ -66,7 +66,7 @@ def _page(db: sqlite3.Connection, wiki: int, title: str) -> sqlite3.Row | None:
     """, (wiki, _titleize(title))).fetchall())
 
 
-def _redirect(db: sqlite3.Connection, wiki: int, title: str, origin: str, version: str | None,
+def _redirect(db: sqlite3.Connection, wiki: int, title: str, origin: str, action: str | None,
               caller: Caller | None) -> WikiRedirect | None:
     visible, args = project_visibility("p", caller)
     target = _one(db.execute(f"""
@@ -82,8 +82,8 @@ def _redirect(db: sqlite3.Connection, wiki: int, title: str, origin: str, versio
     page = _page(db, _id(target["id"]), _text(target["redirects_to"], required=True))
     if page is None:
         raise ProjectNotFound
-    # Rails carries the path version into the HTML URL and drops query parameters.
-    return WikiRedirect(wiki_location(origin, target["project_id"], target["identifier"], page, version))
+    # Rails carries the path action into the HTML URL and drops query parameters.
+    return WikiRedirect(wiki_location(origin, target["project_id"], target["identifier"], page, action))
 
 
 def wiki_location(origin, pid, identifier, page, action=None):

@@ -4921,6 +4921,129 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         wiki_mail.initialize(self.path)
         return credentials
 
+    async def test_wiki_history_requires_credentials_and_both_grants(self):
+        oauth, key, _ = self._wiki_credentials()
+        root = "/projects/1/wiki/abc/"
+        async with self._account_client() as client:
+            self.assertEqual(404, (await client.get(root + "history", headers=key)).status_code)
+        async with self._account_client(wiki_mode="oauth+api-key", wiki_write_mode="oauth+api-key",
+                                        wiki_action_mode="oauth+api-key") as client:
+            for action in ("history", "diff.json", "3/annotate.xml"):
+                self.assertEqual(401, (await client.get(root + action)).status_code)
+                self.assertEqual(405, (await client.delete(root + action, headers=key)).status_code)
+                self.assertEqual(200, (await client.get(root + action, headers=oauth)).status_code)
+            invalid = {"X-Redmine-API-Key": secrets.token_hex(20)}
+            self.assertEqual(401, (await client.get(root + "history", headers=invalid)).status_code)
+            moved = await client.get("/projects/1/wiki/Old/3/diff.xml?version_from=2", headers=key)
+            self.assertEqual(302, moved.status_code)
+            self.assertEqual("https://redmine.example/projects/cookbook/wiki/abc/3/diff", moved.headers["location"])
+            for action in ("3/history", "annotate", "diff/3", "1/diff", "1/annotate", "diff?version_from=9"):
+                self.assertEqual(404, (await client.get(root + action, headers=key)).status_code, action)
+            for action in ("history?include=attachments", "3/diff?version=2", "diff?version=x",
+                           "diff?version_from=1&version_from=2", "3/annotate?version_from=1"):
+                self.assertEqual(400, (await client.get(root + action, headers=key)).status_code, action)
+            for scope in ("view_wiki_pages", "view_wiki_edits"):
+                self.db.executescript(f"UPDATE oauth_access_tokens SET scopes='{scope}';")
+                for action in ("history.xml", "diff", "3/annotate.json"):
+                    self.assertEqual(403, (await client.get(root + action, headers=oauth)).status_code)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_wiki_pages\n' WHERE id IN (8,9);")
+            self.assertEqual(403, (await client.get(root + "history", headers=key)).status_code)
+
+    async def test_wiki_history_pagination_metadata_html_and_xml(self):
+        oauth, key, _ = self._wiki_credentials()
+        root = "/projects/1/wiki/abc/history"
+        self.db.executescript("UPDATE wiki_content_versions SET comments='<b>&', compression='bad' WHERE version=3;")
+        async with self._account_client(wiki_mode="oauth+api-key") as client:
+            result = await client.get(root + ".json?limit=1", headers=oauth)
+            self.assertEqual("private, no-store", result.headers["cache-control"])
+            data = result.json()["wiki_history"]
+            self.assertEqual((2, 0, 1), (data["total_count"], data["offset"], data["limit"]))
+            self.assertEqual([3], [r["version"] for r in data["revisions"]])
+            self.assertEqual(21, data["revisions"][0]["author"]["id"])
+            self.assertNotIn("text", data["revisions"][0])
+            second = await client.get(root + ".xml?limit=1&page=2", headers={**key, "X-Redmine-Nometa": "1"})
+            xml = ElementTree.fromstring(second.content)
+            self.assertIsNone(xml.find("total_count"))
+            self.assertEqual("2", xml.findtext("revisions/revision/version"))
+            self.assertEqual("Saved", xml.findtext("revisions/revision/comments"))
+            self.assertIsNone(xml.find("revisions/revision/author"))
+            html = await client.get(root + "?limit=1", headers=key)
+            self.assertIn("text/html", html.headers["content-type"])
+            self.assertIn("&lt;b&gt;&amp;", html.text)
+            self.assertIn('href="3/annotate"', html.text)
+            self.assertIn('href="?offset=1&amp;limit=1"', html.text)
+            head = await client.head(root + "?limit=1", headers=key)
+            self.assertEqual(b"", head.content)
+            self.assertEqual(str(len(html.content)), head.headers["content-length"])
+
+    async def test_wiki_history_diff_and_annotate_use_available_stored_revisions(self):
+        oauth, key, _ = self._wiki_credentials()
+        root = "/projects/1/wiki/abc/"
+        with self.db:
+            self.db.execute("UPDATE wiki_content_versions SET version=5, data=?, compression='gzip' WHERE version=3",
+                            (zlib.compress(b"Shared\r\n<New> & now\r\n"),))
+            self.db.execute("UPDATE wiki_content_versions SET data='Shared\nOld',author_id=21 WHERE version=2")
+            self.db.execute("UPDATE wiki_contents SET version=5 WHERE page_id=2")
+        async with self._account_client(wiki_mode="oauth+api-key") as client:
+            diff = (await client.get(root + "diff.json", headers=oauth)).json()["wiki_diff"]
+            self.assertEqual((2, 5), (diff["version_from"], diff["version"]))
+            self.assertIn("&lt;New&gt; &amp; now", diff["html"])
+            self.assertIn('<span class="diff_out">', diff["html"])
+            self.assertNotIn("Current", diff["html"])
+            reversed_diff = await client.get(root + "2/diff.xml?version_from=5", headers=key)
+            self.assertEqual(diff["html"], ElementTree.fromstring(reversed_diff.content).findtext("html"))
+            self.assertIn(diff["html"], (await client.get(root + "diff?version=5", headers=key)).text)
+            lines = (await client.get(root + "5/annotate.json", headers=key)).json()["wiki_annotate"]["lines"]
+            self.assertEqual({"line": 1, "version": 2, "text": "Shared"}, lines[0])
+            self.assertEqual((2, 5, 21), (lines[1]["line"], lines[1]["version"], lines[1]["author"]["id"]))
+            html = (await client.get(root + "5/annotate", headers=key)).text
+            self.assertIn("&lt;New&gt; &amp; now", html)
+            self.assertNotIn("<New>", html)
+            self.assertEqual(404, (await client.get(root + "3/annotate", headers=key)).status_code)
+            self.assertEqual(404, (await client.get(root + "2/diff", headers=key)).status_code)
+
+    async def test_wiki_history_bounds_across_pages_and_annotation_batches(self):
+        _, key, _ = self._wiki_credentials()
+        root = "/projects/1/wiki/abc/"
+        async with self._account_client(wiki_mode="oauth+api-key") as client:
+            with self.db:
+                self.db.execute("INSERT INTO wiki_content_versions SELECT * FROM wiki_content_versions WHERE version=3")
+            for action in ("history.json?limit=1", "3/annotate", "diff"):
+                self.assertEqual(503, (await client.get(root + action, headers=key)).status_code)
+            with self.db:
+                self.db.execute("DELETE FROM wiki_content_versions")
+                self.db.executemany("INSERT INTO wiki_content_versions VALUES(12,2,?,'Shared','',21,NULL,NULL)",
+                                    [(i,) for i in range(1, 258)])
+            lines = (await client.get(root + "256/annotate.json", headers=key)).json()["wiki_annotate"]["lines"]
+            self.assertEqual((1, 21), (lines[0]["version"], lines[0]["author"]["id"]))
+            self.assertEqual(503, (await client.get(root + "257/annotate", headers=key)).status_code)
+            with self.db:
+                self.db.execute("UPDATE wiki_content_versions SET data=? WHERE version<=22", ("a" * 49152,))
+            self.assertEqual(503, (await client.get(root + "22/annotate", headers=key)).status_code)
+            with self.db:
+                self.db.execute("UPDATE wiki_content_versions SET data='Changed' WHERE version=257")
+            recent = await client.get(root + "257/annotate.json", headers=key)
+            self.assertEqual(257, recent.json()["wiki_annotate"]["lines"][0]["version"])
+
+    async def test_wiki_history_rejects_excessive_or_invalid_revisions(self):
+        _, key, _ = self._wiki_credentials()
+        root = "/projects/1/wiki/abc/"
+        async with self._account_client(wiki_mode="oauth+api-key") as client:
+            for data in (b"broken", zlib.compress(b"x" * 49153), zlib.compress(b"x") + b"tail"):
+                with self.db:
+                    self.db.execute("UPDATE wiki_content_versions SET data=?,compression='gzip' WHERE version=3", (data,))
+                for action in ("diff", "3/annotate"):
+                    self.assertEqual(503, (await client.get(root + action, headers=key)).status_code)
+            with self.db:
+                self.db.execute("UPDATE wiki_content_versions SET data=?,compression='' WHERE version=3",
+                                ("x\n" * 4097,))
+            self.assertEqual(503, (await client.get(root + "3/annotate", headers=key)).status_code)
+            with self.db:
+                for v in (2, 3):
+                    self.db.execute("UPDATE wiki_content_versions SET data=? WHERE version=?",
+                                    (f"{v} " + "x " * 501 + str(v), v))
+            self.assertEqual(503, (await client.get(root + "diff", headers=key)).status_code)
+
     async def test_wiki_actions_rename_permissions_placement_and_aliases(self):
         oauth, key, _ = self._wiki_move_credentials()
         path = "/projects/1/wiki/abc/rename"
