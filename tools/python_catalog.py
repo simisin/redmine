@@ -347,8 +347,8 @@ _ISSUE_HISTORY = {
 }
 
 
-_ISSUE_TREE = _ISSUE_HISTORY | {
-    (sqlite3.SQLITE_INSERT, "python_issue_updates", None),
+_ISSUE_UPDATES = _ISSUE_HISTORY | {(sqlite3.SQLITE_INSERT, "python_issue_updates", None)}
+_ISSUE_TREE = _ISSUE_UPDATES | {
     (sqlite3.SQLITE_INSERT, "custom_values", None),
 } | {(sqlite3.SQLITE_UPDATE, "issues", column) for column in (
     "parent_id", "root_id", "lft", "rgt", "priority_id", "start_date", "due_date", "done_ratio", "updated_on", "lock_version",
@@ -390,7 +390,7 @@ class WriteOperation(Enum):
     UPLOAD = frozenset({(sqlite3.SQLITE_INSERT, "attachments", None)})
     UPDATE_ATTACHMENT = frozenset((sqlite3.SQLITE_UPDATE, "attachments", column)
                                   for column in ("filename", "content_type", "description"))
-    DELETE_ATTACHMENT = frozenset(_REMOVE_FILES | _ISSUE_HISTORY)
+    DELETE_ATTACHMENT = frozenset(_REMOVE_FILES | _ISSUE_UPDATES | _WEBHOOK)
     CLEAN_ATTACHMENT = frozenset({(sqlite3.SQLITE_DELETE, "python_attachment_removals", None)})
     DOWNLOAD = frozenset({(sqlite3.SQLITE_UPDATE, "attachments", "downloads")})
     CREATE_ISSUE = frozenset(_ISSUE_TREE | _BIND_UPLOADS | _WEBHOOK | {

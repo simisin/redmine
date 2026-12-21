@@ -8,6 +8,7 @@ import sqlite3
 
 from python_core_auth import Caller
 from python_core_custom_fields import _list_values
+from python_core_issue_mail import enqueue_update
 from python_core_watchers import insert_watcher, watcher_visible
 
 
@@ -47,6 +48,22 @@ def record_journal(db, issue, uid, stamp, notes, private, details):
         INSERT INTO journal_details(journal_id,property,prop_key,old_value,value) VALUES(?,?,?,?,?)
     """, [(jid, *row) for row in details])
     return jid
+
+
+def journal_update(db, caller, stamp, iid, assigned, details, notes="", private=False):
+    uid = caller.user["id"]
+    journals = []
+    if private and details:
+        journals.append(record_journal(db, iid, uid, stamp, None, False, details))
+        details = []
+    if details or notes and notes.strip():
+        journals.append(record_journal(db, iid, uid, stamp, notes, private, details))
+    if not journals:
+        return None
+    auto_watchers(db, uid, iid, assigned, "issue_contributed_to")
+    for jid in journals:
+        enqueue_update(db, iid, caller, jid)
+    return journals[-1]
 
 
 class IssueJournals:

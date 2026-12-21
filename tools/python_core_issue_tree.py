@@ -8,10 +8,9 @@ import re
 
 from python_catalog import MAX_VALUES
 from python_core_issue_includes import MAX_DEPTH, _rows
-from python_core_issue_mail import enqueue_update
 from python_core_issue_policy import CORE_FIELDS
 from python_core_issues import issue_row, project_access
-from python_core_journals import auto_watchers, record_journal
+from python_core_journals import journal_update
 from python_core_schedule import Schedule, circular
 from python_core_webhooks import enqueue_issue
 from python_core_write_fields import materialize_issue_fields
@@ -202,18 +201,7 @@ class IssueTree:
                                      substitutions=(("date", minimum.isoformat()),)))
 
     def journal_update(self, iid, assigned, details, notes, private):
-        journals = []
-        if private and details:
-            journals.append(record_journal(self.db, iid, self.access.uid, self.stamp, None, False, details))
-            details = []
-        if details or notes and notes.strip():
-            journals.append(record_journal(self.db, iid, self.access.uid, self.stamp, notes, private, details))
-        if not journals:
-            return None
-        auto_watchers(self.db, self.access.uid, iid, assigned, "issue_contributed_to")
-        for jid in journals:
-            enqueue_update(self.db, iid, self.caller, jid)
-        return journals[-1]
+        return journal_update(self.db, self.caller, self.stamp, iid, assigned, details, notes, private)
 
     def _record_dates(self, iid, assigned, details):
         self.related_journals[iid] = self.journal_update(iid, assigned, details, "", False)
@@ -355,9 +343,6 @@ class IssueTree:
                 self.db.execute("UPDATE issues SET updated_on=?,lock_version=lock_version+1 WHERE id=?",
                                 (stamp, parent_id))
             before, after = (str(iid), None) if parent_id == self.old else (None, str(iid))
-            actor = self.access.uid
-            jid = record_journal(self.db, parent_id, actor, stamp, "", False,
+            jid = journal_update(self.db, self.caller, stamp, parent_id, parent["assigned_to_id"],
                                  [("attr", "child_id", before, after)])
-            auto_watchers(self.db, actor, parent_id, parent["assigned_to_id"], "issue_contributed_to")
-            enqueue_update(self.db, parent_id, self.caller, jid)
             self._hook(parent_id, parent["project_id"], jid)
