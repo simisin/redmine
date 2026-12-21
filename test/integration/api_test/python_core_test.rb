@@ -2310,6 +2310,121 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'wiki writes move nested pages across projects and route callbacks to the destination' do
+    https!
+    set_tmp_attachments_directory
+    user = User.generate!(:language => 'en')
+    user.pref.update!(:no_self_notified => '1')
+    reader = User.generate!(:language => 'en', :mail_notification => 'only_my_events')
+    role = Role.generate!(:permissions => [:view_wiki_pages, :edit_wiki_pages, :rename_wiki_pages,
+                                           :manage_wiki, :use_webhooks])
+    source = Project.generate!(:enabled_module_names => %w[wiki])
+    target = Project.generate!(:enabled_module_names => %w[wiki], :is_public => false)
+    hooks = []
+    [source, target].each do |project|
+      User.add_to_project(user, project, role)
+      User.add_to_project(reader, project, role)
+      hook = Webhook.new(:user => reader, :events => %w[wiki_page.created wiki_page.updated],
+                         :active => true, :url => "https://receiver.example/wiki/#{project.id}")
+      hook.save!(:validate => false)
+      hooks << hook
+      hook.projects << project
+    end
+    target.wiki.add_watcher(reader)
+    token = Token.create!(:user => user, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    from = "/projects/#{source.id}/wiki"
+    to = "/projects/#{target.id}/wiki"
+    tree = [%w[Parent], %w[Root Parent], %w[Alpha Root], %w[Beta Root], %w[Clash Root],
+            %w[Leaf Alpha], %w[Last Leaf], %w[Left Clash]]
+    steps = tree.map do |title, parent|
+      [:put, "#{from}/#{title}.json", {:text => title, :parent_title => parent}, 201]
+    end
+    steps << [:put, "#{to}/Clash.json", {:text => 'Keep'}, 201]
+    steps << [:put, "#{to}/Top.json", {:text => 'Welcome'}, 201]
+    Rails.logger.silence do
+      with_settings(:notified_events => %w[wiki_content_added wiki_content_updated],
+                    :webhooks_enabled => '1', :wiki_compression => 'gzip') do
+        assert_write_callbacks(steps, headers, :wiki_page)
+        root = source.wiki.pages.find_by!(:title => 'Root')
+        root.add_watcher(reader)
+        file = mock_file_with_options(:original_filename => 'move.txt', :content_type => 'text/plain',
+                                      :content => 'Moved', :size => 5)
+        attachment = Attachment.create!(:author => user, :container => root, :file => file)
+        WikiRedirect.create!(:wiki => source.wiki, :title => 'Old', :redirects_to => root.title)
+        WikiRedirect.create!(:wiki => target.wiki, :title => 'Moved', :redirects_to => 'Top')
+        move = {:wiki_id => target.wiki.id.to_s, :text => 'Moved text', :title => 'Moved', :version => 1,
+                :parent_title => 'Top', :is_start_page => '1'}
+        steps = [
+          [:patch, "#{from}/Root.json", move.merge(:version => 2), 409],
+          [:put, "#{from}/Root.json", move.merge(:title => 'clash'), 422],
+          [:patch, "#{from}/Root.json", move, 204],
+          [:put, "#{from}/Old.xml", {:text => 'Through old title', :version => 2}, 204]
+        ]
+        assert_write_callbacks(steps, headers, :wiki_page)
+        assert_equal target.wiki.id, root.reload.wiki_id
+        assert_equal 'Top', root.parent.title
+        assert_equal 'Moved', target.wiki.reload.start_page
+        assert_equal root.id, attachment.reload.container_id
+        assert_nil source.wiki.pages.find_by!(:title => 'Clash').parent_id
+        assert_equal 'Clash', source.wiki.pages.find_by!(:title => 'Left').parent.title
+        assert_equal 'Leaf', target.wiki.pages.find_by!(:title => 'Last').parent.title
+        steps = [
+          [:patch, "#{to}/Moved.json", {:text => 'Through old title', :wiki_id => source.wiki.id, :title => 'Root',
+                                        :redirect_existing_links => '0'}, 204],
+          [:put, "#{from}/Direct.json", {:text => 'New in destination', :wiki_id => target.wiki.id}, 201]
+        ]
+        assert_write_callbacks(steps, headers, :wiki_page)
+        assert_nil root.reload.parent_id
+        assert_equal source.wiki.id, root.wiki_id
+        assert_equal root, source.wiki.find_page('Old')
+        assert_nil target.wiki.find_page('Moved')
+        assert target.wiki.pages.exists?(:title => 'Direct')
+      end
+    end
+  ensure
+    https!(false)
+    hooks&.each(&:destroy!)
+    token&.destroy!
+    source&.reload&.destroy!
+    target&.reload&.destroy!
+    role&.destroy!
+    reader&.destroy!
+    user&.destroy!
+  end
+
+  test 'wiki writes ignore a destination without rename permission' do
+    https!
+    user = User.generate!(:language => 'en')
+    source = Project.generate!(:enabled_module_names => %w[wiki])
+    target = Project.generate!(:enabled_module_names => %w[wiki])
+    manager = Role.generate!(:permissions => [:view_wiki_pages, :edit_wiki_pages, :rename_wiki_pages])
+    editor = Role.generate!(:permissions => [:view_wiki_pages, :edit_wiki_pages])
+    User.add_to_project(user, source, manager)
+    User.add_to_project(user, target, editor)
+    token = Token.create!(:user => user, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    path = "/projects/#{source.id}/wiki/Guide.json"
+    steps = [
+      [:put, path, {:text => 'Initial'}, 201],
+      [:patch, path, {:text => 'Local', :wiki_id => target.wiki.id}, 204],
+      [:patch, path, {:text => 'Local again', :wiki_id => 999999}, 204]
+    ]
+    with_settings(:notified_events => [], :webhooks_enabled => '0') do
+      assert_write_callbacks(steps, headers, :wiki_page)
+      assert_equal 'Local again', source.wiki.find_page('Guide').content.text
+      assert_nil target.wiki.find_page('Guide')
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    source&.reload&.destroy!
+    target&.reload&.destroy!
+    manager&.destroy!
+    editor&.destroy!
+    user&.destroy!
+  end
+
   test 'wiki writes compare uploads, reassignments and nested deletion order with Rails' do
     https!
     set_tmp_attachments_directory
