@@ -451,7 +451,8 @@ class PythonCore:
                             if method == "DELETE":
                                 writer = partial(delete_issue, files=storage)
                             elif linked["id"]:
-                                writer = partial(update_issue, files=storage)
+                                writer = partial(update_issue, files=storage,
+                                                 allow_time=_accepts(self.time_entry_write_mode, credential[0]))
                             else:
                                 writer = partial(create_issue, files=storage, host=self.host, thumbnails=self.thumbnails)
                         elif linked:

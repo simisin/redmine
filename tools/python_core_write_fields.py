@@ -159,6 +159,28 @@ def decode_creation(headers, body, params, options):
                        form_fields=lambda pairs: _form(extract(pairs), "issue"))
 
 
+def decode_issue_update(headers, body):
+    """Rails accepts time_entry alongside issue, never inside its attributes."""
+    def json_fields(data):
+        if not isinstance(data, dict):
+            raise InvalidProjectQuery
+        time = data.pop("time_entry", None)
+        if time is not None and not isinstance(time, dict):
+            raise InvalidProjectQuery
+        return (_json(data, "issue") if data or time is None else {}), time
+
+    def form_fields(pairs):
+        issue, time = [], []
+        for pair in pairs:
+            (time if pair[0].startswith("time_entry[") else issue).append(pair)
+        return _form(issue, "issue"), _form(time, "time_entry") if time else None
+
+    if not body:
+        return {}, None
+    return decode_body(headers, body, json_fields=json_fields, xml_fields=lambda root: (_xml(root, "issue"), None),
+                       form_fields=form_fields)
+
+
 def decode_record(name: str, headers: list, body: bytes) -> dict:
     if not body:
         return {}

@@ -281,8 +281,8 @@ DROP TABLE time_entries;
 CREATE TABLE time_entries(id INTEGER PRIMARY KEY,project_id INTEGER,issue_id INTEGER,
     user_id INTEGER,author_id INTEGER,activity_id INTEGER,hours REAL,comments TEXT,spent_on TEXT,
     created_on TEXT DEFAULT '2025-01-01 10:20:30',updated_on TEXT DEFAULT '2025-01-03 10:20:30');
-INSERT INTO enabled_modules VALUES(5,6,'time_tracking'),(6,2,'time_tracking'),
-    (7,4,'time_tracking'),(8,5,'time_tracking');
+INSERT INTO enabled_modules(project_id,name) VALUES(6,'time_tracking'),(2,'time_tracking'),
+    (4,'time_tracking'),(5,'time_tracking');
 INSERT INTO time_entries(id,project_id,issue_id,user_id,author_id,activity_id,hours,comments,spent_on) VALUES
     (1,1,1,21,21,2,1.125,'Test & verify','2025-01-02'),
     (2,1,2,6,21,1,0.25,'Follow up','2025-01-02'),
@@ -2141,6 +2141,90 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(204, (await client.patch(path, headers=oauth, json=data)).status_code)
             self.assertEqual((1,), self.db.execute("SELECT lock_version FROM issues WHERE id=1").fetchone())
             self.assertEqual([(5,)], self.db.execute("SELECT id FROM journals WHERE id>=5").fetchall())
+
+    def _issue_log_credentials(self):
+        credentials = self._update_credentials()
+        self.db.executescript(TIME_ENTRIES + """
+            ALTER TABLE time_entries ADD COLUMN tyear INTEGER;
+            ALTER TABLE time_entries ADD COLUMN tmonth INTEGER;
+            ALTER TABLE time_entries ADD COLUMN tweek INTEGER;
+            ALTER TABLE roles ADD COLUMN default_time_entry_activity_id INTEGER;
+            UPDATE roles SET permissions=permissions || '- :log_time\n- :view_time_entries\n',
+                time_entries_visibility='own' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='view_issues edit_issues add_issue_notes log_time';
+            UPDATE webhooks SET events='---\n- time_entry.created\n- issue.updated\n' WHERE id=3;
+            INSERT INTO settings VALUES('timelog_max_hours_per_day','2'),('timelog_accept_0_hours','0');
+            UPDATE custom_fields SET visible=1 WHERE id=30;
+        """)
+        return credentials
+
+    async def test_issue_update_log_modes_scope_and_form_fields(self):
+        oauth, key, _ = self._issue_log_credentials()
+        path = "/issues/1.xml"
+        payload = {"issue": {"subject": "Combined"}, "time_entry": {"hours": 1}}
+        async with self._account_client(issue_update_mode="oauth+api-key", time_entry_write_mode="oauth") as client:
+            self.assertEqual(400, (await client.put(path, headers=key, json=payload)).status_code)
+            for invalid in ([], {"hours": 1, "issue_id": 2}, {"hours": 1, "project_id": 2}):
+                body = dict(payload, time_entry=invalid)
+                self.assertEqual(400, (await client.put(path, headers=oauth, json=body)).status_code)
+            duplicate = "issue[notes]=dup&time_entry[hours]=1&time_entry[hours]=2"
+            headers = {**oauth, "Content-Type": "application/x-www-form-urlencoded"}
+            self.assertEqual(400, (await client.patch(path, headers=headers, content=duplicate)).status_code)
+            self.assertEqual((0,), self.db.execute("SELECT lock_version FROM issues WHERE id=1").fetchone())
+            data = {"issue[notes]": "Done", "time_entry[hours]": "35m", "time_entry[spent_on]": "2021-01-01",
+                    "time_entry[custom_field_values][30]": "Internal"}
+            self.assertEqual(204, (await client.patch(path, headers=oauth, data=data)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues edit_issues';")
+            self.assertEqual(204, (await client.put(path, headers=oauth, json=payload)).status_code)
+        self.assertEqual([("Combined",)], self.db.execute("SELECT subject FROM issues WHERE id=1").fetchall())
+        self.assertEqual([(1, 1, 21, 21, 35, 2021, 1, 53)], self.db.execute(
+            "SELECT issue_id,project_id,user_id,author_id,round(hours*60),tyear,tmonth,tweek FROM time_entries WHERE id>6"
+        ).fetchall())
+        event = json.loads(self.db.execute(
+            "SELECT payload FROM python_webhook_deliveries WHERE event='time_entry.created'").fetchone()[0])
+        self.assertEqual("Internal", event["data"]["time_entry"]["custom_fields"][0]["value"])
+        self.db.executescript("UPDATE roles SET permissions='---\n- :use_webhooks\n' WHERE id=9;")
+        self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
+
+    async def test_issue_update_log_other_worker_and_tracker_restrictions(self):
+        _, key, _ = self._issue_log_credentials()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :log_time_for_other_users\n',
+                settings='---\npermissions_all_trackers:\n  edit_issues: ''0''\npermissions_tracker_ids:\n  edit_issues:\n  - 2\n'
+                WHERE id=9;
+            UPDATE roles SET permissions=permissions || '- :log_time\n' WHERE id=8;
+        """)
+        data = {"issue": {"subject": "Ignored", "notes": "On behalf"},
+                "time_entry": {"user_id": 23, "hours": 1, "author_id": 23}}
+        async with self._account_client(issue_update_mode="oauth+api-key", time_entry_write_mode="oauth+api-key") as client:
+            self.assertEqual(204, (await client.patch("/issues/1.json", headers=key, json=data)).status_code)
+        self.assertEqual(("Lunch & dinner",), self.db.execute("SELECT subject FROM issues WHERE id=1").fetchone())
+        self.assertEqual([(23, 21)], self.db.execute("SELECT user_id,author_id FROM time_entries WHERE id>6").fetchall())
+        self.assertEqual([("issue.updated",)], self.db.execute("SELECT event FROM python_webhook_deliveries").fetchall())
+
+    async def test_issue_update_log_rolls_back_invalid_and_competing_entries(self):
+        oauth, key, _ = self._issue_log_credentials()
+        path = "/issues/1.json"
+        async with self._account_client(issue_update_mode="oauth+api-key", time_entry_write_mode="oauth+api-key") as client:
+            for attrs in ({"hours": 0}, {"comments": "No hours"}, {"hours": 1, "user_id": 23}, {"hours": "3h"}):
+                data = {"issue": {"notes": "Reject"}, "time_entry": attrs}
+                self.assertEqual(422, (await client.patch(path, headers=oauth, json=data)).status_code)
+            responses = await asyncio.gather(*(
+                client.put(path, headers=cred, json={"issue": {"notes": name, "subject": name},
+                                                     "time_entry": {"hours": "1:30", "comments": name}})
+                for cred, name in ((oauth, "First"), (key, "Second"))
+            ))
+            self.assertEqual([204, 422], sorted(r.status_code for r in responses))
+            self.db.executescript("DROP TABLE python_issue_updates;")
+            data = {"issue": {"notes": "Lost"}, "time_entry": {"hours": "10m", "custom_field_values": {"30": "Lost"}}}
+            self.assertEqual(503, (await client.patch(path, headers=key, json=data)).status_code)
+        subject, lock = self.db.execute("SELECT subject,lock_version FROM issues WHERE id=1").fetchone()
+        self.assertEqual(1, lock)
+        self.assertEqual([(subject,)], self.db.execute("SELECT notes FROM journals WHERE id>4").fetchall())
+        self.assertEqual([(subject,)], self.db.execute("SELECT comments FROM time_entries WHERE id>6").fetchall())
+        self.assertIsNone(self.db.execute("SELECT id FROM custom_values WHERE value='Lost'").fetchone())
+        self.assertEqual([("time_entry.created",), ("issue.updated",)], self.db.execute(
+            "SELECT event FROM python_webhook_deliveries ORDER BY id").fetchall())
 
     async def test_issue_update_only_one_concurrent_save_and_no_partial_changes(self):
         oauth, key, _ = self._update_credentials()

@@ -409,6 +409,7 @@ class WriteOperation(Enum):
         "project_id", "tracker_id", "subject", "description", "status_id", "assigned_to_id", "category_id",
         "fixed_version_id", "estimated_hours", "is_private", "closed_on",
     )})
+    UPDATE_ISSUE_WITH_TIME = UPDATE_ISSUE | {(sqlite3.SQLITE_INSERT, "time_entries", None)}
     DELETE_ISSUE = frozenset(_ISSUE_TREE | _REMOVE_FILES | _WEBHOOK | {
         (sqlite3.SQLITE_UPDATE, "time_entries", "issue_id"), (sqlite3.SQLITE_UPDATE, "time_entries", "project_id"),
     } | {(sqlite3.SQLITE_DELETE, table, None) for table in (
