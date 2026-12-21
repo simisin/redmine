@@ -22,7 +22,7 @@ from python_core_resources import project_wiki
 from python_core_storage import FileChanges
 from python_core_webhooks import DeliveryLimit, enqueue_wiki
 from python_core_wiki import (
-    MAX_TEXT, SEGMENT_SAFE, _content, _one, _page, _redirect, _titleize, bounded_text, wiki_item, wiki_location,
+    MAX_TEXT, SEGMENT_SAFE, WIKI_TITLE, _content, _one, _page, _redirect, _titleize, bounded_text, wiki_item, wiki_location,
 )
 from python_core_wiki_mail import enqueue
 from python_core_wiki_sections import update_section
@@ -473,7 +473,50 @@ def _page_events(db, target, saved, moved, event, submitted=None):
         enqueue_wiki(db, target.project, _snapshot(db, target.wid, child), "wiki_page.updated", limit=limit)
 
 
-def change_wiki(path, route, method, credential, query, headers, body, language, *, host, files, thumbnails):
+def editor_text(value):
+    try:
+        return bounded_text(value, MAX_TEXT, required=False)
+    except ValueError as exc:
+        raise InvalidProjectQuery from exc
+
+
+def has_wiki_alias(db, wid, title):
+    return db.execute("SELECT 1 FROM wiki_redirects WHERE wiki_id=? AND lower(title)=lower(?)",
+                      (wid, title)).fetchone() is not None
+
+
+def _editor_submission(db, caller, source, page, title, attrs, params, files):
+    """An editor must still target the page and version the user opened."""
+    if attrs.keys() - {"page_id", "version", "text", "comments", "parent_id", "deleted_attachment_ids", "uploads"}:
+        raise InvalidProjectQuery
+    if files is None and (attrs.get("uploads") or attrs.get("deleted_attachment_ids")):
+        raise ProjectUnavailable
+    if "text" not in attrs:
+        raise InvalidProjectQuery
+    value = attrs.pop("page_id", None)
+    expected = 0 if type(value) is int and value == 0 else identifier(value)
+    if page and "parent_id" in attrs and not permitted(db, caller, source.pid, "rename_wiki_pages"):
+        raise ProjectUnavailable
+    if attrs.get("deleted_attachment_ids") and not caller.admin:
+        permission = "delete_wiki_pages_attachments"
+        if permission not in source.grants or not caller.permits_scope(permission):
+            raise ProjectUnavailable
+    if expected != (page["id"] if page else 0):
+        return False
+    if "section" in params and (not page or not isinstance(params.get("section_hash"), str)
+                                or not params["section_hash"].strip()):
+        raise InvalidProjectQuery
+    if not page:
+        version = attrs.pop("version", None)
+        if type(version) is not int or version != 0:
+            raise InvalidProjectQuery
+        if has_wiki_alias(db, source.wid, title):
+            return False
+    return True
+
+
+def change_wiki(path, route, method, credential, query, headers, body, language, *, host, files, thumbnails,
+                editor=False):
     delete = method == "DELETE"
     options = {"todo", "reassign_to_id"} if delete else {"include", "section", "section_hash"}
     params = query_parameters(query, options)
@@ -494,6 +537,12 @@ def change_wiki(path, route, method, credential, query, headers, body, language,
                 if redirect:
                     return WriteResponse(302, location=redirect.location)
                 raise ProjectNotFound
+        elif editor:
+            if not route["title"].strip() or not re.fullmatch(WIKI_TITLE, title):
+                raise InvalidProjectQuery
+            if not (caller.admin or "view_wiki_pages" in source.grants and caller.permits_scope("view_wiki_pages")):
+                raise ProjectUnavailable
+            page = _page(db, source.wid, title)
         else:
             source, page = _lookup(db, source, title, editor=caller)
         page_id = page["id"] if page else None
@@ -508,12 +557,19 @@ def change_wiki(path, route, method, credential, query, headers, body, language,
         if delete:
             return _delete(db, storage, source, page, params, hooks, now, protect)
         attrs = decode_wiki(headers, body, params)
-        if attrs.keys() - FIELDS or "section_hash" in params and "section" not in params:
+        if (not editor and attrs.keys() - FIELDS) or "section_hash" in params and "section" not in params:
             raise InvalidProjectQuery
+        if editor and not _editor_submission(db, caller, source, page, title, attrs, params, files):
+            return WriteResponse(409)
         target, title, parent = _placement(db, caller, source, page, title, attrs)
         project, wid = target.project, target.wid
         current = _one(db.execute("SELECT id,text,version FROM wiki_contents WHERE page_id=? LIMIT 2", (page_id,)).fetchall())
-        text, comments = _text_field(attrs.get("text")), _text_field(attrs.get("comments"))
+        if editor and page:
+            submitted = identifier(attrs.get("version"))
+            if not current or "section" not in params and submitted != current["version"]:
+                return WriteResponse(409)
+        text = editor_text(attrs.get("text")) if editor else _text_field(attrs.get("text"))
+        comments = _text_field(attrs.get("comments"))
         if "section" in params:
             index = identifier(params["section"])
             token = params.get("section_hash", "")

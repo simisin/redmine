@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from html import escape, unescape
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 if __name__ == "__main__":
     # Isolated mode excludes the script directory. Import only from this installed tool directory.
@@ -24,6 +24,7 @@ STYLE = """
 body{margin:2rem auto;padding:0 1rem;max-width:64rem;color:#172d42;font:1rem/1.6 system-ui;overflow-wrap:anywhere}
 nav{display:flex;flex-wrap:wrap;gap:1rem;padding:.75rem 0;border-block:1px solid #dbe4ec}
 a{color:#155e9c;text-underline-offset:.2em}
+.section-edit{float:right;font-size:.875rem;margin-left:1rem}img{max-width:100%;height:auto}
 h1,h2,h3{line-height:1.25;break-after:avoid}
 li{padding:.2rem 0}ul.pages-hierarchy{border-left:2px solid #dbe4ec;list-style:none;padding-left:1.2rem}
 time,small{color:#536a7a}pre,code{background:#f2f5f8;white-space:pre-wrap}pre{padding:1rem}
@@ -52,8 +53,13 @@ def _start(title):
             f'<title>{escape(title)}</title><style>{STYLE}</style></head><body><main>')
 
 
-def _nav(base, export, page=None, edits=False, version=None):
+def _nav(base, export, page=None, edits=False, version=None, create=False, edit=False):
     links = [(base + "index", "By title"), (base + "date_index", "By date")]
+    if edit:
+        url = base + _path(page) + "/edit"
+        links.append((url + "?version=" + version, "Restore this version") if version else (url, "Edit"))
+    if create:
+        links.append((base + "new" + ("?parent=" + quote(page, safe="") if page else ""), "New page"))
     if page and edits:
         links.append((base + _path(page) + "/history", "History"))
     if export:
@@ -92,8 +98,8 @@ def _hierarchy(pages, base):
     return tree, order
 
 
-def index_html(pages, project, base, index, export):
-    parts = [_start(project), f'<h1>{escape(project)} · Wiki</h1>', _nav(base, export and pages)]
+def index_html(pages, project, base, index, export, create=False):
+    parts = [_start(project), f'<h1>{escape(project)} · Wiki</h1>', _nav(base, export and pages, create=create)]
     if not pages:
         parts.append("<p>No pages yet.</p>")
     elif index == "date_index":
@@ -117,9 +123,10 @@ def _anchor(text):
 class WikiMarkup(HTMLParser):
     """Keep document structure and text, without formatter-supplied styles or embedded resources."""
 
-    def __init__(self, page, base, multiple, titles):
+    def __init__(self, page, base, multiple, titles, images=None):
         super().__init__()
         self.titles = titles
+        self.images = images or {}
         self.page, self.base, self.multiple = page, base, multiple
         self.parts = []
         self.literal = 0
@@ -127,7 +134,12 @@ class WikiMarkup(HTMLParser):
     def handle_starttag(self, tag, attrs):
         attributes = dict(attrs)
         if tag == "img":
-            self.parts.append(escape(attributes.get("alt") or ""))
+            name = unquote(attributes.get("src") or "")
+            alt = escape(attributes.get("alt") or "")
+            if name in self.images:
+                self.parts.append(f'<img src="{escape(self.images[name])}" alt="{alt}">')
+            else:
+                self.parts.append(alt)
         if tag in ("hr", "br"):
             self.parts.append(f"<{tag}>")
         if tag not in BLOCKS:
@@ -197,6 +209,28 @@ def _format(text, formatting):
     raise ValueError("Unknown Wiki formatter")
 
 
+def preview(title, base, text, formatting, images):
+    parser = WikiMarkup(title, base, False, {title_key(title): title}, images)
+    if text.strip():
+        parser.feed(_format(text, formatting))
+    return parser.result().encode() or b'<p class="empty-preview">Nothing to preview</p>'
+
+
+def _section_links(markup, base, page):
+    headings = list(re.finditer(r'<h([1-6]) id="', markup))
+    if [int(match[1]) for match in headings] != page["sections"]:
+        return markup
+    url = escape(base + _path(page["title"]) + "/edit?section=")
+    parts = []
+    offset = 0
+    for number, match in enumerate(headings[1:], 2):
+        parts.append(markup[offset:match.start()])
+        parts.append(f'<a class="section-edit" href="{url}{number}" id="section-{number}" '
+                     f'aria-label="Edit section {number}">Edit</a>')
+        offset = match.start()
+    return "".join(parts) + markup[offset:]
+
+
 def _article(page, formatting, base, multiple, pdf, inline, titles):
     title = page["title"]
     parser = WikiMarkup(title, base, multiple, titles)
@@ -210,7 +244,7 @@ def _article(page, formatting, base, multiple, pdf, inline, titles):
     if (multiple or inline or pdf) and heading != title.replace("_", " "):
         tag = "h2" if multiple else "h1"
         parts.append(f'<{tag}>{_pretty(title)}</{tag}>')
-    parts.append(markup)
+    parts.append(_section_links(markup, base, page) if page.get("sections") else markup)
     if pdf and page.get("attachments"):
         parts.append("<h3>Attachments</h3><table>")
         for item in page["attachments"]:
@@ -221,7 +255,7 @@ def _article(page, formatting, base, multiple, pdf, inline, titles):
     return "".join(parts) + "</article>"
 
 
-def render(pages, project, base, formatting, pdf, multiple, inline, export, edits, version):
+def render(pages, project, base, formatting, pdf, multiple, inline, export, edits, version, create=False):
     title = project if multiple else pages[0]["title"].replace("_", " ")
     output = bytearray(_start(title).encode())
     if multiple:
@@ -234,7 +268,7 @@ def render(pages, project, base, formatting, pdf, multiple, inline, export, edit
     elif inline or pdf:
         output.extend(f'<small>{escape(project)} · v{pages[0]["version"]}</small>'.encode())
         if inline:
-            output.extend(_nav(base, export, pages[0]["title"], edits, version).encode())
+            output.extend(_nav(base, export, pages[0]["title"], edits, version, create, pages[0].get("edit")).encode())
     titles = {title_key(page["title"]): page["title"] for page in pages}
     if len(titles) != len(pages):
         raise ValueError("Ambiguous Wiki link targets")
@@ -255,7 +289,8 @@ if __name__ == "__main__":
     import resource
     resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
     resource.setrlimit(resource.RLIMIT_AS, (1536 << 20, 1536 << 20))
-    result = render(**json.load(sys.stdin))
+    payload = json.load(sys.stdin)
+    result = preview(**payload) if payload.pop("preview", False) else render(**payload)
     if len(result) > MAX_OUTPUT:
         raise ValueError("Excessive Wiki output")
     sys.stdout.buffer.write(result)

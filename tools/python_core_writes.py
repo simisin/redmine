@@ -63,6 +63,15 @@ class WriteResponse:
     body: bytes = b""
     location: bytes | None = None
 
+    def response_headers(self, fmt):
+        extra = ()
+        if self.body:
+            media = b"application/" + fmt.encode() + b"; charset=utf-8"
+            extra = ((b"content-type", media), (b"x-content-type-options", b"nosniff"))
+        if self.location:
+            extra += ((b"location", self.location),)
+        return extra
+
 
 @dataclass(frozen=True)
 class FieldError:

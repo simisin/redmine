@@ -160,7 +160,7 @@ def decode_creation(headers, body, params, options):
                        form_fields=lambda pairs: _form(extract(pairs), "issue"))
 
 
-def decode_wiki(headers, body, params):
+def decode_wiki(headers, body, params, *, preview=False):
     """Keep the controller's section selector separate from page attributes."""
     def fields(pairs, form):
         page, content = [], []
@@ -169,16 +169,18 @@ def decode_wiki(headers, body, params):
                 if key in params:
                     raise InvalidProjectQuery
                 params[key] = value
+            elif preview and key == "text":
+                content.append(("content[text]", value) if form else ("content", {"text": value}))
             elif (form and key.startswith("content[")) or (not form and key == "content"):
                 content.append((key, value))
             else:
                 page.append((key, value))
         if not content:
             return _form(page, "wiki_page") if form else _json(dict(page), "wiki_page")
-        if "section" not in params:
+        if not preview and "section" not in params:
             raise InvalidProjectQuery
         attrs = _form(page, "wiki_page") if form else _json({"wiki_page": {}, **dict(page)}, "wiki_page")
-        edit = _form(content, "content") if form else _json(dict(content), "content")
+        edit = _form(content, "content") if form else _json(unique_fields(content), "content")
         names = {"text", "version", "comments"}
         if attrs.keys() & names or edit.keys() - names:
             raise InvalidProjectQuery

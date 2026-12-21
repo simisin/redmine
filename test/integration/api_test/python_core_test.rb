@@ -3950,6 +3950,43 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     redirect&.destroy!
   end
 
+  test 'native wiki editor matches Rails section tokens, new headings and restore locks' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    root = '/projects/ecookbook/wiki'
+    paths = %w[Page_with_sections/edit?section=2 CookBook_documentation/edit?version=2 New_guide/edit]
+    log_user('jsmith', 'jsmith')
+    with_settings(:text_formatting => 'textile') do
+      requests = paths.map {|suffix| "#{root}/#{suffix.sub('edit', 'edit.json')}"}
+      results = native_responses(requests, :auth_headers => headers)
+      paths.zip(results).each do |suffix, result|
+        get "#{root}/#{suffix}"
+        assert_response :success
+        assert_equal 200, result['status'], suffix
+        edit = result['data']['wiki_edit']
+        assert_equal css_select('textarea[name="content[text]"]').first.text.strip, edit['text'].strip
+        assert_equal css_select('input[name="content[comments]"]').first['value'].to_s, edit['comments']
+        if suffix.include?('section')
+          assert_equal css_select('input[name=section_hash]').first['value'], edit['section_hash']
+        elsif suffix.include?('version')
+          assert_equal css_select('input[name="content[version]"]').first['value'].to_i, edit['version']
+          assert_equal 2, edit['source_version']
+        end
+      end
+    end
+    with_settings(:text_formatting => 'none') do
+      path = "#{root}/New_guide/preview"
+      params = {:content => {:text => 'Draft & text'}}
+      post path, :params => params, :xhr => true
+      assert_response :success
+      result = native_responses([path], :auth_headers => headers, :writes => [['POST', params]]).first
+      assert_equal 200, result['status']
+      assert_equal Nokogiri::HTML.fragment(response.body).text.strip, Nokogiri::HTML.fragment(result['preview']).text.strip
+    end
+  ensure
+    token&.destroy!
+  end
+
   test 'native wiki date index and archives match Rails order, timestamps and revision text' do
     user = User.find(2)
     original = user.pref.time_zone
@@ -5968,7 +6005,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       result["index_html"] = response.decode()
                   if path.endswith("/wiki/export.zip"):
                       result["archive"] = base64.b64encode(response).decode()
-                  if "/wiki/" in path and path.endswith(("/history.json", "/diff.json", "/annotate.json")) and response:
+                  if path.endswith("/preview"):
+                      result["preview"] = response.decode()
+                  if "/wiki/" in path and path.endswith(("/history.json", "/diff.json", "/annotate.json", "/edit.json")) and response:
                       result["data"] = json.loads(response)
               else:
                   result["body"] = response.decode()

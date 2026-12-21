@@ -4923,6 +4923,156 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         wiki_mail.initialize(self.path)
         return credentials
 
+    def _editor_client(self, **options):
+        return self._account_client(wiki_mode="oauth+api-key", wiki_write_mode="oauth+api-key", **options)
+
+    async def test_wiki_editor_permissions_aliases_and_protected_pages(self):
+        oauth, key, _ = self._wiki_credentials()
+        root = "/projects/1/wiki/"
+        async with self._account_client(wiki_mode="oauth+api-key") as client:
+            self.assertEqual(404, (await client.get(root + "abc/edit", headers=key)).status_code)
+            self.assertNotIn(">Edit</a>", (await client.get(root + "abc", headers=key)).text)
+        async with self._account_client(wiki_mode="oauth+api-key", wiki_write_mode="oauth") as client:
+            self.assertEqual(403, (await client.get(root + "abc/edit", headers=key)).status_code)
+        async with self._editor_client() as client:
+            self.assertEqual(401, (await client.get(root + "abc/edit")).status_code)
+            self.assertEqual(405, (await client.get(root + "abc/preview", headers=key)).status_code)
+            self.assertEqual(405, (await client.delete(root + "abc/edit", headers=key)).status_code)
+            self.assertEqual(403, (await client.get(root + "Sidebar/edit", headers=key)).status_code)
+            self.assertEqual(404, (await client.get(root + "Old/edit", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes=scopes || ' view_project';")
+            alias = await client.get(root + "Old/edit", headers=oauth)
+            self.assertEqual(302, alias.status_code)
+            self.assertEqual("https://redmine.example/projects/cookbook/wiki/abc/edit", alias.headers["location"])
+            self.assertEqual(404, (await client.post(root + "Old/preview", headers=key, json={"text": "x"})).status_code)
+            self.db.executescript("UPDATE wiki_pages SET protected=1 WHERE id=2;")
+            self.assertEqual(403, (await client.get(root + "abc/edit", headers=key)).status_code)
+            self.assertEqual(403, (await client.post(root + "abc/preview", headers=key, json={"text": "x"})).status_code)
+            self.db.executescript("UPDATE roles SET permissions=permissions || '- :protect_wiki_pages\n' WHERE id=9;")
+            self.assertEqual(200, (await client.get(root + "abc/edit", headers=key)).status_code)
+            self.assertEqual(403, (await client.get(root + "abc/edit", headers=oauth)).status_code)
+            self.db.executescript("UPDATE wiki_pages SET protected=0;")
+            for scope in ("view_wiki_pages", "edit_wiki_pages"):
+                self.db.executescript(f"UPDATE oauth_access_tokens SET scopes='{scope}';")
+                self.assertEqual(403, (await client.get(root + "abc/edit", headers=oauth)).status_code)
+                self.assertEqual(403, (await client.get(root + "new", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='edit_wiki_pages view_wiki_pages';")
+            self.assertEqual(403, (await client.get(root + "abc/edit?version=2", headers=oauth)).status_code)
+            self.db.executescript("UPDATE projects SET status=5 WHERE id=1;")
+            self.assertEqual(403, (await client.get(root + "abc/edit.json", headers=key)).status_code)
+
+    async def test_wiki_editor_create_and_recover_historical_text_with_current_lock(self):
+        oauth, key, _ = self._wiki_credentials()
+        root = "/projects/1/wiki/"
+        async with self._editor_client() as client:
+            form = await client.get(root + "new?parent=abc", headers=key)
+            self.assertIn('name="parent" value="abc"', form.text)
+            duplicate = await client.post(root + "new", headers=key, data={"title": "abc"})
+            self.assertEqual(422, duplicate.status_code)
+            self.assertIn('role="alert"', duplicate.text)
+            self.assertIn('value="abc"', duplicate.text)
+            invalid = await client.post(root + "new", headers=key, data={"title": "???"})
+            self.assertEqual(422, invalid.status_code)
+            new = await client.post(root + "new", headers=key, data={"title": "new guide", "parent": "abc"})
+            self.assertEqual(302, new.status_code)
+            self.assertEqual("/projects/cookbook/wiki/New_guide/edit?parent=abc", new.headers["location"])
+            draft = (await client.get(new.headers["location"].replace("/edit?", "/edit.json?"),
+                                      headers=key)).json()["wiki_edit"]
+            self.assertEqual(("# New guide", 0, 0, 2), tuple(draft[k] for k in ("text", "page_id", "version", "parent_id")))
+            self.assertIsNone(self.db.execute("SELECT 1 FROM wiki_pages WHERE title='New_guide'").fetchone())
+            create = {"wiki_page": {"page_id": 0, "version": 0, "text": "日本語" * 1200, "parent_id": 2}}
+            self.assertEqual(400, (await client.post(root + "%20/edit", headers=key, json=create)).status_code)
+            self.assertEqual(422, (await client.post(root + "new", headers=key, data={"title": "Old"})).status_code)
+            invalid = {"wiki_page": dict(create["wiki_page"], version=False)}
+            self.assertEqual(400, (await client.post(root + "New_guide/edit", headers=key, json=invalid)).status_code)
+            self.assertEqual(201, (await client.post(root + "New_guide/edit", headers=key, json=create)).status_code)
+            self.assertEqual(409, (await client.post(root + "New_guide/edit", headers=key, json=create)).status_code)
+            self.assertEqual(400, (await client.put(root + "New_guide.json", headers=key, json=create)).status_code)
+            edit = root + "abc/edit"
+            history = (await client.get(edit + ".json?version=2", headers=oauth)).json()["wiki_edit"]
+            self.assertEqual(("Previous", 2, 3, ""), tuple(history[k] for k in ("text", "source_version", "version", "comments")))
+            self.assertNotIn("parents", history)
+            self.assertEqual(404, (await client.get(edit + "?version=44", headers=key)).status_code)
+            current = (await client.get(edit + ".json", headers=key)).json()["wiki_edit"]
+            self.assertEqual([1], [option["id"] for option in current["parents"]])
+            restore = {"wiki_page": {k: history[k] for k in ("text", "page_id", "version")}}
+            move = {"wiki_page": dict(restore["wiki_page"], parent_id="")}
+            self.assertEqual(403, (await client.post(edit, headers=oauth, json=move)).status_code)
+            self.assertEqual(204, (await client.post(edit, headers=oauth, json=restore)).status_code)
+            self.assertEqual(409, (await client.post(edit, headers=oauth, json=restore)).status_code)
+            self.assertEqual(("Previous", 4), self.db.execute("SELECT text,version FROM wiki_contents WHERE page_id=2").fetchone())
+            restore["wiki_page"]["version"] = 4
+            self.assertEqual(409, (await client.post(root + "Old/edit", headers=key, json=restore)).status_code)
+            self.assertEqual(409, (await client.post(root + "Lost/edit", headers=key, json=restore)).status_code)
+
+    async def test_wiki_editor_section_links_locks_and_preserved_draft(self):
+        oauth, key, _ = self._wiki_credentials()
+        path = "/projects/1/wiki/abc"
+        section = "## Part\n\n</textarea><script>test</script>"
+        with self.db:
+            self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2", ("# Title\n\n" + section,))
+        async with self._editor_client() as client:
+            view = await client.get(path, headers=key)
+            self.assertIn('href="/projects/cookbook/wiki/abc/edit?section=2"', view.text)
+            self.assertNotIn("edit?section=1", view.text)
+            old = await client.get(path + "/2", headers=key)
+            self.assertIn("edit?version=2", old.text)
+            self.assertNotIn("edit?section=", old.text)
+            form = await client.get(path + "/edit?section=2", headers=oauth)
+            self.assertIn("&lt;/textarea&gt;&lt;script&gt;", form.text)
+            self.assertIn("script-src 'nonce-", form.headers["content-security-policy"])
+            self.assertEqual("private, no-store", form.headers["cache-control"])
+            self.assertNotIn(oauth["Authorization"], form.text)
+            self.assertEqual(404, (await client.get(path + "/edit?section=3", headers=key)).status_code)
+            draft = (await client.get(path + "/edit.json?section=2", headers=oauth)).json()["wiki_edit"]
+            self.assertEqual((section, section_hash(section)), (draft["text"], draft["section_hash"]))
+            request = {"wiki_page": {"text": "## Saved", "page_id": 2, "version": 3}, "section": 2}
+            self.assertEqual(400, (await client.post(path + "/edit", headers=key, json=request)).status_code)
+            request["section_hash"] = draft["section_hash"]
+            with self.db:
+                self.db.execute("UPDATE wiki_contents SET text=?,version=4 WHERE page_id=2", ("# Other\n\n" + section,))
+            self.assertEqual(204, (await client.post(path + "/edit", headers=oauth, json=request)).status_code)
+            self.assertEqual(409, (await client.post(path + "/edit", headers=key, json=request)).status_code)
+            self.assertEqual(("# Other\n\n## Saved", 5), self.db.execute(
+                "SELECT text,version FROM wiki_contents WHERE page_id=2").fetchone())
+
+    async def test_wiki_editor_preview_markup_and_staged_image_ownership(self):
+        oauth, key, root = self._wiki_credentials()
+        path = "/projects/1/wiki/abc/preview"
+        with self.db:
+            self.db.execute("UPDATE attachments SET filename='logo.png' WHERE id=3")
+        async with self._editor_client(attachment_write_mode="oauth+api-key", download_mode="oauth+api-key",
+                                       files=root) as client:
+            upload = await self._binary(client, key, b"disposable", "draft.png")
+            attrs = {"text": "**Demo** ![existing](logo.png) ![new](draft.png) ![remote](https://example.org/x.png)",
+                     "uploads": [{"token": upload["token"]}]}
+            remove = {"wiki_page": {"page_id": 2, "version": 3, "text": "Test", "deleted_attachment_ids": [3]}}
+            self.assertEqual(403, (await client.post("/projects/1/wiki/abc/edit", headers=oauth, json=remove)).status_code)
+            preview = await client.post(path, headers=oauth, json={"wiki_page": attrs})
+            self.assertEqual(200, preview.status_code)
+            self.assertIn("<strong>Demo</strong>", preview.text)
+            self.assertIn('src="/attachments/download/3"', preview.text)
+            self.assertIn(f'src="/attachments/download/{upload["id"]}"', preview.text)
+            self.assertNotIn("example.org", preview.text)
+            self.assertNotIn(upload["token"], preview.text)
+            self.assertEqual((None, None), self.db.execute(
+                "SELECT container_type,container_id FROM attachments WHERE id=?", (upload["id"],)).fetchone())
+            with self.db:
+                self.db.execute("UPDATE attachments SET author_id=23 WHERE id=?", (upload["id"],))
+            self.assertEqual(400, (await client.post(path, headers=key, json={"wiki_page": attrs})).status_code)
+            for text in (" ", "[reference]: /local"):
+                empty = await client.patch(path, headers=key, json={"text": text})
+                self.assertEqual(200, empty.status_code)
+                self.assertIn("empty-preview", empty.text)
+            self.db.executescript("INSERT INTO settings VALUES('text_formatting','textile');")
+            new = await client.put("/projects/1/wiki/Draft/preview", headers=key, data={"content[text]": "h1. New title"})
+            self.assertIn('<h1 id="New-title">New title</h1>', new.text)
+            self.assertEqual(400, (await client.post(path, headers=key, json={"text": "x" * 49153})).status_code)
+            self.assertEqual(400, (await client.post(path, headers=key, json={"text": "x", "content": {"text": "y"}})).status_code)
+            self.assertEqual(2, self.db.execute("SELECT count(*) FROM wiki_content_versions WHERE page_id=2").fetchone()[0])
+            self.assertIsNone(self.db.execute("SELECT 1 FROM wiki_pages WHERE title='Draft'").fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_webhook_deliveries").fetchone())
+
     def _wiki_export_credentials(self):
         oauth, key, _ = self._wiki_credentials()
         self.db.executescript("""
