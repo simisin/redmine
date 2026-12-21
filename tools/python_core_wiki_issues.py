@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Resolve Wiki issue references under the same snapshot and policy as the page."""
 
+import re
 from datetime import date, datetime
 
 from python_core_issues import BASE, done_ratio, project_access
+from python_core_locale import anonymous_locale, caller_language, label, language_settings
 from python_core_wiki import user_zone
-from python_core_wiki_names import issue_options, reference_macros
+from python_core_wiki_names import ISSUE_CANDIDATE, issue_options, reference_macros
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
@@ -40,23 +42,58 @@ def _classes(row, uid, today, settings):
     return " ".join(classes)
 
 
-def resolve_issues(db, caller, texts):
-    if not caller.permits_scope("view_issues"):
-        return {}
-    ids = set()
-    for text in texts:
+FENCE = re.compile(r"^ {0,3}(~{3,}|`{3,})([^\r\n]*)", re.M)
+
+
+def _without_fences(text):
+    """Skip top-level CommonMark code samples before counting distinct references."""
+    marker = None
+    start = 0
+    for match in FENCE.finditer(text):
+        run, tail = match.groups()
+        if marker is None:
+            if run.startswith("`") and "`" in tail:
+                continue
+            yield text[start:match.start()]
+            marker = run
+        elif run.startswith(marker) and not tail.strip(" \t"):
+            marker = None
+            start = match.end()
+    if marker is None:
+        yield text[start:]
+
+
+def _references(text, macros):
+    for match in ISSUE_CANDIDATE.finditer(text):
+        iid = int(match[1])
+        if iid < 2**63:
+            yield iid
+    if macros:
         for call in reference_macros(text):
             if call["name"].lower() == "issue":
                 _, iid, _ = issue_options(call)
                 if iid:
-                    ids.add(iid)
-                    if len(ids) > 256:
-                        raise ValueError("Too many Wiki issue references")
+                    yield iid
+
+
+def resolve_issues(db, caller, texts, language, formatting):
+    if not caller.permits_scope("view_issues"):
+        return {}
+    ids = set()
+    if formatting == "common_mark":
+        texts = (part for text in texts for part in _without_fences(text))
+    for text in texts:
+        for iid in _references(text, formatting is not None):
+            ids.add(iid)
+            if len(ids) > 256:
+                raise ValueError("Too many issue references")
     if not ids:
         return {}
     visible, args = project_access(db, caller=caller).visible()
     uid = caller.user["id"]
     today = datetime.now(user_zone(db, uid)).date()
+    locale = anonymous_locale(caller_language(db, uid, language_settings(db)), language)
+    status_label = label(locale, "field_status")
     policy = db.execute("SELECT name,value FROM settings WHERE name='issue_done_ratio' LIMIT 2").fetchall()
     if len(policy) > 1:
         raise ValueError("Ambiguous issue settings")
@@ -65,7 +102,7 @@ def resolve_issues(db, caller, texts):
     rows = db.execute(f"""
         SELECT i.id, i.subject, p.name AS project, t.name AS tracker, i.tracker_id, i.status_id,
                pr.id AS priority_id, pr.position_name, i.parent_id, i.lft, i.rgt, i.is_private,
-               i.author_id, i.assigned_to_id, i.start_date, i.due_date, s.is_closed,
+               i.author_id, i.assigned_to_id, i.start_date, i.due_date, s.is_closed, s.name AS status,
                s.default_done_ratio, i.done_ratio,
                EXISTS(SELECT 1 FROM groups_users WHERE group_id=i.assigned_to_id AND user_id=?) AS assigned_group
         {BASE}
@@ -74,6 +111,7 @@ def resolve_issues(db, caller, texts):
         WHERE i.id IN ({marks}) AND {visible}
     """, (uid, *ids, *args))
     return {_id(row["id"]): dict(subject=_text(row["subject"], required=True),
+                                 status=_text(row["status"], required=True), status_label=status_label,
                                  project=_text(row["project"], required=True),
                                  tracker=_text(row["tracker"], required=True),
                                  classes=_classes(row, uid, today, settings)) for row in rows}

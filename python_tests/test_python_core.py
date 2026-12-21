@@ -5901,6 +5901,90 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             result = await client.post(path + "/preview", headers=key, json={"text": "{{issue(1, subject=false)}}"})
             self.assertIn('title="' + "長" * 57 + '...">Bug #1</a>', result.text)
 
+    async def test_wiki_inline_issue_links_and_literal_contexts(self):
+        oauth, key = self._wiki_issue_credentials()
+        path = "/projects/1/wiki/abc"
+        source = ("#1, (##1-2), #1#note-4. !#1 !##1 #01 ##02 #2 ##2 #99999\n\n"
+                  "x#1 #1/path #1x document#1 https://example.test/#1\n\n"
+                  "[#1](https://example.test/#1) [[abc|#1]] `#1`\n\n"
+                  "~~~\n##1\n~~~\n\n**#1** {{issue(1)}}")
+        with self.db:
+            self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2", (source,))
+        async with self._editor_client(issue_mode="oauth+api-key") as client:
+            denied = await client.get(path, headers=oauth)
+            self.assertNotIn('href="/issues/', denied.text)
+            self.assertNotIn("Lunch", denied.text)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes=scopes || ' view_issues';")
+            for headers in (key, oauth):
+                page = await client.get(path, headers=headers)
+                self.assertEqual(200, page.status_code)
+                self.assertEqual(5, page.text.count('href="/issues/1'))
+                self.assertIn('title="Bug: Lunch &amp; dinner (Open &amp; &lt;new&gt;)">#1</a>', page.text)
+                self.assertIn('href="/issues/1#note-2" title="Status: Open &amp; &lt;new&gt;">'
+                              'Bug #1-2: Lunch &amp; dinner</a>', page.text)
+                self.assertIn('href="/issues/1#note-4"', page.text)
+                self.assertIn('>#1#note-4</a>. #1 ##1 #01 ##02 #2 ##2 #99999', page.text)
+                self.assertIn("x#1 #1/path #1x document#1 https://example.test/#1", page.text)
+                self.assertIn('href="https://example.test/#1">#1</a>', page.text)
+                self.assertIn('href="/projects/cookbook/wiki/Abc">#1</a>', page.text)
+                self.assertIn("<code>#1</code>", page.text)
+                self.assertIn("<strong><a class=", page.text)
+                self.assertNotIn("Hidden subject", page.text)
+
+    async def test_wiki_inline_issue_preview_revision_includes_and_downloads(self):
+        _, key = self._wiki_issue_credentials()
+        path = "/projects/1/wiki/abc"
+        self.db.executescript("""
+            UPDATE users SET language='ja' WHERE id=21;
+            UPDATE wiki_pages SET title='Guide' WHERE id=1;
+            UPDATE wiki_contents SET text='##1-2' WHERE page_id=1;
+            UPDATE wiki_contents SET text='{{include(Guide)}}' WHERE page_id=2;
+            UPDATE wiki_content_versions SET data='#1#note-4' WHERE version=2;
+        """)
+        async with self._editor_client(issue_mode="oauth+api-key") as client:
+            for url in (path + ".html", "/projects/1/wiki/export.html"):
+                result = await client.get(url, headers=key)
+                self.assertIn('href="https://redmine.example/issues/1#note-2" title="ステータス: ', result.text)
+            history = await client.get(path + "/2", headers=key)
+            self.assertIn('href="/issues/1#note-4"', history.text)
+            self.assertEqual("#1#note-4", (await client.get(path + "/2.txt", headers=key)).text.strip())
+            with self.db:
+                self.db.execute("UPDATE issues SET subject=? WHERE id=1", ("長" * 101,))
+            result = await client.post(path + "/preview", headers=key, json={"text": "{{collapse\n#1\n}}"})
+            self.assertIn('title="Bug: ' + "長" * 97 + "... (", result.text)
+            self.assertIn('href="/issues/1"', result.text)
+            self.assertNotIn("長" * 98, result.text)
+
+    async def test_wiki_note_targets_match_unfiltered_chronology_and_preserve_api(self):
+        oauth, key = self._wiki_issue_credentials()
+        self.db.executescript("""
+            UPDATE oauth_access_tokens SET scopes=scopes || ' view_issues';
+            UPDATE issues SET description='Review ##5 and #2' WHERE id=1;
+            UPDATE journals SET user_id=23 WHERE id=2;
+            UPDATE journals SET notes='See #5 and #note-4' WHERE id=1;
+            UPDATE user_preferences SET others='---\n:comments_sorting: desc\n' WHERE user_id=21;
+            INSERT INTO journals VALUES(5,'Issue',1,21,'Last <edit>','2025-01-04','2025-01-04',NULL,0);
+        """)
+        async with self._editor_client(issue_mode="oauth+api-key") as client:
+            for headers in (key, oauth):
+                view = await client.get("/issues/1", headers=headers)
+                self.assertEqual(200, view.status_code)
+                self.assertIn('id="change-1"><div class="note" id="note-2"', view.text)
+                self.assertIn('href="#note-4">#note-4</a>', view.text)
+                self.assertIn('href="#note-4">#4</a>', view.text)
+                self.assertIn("Last &lt;edit&gt;", view.text)
+                self.assertLess(view.text.index('id="note-5"'), view.text.index('id="note-4"'))
+                self.assertLess(view.text.index('id="note-4"'), view.text.index('id="note-2"'))
+                self.assertIn('<del>Closed</del> → <ins>Open &amp; &lt;new&gt;</ins>', view.text)
+                self.assertEqual(2, view.text.count('href="/issues/5"'))
+                for hidden in ('id="note-1"', 'id="note-3"', "Restricted change", "Private note", 'href="/issues/2"'):
+                    self.assertNotIn(hidden, view.text)
+                api = await client.get("/issues/1.json?include=journals", headers=headers)
+                journals = api.json()["issue"]["journals"]
+                self.assertEqual([5, 4, 1], [j["id"] for j in journals])
+                self.assertEqual("See #5 and #note-4", journals[-1]["notes"])
+                self.assertNotIn("note_index", journals[-1])
+
     async def test_wiki_issue_schedule_in_viewer_zone_and_cross_project_visibility(self):
         _, key = self._wiki_issue_credentials()
         self.db.executescript("""
@@ -5947,6 +6031,12 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn('private created-by-me" href="/issues/5"', result.text)
             self.assertIn("#9223372036854775808", result.text)
             self.assertEqual(503, (await preview(" ".join("{{issue(%d)}}" % n for n in range(1, 258)))).status_code)
+            examples = " ".join("#%d" % n for n in range(1, 258))
+            self.assertEqual(503, (await preview(examples)).status_code)
+            literal = await preview("~~~~text\n" + examples + "\n~~~\n~~~~\n\n##1")
+            self.assertEqual(200, literal.status_code)
+            self.assertEqual(1, literal.text.count('href="/issues/1"'))
+            self.assertIn(examples, literal.text)
             self.assertEqual(257, (await preview("{{issue(1)}}" * 257)).text.count('href="/issues/1"'))
             with self.db:
                 self.db.execute("UPDATE issues SET subject=? WHERE id=1", ("&" * 4000,))

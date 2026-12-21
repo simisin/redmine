@@ -256,13 +256,16 @@ def visible_journal(db, access, issue, jid, *, mail=False):
     }
 
 
-def _journals(db: sqlite3.Connection, access: Access, item: dict, resolve: ResolveNames) -> None:
+def _journals(db: sqlite3.Connection, access: Access, item: dict, resolve: ResolveNames, numbered: bool) -> None:
     roles = access.roles[item["project"]["id"]]
     can_read_private = access.permits(item["project"]["id"], "view_private_notes")
-    journals = _rows(db, """
-        SELECT id, user_id, notes, created_on, updated_on, updated_by_id, private_notes
-        FROM journals WHERE journalized_type='Issue' AND journalized_id=?
-            AND (private_notes=0 OR ?=1 OR user_id=?)
+    # Rails numbers all entries before filtering private notes and sorting for the viewer.
+    number = ", row_number() OVER (ORDER BY created_on, id) AS note_index" if numbered else ""
+    journals = _rows(db, f"""
+        SELECT * FROM (
+            SELECT id, user_id, notes, created_on, updated_on, updated_by_id, private_notes{number}
+            FROM journals WHERE journalized_type='Issue' AND journalized_id=?
+        ) WHERE private_notes=0 OR ?=1 OR user_id=?
         ORDER BY created_on, id
     """, (item["id"], can_read_private, access.uid))
     details = _journal_details(db, access, roles, journals)
@@ -271,6 +274,8 @@ def _journals(db: sqlite3.Connection, access: Access, item: dict, resolve: Resol
     item["journals"] = []
     for row in journals:
         journal = {"id": _id(row["id"])}
+        if numbered:
+            journal["note_index"] = _id(row["note_index"])
         if row["user_id"] in users:
             journal["user"] = users[row["user_id"]]
         journal.update(notes=row["notes"], created_on=timestamp(row["created_on"]),
@@ -282,7 +287,7 @@ def _journals(db: sqlite3.Connection, access: Access, item: dict, resolve: Resol
 
 
 def add_includes(db: sqlite3.Connection, access: Access, page: list[dict], requested: set[str],
-                 detail: bool, origin: str, thumbnails: str, resolve: ResolveNames) -> None:
+                 detail: bool, origin: str, thumbnails: str, resolve: ResolveNames, *, numbered=False) -> None:
     """Match the field order in the Rails index and show templates."""
     items = {item["id"]: item for item in page}
     if "children" in requested:
@@ -296,7 +301,7 @@ def add_includes(db: sqlite3.Connection, access: Access, page: list[dict], reque
     if "changesets" in requested:
         _changesets(db, access, page[0], resolve)
     if "journals" in requested:
-        _journals(db, access, page[0], resolve)
+        _journals(db, access, page[0], resolve, numbered)
     if access.caller and requested & {"changesets", "journals"}:
         preferences = _rows(db, "SELECT others FROM user_preferences WHERE user_id=?", (access.uid,), 1)
         # Read only the top-level scalar written by UserPreference.

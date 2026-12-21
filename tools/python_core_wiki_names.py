@@ -23,6 +23,16 @@ _LINK_PART = r"(?:(?!\]\])[^\n|]){1,1024}"
 WIKI_LINK = re.compile(r"(!)?\[\[(" + _LINK_PART + r")(?:\|(" + _LINK_PART + r"))?\]\]")
 
 
+# Formatting can insert emphasis or paragraph tags around a reference. Discover candidate
+# IDs before formatting, but require Redmine's full boundaries when linking rendered prose.
+ISSUE_CANDIDATE = re.compile(r"(?<!#)#{1,2}([1-9][0-9]{0,18})(?![0-9])")
+ISSUE_REFERENCE = re.compile(
+    r"(?:^|(?<=[\s(,\[>\-]))(?P<escaped>!)?(?:[a-z0-9_-]{1,100}:)?"
+    r"(?P<separator>##?)(?P<id>[0-9]+|note)(?P<suffix>(?:#note)?-(?P<note>[0-9]+))?"
+    r"(?=$|[,\s\]<]|[^\w\s](?:$|[^A-Za-z0-9_/]))"
+)
+
+
 def link_name(reference):
     """Split a Wiki target without treating a project colon inside an anchor as a prefix."""
     target, mark, section = reference.partition("#")

@@ -22,8 +22,8 @@ if __name__ == "__main__":
 
 from python_core_thumbnail import MAX_PIXELS, RASTERS, thumbnail_png, thumbnail_size
 from python_core_wiki_names import (
-    MAX_INCLUDE_DEPTH, SEGMENT_SAFE, WIKI_LINK, WIKI_MACRO, child_options, collapse_labels, include_target, issue_options, link_name,
-    thumbnail_options, title_key,
+    ISSUE_REFERENCE, MAX_INCLUDE_DEPTH, SEGMENT_SAFE, WIKI_LINK, WIKI_MACRO, child_options, collapse_labels,
+    include_target, issue_options, link_name, thumbnail_options, title_key,
 )
 
 MAX_OUTPUT = 8 * 1024 * 1024
@@ -272,6 +272,42 @@ class Expansions:
         self.source = 1024 * 1024
         self.output = MAX_OUTPUT
 
+    def issue_link(self, markup):
+        self.issue_bytes += len(markup.encode())
+        if self.issue_bytes > MAX_OUTPUT:
+            raise ValueError("Excessive issue link output")
+        return markup
+
+    def references(self, prose, origin=None):
+        """Link already escaped prose, keeping the original spelling when the issue is unavailable."""
+        def replace(match):
+            raw, note = match["id"], match["note"]
+            if match["escaped"]:
+                return match[0][1:]
+            if raw == "note" and note:
+                return self.issue_link(f'<a href="#note-{note}">#note-{note}</a>')
+            if raw == "note" or raw.startswith("0") or len(raw) > 19:
+                return match[0]
+            item = self.issues.get(int(raw))
+            if not item:
+                return match[0]
+            target = escape(origin or "") + "/issues/" + raw
+            if note:
+                target += "#note-" + note
+            text = "#" + raw + (match["suffix"] or "")
+            subject = item["subject"]
+            if match["separator"] == "##":
+                text = f'{item["tracker"]} {text}: {subject}'
+                title = f'{item["status_label"]}: {item["status"]}'
+            else:
+                if len(subject) > 100:
+                    subject = subject[:97] + "..."
+                title = f'{item["tracker"]}: {subject} ({item["status"]})'
+            return self.issue_link(f'<a class="{escape(item["classes"])}" href="{target}" '
+                                   f'title="{escape(title)}">{escape(text)}</a>')
+
+        return ISSUE_REFERENCE.sub(replace, prose) if "#" in prose else prose
+
     def consume(self, text):
         self.calls -= 1
         self.source -= len(text.encode())
@@ -386,10 +422,7 @@ class WikiMarkup(HTMLParser):
         href = escape(self.origin or "") + f"/issues/{iid}"
         markup = (f'{project}<a class="{escape(item["classes"])}" href="{href}"{title}>'
                   f'{tracker}#{iid}</a>{suffix}')
-        self.expansions.issue_bytes += len(markup.encode())
-        if self.expansions.issue_bytes > MAX_OUTPUT:
-            raise ValueError("Excessive Wiki issue output")
-        return markup
+        return self.expansions.issue_link(markup)
 
     def _thumbnail(self, call, error):
         filename, size, title = thumbnail_options(call)
@@ -574,7 +607,13 @@ class WikiMarkup(HTMLParser):
     def _flush(self):
         # Only escaped text and plain emphasis tags can appear in a formatted label.
         if self.prose:
-            self.parts.append(WIKI_LINK.sub(self._link, "".join(self.prose)))
+            text = "".join(self.prose)
+            start = 0
+            for match in WIKI_LINK.finditer(text):
+                self.parts.append(self.expansions.references(text[start:match.start()], self.origin))
+                self.parts.append(self._link(match))
+                start = match.end()
+            self.parts.append(self.expansions.references(text[start:], self.origin))
             self.prose.clear()
 
     def _link(self, match):
