@@ -270,7 +270,7 @@ Drain update mail separately from creation mail using the local relay. Keep the 
 python3 tools/python_core_issue_mail.py deliver-update-next "$DATABASE" --smtp-port "$SMTP_PORT"
 ```
 
-Keep cascading closures, combined time logging, deletion and plugin callbacks on Rails. The standalone worker uses simplified mail formatting. Full template, mention and multi-attachment callback parity still need comparison. Default routing remains on Rails.
+Keep combined time logging, deletion and plugin callbacks on Rails. The standalone worker uses simplified mail formatting. Full template, mention and multi-attachment callback parity still need comparison. Default routing remains on Rails.
 
 #### Parent and child issues
 
@@ -281,6 +281,14 @@ Verify the cross-project subtask policy, closed parents, invalid ancestors and s
 For derived fields, compare the earliest start, latest due date and highest priority among open children. If all children are closed, check the default priority. Progress uses total estimated hours as weights, substitutes the average positive estimate for missing weights and counts closed children as complete. Compare manual settings and status-based progress separately.
 
 Initialize both mail queues with the [creation command](#issue-creation) even when only creating children. Run both mail workers. Compare the child's `parent_id` history on moves and each visible parent's `child_id` entry. Check [webhook](#news-webhooks) ordering for a parent journal, the child event and any ancestor updates. A failed queue write must roll back the hierarchy, locks, history and pending deliveries together. See [dependent dates](#dependent-dates) for scheduling across parent and child issues. Keep plugin callbacks on Rails.
+
+#### Closing duplicates
+
+With [issue updates](#issue-updates) enabled, choose an open issue and a closed status allowed by the caller's workflow. For example, if status 5 closes issues, PATCH `/issues/42.json` with `{"issue":{"status_id":5,"notes":"Fixed","lock_version":2}}`. When `close_duplicate_issues` is enabled (the default), issues marked as duplicates of 42 close with it. Closing a duplicate does not close its original. The callback follows incoming `duplicates` links recursively, stops at closed issues and saves each reachable open issue once. Nested saves use the original transition without a new workflow check per duplicate.
+
+Compare the closure timestamp, lock version, status history and [ancestor progress](#parent-and-child-issues) under manual and status-based progress settings. Private notes have separate journal entries from the public changes. Blank notes create no separate entries. In a chain, the deepest duplicate records its history first. Webhooks follow the opposite order, starting with the original issue. Verify watcher and mail recipients for each issue.
+
+A full board column in another project can leave that duplicate open. If nested saves take the original issue's last slot, the request returns 422 and rolls back the entire update. Cycles among open issues, more than 256 traversed links, depth beyond 32 levels below the original or a failed queue write abort the transaction with 503. Verify that no partial history or queued deliveries remain.
 
 #### Dependent dates
 
@@ -637,7 +645,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, extend [issue updates](#issue-updates) to closing duplicates. Compare multi-level closures, already closed issues, notes and privacy, WIP capacity, ancestor progress, journal order and transactional rollback with Rails. Verify copying and deletion separately. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, extend [issue creation](#issue-creation) to copying issues. Compare source visibility, destination permissions, field selection, attachments, relations and subtask options with Rails. Verify deletion and combined time logging separately. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 
