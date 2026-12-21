@@ -14,12 +14,13 @@ from python_catalog import WriteOperation, document
 from python_core_attachment_detail import CONTAINERS, _container_project, _visible_issue
 from python_core_attachments import attachment_type, extension_allowed, sanitize_filename
 from python_core_auth import authenticated_snapshot
-from python_core_journals import IssueJournals
+from python_core_journals import journal_update
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, global_permission, permissions_for, project_roles,
     project_row, query_parameters, require_visible, tracker_ids,
 )
 from python_core_storage import FileChanges, MAX_UPLOAD
+from python_core_webhooks import enqueue_issue
 from python_core_write_fields import decode_record
 from python_core_writes import FieldError, WriteResponse, identifier, validation_errors
 from python_tracker_xml_route import _text
@@ -212,14 +213,15 @@ def change_attachment(path, route, method, credential, query, headers, body, lan
         storage.check(db)
         settings = _settings(db)
         if deleting:
-            if row["container_type"] == "Issue":
-                if settings.get("webhooks_enabled") == "1":
-                    raise ValueError("Issue webhooks require Rails")
-                issue = row["container_id"]
-                assigned = db.execute("SELECT assigned_to_id FROM issues WHERE id=?", (issue,)).fetchone()[0]
-                stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
-                IssueJournals(db, caller, stamp).add(issue, assigned, "attachment", str(aid), row["filename"], None)
             storage.remove(db, [aid])
+            if row["container_type"] == "Issue":
+                # Direct removal saves the journal without saving or touching the issue.
+                iid = row["container_id"]
+                pid, assigned = db.execute("SELECT project_id,assigned_to_id FROM issues WHERE id=?", (iid,)).fetchone()
+                stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
+                jid = journal_update(db, caller, stamp, iid, assigned, [("attachment", str(aid), row["filename"], None)])
+                if settings.get("webhooks_enabled") == "1":
+                    enqueue_issue(db, {"id": pid}, iid, journal=jid, event="issue.updated")
             return WriteResponse(204)
         attrs = decode_record("attachment", headers, body)
         name = _name(attrs["filename"]) if "filename" in attrs else row["filename"]

@@ -30,7 +30,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
 
   def queue_adapter_for_test
     prefixes = %w[test_project_writes_ test_project_deletion_ test_file_writes_ test_content_notices_ test_content_webhooks_
-                  test_issue_creation_ test_issue_updates_ test_issue_deletion_ test_time_entry_webhooks_]
+                  test_issue_creation_ test_issue_attachment_ test_issue_updates_ test_issue_deletion_ test_time_entry_webhooks_]
     ActiveJob::QueueAdapters::TestAdapter.new if name.start_with?(*prefixes)
   end
 
@@ -67,7 +67,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     'SELECT changeset_id,issue_id FROM changesets_issues ORDER BY 1,2',
     "SELECT reactable_type,reactable_id,user_id FROM reactions WHERE reactable_type IN ('Issue','Journal') ORDER BY id",
     'SELECT id,issue_from_id,issue_to_id,relation_type,delay FROM issue_relations ORDER BY id',
-    "SELECT id,container_id,filename,disk_filename,disk_directory,digest,downloads,author_id,datetime(created_on) " \
+    "SELECT id,container_id,filename,description,content_type,disk_filename,disk_directory,digest,downloads," \
+    "author_id,datetime(created_on) " \
     "FROM attachments WHERE container_type='Issue' ORDER BY id",
     'SELECT issue_id,project_sprint_id FROM issue_sprint_assignments ORDER BY issue_id',
     'SELECT id,issue_id,project_id,active,version,last_move_version FROM git_host_change_request_issue_links ORDER BY id'
@@ -1363,6 +1364,65 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
     project&.reload&.destroy!
     role&.destroy!
+    user&.destroy!
+  end
+
+  test 'issue attachment changes compare journals notifications and file removal with Rails' do
+    https!
+    set_tmp_attachments_directory
+    user = User.generate!(:language => 'en', :admin => true)
+    user.pref.update!(:no_self_notified => '1')
+    reader = User.generate!(:language => 'en', :mail_notification => 'all')
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues, :use_webhooks])
+    User.add_to_project(reader, project, role)
+    token = Token.create!(:user => user, :action => 'api')
+    hook = Webhook.new(:user => reader, :events => %w[issue.updated], :active => true, :url => 'https://receiver.example/file')
+    hook.save!(:validate => false)
+    hook.projects << project
+    Rails.logger.silence do
+      with_settings(:notified_events => %w[issue_updated], :webhooks_enabled => '1') do
+        issue = Issue.generate!(:project => project, :author => user, :tracker_id => 1, :status_id => 1)
+        content = SecureRandom.hex(32)
+        file = mock_file_with_options(:original_filename => 'draft.txt', :content_type => 'text/plain',
+                                      :content => content, :size => content.bytesize)
+        attachment = Attachment.create!(:author => user, :file => file, :container => issue)
+        issue.update_column(:updated_on, 1.hour.ago)
+        path = "/attachments/#{attachment.id}.json"
+        steps = [
+          [:patch, path, {:filename => 'final.txt', :description => 'Revised'}, 204],
+          [:put, "/attachments/#{attachment.id}.xml", {:description => 'Ready'}, 204],
+          [:delete, path, nil, 204]
+        ]
+        clear_enqueued_jobs
+        before = ActionMailer::Base.deliveries.size
+        headers = {'X-Redmine-API-Key' => token.value}
+        assert_resource_writes(steps, headers, :attachment, [], :seed => [attachment.id, content]) do |target, result|
+          ISSUE_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
+            assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, "#{target} #{sql}"
+          end
+          removed = request.delete?
+          digests = File.exist?(attachment.diskfile) ? [Digest::SHA256.file(attachment.diskfile).hexdigest] : []
+          assert_equal removed ? [] : [Digest::SHA256.hexdigest(content)], digests
+          assert_equal digests, result.fetch('disk_digests')
+          jobs = enqueued_jobs.select {|job| job[:job] == WebhookJob}
+          assert_equal removed ? 1 : 0, jobs.size
+          assert_equal jobs.pluck(:args), result.fetch('hooks')
+          perform_enqueued_jobs(:only => Mailer::DeliveryJob)
+          messages = ActionMailer::Base.deliveries.drop(before)
+          assert_equal removed ? [reader.mail] : [], messages.flat_map(&:to)
+          assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('issue_mail')
+        end
+      end
+    end
+  ensure
+    https!(false)
+    hook&.destroy!
+    token&.destroy!
+    project&.reload&.destroy!
+    set_fixtures_attachments_directory
+    role&.destroy!
+    reader&.destroy!
     user&.destroy!
   end
 
@@ -4558,17 +4618,17 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
-  def assert_resource_writes(steps, headers, key, created_ids)
+  def assert_resource_writes(steps, headers, key, created_ids, seed: nil)
     writes = steps.map do |method, path, attrs, _, time|
       payload = attrs && (path.include?('/users.') ? attrs : {key => attrs})
       payload = (payload || {}).merge(:time_entry => time) if time
       [method.upcase, payload]
     end
     state = TIME_STATE if key == :time_entry
-    state = ISSUE_STATE if key == :issue
+    state = ISSUE_STATE if [:issue, :attachment].include?(key)
     state = PROJECT_STATE if key == :project
     state = CONTENT_STATE if [:news, :document].include?(key)
-    results = native_responses(steps.map(&:second), :auth_headers => headers, :writes => writes, :stored_state => state)
+    results = native_responses(steps.map(&:second), :auth_headers => headers, :writes => writes, :stored_state => state, :seed => seed)
     steps.zip(results, writes).each do |(method, path, _, expected), result, (_, payload)|
       if payload
         public_send(method, path, :params => JSON.generate(payload),
@@ -4928,7 +4988,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
-  def native_responses(paths, language = nil, auth_headers: nil, writes: nil, stored_state: nil, run_deletion: false)
+  def native_responses(paths, language = nil, auth_headers: nil, writes: nil, stored_state: nil, run_deletion: false, seed: nil)
     database = Rails.root.join(ActiveRecord::Base.connection_db_config.database)
     script = <<~PYTHON
       import asyncio, hashlib, json, shutil, sqlite3, sys, tempfile
@@ -4963,7 +5023,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
 
       # The Rails suite freezes time before loading fixtures. A separate
       # process can already be in the next week by the time queries run.
-      credentials, writes, rails_time, stored_state, run_deletion, project_queue, hooks = json.load(sys.stdin)
+      credentials, writes, rails_time, stored_state, run_deletion, project_queue, hooks, seed = json.load(sys.stdin)
       python_core_project_writes.datetime = QueryClock
       python_core_content_writes.datetime = QueryClock
       python_core_issue_tree.datetime = QueryClock
@@ -4988,12 +5048,12 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               if project_queue:
                   python_core_project_jobs.initialize(database)
           mode = "oauth+api-key" if credentials else "off"
-          binary = writes and any(path.startswith("/uploads.") for path in sys.argv[7:])
+          binary = seed or writes and any(path.startswith("/uploads.") for path in sys.argv[7:])
           downloads = writes and any(path.startswith("/attachments/download/") for path in sys.argv[7:])
           notices = writes and any(path.endswith(("/add_attachment", "/comments")) for path in sys.argv[7:])
           creation = writes and any(method == "POST" and path.split("?")[0].endswith(("/issues.json", "/issues.xml"))
                                     for (method, _), path in zip(writes, sys.argv[7:]))
-          updating = writes and any(method in ("PUT", "PATCH", "DELETE") and path.startswith("/issues/")
+          updating = seed or writes and any(method in ("PUT", "PATCH", "DELETE") and path.startswith("/issues/")
                                     for (method, _), path in zip(writes, sys.argv[7:]))
           if creation or updating:
               python_core_issue_mail.initialize(database)
@@ -5006,6 +5066,13 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               files = Path(directory).resolve() / "files"
               files.mkdir(mode=0o700)
               python_core_storage.initialize(database, files)
+              if seed:
+                  with closing(sqlite3.connect(database)) as db:
+                      row = db.execute("SELECT disk_directory,disk_filename FROM attachments WHERE id=?", (seed[0],)).fetchone()
+                      target = files.joinpath(*row).resolve()
+                      assert target.is_relative_to(files)
+                      target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                      target.write_bytes(seed[1].encode())
               if downloads:
                   with closing(sqlite3.connect(database)) as db:
                       for aid in {p.split("/")[3] for p in sys.argv[7:] if p.startswith("/attachments/download/")}:
@@ -5196,7 +5263,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       Redmine::Configuration['avatar_server_url'], *paths,
       :stdin_data => JSON.generate([auth_headers, writes, Time.current.to_i, stored_state, run_deletion,
                                     run_deletion || stored_state == PROJECT_STATE,
-                                    [CONTENT_STATE, ISSUE_STATE, TIME_STATE].include?(stored_state)])
+                                    [CONTENT_STATE, ISSUE_STATE, TIME_STATE].include?(stored_state), seed])
     )
     assert status.success?, error.lines.last
     JSON.parse(output)

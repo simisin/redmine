@@ -3720,6 +3720,63 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(b"data", saved.read_bytes())
             self.assertEqual(disk, self._disk_file(root, item["id"]))
 
+    async def test_attachment_write_issue_callbacks_commit_once_and_recheck_visibility(self):
+        oauth, key, root = self._update_credentials()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :use_webhooks\n' WHERE id=8;
+            UPDATE webhooks SET user_id=23 WHERE id=3;
+        """)
+        async with self._account_client(files=root, attachment_write_mode="oauth+api-key") as client:
+            aid = (await self._binary(client, oauth, b"direct"))["id"]
+            disk = self._disk_file(root, aid)
+            path = f"/attachments/{aid}.json"
+            with self.db:
+                self.db.execute("UPDATE attachments SET container_type='Issue',container_id=1 WHERE id=?", (aid,))
+            state = "SELECT updated_on,lock_version FROM issues WHERE id=1"
+            before = self.db.execute(state).fetchone()
+            data = {"attachment": {"filename": "renamed.txt", "description": "Revised"}}
+            self.assertEqual(204, (await client.patch(path, headers=key, json=data)).status_code)
+            self.db.executescript("DROP TABLE python_webhook_deliveries;")
+            self.assertEqual(503, (await client.delete(path, headers=oauth)).status_code)
+            self.assertEqual(b"direct", disk.read_bytes())
+            self.assertEqual(disk, self._disk_file(root, aid))
+            for table in ("journals WHERE id>4", "watchers WHERE watchable_type='Issue'", "python_issue_updates",
+                          "python_attachment_removals"):
+                self.assertIsNone(self.db.execute(f"SELECT 1 FROM {table}").fetchone(), table)
+            webhooks.initialize(self.path)
+            results = await asyncio.gather(client.delete(path, headers=oauth), client.delete(path, headers=key))
+            self.assertEqual([204, 404], sorted(r.status_code for r in results))
+        self.assertFalse(disk.exists())
+        self.assertEqual(before, self.db.execute(state).fetchone())
+        self.assertEqual([(21,)], self.db.execute(
+            "SELECT user_id FROM watchers WHERE watchable_type='Issue' AND watchable_id=1").fetchall())
+        self.assertEqual([(5, 23)], self.db.execute("SELECT journal_id,user_id FROM python_issue_updates").fetchall())
+        [(event, payload)] = self.db.execute("SELECT event,payload FROM python_webhook_deliveries")
+        self.assertEqual("issue.updated", event)
+        self.assertEqual([{"property": "attachment", "prop_key": str(aid), "old_value": "renamed.txt", "value": None}],
+                         json.loads(payload)["data"]["journal"]["details"])
+        self.db.executescript("UPDATE roles SET permissions='--- []\n' WHERE id=8;")
+        self.assertEqual((1, None), issue_mail.updates.claim(self.path))
+        self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
+
+    async def test_attachment_write_issue_removal_is_not_an_addition(self):
+        oauth, key, root = self._update_credentials()
+        self.db.executescript("""
+            UPDATE settings SET value='---\n- issue_attachment_added\n' WHERE name='notified_events';
+            UPDATE settings SET value='0' WHERE name='webhooks_enabled';
+            DROP TABLE python_issue_updates;
+            DROP TABLE python_webhook_deliveries;
+        """)
+        async with self._account_client(files=root, attachment_write_mode="oauth+api-key") as client:
+            aid = (await self._binary(client, oauth, b"same"))["id"]
+            other = (await self._binary(client, key, b"same"))["id"]
+            with self.db:
+                self.db.execute("UPDATE attachments SET container_type='Issue',container_id=1 WHERE id=?", (aid,))
+            self.assertEqual(204, (await client.delete(f"/attachments/{aid}.xml", headers=key)).status_code)
+            self.assertEqual(b"same", self._disk_file(root, other).read_bytes())
+            self.assertEqual([(str(aid), "report.txt", None)], self.db.execute(
+                "SELECT prop_key,old_value,value FROM journal_details WHERE journal_id>4").fetchall())
+
     async def test_attachment_write_issue_journal_and_tracker_scope(self):
         oauth, key = self._content_credentials()
         root = self._file_storage()
