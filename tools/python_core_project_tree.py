@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Bounded project tree changes inside the caller's write transaction."""
 
-from python_catalog import MAX_ROWS
 from python_core_membership_writes import GRANTS, GrantChanges, bounded_rows
-from python_core_projects import VERSION_SHARING, permissions_for
-from python_core_version_writes import unlink_versions
+from python_core_projects import permissions_for
 
 
 def permitted(db, caller, pid, permission):
@@ -97,16 +95,3 @@ def inherit(db, pid, parent):
         for row in bounded_rows(db, GRANTS + " WHERE m.project_id=? ORDER BY m.id,mr.id",
                                 (parent,), changes.remaining):
             changes.add(pid, row["user_id"], row["role_id"], inherited_from=row["id"])
-
-
-def check_versions(db, pid, caller, stamp):
-    issues = db.execute("""
-        SELECT i.id,i.assigned_to_id,v.id FROM issues i JOIN versions v ON v.id=i.fixed_version_id
-        JOIN projects owner ON owner.id=v.project_id JOIN projects target ON target.id=i.project_id
-        JOIN projects moved ON moved.id=?
-        WHERE (target.lft BETWEEN moved.lft AND moved.rgt OR owner.lft BETWEEN moved.lft AND moved.rgt)
-        AND owner.id<>target.id AND v.sharing<>'system'
-        AND NOT (owner.status<>9 """ + VERSION_SHARING + ") ORDER BY i.id LIMIT ?", (pid, MAX_ROWS + 1)).fetchall()
-    if issues and db.execute("SELECT 1 FROM settings WHERE name='webhooks_enabled' AND value='1'").fetchone():
-        raise ValueError("Issue webhooks require Rails")
-    unlink_versions(db, issues, caller, stamp)

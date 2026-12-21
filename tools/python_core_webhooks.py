@@ -21,8 +21,9 @@ from python_core_locale import language_settings
 from python_core_time_entries import BASE, COLUMNS, time_items
 from python_core_news import SELECT, news_item
 from python_core_project_tree import permitted
-from python_core_projects import ProjectUnavailable, add_custom_fields
+from python_core_projects import ProjectNotFound, ProjectUnavailable, add_custom_fields, project_roles
 from python_core_resources import resource_permissions
+from python_core_versions import read_versions
 from python_project_route import _sqlite_file
 
 
@@ -59,9 +60,10 @@ def _subscriptions(db, project, event, hook_id=None):
         caller = Caller(hook, None)
         if event not in _list_values(hook["events"]) or not permitted(db, caller, project["id"], "use_webhooks"):
             continue
-        if event.startswith("news."):
+        if event.startswith(("news.", "version.")):
+            module = "news" if event.startswith("news.") else "issue_tracking"
             try:
-                resource_permissions(db, project, "news", caller)
+                resource_permissions(db, project, module, caller)
             except ProjectUnavailable:
                 continue
         yield hook, hashlib.sha256(hook["url"].encode()).digest()
@@ -107,6 +109,40 @@ def enqueue_issue(db, project, iid, *, event="issue.created", journal=None, crea
     _enqueue(db, project, event, lambda hook: _issue_payload(db, project, iid, hook, event, journal, created_row))
 
 
+def _version_payload(db, project, vid, hook, event, deleted_at=None):
+    pid = project["id"]
+    caller = Caller(hook, None)
+    roles = project_roles(db, [pid], caller)[pid]
+    # The webhook renderer has no controller project for the hours check.
+    try:
+        item = read_versions(db, pid, str(vid), caller, roles, hours=False)[0]
+    except ProjectNotFound:
+        return None
+    stamp = deleted_at or item["created_on" if event == "version.created" else "updated_on"]
+    return json_bytes({"type": event, "timestamp": stamp, "data": {"version": item}})
+
+
+def enqueue_version(db, project, vid, event, now=None):
+    stamp = now.astimezone().isoformat(timespec="seconds") if now else None
+    _enqueue(db, project, event, lambda hook: _version_payload(db, project, vid, hook, event, stamp))
+
+
+def _deleted_fields_visible(db, model, item, roles, admin):
+    # The deleted values no longer exist. Rebuild only the subscriber's visible field list.
+    current = {}
+    add_custom_fields(db, model, {item["id"]: current}, {item["id"]: roles}, admin=admin)
+    visible = {field["id"] for field in current.get("custom_fields", [])}
+    return all(field["id"] in visible for field in item.get("custom_fields", []))
+
+
+def _deleted_version_visible(db, project, hook, item):
+    pid, vid = project["id"], item["id"]
+    if item["project"]["id"] != pid or db.execute("SELECT 1 FROM versions WHERE id=?", (vid,)).fetchone():
+        return False
+    caller = Caller(hook, None)
+    return _deleted_fields_visible(db, "Version", item, project_roles(db, [pid], caller)[pid], caller.admin)
+
+
 def _time_payload(db, project, tid, hook, event, deleted_at=None):
     access = project_access(db, caller=Caller(hook, None), project_id=project["id"], time_only=True)
     scope, args = access.time_scope()
@@ -135,11 +171,7 @@ def _deleted_time_visible(db, project, hook, item):
     access = project_access(db, caller=Caller(hook, None), project_id=pid, time_only=True)
     if pid not in access.show_hours or pid not in access.time_projects and item["user"]["id"] != access.uid:
         return False
-    # The deleted values no longer exist. Rebuild only the subscriber's visible field list.
-    current = {}
-    add_custom_fields(db, "TimeEntry", {tid: current}, {tid: access.roles[pid]}, admin=access.admin)
-    visible = {field["id"] for field in current.get("custom_fields", [])}
-    return all(field["id"] in visible for field in item.get("custom_fields", []))
+    return _deleted_fields_visible(db, "TimeEntry", item, access.roles[pid], access.admin)
 
 
 class DeletionEvents:
@@ -280,10 +312,18 @@ def _target(db, row):
     if not project or row["event"] not in (
         "issue.created", "issue.updated", "issue.deleted", "news.created", "news.updated", "news.deleted",
         "time_entry.created", "time_entry.updated", "time_entry.deleted",
+        "version.created", "version.updated", "version.deleted",
     ):
         return None
     for hook, endpoint in _subscriptions(db, project, row["event"], row["webhook_id"]):
         if hook["id"] == row["user_id"] and endpoint == row["endpoint_hash"]:
+            if row["event"].startswith("version."):
+                item = json.loads(row["payload"])["data"]["version"]
+                if row["event"] == "version.deleted":
+                    if not _deleted_version_visible(db, project, hook, item):
+                        return None
+                elif _version_payload(db, project, item["id"], hook, row["event"]) != row["payload"]:
+                    return None
             if row["event"].startswith("time_entry."):
                 item = json.loads(row["payload"])["data"]["time_entry"]
                 if row["event"] == "time_entry.deleted":

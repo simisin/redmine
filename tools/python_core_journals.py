@@ -69,12 +69,7 @@ def journal_update(db, caller, stamp, iid, assigned, details, notes="", private=
 class IssueJournals:
     """Reuse an endpoint's journal for all details in the same request."""
 
-    def __init__(self, db: sqlite3.Connection, caller: Caller, stamp: str, *, fixed_version=False):
-        if fixed_version:
-            events = db.execute("SELECT value FROM settings WHERE name='notified_events'").fetchone()
-            blocked = {"issue_updated", "issue_fixed_version_updated"}
-            if not events or blocked.intersection(_list_values(events[0])):
-                raise ValueError("Issue mail delivery requires Rails")
+    def __init__(self, db: sqlite3.Connection, caller: Caller, stamp: str):
         self.db = db
         self.caller = caller
         self.stamp = stamp

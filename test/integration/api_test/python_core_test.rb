@@ -31,7 +31,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
   def queue_adapter_for_test
     prefixes = %w[test_project_writes_ test_project_deletion_ test_file_writes_ test_content_notices_ test_content_webhooks_
                   test_relation_callbacks_ test_issue_creation_ test_issue_attachment_ test_issue_updates_ test_issue_deletion_
-                  test_time_entry_webhooks_]
+                  test_time_entry_webhooks_ test_version_callbacks_]
     ActiveJob::QueueAdapters::TestAdapter.new if name.start_with?(*prefixes)
   end
 
@@ -74,6 +74,13 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     'SELECT issue_id,project_sprint_id FROM issue_sprint_assignments ORDER BY issue_id',
     'SELECT id,issue_id,project_id,active,version,last_move_version FROM git_host_change_request_issue_links ORDER BY id'
   ].freeze
+
+  VERSION_STATE = (ISSUE_STATE + [
+    'SELECT id,project_id,name,description,status,effective_date,sharing,wiki_page_title,' \
+    'datetime(created_on),datetime(updated_on) FROM versions ORDER BY id',
+    "SELECT customized_id,custom_field_id,value FROM custom_values WHERE customized_type='Version' ORDER BY 1,2,3",
+    'SELECT id,parent_id,lft,rgt,default_version_id FROM projects ORDER BY id'
+  ]).freeze
 
   test 'issue deletion removes nested dependencies and preserves unrelated records' do
     https!
@@ -2118,10 +2125,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           [:post, "/issues/#{remote.id}/relations.json", {:issue_to_id => d.id, :relation_type => 'precedes'}, 201],
           [:post, path, {:issue_to_id => parent.id, :relation_type => 'precedes'}, 201]
         ]
-        assert_relation_callbacks(steps, headers)
+        assert_issue_callbacks(steps, headers, :relation)
         relation = IssueRelation.find_by!(:issue_from_id => a.id, :issue_to_id => remote.id)
         detail = "/relations/#{relation.id}.xml"
-        assert_relation_callbacks([[:delete, detail, nil, 204], [:delete, detail, nil, 404]], headers)
+        assert_issue_callbacks([[:delete, detail, nil, 204], [:delete, detail, nil, 404]], headers, :relation)
       end
     end
   ensure
@@ -2240,6 +2247,103 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
     role&.destroy!
     other&.destroy!
+  end
+
+  test 'version callbacks leave required links alone when another open version exists' do
+    https!
+    user = User.generate!(:language => 'en')
+    role = Role.generate!(:permissions => [:manage_versions, :edit_issues, :view_issues, :use_webhooks])
+    parent = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    child = Project.generate_with_parent!(parent, :tracker_ids => [1], :enabled_module_names => %w[issue_tracking])
+    User.add_to_project(user, parent, role)
+    User.add_to_project(user, child, role)
+    version = Version.create!(:project => parent, :name => 'Shared', :sharing => 'descendants')
+    Version.create!(:project => child, :name => 'Local')
+    issue = Issue.generate!(:project => child, :author => user, :tracker_id => 1, :status_id => 1, :fixed_version => version)
+    WorkflowPermission.create!(:role_id => role.id, :tracker_id => 1, :old_status_id => 1,
+                               :field_name => 'fixed_version_id', :rule => 'required')
+    hook = Webhook.new(:user => user, :events => %w[issue.updated], :active => true, :url => 'https://receiver.example/issues')
+    hook.save!(:validate => false)
+    hook.projects << child
+    token = Token.create!(:user => user, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    Rails.logger.silence do
+      with_settings(:notified_events => %w[issue_updated], :webhooks_enabled => '1') do
+        assert_issue_callbacks([[:patch, "/versions/#{version.id}.json", {:sharing => 'none'}, 204]], headers, :version)
+        assert_equal 'none', version.reload.sharing
+        assert_equal version.id, issue.reload.fixed_version_id
+      end
+    end
+  ensure
+    https!(false)
+    hook&.destroy!
+    token&.destroy!
+    child&.reload&.destroy!
+    parent&.reload&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
+  test 'version callbacks compare fields, project moves and issue notifications with Rails' do
+    https!
+    admin = User.generate!(:admin => true, :language => 'en')
+    admin.pref.update!(:no_self_notified => '1')
+    reader = User.generate!(:language => 'en', :mail_notification => 'all')
+    role = Role.generate!(:permissions => [:view_issues, :view_time_entries, :use_webhooks])
+    tracker = Tracker.generate!(:fields_bits => 1 << Tracker::CORE_FIELDS.index('fixed_version_id'))
+    parent = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    child = Project.generate_with_parent!(parent, :tracker_ids => [1, tracker.id], :enabled_module_names => %w[issue_tracking])
+    User.add_to_project(reader, parent, role)
+    User.add_to_project(reader, child, role)
+    field = VersionCustomField.generate!(:field_format => 'string', :visible => false)
+    field.roles << role
+    hidden = VersionCustomField.generate!(:field_format => 'string', :visible => false)
+    version = Version.create!(:project => parent, :name => 'Current', :sharing => 'descendants')
+    moved = Version.create!(:project => parent, :name => 'Move', :sharing => 'descendants')
+    issue = Issue.generate!(:project => child, :author => admin, :tracker_id => 1, :fixed_version => version)
+    disabled = Issue.generate!(:project => child, :author => admin, :tracker => tracker)
+    disabled.update_column(:fixed_version_id, version.id)
+    other = Issue.generate!(:project => child, :author => admin, :tracker_id => 1, :fixed_version => moved)
+    hook = Webhook.new(:user => reader, :events => %w[version.created version.updated version.deleted issue.updated],
+                       :active => true, :url => 'https://receiver.example/versions')
+    hook.save!(:validate => false)
+    hook.projects << [parent, child]
+    token = Token.create!(:user => admin, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    path = "/versions/#{version.id}.json"
+    fields = {field.id.to_s => 'Visible & saved', hidden.id.to_s => 'Hidden'}
+    steps = [
+      [:post, "/projects/#{parent.id}/versions.json", {:name => 'New', :custom_field_values => fields}, 201],
+      [:patch, path, {:name => ''}, 422],
+      [:delete, path, nil, 422],
+      [:put, path, {:name => 'Current'}, 204],
+      [:patch, path, {:custom_field_values => fields}, 204],
+      [:put, "/versions/#{version.id}.xml", {:sharing => 'none', :description => 'Ready'}, 204],
+      [:delete, path, nil, 204],
+      [:delete, path, nil, 404]
+    ]
+    Rails.logger.silence do
+      with_settings(:notified_events => %w[issue_fixed_version_updated], :webhooks_enabled => '1') do
+        assert_issue_callbacks(steps, headers, :version)
+        assert_nil issue.reload.fixed_version_id
+        assert_nil disabled.reload.fixed_version_id
+        assert_equal moved.id, other.reload.fixed_version_id
+        assert_issue_callbacks([[:patch, "/projects/#{child.id}.json", {:parent_id => nil}, 204]], headers, :project)
+        assert_nil other.reload.fixed_version_id
+      end
+    end
+  ensure
+    https!(false)
+    hook&.destroy!
+    token&.destroy!
+    child&.reload&.destroy!
+    parent&.reload&.destroy!
+    tracker&.destroy!
+    field&.destroy!
+    hidden&.destroy!
+    role&.destroy!
+    reader&.destroy!
+    admin&.destroy!
   end
 
   test 'version writes match Rails validation, defaults, sharing and custom values' do
@@ -4677,7 +4781,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
-  def assert_resource_writes(steps, headers, key, created_ids, seed: nil)
+  def assert_resource_writes(steps, headers, key, created_ids, seed: nil, callback_state: nil)
     writes = steps.map do |method, path, attrs, _, time|
       payload = attrs && (path.include?('/users.') ? attrs : {key => attrs})
       payload = (payload || {}).merge(:time_entry => time) if time
@@ -4687,7 +4791,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     state = ISSUE_STATE if [:issue, :attachment, :relation].include?(key)
     state = PROJECT_STATE if key == :project
     state = CONTENT_STATE if [:news, :document].include?(key)
-    results = native_responses(steps.map(&:second), :auth_headers => headers, :writes => writes, :stored_state => state, :seed => seed)
+    results = native_responses(steps.map(&:second), :auth_headers => headers, :writes => writes,
+                               :stored_state => callback_state || state, :seed => seed)
     steps.zip(results, writes).each do |(method, path, _, expected), result, (_, payload)|
       if payload
         public_send(method, path, :params => JSON.generate(payload),
@@ -4991,11 +5096,12 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
-  def assert_relation_callbacks(steps, headers)
+  def assert_issue_callbacks(steps, headers, key)
     clear_enqueued_jobs
     before = ActionMailer::Base.deliveries.size
-    assert_resource_writes(steps, headers, :relation, []) do |path, result|
-      ISSUE_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
+    state = key == :relation ? ISSUE_STATE : VERSION_STATE
+    assert_resource_writes(steps, headers, key, [], :callback_state => state) do |path, result|
+      state.zip(result.fetch('stored_state')).each do |sql, rows|
         assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, "#{path} #{sql}"
       end
       jobs = enqueued_jobs.select {|job| job[:job] == WebhookJob}
@@ -5100,7 +5206,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
 
       # The Rails suite freezes time before loading fixtures. A separate
       # process can already be in the next week by the time queries run.
-      credentials, writes, rails_time, stored_state, run_deletion, project_queue, hooks, seed = json.load(sys.stdin)
+      credentials, writes, rails_time, stored_state, run_deletion, project_queue, hooks, seed, version_callbacks = json.load(sys.stdin)
       python_core_project_writes.datetime = QueryClock
       python_core_content_writes.datetime = QueryClock
       python_core_issue_tree.datetime = QueryClock
@@ -5131,7 +5237,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           notices = writes and any(path.endswith(("/add_attachment", "/comments")) for path in sys.argv[7:])
           creation = writes and any(method == "POST" and path.split("?")[0].endswith(("/issues.json", "/issues.xml"))
                                     for (method, _), path in zip(writes, sys.argv[7:]))
-          updating = seed or writes and any(
+          updating = seed or version_callbacks or writes and any(
               "/relations" in path or method in ("PUT", "PATCH", "DELETE") and path.startswith("/issues/")
               for (method, _), path in zip(writes, sys.argv[7:])
           )
@@ -5343,7 +5449,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       Redmine::Configuration['avatar_server_url'], *paths,
       :stdin_data => JSON.generate([auth_headers, writes, Time.current.to_i, stored_state, run_deletion,
                                     run_deletion || stored_state == PROJECT_STATE,
-                                    [CONTENT_STATE, ISSUE_STATE, TIME_STATE].include?(stored_state), seed])
+                                    [CONTENT_STATE, ISSUE_STATE, TIME_STATE, VERSION_STATE].include?(stored_state), seed,
+                                    stored_state == VERSION_STATE])
     )
     assert status.success?, error.lines.last
     JSON.parse(output)

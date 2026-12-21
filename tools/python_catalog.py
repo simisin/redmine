@@ -457,7 +457,7 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_DELETE, table, None) for table in ("documents", "custom_values")
     }
     CREATE_PROJECT = frozenset(_PROJECT_ADD | {(sqlite3.SQLITE_INSERT, "projects", None)})
-    UPDATE_PROJECT = frozenset(_PROJECT_ADD | _PROJECT_REMOVE | _REMOVE_GRANTS | _ISSUE_HISTORY | {
+    UPDATE_PROJECT = frozenset(_PROJECT_ADD | _PROJECT_REMOVE | _REMOVE_GRANTS | _ISSUE_UPDATES | _WEBHOOK | {
         (sqlite3.SQLITE_UPDATE, "projects", column) for column in
         ("name", "description", "homepage", "parent_id", "is_public", "inherit_members",
          "default_version_id", "default_issue_query_id", "updated_on")
@@ -549,7 +549,7 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_DELETE, "time_entries", None),
         (sqlite3.SQLITE_DELETE, "custom_values", None),
     })
-    CREATE_VERSION = frozenset({
+    CREATE_VERSION = frozenset(_WEBHOOK | {
         (sqlite3.SQLITE_INSERT, "versions", None),
         (sqlite3.SQLITE_INSERT, "custom_values", None),
         (sqlite3.SQLITE_UPDATE, "projects", "default_version_id"),
@@ -565,8 +565,8 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "issues", "fixed_version_id"),
         (sqlite3.SQLITE_UPDATE, "issues", "lock_version"),
         (sqlite3.SQLITE_UPDATE, "issues", "updated_on"),
-    } | _ISSUE_HISTORY)
-    DELETE_VERSION = frozenset(_REMOVE_FILES | {
+    } | _ISSUE_UPDATES | _WEBHOOK)
+    DELETE_VERSION = frozenset(_REMOVE_FILES | _WEBHOOK | {
         (sqlite3.SQLITE_UPDATE, "projects", "default_version_id"),
         (sqlite3.SQLITE_DELETE, "versions", None),
         (sqlite3.SQLITE_DELETE, "custom_values", None),

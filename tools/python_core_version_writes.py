@@ -10,12 +10,16 @@ from pathlib import Path
 
 from python_catalog import MAX_ROWS, WriteOperation, document
 from python_core_auth import Caller, authenticated_snapshot
-from python_core_journals import IssueJournals
+from python_core_issue_includes import workflow_roles
+from python_core_issue_policy import CORE_FIELDS, _rules, _version
+from python_core_issues import project_access
+from python_core_journals import journal_update
 from python_core_projects import VERSION_SHARING, InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
 from python_core_resources import issue_project_access, issue_resource_access
 from python_core_storage import FileChanges
-from python_core_write_fields import decode_record, delete_fields, prepare_fields, save_fields
 from python_core_versions import read_versions
+from python_core_webhooks import enqueue_issue, enqueue_version
+from python_core_write_fields import decode_record, delete_fields, materialize_issue_fields, prepare_fields, save_fields
 from python_core_writes import FieldError, WriteResponse, validation_errors
 from python_tracker_xml_route import _text
 
@@ -89,7 +93,7 @@ def _attributes(db, pid, vid, attrs, caller, errors):
     return current, values
 
 
-def _delete(db, vid, storage):
+def _delete(db, project, vid, storage, hooks, now):
     if db.execute("""
         SELECT 1 WHERE EXISTS (SELECT 1 FROM issues WHERE fixed_version_id=?)
         OR (? AND EXISTS (SELECT 1 FROM attachments WHERE container_type='Version' AND container_id=?))
@@ -100,29 +104,66 @@ def _delete(db, vid, storage):
     storage.remove_container(db, "Version", vid)
     delete_fields(db, "Version", vid)
     db.execute("UPDATE projects SET default_version_id=NULL WHERE default_version_id=?", (vid,))
+    if hooks:
+        enqueue_version(db, project, vid, "version.deleted", now)
     db.execute("DELETE FROM versions WHERE id=?", (vid,))
     return WriteResponse(204)
 
 
-def _unshare(db, vid, caller, stamp):
+def _version_required(db, caller, pid, tracker, status):
+    if not db.execute("""
+        SELECT 1 FROM workflows WHERE type='WorkflowPermission' AND tracker_id=? AND old_status_id=? LIMIT 1
+    """, (tracker, status)).fetchone():
+        return False
+    access = project_access(db, caller=caller, project_id=pid)
+    if pid not in access.roles and not access.admin:
+        return False
+    roles = workflow_roles(db, access, pid)
+    return _rules(db, roles, tracker, status).get("fixed_version_id") == "required" and bool(_version(db, pid))
+
+
+def check_versions(db, pid, caller, stamp, *, version_id=None):
+    """Clear fixed versions lost through a subtree move or a sharing reduction."""
+    if version_id is None:
+        scope = """JOIN projects moved ON moved.id=?
+            WHERE (target.lft BETWEEN moved.lft AND moved.rgt OR owner.lft BETWEEN moved.lft AND moved.rgt)"""
+        key = pid
+    else:
+        scope = "WHERE v.id=?"
+        key = version_id
     issues = db.execute("""
-        SELECT i.id,i.assigned_to_id,i.fixed_version_id FROM issues i JOIN projects target ON target.id=i.project_id
-        WHERE i.fixed_version_id=? AND NOT EXISTS (
-            SELECT 1 FROM versions v JOIN projects owner ON owner.id=v.project_id WHERE v.id=?
-    """ + VERSION_SHARING + ") ORDER BY i.id LIMIT ?", (vid, vid, MAX_ROWS + 1)).fetchall()
-    unlink_versions(db, issues, caller, stamp)
-
-
-def unlink_versions(db, issues, caller, stamp):
+        SELECT i.id,i.project_id,i.assigned_to_id,v.id,t.fields_bits,t.id,i.status_id
+        FROM issues i JOIN versions v ON v.id=i.fixed_version_id
+        JOIN projects owner ON owner.id=v.project_id JOIN projects target ON target.id=i.project_id
+        LEFT JOIN trackers t ON t.id=i.tracker_id
+    """ + scope + """
+        AND owner.id<>target.id AND v.sharing<>'system'
+        AND NOT (owner.status<>9 """ + VERSION_SHARING + ") ORDER BY i.id LIMIT ?", (key, MAX_ROWS + 1)).fetchall()
     if not issues:
         return
     if len(issues) > MAX_ROWS:
         raise ValueError("Bulk issue changes require Rails")
-    history = IssueJournals(db, caller, stamp, fixed_version=True)
-    for issue, assigned, vid in issues:
+    hooks = db.execute("SELECT 1 FROM settings WHERE name='webhooks_enabled' AND value='1'").fetchone()
+    required = {}
+    for iid, project_id, assigned, vid, bits, tracker, status in issues:
+        if tracker is None:
+            raise ValueError("Missing issue tracker")
+        disabled = (bits or 0) & (1 << CORE_FIELDS.index("fixed_version_id"))
+        if not disabled:
+            # Rails calls save without raising if the workflow prevents clearing the version.
+            key = project_id, tracker, status
+            if key not in required:
+                required[key] = _version_required(db, caller, *key)
+            if required[key]:
+                continue
         db.execute("UPDATE issues SET fixed_version_id=NULL,updated_on=?,lock_version=lock_version+1 WHERE id=?",
-                   (stamp, issue))
-        history.add(issue, assigned, "attr", "fixed_version_id", str(vid), None)
+                   (stamp, iid))
+        materialize_issue_fields(db, iid)
+        jid = None
+        if not disabled:
+            jid = journal_update(db, caller, stamp, iid, assigned, [("attr", "fixed_version_id", str(vid), None)])
+        if hooks:
+            enqueue_issue(db, {"id": project_id}, iid, event="issue.updated", journal=jid)
 
 
 def change_version(path: Path, route: re.Match, method: str, credential: tuple[bytes, bytes],
@@ -138,13 +179,12 @@ def change_version(path: Path, route: re.Match, method: str, credential: tuple[b
             return WriteResponse(404)
         except ProjectUnavailable:
             return WriteResponse(403)
-        if db.execute("SELECT 1 FROM settings WHERE name='webhooks_enabled' AND value='1'").fetchone():
-            raise ValueError("Version webhooks require Rails")
+        hooks = db.execute("SELECT 1 FROM settings WHERE name='webhooks_enabled' AND value='1'").fetchone()
         pid = project["id"]
         vid = int(route["version"]) if route["version"] else None
-        if method == "DELETE":
-            return _delete(db, vid, storage)
         now = datetime.now(UTC)
+        if method == "DELETE":
+            return _delete(db, project, vid, storage, hooks, now)
         stamp = now.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
         errors = []
         changes = prepare_fields(db, "Version", pid, vid, attrs, roles, caller.admin, now.date(), errors)
@@ -162,12 +202,15 @@ def change_version(path: Path, route: re.Match, method: str, credential: tuple[b
                 UPDATE versions SET name=:name,description=:description,status=:status,sharing=:sharing,
                     wiki_page_title=:wiki_page_title,effective_date=:effective_date,updated_on=:stamp WHERE id=:vid
             """, dict(values, vid=vid, stamp=stamp))
-            if SHARING.index(current["sharing"]) > SHARING.index(values["sharing"]):
-                _unshare(db, vid, caller, stamp)
         save_fields(db, "Version", vid, changes)
         if attrs.get("default_project_version") == "1" or attrs.get("default_project_version") is True:
             db.execute("UPDATE projects SET default_version_id=? WHERE id=?", (vid, pid))
+        if hooks:
+            event = "version.created" if method == "POST" else "version.updated"
+            enqueue_version(db, project, vid, event)
         if method != "POST":
+            if SHARING.index(current["sharing"]) > SHARING.index(values["sharing"]):
+                check_versions(db, pid, caller, stamp, version_id=vid)
             return WriteResponse(204)
         hours = "time_tracking" in modules and (caller.admin or "view_time_entries" in grants)
         item = read_versions(db, pid, str(vid), caller, roles, hours)[0]
