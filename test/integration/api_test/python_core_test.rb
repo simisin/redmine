@@ -59,7 +59,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     "SELECT id,journalized_id,user_id,notes,private_notes,datetime(created_on),datetime(updated_on) FROM journals " \
     "WHERE journalized_type='Issue' ORDER BY id",
     'SELECT journal_id,property,prop_key,old_value,value FROM journal_details ORDER BY id',
-    'SELECT id,issue_id,project_id FROM time_entries ORDER BY id',
+    'SELECT id,issue_id,project_id,user_id,author_id,activity_id,hours,comments,spent_on,tyear,tmonth,tweek,' \
+    'datetime(created_on),datetime(updated_on) FROM time_entries ORDER BY id',
     "SELECT customized_id,custom_field_id,value FROM custom_values WHERE customized_type='TimeEntry' ORDER BY 1,2,3",
     'SELECT changeset_id,issue_id FROM changesets_issues ORDER BY 1,2',
     "SELECT reactable_type,reactable_id,user_id FROM reactions WHERE reactable_type IN ('Issue','Journal') ORDER BY id",
@@ -467,14 +468,15 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
-  test 'issue updates match Rails OAuth comment permissions and WIP rejection' do
+  test 'issue updates log time with Rails OAuth comment permissions and WIP rejection' do
     https!
     user = User.generate!(:language => 'en')
-    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1, 2])
-    role = Role.generate!(:permissions => [:view_issues, :edit_issues, :add_issue_notes])
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1, 2])
+    role = Role.generate!(:permissions => [:view_issues, :edit_issues, :add_issue_notes, :log_time])
     User.add_to_project(user, project, role)
     application = Doorkeeper::Application.create!(
-      :name => 'Update Issue', :redirect_uri => 'http://localhost/callback', :scopes => 'view_issues edit_issues add_issue_notes'
+      :name => 'Update Issue', :redirect_uri => 'http://localhost/callback',
+      :scopes => 'view_issues edit_issues add_issue_notes log_time'
     )
     WorkflowTransition.create!(:role_id => role.id, :tracker_id => 1, :old_status_id => 1, :new_status_id => 2)
     Rails.logger.silence do
@@ -491,12 +493,20 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           )
           attrs = {:subject => 'Changed', :notes => 'Comment', :private_notes => true, :tracker_id => 2}
           steps = [
-            [:put, path, attrs, scope == 'view_issues' ? 403 : 204],
+            [:put, path, attrs, scope == 'view_issues' ? 403 : 204, {:hours => 1, :activity_id => 9}],
             [:patch, path, {:status_id => 2}, {'view_issues' => 403, 'add_issue_notes' => 204, 'edit_issues' => 422}.fetch(scope)]
           ]
           assert_issue_changes(steps, {'Authorization' => "Bearer #{token.plaintext_token}"})
         end
-        assert_equal ['Comment'], issue.journals.pluck(:notes).compact_blank
+        assert_empty issue.time_entries
+        token = Doorkeeper::AccessToken.create!(
+          :application_id => application.id, :resource_owner_id => user.id,
+          :scopes => 'view_issues add_issue_notes log_time', :expires_in => 7200
+        )
+        steps = [[:patch, path, {:subject => 'Ignored', :notes => 'Logged'}, 204, {:hours => 1, :activity_id => 9}]]
+        assert_issue_changes(steps, {'Authorization' => "Bearer #{token.plaintext_token}"})
+        assert_equal [user.id], issue.time_entries.reload.pluck(:user_id)
+        assert_equal %w[Comment Logged], issue.journals.order(:id).pluck(:notes).compact_blank
         assert_equal 'Changed', issue.reload.subject
         assert_equal 1, issue.tracker_id
       end
@@ -701,6 +711,97 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
     project&.reload&.destroy!
     other&.reload&.destroy!
+    user&.destroy!
+  end
+
+  test 'issue updates log time with defaults, custom values and validation rollback' do
+    https!
+    user = User.generate!(:language => 'en')
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues, :edit_issues, :add_issue_notes, :log_time],
+                          :default_time_entry_activity_id => 11)
+    User.add_to_project(user, project, role)
+    field = TimeEntryCustomField.generate!(:visible => false, :role_ids => [role.id])
+    token = Token.create!(:user => user, :action => 'api')
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0', :timelog_accept_0_hours => '0',
+                    :timelog_max_hours_per_day => '4', :timelog_accept_future_dates => '0') do
+        issue = Issue.generate!(:project => project, :tracker_id => 1, :status_id => 1)
+        issue.update_columns(:updated_on => 1.hour.ago)
+        path = "/issues/#{issue.id}.json"
+        xml = "/issues/#{issue.id}.xml"
+        time = {:hours => '1:30', :comments => 'Review & ship', :spent_on => '2021-01-01',
+                :custom_fields => [{:id => field.id, :value => 'Cost'}]}
+        steps = [
+          [:patch, path, {:subject => 'Revised', :notes => 'Ready'}, 204, time],
+          [:put, xml, {:subject => 'Blank'}, 204, {:hours => ' ', :comments => ''}],
+          [:patch, path, {:notes => 'Rejected'}, 422, {:comments => 'No hours'}],
+          [:put, xml, {:notes => 'Rejected'}, 422, {:hours => 0}],
+          [:patch, path, {:notes => 'Rejected'}, 422, time.merge(:hours => 3)],
+          [:patch, path, {:notes => 'Rejected'}, 422, time.merge(:spent_on => '2099-01-01')],
+          [:patch, path, {:notes => 'Rejected'}, 422, time.merge(:activity_id => 9999)],
+          [:patch, path, {:notes => 'Rejected'}, 422, time.merge(:user_id => 2)],
+          [:put, path, {:subject => ''}, 422, time],
+          [:put, path, {:subject => ''}, 422, {:hours => -1}],
+          [:put, path, {:subject => 'Stale', :lock_version => 0}, 422, time],
+          [:put, xml, nil, 204, {:hours => '25m', :activity_id => 9}]
+        ]
+        assert_issue_changes(steps, {'X-Redmine-API-Key' => token.value})
+        assert_equal [11, 9], issue.time_entries.order(:id).pluck(:activity_id)
+        assert_equal ['Ready'], issue.journals.pluck(:notes).compact_blank
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    project&.reload&.destroy!
+    field&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
+  test 'issue updates log time across moves and closing with ordered webhook snapshots' do
+    https!
+    user = User.generate!(:language => 'en', :admin => true)
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    other = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    token = Token.create!(:user => user, :action => 'api')
+    hook = Webhook.new(:user => user, :events => %w[time_entry.created issue.updated],
+                       :active => true, :url => 'https://receiver.example/log')
+    hook.save!(:validate => false)
+    hook.projects << project << other
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '1', :timelog_accept_closed_issues => '0') do
+        issue = Issue.generate!(:project => project, :tracker_id => 1, :status_id => 1)
+        issue.update_columns(:updated_on => 1.hour.ago)
+        path = "/issues/#{issue.id}.json"
+        time = {:hours => '25m', :activity_id => 9, :comments => 'Worked'}
+        clear_enqueued_jobs
+        steps = [
+          [:patch, path, {:subject => 'First'}, 204, time],
+          [:patch, path, nil, 204, time],
+          [:put, path, {:status_id => 5}, 204, time],
+          [:put, path, {:notes => 'Already closed'}, 422, time],
+          [:put, path, {:status_id => 1}, 204, time],
+          [:patch, path, {:project_id => other.id}, 204, time]
+        ]
+        assert_resource_writes(steps, {'X-Redmine-API-Key' => token.value}, :issue, []) do |target, result|
+          ISSUE_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
+            assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, sql
+          end
+          jobs = enqueued_jobs.select {|job| job[:job] == WebhookJob}
+          assert_equal jobs.pluck(:args), result.fetch('hooks'), target
+        end
+        assert_equal [other.id] * 5, issue.time_entries.pluck(:project_id)
+        assert_equal 10, enqueued_jobs.count {|job| job[:job] == WebhookJob}
+      end
+    end
+  ensure
+    https!(false)
+    hook&.destroy!
+    token&.destroy!
+    other&.reload&.destroy!
+    project&.reload&.destroy!
     user&.destroy!
   end
 
@@ -4387,8 +4488,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
   end
 
   def assert_resource_writes(steps, headers, key, created_ids)
-    writes = steps.map do |method, path, attrs, _|
+    writes = steps.map do |method, path, attrs, _, time|
       payload = attrs && (path.include?('/users.') ? attrs : {key => attrs})
+      payload = (payload || {}).merge(:time_entry => time) if time
       [method.upcase, payload]
     end
     state = ISSUE_STATE if key == :issue

@@ -20,8 +20,9 @@ from python_core_projects import (
 )
 from python_core_storage import FileChanges
 from python_core_time_policy import local_day
-from python_core_webhooks import enqueue_issue
-from python_core_write_fields import decode_record, prepare_fields, save_fields
+from python_core_time_writes import insert_time_entry, prepare_issue_time
+from python_core_webhooks import enqueue_issue, enqueue_time_entry
+from python_core_write_fields import decode_issue_update, prepare_fields, save_fields
 from python_core_writes import FieldError, WriteResponse, identifier, validation_errors
 
 
@@ -123,8 +124,12 @@ def _removals(db, iid, requested):
 
 
 def _save(db, storage, project, access, issue, attrs, values, fields, tracker, status, uploads,
-          settings, tree, subtasks, closures):
+          settings, tree, subtasks, closures, entry):
     iid = issue["id"]
+    if entry:
+        tid = insert_time_entry(db, *entry, tree.stamp)
+        if settings.get("webhooks_enabled") == "1":
+            enqueue_time_entry(db, project, tid)
     notes = _text_field(attrs.get("notes", ""))
     has_notes = bool(notes and notes.strip())
     private = has_notes and flag_value(attrs.get("private_notes"))
@@ -145,7 +150,11 @@ def _save(db, storage, project, access, issue, attrs, values, fields, tracker, s
         not multiple or set(after).difference(row["value"] for row in rows)
         for rows, after, multiple in fields.values()
     )
-    if changes or has_notes or uploads or saved_custom_value:
+    # An unchanged timestamp alone does not dirty a Rails issue during a note-only save.
+    touched = (has_notes or uploads) and (
+        not issue["updated_on"] or datetime.fromisoformat(issue["updated_on"]) != datetime.fromisoformat(stamp)
+    )
+    if changes or touched or saved_custom_value:
         changes["updated_on"] = stamp
     if uploads:
         storage.inventory(db, uploads)
@@ -168,7 +177,7 @@ def _save(db, storage, project, access, issue, attrs, values, fields, tracker, s
     storage.remove(db, removals)
     journal = tree.journal_update(iid, values["assigned_to_id"], details, notes, private)
     tree.journal_parents(iid)
-    if settings.get("webhooks_enabled") == "1" and (changes or journal):
+    if settings.get("webhooks_enabled") == "1" and (changes or journal or entry):
         enqueue_issue(db, project, iid, journal=journal, event="issue.updated")
     tree.notify_rollups()
     if changes.keys() & {"status_id", "project_id"}:
@@ -178,12 +187,22 @@ def _save(db, storage, project, access, issue, attrs, values, fields, tracker, s
     return WriteResponse(204)
 
 
-def update_issue(path, route, method, credential, query, headers, body, language, *, files):
+def _logs_time(attrs):
+    # Numeric zero is present and must go through the configured zero-hour policy.
+    for name in ("hours", "comments"):
+        value = attrs.get(name)
+        if value is not None and value is not False and str(value).strip():
+            return True
+    return False
+
+
+def update_issue(path, route, method, credential, query, headers, body, language, *, files, allow_time=False):
     if query or method not in ("PUT", "PATCH"):
         raise InvalidProjectQuery
     iid = identifier(route["id"])
+    operation = WriteOperation.UPDATE_ISSUE_WITH_TIME if allow_time else WriteOperation.UPDATE_ISSUE
     with (FileChanges(path, files) as storage,
-          authenticated_snapshot(path, credential, operation=WriteOperation.UPDATE_ISSUE) as (db, caller)):
+          authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
         issue = db.execute("""
             SELECT i.*,s.is_closed AS was_closed,s.default_done_ratio AS previous_ratio,
                    coalesce(t.fields_bits,0) AS previous_bits
@@ -197,7 +216,11 @@ def update_issue(path, route, method, credential, query, headers, body, language
             raise ProjectUnavailable
         access = project_access(db, caller=caller, project_id=pid)
         _authorize_source(db, access, issue)
-        attrs = decode_record("issue", headers, body)
+        attrs, time = decode_issue_update(headers, body)
+        if time and not _logs_time(time):
+            time = None
+        if time and not allow_time:
+            raise InvalidProjectQuery
         attrs = {key: "" if value == "none" else value for key, value in attrs.items()}
         # Preserve a supplied lock across moves even when the destination only permits creation.
         move_lock = attrs.get("lock_version", issue["lock_version"])
@@ -232,6 +255,9 @@ def update_issue(path, route, method, credential, query, headers, body, language
         lock = str(move_lock if original != (pid, tid) else attrs.get("lock_version", issue["lock_version"]))
         if not re.fullmatch(r"[0-9]{1,19}", lock):
             raise InvalidProjectQuery
+        entry = None
+        if time:
+            entry = prepare_issue_time(db, access, issue, values, status, time, now, errors)
         if errors or int(lock) != issue["lock_version"]:
             return validation_errors(db, access.uid, language, errors, route["format"])
         tree.validate(values)
@@ -242,4 +268,4 @@ def update_issue(path, route, method, credential, query, headers, body, language
         if errors:
             return validation_errors(db, access.uid, language, errors, route["format"])
         return _save(db, storage, project, access, issue, attrs, values, fields, tracker, status, uploads,
-                     settings, tree, subtasks, closures)
+                     settings, tree, subtasks, closures, entry)

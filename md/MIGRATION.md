@@ -292,7 +292,13 @@ Drain update mail separately from creation mail using the local relay. Keep the 
 python3 tools/python_core_issue_mail.py deliver-update-next "$DATABASE" --smtp-port "$SMTP_PORT"
 ```
 
-Keep combined time logging and plugin callbacks on Rails. The standalone worker uses simplified mail formatting. Full template, mention and multi-attachment callback parity still need comparison. Default routing remains on Rails.
+#### Log time with an issue update
+
+Enable both issue updates and [time entry writes](#time-entry-writes) for the same credential. Send a JSON body such as `{"issue":{"notes":"Reviewed","lock_version":1},"time_entry":{"hours":"25m","comments":"Review","activity_id":9}}` or use form fields such as `issue[notes]` and `time_entry[hours]`. Both response formats are supported. XML request bodies remain single-record issue edits. The server rejects conflicting issue or project IDs and a combined write without the time write mode with 400. The default activity comes from the original project. Check the destination activity after a move.
+
+Blank hours and comments skip time logging. Rails also skips logging without the destination `log_time` grant or OAuth scope, so check the resulting time entries even after a 204. Time limits apply to the worker and work day. A closed issue can accept time during the closing edit even when logging against an already closed issue is disabled. Invalid time, a stale edit or queue failure must leave both records, custom values, journals and notifications unchanged. Expect `time_entry.created` before `issue.updated` even when only logging time. Check the new totals through authenticated issue reads. The Rails issue webhook omits hour totals. Delivery rechecks time visibility and skips changed snapshots.
+
+Keep plugin callbacks on Rails. The standalone worker uses simplified mail formatting. Full template, mention and multi-attachment callback parity still need comparison. Default routing remains on Rails.
 
 #### Parent and child issues
 
@@ -434,7 +440,7 @@ Check the active project's time tracking module, `log_time` and visibility of a 
 
 Compare stored hours separately from API values. Redmine keeps the raw float and rounds to the nearest minute before rendering decimal hours. Check calendar year, month and ISO week separately at year boundaries. Test simultaneous requests against the same daily limit. Python applies stricter checks on moves. It rechecks the daily limit when the date or worker changes even at unchanged hours, and verifies the worker and activity in the destination project.
 
-Keep production writes, plugins, attachment fields, Ruby regular expressions and unsupported time zones on Rails. Enabled webhooks cause Python time entry writes to return 503.
+Keep production writes, plugins, attachment fields, Ruby regular expressions and unsupported time zones on Rails. Enabled webhooks cause separate time entry endpoints to return 503. [Combined edits](#log-time-with-an-issue-update) support creation events.
 
 ### Project membership writes
 
@@ -689,7 +695,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, extend [issue updates](#issue-updates) to include [time entry writes](#time-entry-writes) in the same transaction. Compare role and tracker grants, time validation, custom fields, journal changes and rollback with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, extend [time entry writes](#time-entry-writes) to support enabled webhooks for creation, edits and deletion. Compare visibility for own and all time, custom field access, project and worker changes and event ordering with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

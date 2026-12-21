@@ -119,30 +119,33 @@ def _initial(db, route, access):
                 activity_id=default_activity(db, pid, access.uid), comments=None, hours=None)
 
 
-def _attributes(db, access, initial, attrs, settings, now, language, fmt):
+def _attributes(db, access, initial, attrs, settings, now, errors, *, bound_issue=None):
     creating = "id" not in initial
     old = {} if creating else initial
     values = initial.copy()
     for key in ("project_id", "issue_id", "activity_id", "user_id"):
         if key in attrs:
             values[key] = _id(attrs[key])
-    issue = _issue(db, access, values["issue_id"])
+    issue = bound_issue or _issue(db, access, values["issue_id"])
     changed_issue = values["issue_id"] != old.get("issue_id")
-    if (issue and changed_issue and _id(attrs.get("project_id")) is None
+    if (bound_issue is None and issue and changed_issue and _id(attrs.get("project_id")) is None
             and issue["allowed"] and _loggable(db, access, issue["project_id"])):
         values["project_id"] = issue["project_id"]
     pid, uid = values["project_id"], values["user_id"]
-    exists = bool(pid and db.execute("SELECT 1 FROM projects WHERE id=?", (pid,)).fetchone())
+    exists = bound_issue is not None or bool(pid and db.execute("SELECT 1 FROM projects WHERE id=?", (pid,)).fetchone())
     moved = pid != old.get("project_id")
-    if exists and moved and not _loggable(db, access, pid):
+    loggable = bound_issue is not None or (exists and _loggable(db, access, pid))
+    if exists and moved and not loggable:
         if creating:
             return WriteResponse(403)
-        return validation_errors(db, access.uid, language, [FieldError("project", "invalid")], fmt)
+        errors.append(FieldError("project", "invalid"))
+        return None
     if uid and not _can_assign(db, access, pid, uid, old):
         # Validate the destination before looking up another worker's dates or daily totals.
-        return validation_errors(db, access.uid, language, [FieldError("user", "invalid")], fmt)
+        errors.append(FieldError("user", "invalid"))
+        return None
 
-    errors, conversion = [], []
+    conversion = []
     today = local_day(db, access.uid, now)
     changes = prepare_fields(db, "TimeEntry", pid, old.get("id"), attrs, access.roles.get(pid, []),
                              access.admin, today, errors)
@@ -168,16 +171,62 @@ def _attributes(db, access, initial, attrs, settings, now, language, fmt):
         errors.append(FieldError("user", "invalid"))
     if values["issue_id"] is not None and (
             not issue or issue["project_id"] != pid or
-            changed_issue and (not issue["allowed"] or not _loggable(db, access, pid))):
+            changed_issue and (not issue["allowed"] or not loggable)):
         errors.append(FieldError("issue", "invalid"))
     check_activity = values["activity_id"] != old.get("activity_id") or moved and values["activity_id"] is not None
     if exists and check_activity and values["activity_id"] not in activities(db, pid):
         errors.append(FieldError("activity", "inclusion"))
     if errors:
-        return validation_errors(db, access.uid, language, errors, fmt)
+        return None
     if creating or "spent_on" in attrs:
         values.update(tyear=day.year, tmonth=day.month, tweek=day.isocalendar().week)
     return values, changes
+
+
+def _time_settings(db):
+    return dict(db.execute("""
+        SELECT name,value FROM settings WHERE name IN (
+            'timelog_required_fields','timelog_accept_0_hours','timelog_max_hours_per_day',
+            'timelog_accept_future_dates','timelog_accept_closed_issues','timespan_format','webhooks_enabled')
+    """))
+
+
+def prepare_issue_time(db, access, issue, values, status, attrs, now, errors):
+    """Validate the child against the pending issue, before either record is saved."""
+    pid, iid = values["project_id"], issue["id"]
+    if not _loggable(db, access, pid):
+        return None
+    attrs = attrs.copy()
+    for name, expected in (("issue_id", iid), ("project_id", pid)):
+        if name in attrs and _id(attrs.pop(name)) not in (None, expected):
+            raise InvalidProjectQuery
+    visible, args = access.visible()
+    # Rails also checks visibility as the previous assignee when handing off a task.
+    assignee = access.uid if issue["assigned_to_id"] == access.uid else values["assigned_to_id"]
+    allowed = db.execute(f"""
+        SELECT 1 FROM (SELECT ? AS project_id,? AS tracker_id,? AS is_private,? AS author_id,? AS assigned_to_id) i
+        WHERE {visible}
+    """, (pid, values["tracker_id"], values["is_private"], issue["author_id"], assignee, *args)).fetchone()
+    pending = dict(project_id=pid, allowed=bool(allowed), is_closed=issue["was_closed"] and status["is_closed"])
+    initial = dict(project_id=pid, issue_id=iid, user_id=access.uid, author_id=access.uid,
+                   activity_id=default_activity(db, issue["project_id"], access.uid), comments=None, hours=None)
+    child_errors = []
+    result = _attributes(db, access, initial, attrs, _time_settings(db), now, child_errors, bound_issue=pending)
+    if child_errors:
+        # Issue#save exposes the association error, not the individual time entry errors.
+        errors.insert(0, FieldError("time_entries", "invalid"))
+    return result
+
+
+def insert_time_entry(db, values, changes, stamp):
+    tid = db.execute("""
+        INSERT INTO time_entries(project_id,issue_id,user_id,author_id,activity_id,hours,comments,
+                                 spent_on,tyear,tmonth,tweek,created_on,updated_on)
+        VALUES(:project_id,:issue_id,:user_id,:author_id,:activity_id,:hours,:comments,
+               :spent_on,:tyear,:tmonth,:tweek,:stamp,:stamp)
+    """, dict(values, stamp=stamp)).lastrowid
+    save_fields(db, "TimeEntry", tid, changes)
+    return tid
 
 
 def change_time_entry(path: Path, route: re.Match, method: str, credential: tuple[bytes, bytes],
@@ -190,11 +239,7 @@ def change_time_entry(path: Path, route: re.Match, method: str, credential: tupl
         initial = _initial(db, route, access)
         if isinstance(initial, WriteResponse):
             return initial
-        settings = dict(db.execute("""
-            SELECT name,value FROM settings WHERE name IN (
-                'timelog_required_fields','timelog_accept_0_hours','timelog_max_hours_per_day',
-                'timelog_accept_future_dates','timelog_accept_closed_issues','timespan_format','webhooks_enabled')
-        """))
+        settings = _time_settings(db)
         if settings.get("webhooks_enabled") == "1":
             raise ValueError("Time entry webhooks require Rails")
         tid = initial.get("id")
@@ -203,25 +248,23 @@ def change_time_entry(path: Path, route: re.Match, method: str, credential: tupl
             db.execute("DELETE FROM time_entries WHERE id=?", (tid,))
             return WriteResponse(204)
         now = datetime.now(UTC)
-        result = _attributes(db, access, initial, attrs, settings, now, language, route["format"])
+        errors = []
+        result = _attributes(db, access, initial, attrs, settings, now, errors)
+        if errors:
+            return validation_errors(db, access.uid, language, errors, route["format"])
         if isinstance(result, WriteResponse):
             return result
         values, changes = result
         stamp = now.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
         if tid is None:
-            tid = db.execute("""
-                INSERT INTO time_entries(project_id,issue_id,user_id,author_id,activity_id,hours,comments,
-                                         spent_on,tyear,tmonth,tweek,created_on,updated_on)
-                VALUES(:project_id,:issue_id,:user_id,:author_id,:activity_id,:hours,:comments,
-                       :spent_on,:tyear,:tmonth,:tweek,:stamp,:stamp)
-            """, dict(values, stamp=stamp)).lastrowid
+            tid = insert_time_entry(db, values, changes, stamp)
         elif initial != values or changes:
             db.execute("""
                 UPDATE time_entries SET project_id=:project_id,issue_id=:issue_id,user_id=:user_id,
                     activity_id=:activity_id,hours=:hours,comments=:comments,spent_on=:spent_on,
                     tyear=:tyear,tmonth=:tmonth,tweek=:tweek,updated_on=:stamp WHERE id=:id
             """, dict(values, stamp=stamp))
-        save_fields(db, "TimeEntry", tid, changes)
+            save_fields(db, "TimeEntry", tid, changes)
         if method != "POST":
             return WriteResponse(204)
         rows = db.execute(COLUMNS + BASE + " WHERE t.id=?", (tid,)).fetchall()

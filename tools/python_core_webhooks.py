@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Snapshot and deliver standalone issue and news webhooks on a plugin-free SQLite copy."""
+"""Snapshot and deliver standalone issue, time entry and news webhooks on a plugin-free SQLite copy."""
 
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ from python_core_auth import Caller
 from python_core_custom_fields import _list_values
 from python_core_issue_includes import visible_journal
 from python_core_issues import _marks, issue_item, project_access
+from python_core_locale import language_settings
+from python_core_time_entries import BASE, COLUMNS, time_items
 from python_core_news import SELECT, news_item
 from python_core_project_tree import permitted
 from python_core_projects import ProjectUnavailable
@@ -88,6 +90,8 @@ def _issue_payload(db, project, iid, hook, event, journal, created_row=None):
     if not db.execute(f"SELECT 1 FROM issues i WHERE i.id=? AND i.project_id=? AND {visible}",
                       (iid, project["id"], *args)).fetchone():
         return None
+    # The Rails webhook renderer has no controller @project for the hours check.
+    access.show_hours.clear()
     data = issue_item(db, iid, access, created_row=created_row)
     stamp = data["created_on"] if event == "issue.created" else data["updated_on"]
     payload = {"issue": data}
@@ -101,6 +105,21 @@ def _issue_payload(db, project, iid, hook, event, journal, created_row=None):
 
 def enqueue_issue(db, project, iid, *, event="issue.created", journal=None, created_row=None):
     _enqueue(db, project, event, lambda hook: _issue_payload(db, project, iid, hook, event, journal, created_row))
+
+
+def _time_payload(db, project, tid, hook):
+    access = project_access(db, caller=Caller(hook, None), project_id=project["id"], time_only=True)
+    scope, args = access.time_scope()
+    rows = db.execute(COLUMNS + BASE + f" WHERE t.id=? AND t.project_id=? AND {scope}",
+                      (tid, project["id"], *args)).fetchall()
+    if not rows:
+        return None
+    data = time_items(db, rows, access, language_settings(db), b"")[tid]
+    return json_bytes({"type": "time_entry.created", "timestamp": data["created_on"], "data": {"time_entry": data}})
+
+
+def enqueue_time_entry(db, project, tid):
+    _enqueue(db, project, "time_entry.created", lambda hook: _time_payload(db, project, tid, hook))
 
 
 class DeletionEvents:
@@ -122,6 +141,7 @@ class DeletionEvents:
             visible, args = access.visible()
             if not self.db.execute(f"SELECT 1 FROM issues i WHERE i.id=? AND {visible}", (iid, *args)).fetchone():
                 return None
+            access.show_hours.clear()
             data = issue_item(self.db, iid, access)
             if row["parent_id"] in self.removed:
                 data.pop("parent", None)
@@ -200,11 +220,15 @@ def _target(db, row):
     project = db.execute("SELECT id,status,is_public FROM projects WHERE id=? AND status=1",
                          (row["project_id"],)).fetchone()
     if not project or row["event"] not in (
-        "issue.created", "issue.updated", "issue.deleted", "news.created", "news.updated", "news.deleted",
+        "issue.created", "issue.updated", "issue.deleted", "time_entry.created", "news.created", "news.updated", "news.deleted",
     ):
         return None
     for hook, endpoint in _subscriptions(db, project, row["event"], row["webhook_id"]):
         if hook["id"] == row["user_id"] and endpoint == row["endpoint_hash"]:
+            if row["event"] == "time_entry.created":
+                tid = json.loads(row["payload"])["data"]["time_entry"]["id"]
+                if _time_payload(db, project, tid, hook) != row["payload"]:
+                    return None
             if row["event"].startswith("issue."):
                 data = json.loads(row["payload"])["data"]
                 jid = data.get("journal", {}).get("id")
