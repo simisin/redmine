@@ -4921,6 +4921,147 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         wiki_mail.initialize(self.path)
         return credentials
 
+    async def test_wiki_actions_modes_permissions_and_redirects(self):
+        oauth, key, _ = self._wiki_credentials()
+        page = "/projects/1/wiki/abc"
+        protect = page + "/protect"
+        async with self._account_client(wiki_write_mode="oauth+api-key") as client:
+            self.assertEqual(404, (await client.delete(page + "/2", headers=key)).status_code)
+            self.assertEqual(405, (await client.delete(page + "/2.xml", headers=key)).status_code)
+            self.assertEqual(404, (await client.post(protect, headers=key, data={"protected": "1"})).status_code)
+        async with self._account_client(wiki_action_mode="oauth") as client:
+            self.assertEqual(401, (await client.delete(page + "/2")).status_code)
+            self.assertEqual(403, (await client.delete(page + "/2", headers=key)).status_code)
+            self.assertEqual(403, (await client.delete(page + "/2", headers=oauth)).status_code)
+        async with self._account_client(wiki_action_mode="oauth+api-key") as client:
+            rejected = await client.put(page + "/2.json", headers=key)
+            self.assertEqual(405, rejected.status_code)
+            self.assertEqual("GET, HEAD, DELETE", rejected.headers["allow"])
+            self.assertEqual(405, (await client.delete(protect, headers=key)).status_code)
+            self.assertEqual(403, (await client.post(protect, headers=key, json={"protected": True})).status_code)
+            self.db.executescript("UPDATE roles SET permissions=permissions || '- :protect_wiki_pages\n' WHERE id=9;")
+            self.assertEqual(403, (await client.post(protect + "?protected=1", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='protect_wiki_pages';")
+            result = await client.post(protect + "?protected=1", headers=oauth)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("https://redmine.example/projects/cookbook/wiki/abc", result.headers["location"])
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='delete_wiki_pages';")
+            self.assertEqual(403, (await client.delete(page + "/2.json", headers=oauth)).status_code)
+            result = await client.delete("/projects/1/wiki/Old/2", headers=key)
+            self.assertEqual(302, result.status_code)
+            self.assertTrue(result.headers["location"].endswith("/wiki/abc/2"))
+            result = await client.post("/projects/1/wiki/Old/protect", headers=key, data={"protected": "0"})
+            self.assertEqual(302, result.status_code)
+            self.assertTrue(result.headers["location"].endswith("/wiki/abc/protect"))
+            self.assertEqual((1,), self.db.execute("SELECT protected FROM wiki_pages WHERE id=2").fetchone())
+            result = await client.post(protect, headers=key, data={"protected": "0"})
+            self.assertEqual(302, result.status_code)
+            self.assertEqual((0,), self.db.execute("SELECT protected FROM wiki_pages WHERE id=2").fetchone())
+            result = await client.post(protect, headers={**key, "Content-Type": "application/xml"},
+                                       content=b"<protected>1</protected>")
+            self.assertEqual(302, result.status_code)
+            self.assertEqual((1,), self.db.execute("SELECT protected FROM wiki_pages WHERE id=2").fetchone())
+            self.assertEqual((3,), self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_wiki_notifications").fetchone())
+
+    async def test_wiki_actions_older_deletion_keeps_live_content_and_checks_last_page_links(self):
+        _, key, _ = self._wiki_credentials()
+        self.db.executescript("""
+            DELETE FROM wiki_content_versions WHERE page_id=3;
+            INSERT INTO wiki_content_versions VALUES(99,2,1,'Orphan','',21,NULL,'2025-02-01');
+            DELETE FROM attachments WHERE container_type='WikiPage' AND container_id=2;
+        """)
+        async with self._account_client(wiki_action_mode="oauth+api-key") as client:
+            path = "/projects/1/wiki/abc/"
+            self.assertEqual(302, (await client.delete(path + "2", headers=key)).status_code)
+            self.assertEqual(("Current", 3), self.db.execute(
+                "SELECT text,version FROM wiki_contents WHERE page_id=2").fetchone())
+            self.assertEqual(503, (await client.delete(path + "3", headers=key)).status_code)
+            self.assertEqual([(1,), (3,)], self.db.execute(
+                "SELECT version FROM wiki_content_versions WHERE page_id=2 ORDER BY version").fetchall())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_webhook_deliveries").fetchone())
+
+    async def test_wiki_actions_restore_revision_metadata_and_reuse_removed_version(self):
+        oauth, key, _ = self._wiki_credentials()
+        self.db.executescript("""
+            DELETE FROM wiki_content_versions WHERE page_id=3;
+            UPDATE oauth_access_tokens SET scopes='delete_wiki_pages view_wiki_pages view_wiki_edits';
+        """)
+        page = "/projects/1/wiki/abc"
+        async with self._account_client(wiki_action_mode="oauth+api-key", wiki_write_mode="oauth+api-key",
+                                        wiki_mode="oauth+api-key") as client:
+            result = await client.delete(page + "/3.xml", headers=oauth)
+            self.assertEqual(302, result.status_code)
+            self.assertTrue(result.headers["location"].endswith("/wiki/abc/history"))
+            self.assertEqual(("Previous", None, "Saved", 2, "2025-03-05"), self.db.execute(
+                "SELECT text,author_id,comments,version,updated_on FROM wiki_contents WHERE page_id=2").fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_webhook_deliveries").fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_wiki_notifications").fetchone())
+            self.assertEqual(404, (await client.get(page + "/3.json", headers=oauth)).status_code)
+            result = await client.patch(page + ".json", headers=key, json={"wiki_page": {"version": 2, "text": "Reused"}})
+            self.assertEqual(204, result.status_code)
+            self.assertEqual("Reused", (await client.get(page + "/3.json", headers=oauth)).json()["wiki_page"]["text"])
+            requests = [client.delete(page + "/2.json", headers=oauth) for _ in range(2)]
+            self.assertEqual([302, 404], sorted(r.status_code for r in await asyncio.gather(*requests)))
+            self.assertEqual(("Reused", 3), self.db.execute(
+                "SELECT text,version FROM wiki_contents WHERE page_id=2").fetchone())
+            self.assertEqual((1,), self.db.execute("SELECT count(*) FROM wiki_content_versions WHERE page_id=2").fetchone())
+
+    async def test_wiki_actions_reject_invalid_input_and_roll_back_damaged_history(self):
+        _, key, _ = self._wiki_credentials()
+        page = "/projects/1/wiki/abc"
+        async with self._account_client(wiki_action_mode="oauth+api-key") as client:
+            for value in (None, "yes", 2, [], 1.0):
+                response = await client.post(page + "/protect", headers=key, json={"protected": value})
+                self.assertEqual(400, response.status_code)
+            response = await client.post(page + "/protect?protected=0", headers=key, data={"protected": "1"})
+            self.assertEqual(400, response.status_code)
+            for suffix in ("/0", "/01", "/2?todo=destroy", "/9223372036854775808"):
+                self.assertEqual(400, (await client.delete(page + suffix, headers=key)).status_code)
+            self.assertEqual(400, (await client.request("DELETE", page + "/3", headers=key, content=b"x")).status_code)
+            self.assertEqual(503, (await client.delete(page + "/3", headers=key)).status_code)
+            self.db.executescript("""
+                DELETE FROM wiki_content_versions WHERE page_id=3;
+                INSERT INTO wiki_content_versions SELECT * FROM wiki_content_versions WHERE version=2;
+            """)
+            self.assertEqual(503, (await client.delete(page + "/3", headers=key)).status_code)
+            self.db.executescript("""
+                DELETE FROM wiki_content_versions WHERE rowid=(SELECT max(rowid) FROM wiki_content_versions);
+                UPDATE wiki_content_versions SET compression='gzip',data=x'1234' WHERE version=2;
+            """)
+            self.assertEqual(503, (await client.delete(page + "/3", headers=key)).status_code)
+            self.assertEqual(("Current", 3), self.db.execute(
+                "SELECT text,version FROM wiki_contents WHERE page_id=2").fetchone())
+            self.assertEqual([(2,), (3,)], self.db.execute(
+                "SELECT version FROM wiki_content_versions ORDER BY version").fetchall())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_webhook_deliveries").fetchone())
+
+    async def test_wiki_actions_final_revision_rolls_back_without_storage_or_webhooks(self):
+        _, key, root = self._wiki_credentials()
+        page = "/projects/1/wiki/Last"
+        async with self._account_client(wiki_write_mode="oauth+api-key", wiki_action_mode="oauth+api-key",
+                                        attachment_write_mode="oauth+api-key", files=root) as client:
+            upload = await self._binary(client, key, b"Last revision")
+            data = {"wiki_page": {"text": "Only", "uploads": [{"token": upload["token"]}]}}
+            self.assertEqual(201, (await client.put(page + ".json", headers=key, json=data)).status_code)
+            filename = self._disk_file(root, upload["id"])
+            async with self._account_client(wiki_action_mode="oauth+api-key") as no_files:
+                self.assertEqual(503, (await no_files.delete(page + "/1", headers=key)).status_code)
+            self.assertEqual((1,), self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone())
+            self.db.executescript("""
+                INSERT INTO wiki_redirects(wiki_id,title,redirects_to_wiki_id,redirects_to) VALUES(1,'Former',1,'Last');
+                DROP TABLE python_webhook_deliveries;
+            """)
+            self.assertEqual(503, (await client.delete(page + "/1", headers=key)).status_code)
+            self.assertTrue(filename.exists())
+            self.assertEqual((1,), self.db.execute("SELECT version FROM wiki_content_versions WHERE page_id=4").fetchone())
+            webhooks.initialize(self.path)
+            self.assertEqual(302, (await client.delete(page + "/1", headers=key)).status_code)
+            self.assertFalse(filename.exists())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM wiki_pages WHERE title='Last'").fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM wiki_redirects WHERE title='Former'").fetchone())
+            self.assertEqual([("wiki_page.deleted",)], self.db.execute("SELECT event FROM python_webhook_deliveries").fetchall())
+
     async def test_wiki_sections_concurrent_edits_and_conflicts(self):
         oauth, key, _ = self._wiki_credentials()
         path = "/projects/1/wiki/abc.json"

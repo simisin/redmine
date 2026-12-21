@@ -22,10 +22,15 @@ from python_news_detail_xml_route import _text as bounded_text
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
+WIKI_ROOT = r"/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/wiki"
+WIKI_TITLE = r"(?P<title>[^./\\\x00-\x1f\x7f]{1,255})"
+WIKI_VERSION = r"(?P<version>[0-9]{1,19})"
 WIKI_PATH = re.compile(
-    r"/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/wiki"
-    r"(?:/(?!(?:index|new|export|date_index)\.)(?P<title>[^./\\\x00-\x1f\x7f]{1,255})"
-    r"(?:/(?P<version>[0-9]{1,19}))?)?\.(?P<format>json|xml)"
+    WIKI_ROOT + r"(?:/(?!(?:index|new|export|date_index)\.)" + WIKI_TITLE
+    + r"(?:/" + WIKI_VERSION + r")?)?\.(?P<format>json|xml)"
+)
+WIKI_ACTION_PATH = re.compile(
+    WIKI_ROOT + "/" + WIKI_TITLE + "/(?:protect|" + WIKI_VERSION + r"(?:\.(?:json|xml))?)"
 )
 MAX_TEXT = 48 * 1024
 SEGMENT_SAFE = "!$&'()*+,;=:@"
@@ -73,22 +78,26 @@ def _redirect(db: sqlite3.Connection, wiki: int, title: str, origin: str, versio
         return None
     if target["project_id"] is None:
         raise ProjectNotFound
-    # Project#to_param uses the database ID for legacy numeric and blank identifiers.
-    key = _text(target["identifier"]) or ""
-    if re.fullmatch(r"[0-9]*", key):
-        key = str(_id(target["project_id"]))
-    elif not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", key):
-        raise ValueError("Invalid redirect project")
     page = _page(db, _id(target["id"]), _text(target["redirects_to"], required=True))
     if page is None:
         raise ProjectNotFound
+    # Rails carries the path version into the HTML URL and drops query parameters.
+    return WikiRedirect(wiki_location(origin, target["project_id"], target["identifier"], page, version))
+
+
+def wiki_location(origin, pid, identifier, page, action=None):
+    # Project#to_param uses the database ID for legacy numeric and blank identifiers.
+    key = _text(identifier) or ""
+    if re.fullmatch(r"[0-9]*", key):
+        key = str(_id(pid))
+    elif not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", key):
+        raise ValueError("Invalid redirect project")
     name = _text(page["title"], required=True)
     if not re.fullmatch(r"[^./\\\x00-\x1f\x7f]{1,255}", name):
         raise ValueError("Invalid wiki redirect destination")
-    # Rails carries the path version into the HTML URL and drops query parameters.
-    suffix = "/" + version if version else ""
+    suffix = "/" + action if action else ""
     location = f"{origin}/projects/{key}/wiki/{quote(name, safe=SEGMENT_SAFE)}{suffix}"
-    return WikiRedirect(location.encode("ascii"))
+    return location.encode("ascii")
 
 
 def _revision_text(data: bytes | str, compression: str | None) -> str:

@@ -49,8 +49,8 @@ from python_core_users import DEFAULT_AVATAR_SERVER, USER_PATH, read_user, read_
 from python_core_version_writes import change_version
 from python_core_watchers import WATCHER_PATH, change_watchers
 from python_core_writes import MAX_BODY as WRITE_LIMIT
-from python_core_wiki_writes import change_wiki
-from python_core_wiki import WIKI_PATH, WikiRedirect, encoded_wiki_path, read_wiki
+from python_core_wiki_writes import change_wiki, change_wiki_action
+from python_core_wiki import WIKI_ACTION_PATH, WIKI_PATH, WikiRedirect, encoded_wiki_path, read_wiki
 
 CATALOG = {
     ("/enumerations/" if root in ENUMERATIONS else "/") + root + "." + extension: (root, extension)
@@ -86,7 +86,8 @@ class PythonCore:
                  time_entry_mode: str = "off", query_mode: str = "off",
                  membership_mode: str = "off", role_mode: str = "off", group_mode: str = "off",
                  relation_mode: str = "off", category_mode: str = "off", version_mode: str = "off",
-                 wiki_mode: str = "off", wiki_write_mode: str = "off", news_mode: str = "off", document_mode: str = "off",
+                 wiki_mode: str = "off", wiki_write_mode: str = "off", wiki_action_mode: str = "off",
+                 news_mode: str = "off", document_mode: str = "off",
                  file_mode: str = "off", attachment_mode: str = "off", search_mode: str = "off",
                  catalog_mode: str = "off", user_index_mode: str = "off", custom_field_mode: str = "off",
                  profile_mode: str = "off", watcher_mode: str = "off", category_write_mode: str = "off",
@@ -109,7 +110,7 @@ class PythonCore:
         modes = (account_mode, project_mode, issue_mode, issue_write_mode, issue_update_mode, issue_delete_mode,
                  time_entry_mode, query_mode,
                  membership_mode, role_mode, group_mode, relation_mode, category_mode, version_mode,
-                 wiki_mode, wiki_write_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
+                 wiki_mode, wiki_write_mode, wiki_action_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
                  catalog_mode, user_index_mode, custom_field_mode, profile_mode, watcher_mode, category_write_mode,
                  version_write_mode, relation_write_mode, time_entry_write_mode, membership_write_mode, group_write_mode,
                  project_write_mode, news_write_mode, document_write_mode, attachment_write_mode, download_mode,
@@ -145,6 +146,7 @@ class PythonCore:
         self.version_mode = version_mode
         self.wiki_mode = wiki_mode
         self.wiki_write_mode = wiki_write_mode
+        self.wiki_action_mode = wiki_action_mode
         self.news_mode = news_mode
         self.document_mode = document_mode
         self.file_mode = file_mode
@@ -231,6 +233,9 @@ class PythonCore:
         time_issue = TIME_ISSUE_PATH.fullmatch(path) if self.time_entry_write_mode != "off" else None
         document_upload = DOCUMENT_ATTACHMENT_PATH.fullmatch(path) if self.document_attachment_mode != "off" else None
         comment = NEWS_COMMENT_PATH.fullmatch(path) if self.news_comment_mode != "off" else None
+        wiki_action = None
+        if self.wiki_action_mode != "off" and method not in ("GET", "HEAD"):
+            wiki_action = WIKI_ACTION_PATH.fullmatch(path)
         # Readers that build absolute URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (NEWS_PATH, read_news),
                                 (DOCUMENT_PATH, read_documents), (WIKI_PATH, read_wiki),
@@ -240,16 +245,19 @@ class PythonCore:
                 break
         dynamic = (project or action or resource or queries or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or fields or watcher or binary or download
-                   or document_upload or comment)
+                   or document_upload or comment or wiki_action)
         expected = encoded_download_path(download) if download else path.encode()
         raw = scope.get("raw_path", expected)
+        wiki_route = wiki_action or (linked if reader is read_wiki else None)
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
-                or raw != expected and not (linked and reader is read_wiki and raw == encoded_wiki_path(linked))):
+                or raw != expected and not (wiki_route and raw == encoded_wiki_path(wiki_route))):
             return await respond(404)
         category = resource and (resource["category"] or resource["index"] == "issue_categories")
         version = resource and (resource["version"] or resource["index"] == "versions")
         write_mode = "off"
-        if relation:
+        if wiki_action:
+            write_mode = self.wiki_action_mode
+        elif relation:
             write_mode = self.relation_write_mode
         elif category:
             write_mode = self.category_write_mode
@@ -282,7 +290,13 @@ class PythonCore:
             write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
-        if watcher:
+        if wiki_action:
+            if linked:
+                # Formatted revision URLs also support the existing read methods.
+                allowed += ("DELETE",)
+            else:
+                allowed = ("DELETE",) if wiki_action["version"] else ("POST",)
+        elif watcher:
             allowed = ("DELETE",) if watcher["user"] else ("POST",)
         elif comment:
             allowed = ("DELETE",) if comment["comment_id"] else ("POST",)
@@ -315,11 +329,12 @@ class PythonCore:
             return await respond(405, extra=((b"allow", ", ".join(allowed).encode()),))
         length = 0
         lengths = [v for k, v in headers if k == b"content-length"]
-        if (not action and method in ("POST", "PUT", "PATCH")) or resource_write and lengths:
+        optional_body = action or wiki_action or method == "DELETE"
+        if (not optional_body and method in ("POST", "PUT", "PATCH")) or resource_write and lengths:
             if len(lengths) != 1 or not 1 <= len(lengths[0]) <= (9 if binary else 4) or not lengths[0].isdigit():
                 return await respond(400)
             length = int(lengths[0])
-            if not binary and (length > WRITE_LIMIT or not length and method != "DELETE" and not action):
+            if not binary and (length > WRITE_LIMIT or not length and not optional_body):
                 return await respond(400)
         if (scope.get("query_string") and (not dynamic or fields or watcher or download)) or any(
             key == b"transfer-encoding" or key == b"content-length" and value != str(length).encode()
@@ -434,7 +449,7 @@ class PythonCore:
                         )
                         return await respond(status)
                     if resource_write:
-                        route = (relation or resource or time_entry or time_issue or membership or group
+                        route = (wiki_action or relation or resource or time_entry or time_issue or membership or group
                                  or group_users or project or action or linked or binary or document_upload or comment)
                         storage = self.files if _accepts(self.attachment_write_mode, credential[0]) else None
                         if binary:
@@ -445,6 +460,8 @@ class PythonCore:
                                                       headers, length, language, receive)
                             if result is None:
                                 return
+                        elif wiki_action:
+                            writer = partial(change_wiki_action, host=self.host, files=storage)
                         elif comment:
                             writer = partial(change_news_comment, host=self.host)
                         elif document_upload:
@@ -633,6 +650,7 @@ def create_app() -> PythonCore:
         version_mode=os.environ.get("REDMINE_PYTHON_CORE_VERSION_MODE", "off"),
         version_write_mode=os.environ.get("REDMINE_PYTHON_CORE_VERSION_WRITE_MODE", "off"),
         wiki_write_mode=os.environ.get("REDMINE_PYTHON_CORE_WIKI_WRITE_MODE", "off"),
+        wiki_action_mode=os.environ.get("REDMINE_PYTHON_CORE_WIKI_ACTION_MODE", "off"),
         wiki_mode=os.environ.get("REDMINE_PYTHON_CORE_WIKI_MODE", "off"),
         news_mode=os.environ.get("REDMINE_PYTHON_CORE_NEWS_MODE", "off"),
         document_mode=os.environ.get("REDMINE_PYTHON_CORE_DOCUMENT_MODE", "off"),
