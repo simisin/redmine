@@ -4979,6 +4979,129 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
                 self.assertEqual(1, send.call_count)
 
+    def _wiki_move_credentials(self):
+        credentials = self._wiki_credentials()
+        self.db.executescript("""
+            INSERT INTO enabled_modules(project_id,name) VALUES(2,'wiki');
+            UPDATE member_roles SET role_id=9 WHERE member_id=5;
+            INSERT INTO member_roles VALUES(8,8,15,NULL);
+            UPDATE members SET mail_notification=1 WHERE user_id=23;
+            UPDATE oauth_access_tokens SET scopes=scopes || ' view_project rename_wiki_pages manage_wiki';
+            INSERT INTO projects_webhooks VALUES(2,3);
+        """)
+        return credentials
+
+    async def test_wiki_writes_move_to_private_project_and_recheck_queued_events(self):
+        oauth, key, _ = self._wiki_move_credentials()
+        old = "/projects/1/wiki/Guide.json"
+        new = "/projects/2/wiki/Manual.json"
+        data = {"wiki_page": {"text": "Moved", "title": "Manual", "wiki_id": 2, "version": 1}}
+        async with self._account_client(wiki_mode="oauth+api-key", wiki_write_mode="oauth+api-key") as client:
+            result = await client.put(old, headers=key, json={"wiki_page": {"text": "First", "parent_title": "abc"}})
+            self.assertEqual(201, result.status_code)
+            self.assertEqual(204, (await client.patch(old, headers=oauth, json=data)).status_code)
+            self.assertEqual((2, None), self.db.execute("SELECT wiki_id,parent_id FROM wiki_pages WHERE id=4").fetchone())
+            redirect = await client.get(old, headers=oauth)
+            self.assertEqual(302, redirect.status_code)
+            self.assertEqual("https://redmine.example/projects/private/wiki/Manual", redirect.headers["location"])
+            original = await client.get("/projects/2/wiki/Manual/1.json", headers=key)
+            self.assertEqual("First", original.json()["wiki_page"]["text"])
+            self.assertEqual(2, (await client.get(new, headers=oauth)).json()["wiki_page"]["version"])
+            self.assertIsNone(wiki_mail.queue.claim(self.path)[1])
+            mail = wiki_mail.queue.claim(self.path)[1]
+            self.assertIn("/projects/private/wiki/Manual", mail.get_body(("plain",)).get_content())
+            with patch("python_core_webhook_http.post", return_value="sent") as send:
+                self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
+                self.assertEqual("sent", webhooks.deliver_next(self.path, None))
+                item = json.loads(send.call_args.args[2])["data"]["wiki_page"]
+                self.assertEqual(2, item["project"]["id"])
+                self.assertEqual("Manual", item["title"])
+            self.db.executescript("UPDATE member_roles SET role_id=8 WHERE member_id=5;")
+            edit = {"wiki_page": {"text": "Blocked", "version": 2}}
+            self.assertEqual(403, (await client.put(old, headers=key, json=edit)).status_code)
+            self.db.executescript("DELETE FROM member_roles WHERE member_id=5;")
+            self.assertEqual(404, (await client.get(old, headers=key)).status_code)
+            self.assertEqual(("Moved", 2), self.db.execute("SELECT text,version FROM wiki_contents WHERE page_id=4").fetchone())
+
+    async def test_wiki_writes_move_needs_both_grants_and_oauth_scope(self):
+        oauth, key, _ = self._wiki_move_credentials()
+        path = "/projects/1/wiki/abc.json"
+        data = {"wiki_page": {"text": "Current", "wiki_id": "2"}}
+        state = "SELECT wiki_id,parent_id FROM wiki_pages WHERE id=2"
+        async with self._account_client(wiki_write_mode="oauth+api-key") as client:
+            for sql, headers in [
+                ("UPDATE oauth_access_tokens SET scopes='edit_wiki_pages'", oauth),
+                ("UPDATE member_roles SET role_id=8 WHERE member_id=5", key),
+                ("UPDATE member_roles SET role_id=9 WHERE member_id=5; UPDATE projects SET status=5 WHERE id=2", key),
+                ("UPDATE projects SET status=1 WHERE id=2; DELETE FROM enabled_modules WHERE project_id=2 AND name='wiki'", key),
+                ("INSERT INTO enabled_modules(project_id,name) VALUES(2,'wiki'); "
+                 "UPDATE roles SET permissions=permissions || '- :edit_wiki_pages\n' WHERE id=8; "
+                 "DELETE FROM member_roles WHERE member_id=1 AND role_id=9", key),
+            ]:
+                self.db.executescript(sql)
+                self.assertEqual(204, (await client.patch(path, headers=headers, json=data)).status_code)
+                self.assertEqual((1, 1), self.db.execute(state).fetchone())
+            self.db.executescript("INSERT INTO member_roles VALUES(1,9,16,NULL);")
+            self.assertEqual(204, (await client.patch(path, headers=key, json=data)).status_code)
+            self.assertEqual((2, None), self.db.execute(state).fetchone())
+            self.assertEqual([(2, "abc")], self.db.execute(
+                "SELECT redirects_to_wiki_id,redirects_to FROM wiki_redirects WHERE title='Old'").fetchall())
+            self.assertEqual((2,), self.db.execute("SELECT container_id FROM attachments WHERE id=3").fetchone())
+
+    async def test_wiki_writes_move_rolls_back_tree_redirects_and_notifications(self):
+        _, key, _ = self._wiki_move_credentials()
+        path = "/projects/1/wiki/abc.json"
+        data = {"wiki_page": {"text": "New", "version": 3, "wiki_id": 2, "title": "Start", "is_start_page": "1"}}
+        self.db.executescript("""
+            INSERT INTO wiki_pages(id,wiki_id,parent_id,title,created_on) VALUES(4,1,2,'Child','2025-01-01');
+            INSERT INTO wiki_contents(id,page_id,version,text,updated_on) VALUES(14,4,1,'Subpage','2025-01-02');
+            INSERT INTO wiki_redirects(wiki_id,title,redirects_to_wiki_id,redirects_to) VALUES(2,'Start',2,'Hidden');
+            DROP TABLE python_webhook_deliveries;
+        """)
+        async with self._account_client(wiki_write_mode="oauth+api-key") as client:
+            self.assertEqual(503, (await client.patch(path, headers=key, json=data)).status_code)
+            self.assertEqual([(1, 1), (1, 2)], self.db.execute(
+                "SELECT wiki_id,parent_id FROM wiki_pages WHERE id IN (2,4) ORDER BY id").fetchall())
+            self.assertEqual(("Hidden",), self.db.execute("SELECT start_page FROM wikis WHERE id=2").fetchone())
+            self.assertEqual([(1, "abc"), (2, "Hidden")], self.db.execute(
+                "SELECT redirects_to_wiki_id,redirects_to FROM wiki_redirects WHERE title IN ('Old','Start') ORDER BY title"
+            ).fetchall())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_wiki_notifications").fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM wiki_content_versions WHERE version=4").fetchone())
+            webhooks.initialize(self.path)
+            self.assertEqual(204, (await client.patch(path, headers=key, json=data)).status_code)
+            self.assertEqual([(2, None), (2, 2)], self.db.execute(
+                "SELECT wiki_id,parent_id FROM wiki_pages WHERE id IN (2,4) ORDER BY id").fetchall())
+            self.assertEqual([(2, 2), (2, 4)], self.db.execute(
+                "SELECT project_id,wiki_page_id FROM python_webhook_deliveries ORDER BY id").fetchall())
+
+    async def test_wiki_writes_move_checks_original_tree_and_whole_webhook_batch(self):
+        _, key, _ = self._wiki_move_credentials()
+        path = "/projects/1/wiki/abc.json"
+        data = {"wiki_page": {"text": "Current", "wiki_id": 2}}
+        state = "SELECT wiki_id,parent_id FROM wiki_pages WHERE id=2"
+        self.db.executescript("""
+            INSERT INTO wiki_pages(id,wiki_id,parent_id,title,created_on) VALUES(4,1,2,'Child','2025-01-01');
+            INSERT INTO wiki_contents(id,page_id,version,text,updated_on) VALUES(14,4,1,'Subpage','2025-01-02');
+            UPDATE wiki_pages SET parent_id=4 WHERE id=2;
+        """)
+        async with self._account_client(wiki_write_mode="oauth+api-key") as client:
+            self.assertEqual(503, (await client.patch(path, headers=key, json=data)).status_code)
+            self.assertEqual((1, 4), self.db.execute(state).fetchone())
+            self.db.executescript("UPDATE wiki_pages SET parent_id=1 WHERE id=2;")
+            with self.db:
+                self.db.executemany("INSERT INTO wiki_pages(id,wiki_id,parent_id,title) VALUES(?,1,2,?)",
+                                    [(i, f"Child_{i}") for i in range(5, 260)])
+            self.assertEqual(503, (await client.patch(path, headers=key, json=data)).status_code)
+            self.assertEqual((1, 1), self.db.execute(state).fetchone())
+            self.db.executescript("DELETE FROM wiki_pages WHERE id>=5;")
+            with patch("python_core_webhooks.MAX_ROWS", 1):
+                self.assertEqual(503, (await client.patch(path, headers=key, json=data)).status_code)
+            self.assertEqual((1, 1), self.db.execute(state).fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_webhook_deliveries").fetchone())
+            self.assertEqual(204, (await client.patch(path, headers=key, json=data)).status_code)
+            self.assertEqual((2, None), self.db.execute(state).fetchone())
+
     async def test_wiki_writes_tree_rename_reassign_and_cascade(self):
         _, key, _ = self._wiki_credentials()
         base = "/projects/1/wiki/"

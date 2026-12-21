@@ -2,7 +2,10 @@
 """Authenticated page, hierarchy and revision writes for the standalone Wiki API."""
 
 import re
+import sqlite3
 import zlib
+from collections import defaultdict
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from urllib.parse import quote
 
@@ -25,30 +28,81 @@ FIELDS = {"text", "comments", "version", "title", "parent_id", "parent_title", "
           "is_start_page", "redirect_existing_links", "uploads", "deleted_attachment_ids"}
 
 
-def _lookup(db, wid, title):
-    page = _page(db, wid, title)
+@dataclass(frozen=True)
+class WikiAccess:
+    project: sqlite3.Row
+    wiki: sqlite3.Row
+    grants: set[str]
+
+    @property
+    def wid(self):
+        return self.wiki["id"]
+
+    @property
+    def pid(self):
+        return self.project["id"]
+
+
+def _access(db, caller, key, permission):
+    project, roles = _authorize(db, caller, key, "wiki", permission)
+    if permission in ("delete_wiki_pages", "rename_wiki_pages") and not permitted(db, caller, project["id"], permission):
+        raise ProjectUnavailable
+    return WikiAccess(project, project_wiki(db, project), permissions_for(roles))
+
+
+def _other_wiki(db, caller, wid, permission):
+    owner = db.execute("SELECT project_id FROM wikis WHERE id=?", (wid,)).fetchone()
+    if not owner:
+        raise ProjectNotFound
+    access = _access(db, caller, str(owner[0]), permission)
+    if access.wid != wid:
+        raise ValueError("Inconsistent Wiki owner")
+    return access
+
+
+def _destination(db, caller, source, attrs):
+    # WikiPage.safe_attributes= ignores disallowed targets and applies other fields locally.
+    if attrs.get("wiki_id") in (None, ""):
+        return source
+    wid = identifier(attrs["wiki_id"])
+    if wid == source.wid:
+        return source
+    try:
+        return _other_wiki(db, caller, wid, "rename_wiki_pages")
+    except (ProjectNotFound, ProjectUnavailable):
+        return source
+
+
+def _lookup(db, source, title, *, editor=None):
+    page = _page(db, source.wid, title)
     if page:
-        return page
+        return source, page
     target = _one(db.execute("""
         SELECT redirects_to_wiki_id,redirects_to FROM wiki_redirects
         WHERE wiki_id=? AND lower(title)=lower(?) LIMIT 2
-    """, (wid, _titleize(title))).fetchall())
+    """, (source.wid, _titleize(title))).fetchall())
     if not target:
-        return None
-    if target[0] != wid:
-        raise ProjectUnavailable
-    page = _page(db, wid, target[1])
+        return source, None
+    wid, name = target
+    if not isinstance(name, str) or not name or type(wid) is not int or wid <= 0:
+        raise ValueError("Invalid Wiki redirect")
+    if wid != source.wid:
+        if not editor:
+            # A parent must belong to the same Wiki.
+            return source, None
+        source = _other_wiki(db, editor, wid, "edit_wiki_pages")
+    page = _page(db, wid, name)
     if not page:
         raise ProjectNotFound
-    return page
+    return source, page
 
 
-def _parent(db, wid, page_id, attrs):
+def _parent(db, target, page_id, attrs):
     if "parent_title" in attrs:
         name = _text_field(attrs["parent_title"])
         if not name or not name.strip():
             return None
-        parent = _lookup(db, wid, name)
+        _, parent = _lookup(db, target, name)
         if not parent:
             return False
         parent_id = parent["id"]
@@ -65,21 +119,21 @@ def _parent(db, wid, page_id, attrs):
         if len(seen) > MAX_ROWS:
             raise ValueError("Wiki hierarchy too deep")
         seen.add(current)
-        row = db.execute("SELECT parent_id FROM wiki_pages WHERE id=? AND wiki_id=?", (current, wid)).fetchone()
+        row = db.execute("SELECT parent_id FROM wiki_pages WHERE id=? AND wiki_id=?", (current, target.wid)).fetchone()
         if not row:
             return False
         current = row[0]
     return parent_id
 
 
-def _redirects(db, wid, old, title, keep, stamp):
+def _redirects(db, source, wid, old, title, keep, stamp):
     db.execute("DELETE FROM wiki_redirects WHERE wiki_id=? AND title=?", (wid, title))
-    db.execute("UPDATE wiki_redirects SET redirects_to=? WHERE redirects_to_wiki_id=? AND redirects_to=?",
-               (title, wid, old))
+    db.execute("""UPDATE wiki_redirects SET redirects_to_wiki_id=?,redirects_to=?
+                  WHERE redirects_to_wiki_id=? AND redirects_to=?""", (wid, title, source, old))
     if keep:
         db.execute("""
             INSERT INTO wiki_redirects(wiki_id,title,redirects_to_wiki_id,redirects_to,created_on) VALUES(?,?,?,?,?)
-        """, (wid, old, wid, title, stamp))
+        """, (source, old, wid, title, stamp))
 
 
 def _revision(db, page_id, uid, current, text, comments, version, stamp):
@@ -110,7 +164,7 @@ def _children(db, root, wid, recursive):
     seen = set(pending)
     while pending:
         children = db.execute("""
-            SELECT id,title,wiki_id FROM wiki_pages WHERE parent_id=? ORDER BY title,id LIMIT ?
+            SELECT id,title,wiki_id,parent_id FROM wiki_pages WHERE parent_id=? ORDER BY title,id LIMIT ?
         """, (pending.pop(), MAX_ROWS + 1)).fetchall()
         for child in children:
             if child["wiki_id"] != wid or child["id"] in seen or len(seen) >= MAX_ROWS:
@@ -129,13 +183,14 @@ def _snapshot(db, wid, entry):
     return page
 
 
-def _delete(db, storage, project, wid, page, params, hooks, now, protect):
+def _delete(db, storage, source, page, params, hooks, now, protect):
+    project, wid = source.project, source.wid
     action = params.get("todo", "nullify")
     if action not in ("nullify", "destroy", "reassign") or ("reassign_to_id" in params) != (action == "reassign"):
         raise InvalidProjectQuery
     parent = None
     if action == "reassign":
-        parent = _parent(db, wid, page["id"], {"parent_id": params["reassign_to_id"]})
+        parent = _parent(db, source, page["id"], {"parent_id": params["reassign_to_id"]})
         if not parent:
             raise InvalidProjectQuery
     children = _children(db, page, wid, action == "destroy")
@@ -163,7 +218,43 @@ def _delete(db, storage, project, wid, page, params, hooks, now, protect):
     return WriteResponse(204)
 
 
-def _save_page(db, wiki, page, title, parent, protected, stamp, attrs, start):
+def _move_children(db, source, target, root, children, keep, stamp):
+    # Child saves recurse in title order, unlike the sibling-first deletion order.
+    branches = defaultdict(list)
+    for child in children:
+        branches[child["parent_id"]].append(child)
+    pending = list(reversed(branches[root["id"]]))
+    moved = []
+    while pending:
+        child = pending.pop()
+        title = child["title"]
+        if _page(db, target, title):
+            # A collision leaves this entire branch in the original Wiki.
+            db.execute("UPDATE wiki_pages SET parent_id=NULL WHERE id=?", (child["id"],))
+            continue
+        _redirects(db, source, target, title, title, keep, stamp)
+        db.execute("UPDATE wiki_pages SET wiki_id=? WHERE id=?", (target, child["id"]))
+        moved.append(child)
+        pending.extend(reversed(branches.get(child["id"], ())))
+    return moved
+
+
+def _placement(db, caller, source, page, title, attrs):
+    title = page["title"] if page else title
+    parent = page["parent_id"] if page else None
+    if page and not permitted(db, caller, source.pid, "rename_wiki_pages"):
+        return source, title, parent
+    target = _destination(db, caller, source, attrs)
+    if "title" in attrs:
+        title = _titleize(_text_field(attrs["title"]) or "")
+    if "parent_id" in attrs or "parent_title" in attrs:
+        parent = _parent(db, target, page["id"] if page else None, attrs)
+    elif source.wid != target.wid:
+        parent = None
+    return target, title, parent
+
+
+def _save_page(db, source, wiki, page, title, parent, protected, stamp, keep, start):
     wid = wiki["id"]
     page_id = page["id"] if page else None
     if not page:
@@ -171,9 +262,9 @@ def _save_page(db, wiki, page, title, parent, protected, stamp, attrs, start):
             INSERT INTO wiki_pages(wiki_id,title,parent_id,protected,created_on) VALUES(?,?,?,?,?)
         """, (wid, title, parent, protected, stamp)).lastrowid
     else:
-        if title != page["title"]:
-            _redirects(db, wid, page["title"], title, attrs.get("redirect_existing_links") != "0", stamp)
-        db.execute("UPDATE wiki_pages SET title=?,parent_id=? WHERE id=?", (title, parent, page_id))
+        if source != wid or title != page["title"]:
+            _redirects(db, source, wid, page["title"], title, keep, stamp)
+        db.execute("UPDATE wiki_pages SET wiki_id=?,title=?,parent_id=? WHERE id=?", (wid, title, parent, page_id))
     if start and title != wiki["start_page"]:
         db.execute("UPDATE wikis SET start_page=? WHERE id=?", (title, wid))
     return page_id
@@ -197,24 +288,20 @@ def change_wiki(path, route, method, credential, query, headers, body, language,
     permission = "delete_wiki_pages" if delete else "edit_wiki_pages"
     with (FileChanges(path, files) as storage,
           authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
-        project, roles = _authorize(db, caller, route["key"], "wiki", permission)
-        pid, uid = project["id"], caller.user["id"]
-        if delete and not permitted(db, caller, pid, permission):
-            raise ProjectUnavailable
-        wiki = project_wiki(db, project)
-        wid = wiki["id"]
-        title = _titleize(route["title"] if route["title"].strip() else wiki["start_page"])
-        page = _page(db, wid, title)
-        if not page and delete:
-            redirect = _redirect(db, wid, title, origin, None, caller)
-            if redirect:
-                return WriteResponse(302, location=redirect.location)
-            raise ProjectNotFound
-        if not page:
-            page = _lookup(db, wid, title)
+        source = _access(db, caller, route["key"], permission)
+        uid = caller.user["id"]
+        title = _titleize(route["title"] if route["title"].strip() else source.wiki["start_page"])
+        if delete:
+            page = _page(db, source.wid, title)
+            if not page:
+                redirect = _redirect(db, source.wid, title, origin, None, caller)
+                if redirect:
+                    return WriteResponse(302, location=redirect.location)
+                raise ProjectNotFound
+        else:
+            source, page = _lookup(db, source, title, editor=caller)
         page_id = page["id"] if page else None
-        grants = permissions_for(roles)
-        protect = caller.admin or "protect_wiki_pages" in grants and caller.permits_scope("protect_wiki_pages")
+        protect = caller.admin or "protect_wiki_pages" in source.grants and caller.permits_scope("protect_wiki_pages")
         protected = (db.execute("SELECT protected FROM wiki_pages WHERE id=?", (page_id,)).fetchone()[0]
                      if page else title.lower() == "sidebar")
         if protected and not protect:
@@ -223,10 +310,14 @@ def change_wiki(path, route, method, credential, query, headers, body, language,
         hooks = settings.get("webhooks_enabled") == "1"
         now = datetime.now(UTC)
         if delete:
-            return _delete(db, storage, project, wid, page, params, hooks, now, protect)
+            return _delete(db, storage, source, page, params, hooks, now, protect)
         attrs = decode_record("wiki_page", headers, body)
-        if attrs.keys() - FIELDS or "wiki_id" in attrs and identifier(attrs["wiki_id"]) != wid:
+        if attrs.keys() - FIELDS:
             raise InvalidProjectQuery
+        target, title, parent = _placement(db, caller, source, page, title, attrs)
+        project, wiki, grants = target.project, target.wiki, target.grants
+        pid, wid = target.pid, target.wid
+        moving = page is not None and wid != source.wid
         current = _one(db.execute("SELECT id,text,version FROM wiki_contents WHERE page_id=? LIMIT 2", (page_id,)).fetchall())
         text, comments = _text_field(attrs.get("text")), _text_field(attrs.get("comments"))
         errors = []
@@ -235,13 +326,6 @@ def change_wiki(path, route, method, credential, query, headers, body, language,
         if comments and len(comments) > 1024:
             errors.append(FieldError("comments", "too_long", 1024))
         uploads = _uploads(db, uid, attrs.get("uploads", []), settings, errors)
-        parent = page["parent_id"] if page else None
-        title = page["title"] if page else title
-        if not page or permitted(db, caller, pid, "rename_wiki_pages"):
-            if "title" in attrs:
-                title = _titleize(_text_field(attrs["title"]) or "")
-            if "parent_id" in attrs or "parent_title" in attrs:
-                parent = _parent(db, wid, page_id, attrs)
         duplicate = _page(db, wid, title)
         if (errors or parent is False or not re.fullmatch(r"[^./\\\x00-\x1f\x7f]{1,255}", title)
                 or duplicate and duplicate["id"] != page_id):
@@ -257,7 +341,11 @@ def change_wiki(path, route, method, credential, query, headers, body, language,
         start = page and wiki["start_page"] == page["title"]
         if "is_start_page" in attrs and permitted(db, caller, pid, "manage_wiki"):
             start = attrs["is_start_page"] in ("1", True)
-        page_id = _save_page(db, wiki, page, title, parent, protected, stamp, attrs, start)
+        keep = attrs.get("redirect_existing_links") != "0"
+        # Inspect the original tree before a move can sever a cyclic parent link.
+        children = _children(db, page, source.wid, True) if moving else []
+        page_id = _save_page(db, source.wid, wiki, page, title, parent, protected, stamp, keep, start)
+        moved = _move_children(db, source.wid, wid, page, children, keep, stamp) if children else []
         if "deleted_attachment_ids" in attrs and (caller.admin or
                 "delete_wiki_pages_attachments" in grants and caller.permits_scope("delete_wiki_pages_attachments")):
             _remove_selected(db, storage, page_id, attrs["deleted_attachment_ids"])
@@ -270,13 +358,18 @@ def change_wiki(path, route, method, credential, query, headers, body, language,
             enqueue(db, project, caller, wid, saved, event, current["text"] if current else None)
         if hooks:
             submitted = None if changed else (uid, comments, supplied)
-            enqueue_wiki(db, project, saved, "wiki_page.updated" if page else "wiki_page.created", submitted=submitted)
+            limit = DeliveryLimit()
+            event = "wiki_page.updated" if page else "wiki_page.created"
+            enqueue_wiki(db, project, saved, event, submitted=submitted, limit=limit)
+            for child in moved:
+                enqueue_wiki(db, project, _snapshot(db, wid, child), "wiki_page.updated", limit=limit)
         if page:
             return WriteResponse(204)
         resolve = author_resolver(db, language, caller)
         item = wiki_item(db, project, saved, resolve)
         if "include" in params:
             add_attachments(db, "WikiPage", {page_id: item}, origin, thumbnails, resolve)
-        key = project["identifier"] or str(pid)
-        location = f'/projects/{pid if key.isdigit() else key}/wiki/{quote(title, safe=SEGMENT_SAFE)}'
+        # WikiController builds Location from the request project even when the new page belongs elsewhere.
+        key = source.project["identifier"] or str(source.pid)
+        location = f'/projects/{source.pid if key.isdigit() else key}/wiki/{quote(title, safe=SEGMENT_SAFE)}'
         return WriteResponse(201, document("wiki_page", item, route["format"]), location.encode("ascii"))

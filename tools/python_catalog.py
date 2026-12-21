@@ -444,6 +444,8 @@ class WriteOperation(Enum):
     } | {
         (sqlite3.SQLITE_UPDATE, "wiki_pages", "parent_id"),
         (sqlite3.SQLITE_UPDATE, "wiki_pages", "title"),
+        (sqlite3.SQLITE_UPDATE, "wiki_pages", "wiki_id"),
+        (sqlite3.SQLITE_UPDATE, "wiki_redirects", "redirects_to_wiki_id"),
         (sqlite3.SQLITE_UPDATE, "wikis", "start_page"),
         (sqlite3.SQLITE_UPDATE, "wiki_redirects", "redirects_to"),
         (sqlite3.SQLITE_DELETE, "wiki_redirects", None),
