@@ -91,6 +91,16 @@ def _textile_headings(text):
         yield match.start("title"), (len(digits), digits)
 
 
+def section_levels(text, formatting):
+    """Only offer section links when the rendered heading levels agree."""
+    if formatting == "common_mark":
+        return [level for _, level in _markdown(text)]
+    if formatting == "textile":
+        clean, _ = _textile(text)
+        return [int(digits) if size == 1 else 0 for _, (size, digits) in _textile_headings(clean)]
+    return []
+
+
 def extract_sections(text, formatting, index):
     if formatting not in ("common_mark", "textile") or index < 1:
         raise InvalidProjectQuery

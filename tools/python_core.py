@@ -51,6 +51,7 @@ from python_core_watchers import WATCHER_PATH, change_watchers
 from python_core_writes import MAX_BODY as WRITE_LIMIT
 from python_core_wiki_writes import change_wiki, change_wiki_action
 from python_core_wiki import WIKI_ACTION_PATH, WIKI_PATH, WikiRedirect, encoded_wiki_path, read_wiki
+from python_core_wiki_editor import EDIT_LIMIT, WIKI_EDITOR_PATH, wiki_editor
 from python_core_wiki_export import WIKI_VIEW_PATH, WikiDocument, read_wiki_view
 from python_core_wiki_history import WIKI_HISTORY_PATH, read_wiki_history
 
@@ -235,6 +236,9 @@ class PythonCore:
         time_issue = TIME_ISSUE_PATH.fullmatch(path) if self.time_entry_write_mode != "off" else None
         document_upload = DOCUMENT_ATTACHMENT_PATH.fullmatch(path) if self.document_attachment_mode != "off" else None
         comment = NEWS_COMMENT_PATH.fullmatch(path) if self.news_comment_mode != "off" else None
+        editor = None
+        if self.wiki_mode != "off" and self.wiki_write_mode != "off":
+            editor = WIKI_EDITOR_PATH.fullmatch(path)
         wiki_action = None
         if self.wiki_action_mode != "off" and method not in ("GET", "HEAD"):
             wiki_action = WIKI_ACTION_PATH.fullmatch(path)
@@ -250,13 +254,13 @@ class PythonCore:
                 break
         dynamic = (project or action or resource or queries or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or fields or watcher or binary or download
-                   or document_upload or comment or wiki_action)
+                   or document_upload or comment or wiki_action or editor)
         expected = encoded_download_path(download) if download else path.encode()
         raw = scope.get("raw_path", expected)
         wiki_view = linked and reader in (read_wiki_history, read_wiki_view)
         if wiki_view and self.wiki_mode == "off":
             return await respond(404)
-        wiki_route = wiki_action or (linked if reader is read_wiki or wiki_view else None)
+        wiki_route = editor or wiki_action or (linked if reader is read_wiki or wiki_view else None)
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
                 or raw != expected and not (wiki_route and raw == encoded_wiki_path(wiki_route))):
             return await respond(404)
@@ -298,7 +302,9 @@ class PythonCore:
             write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
-        if wiki_action:
+        if editor:
+            allowed = ("POST", "PUT", "PATCH") if editor["preview"] else ("GET", "HEAD", "POST")
+        elif wiki_action:
             if linked:
                 # Formatted revision URLs also support the existing read methods.
                 allowed += ("DELETE",)
@@ -339,10 +345,11 @@ class PythonCore:
         lengths = [v for k, v in headers if k == b"content-length"]
         optional_body = action or wiki_action or method == "DELETE"
         if (not optional_body and method in ("POST", "PUT", "PATCH")) or resource_write and lengths:
-            if len(lengths) != 1 or not 1 <= len(lengths[0]) <= (9 if binary else 4) or not lengths[0].isdigit():
+            digits = 9 if binary else 6 if editor else 4
+            if len(lengths) != 1 or not 1 <= len(lengths[0]) <= digits or not lengths[0].isdigit():
                 return await respond(400)
             length = int(lengths[0])
-            if not binary and (length > WRITE_LIMIT or not length and not optional_body):
+            if not binary and (length > (EDIT_LIMIT if editor else WRITE_LIMIT) or not length and not optional_body):
                 return await respond(400)
         if (scope.get("query_string") and (not dynamic or fields or watcher or download)) or any(
             key == b"transfer-encoding" or key == b"content-length" and value != str(length).encode()
@@ -383,7 +390,7 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
-            if (watcher or resource_write or download or wiki_view) and not credentials:
+            if (watcher or resource_write or download or wiki_view or editor) and not credentials:
                 return await respond(401)
             allow_other = False
             if credentials:
@@ -391,7 +398,11 @@ class PythonCore:
                     return await respond(403)
                 header = credentials[0][0]
                 mode = "off"
-                if download:
+                if editor:
+                    if not _accepts(self.wiki_write_mode, header):
+                        return await respond(403)
+                    mode = self.wiki_mode
+                elif download:
                     mode = self.download_mode
                 elif watcher:
                     mode = self.watcher_mode
@@ -447,6 +458,18 @@ class PythonCore:
                     nometa = any(k == b"x-redmine-nometa" for k, _ in headers)
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
+                    if editor:
+                        storage = self.files if _accepts(self.attachment_write_mode, header) else None
+                        result = await asyncio.to_thread(
+                            wiki_editor, self.database, editor, method, credential, raw_query, headers, bytes(payload),
+                            language, host=self.host, files=storage, thumbnails=self.thumbnails,
+                            downloads=_accepts(self.download_mode, header),
+                        )
+                        if isinstance(result, WikiDocument):
+                            return await respond(result.status, result.content, result.headers())
+                        if isinstance(result, WikiRedirect):
+                            return await respond(302, extra=((b"location", result.location),))
+                        return await respond(result.status, result.body, result.response_headers("json"))
                     if download:
                         return await asyncio.to_thread(
                             prepare_download, self.database, self.files, download, method, credential, headers,
@@ -510,13 +533,7 @@ class PythonCore:
                                 writer, self.database, route, method, credential, raw_query,
                                 headers, bytes(payload), language,
                             )
-                        extra = ()
-                        if result.body:
-                            media = b"application/" + route["format"].encode() + b"; charset=utf-8"
-                            extra = ((b"content-type", media), (b"x-content-type-options", b"nosniff"))
-                        if result.location:
-                            extra += ((b"location", result.location),)
-                        return await respond(result.status, result.body, extra)
+                        return await respond(result.status, result.body, result.response_headers(route["format"] if result.body else None))
                     if project:
                         query = ProjectQuery.parse(project, raw_query, nometa)
                         extension = query.format_name
@@ -566,6 +583,8 @@ class PythonCore:
                             return await respond(400)
                         origin = f"{scheme}://{self.host.decode('ascii')}"
                         if credential:
+                            if reader is read_wiki_view:
+                                reader = partial(reader, editor_enabled=_accepts(self.wiki_write_mode, header))
                             reader = partial(reader, credential=credential)
                         body = await asyncio.to_thread(
                             reader, self.database, linked, raw_query, nometa, origin, self.thumbnails, language,

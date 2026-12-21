@@ -28,6 +28,7 @@ from python_core_wiki import (
     MAX_TEXT, WIKI_ROOT, WIKI_TITLE, WIKI_VERSION, WikiRedirect, _content, _one, _page, _redirect,
 )
 from python_core_wiki_render import MAX_OUTPUT, index_html
+from python_core_wiki_sections import section_levels
 from python_news_detail_xml_route import _text as bounded_text
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
@@ -37,6 +38,7 @@ WIKI_VIEW_PATH = re.compile(
     + WIKI_TITLE + r"(?:/" + WIKI_VERSION + r")?))?(?:\.(?P<format>html|pdf|zip|txt))?"
 )
 MEDIA = {
+    "json": b"application/json; charset=utf-8",
     "html": b"text/html; charset=utf-8", "txt": b"text/plain; charset=utf-8",
     "zip": b"application/zip", "pdf": b"application/pdf",
 }
@@ -47,13 +49,15 @@ class WikiDocument:
     content: bytes
     format: str
     filename: str | None
+    policy: bytes = CSP
+    status: int = 200
 
     def headers(self):
         media = MEDIA[self.format]
         headers = [
             (b"content-type", media), (b"cache-control", b"private, no-store"),
             (b"x-content-type-options", b"nosniff"), (b"x-frame-options", b"SAMEORIGIN"),
-            (b"content-security-policy", CSP),
+            (b"content-security-policy", self.policy),
         ]
         if self.filename:
             headers.append((b"content-disposition", _disposition(self.filename, media.decode(), attachment=True)))
@@ -121,8 +125,28 @@ def _render(payload):
     return result.stdout
 
 
+def wiki_base(project):
+    key = _text(project["identifier"]) or str(_id(project["id"]))
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", key):
+        raise ValueError("Invalid Wiki project identifier")
+    return "/projects/" + (str(project["id"]) if key.isdigit() else key) + "/wiki/"
+
+
+def wiki_format(db):
+    setting = _one(db.execute("SELECT value FROM settings WHERE name='text_formatting' LIMIT 2").fetchall())
+    return setting[0] if setting else "common_mark"
+
+
+def editable(db, caller, grants, page, title):
+    if caller.admin:
+        return True
+    protected = (db.execute("SELECT protected FROM wiki_pages WHERE id=?", (page["id"],)).fetchone()[0]
+                 if page else title.lower() == "sidebar")
+    return "edit_wiki_pages" in grants and (not protected or "protect_wiki_pages" in grants)
+
+
 def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool, origin: str,
-                   thumbnails: str, language: bytes, credential=None) -> WikiDocument | WikiRedirect:
+                   thumbnails: str, language: bytes, credential=None, *, editor_enabled=False) -> WikiDocument | WikiRedirect:
     index, fmt = route["index"], route["format"] or "html"
     listing = index in ("index", "date_index")
     if (listing and fmt != "html") or (index == "export" and fmt == "txt") or (not index and fmt == "zip"):
@@ -145,9 +169,8 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         if (download and not export) or (version and not edits):
             raise ProjectUnavailable
         key = _text(project["identifier"]) or str(_id(project["id"]))
-        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", key):
-            raise ValueError("Invalid Wiki project identifier")
-        base = "/projects/" + (str(project["id"]) if key.isdigit() else key) + "/wiki/"
+        base = wiki_base(project)
+        create = editor_enabled and project["status"] == 1 and (caller.admin or "edit_wiki_pages" in grants)
         name = _text(project["name"], required=True)
         if index:
             pages = wiki_page_rows(db, wiki_id, _identity(project))
@@ -173,23 +196,27 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             pages = {pid: dict(title=title, version=_id(row["version"]), text=body)}
             if download:
                 filename = title + "." + fmt
+            elif create and editable(db, caller, grants, page, title):
+                pages[pid]["edit"] = True
         if fmt == "zip":
             zone = _user_zone(db, caller.user["id"])
         elif fmt == "pdf":
             add_attachments(db, "WikiPage", pages, origin, thumbnails, author_resolver(db, language, caller))
         if not listing and fmt in ("html", "pdf"):
-            setting = _one(db.execute("SELECT value FROM settings WHERE name='text_formatting' LIMIT 2").fetchall())
-            formatting = setting[0] if setting else "common_mark"
+            formatting = wiki_format(db)
 
     # Release the snapshot and token-use transaction before compression or layout.
     items = list(pages.values())
     if listing:
-        content = index_html(items, name, base, index, export)
+        content = index_html(items, name, base, index, export, create)
     elif fmt == "zip":
         content = _zip(items, zone)
     elif fmt == "txt":
         content = items[0]["text"].encode("utf-8")
     else:
+        if not download and not version and items[0].get("edit"):
+            items[0]["sections"] = section_levels(items[0]["text"], formatting)
         content = _render(dict(pages=items, project=name, base=base, formatting=formatting, pdf=fmt == "pdf",
+                               create=create and not download,
                                multiple=bool(index), inline=not download, export=export, edits=edits, version=version))
     return WikiDocument(content, fmt, filename)
