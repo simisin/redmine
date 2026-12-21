@@ -439,10 +439,9 @@ class WriteOperation(Enum):
     })
     DELIVER_WEBHOOK = frozenset((sqlite3.SQLITE_UPDATE, "python_webhook_deliveries", column)
                                 for column in ("state", "finished_at"))
-    SAVE_WIKI = frozenset(_BIND_UPLOADS | _REMOVE_FILES | _WEBHOOK | {
-        (sqlite3.SQLITE_INSERT, table, None) for table in
-        ("wiki_pages", "wiki_contents", "wiki_content_versions", "wiki_redirects", "python_wiki_notifications")
-    } | _WIKI_CONTENT_UPDATES | {
+    ADD_WIKI_ATTACHMENTS = frozenset(_BIND_UPLOADS)
+    RENAME_WIKI = frozenset(_REMOVE_FILES | _WEBHOOK | {
+        (sqlite3.SQLITE_INSERT, "wiki_redirects", None),
         (sqlite3.SQLITE_UPDATE, "wiki_pages", "parent_id"),
         (sqlite3.SQLITE_UPDATE, "wiki_pages", "title"),
         (sqlite3.SQLITE_UPDATE, "wiki_pages", "wiki_id"),
@@ -451,6 +450,10 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "wiki_redirects", "redirects_to"),
         (sqlite3.SQLITE_DELETE, "wiki_redirects", None),
     })
+    SAVE_WIKI = RENAME_WIKI | ADD_WIKI_ATTACHMENTS | _WIKI_CONTENT_UPDATES | {
+        (sqlite3.SQLITE_INSERT, table, None) for table in
+        ("wiki_pages", "wiki_contents", "wiki_content_versions", "python_wiki_notifications")
+    }
     DELETE_WIKI = frozenset(_REMOVE_FILES | _WEBHOOK | {
         (sqlite3.SQLITE_DELETE, table, None) for table in
         ("wiki_pages", "wiki_contents", "wiki_content_versions", "wiki_redirects", "watchers")

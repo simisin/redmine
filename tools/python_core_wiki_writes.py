@@ -26,11 +26,19 @@ from python_core_wiki import (
 )
 from python_core_wiki_mail import enqueue
 from python_core_wiki_sections import update_section
-from python_core_write_fields import decode_wiki
+from python_core_write_fields import decode_files, decode_record, decode_wiki
 from python_core_writes import FieldError, WriteResponse, decode_body, identifier, unique_fields, validation_errors
 
-FIELDS = {"text", "comments", "version", "title", "parent_id", "parent_title", "wiki_id",
-          "is_start_page", "redirect_existing_links", "uploads", "deleted_attachment_ids"}
+PAGE_FIELDS = {"title", "parent_id", "parent_title", "wiki_id", "is_start_page",
+               "redirect_existing_links", "deleted_attachment_ids"}
+FIELDS = PAGE_FIELDS | {"text", "comments", "version", "uploads"}
+
+ACTIONS = {
+    "protect": (WriteOperation.PROTECT_WIKI, "protect_wiki_pages"),
+    "destroy_version": (WriteOperation.DELETE_WIKI_REVISION, "delete_wiki_pages"),
+    "rename": (WriteOperation.RENAME_WIKI, "rename_wiki_pages", "manage_wiki"),
+    "add_attachment": (WriteOperation.ADD_WIKI_ATTACHMENTS, "edit_wiki_pages"),
+}
 
 
 @dataclass(frozen=True)
@@ -48,10 +56,10 @@ class WikiAccess:
         return self.project["id"]
 
 
-def _access(db, caller, key, permission):
-    project, roles = _authorize(db, caller, key, "wiki", permission)
-    if permission in ("delete_wiki_pages", "rename_wiki_pages", "protect_wiki_pages") and not permitted(
-            db, caller, project["id"], permission):
+def _access(db, caller, key, permission, *alternatives):
+    project, roles = _authorize(db, caller, key, "wiki", permission, *alternatives)
+    if permission != "edit_wiki_pages" and not any(
+            permitted(db, caller, project["id"], name) for name in (permission, *alternatives)):
         raise ProjectUnavailable
     return WikiAccess(project, project_wiki(db, project), permissions_for(roles))
 
@@ -296,39 +304,78 @@ def _delete_revision(db, storage, source, page, number, hooks, protect):
             raise ValueError("Wiki content changed during reversion")
 
 
+def _attach_to_page(db, storage, caller, page, headers, body, settings):
+    _, raw = decode_files(headers, body, {}, attachments_only=True, wiki_form=True)
+    if isinstance(raw, dict):
+        if not all(re.fullmatch(r"p?[0-9]{1,19}", key) for key in raw):
+            raise InvalidProjectQuery
+        # Rails sorts prefilled slots and zero before positive numeric controls.
+        def order(key):
+            return (0, key) if key.startswith("p") or not int(key) else (1, int(key))
+
+        raw = [raw[key] for key in sorted(raw, key=order)]
+    if isinstance(raw, list):
+        raw = [item for item in raw if item != {"token": ""}]
+    uid = caller.user["id"]
+    # Attachment.attach_files keeps valid staged files when another token is stale.
+    uploads = _uploads(db, uid, raw, settings, [])
+    if uploads:
+        storage.inventory(db, uploads)
+        _bind(db, uid, "WikiPage", page["id"], uploads)
+
+
 def change_wiki_action(path, route, method, credential, query, headers, body, language, *, host, files):
-    """Adapt the protect and destroy_version browser actions to standalone credentials."""
-    delete = method == "DELETE"
-    if delete:
-        if query or body:
+    """Apply Wiki browser actions using standalone credentials."""
+    action = route["action"] or "destroy_version"
+    if action == "protect":
+        flag = _protection_flag(query, headers, body)
+    elif query:
+        raise InvalidProjectQuery
+    elif action == "destroy_version":
+        if body:
             raise InvalidProjectQuery
         number = identifier(route["version"])
-    else:
-        flag = _protection_flag(query, headers, body)
-    operation = WriteOperation.DELETE_WIKI_REVISION if delete else WriteOperation.PROTECT_WIKI
-    permission = "delete_wiki_pages" if delete else "protect_wiki_pages"
+    operation, *permissions = ACTIONS[action]
     origin = "https://" + host.decode("ascii")
     with (FileChanges(path, files) as storage,
           authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
-        source = _access(db, caller, route["key"], permission)
+        source = _access(db, caller, route["key"], *permissions)
         title = _titleize(route["title"] if route["title"].strip() else source.wiki["start_page"])
         page = _page(db, source.wid, title)
         if not page:
-            redirect = _redirect(db, source.wid, title, origin, route["version"] or "protect", caller)
+            redirect = _redirect(db, source.wid, title, origin, route["version"] or action, caller)
             if redirect:
                 return WriteResponse(302, location=redirect.location)
             raise ProjectNotFound
-        location = wiki_location(origin, source.pid, source.project["identifier"], page, "history" if delete else None)
-        hooks = _content_settings(db).get("webhooks_enabled") == "1"
-        if delete:
-            protect = permitted(db, caller, source.pid, "protect_wiki_pages")
-            if not protect and db.execute("SELECT protected FROM wiki_pages WHERE id=?", (page["id"],)).fetchone()[0]:
-                raise ProjectUnavailable
+
+        protected = db.execute("SELECT protected FROM wiki_pages WHERE id=?", (page["id"],)).fetchone()[0]
+        protect = permitted(db, caller, source.pid, "protect_wiki_pages")
+        if protected and not protect:
+            raise ProjectUnavailable
+        settings = _content_settings(db)
+        hooks = settings.get("webhooks_enabled") == "1"
+        target, suffix = source, None
+        if action == "destroy_version":
             _delete_revision(db, storage, source, page, number, hooks, protect)
-        else:
+            suffix = "history"
+        elif action == "protect":
             db.execute("UPDATE wiki_pages SET protected=? WHERE id=?", (flag, page["id"]))
             if hooks:
                 enqueue_wiki(db, source.project, page, "wiki_page.updated")
+        elif action == "add_attachment":
+            _attach_to_page(db, storage, caller, page, headers, body, settings)
+        elif action == "rename":
+            attrs = decode_record("wiki_page", headers, body)
+            if not attrs or attrs.keys() - PAGE_FIELDS:
+                raise InvalidProjectQuery
+            target, title, parent = _placement(db, caller, source, page, title, attrs)
+            if not _valid_placement(db, target.wid, page["id"], title, parent):
+                return WriteResponse(422)
+            stamp = datetime.now(UTC).replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
+            page, moved = _persist_page(db, storage, caller, source, target, page, title, parent, protected, stamp, attrs)
+            if hooks:
+                _page_events(db, target, page, moved, "wiki_page.updated")
+        location = wiki_location(origin, target.pid, target.project["identifier"], page, suffix)
         return WriteResponse(302, location=location)
 
 
@@ -392,6 +439,40 @@ def _remove_selected(db, storage, page_id, ids):
     ).fetchone()])
 
 
+def _valid_placement(db, wid, page_id, title, parent):
+    if parent is False or not re.fullmatch(r"[^./\\\x00-\x1f\x7f]{1,255}", title):
+        return False
+    duplicate = _page(db, wid, title)
+    return duplicate is None or duplicate["id"] == page_id
+
+
+def _persist_page(db, storage, caller, source, target, page, title, parent, protected, stamp, attrs):
+    start = page and target.wiki["start_page"] == page["title"]
+    if "is_start_page" in attrs and permitted(db, caller, target.pid, "manage_wiki"):
+        start = attrs["is_start_page"] in ("1", True)
+    keep = attrs.get("redirect_existing_links") != "0"
+    # Inspect the original tree before a move can sever a cyclic parent link.
+    moving = page is not None and target.wid != source.wid
+    children = _children(db, page, source.wid, True) if moving else []
+    page_id = _save_page(db, source.wid, target.wiki, page, title, parent, protected, stamp, keep, start)
+    moved = _move_children(db, source.wid, target.wid, page, children, keep, stamp) if children else []
+    if "deleted_attachment_ids" in attrs:
+        allowed = caller.admin or all(
+            name in target.grants and caller.permits_scope(name)
+            for name in ("view_wiki_pages", "delete_wiki_pages_attachments")
+        )
+        if allowed and (not protected or permitted(db, caller, target.pid, "protect_wiki_pages")):
+            _remove_selected(db, storage, page_id, attrs["deleted_attachment_ids"])
+    return _snapshot(db, target.wid, {"id": page_id, "title": title}), moved
+
+
+def _page_events(db, target, saved, moved, event, submitted=None):
+    limit = DeliveryLimit()
+    enqueue_wiki(db, target.project, saved, event, submitted=submitted, limit=limit)
+    for child in moved:
+        enqueue_wiki(db, target.project, _snapshot(db, target.wid, child), "wiki_page.updated", limit=limit)
+
+
 def change_wiki(path, route, method, credential, query, headers, body, language, *, host, files, thumbnails):
     delete = method == "DELETE"
     options = {"todo", "reassign_to_id"} if delete else {"include", "section", "section_hash"}
@@ -430,9 +511,7 @@ def change_wiki(path, route, method, credential, query, headers, body, language,
         if attrs.keys() - FIELDS or "section_hash" in params and "section" not in params:
             raise InvalidProjectQuery
         target, title, parent = _placement(db, caller, source, page, title, attrs)
-        project, wiki, grants = target.project, target.wiki, target.grants
-        pid, wid = target.pid, target.wid
-        moving = page is not None and wid != source.wid
+        project, wid = target.project, target.wid
         current = _one(db.execute("SELECT id,text,version FROM wiki_contents WHERE page_id=? LIMIT 2", (page_id,)).fetchall())
         text, comments = _text_field(attrs.get("text")), _text_field(attrs.get("comments"))
         if "section" in params:
@@ -454,9 +533,7 @@ def change_wiki(path, route, method, credential, query, headers, body, language,
         if comments and len(comments) > 1024:
             errors.append(FieldError("comments", "too_long", 1024))
         uploads = _uploads(db, uid, attrs.get("uploads", []), settings, errors)
-        duplicate = _page(db, wid, title)
-        if (errors or parent is False or not re.fullmatch(r"[^./\\\x00-\x1f\x7f]{1,255}", title)
-                or duplicate and duplicate["id"] != page_id):
+        if errors or not _valid_placement(db, wid, page_id, title, parent):
             return validation_errors(db, uid, language, errors, route["format"])
         changed = not current or current["text"] != text
         version = current["version"] if current else 1
@@ -466,31 +543,18 @@ def change_wiki(path, route, method, credential, query, headers, body, language,
         stamp = now.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
         if uploads:
             storage.inventory(db, uploads)
-        start = page and wiki["start_page"] == page["title"]
-        if "is_start_page" in attrs and permitted(db, caller, pid, "manage_wiki"):
-            start = attrs["is_start_page"] in ("1", True)
-        keep = attrs.get("redirect_existing_links") != "0"
-        # Inspect the original tree before a move can sever a cyclic parent link.
-        children = _children(db, page, source.wid, True) if moving else []
-        page_id = _save_page(db, source.wid, wiki, page, title, parent, protected, stamp, keep, start)
-        moved = _move_children(db, source.wid, wid, page, children, keep, stamp) if children else []
-        if "deleted_attachment_ids" in attrs and (caller.admin or
-                "delete_wiki_pages_attachments" in grants and caller.permits_scope("delete_wiki_pages_attachments")):
-            _remove_selected(db, storage, page_id, attrs["deleted_attachment_ids"])
+        saved, moved = _persist_page(db, storage, caller, source, target, page, title, parent, protected, stamp, attrs)
+        page_id = saved["id"]
         if changed:
             _revision(db, page_id, uid, current, text, comments, supplied + int(bool(current)), stamp)
         _bind(db, uid, "WikiPage", page_id, uploads)
-        saved = _page(db, wid, title)
         event = "wiki_content_updated" if current else "wiki_content_added"
         if changed and event in _list_values(settings.get("notified_events")):
             enqueue(db, project, caller, wid, saved, event, current["text"] if current else None)
         if hooks:
             submitted = None if changed else (uid, comments, supplied)
-            limit = DeliveryLimit()
             event = "wiki_page.updated" if page else "wiki_page.created"
-            enqueue_wiki(db, project, saved, event, submitted=submitted, limit=limit)
-            for child in moved:
-                enqueue_wiki(db, project, _snapshot(db, wid, child), "wiki_page.updated", limit=limit)
+            _page_events(db, target, saved, moved, event, submitted)
         if page:
             return WriteResponse(204)
         resolve = author_resolver(db, language, caller)

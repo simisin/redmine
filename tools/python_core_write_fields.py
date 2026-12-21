@@ -224,19 +224,22 @@ def decode_record(name: str, headers: list, body: bytes) -> dict:
                        xml_fields=lambda root: _xml(root, name), form_fields=lambda pairs: _form(pairs, name))
 
 
-def decode_files(headers: list, body: bytes, params: dict, *, attachments_only=False):
+def decode_files(headers: list, body: bytes, params: dict, *, attachments_only=False, wiki_form=False):
     """Accept a single file or the indexed attachments used by the Files form."""
     def form(pairs):
         fields, attachments = [], defaultdict(list)
+        slot = r"p?[0-9]{1,19}" if wiki_form else r"[0-9]+"
         for key, value in pairs:
-            item = re.fullmatch(r"attachments\[([0-9]+)\]\[([a-z_]+)\]", key)
+            if wiki_form and key == "attachments[dummy][file]" and not value:
+                continue
+            item = re.fullmatch(rf"attachments\[({slot})\]\[([a-z_]+)\]", key)
             if item:
                 attachments[item[1]].append((item[2], value))
             else:
                 fields.append((key, value))
         data = unique_fields(fields)
         version = {"version_id": data.pop("version_id")} if "version_id" in data else {}
-        if attachments:
+        if attachments or wiki_form:
             if data:
                 raise InvalidProjectQuery
             return dict(version, attachments={key: unique_fields(parts) for key, parts in attachments.items()})
