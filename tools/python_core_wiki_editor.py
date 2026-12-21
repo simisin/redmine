@@ -131,7 +131,7 @@ def _preview(db, caller, access, page, title, body, headers, files, downloads):
         raise InvalidProjectQuery
     excluded = {identifier(value) for value in removed}
     images = preview_images(db, page, staged, excluded) if downloads else {}
-    links = resolve_links(db, caller, access.project, access.wiki, [text])
+    links = resolve_links(db, caller, access.project, access.wiki, [(title if page else None, text)])
     return dict(preview=True, title=title, text=text, formatting=wiki_format(db), images=images,
                 links=links, parent=title if page else None)
 

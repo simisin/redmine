@@ -7,6 +7,7 @@ import base64
 import io
 import json
 import re
+import secrets
 import sys
 import unicodedata
 from collections import Counter, defaultdict
@@ -19,7 +20,7 @@ if __name__ == "__main__":
     # Isolated mode excludes the script directory. Import only from this installed tool directory.
     sys.path.append(str(Path(__file__).resolve().parent))
 
-from python_core_wiki_names import SEGMENT_SAFE, WIKI_LINK, link_name, title_key
+from python_core_wiki_names import CHILD_PAGES, SEGMENT_SAFE, WIKI_LINK, child_options, link_name, title_key
 
 MAX_OUTPUT = 8 * 1024 * 1024
 STYLE = """
@@ -43,6 +44,7 @@ article{display:flow-root;margin:2rem 0;border-top:1px solid #cedbe7}
 .toc.left,.toc.right{box-sizing:border-box;width:35%;max-width:22rem}
 .toc.left{float:left;margin:0 1.5rem 1rem 0}.toc.right{float:right;margin:0 0 1rem 1.5rem}}
 @media print{.wiki-anchor{display:none}}
+.flash.error{padding:.8rem 1rem;background:#fff2ec;border-left:3px solid #a54122;color:#842e17}
 .attachments{margin-top:2rem;padding:1rem;background:#f3f7fb;border-radius:.6rem}
 .attachments h2{margin:0;font-size:1.1rem}.attachments ul{padding:0;list-style:none;margin:0}
 .attachments li{display:flex;flex-wrap:wrap;gap:.25rem 1rem;padding:.65rem 0;border-bottom:1px solid #dbe4ec}
@@ -89,7 +91,7 @@ def _nav(base, export, page=None, edits=False, version=None, create=False, edit=
     return '<nav aria-label="Wiki">' + "".join(f'<a href="{escape(url)}">{label}</a>' for url, label in links) + "</nav>"
 
 
-def _hierarchy(pages, base):
+def _hierarchy(pages, base, *, root=None, suffix=""):
     children = defaultdict(list)
     for page in pages:
         children[page.get("parent", {}).get("title")].append(page)
@@ -106,11 +108,11 @@ def _hierarchy(pages, base):
                 raise ValueError("Ambiguous Wiki hierarchy")
             seen.add(title)
             order.append(page)
-            url = base + _path(title) if base else "#" + title
+            url = base + _path(title) + suffix if base is not None else "#" + title
             parts.append(f'<li><a href="{escape(url)}">{_pretty(title)}</a>{branch(title)}</li>')
         return "".join(parts) + "</ul>"
 
-    tree = branch(None)
+    tree = branch(root)
     if len(order) != len(pages):
         raise ValueError("Incomplete Wiki hierarchy")
     return tree, order
@@ -250,6 +252,72 @@ class WikiMarkup(HTMLParser):
         self.prose = []
         self.parts = []
         self.literal = 0
+        self.tokens = None
+        self.calls = []
+        self.child_bytes = 0
+        self.child_lists = {}
+
+    def feed_source(self, text, formatting, *, draft=False):
+        # Protect macro arguments from emphasis, links and typographic substitutions.
+        self.current = None if draft else self.page
+        if CHILD_PAGES.search(text):
+            prefix = "rmchild" + secrets.token_hex(12)
+            self.tokens = re.compile(r"(<p>)?" + prefix + r"([0-9]+)z(?(1)</p>)")
+
+            def reserve(match):
+                self.calls.append(match)
+                return f"{prefix}{len(self.calls) - 1}z"
+
+            text = CHILD_PAGES.sub(reserve, text)
+        self.feed(_format(text, formatting))
+
+    def _literal(self, text):
+        if self.tokens and text:
+            return self.tokens.sub(lambda match: self.calls[int(match[2])][0], text)
+        return text
+
+    def _children(self, match):
+        call = self.calls[int(match[2])]
+        if call[1]:
+            literal = escape(call[0][1:])
+            return f"<p>{literal}</p>" if match[1] else literal
+
+        def error(message):
+            return ('<div class="flash error">Error executing the <strong>child_pages</strong> macro '
+                    f'({message})</div>')
+
+        if call[3]:
+            return error("This macro does not accept a block of text")
+        target, parent, depth = child_options(call, self.current)
+        if target is None:
+            return error("With no argument, this macro can be called from wiki pages only")
+        project, title = target
+        item = self.links.get(project, {}).get(title)
+        if not item or "children" not in item:
+            return error("Page not found")
+        tree = item["children"]
+        if "incomplete" in tree and (not depth or depth >= tree["incomplete"]):
+            raise ValueError("Incomplete Wiki child hierarchy")
+        key = target, parent, min(depth or len(tree["pages"]), len(tree["pages"]))
+        if key not in self.child_lists:
+            markup = self._child_list(tree, item["local"], parent, depth)
+            self.child_lists[key] = markup, len(markup.encode())
+        markup, size = self.child_lists[key]
+        self.child_bytes += size
+        if self.child_bytes > MAX_OUTPUT:
+            raise ValueError("Excessive Wiki child page output")
+        return markup
+
+    def _child_list(self, tree, local, parent, depth):
+        base = (self.origin or "") + tree["base"]
+        suffix = ""
+        if local:
+            if self.targets.multiple:
+                base = None
+            elif self.local_files:
+                base, suffix = "", ".html"
+        pages = [p for p in tree["pages"] if (parent or p["level"]) and (not depth or p["level"] <= depth)]
+        return _hierarchy(pages, base, root=None if parent else tree["root"], suffix=suffix)[0]
 
     def _image(self, attrs):
         src = attrs.get("src") or ""
@@ -286,7 +354,7 @@ class WikiMarkup(HTMLParser):
             self.prose.append(f"<{tag}>")
             return
         self._flush()
-        attributes = dict(attrs)
+        attributes = {name: self._literal(value) for name, value in attrs}
         if tag == "img":
             self.parts.append(self._image(attributes))
             return
@@ -314,7 +382,7 @@ class WikiMarkup(HTMLParser):
 
     def handle_data(self, data):
         if self.literal:
-            self.parts.append(escape(data))
+            self.parts.append(escape(self._literal(data)))
         else:
             self.prose.append(escape(data))
 
@@ -325,6 +393,8 @@ class WikiMarkup(HTMLParser):
             self.prose.clear()
 
     def _link(self, match):
+        if self.tokens and self.tokens.search(match[0]):
+            return escape(self._literal(unescape(match[0])))
         if match[1] or "<" in match[2]:
             return match[0].removeprefix("!")
         reference = unescape(match[2])
@@ -373,7 +443,10 @@ class WikiMarkup(HTMLParser):
             link = f'<a class="wiki-anchor" href="#{target}" aria-label="Link to {item}"></a>'
             return f'<h{level} id="{target}">{match[2]}{link}</h{level}>'
 
-        markup = re.sub(r"<h([1-6])>(.*?)</h\1>", heading, "".join(self.parts), flags=re.S)
+        markup = "".join(self.parts)
+        if self.tokens:
+            markup = self.tokens.sub(self._children, markup)
+        markup = re.sub(r"<h([1-6])>(.*?)</h\1>", heading, markup, flags=re.S)
         return _replace_toc(markup, headings)
 
 
@@ -393,7 +466,7 @@ def preview(title, text, formatting, images, links, parent):
     targets = HeadingTargets(PREVIEW_IDS)
     parser = WikiMarkup(title, links, targets=targets, parent=parent, images=images)
     if text.strip():
-        parser.feed(_format(text, formatting))
+        parser.feed_source(text, formatting, draft=parent is None)
     return targets.resolve(parser.result().encode()) or b'<p class="empty-preview">Nothing to preview</p>'
 
 
@@ -431,7 +504,7 @@ def _article(page, formatting, base, targets, pdf, inline, links, origin, versio
     parser = WikiMarkup(title, links, targets=targets, origin=None if inline else origin,
                         parent=title if inline and not version else None, local_files=not inline and not pdf,
                         images=page.get("images"))
-    parser.feed(_format(page["text"], formatting))
+    parser.feed_source(page["text"], formatting)
     parts = ['<article>']
     if inline and page.get("attachments"):
         targets.used.add("files-heading")
@@ -462,7 +535,7 @@ def render(pages, project, base, formatting, pdf, multiple, inline, export, edit
     title = project if multiple else pages[0]["title"].replace("_", " ")
     output = bytearray(_start(title).encode())
     if multiple:
-        tree, order = _hierarchy(pages, "")
+        tree, order = _hierarchy(pages, None)
         output.extend(f'<h1>{escape(project)}</h1>'.encode())
         if pdf:
             pages = order
