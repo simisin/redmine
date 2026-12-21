@@ -463,7 +463,7 @@ class PythonCore:
                         result = await asyncio.to_thread(
                             wiki_editor, self.database, editor, method, credential, raw_query, headers, bytes(payload),
                             language, host=self.host, files=storage, thumbnails=self.thumbnails,
-                            downloads=_accepts(self.download_mode, header),
+                            downloads=self.files is not None and _accepts(self.download_mode, header),
                         )
                         if isinstance(result, WikiDocument):
                             return await respond(result.status, result.content, result.headers())
@@ -584,7 +584,8 @@ class PythonCore:
                         origin = f"{scheme}://{self.host.decode('ascii')}"
                         if credential:
                             if reader is read_wiki_view:
-                                reader = partial(reader, editor_enabled=_accepts(self.wiki_write_mode, header))
+                                reader = partial(reader, editor_enabled=_accepts(self.wiki_write_mode, header),
+                                                 files=self.files if _accepts(self.download_mode, header) else None)
                             reader = partial(reader, credential=credential)
                         body = await asyncio.to_thread(
                             reader, self.database, linked, raw_query, nometa, origin, self.thumbnails, language,

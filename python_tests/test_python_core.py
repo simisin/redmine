@@ -2,6 +2,7 @@
 """Exercise the standalone HTTP application with no Rails process."""
 
 import asyncio
+import base64
 import email
 import email.policy
 import hashlib
@@ -5051,7 +5052,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             preview = await client.post(path, headers=oauth, json={"wiki_page": attrs})
             self.assertEqual(200, preview.status_code)
             self.assertIn("<strong>Demo</strong>", preview.text)
-            self.assertIn('src="/attachments/download/3"', preview.text)
+            self.assertIn('src="/attachments/download/3/logo.png"', preview.text)
             self.assertIn(f'src="/attachments/download/{upload["id"]}"', preview.text)
             self.assertNotIn("example.org", preview.text)
             self.assertNotIn(upload["token"], preview.text)
@@ -5072,6 +5073,115 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(2, self.db.execute("SELECT count(*) FROM wiki_content_versions WHERE page_id=2").fetchone()[0])
             self.assertIsNone(self.db.execute("SELECT 1 FROM wiki_pages WHERE title='Draft'").fetchone())
             self.assertIsNone(self.db.execute("SELECT 1 FROM python_webhook_deliveries").fetchone())
+
+    async def test_wiki_inline_images_use_current_page_files_for_historical_content(self):
+        oauth, key, files = self._wiki_credentials()
+        self.db.executescript("""
+            UPDATE attachments SET filename='Map @2x.PNG',description='A "map" & <legend>' WHERE id=3;
+            INSERT INTO attachments(id,container_type,container_id,filename,filesize,created_on) VALUES
+            (24,'WikiPage',2,'MAP @2x.png',10,'2024-12-31'),(25,'WikiPage',2,'map @2x.png',10,'2025-01-01'),
+            (26,'WikiPage',3,'map @2x.png',10,'2025-01-02'),(27,'WikiPage',2,'notes.txt',3,'2025-01-01');
+            UPDATE wiki_contents SET text='![Explicit](Map+@2x.PNG "Caption") ![Missing](other.png)' WHERE page_id=2;
+            UPDATE wiki_content_versions SET data='![](MAP%20@2x.png)' WHERE page_id=2 AND version=2;
+        """)
+        path = "/projects/1/wiki/abc"
+        async with self._account_client(wiki_mode="oauth+api-key", download_mode="oauth") as client:
+            unbound = await client.get(path, headers=oauth)
+            self.assertNotIn("/attachments/download/", unbound.text)
+            self.assertNotIn("allow-downloads", unbound.headers["content-security-policy"])
+        async with self._account_client(wiki_mode="oauth+api-key", download_mode="oauth", files=files) as client:
+            disabled = await client.get(path, headers=key)
+            self.assertNotIn("allow-downloads", disabled.headers["content-security-policy"])
+            self.assertNotIn("/attachments/download/", disabled.text)
+            self.assertNotIn("<img", disabled.text)
+            self.assertIn("Explicit Missing", disabled.text)
+            view = await client.get(path, headers=oauth)
+            self.assertEqual(200, view.status_code)
+            self.assertIn('src="/attachments/download/25/map%20@2x.png" alt="Explicit"', view.text)
+            self.assertIn('title="Caption"', view.text)
+            self.assertIn('srcset="/attachments/download/25/map%20@2x.png 2x"', view.text)
+            self.assertIn('loading="lazy"', view.text)
+            self.assertIn("Attachments (4)", view.text)
+            self.assertIn('download href="/attachments/download/27/notes.txt"', view.text)
+            self.assertNotIn("download/26", view.text)
+            self.assertIn("sandbox allow-downloads; img-src 'self'", view.headers["content-security-policy"])
+            self.assertNotIn("script-src", view.headers["content-security-policy"])
+            self.db.executescript("DELETE FROM attachments WHERE id=25;")
+            for suffix in ("/2", "?version=2"):
+                old = await client.get(path + suffix, headers=oauth)
+                self.assertIn('src="/attachments/download/3/Map%20@2x.PNG"', old.text)
+                for field in ("alt", "title"):
+                    self.assertIn(f'{field}="A map &amp; &lt;legend&gt;"', old.text)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_wiki_pages';")
+            self.assertEqual(403, (await client.get(path + "/2", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_project';")
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get("/attachments/download/3/Map%20@2x.PNG", headers=oauth)).status_code)
+
+    async def test_wiki_inline_preview_honors_removals_and_staged_names(self):
+        _, key, files = self._wiki_credentials()
+        self.db.executescript("""
+            UPDATE attachments SET filename='図.bmp',description='First' WHERE id=3;
+            INSERT INTO settings VALUES('text_formatting','textile');
+        """)
+        path = "/projects/1/wiki/abc/preview"
+        async with self._editor_client(files=files, download_mode="oauth+api-key",
+                                       attachment_write_mode="oauth+api-key") as client:
+            text = "!図.BMP! !data:image/png;base64,ABC! !http://example.org/image.jpg! !../image.jpg!"
+            initial = await client.post(path, headers=key, json={"text": text})
+            self.assertIn('src="/attachments/download/3/%E5%9B%B3.bmp" alt="First"', initial.text)
+            self.assertEqual(1, initial.text.count("<img"))
+            upload = await self._binary(client, key, b"placeholder", "tmp.png")
+            attrs = {"text": text, "uploads": [{"token": upload["token"], "filename": "図.bmp", "description": "New"}]}
+            preview = await client.post(path, headers=key, json={"wiki_page": attrs})
+            self.assertIn(f'src="/attachments/download/{upload["id"]}" alt="New"', preview.text)
+            self.assertNotIn(upload["token"], preview.text)
+            attrs.pop("uploads")
+            attrs["deleted_attachment_ids"] = ["3"]
+            self.assertNotIn("<img", (await client.post(path, headers=key, json={"wiki_page": attrs})).text)
+            self.assertEqual(2, self.db.execute("SELECT container_id FROM attachments WHERE id=3").fetchone()[0])
+            self.assertIsNone(self.db.execute("SELECT container_id FROM attachments WHERE id=?", (upload["id"],)).fetchone()[0])
+
+    async def test_wiki_inline_export_embeds_only_verified_local_raster_data(self):
+        oauth, key = self._wiki_export_credentials()
+        files = self.path.parent / "files"
+        root = "/projects/1/wiki/"
+        png = (Path(__file__).resolve().parents[1] / "test/fixtures/files/2010/11/101123161450_testfile_1.png").read_bytes()
+        source = "![Diagram](chart.png) ![External](https://example.org/image.png) ![Unknown](odd.png)"
+        async with self._editor_client(files=files, download_mode="oauth+api-key",
+                                       attachment_write_mode="oauth+api-key") as client:
+            upload = await self._binary(client, key, png, "chart.png")
+            invalid = await self._binary(client, key, b"not a raster image", "odd.png")
+            with self.db:
+                self.db.executemany("UPDATE attachments SET container_type='WikiPage',container_id=2 WHERE id=?",
+                                    [(upload["id"],), (invalid["id"],)])
+                self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id IN (1,2)", (source,))
+                self.db.execute("UPDATE wiki_content_versions SET data=? WHERE page_id=2 AND version=2", (source,))
+            url = f'/attachments/download/{upload["id"]}/chart.png'
+            self.assertEqual(png, (await client.get(url, headers=oauth)).content)
+            for suffix in ("abc.html", "abc/2.html", "export.html"):
+                export = await client.get(root + suffix, headers=key)
+                self.assertEqual(200, export.status_code)
+                self.assertIn("img-src data:", export.headers["content-security-policy"])
+                self.assertNotIn("allow-downloads", export.headers["content-security-policy"])
+                self.assertEqual(1, export.text.count("<img"))
+                self.assertIn('src="data:image/png;base64,' + base64.b64encode(png).decode() + '"', export.text)
+                self.assertNotIn("example.org", export.text)
+                self.assertNotIn("/attachments/download", export.text)
+                self.assertIn("External Unknown", export.text)
+            pdf = await client.get(root + "abc.pdf", headers=oauth)
+            self.assertTrue(pdf.content.startswith(b"%PDF-"))
+            self.assertEqual(source, (await client.get(root + "abc.txt", headers=key)).text)
+            disk = self._disk_file(files, upload["id"])
+            disk.write_bytes(b"x" * len(png))
+            self.assertEqual(503, (await client.get(root + "abc.html", headers=key)).status_code)
+            disk.unlink()
+            missing = await client.get(root + "abc.html", headers=key)
+            self.assertNotIn("<img", missing.text)
+            self.assertIn("Diagram External Unknown", missing.text)
+            with self.db:
+                self.db.execute("UPDATE attachments SET filesize=? WHERE id=?", (4 * 1024 * 1024 + 1, upload["id"]))
+            self.assertEqual(503, (await client.get(root + "abc.html", headers=key)).status_code)
 
     def _wiki_export_credentials(self):
         oauth, key, _ = self._wiki_credentials()
