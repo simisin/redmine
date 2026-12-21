@@ -15,15 +15,19 @@ from python_core_auth import authenticated_snapshot
 from python_core_content_writes import _authorize, _bind, _content_settings, _text_field, _uploads
 from python_core_custom_fields import _list_values
 from python_core_project_tree import permitted
-from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, permissions_for, query_parameters
+from python_core_projects import (
+    InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, permissions_for, query_parameters, timestamp,
+)
 from python_core_resources import project_wiki
 from python_core_storage import FileChanges
 from python_core_webhooks import DeliveryLimit, enqueue_wiki
-from python_core_wiki import SEGMENT_SAFE, _one, _page, _redirect, _titleize, wiki_item
+from python_core_wiki import (
+    MAX_TEXT, SEGMENT_SAFE, _content, _one, _page, _redirect, _titleize, bounded_text, wiki_item, wiki_location,
+)
 from python_core_wiki_mail import enqueue
 from python_core_wiki_sections import update_section
 from python_core_write_fields import decode_wiki
-from python_core_writes import FieldError, WriteResponse, identifier, validation_errors
+from python_core_writes import FieldError, WriteResponse, decode_body, identifier, unique_fields, validation_errors
 
 FIELDS = {"text", "comments", "version", "title", "parent_id", "parent_title", "wiki_id",
           "is_start_page", "redirect_existing_links", "uploads", "deleted_attachment_ids"}
@@ -46,7 +50,8 @@ class WikiAccess:
 
 def _access(db, caller, key, permission):
     project, roles = _authorize(db, caller, key, "wiki", permission)
-    if permission in ("delete_wiki_pages", "rename_wiki_pages") and not permitted(db, caller, project["id"], permission):
+    if permission in ("delete_wiki_pages", "rename_wiki_pages", "protect_wiki_pages") and not permitted(
+            db, caller, project["id"], permission):
         raise ProjectUnavailable
     return WikiAccess(project, project_wiki(db, project), permissions_for(roles))
 
@@ -217,6 +222,114 @@ def _delete(db, storage, source, page, params, hooks, now, protect):
         db.execute("UPDATE wiki_pages SET parent_id=NULL WHERE parent_id=? AND wiki_id=?", (page_id, wid))
         db.execute("DELETE FROM wiki_pages WHERE id=? AND wiki_id=?", (page_id, wid))
     return WriteResponse(204)
+
+
+def _protection_flag(query, headers, body):
+    if body:
+        if query:
+            raise InvalidProjectQuery
+
+        def xml_flag(root):
+            if root.tag != "protected" or root.attrib or len(root):
+                raise InvalidProjectQuery
+            return {"protected": root.text}
+
+        params = decode_body(headers, body, json_fields=lambda data: data, xml_fields=xml_flag,
+                             form_fields=unique_fields)
+    else:
+        params = query_parameters(query, {"protected"})
+    if not isinstance(params, dict) or params.keys() != {"protected"}:
+        raise InvalidProjectQuery
+    value = params["protected"]
+    if type(value) is bool:
+        return value
+    if type(value) in (int, str) and value in (0, 1, "0", "1"):
+        return str(value) == "1"
+    raise InvalidProjectQuery
+
+
+def _delete_revision(db, storage, source, page, number, hooks, protect):
+    page_id = page["id"]
+    current = _one(db.execute(
+        "SELECT id,version FROM wiki_contents WHERE page_id=? LIMIT 2", (page_id,)
+    ).fetchall())
+    if not current:
+        raise ProjectNotFound
+    cid = current["id"]
+    # The original schema has no uniqueness or foreign key constraints on versions.
+    history = db.execute("""
+        SELECT count(*) AS total,count(DISTINCT version) AS versions,max(version) AS latest,
+               count(CASE WHEN page_id=? AND typeof(version)='integer' AND version>0 THEN 1 END) AS valid
+        FROM wiki_content_versions WHERE wiki_content_id=?
+    """, (page_id, cid)).fetchone()
+    if not history["total"]:
+        raise ProjectNotFound
+    if (history["valid"] != history["total"] or history["versions"] != history["total"]
+            or history["latest"] != current["version"]):
+        raise ValueError("Inconsistent Wiki revision history")
+    removed = db.execute(
+        "DELETE FROM wiki_content_versions WHERE wiki_content_id=? AND page_id=? AND version=?",
+        (cid, page_id, number),
+    )
+    if not removed.rowcount:
+        raise ProjectNotFound
+    if history["total"] == 1:
+        # Only the final deletion needs the reverse check on the unindexed page_id.
+        if db.execute("SELECT 1 FROM wiki_content_versions WHERE page_id=? LIMIT 1", (page_id,)).fetchone():
+            raise ValueError("Wiki page has orphaned revisions")
+        # WikiContentVersion#page_update_after_destroy destroys the page on its final revision.
+        _delete(db, storage, source, page, {}, hooks, datetime.now(UTC), protect)
+    elif current["version"] == number:
+        latest = db.execute(
+            "SELECT max(version) FROM wiki_content_versions WHERE wiki_content_id=?", (cid,)
+        ).fetchone()[0]
+        revision, text = _content(db, page_id, str(latest))
+        bounded_text(text, MAX_TEXT)
+        if not timestamp(revision["updated_on"]):
+            raise ValueError("Missing Wiki revision timestamp")
+        # Revert in place without invoking a normal save, creating history or sending notices.
+        changed = db.execute("""
+            UPDATE wiki_contents SET text=?,author_id=?,comments=?,version=?,updated_on=?
+            WHERE id=? AND page_id=? AND version=?
+        """, (text, revision["author_id"], revision["comments"], latest, revision["updated_on"], cid, page_id, number))
+        if changed.rowcount != 1:
+            raise ValueError("Wiki content changed during reversion")
+
+
+def change_wiki_action(path, route, method, credential, query, headers, body, language, *, host, files):
+    """Adapt the protect and destroy_version browser actions to standalone credentials."""
+    delete = method == "DELETE"
+    if delete:
+        if query or body:
+            raise InvalidProjectQuery
+        number = identifier(route["version"])
+    else:
+        flag = _protection_flag(query, headers, body)
+    operation = WriteOperation.DELETE_WIKI_REVISION if delete else WriteOperation.PROTECT_WIKI
+    permission = "delete_wiki_pages" if delete else "protect_wiki_pages"
+    origin = "https://" + host.decode("ascii")
+    with (FileChanges(path, files) as storage,
+          authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
+        source = _access(db, caller, route["key"], permission)
+        title = _titleize(route["title"] if route["title"].strip() else source.wiki["start_page"])
+        page = _page(db, source.wid, title)
+        if not page:
+            redirect = _redirect(db, source.wid, title, origin, route["version"] or "protect", caller)
+            if redirect:
+                return WriteResponse(302, location=redirect.location)
+            raise ProjectNotFound
+        location = wiki_location(origin, source.pid, source.project["identifier"], page, "history" if delete else None)
+        hooks = _content_settings(db).get("webhooks_enabled") == "1"
+        if delete:
+            protect = permitted(db, caller, source.pid, "protect_wiki_pages")
+            if not protect and db.execute("SELECT protected FROM wiki_pages WHERE id=?", (page["id"],)).fetchone()[0]:
+                raise ProjectUnavailable
+            _delete_revision(db, storage, source, page, number, hooks, protect)
+        else:
+            db.execute("UPDATE wiki_pages SET protected=? WHERE id=?", (flag, page["id"]))
+            if hooks:
+                enqueue_wiki(db, source.project, page, "wiki_page.updated")
+        return WriteResponse(302, location=location)
 
 
 def _move_children(db, source, target, root, children, keep, stamp):

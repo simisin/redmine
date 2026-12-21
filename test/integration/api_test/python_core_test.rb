@@ -2402,6 +2402,78 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     assert_equal expected, JSON.parse(output)
   end
 
+  test 'wiki writes compare page protection, revision removal and final page deletion with browser actions' do
+    https!
+    set_tmp_attachments_directory
+    password = SecureRandom.base64(24)
+    user = User.generate!(:language => 'en', :password => password, :password_confirmation => password)
+    role = Role.generate!(:permissions => [:view_wiki_pages, :delete_wiki_pages, :protect_wiki_pages, :use_webhooks])
+    project = Project.generate!(:enabled_module_names => %w[wiki])
+    User.add_to_project(user, project, role)
+    wiki = project.wiki || Wiki.create!(:project => project, :start_page => 'Wiki')
+    page = WikiPage.create!(:wiki => wiki, :title => 'History')
+    child = WikiPage.create!(:wiki => wiki, :parent => page, :title => 'Child')
+    page.add_watcher(user)
+    with_settings(:wiki_compression => 'gzip') do
+      content = WikiContent.create!(:page => page, :text => 'First', :comments => 'Original', :author => user)
+      content.update!(:text => 'Second', :comments => 'Intermediate')
+      content.update!(:text => 'Third', :comments => 'Latest')
+    end
+    data = SecureRandom.hex(32)
+    file = mock_file_with_options(:original_filename => 'history.txt', :content_type => 'text/plain',
+                                  :content => data, :size => data.bytesize)
+    attachment = Attachment.create!(:author => user, :container => page, :file => file)
+    hook = Webhook.new(:user => user, :events => %w[wiki_page.updated wiki_page.deleted],
+                       :active => true, :url => 'https://receiver.example/wiki')
+    hook.save!(:validate => false)
+    hook.projects << project
+    token = Token.create!(:user => user, :action => 'api')
+    path = "/projects/#{project.id}/wiki/History"
+    steps = [
+      [:post, "#{path}/protect", {:protected => '1'}, 302],
+      [:post, "#{path}/protect", {:protected => '1'}, 302],
+      [:delete, "#{path}/2", nil, 302],
+      [:delete, "#{path}/2", nil, 404],
+      [:delete, "#{path}/3", nil, 302],
+      [:post, "#{path}/protect", {:protected => '0'}, 302],
+      [:delete, "#{path}/1", nil, 302],
+      [:delete, "#{path}/1", nil, 404]
+    ]
+    Rails.logger.silence do
+      with_settings(:webhooks_enabled => '1', :notified_events => %w[wiki_content_updated]) do
+        log_user(user.login, password)
+        clear_enqueued_jobs
+        headers = {'X-Redmine-API-Key' => token.value}
+        writes = steps.map {|verb, _, params, _| [verb.upcase, params]}
+        results = native_responses(steps.map(&:second), :auth_headers => headers, :writes => writes,
+                                   :stored_state => WIKI_STATE, :seed => [attachment.id, data])
+        steps.zip(results).each do |(verb, target, params, status), result|
+          public_send(verb, target, :params => params)
+          assert_equal status, response.status, target
+          assert_equal status, result['status'], target
+          assert_equal response.headers['Location'], result['headers']['location'], target if status == 302
+          WIKI_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
+            assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, "#{target} #{sql}"
+          end
+          assert_equal enqueued_jobs.select {|job| job[:job] == WebhookJob}.pluck(:args), result.fetch('hooks'), target
+          assert_empty result.fetch('notification_mail')
+          assert_no_enqueued_jobs :only => Mailer::DeliveryJob
+        end
+        assert_nil child.reload.parent_id
+        assert_not WikiPage.exists?(page.id)
+        assert_not Attachment.exists?(attachment.id)
+        assert_empty results.last.fetch('disk_digests')
+      end
+    end
+  ensure
+    https!(false)
+    hook&.destroy!
+    token&.destroy!
+    project&.reload&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
   test 'wiki writes move nested pages across projects and route callbacks to the destination' do
     https!
     set_tmp_attachments_directory
@@ -5593,7 +5665,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            version_mode=mode, version_write_mode=mode, project_write_mode=mode,
                            issue_write_mode=mode, issue_update_mode=mode, issue_delete_mode=mode,
                            news_write_mode=mode, news_comment_mode=mode, document_write_mode=mode,
-                           wiki_mode=mode, wiki_write_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
+                           wiki_mode=mode, wiki_write_mode=mode, wiki_action_mode=mode,
+                           news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
                            file_write_mode=mode, document_attachment_mode=mode,
                            search_mode=mode, catalog_mode=mode, user_index_mode=mode, custom_field_mode=mode)
           output = []

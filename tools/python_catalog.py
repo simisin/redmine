@@ -382,6 +382,10 @@ _REMOVE_FILES = frozenset({
 })
 
 
+_WIKI_CONTENT_UPDATES = {(sqlite3.SQLITE_UPDATE, "wiki_contents", column) for column in
+                         ("author_id", "text", "comments", "version", "updated_on")}
+
+
 class WriteOperation(Enum):
     """Each authenticated mutation grants only its direct SQLite operations."""
 
@@ -438,10 +442,7 @@ class WriteOperation(Enum):
     SAVE_WIKI = frozenset(_BIND_UPLOADS | _REMOVE_FILES | _WEBHOOK | {
         (sqlite3.SQLITE_INSERT, table, None) for table in
         ("wiki_pages", "wiki_contents", "wiki_content_versions", "wiki_redirects", "python_wiki_notifications")
-    } | {
-        (sqlite3.SQLITE_UPDATE, "wiki_contents", column) for column in
-        ("author_id", "text", "comments", "version", "updated_on")
-    } | {
+    } | _WIKI_CONTENT_UPDATES | {
         (sqlite3.SQLITE_UPDATE, "wiki_pages", "parent_id"),
         (sqlite3.SQLITE_UPDATE, "wiki_pages", "title"),
         (sqlite3.SQLITE_UPDATE, "wiki_pages", "wiki_id"),
@@ -454,6 +455,8 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_DELETE, table, None) for table in
         ("wiki_pages", "wiki_contents", "wiki_content_versions", "wiki_redirects", "watchers")
     } | {(sqlite3.SQLITE_UPDATE, "wiki_pages", "parent_id")})
+    DELETE_WIKI_REVISION = DELETE_WIKI | _WIKI_CONTENT_UPDATES
+    PROTECT_WIKI = frozenset(_WEBHOOK | {(sqlite3.SQLITE_UPDATE, "wiki_pages", "protected")})
     DELIVER_WIKI = frozenset((sqlite3.SQLITE_UPDATE, "python_wiki_notifications", column)
                              for column in ("state", "sent_on"))
     CREATE_NEWS = frozenset(_BIND_UPLOADS | _CONTENT_NOTICE | _WEBHOOK | {
