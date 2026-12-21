@@ -114,7 +114,7 @@ def _attachments(db, page):
     return [dict(id=_id(row["id"]), filename=_text(row["filename"], required=True)) for row in rows]
 
 
-def _preview(db, caller, access, page, title, body, headers, files, downloads):
+def _preview(db, caller, access, page, title, body, headers, files, downloads, thumbnails):
     params = {}
     data = decode_wiki(headers, body, params, preview=True)
     if data.keys() - {"text", "comments", "version", "uploads", "deleted_attachment_ids"}:
@@ -131,10 +131,10 @@ def _preview(db, caller, access, page, title, body, headers, files, downloads):
     if not isinstance(removed, list) or len(removed) > MAX_ROWS:
         raise InvalidProjectQuery
     excluded = {identifier(value) for value in removed}
-    images = preview_images(db, page, staged, excluded) if downloads else {}
+    images = preview_images(db, page, staged, excluded, thumbnails) if downloads else {}
     links, includes = resolve_links(db, caller, access.project, access.wiki, [(title if page else None, text)])
     if downloads and includes:
-        prepare_images(db, {}, includes, storage=None)
+        prepare_images(db, {}, includes, storage=None, thumbnails=thumbnails)
     texts = [text, *(page["text"] for page in includes.values())]
     return dict(preview=True, title=title, text=text, formatting=wiki_format(db), images=images,
                 links=links, includes=includes, parent=title if page else None,
@@ -215,7 +215,7 @@ def wiki_editor(path, route, method, credential, query, headers, body, language,
         if not editable(db, caller, grants, page, title):
             raise ProjectUnavailable
         if route["preview"]:
-            payload = _preview(db, caller, access, page, title, body, headers, files, downloads)
+            payload = _preview(db, caller, access, page, title, body, headers, files, downloads, thumbnails)
         else:
             draft = _draft(db, caller, access, page, title, params, grants, files is not None)
     if route["preview"]:

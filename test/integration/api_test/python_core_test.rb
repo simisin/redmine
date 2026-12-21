@@ -4157,6 +4157,52 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     content.update_column(:text, previous) if content && previous
   end
 
+  test 'native wiki thumbnail links match Rails sizes, labels and attachment selection' do
+    page = WikiPage.find(4)
+    content = page.content
+    previous = content.text
+    source = <<~TEXT
+      {{thumbnail(LOGO.gif)}}
+
+      {{thumbnail(logo.gif, size=51, title=Small logo)}}
+
+      {{thumbnail(logo.gif, size=0)}}
+    TEXT
+    content.update_column(:text, source)
+    log_user('jsmith', 'jsmith')
+    with_settings(:text_formatting => 'none') do
+      get '/projects/ecookbook/wiki/Page_with_an_inline_image'
+      assert_response :success
+      files = page.attachments.order(:created_on, :id).pluck(:id, :filename, :description)
+      script = <<~PYTHON
+        import json, sys
+        sys.path.insert(0, sys.argv[1])
+        from python_core_wiki_attachments import image_index
+        from python_core_wiki_render import WikiMarkup
+        source, files = json.load(sys.stdin)
+        items = [dict(id=i, filename=n, description=d) for i,n,d in files]
+        parser = WikiMarkup("Page_with_an_inline_image", {}, images=image_index(items, "images"))
+        parser.feed_source(source, "none")
+        print(parser.result())
+      PYTHON
+      output, error, status = Open3.capture3(
+        'python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s, :stdin_data => [source, files].to_json
+      )
+      assert status.success?, error.lines.last
+      links = lambda do |body|
+        body.css('a.thumbnail').map do |link|
+          img = link.at_css('img')
+          [link['href'], link['title'], img['src'], img['alt']]
+        end
+      end
+      expected = links.call(css_select('.wiki.wiki-page').first)
+      assert_equal 3, expected.size
+      assert_equal expected, links.call(Nokogiri::HTML.fragment(output))
+    end
+  ensure
+    content.update_column(:text, previous) if content && previous
+  end
+
   test 'native wiki images match Rails on current and historical pages and transfer converted files' do
     https!
     set_fixtures_attachments_directory

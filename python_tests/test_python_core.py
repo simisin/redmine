@@ -5142,6 +5142,174 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(2, self.db.execute("SELECT container_id FROM attachments WHERE id=3").fetchone()[0])
             self.assertIsNone(self.db.execute("SELECT container_id FROM attachments WHERE id=?", (upload["id"],)).fetchone()[0])
 
+    async def test_wiki_thumbnail_options_and_latest_page_attachment_across_views(self):
+        oauth, key = self._wiki_export_credentials()
+        files = self.path.parent / "files"
+        path = "/projects/1/wiki/abc"
+        source = ('{{thumbnail("Map, one.png")}}\n\n{{THUMBNAIL("Map, one.png", size=51, title="See, <here>")}}\n\n'
+                  '{{thumbnail("Map, one.png", size=0)}}\n\n!{{thumbnail(missing.png)}}\n\n'
+                  '~~~\n{{thumbnail(missing.png)}}\n~~~\n\n{{thumbnail}}\n\n{{thumbnail(<Lost>.png)}}\n\n'
+                  '{{thumbnail(bad.png, size=-2)}}\n\n{{thumbnail(bad.png)\nblock\n}}')
+        self.db.executescript("""
+            INSERT INTO attachments(id,container_type,container_id,filename,filesize,created_on,description) VALUES
+                (24,'WikiPage',2,'map, one.png',10,'2025-01-01','Older'),
+                (25,'WikiPage',2,'MAP, one.PNG',10,'2025-01-01','A "map" & notes'),
+                (26,'WikiPage',3,'map, one.png',10,'2025-01-02','Other');
+        """)
+        with self.db:
+            self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2", (source,))
+            self.db.execute("UPDATE wiki_content_versions SET data=? WHERE version=2", (source,))
+        async with self._editor_client(files=files, thumbnails="images", download_mode="oauth") as client:
+            for suffix in ("", "/2"):
+                view = await client.get(path + suffix, headers=oauth)
+                self.assertEqual(200, view.status_code)
+                self.assertEqual(3, view.text.count('class="thumbnail" href="/attachments/25"'))
+                self.assertEqual(2, view.text.count('src="/attachments/thumbnail/25/200"'))
+                self.assertIn('src="/attachments/thumbnail/25/51" alt="MAP, one.PNG"', view.text)
+                self.assertIn('title="MAP, one.PNG (A &quot;map&quot; &amp; notes)"', view.text)
+                self.assertIn('title="See, &lt;here&gt;"', view.text)
+                self.assertNotIn("/attachments/thumbnail/26", view.text)
+                self.assertEqual(2, view.text.count("{{thumbnail(missing.png)}}"))
+                self.assertIn("Filename required", view.text)
+                self.assertIn("Invalid size parameter", view.text)
+                self.assertIn("Attachment &lt;Lost&gt;.png not found", view.text)
+                self.assertIn("This macro does not accept a block of text", view.text)
+            restricted = await client.get(path, headers=key)
+            self.assertNotIn("/attachments/", restricted.text)
+            self.assertEqual(403, (await client.get("/attachments/thumbnail/25/51", headers=key)).status_code)
+            self.assertEqual(source, (await client.get(path + ".txt", headers=oauth)).text)
+        async with self._editor_client(files=files, download_mode="oauth") as client:
+            self.assertNotIn("/attachments/thumbnail/", (await client.get(path, headers=oauth)).text)
+            self.assertEqual(404, (await client.get("/attachments/thumbnail/25/51", headers=oauth)).status_code)
+
+    async def test_wiki_thumbnail_staged_then_bound_and_offline_exports(self):
+        from PIL import Image
+
+        oauth, key = self._wiki_export_credentials()
+        files = self.path.parent / "files"
+        root = "/projects/1/wiki/"
+        png = (Path(__file__).resolve().parents[1] / "test/fixtures/files/2010/11/101123161450_testfile_1.png").read_bytes()
+        async with self._editor_client(files=files, thumbnails="images", download_mode="oauth+api-key",
+                                       attachment_write_mode="oauth+api-key") as client:
+            item = await self._binary(client, key, png, "source.png")
+            aid = item["id"]
+            source = "{{thumbnail(chart.png, size=101)}}"
+            draft = {"text": source, "uploads": [{"token": item["token"], "filename": "Chart.PNG", "description": "Draft"}]}
+            preview = await client.post(root + "abc/preview", headers=key, json={"wiki_page": draft})
+            url = f"/attachments/thumbnail/{aid}/101"
+            self.assertIn(f'src="{url}" alt="Chart.PNG"', preview.text)
+            self.assertIn('title="Chart.PNG (Draft)"', preview.text)
+            self.assertNotIn(item["token"], preview.text)
+            self.assertEqual(401, (await client.get(url)).status_code)
+            self.assertEqual(405, (await client.post(url, headers=key)).status_code)
+            self.assertEqual(400, (await client.get(url + "?size=100", headers=key)).status_code)
+            self.assertEqual(404, (await client.get(url.replace("/101", "/abc"), headers=key)).status_code)
+            default = await client.get(f"/attachments/thumbnail/{aid}", headers=key)
+            with Image.open(io.BytesIO(default.content)) as image:
+                self.assertEqual(100, image.width)
+            thumbnail = await client.get(url, headers=oauth)
+            self.assertEqual(200, thumbnail.status_code)
+            self.assertEqual("image/png", thumbnail.headers["content-type"])
+            self.assertEqual("private, no-store", thumbnail.headers["cache-control"])
+            with Image.open(io.BytesIO(thumbnail.content)) as image:
+                self.assertEqual((150, 100), image.size)
+            head = await client.head(url, headers=key)
+            self.assertEqual(b"", head.content)
+            self.assertEqual(str(len(thumbnail.content)), head.headers["content-length"])
+            conditional = {**key, "If-None-Match": thumbnail.headers["etag"]}
+            self.assertEqual(304, (await client.get(url, headers=conditional)).status_code)
+            with self.db:
+                self.db.execute("UPDATE attachments SET author_id=22 WHERE id=?", (aid,))
+            self.assertEqual(403, (await client.get(url, headers=conditional)).status_code)
+            self.assertEqual(403, (await client.get(f"/attachments/{aid}", headers=oauth)).status_code)
+            with self.db:
+                self.db.execute("UPDATE attachments SET container_type='WikiPage',container_id=1,filename='Chart.PNG' WHERE id=?",
+                                (aid,))
+                self.db.execute("UPDATE wiki_pages SET title='Guide' WHERE id=1")
+                self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=1", (source,))
+                self.db.execute("UPDATE wiki_contents SET text='{{collapse\n{{include(Guide)}}\n}}' WHERE page_id=2")
+                self.db.execute("INSERT INTO settings VALUES('thumbnails_size','75')")
+            detail = await client.get(f"/attachments/{aid}", headers=key)
+            self.assertEqual(200, detail.status_code)
+            self.assertIn("<h1>Chart.PNG</h1>", detail.text)
+            self.assertIn(f'<a download href="/attachments/download/{aid}"', detail.text)
+            self.assertIn("sandbox allow-downloads", detail.headers["content-security-policy"])
+            base = f"/attachments/thumbnail/{aid}"
+            for suffix, width in (("", 75), ("/0", 75), ("/49", 50), ("/51", 100), ("/999", 300)):
+                response = await client.get(base + suffix, headers=oauth)
+                with Image.open(io.BytesIO(response.content)) as image:
+                    self.assertEqual(width, image.width)
+            view = await client.get(root + "abc", headers=oauth)
+            self.assertIn(f'src="{url}"', view.text)
+            removed = {"text": source, "deleted_attachment_ids": [str(aid)]}
+            hidden = await client.post(root + "Guide/preview", headers=key, json={"wiki_page": removed})
+            self.assertEqual(200, hidden.status_code)
+            self.assertIn("Attachment chart.png not found", hidden.text)
+            for suffix, count in (("abc.html", 1), ("export.html", 2)):
+                export = await client.get(root + suffix, headers=key)
+                self.assertEqual(200, export.status_code)
+                self.assertEqual(count, export.text.count("data:image/png;base64," + base64.b64encode(thumbnail.content).decode()))
+                self.assertIn(f'href="https://redmine.example/attachments/{aid}"', export.text)
+                self.assertNotIn("/attachments/thumbnail/", export.text)
+            self.assertEqual(200, (await client.get(root + "abc.pdf", headers=oauth)).status_code)
+            self.assertEqual(0, self.db.execute("SELECT downloads FROM attachments WHERE id=?", (aid,)).fetchone()[0])
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_project';")
+            self.assertEqual(403, (await client.get(url, headers=oauth)).status_code)
+            disk = self._disk_file(files, aid)
+            disk.write_bytes(b"x" * len(png))
+            self.assertEqual(503, (await client.get(url, headers=conditional)).status_code)
+            self.assertEqual(503, (await client.get(root + "abc.html", headers=key)).status_code)
+            disk.unlink()
+            self.assertEqual(404, (await client.get(url, headers=key)).status_code)
+
+    async def test_wiki_thumbnail_rejects_invalid_images_and_preserves_orientation(self):
+        from PIL import Image
+
+        _, key, files = self._wiki_credentials()
+        async with self._editor_client(files=files, thumbnails="images", download_mode="oauth+api-key",
+                                       attachment_write_mode="oauth+api-key") as client:
+            for raw, filename in ((b"not an image", "bogus.png"), (b"plain", "readme.txt"), (b"%PDF-test", "file.pdf")):
+                item = await self._binary(client, key, raw, filename)
+                response = await client.get(f'/attachments/thumbnail/{item["id"]}', headers=key)
+                self.assertEqual(404, response.status_code)
+            raw = io.BytesIO()
+            exif = Image.Exif()
+            exif[274] = 6
+            Image.new("RGB", (1600, 800), "green").save(raw, "JPEG", exif=exif)
+            item = await self._binary(client, key, raw.getvalue(), "rotate.jpg")
+            response = await client.get(f'/attachments/thumbnail/{item["id"]}/901', headers=key)
+            self.assertIn('filename="rotate.png"', response.headers["content-disposition"])
+            huge = await client.get(f'/attachments/thumbnail/{item["id"]}/' + "9" * 24, headers=key)
+            self.assertEqual(response.content, huge.content)
+            with Image.open(io.BytesIO(response.content)) as image:
+                self.assertEqual((400, 800), image.size)
+                self.assertFalse(image.getexif())
+
+    @unittest.skipUnless(Path("/usr/bin/pdftoppm").is_file(), "Poppler is required for PDF thumbnails")
+    async def test_wiki_thumbnail_pdf_mode_uses_only_the_first_page(self):
+        from PIL import Image
+
+        _, key = self._wiki_export_credentials()
+        files = self.path.parent / "files"
+        raw = io.BytesIO()
+        Image.new("RGB", (300, 150), "green").save(raw, "PDF", save_all=True,
+                                                   append_images=[Image.new("RGB", (150, 300), "red")])
+        async with self._editor_client(files=files, thumbnails="images_and_pdf", download_mode="oauth+api-key",
+                                       attachment_write_mode="oauth+api-key") as client:
+            for filename in ("notes.pdf", "diagram.ai"):
+                item = await self._binary(client, key, raw.getvalue(), filename)
+                response = await client.get(f'/attachments/thumbnail/{item["id"]}/100', headers=key)
+                self.assertEqual(200, response.status_code)
+                with Image.open(io.BytesIO(response.content)) as image:
+                    self.assertEqual((100, 50), image.size)
+            with self.db:
+                self.db.execute("UPDATE attachments SET container_type='WikiPage',container_id=2 WHERE id=?", (item["id"],))
+                self.db.execute("UPDATE wiki_contents SET text='{{thumbnail(diagram.ai)}}\n\n![File](diagram.ai)' WHERE page_id=2")
+            export = await client.get("/projects/1/wiki/abc.html", headers=key)
+            self.assertEqual(1, export.text.count("data:image/png;base64,"))
+            self.assertNotIn("data:application/pdf", export.text)
+            self.assertIn("<p>File</p>", export.text)
+
     async def test_wiki_inline_export_embeds_only_verified_local_raster_data(self):
         oauth, key = self._wiki_export_credentials()
         files = self.path.parent / "files"

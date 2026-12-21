@@ -36,7 +36,7 @@ def link_name(reference):
 
 MAX_INCLUDE_DEPTH = 16
 WIKI_MACRO = re.compile(
-    r"(?P<escaped>!)?\{\{(?P<name>child_pages|recent_pages|include|collapse)(?:\((?P<args>[^\r\n]{0,1024}?)\))?"
+    r"(?P<escaped>!)?\{\{(?P<name>child_pages|recent_pages|include|collapse|thumbnail)(?:\((?P<args>[^\r\n]{0,1024}?)\))?"
     r"(?P<block>\r?\n[\s\S]*?\r?\n)?\}\}", re.I | re.ASCII
 )
 
@@ -87,6 +87,15 @@ def macro_options(raw, keys):
         options[key.lower()] = re.sub(r'^"(.*)"$', r'\1', value)
         args.pop()
     return args, options
+
+
+def thumbnail_options(call):
+    args, options = macro_options(call["args"] or "", ("size", "title"))
+    filename = args[0] if args else ""
+    size = options.get("size", "200")
+    if not re.fullmatch(r"[0-9]+", size):
+        return filename, None, None
+    return filename, int(size) or 200, options.get("title")
 
 
 def _page_target(name):

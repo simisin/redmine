@@ -7,17 +7,22 @@ import hashlib
 import re
 import unicodedata
 from dataclasses import dataclass
+from html import escape
 from urllib.parse import quote
 
 from python_catalog import WriteOperation
 from python_core_attachment_detail import authorize_attachment
-from python_core_attachments import attachment_type, encoded_filename
+from python_core_attachments import attachment_type, encoded_filename, thumbnail_kind
 from python_core_auth import authenticated_snapshot
 from python_core_projects import ProjectNotFound
 from python_core_storage import FileChanges, MAX_UPLOAD
+from python_core_thumbnail import render_thumbnail, thumbnail_size
 from python_tracker_xml_route import _text
 
 DOWNLOAD_PATH = re.compile(r"/attachments/download/(?P<id>[0-9]{1,19})(?:/(?P<filename>[^/\\]{1,255}))?")
+PREVIEW_PATH = re.compile(
+    r"/attachments/(?:(?P<thumbnail>thumbnail)/)?(?P<id>[0-9]{1,19})(?(thumbnail)(?:/(?P<size>[0-9]{1,1024}))?)"
+)
 CSP = b"default-src 'none'; style-src 'unsafe-inline'; sandbox"
 
 
@@ -51,8 +56,12 @@ def _disposition(name, media, *, attachment=False):
     return f"{kind}; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_name}".encode("ascii")
 
 
+def _not_modified(headers, tag):
+    return any(item.strip() in (b"*", tag, tag[2:]) for k, v in headers if k == b"if-none-match" for item in v.split(b","))
+
+
 def _interval(method, headers, size, tag):
-    if any(item.strip() in (b"*", tag, tag[2:]) for k, v in headers if k == b"if-none-match" for item in v.split(b",")):
+    if _not_modified(headers, tag):
         return 304, 0, 0
     ranges = [v for k, v in headers if k == b"range"]
     # A weak validator cannot satisfy If-Range, and there is no Last-Modified validator.
@@ -69,22 +78,88 @@ def _interval(method, headers, size, tag):
     return 206, start, stop
 
 
+def _attachment(db, caller, identifier, filename=None):
+    if not 0 < identifier <= 2**63 - 1:
+        raise ProjectNotFound
+    row = db.execute("""
+        SELECT id, container_type, container_id, author_id, filename, disk_directory,
+               disk_filename, filesize, digest, content_type
+        FROM attachments WHERE id=?
+    """, (identifier,)).fetchone()
+    if row is None or filename and filename != row["filename"]:
+        raise ProjectNotFound
+    authorize_attachment(db, row, caller)
+    size = row["filesize"]
+    if type(size) is not int or not 0 <= size <= MAX_UPLOAD:
+        raise ValueError("Unsupported attachment size")
+    return row
+
+
+def _preview_size(db, requested):
+    size = int(requested or 0)
+    if size:
+        return thumbnail_size(size)
+    rows = db.execute("SELECT value FROM settings WHERE name='thumbnails_size' LIMIT 2").fetchall()
+    if len(rows) > 1:
+        raise ValueError("Ambiguous thumbnail size")
+    value = _text(rows[0]["value"]) if rows else None
+    return thumbnail_size(0, int(value) if value and re.fullmatch(r"[0-9]{1,19}", value) else 100)
+
+
+def _preview_page(identifier, filename, kind):
+    name = escape(filename)
+    download = f"/attachments/download/{identifier}"
+    src = download if kind == "image" else f"/attachments/thumbnail/{identifier}/800"
+    return (f'<!doctype html><html lang="en"><meta charset="utf-8">'
+            f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{name}</title>'
+            '<style>body{max-width:70rem;margin:2rem auto;padding:0 1rem;color:#172d42;font:1rem/1.5 system-ui}'
+            'h1{font-size:1.25rem;overflow-wrap:anywhere}a{color:#155e9c}'
+            'img{display:block;max-width:100%;margin:1rem auto}</style>'
+            f'<main><h1>{name}</h1><a download href="{download}">Download original</a>'
+            f'<img src="{src}" alt="{name}"></main></html>').encode()
+
+
+def prepare_preview(path, files, route, method, credential, headers, thumbnails) -> Download:
+    identifier = int(route["id"])
+    thumbnail = bool(route["thumbnail"])
+    with authenticated_snapshot(path, credential) as (db, caller):
+        row = _attachment(db, caller, identifier)
+        name = _text(row["filename"], required=True)
+        kind = thumbnail_kind(name, thumbnails)
+        if not kind or "/" in name or "\\" in name or not name.isprintable():
+            raise ProjectNotFound
+        size = _preview_size(db, route["size"]) if thumbnail else None
+        chunks = FileChanges(path, files).read_verified(db, row, 0, row["filesize"] if thumbnail else 0)
+        if chunks is None:
+            raise ProjectNotFound
+
+    # Release the snapshot before decoding. Previews never count as downloads.
+    result = [(b"cache-control", b"private, no-store"), (b"vary", b"Authorization, X-Redmine-API-Key")]
+    if thumbnail:
+        body = render_thumbnail(b"".join(chunks), size, kind)
+        if not body:
+            raise ProjectNotFound
+        tag = b'W/"' + hashlib.sha256(body).hexdigest().encode() + b'"'
+        result.append((b"etag", tag))
+        if _not_modified(headers, tag):
+            return Download(304, result, [])
+        filename = name if name.lower().endswith(".png") else name.rpartition(".")[0] + ".png"
+        result.extend([(b"content-type", b"image/png"), (b"content-disposition", _disposition(filename, "image/png"))])
+        policy = CSP
+    else:
+        body = _preview_page(identifier, name, kind)
+        result.append((b"content-type", b"text/html; charset=utf-8"))
+        policy = CSP + b" allow-downloads; img-src 'self'"
+    result.extend([(b"content-security-policy", policy), (b"x-content-type-options", b"nosniff"),
+                   (b"content-length", str(len(body)).encode())])
+    return Download(200, result, [] if method == "HEAD" else [body])
+
+
 def prepare_download(path, files, route, method, credential, headers) -> Download:
     with authenticated_snapshot(path, credential, operation=WriteOperation.DOWNLOAD) as (db, caller):
         identifier = int(route["id"])
-        if not 0 < identifier <= 2**63 - 1:
-            raise ProjectNotFound
-        row = db.execute("""
-            SELECT id, container_type, container_id, author_id, filename, disk_directory,
-                   disk_filename, filesize, digest, content_type
-            FROM attachments WHERE id=?
-        """, (identifier,)).fetchone()
-        if row is None or route["filename"] and route["filename"] != row["filename"]:
-            raise ProjectNotFound
-        authorize_attachment(db, row, caller)
+        row = _attachment(db, caller, identifier, route["filename"])
         size = row["filesize"]
-        if type(size) is not int or not 0 <= size <= MAX_UPLOAD:
-            raise ValueError("Unsupported attachment size")
         digest = _text(row["digest"], required=True)
         # Rails uses a weak cache validator derived from the stored digest.
         tag = b'W/"' + hashlib.md5(digest.encode(), usedforsecurity=False).hexdigest().encode() + b'"'
