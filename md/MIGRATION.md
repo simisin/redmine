@@ -157,7 +157,7 @@ For standalone attachment details, set `REDMINE_PYTHON_CORE_FILES` to the absolu
 
 The detail route accepts no query parameters. It checks the issue, document, news item, message board, wiki page or project that owns the file. Version attachments use the owning project's file permission even for shared versions. Only the original author can read an unassigned upload, including the anonymous user for anonymous uploads. Attachment custom fields require a matching value, a visible field and a visible issue, time entry, project, version or document. The time entry owner check follows the individual entry rule, which can differ from the list scope. Keep other custom field owners and plugin containers on Rails.
 
-Python returns attachment metadata. Route anonymous downloads and thumbnails to Rails. Enable [authenticated downloads](#authenticated-attachment-downloads) separately. Links use `REDMINE_PYTHON_CORE_PUBLIC_HOST` and the ASGI request scheme. Set `REDMINE_PYTHON_CORE_PUBLIC_SCHEME` to `https` when TLS terminates at the proxy. The override accepts `http` or `https`. Match `REDMINE_PYTHON_CORE_THUMBNAILS` to the serving application's capabilities. Use `none` (default) to omit thumbnail links, `images` for ImageMagick or `images_and_pdf` when Ghostscript also supports PDF and Illustrator thumbnails.
+Python returns attachment metadata. Keep anonymous file transfers on Rails. Enable [authenticated downloads](#authenticated-attachment-downloads) separately. Links use `REDMINE_PYTHON_CORE_PUBLIC_HOST` and the ASGI request scheme. Set `REDMINE_PYTHON_CORE_PUBLIC_SCHEME` to `https` when TLS terminates at the proxy. The override accepts `http` or `https`. Match `REDMINE_PYTHON_CORE_THUMBNAILS` to the serving application's capabilities. Use `none` (default) to omit thumbnail links, `images` for raster files or `images_and_pdf` for first-page previews of PDF and PDF-compatible Illustrator files. See [authenticated thumbnails](#authenticated-thumbnails).
 
 Public readers reject credentials, cookies, writes and unsupported input. Wiki pages, user profiles, issue, news, document, time entry and project lists and details, project membership and file lists, saved query lists, version lists and category lists accept query parameters. Unsupported filters and duplicate parameters return 400. A disabled or unspecified API policy returns 403. Required login returns 401 when the API is enabled. Unexpected plugin entries, plugin migration records, plugin settings or unavailable data prevent database reads. Keep customized and plugin-backed installations on Rails. No automatic traffic switch occurs. The default front's route ledger still tracks Rails ownership.
 
@@ -493,6 +493,14 @@ Place `{{toc}}`, `{{<toc}}` or `{{>toc}}` in a separate paragraph in CommonMark 
 
 Compare the rendered hierarchy and destinations with `bundle exec rails test test/integration/api_test/python_core_test.rb -i /native_wiki_toc/`. Check preview, revisions and exports with `python -m unittest python_tests.test_python_core -k wiki_toc`. Keep raw text and ZIP sources unchanged. Count repeated outlines toward the 8 MiB output limit.
 
+#### Wiki thumbnails
+
+With [authenticated thumbnails](#authenticated-thumbnails) enabled, use `{{thumbnail(diagram.png)}}` or `{{thumbnail("Map, one.png", size=300, title="View, in detail")}}`. Filenames match without regard to case. The newest matching attachment on that page wins. A missing or zero size requests 200 pixels. Without a title, the link uses the stored filename and any description.
+
+Previews respect staged names and pending removals. Stored revisions and included pages use their own current attachments. HTML and PDF downloads embed verified PNG previews and link back to the attachment on the configured host. TXT and ZIP preserve macro source. Escape an example with `!{{thumbnail(diagram.png)}}`.
+
+Check with `python -m unittest python_tests.test_python_core -k wiki_thumbnail` and `bundle exec rails test test/integration/api_test/python_core_test.rb -i /native_wiki_thumbnail/`.
+
 #### Wiki attachments
 
 Enable [authenticated downloads](#authenticated-attachment-downloads) on the paired SQLite and attachment copies. Use the same credential on the page and file requests. To prepare a private copy with legacy digests, run the Rails task `bundle exec rake redmine:attachments:update_digests` against the copy, then verify the SHA-256 values and file sizes. The task skips unreadable files. Keep unsupported files on Rails.
@@ -770,9 +778,23 @@ Use the [paired SQLite and file copies](#binary-uploads-and-attachment-writes) a
 
 Send GET or HEAD to `/attachments/download/{id}` or use the exact filename URL returned in attachment metadata. Omit query parameters. An unbound upload requires its author. Bound files use the same visibility checks as attachment metadata. Permission and storage checks run even on conditional requests. Project and version counters advance on 200, 206 and 304, including HEAD. The transaction commits before transmission, so a subsequent disconnect does not undo the count.
 
-The standalone service verifies the full SHA-256 digest and file identity before sending any bytes. It buffers only the requested interval, up to 64 MiB per transfer, and admits two transfers per process. Use the same disk layout as physical cleanup. Send legacy digests, larger files, unusual MIME mappings, thumbnails and plugin traffic to Rails. PDF files with a matching media type can display inline. Responses use private, no-store caching.
+The standalone service verifies the full SHA-256 digest and file identity before sending any bytes. It buffers only the requested interval, up to 64 MiB per transfer, and admits two transfers per process. Use the same disk layout as physical cleanup. Keep legacy digests, larger files, unusual MIME mappings and plugin traffic on Rails. PDF files with a matching media type can display inline. Responses use private, no-store caching.
 
 A matching `If-None-Match` returns 304. The Rails test stack returns the entire body for a range request. The standalone service supports a single GET byte range, returning 206 for a valid interval and 416 for an unsatisfiable one. Multiple ranges and `If-Range` receive the full response because the service issues only a weak ETag. Compare body slices, disposition, MIME type, validators and counters with `bundle exec rails test test/integration/api_test/python_core_test.rb -i '/attachment_download/'`. Set the switch back to `off` and restart to disable the route.
+
+### Authenticated thumbnails
+
+Enable [authenticated downloads](#authenticated-attachment-downloads) and install `requirements-python-wiki.txt` on Linux. Set `REDMINE_PYTHON_CORE_THUMBNAILS=images` for AVIF, BMP, GIF, JPEG, PNG and WebP. For PDF and PDF-compatible Illustrator files, install Poppler with `/usr/bin/pdftoppm` and use `images_and_pdf`. Restart after changing modes. The default `none` disables the preview routes.
+
+Use GET or HEAD with the same HTTPS credential as the original download.
+
+| Path | Response |
+| --- | --- |
+| `/attachments/thumbnail/{id}` | PNG using the stored thumbnail size or 100 pixels |
+| `/attachments/thumbnail/{id}/{size}` | PNG with a positive size rounded up to a multiple of 50, capped at 800 pixels. Zero uses the stored default. |
+| `/attachments/{id}` | HTML image or first-page view with an original download link |
+
+The reader checks visibility and verifies the complete stored file before releasing the database snapshot. The isolated worker converts the first frame, applies orientation and avoids enlarging raster images. It accepts up to 16 million input pixels. PDF mode renders the first page. Output is PNG and can differ from Rails in encoding, color and animation. Direct preview requests share the two download slots and use private, no-store responses. Matching thumbnail validators return 304 after authorization and conversion. These preview routes do not increment download counters. Keep full attachment galleries, other document formats and plugin views on Rails.
 
 ### Authenticated project content
 
@@ -786,7 +808,7 @@ Enable each resource separately with `oauth` or `oauth+api-key`. All five switch
 | `REDMINE_PYTHON_CORE_FILE_MODE` | `/projects/{id-or-identifier}/files` | Require `view_files`. Include files belonging to the project and its own versions. |
 | `REDMINE_PYTHON_CORE_ATTACHMENT_MODE` | `/attachments/{id}` | Check the stored file and its container. Project and version attachments require both `view_project` and `view_files`. |
 
-The attachment detail switch requires the matching read-only store at `REDMINE_PYTHON_CORE_FILES`. Embedded metadata uses the parent route's switch. Use separate switches for [downloads](#authenticated-attachment-downloads) and [edits](#binary-uploads-and-attachment-writes). Keep thumbnails and plugin containers on Rails.
+The attachment detail switch requires the matching read-only store at `REDMINE_PYTHON_CORE_FILES`. Embedded metadata uses the parent route's switch. Use separate switches for [downloads](#authenticated-attachment-downloads) and [edits](#binary-uploads-and-attachment-writes). Use [authenticated thumbnails](#authenticated-thumbnails) for supported files. Keep plugin containers on Rails.
 
 ### Authenticated time entries and saved queries
 
@@ -843,7 +865,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, migrate the Wiki thumbnail macro. Compare attachment lookup, image sizing, labels and download permissions with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, migrate the Wiki issue macro. Compare issue visibility, status, labels, options and link destinations with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

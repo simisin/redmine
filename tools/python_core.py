@@ -25,7 +25,9 @@ from python_core_content_writes import (
     DOCUMENT_ATTACHMENT_PATH, NEWS_COMMENT_PATH, add_document_attachments, change_content, change_news_comment, create_files,
 )
 from python_core_documents import DOCUMENT_PATH, read_documents
-from python_core_downloads import DOWNLOAD_PATH, Download, encoded_download_path, prepare_download
+from python_core_downloads import (
+    DOWNLOAD_PATH, PREVIEW_PATH, Download, encoded_download_path, prepare_download, prepare_preview,
+)
 from python_core_groups import GROUP_PATH, read_groups
 from python_core_group_writes import GROUP_USERS_PATH, change_group
 from python_core_project_writes import PROJECT_ACTION_PATH, change_project
@@ -190,7 +192,11 @@ class PythonCore:
         elif scope["type"] == "websocket":
             await send({"type": "websocket.close", "code": 1008})
         elif scope["type"] == "http":
-            download = DOWNLOAD_PATH.fullmatch(scope["path"]) if self.download_mode != "off" else None
+            download = None
+            if self.download_mode != "off":
+                download = DOWNLOAD_PATH.fullmatch(scope["path"])
+                if not download and self.thumbnails != "none":
+                    download = PREVIEW_PATH.fullmatch(scope["path"])
             if not download:
                 return await self._http(scope, receive, send)
             if self.downloads.locked():
@@ -255,7 +261,7 @@ class PythonCore:
         dynamic = (project or action or resource or queries or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or fields or watcher or binary or download
                    or document_upload or comment or wiki_action or editor)
-        expected = encoded_download_path(download) if download else path.encode()
+        expected = encoded_download_path(download) if download and download.re is DOWNLOAD_PATH else path.encode()
         raw = scope.get("raw_path", expected)
         wiki_view = linked and reader in (read_wiki_history, read_wiki_view)
         if wiki_view and self.wiki_mode == "off":
@@ -470,6 +476,10 @@ class PythonCore:
                         if isinstance(result, WikiRedirect):
                             return await respond(302, extra=((b"location", result.location),))
                         return await respond(result.status, result.body, result.response_headers("json"))
+                    if download and download.re is PREVIEW_PATH:
+                        return await asyncio.to_thread(
+                            prepare_preview, self.database, self.files, download, method, credential, headers, self.thumbnails,
+                        )
                     if download:
                         return await asyncio.to_thread(
                             prepare_download, self.database, self.files, download, method, credential, headers,

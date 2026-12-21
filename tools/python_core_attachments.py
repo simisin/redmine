@@ -68,6 +68,15 @@ def author_resolver(db: sqlite3.Connection, language: bytes, caller: Caller | No
     return partial(assignees, db, anonymous=anonymous_name(settings, language))
 
 
+def thumbnail_kind(filename, mode):
+    extension = filename.rpartition(".")[2].lower() if "." in filename else ""
+    if mode != "none" and extension in IMAGE_TYPES:
+        return "image"
+    if mode == "images_and_pdf" and extension in ("pdf", "ai"):
+        return "pdf"
+    return None
+
+
 def attachment_metadata(row: sqlite3.Row, authors: dict, origin: str, thumbnails: str) -> dict:
     identifier = _id(row["id"])
     filename = _text(row["filename"], required=True)
@@ -81,9 +90,7 @@ def attachment_metadata(row: sqlite3.Row, authors: dict, origin: str, thumbnails
         "content_type": _text(row["content_type"]), "description": _text(row["description"]),
         "content_url": f"{origin}/attachments/download/{identifier}/{encoded}",
     }
-    extension = filename.rpartition(".")[2].lower() if "." in filename else ""
-    if ((thumbnails != "none" and extension in IMAGE_TYPES)
-            or (thumbnails == "images_and_pdf" and extension in ("pdf", "ai"))):
+    if thumbnail_kind(filename, thumbnails):
         attachment["thumbnail_url"] = f"{origin}/attachments/thumbnail/{identifier}"
     if row["author_id"] in authors:
         attachment["author"] = authors[row["author_id"]]

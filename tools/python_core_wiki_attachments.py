@@ -7,32 +7,35 @@ from html import unescape
 from urllib.parse import unquote_plus
 
 from python_catalog import MAX_ROWS
-from python_core_attachments import IMAGE_TYPES, encoded_filename
+from python_core_attachments import IMAGE_TYPES, encoded_filename, thumbnail_kind
 from python_core_storage import FileChanges
+from python_core_wiki_names import reference_macros, thumbnail_options
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 
 
-def image_index(attachments):
+def image_index(attachments, thumbnails="none"):
     """Rows arrive in ascending (created_on, id) order. The last match wins."""
     images = {}
     for item in attachments:
         name = item["filename"]
         stem, _, extension = name.rpartition(".")
-        if not stem or extension.lower() not in IMAGE_TYPES or any(c in name for c in '/\\"'):
+        kind = thumbnail_kind(name, thumbnails)
+        if not stem or (extension.lower() not in IMAGE_TYPES and not kind) or any(c in name for c in '/\\"'):
             continue
         aid = item["id"]
         path = f"/attachments/download/{aid}"
         # A staged upload may be renamed at save time. Until then only its ID is stable.
         if not item.get("staged"):
             path += "/" + encoded_filename(name)
-        images[name.casefold()] = dict(id=aid, src=path, description=item.get("description") or "")
+        images[name.casefold()] = dict(id=aid, filename=name, src=path, thumbnail=kind,
+                                       description=item.get("description") or "")
     return images
 
 
-def preview_images(db, page, staged, excluded):
+def preview_images(db, page, staged, excluded, thumbnails):
     """Only include staged IDs already validated for the authenticated author."""
     if len(staged) > MAX_ROWS:
         raise ValueError("Too many staged images")
@@ -53,7 +56,7 @@ def preview_images(db, page, staged, excluded):
         elif aid not in excluded:
             items.append(dict(id=aid, filename=_text(row["filename"], required=True),
                               description=_text(row["description"])))
-    return image_index(items)
+    return image_index(items, thumbnails)
 
 
 def _included_images(db, ids, limit):
@@ -74,14 +77,14 @@ def _included_images(db, ids, limit):
     return items
 
 
-def prepare_images(db, pages, includes, *, storage: FileChanges | None):
+def prepare_images(db, pages, includes, *, storage: FileChanges | None, thumbnails):
     """Restrict each export to verified image candidates from the same Wiki page."""
     candidates = {}
     attachments = {pid: page["attachments"] for pid, page in pages.items()}
     limit = MAX_ROWS - sum(map(len, attachments.values()))
     attachments.update(_included_images(db, includes.keys() - pages.keys(), limit))
     for pid, rows in attachments.items():
-        images = image_index(rows)
+        images = image_index(rows, thumbnails)
         # A historical version may include the current version of the same page.
         index = images if storage is None else {}
         sources = [group[pid] for group in (pages, includes) if pid in group]
@@ -90,12 +93,19 @@ def prepare_images(db, pages, includes, *, storage: FileChanges | None):
         if storage is None:
             continue
         text = "\n".join(page["text"] for page in sources)
-        if not images or "!" not in text:
+        if not images:
             continue
-        decoded = unquote_plus(unescape(text)).casefold()
+        requested = set()
+        if thumbnails != "none":
+            for call in reference_macros(text):
+                if call["name"].lower() == "thumbnail":
+                    filename, size, _ = thumbnail_options(call)
+                    if size:
+                        requested.add(filename.casefold())
+        decoded = unquote_plus(unescape(text)).casefold() if "!" in text else ""
         for name, item in images.items():
-            if name in decoded:
-                candidates[item["id"]] = (pid, index, name, item["description"])
+            if name in requested or (item["thumbnail"] != "pdf" and name in decoded):
+                candidates[item["id"]] = (pid, index, name, item)
     if not candidates:
         return
 
@@ -106,7 +116,7 @@ def prepare_images(db, pages, includes, *, storage: FileChanges | None):
     """, tuple(candidates)).fetchall()
     remaining = MAX_IMAGE_BYTES
     for row in rows:
-        pid, index, name, description = candidates[row["id"]]
+        pid, index, name, item = candidates[row["id"]]
         digest = row["digest"]
         if row["container_id"] != pid or not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
             continue
@@ -117,4 +127,5 @@ def prepare_images(db, pages, includes, *, storage: FileChanges | None):
         chunks = storage.read_verified(db, row, 0, size)
         if chunks:
             data = base64.b64encode(b"".join(chunks)).decode("ascii")
-            index[name] = dict(description=description, data=data)
+            index[name] = dict(id=item["id"], filename=item["filename"], thumbnail=item["thumbnail"],
+                               description=item["description"], data=data)

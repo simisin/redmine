@@ -20,9 +20,10 @@ if __name__ == "__main__":
     # Isolated mode excludes the script directory. Import only from this installed tool directory.
     sys.path.append(str(Path(__file__).resolve().parent))
 
+from python_core_thumbnail import MAX_PIXELS, RASTERS, thumbnail_png, thumbnail_size
 from python_core_wiki_names import (
     MAX_INCLUDE_DEPTH, SEGMENT_SAFE, WIKI_LINK, WIKI_MACRO, child_options, collapse_labels, include_target, link_name,
-    title_key,
+    thumbnail_options, title_key,
 )
 
 MAX_OUTPUT = 8 * 1024 * 1024
@@ -31,6 +32,8 @@ STYLE = """
 body{margin:2rem auto;padding:0 1rem;max-width:64rem;color:#172d42;font:1rem/1.6 system-ui;overflow-wrap:anywhere}
 nav{display:flex;flex-wrap:wrap;gap:1rem;padding:.75rem 0;border-block:1px solid #dbe4ec}
 a{color:#155e9c;text-underline-offset:.2em}.wiki-page.new{color:#9f361f;text-decoration-style:dashed}
+.thumbnail{display:inline-block;max-width:100%;vertical-align:middle;border:1px solid #c5d5e3;border-radius:.4rem}
+.thumbnail img{display:block;border-radius:.4rem}.thumbnail:focus-visible{outline:3px solid #155e9c;outline-offset:2px}
 .section-edit{float:right;font-size:.875rem;margin-left:1rem}img{max-width:100%;height:auto}
 h1,h2,h3{line-height:1.25;break-after:avoid}
 .wiki-collapse{border:1px solid #c5d5e3;border-radius:.55rem;margin:1rem 0;clear:both}
@@ -167,8 +170,8 @@ def _embedded_image(data):
 
     try:
         raw = base64.b64decode(data, validate=True)
-        with Image.open(io.BytesIO(raw), formats=("AVIF", "BMP", "GIF", "JPEG", "PNG", "WEBP")) as image:
-            if image.width * image.height > 16_000_000:
+        with Image.open(io.BytesIO(raw), formats=RASTERS) as image:
+            if image.width * image.height > MAX_PIXELS:
                 return None
             media = Image.MIME[image.format]
             image.verify()
@@ -259,6 +262,8 @@ class Expansions:
     def __init__(self, pages, *, pdf=False):
         self.pdf = pdf
         self.blocks = 256
+        self.thumbnails = {}
+        self.thumbnail_bytes = 0
         self.pages = {int(pid): page for pid, page in (pages or {}).items()}
         self.calls = 256
         self.source = 1024 * 1024
@@ -361,6 +366,40 @@ class WikiMarkup(HTMLParser):
             raise ValueError("Excessive Wiki macro output")
         return fragment
 
+    def _thumbnail(self, call, error):
+        filename, size, title = thumbnail_options(call)
+        if not filename.strip():
+            return error("Filename required")
+        if size is None:
+            return error("Invalid size parameter")
+        image = self.images.get(filename.casefold())
+        if not image or not image.get("thumbnail"):
+            return error(f"Attachment {escape(filename)} not found")
+        aid = image["id"]
+        name = image["filename"]
+        if title is None:
+            description = image["description"]
+            title = f"{name} ({description})" if description.strip() else name
+        if "data" in image:
+            key = aid, thumbnail_size(size)
+            cache = self.expansions.thumbnails
+            if key not in cache:
+                raw = base64.b64decode(image["data"], validate=True)
+                png = thumbnail_png(raw, key[1], image["thumbnail"])
+                cache[key] = "data:image/png;base64," + base64.b64encode(png).decode() if png else None
+            src = cache[key]
+            if not src:
+                return error(f"Attachment {escape(filename)} not found")
+        else:
+            src = f"/attachments/thumbnail/{aid}/{size}"
+        href = escape(self.origin or "") + f"/attachments/{aid}"
+        markup = (f'<a class="thumbnail" href="{href}" title="{escape(title)}">'
+                  f'<img src="{src}" alt="{escape(name)}" loading="lazy"></a>')
+        self.expansions.thumbnail_bytes += len(markup.encode())
+        if self.expansions.thumbnail_bytes > MAX_OUTPUT:
+            raise ValueError("Excessive Wiki thumbnail output")
+        return markup
+
     def _macro(self, match):
         call = self.calls[int(match[2])]
         if call["escaped"]:
@@ -377,6 +416,9 @@ class WikiMarkup(HTMLParser):
             return self._collapse(call)
         if call["block"]:
             return error("This macro does not accept a block of text")
+        if name == "thumbnail":
+            markup = self._thumbnail(call, error)
+            return f"<p>{markup}</p>" if match[1] and markup.startswith("<a ") else markup
         if name == "include":
             return self._include(call, error)
         if name == "recent_pages":
@@ -440,7 +482,7 @@ class WikiMarkup(HTMLParser):
         except UnicodeError:
             return escape(alt)
         image = self.images.get(name)
-        if not image or "/" in src or ":" in src:
+        if not image or image.get("thumbnail") == "pdf" or "/" in src or ":" in src:
             return escape(alt)
         if "src" not in image:
             image["src"] = _embedded_image(image["data"])

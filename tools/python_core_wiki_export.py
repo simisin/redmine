@@ -217,7 +217,8 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             if fmt == "pdf" or files is not None:
                 add_attachments(db, "WikiPage", pages, "", thumbnails, author_resolver(db, language, caller))
             if files is not None:
-                prepare_images(db, pages, includes, storage=FileChanges(path, files) if download else None)
+                storage = FileChanges(path, files) if download else None
+                prepare_images(db, pages, includes, storage=storage, thumbnails=thumbnails)
             formatting = wiki_format(db)
             texts = (page["text"] for group in (pages, includes) for page in group.values())
             recent = resolve_recent(db, caller, project, texts)
