@@ -396,6 +396,9 @@ class WriteOperation(Enum):
     CREATE_ISSUE = frozenset(_ISSUE_TREE | _BIND_UPLOADS | _WEBHOOK | {
         (sqlite3.SQLITE_INSERT, "issues", None), (sqlite3.SQLITE_INSERT, "python_issue_notifications", None),
     })
+    COPY_ISSUE = CREATE_ISSUE | {
+        (sqlite3.SQLITE_INSERT, "attachments", None), (sqlite3.SQLITE_INSERT, "issue_relations", None),
+    }
     UPDATE_ISSUE = frozenset(_ISSUE_TREE | _BIND_UPLOADS | _REMOVE_FILES | _WEBHOOK | {
         (sqlite3.SQLITE_UPDATE, "custom_values", "value"), (sqlite3.SQLITE_DELETE, "custom_values", None),
         (sqlite3.SQLITE_DELETE, "issue_sprint_assignments", None), (sqlite3.SQLITE_DELETE, "issue_relations", None),

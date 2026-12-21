@@ -2294,6 +2294,66 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 (str(iid),)).fetchall())
             self.assertEqual([(3,)], self.db.execute("SELECT id FROM attachments WHERE id IN (?,3)", (iid,)).fetchall())
 
+    def _copy_credentials(self):
+        credentials = self._tree_credentials()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :copy_issues\n- :view_issue_watchers\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='add_issues copy_issues view_issues add_issue_watchers view_issue_watchers';
+            UPDATE webhooks SET events='---\n- issue.created\n' WHERE id=3;
+            UPDATE issues SET rgt=4,lock_version=3 WHERE id=1;
+            UPDATE issues SET root_id=1,parent_id=1,lft=2,rgt=3,subject='Child' WHERE id=2;
+            UPDATE attachments SET downloads=5,disk_filename='manual.png',disk_directory='2025/02' WHERE id=1;
+            INSERT INTO watchers(watchable_type,watchable_id,user_id) VALUES('Issue',1,23);
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES('Issue',1,171,'branch');
+        """)
+        return credentials
+
+    async def test_issue_create_copy_options_and_atomic_failure(self):
+        oauth, _, _ = self._copy_credentials()
+        data = {"copy_from": 1, "copy_attachments": "1", "link_copy": "1", "copy_subtasks": "1",
+                "issue": {"project_id": 1, "subject": "Copied", "done_ratio": 80}}
+        async with self._account_client(issue_write_mode="oauth+api-key") as client:
+            result = await client.post("/projects/1/issues.json", headers=oauth, json=data)
+            self.assertEqual(201, result.status_code)
+            self.assertEqual("Copied", result.json()["issue"]["subject"])
+            self.assertEqual(80, result.json()["issue"]["done_ratio"])
+            self.assertEqual((0,), self.db.execute("SELECT done_ratio FROM issues WHERE id=6").fetchone())
+            self.assertEqual([(6, None), (7, 6)], self.db.execute(
+                "SELECT id,parent_id FROM issues WHERE id>=6 ORDER BY id").fetchall())
+            self.assertEqual([(1, 6), (2, 7)], self.db.execute(
+                "SELECT issue_from_id,issue_to_id FROM issue_relations WHERE relation_type='copied_to' ORDER BY id").fetchall())
+            self.assertEqual([("branch",)], self.db.execute(
+                "SELECT value FROM custom_values WHERE customized_id=6 AND custom_field_id=171").fetchall())
+            self.assertEqual([(1, 5), (6, 0)], self.db.execute(
+                "SELECT container_id,downloads FROM attachments WHERE disk_filename='manual.png' ORDER BY id").fetchall())
+            self.assertIn((23,), self.db.execute("SELECT user_id FROM watchers WHERE watchable_id=6").fetchall())
+            self.db.executescript("DROP TABLE python_webhook_deliveries;")
+            before = list(self.db.iterdump())
+            self.assertEqual(503, (await client.post("/issues.json", headers=oauth, json=data)).status_code)
+            self.assertEqual(before, list(self.db.iterdump()))
+
+    async def test_issue_create_copy_source_permissions_and_settings(self):
+        oauth, key, _ = self._copy_credentials()
+        async with self._account_client(issue_write_mode="oauth+api-key") as client:
+            path = "/projects/1/issues.json?copy_from=1"
+            for scopes, status in (("add_issues copy_issues", 404), ("add_issues view_issues", 403)):
+                self.db.execute("UPDATE oauth_access_tokens SET scopes=?", (scopes,))
+                self.db.commit()
+                result = await client.post(path, headers=oauth, json={"issue": {}})
+                self.assertEqual(status, result.status_code)
+            self.assertEqual(400, (await client.post(path, headers=key, json={"copy_from": 2, "issue": {}})).status_code)
+            self.db.executescript("""
+                INSERT INTO settings VALUES('link_copied_issue','no'),('copy_attachments_on_issue_copy','no');
+                UPDATE issues SET is_private=1 WHERE id=2;
+            """)
+            result = await client.post("/issues.xml", headers=key, data={
+                "copy_from": "1", "copy_subtasks": "1", "copy_attachments": "1", "link_copy": "1",
+                "issue[project_id]": "1", "issue[subject]": "Standalone"})
+            self.assertEqual(201, result.status_code)
+            self.assertEqual([("Standalone",)], self.db.execute("SELECT subject FROM issues WHERE id>=6").fetchall())
+            self.assertEqual([], self.db.execute("SELECT id FROM attachments WHERE container_id=6").fetchall())
+            self.assertEqual([], self.db.execute("SELECT id FROM issue_relations").fetchall())
+
     async def test_issue_create_modes_workflow_and_project(self):
         oauth, key, _ = self._creation_credentials()
         path = "/projects/cookbook/issues.json"

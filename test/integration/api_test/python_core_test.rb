@@ -61,6 +61,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     'SELECT journal_id,property,prop_key,old_value,value FROM journal_details ORDER BY id',
     'SELECT id,issue_id,project_id FROM time_entries ORDER BY id',
     'SELECT id,issue_from_id,issue_to_id,relation_type,delay FROM issue_relations ORDER BY id',
+    "SELECT id,container_id,filename,disk_filename,disk_directory,digest,downloads,author_id,datetime(created_on) " \
+    "FROM attachments WHERE container_type='Issue' ORDER BY id",
     'SELECT issue_id,project_sprint_id FROM issue_sprint_assignments ORDER BY issue_id',
     'SELECT id,issue_id,project_id,active,version,last_move_version FROM git_host_change_request_issue_links ORDER BY id'
   ].freeze
@@ -714,6 +716,94 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'issue creation copies attachments, watchers, fields and linked visible branches' do
+    https!
+    set_tmp_attachments_directory
+    user = User.generate!(:language => 'en')
+    reader = User.generate!
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues, :add_issues, :copy_issues, :view_issue_watchers, :add_issue_watchers],
+                          :issues_visibility => 'default')
+    [user, reader].each {|account| User.add_to_project(account, project, role)}
+    token = Token.create!(:user => user, :action => 'api')
+    field = IssueCustomField.generate!(:project_ids => [project.id], :tracker_ids => [1], :default_value => 'default')
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0', :link_copied_issue => 'ask',
+                    :copy_attachments_on_issue_copy => 'ask', :default_issue_start_date_to_creation_date => '0') do
+        attrs = {:project => project, :author => reader, :tracker_id => 1, :status_id => 1}
+        original = Issue.generate!(attrs.merge(:subject => 'Template', :description => 'Shared', :estimated_hours => 3))
+        original.custom_field_values = {field.id.to_s => 'copied'}
+        original.save!
+        original.add_watcher(reader)
+        child = Issue.generate!(attrs.merge(:parent_issue_id => original.id, :subject => 'Visible'))
+        Issue.generate!(attrs.merge(:parent_issue_id => child.id, :subject => 'Nested', :done_ratio => 25, :estimated_hours => 4))
+        hidden = Issue.generate!(attrs.merge(:parent_issue_id => original.id, :is_private => true))
+        Issue.generate!(attrs.merge(:parent_issue_id => hidden.id, :subject => 'Excluded'))
+        file = mock_file_with_options(:original_filename => 'manual.txt', :content_type => 'text/plain', :content => 'Manual')
+        attachment = Attachment.create!(:author => reader, :file => file, :container => original)
+        attachment.update_column(:downloads, 7)
+        Setting.default_issue_start_date_to_creation_date = '1'
+        path = "/issues.json?copy_from=#{original.id}"
+        data = {:project_id => project.id}
+        steps = [
+          [:post, path, data.merge(:subject => ''), 422],
+          [:post, path, data.merge(:custom_field_values => {field.id.to_s => 'edited'}), 201],
+          [:post, "/projects/#{project.id}#{path}&link_copy=1&copy_subtasks=1&copy_attachments=1&include=watchers,attachments",
+           data.merge(:subject => 'Copy'), 201]
+        ]
+        assert_issue_changes(steps, {'X-Redmine-API-Key' => token.value})
+        copy = project.issues.find_by!(:subject => 'Copy')
+        assert_equal ['Visible', 'Nested'], copy.descendants.reorder(:lft).pluck(:subject)
+        assert_equal 'copied', copy.custom_field_value(field)
+        assert_includes copy.watcher_user_ids, reader.id
+        assert_equal 3, IssueRelation.where(:issue_to => [copy] + copy.descendants.to_a, :relation_type => 'copied_to').count
+        assert_equal [attachment.disk_filename, 0], copy.attachments.pick(:disk_filename, :downloads)
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    field&.destroy!
+    project&.reload&.destroy!
+    role&.destroy!
+    reader&.destroy!
+    user&.destroy!
+  end
+
+  test 'issue creation copies across projects with category remapping and board limits' do
+    https!
+    user = User.generate!(:language => 'en')
+    role = Role.generate!(:permissions => [:view_issues, :add_issues, :copy_issues])
+    source, target = Array.new(2) {Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])}
+    [source, target].each {|project| User.add_to_project(user, project, role)}
+    token = Token.create!(:user => user, :action => 'api')
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0', :link_copied_issue => 'yes',
+                    :cross_project_issue_relations => '0') do
+        default = Version.generate!(:project => target)
+        target.update!(:default_version_id => default.id)
+        category = IssueCategory.create!(:project => source, :name => 'Backend')
+        mapped = IssueCategory.create!(:project => target, :name => category.name)
+        version = Version.generate!(:project => source)
+        attrs = {:project => source, :tracker_id => 1, :author => user, :status_id => 5}
+        original = Issue.generate!(attrs.merge(:category => category, :fixed_version => version))
+        Issue.generate!(attrs.merge(:parent_issue_id => original.id))
+        IssueBoardLimit.create!(:project => target, :issue_status => Tracker.find(1).default_status, :maximum_issues => 1)
+        path = "/projects/#{target.identifier}/issues.xml?copy_from=#{original.id}&copy_subtasks=1"
+        assert_issue_changes([[:post, path, {}, 201], [:post, path, {}, 422]], {'X-Redmine-API-Key' => token.value})
+        assert_equal [[mapped.id, default.id]], target.issues.pluck(:category_id, :fixed_version_id)
+        assert_empty target.issues.first.relations
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    source&.reload&.destroy!
+    target&.reload&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
   test 'issue creation matches Rails defaults, fields, watchers and WIP rejection' do
     https!
     user = User.generate!(:language => 'en')
@@ -798,6 +888,21 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
             messages = ActionMailer::Base.deliveries.drop(before)
             assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('issue_mail')
             assert_equal [reader.mail, reader.mail], messages.flat_map(&:to)
+          end
+          clear_enqueued_jobs
+          before = ActionMailer::Base.deliveries.size
+          path = "/projects/#{project.id}/issues.json?copy_from=#{parent.id}&link_copy=1&copy_subtasks=1"
+          steps = [[:post, path, {:subject => 'Linked copy', :done_ratio => 80}, 201]]
+          assert_resource_writes(steps, {'X-Redmine-API-Key' => token.value}, :issue, []) do |target, result|
+            jobs = enqueued_jobs.select {|job| job[:job] == WebhookJob}
+            assert_equal jobs.pluck(:args), result.fetch('hooks'), target
+            perform_enqueued_jobs(:only => Mailer::DeliveryJob)
+            messages = ActionMailer::Base.deliveries.drop(before)
+            # The Python harness drains update mail before the independent creation queue.
+            assert_equal [reader.mail] * 5, messages.flat_map(&:to)
+            updates, additions = messages.partition {|mail| !mail.subject.include?('] (New) ')}
+            assert_equal 2, additions.size
+            assert_equal (updates + additions).map {|mail| [mail.to.first, mail.subject]}, result.fetch('issue_mail')
           end
         end
       end

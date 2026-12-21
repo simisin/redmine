@@ -36,7 +36,7 @@ def _optional(value):
     return None if value in (None, "") else identifier(value)
 
 
-def _tracker(db, access, pid, requested):
+def _tracker(db, access, pid, requested, inherited, errors):
     grants = [tracker_ids(role["settings"], "add_issues") for role in access.roles[pid]
               if "add_issues" in permissions_for([role])]
     rows = _rows(db, """
@@ -44,7 +44,13 @@ def _tracker(db, access, pid, requested):
         WHERE pt.project_id=? ORDER BY t.position,t.id
     """, (pid,))
     allowed = {t["id"]: t for t in rows if access.admin or any(g is None or t["id"] in g for g in grants)}
-    return allowed.get(_optional(requested), next(iter(allowed.values()), None))
+    selection = allowed.get(_optional(requested))
+    if selection or not inherited:
+        return selection or next(iter(allowed.values()), None)
+    candidate = next((t for t in rows if t["id"] == inherited), rows[0] if rows else None)
+    if candidate and candidate["id"] not in allowed:
+        errors.append(FieldError("tracker", "invalid"))
+    return candidate
 
 
 def _rules(db, roles, tracker, status):
@@ -70,13 +76,13 @@ def _rules(db, roles, tracker, status):
             for field, grants in rules.items() if grants.keys() == roles}
 
 
-def workflow(db, access, pid, attrs):
-    tracker = _tracker(db, access, pid, attrs.get("tracker_id"))
+def workflow(db, access, pid, attrs, errors, *, source=None, child=False):
+    tracker = _tracker(db, access, pid, attrs.get("tracker_id"), source and source["tracker_id"], errors)
     if not tracker:
         return None, None, {}
     role_ids = workflow_roles(db, access, pid)
     # The reporter is the author. Assignment happens after the initial transition.
-    choices = _rows(db, f"""
+    choices = [] if child else _rows(db, f"""
         SELECT DISTINCT s.* FROM issue_statuses s JOIN workflows w ON w.new_status_id=s.id
         WHERE w.type='WorkflowTransition' AND w.tracker_id=? AND w.old_status_id=0
         AND (w.author=1 OR w.assignee=0) AND w.role_id IN ({_marks(role_ids)}) ORDER BY s.position,s.id
@@ -163,7 +169,8 @@ def flag_value(flag):
     return flag is not None and str(flag).lower() not in ("false", "0", "f", "off", "")
 
 
-def values_for(db, project, access, attrs, tracker, status, rules, today, settings, errors, *, current=None):
+def values_for(db, project, access, attrs, tracker, status, rules, today, settings, errors, *,
+               current=None, copied=None, child=False):
     pid = project["id"]
     bits = tracker["fields_bits"] or 0
     disabled = {name for i, name in enumerate(CORE_FIELDS) if bits & (1 << i)}
@@ -172,6 +179,13 @@ def values_for(db, project, access, attrs, tracker, status, rules, today, settin
         # A partial edit inherits stored values, including fields the actor cannot edit.
         existing = {field: current[field] for field in CORE_FIELDS if field != "parent_issue_id" and field not in disabled}
         attrs = {**existing, "subject": current["subject"], **attrs}
+    if copied:
+        inherited = {k: copied[k] for k in (*CORE_FIELDS, "subject") if k != "parent_issue_id" and k not in disabled}
+        if not child:
+            for key in ("start_date", "due_date", "fixed_version_id"):
+                if not inherited.get(key):
+                    inherited.pop(key, None)
+        attrs = {**inherited, **attrs}
     subject = _text_field(attrs.get("subject"))
     if not subject or not subject.strip():
         errors.append(FieldError("subject", "blank"))
@@ -183,12 +197,16 @@ def values_for(db, project, access, attrs, tracker, status, rules, today, settin
     if description and (not current or description != current["description"]):
         description = re.sub(r"\r\n?|\n", "\r\n", description)
     private = current["is_private"] if current else tracker["private_by_default"]
+    if copied:
+        private = copied["is_private"]
     own = not current or current["author_id"] == access.uid
     if rules.get("is_private") != "readonly" and (
         access.permits(pid, "set_issues_private") or own and access.permits(pid, "set_own_issues_private")
     ):
+        if copied and not child and tracker["private_by_default"]:
+            private = True
         private = flag_value(attrs.get("is_private", private))
-    elif not current:
+    elif not current and not copied:
         private = False
     priority = _optional(attrs.get("priority_id"))
     row = db.execute("""
