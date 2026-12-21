@@ -2310,6 +2310,98 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  {
+    'common_mark' => [
+      "Guide\n=====\n\nIntro", "Part\r\n----\r\n\r\n##1\r\n\r\n~~~ ruby\r\n## Hidden\r\n~~~\r\n\r\n### Child",
+      "## End", "## Revised"
+    ],
+    'textile' => [
+      "h1. Guide\n\n<pre class=\"example\">Intro</pre>",
+      "h2(section)[en].\tPart\r\n\r\n<pre><code class=\"ruby\">\r\n\r\nh2. Hidden\r\n</code></pre>\r\n\r\nh3. Child",
+      "h2. End", "h2. Revised"
+    ]
+  }.each do |format, (intro, middle, last, replacement)|
+    test "wiki writes compare #{format} section conflicts, history and callbacks" do
+      https!
+      user = User.generate!(:language => 'en')
+      role = Role.generate!(:permissions => [:view_wiki_pages, :edit_wiki_pages, :use_webhooks])
+      project = Project.generate!(:enabled_module_names => %w[wiki])
+      User.add_to_project(user, project, role)
+      wiki = project.wiki || Wiki.create!(:project => project, :start_page => 'Wiki')
+      wiki.add_watcher(user)
+      user.pref.update!(:no_self_notified => '0')
+      hook = Webhook.new(:user => user, :events => %w[wiki_page.created wiki_page.updated],
+                         :active => true, :url => 'https://receiver.example/sections')
+      hook.save!(:validate => false)
+      hook.projects << project
+      token = Token.create!(:user => user, :action => 'api')
+      headers = {'X-Redmine-API-Key' => token.value}
+      path = "/projects/#{project.id}/wiki/Section.json"
+      with_settings(:text_formatting => format, :notified_events => %w[wiki_content_added wiki_content_updated],
+                    :webhooks_enabled => '1', :wiki_compression => 'gzip') do
+        text = [intro, middle, last].join("\r\n\r\n")
+        formatter = Redmine::WikiFormatting.formatter.new(text)
+        section, digest = formatter.get_section(2)
+        assert_equal middle, section
+        edit = "#{path}?section=2&section_hash=#{digest}"
+        sibling = "#{path}?section=4&section_hash=#{formatter.get_section(4).last}"
+        steps = [
+          [:put, path, {:text => text}, 201],
+          [:patch, sibling, {:text => "#{last}\n\nUpdated"}, 204],
+          [:put, edit, {:text => replacement, :comments => 'Section edit', :version => 1}, 204],
+          [:patch, edit, {:text => 'Stale'}, 409],
+          [:patch, "#{path}?section=2", {:text => replacement, :comments => 'Unchanged'}, 204],
+          [:put, "#{path}?section=2", {:text => ''}, 204],
+          [:put, "#{path}?section=1", {:text => ''}, 422]
+        ]
+        assert_write_callbacks(steps, headers, :wiki_page)
+      end
+    ensure
+      https!(false)
+      hook&.destroy!
+      token&.destroy!
+      project&.reload&.destroy!
+      role&.destroy!
+      user&.destroy!
+    end
+  end
+
+  test 'wiki writes extract section text and tokens like the Rails formatters' do
+    inputs = {
+      'common_mark' => [
+        "# Intro\n\n~~~\n---\n# Hidden\n~~~\n# Visible",
+        "Preamble\n# Heading\n\n```ruby\n## Hidden\n```\n## Section\n# End\n",
+        "One\r\n===\r\nChild\r\n---\r\n\r\n##1\r\n## Part\r\n\r\n### Details\r\nDone\r\n====",
+        "## Section\n\n#123\n\n### Child\n\n~~~\n# Literal\n~~~\n\n## Next"
+      ],
+      'textile' => [
+        "h1. Title\n\n<pre class=\"code\">\n\nh1. Hidden\n\n</pre>\n\nh1. Visible",
+        "h1. Parent\n\nh2>. Right\n\nh3{color:red}. Red\n \nh2.\tNext\nh1. Still text",
+        "h1. Intro\n\n<kbd>\n\nh1. Ignored\n\n</kbd>\n\nh2. Part\n\n<notextile>\n\nh1. Raw\n\n</notextile>",
+        "h1. Start\r\n\r\nh2. Café\r\n\r\n<pre><code class=\"ruby\">\r\n\r\nh1. Raw\r\n\r\n</code></pre>"
+      ]
+    }
+    expected = inputs.flat_map do |format, texts|
+      texts.flat_map do |text|
+        formatter = Redmine::WikiFormatting.formatter_for(format).new(text)
+        (1..5).map {|index| formatter.get_section(index)}
+      end
+    end
+    script = <<~PYTHON
+      import json, sys
+      sys.path.insert(0, sys.argv[1])
+      from python_core_wiki_sections import extract_sections, section_hash
+      sections = [extract_sections(text, fmt, index)[1] for fmt, texts in json.load(sys.stdin).items()
+                  for text in texts for index in range(1, 6)]
+      print(json.dumps([[section, section_hash(section)] for section in sections]))
+    PYTHON
+    output, error, status = Open3.capture3(
+      'python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s, :stdin_data => JSON.generate(inputs)
+    )
+    assert status.success?, error
+    assert_equal expected, JSON.parse(output)
+  end
+
   test 'wiki writes move nested pages across projects and route callbacks to the destination' do
     https!
     set_tmp_attachments_directory

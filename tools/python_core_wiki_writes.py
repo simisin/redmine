@@ -21,7 +21,8 @@ from python_core_storage import FileChanges
 from python_core_webhooks import DeliveryLimit, enqueue_wiki
 from python_core_wiki import SEGMENT_SAFE, _one, _page, _redirect, _titleize, wiki_item
 from python_core_wiki_mail import enqueue
-from python_core_write_fields import decode_record
+from python_core_wiki_sections import update_section
+from python_core_write_fields import decode_wiki
 from python_core_writes import FieldError, WriteResponse, identifier, validation_errors
 
 FIELDS = {"text", "comments", "version", "title", "parent_id", "parent_title", "wiki_id",
@@ -280,7 +281,8 @@ def _remove_selected(db, storage, page_id, ids):
 
 def change_wiki(path, route, method, credential, query, headers, body, language, *, host, files, thumbnails):
     delete = method == "DELETE"
-    params = query_parameters(query, {"todo", "reassign_to_id"} if delete else {"include"})
+    options = {"todo", "reassign_to_id"} if delete else {"include", "section", "section_hash"}
+    params = query_parameters(query, options)
     if delete and body or params.get("include", "attachments") != "attachments":
         raise InvalidProjectQuery
     origin = "https://" + host.decode("ascii")
@@ -311,8 +313,8 @@ def change_wiki(path, route, method, credential, query, headers, body, language,
         now = datetime.now(UTC)
         if delete:
             return _delete(db, storage, source, page, params, hooks, now, protect)
-        attrs = decode_record("wiki_page", headers, body)
-        if attrs.keys() - FIELDS:
+        attrs = decode_wiki(headers, body, params)
+        if attrs.keys() - FIELDS or "section_hash" in params and "section" not in params:
             raise InvalidProjectQuery
         target, title, parent = _placement(db, caller, source, page, title, attrs)
         project, wiki, grants = target.project, target.wiki, target.grants
@@ -320,6 +322,19 @@ def change_wiki(path, route, method, credential, query, headers, body, language,
         moving = page is not None and wid != source.wid
         current = _one(db.execute("SELECT id,text,version FROM wiki_contents WHERE page_id=? LIMIT 2", (page_id,)).fetchall())
         text, comments = _text_field(attrs.get("text")), _text_field(attrs.get("comments"))
+        if "section" in params:
+            index = identifier(params["section"])
+            token = params.get("section_hash", "")
+            if text is None or not isinstance(token, str):
+                raise InvalidProjectQuery
+            if not current:
+                raise ProjectNotFound
+            setting = db.execute("SELECT value FROM settings WHERE name='text_formatting'").fetchone()
+            text = update_section(current["text"], setting[0] if setting else "common_mark", index, text, token)
+            if text is None:
+                return WriteResponse(409)
+            # A concurrent edit elsewhere on this page does not invalidate the section.
+            attrs["version"] = current["version"]
         errors = []
         if not text or not text.strip():
             errors.append(FieldError("text", "blank"))
