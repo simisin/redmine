@@ -12,7 +12,7 @@ from pathlib import Path
 
 from python_catalog import MAX_ROWS, MAX_VALUES, LoginRequired, _boolean, document
 from python_core_auth import Caller
-from python_core_issue_includes import add_includes, issue_includes, relation_item, relations_for
+from python_core_issue_includes import add_includes, issue_includes, issue_prose, relation_item, relations_for
 from python_core_locale import anonymous_name, caller_language
 from python_core_queries import CONDITIONS, CUSTOM_FIELD, apply_conditions, custom_group, query_page, saved_issue_query
 from python_core_projects import (
@@ -397,7 +397,7 @@ def done_ratio(row, settings):
     return row["done_ratio"]
 
 
-def _items(db, rows, access, settings, resolve):
+def _items(db, rows, access, settings, resolve, *, html=False):
     estimates, times = _totals(db, rows, access)
     people = resolve({_id(r[k]) for r in rows for k in ("author_id", "assigned_to_id") if r[k]})
     items = {}
@@ -415,7 +415,7 @@ def _items(db, rows, access, settings, resolve):
         item["status"]["is_closed"] = _boolean(row["is_closed"])
         if row["parent_id"] is not None:
             item["parent"] = {"id": _id(row["parent_id"])}
-        item.update(subject=_text(row["subject"], required=True), description=_text(row["description"]),
+        item.update(subject=_text(row["subject"], required=True), description=issue_prose(row["description"], html),
                     start_date=_date(row["start_date"]), due_date=_date(row["due_date"]),
                     done_ratio=done_ratio(row, settings), is_private=_boolean(row["is_private"]), estimated_hours=_hours(row["estimated_hours"]),
                     total_estimated_hours=_hours(estimates.get(iid, row["estimated_hours"])))
@@ -568,7 +568,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         if detail and not rows:
             raise ProjectUnavailable if caller else LoginRequired
         resolve = access.resolve_names(db, settings, language)
-        items = _items(db, rows, access, settings, resolve)
+        items = _items(db, rows, access, settings, resolve, html=render_detail is not None)
         if items and requested:
             add_includes(db, access, items, requested, bool(detail), origin, thumbnails, resolve,
                          numbered=render_detail is not None)

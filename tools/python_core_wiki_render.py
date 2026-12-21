@@ -221,7 +221,8 @@ def _replace_toc(markup, headings):
 class HeadingTargets:
     """Resolve forward references after all pages have claimed their document IDs."""
 
-    def __init__(self, reserved=(), multiple=False):
+    def __init__(self, reserved=(), multiple=False, reserved_pattern=None):
+        self.reserved_pattern = reserved_pattern
         self.used = set(reserved)
         self.multiple = multiple
         self.names = {}
@@ -234,7 +235,7 @@ class HeadingTargets:
     def allocate(self, page, anchor):
         base = self._base(page, anchor or "heading")
         name = base
-        while name in self.used:
+        while name in self.used or (self.reserved_pattern and self.reserved_pattern.fullmatch(name)):
             self.counts[base] += 1
             name = f"{base}-{self.counts[base] + 1}"
         self.used.add(name)
@@ -257,10 +258,18 @@ class HeadingTargets:
         return re.sub(rb'data-wiki-section="([0-9]+)"', href, output)
 
 
+ATTACHMENT_REFERENCE = re.compile(
+    r'(?:^|(?<=[\s(,\[>\-]))(!)?attachment:'
+    r'(?:&quot;((?:(?!&quot;)[^<>\r\n]){1,1024})&quot;|([^\s<>]{1,1024}?))'
+    r'(?=$|[,\s\]<]|[^\w\s](?:$|[^A-Za-z0-9_/]))'
+)
+
+
 class Expansions:
     """Share expansion limits across the entire document, including repeated sibling calls."""
 
-    def __init__(self, pages, *, pdf=False, issues=None):
+    def __init__(self, pages, *, pdf=False, issues=None, attachments=None):
+        self.attachments = attachments
         self.issues = {int(iid): issue for iid, issue in (issues or {}).items()}
         self.issue_bytes = 0
         self.pdf = pdf
@@ -604,16 +613,35 @@ class WikiMarkup(HTMLParser):
         else:
             self.prose.append(escape(data))
 
+    def _references(self, text):
+        # Included Wiki pages never inherit the host issue's attachment namespace.
+        files = self.expansions.attachments
+        if self.stack or files is None or "attachment:" not in text:
+            return self.expansions.references(text, self.origin)
+        parts = []
+        start = 0
+        for match in ATTACHMENT_REFERENCE.finditer(text):
+            parts.append(self.expansions.references(text[start:match.start()], self.origin))
+            file = files.get(unescape(match[2] or match[3]).casefold())
+            if match[1] or not file:
+                parts.append(match[0].removeprefix("!"))
+            else:
+                link = f'<a class="attachment" href="{escape(file["path"])}">{escape(file["name"])}</a>'
+                parts.append(self.expansions.issue_link(link))
+            start = match.end()
+        parts.append(self.expansions.references(text[start:], self.origin))
+        return "".join(parts)
+
     def _flush(self):
         # Only escaped text and plain emphasis tags can appear in a formatted label.
         if self.prose:
             text = "".join(self.prose)
             start = 0
             for match in WIKI_LINK.finditer(text):
-                self.parts.append(self.expansions.references(text[start:match.start()], self.origin))
+                self.parts.append(self._references(text[start:match.start()]))
                 self.parts.append(self._link(match))
                 start = match.end()
-            self.parts.append(self.expansions.references(text[start:], self.origin))
+            self.parts.append(self._references(text[start:]))
             self.prose.clear()
 
     def _link(self, match):
@@ -689,6 +717,26 @@ def _format(text, formatting):
         paragraphs = re.split(r"\n{2,}", escape(text).replace("\r\n", "\n").replace("\r", "\n"))
         return "\n\n".join("<p>" + part.replace("\n", "<br>") + "</p>" for part in paragraphs if part)
     raise ValueError("Unknown Wiki formatter")
+
+
+def issue_fragments(blocks, formatting, links, images, attachments, includes, issues, recent):
+    """Keep headings, attachment scope and expansion limits consistent across a single issue."""
+    # Keep hidden journal numbers unavailable as heading targets without passing any hidden IDs.
+    targets = HeadingTargets(["history", *blocks], reserved_pattern=re.compile(r"(?:note|change)-[0-9]+"))
+    expansions = Expansions(includes, issues=issues, attachments=attachments)
+    remaining = MAX_OUTPUT
+    result = {}
+    for name, text in blocks.items():
+        # A fragment has its own section links but can never be a Wiki page title.
+        parser = WikiMarkup(("issue", name), links, targets=targets, images=images, recent=recent,
+                            expansions=expansions)
+        parser.feed_source(text, formatting, draft=True)
+        fragment = targets.resolve(parser.result().encode())
+        remaining -= len(fragment)
+        if remaining < 0:
+            raise ValueError("Excessive issue markup")
+        result[name] = fragment.decode()
+    return json.dumps(result, ensure_ascii=False).encode()
 
 
 def preview(title, text, formatting, images, links, parent, recent=None, includes=None, issues=None):
@@ -802,7 +850,10 @@ if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
     resource.setrlimit(resource.RLIMIT_AS, (1536 << 20, 1536 << 20))
     payload = json.load(sys.stdin)
-    result = preview(**payload) if payload.pop("preview", False) else render(**payload)
+    if "blocks" in payload:
+        result = issue_fragments(**payload)
+    else:
+        result = preview(**payload) if payload.pop("preview", False) else render(**payload)
     if len(result) > MAX_OUTPUT:
         raise ValueError("Excessive Wiki output")
     sys.stdout.buffer.write(result)

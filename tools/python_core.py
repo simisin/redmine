@@ -600,7 +600,8 @@ class PythonCore:
                         origin = f"{scheme}://{self.host.decode('ascii')}"
                         if credential:
                             if issue_view:
-                                reader = partial(reader, downloads=self.files is not None
+                                reader = partial(reader, wiki_enabled=_accepts(self.wiki_mode, header),
+                                                 downloads=self.files is not None
                                                  and _accepts(self.download_mode, header))
                             elif reader is read_wiki_view:
                                 reader = partial(reader, issue_links=_accepts(self.issue_mode, header),

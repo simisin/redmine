@@ -5955,6 +5955,114 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn('href="/issues/1"', result.text)
             self.assertNotIn("長" * 98, result.text)
 
+    async def test_wiki_issue_markup_preserves_history_and_raw_api_fields(self):
+        oauth, key = self._wiki_issue_credentials()
+        description = ("# note-2\n\n## note-1\n\n{{toc}}\n\n**Release** #5 and #2, [[abc|Read more]]\n\n"
+                       "|Item|Owner|\n|---|---|\n|Ship|Team|\n\n{{include(abc)}}")
+        note = "## note-2\n\n*Edited* #note-2 and [[#note-2|Section]]\n\n`#1 attachment:info.pdf`"
+        self.db.executescript("""
+            UPDATE oauth_access_tokens SET scopes=scopes || ' view_issues';
+            UPDATE journals SET user_id=23 WHERE id=2;
+            UPDATE wiki_contents SET text='## history\n\nExpanded {{issue(1)}}' WHERE page_id=2;
+        """)
+        with self.db:
+            self.db.execute("UPDATE issues SET description=? WHERE id=1", (description,))
+            self.db.execute("UPDATE journals SET notes=? WHERE id=1", (note,))
+        async with self._editor_client(issue_mode="oauth+api-key") as client:
+            for headers in (key, oauth):
+                page = await client.get("/issues/1", headers=headers)
+                self.assertEqual(200, page.status_code)
+                for part in ('id="issue_description_wiki" class="wiki"', '<strong>Release</strong>',
+                             '<table>', '<td>Ship</td>', 'class="wiki-page"', 'Expanded ', 'href="/issues/1"',
+                             'href="/issues/5"', 'id="history-2"', 'id="note-2-2"', 'href="#note-2-2"',
+                             'id="journal-1-notes" class="wiki journal-note"', '<em>Edited</em>',
+                             'href="#note-2">#note-2</a>', 'href="#note-2-3">Section</a>',
+                             '<code>#1 attachment:info.pdf</code>'):
+                    self.assertIn(part, page.text)
+                self.assertEqual(1, page.text.count('id="note-2"'))
+                for hidden in ('id="journal-2-notes"', 'id="note-1"', 'Private note', 'href="/issues/2"', 'Hidden subject'):
+                    self.assertNotIn(hidden, page.text)
+                data = (await client.get("/issues/1.json?include=journals", headers=headers)).json()["issue"]
+                self.assertEqual(description, data["description"])
+                self.assertEqual(note, data["journals"][0]["notes"])
+                xml = await client.get("/issues/1.xml?include=journals", headers=headers)
+                self.assertIn("**Release** #5", xml.text)
+                self.assertIn("*Edited* #note-2", xml.text)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+            denied = await client.get("/issues/1", headers=oauth)
+            self.assertEqual(200, denied.status_code)
+            self.assertNotIn("Expanded ", denied.text)
+            self.assertNotIn('href="/projects/', denied.text)
+            self.db.executescript("DELETE FROM enabled_modules WHERE name='wiki';")
+            self.assertNotIn("Expanded ", (await client.get("/issues/1", headers=key)).text)
+
+    async def test_wiki_issue_files_are_local_to_the_host_and_require_downloads(self):
+        oauth, key = self._wiki_issue_credentials()
+        self.db.executescript("""
+            UPDATE oauth_access_tokens SET scopes=scopes || ' view_issues';
+            UPDATE attachments SET filename='Chart 1.png' WHERE id=1;
+            UPDATE attachments SET filename='chart 1.png' WHERE id=3;
+            UPDATE issues SET description='![Issue](Chart%201.png) attachment:"chart 1.png" {{include(abc)}}' WHERE id=1;
+            UPDATE journals SET notes='attachment:INFO.pdf. !attachment:info.pdf {{thumbnail(Chart 1.png,size=90)}}'
+                WHERE id=1;
+            UPDATE wiki_contents SET text='![Page](Chart%201.png) attachment:info.pdf' WHERE page_id=2;
+        """)
+        options = dict(issue_mode="oauth+api-key", files=self.path.parent / "files", thumbnails="images")
+        async with self._editor_client(download_mode="oauth", **options) as client:
+            page = await client.get("/issues/1", headers=oauth)
+            self.assertEqual(200, page.status_code)
+            self.assertIn("img-src 'self'", page.headers["content-security-policy"])
+            self.assertIn('src="/attachments/download/1/Chart%201.png" alt="Issue"', page.text)
+            self.assertIn('src="/attachments/download/3/chart%201.png" alt="Page"', page.text)
+            self.assertIn('class="attachment" href="/attachments/1">Chart 1.png</a>', page.text)
+            self.assertIn('href="/attachments/download/2/info.pdf">info.pdf</a>. attachment:info.pdf', page.text)
+            self.assertIn('src="/attachments/thumbnail/1/90"', page.text)
+            self.assertEqual(2, page.text.count('class="attachment"'))
+            denied = await client.get("/issues/1", headers=key)
+            self.assertEqual(200, denied.status_code)
+            self.assertNotIn("/attachments/", denied.text)
+            self.assertNotIn("img-src", denied.headers["content-security-policy"])
+        async with self._account_client(download_mode="oauth+api-key", **options) as client:
+            page = await client.get("/issues/1", headers=key)
+            self.assertIn('src="/attachments/download/1/', page.text)
+            self.assertNotIn('/attachments/download/3/', page.text)
+
+    async def test_wiki_issue_formatter_and_html_text_limits(self):
+        _, key = self._wiki_issue_credentials()
+        self.db.executescript("""
+            INSERT INTO settings VALUES('text_formatting','textile');
+            UPDATE issues SET description='h2. Plan' WHERE id=1;
+            UPDATE journals SET notes='*Done*' WHERE id=1;
+        """)
+        async with self._account_client(issue_mode="oauth+api-key") as client:
+            page = await client.get("/issues/1", headers=key)
+            self.assertIn('<h2 id="Plan">Plan', page.text)
+            self.assertIn('<strong>Done</strong>', page.text)
+            self.db.executescript("UPDATE settings SET value='none' WHERE name='text_formatting';")
+            with self.db:
+                self.db.execute("INSERT INTO journal_details VALUES(91,1,'attr','description',?,?)",
+                                ("<old>" + "c" * 5000, "<tag>" + "a" * 5000))
+                self.db.execute("UPDATE issues SET description=? WHERE id=1", ("<tag>" + "a" * 5000,))
+                self.db.execute("UPDATE journals SET notes=? WHERE id=1", ("*Done* " + "b" * 5000,))
+            page = await client.get("/issues/1.html", headers=key)
+            self.assertIn("<del>&lt;old&gt;" + "c" * 5000 + "</del>", page.text)
+            self.assertIn("&lt;tag&gt;" + "a" * 5000, page.text)
+            self.assertIn("*Done* " + "b" * 5000, page.text)
+            self.assertEqual(503, (await client.get("/issues/1.json", headers=key)).status_code)
+            with self.db:
+                self.db.execute("UPDATE journals SET notes=? WHERE id=1", ("a" * 49153,))
+            self.assertEqual(503, (await client.get("/issues/1", headers=key)).status_code)
+
+    async def test_wiki_issue_markup_limits_total_visible_prose(self):
+        _, key = self._wiki_issue_credentials()
+        with self.db:
+            self.db.executemany("INSERT INTO journals VALUES(?,'Issue',1,23,?,'2025-02-01','2025-02-01',NULL,1)",
+                                [(i, "z" * 49000) for i in range(10, 32)])
+        async with self._account_client(issue_mode="oauth+api-key") as client:
+            self.assertEqual(200, (await client.get("/issues/1", headers=key)).status_code)
+            self.db.executescript("UPDATE journals SET private_notes=0 WHERE id>=10;")
+            self.assertEqual(503, (await client.get("/issues/1", headers=key)).status_code)
+
     async def test_wiki_note_targets_match_unfiltered_chronology_and_preserve_api(self):
         oauth, key = self._wiki_issue_credentials()
         self.db.executescript("""
