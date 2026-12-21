@@ -34,8 +34,9 @@ def link_name(reference):
     return project, page, section
 
 
-CHILD_PAGES = re.compile(
-    r"(!)?\{\{child_pages(?:\(([^\r\n]{0,1024}?)\))?(\r?\n[\s\S]*?\r?\n)?\}\}", re.I | re.ASCII
+PAGE_LIST = re.compile(
+    r"(?P<escaped>!)?\{\{(?P<name>child_pages|recent_pages)(?:\((?P<args>[^\r\n]{0,1024}?)\))?"
+    r"(?P<block>\r?\n[\s\S]*?\r?\n)?\}\}", re.I | re.ASCII
 )
 
 
@@ -55,16 +56,21 @@ def _macro_args(raw):
     return [re.sub(r'^"(.*)"$', r'\1', arg).replace('""', '"') for arg in args]
 
 
-def child_options(match, current):
-    """Mirror Redmine's trailing options and the depth semantics of acts_as_tree."""
-    args = _macro_args(match[2] or "")
+def macro_options(raw, keys):
+    """Consume only supported trailing options, as in extract_macro_options."""
+    args = _macro_args(raw)
     options = {}
     while args:
         key, _, value = args[-1].partition("=")
-        if key.lower() not in ("depth", "parent") or not value:
+        if key.lower() not in keys or not value:
             break
         options[key.lower()] = re.sub(r'^"(.*)"$', r'\1', value)
         args.pop()
+    return args, options
+
+
+def child_options(match, current):
+    args, options = macro_options(match["args"] or "", ("depth", "parent"))
     number = re.match(r"\s*\+?([0-9]+)", options.get("depth", ""))
     depth = int(number[1]) if number else 0
     if args:

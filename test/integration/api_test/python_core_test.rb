@@ -3950,6 +3950,47 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     redirect&.destroy!
   end
 
+  test 'native wiki recent pages match Rails time labels, limits and tied updates' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    path = '/projects/ecookbook/wiki/Another_page'
+    content = WikiPage.find(2).content
+    previous = content.text
+    stamps = WikiContent.where(:page_id => [1, 2, 5, 6]).pluck(:page_id, :updated_on)
+    content.update_column(:text, <<~TEXT)
+      {{recent_pages(time=true)}}
+
+      {{recent_pages(project=ecookbook, days=3, limit=1)}}
+
+      {{recent_pages(project=missing)}}
+
+      !{{recent_pages}}
+    TEXT
+    WikiContent.where(:page_id => [5, 6]).update_all(:updated_on => 2.hours.ago)
+    WikiContent.where(:page_id => 2).update_all(:updated_on => 1.day.ago)
+    WikiContent.where(:page_id => 1).update_all(:updated_on => 8.days.ago)
+    log_user('jsmith', 'jsmith')
+    with_settings(:text_formatting => 'none') do
+      get path
+      assert_response :success
+      items = lambda do |page|
+        page.css('ul > li > a').map {|a| [a['href'], a.parent.text.strip]}
+      end
+      expected = items.call(css_select('.wiki.wiki-page').first)
+      assert_equal 4, expected.size
+      assert_equal 'Child 2 (about 2 hours)', expected.first.last
+      result = native_responses([path], :auth_headers => headers).first
+      assert_equal 200, result['status']
+      article = Nokogiri::HTML(result['wiki_html']).at_css('article')
+      assert_equal expected, items.call(article)
+      assert_equal 1, article.text.scan('{{recent_pages}}').size
+    end
+  ensure
+    content.update_column(:text, previous) if content && previous
+    stamps&.each {|id, stamp| WikiContent.where(:page_id => id).update_all(:updated_on => stamp)}
+    token&.destroy!
+  end
+
   test 'native wiki child pages match Rails link order, depth and parent selection' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}

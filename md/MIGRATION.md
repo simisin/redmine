@@ -445,6 +445,14 @@ Install `python -m pip install -r requirements-python-wiki.txt` in the service e
 
 Test the same Wiki with `bundle exec rails test test/integration/api_test/python_core_test.rb -i /native_wiki_date_index/`. Compare page order, historical TXT, archive names, entry bytes, local DOS timestamps and UTC extra fields. Check PDF text and installed fonts with a multilingual fixture. The offline renderer supports CommonMark, Textile and plain text. Keep Rails for browser sessions, plugins, other macros and exact Rails formatting.
 
+#### Recently updated Wiki pages
+
+Use `{{recent_pages}}` for the last seven days. The list includes updates exactly on the cutoff. It sorts by current content update time, then by page ID, both descending. Stored revisions also use the current list. Add `days=3`, `limit=5` or `time=true` for a shorter window, a maximum count or English relative times.
+
+Use `{{recent_pages(project=cookbook, include_subprojects=true)}}` to include the named project's descendants. Supply the project identifier. Each project must have an enabled Wiki and grant the caller permission to view it. The reader applies these checks before the limit. A hidden or missing project produces no list. Authorized projects with no matching pages produce an empty list.
+
+Keep SQLite timestamps in Rails UTC format. Each document uses one clock and shares results across identical project selections. Allow 32 project selections, 256 projects per selection, 256 rows per list and 4,096 rows of list metadata per document. Escape an example with `!{{recent_pages}}`. Verify the result with `python -m unittest python_tests.test_python_core -k wiki_recent_pages` and `bundle exec rails test test/integration/api_test/python_core_test.rb -i /native_wiki_recent_pages/`.
+
 #### Wiki child pages
 
 Use `{{child_pages}}` for the current page, `{{child_pages(Guide, parent=1, depth=2)}}` for a named subtree or `{{child_pages(project:Guide)}}` for another visible Wiki. A new draft needs an explicit page name. Use `!{{child_pages}}` for a literal example. Siblings follow title order. A positive depth counts levels below the root. Omitted or zero depth visits the whole subtree. Any supplied parent value includes the root, as in Rails.
@@ -809,7 +817,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, migrate the Wiki recent_pages macro. Compare time windows, subproject visibility, sorting and limits with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, migrate the Wiki include macro. Compare nested page selection, cycles, visibility, attachments and headings with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

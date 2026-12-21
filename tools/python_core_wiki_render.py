@@ -20,7 +20,7 @@ if __name__ == "__main__":
     # Isolated mode excludes the script directory. Import only from this installed tool directory.
     sys.path.append(str(Path(__file__).resolve().parent))
 
-from python_core_wiki_names import CHILD_PAGES, SEGMENT_SAFE, WIKI_LINK, child_options, link_name, title_key
+from python_core_wiki_names import PAGE_LIST, SEGMENT_SAFE, WIKI_LINK, child_options, link_name, title_key
 
 MAX_OUTPUT = 8 * 1024 * 1024
 STYLE = """
@@ -30,6 +30,7 @@ nav{display:flex;flex-wrap:wrap;gap:1rem;padding:.75rem 0;border-block:1px solid
 a{color:#155e9c;text-underline-offset:.2em}.wiki-page.new{color:#9f361f;text-decoration-style:dashed}
 .section-edit{float:right;font-size:.875rem;margin-left:1rem}img{max-width:100%;height:auto}
 h1,h2,h3{line-height:1.25;break-after:avoid}
+.recent-pages{padding-left:1.25rem}.recent-pages small{margin-left:.3em}
 li{padding:.2rem 0}ul.pages-hierarchy{border-left:2px solid #dbe4ec;list-style:none;padding-left:1.2rem}
 time,small{color:#536a7a}pre,code{background:#f2f5f8;white-space:pre-wrap}pre{padding:1rem}
 table{border-collapse:collapse}td,th{padding:.4rem;border:1px solid #cddae6}
@@ -91,6 +92,10 @@ def _nav(base, export, page=None, edits=False, version=None, create=False, edit=
     return '<nav aria-label="Wiki">' + "".join(f'<a href="{escape(url)}">{label}</a>' for url, label in links) + "</nav>"
 
 
+def _list_href(base, title, suffix):
+    return escape(base + _path(title) + suffix if base is not None else "#" + title)
+
+
 def _hierarchy(pages, base, *, root=None, suffix=""):
     children = defaultdict(list)
     for page in pages:
@@ -108,8 +113,8 @@ def _hierarchy(pages, base, *, root=None, suffix=""):
                 raise ValueError("Ambiguous Wiki hierarchy")
             seen.add(title)
             order.append(page)
-            url = base + _path(title) + suffix if base is not None else "#" + title
-            parts.append(f'<li><a href="{escape(url)}">{_pretty(title)}</a>{branch(title)}</li>')
+            href = _list_href(base, title, suffix)
+            parts.append(f'<li><a href="{href}">{_pretty(title)}</a>{branch(title)}</li>')
         return "".join(parts) + "</ul>"
 
     tree = branch(root)
@@ -241,7 +246,8 @@ class HeadingTargets:
 class WikiMarkup(HTMLParser):
     """Keep document structure and text, without formatter-supplied styles or embedded resources."""
 
-    def __init__(self, page, links, *, targets=None, origin=None, parent=None, images=None, local_files=False):
+    def __init__(self, page, links, *, targets=None, origin=None, parent=None, images=None, local_files=False,
+                 recent=None):
         super().__init__()
         self.page, self.links = page, links
         self.targets = targets or HeadingTargets()
@@ -254,21 +260,22 @@ class WikiMarkup(HTMLParser):
         self.literal = 0
         self.tokens = None
         self.calls = []
-        self.child_bytes = 0
-        self.child_lists = {}
+        self.recent = recent or {}
+        self.list_bytes = 0
+        self.lists = {}
 
     def feed_source(self, text, formatting, *, draft=False):
         # Protect macro arguments from emphasis, links and typographic substitutions.
         self.current = None if draft else self.page
-        if CHILD_PAGES.search(text):
-            prefix = "rmchild" + secrets.token_hex(12)
+        if PAGE_LIST.search(text):
+            prefix = "rmlist" + secrets.token_hex(12)
             self.tokens = re.compile(r"(<p>)?" + prefix + r"([0-9]+)z(?(1)</p>)")
 
             def reserve(match):
                 self.calls.append(match)
                 return f"{prefix}{len(self.calls) - 1}z"
 
-            text = CHILD_PAGES.sub(reserve, text)
+            text = PAGE_LIST.sub(reserve, text)
         self.feed(_format(text, formatting))
 
     def _literal(self, text):
@@ -276,18 +283,23 @@ class WikiMarkup(HTMLParser):
             return self.tokens.sub(lambda match: self.calls[int(match[2])][0], text)
         return text
 
-    def _children(self, match):
+    def _page_list(self, match):
         call = self.calls[int(match[2])]
-        if call[1]:
+        if call["escaped"]:
             literal = escape(call[0][1:])
             return f"<p>{literal}</p>" if match[1] else literal
 
+        name = call["name"].lower()
+
         def error(message):
-            return ('<div class="flash error">Error executing the <strong>child_pages</strong> macro '
+            return (f'<div class="flash error">Error executing the <strong>{name}</strong> macro '
                     f'({message})</div>')
 
-        if call[3]:
+        if call["block"]:
             return error("This macro does not accept a block of text")
+        if name == "recent_pages":
+            raw = call["args"] or ""
+            return self._cached_list((name, raw), self._recent_list, self.recent.get(raw))
         target, parent, depth = child_options(call, self.current)
         if target is None:
             return error("With no argument, this macro can be called from wiki pages only")
@@ -298,24 +310,42 @@ class WikiMarkup(HTMLParser):
         tree = item["children"]
         if "incomplete" in tree and (not depth or depth >= tree["incomplete"]):
             raise ValueError("Incomplete Wiki child hierarchy")
-        key = target, parent, min(depth or len(tree["pages"]), len(tree["pages"]))
-        if key not in self.child_lists:
-            markup = self._child_list(tree, item["local"], parent, depth)
-            self.child_lists[key] = markup, len(markup.encode())
-        markup, size = self.child_lists[key]
-        self.child_bytes += size
-        if self.child_bytes > MAX_OUTPUT:
-            raise ValueError("Excessive Wiki child page output")
+        key = name, target, parent, min(depth or len(tree["pages"]), len(tree["pages"]))
+        return self._cached_list(key, self._child_list, tree, item["local"], parent, depth)
+
+    def _cached_list(self, key, render, *args):
+        if key not in self.lists:
+            markup = render(*args)
+            self.lists[key] = markup, len(markup.encode())
+        markup, size = self.lists[key]
+        self.list_bytes += size
+        if self.list_bytes > MAX_OUTPUT:
+            raise ValueError("Excessive Wiki list output")
         return markup
 
+    def _list_path(self, base, local):
+        if local and self.targets.multiple:
+            return None, ""
+        if local and self.local_files:
+            return "", ".html"
+        return (self.origin or "") + base, ""
+
+    def _recent_list(self, result):
+        if not result:
+            return ""
+        if result.get("overflow"):
+            raise ValueError("Too many recent Wiki pages")
+        parts = ['<ul class="recent-pages">']
+        for page in result["pages"]:
+            title = page["title"]
+            base, suffix = self._list_path(page["base"], page["local"])
+            href = _list_href(base, title, suffix)
+            age = f' <small>({escape(page["age"])})</small>' if result["time"] else ""
+            parts.append(f'<li><a href="{href}">{_pretty(title)}</a>{age}</li>')
+        return "".join(parts) + "</ul>"
+
     def _child_list(self, tree, local, parent, depth):
-        base = (self.origin or "") + tree["base"]
-        suffix = ""
-        if local:
-            if self.targets.multiple:
-                base = None
-            elif self.local_files:
-                base, suffix = "", ".html"
+        base, suffix = self._list_path(tree["base"], local)
         pages = [p for p in tree["pages"] if (parent or p["level"]) and (not depth or p["level"] <= depth)]
         return _hierarchy(pages, base, root=None if parent else tree["root"], suffix=suffix)[0]
 
@@ -445,7 +475,7 @@ class WikiMarkup(HTMLParser):
 
         markup = "".join(self.parts)
         if self.tokens:
-            markup = self.tokens.sub(self._children, markup)
+            markup = self.tokens.sub(self._page_list, markup)
         markup = re.sub(r"<h([1-6])>(.*?)</h\1>", heading, markup, flags=re.S)
         return _replace_toc(markup, headings)
 
@@ -462,9 +492,9 @@ def _format(text, formatting):
     raise ValueError("Unknown Wiki formatter")
 
 
-def preview(title, text, formatting, images, links, parent):
+def preview(title, text, formatting, images, links, parent, recent=None):
     targets = HeadingTargets(PREVIEW_IDS)
-    parser = WikiMarkup(title, links, targets=targets, parent=parent, images=images)
+    parser = WikiMarkup(title, links, targets=targets, parent=parent, images=images, recent=recent)
     if text.strip():
         parser.feed_source(text, formatting, draft=parent is None)
     return targets.resolve(parser.result().encode()) or b'<p class="empty-preview">Nothing to preview</p>'
@@ -498,12 +528,12 @@ def _file_list(attachments):
     return "".join(parts) + "</ul></section>"
 
 
-def _article(page, formatting, base, targets, pdf, inline, links, origin, version):
+def _article(page, formatting, base, targets, pdf, inline, links, origin, version, recent):
     multiple = targets.multiple
     title = page["title"]
     parser = WikiMarkup(title, links, targets=targets, origin=None if inline else origin,
                         parent=title if inline and not version else None, local_files=not inline and not pdf,
-                        images=page.get("images"))
+                        images=page.get("images"), recent=recent)
     parser.feed_source(page["text"], formatting)
     parts = ['<article>']
     if inline and page.get("attachments"):
@@ -531,7 +561,8 @@ def _article(page, formatting, base, targets, pdf, inline, links, origin, versio
     return "".join(parts) + "</article>"
 
 
-def render(pages, project, base, formatting, pdf, multiple, inline, export, edits, version, links, origin, create=False):
+def render(pages, project, base, formatting, pdf, multiple, inline, export, edits, version, links, origin,
+           create=False, recent=None):
     title = project if multiple else pages[0]["title"].replace("_", " ")
     output = bytearray(_start(title).encode())
     if multiple:
@@ -549,7 +580,7 @@ def render(pages, project, base, formatting, pdf, multiple, inline, export, edit
         raise ValueError("Ambiguous Wiki link targets")
     targets = HeadingTargets((page["title"] for page in pages) if multiple else (), multiple)
     for page in pages:
-        output.extend(_article(page, formatting, base, targets, pdf, inline, links, origin, version).encode())
+        output.extend(_article(page, formatting, base, targets, pdf, inline, links, origin, version, recent).encode())
         if len(output) > MAX_OUTPUT:
             raise ValueError("Excessive markup")
     output.extend(b"</main></body></html>")

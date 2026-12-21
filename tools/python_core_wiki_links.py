@@ -10,7 +10,7 @@ from python_catalog import MAX_ROWS
 from python_core_projects import ProjectNotFound, ProjectUnavailable, project_row
 from python_core_resources import project_wiki, resource_permissions
 from python_core_wiki import WIKI_TITLE
-from python_core_wiki_names import CHILD_PAGES, SEGMENT_SAFE, WIKI_LINK, _titleize, child_options, link_name, title_key
+from python_core_wiki_names import PAGE_LIST, SEGMENT_SAFE, WIKI_LINK, _titleize, child_options, link_name, title_key
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
@@ -29,8 +29,8 @@ def _references(pages):
     refs = set()
     depths = {}
     for current, text in pages:
-        for call in CHILD_PAGES.finditer(text):
-            if call[1] or call[3]:
+        for call in PAGE_LIST.finditer(text):
+            if call["escaped"] or call["block"] or call["name"].lower() != "child_pages":
                 continue
             target, _, depth = child_options(call, current)
             if target:
