@@ -36,7 +36,7 @@ def link_name(reference):
 
 MAX_INCLUDE_DEPTH = 16
 WIKI_MACRO = re.compile(
-    r"(?P<escaped>!)?\{\{(?P<name>child_pages|recent_pages|include)(?:\((?P<args>[^\r\n]{0,1024}?)\))?"
+    r"(?P<escaped>!)?\{\{(?P<name>child_pages|recent_pages|include|collapse)(?:\((?P<args>[^\r\n]{0,1024}?)\))?"
     r"(?P<block>\r?\n[\s\S]*?\r?\n)?\}\}", re.I | re.ASCII
 )
 
@@ -55,6 +55,25 @@ def _macro_args(raw):
     while args and not args[-1]:
         args.pop()
     return [re.sub(r'^"(.*)"$', r'\1', arg).replace('""', '"') for arg in args]
+
+
+def reference_macros(text):
+    """Discover references in the same blocks that will be formatted independently."""
+    for call in WIKI_MACRO.finditer(text):
+        if call["escaped"]:
+            continue
+        if call["block"]:
+            if call["name"].lower() == "collapse":
+                yield from reference_macros(call["block"].strip())
+        else:
+            yield call
+
+
+def collapse_labels(call):
+    args = _macro_args(call["args"] or "")
+    if not args:
+        return "Show", "Hide"
+    return args[0], args[1] if len(args) > 1 else args[0]
 
 
 def macro_options(raw, keys):

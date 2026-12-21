@@ -21,7 +21,8 @@ if __name__ == "__main__":
     sys.path.append(str(Path(__file__).resolve().parent))
 
 from python_core_wiki_names import (
-    MAX_INCLUDE_DEPTH, SEGMENT_SAFE, WIKI_LINK, WIKI_MACRO, child_options, include_target, link_name, title_key,
+    MAX_INCLUDE_DEPTH, SEGMENT_SAFE, WIKI_LINK, WIKI_MACRO, child_options, collapse_labels, include_target, link_name,
+    title_key,
 )
 
 MAX_OUTPUT = 8 * 1024 * 1024
@@ -32,6 +33,13 @@ nav{display:flex;flex-wrap:wrap;gap:1rem;padding:.75rem 0;border-block:1px solid
 a{color:#155e9c;text-underline-offset:.2em}.wiki-page.new{color:#9f361f;text-decoration-style:dashed}
 .section-edit{float:right;font-size:.875rem;margin-left:1rem}img{max-width:100%;height:auto}
 h1,h2,h3{line-height:1.25;break-after:avoid}
+.wiki-collapse{border:1px solid #c5d5e3;border-radius:.55rem;margin:1rem 0;clear:both}
+.wiki-collapse>summary{padding:.65rem 1rem;cursor:pointer;color:#155e9c;background:#f1f6fa;border-radius:.5rem;font-weight:600}
+.wiki-collapse>summary:hover{background:#e6eff7}
+.wiki-collapse>summary:focus-visible{outline:3px solid #155e9c;outline-offset:2px}
+.wiki-collapse[open]>summary>.show-label,.wiki-collapse:not([open])>summary>.hide-label{display:none}
+.wiki-collapse>strong{display:block;padding:.5rem 1rem;background:#f1f6fa;break-after:avoid}
+.collapsed-text{padding:.1rem 1rem;display:flow-root}
 .recent-pages{padding-left:1.25rem}.recent-pages small{margin-left:.3em}
 li{padding:.2rem 0}ul.pages-hierarchy{border-left:2px solid #dbe4ec;list-style:none;padding-left:1.2rem}
 time,small{color:#536a7a}pre,code{background:#f2f5f8;white-space:pre-wrap}pre{padding:1rem}
@@ -245,10 +253,12 @@ class HeadingTargets:
         return re.sub(rb'data-wiki-section="([0-9]+)"', href, output)
 
 
-class Inclusions:
+class Expansions:
     """Share expansion limits across the entire document, including repeated sibling calls."""
 
-    def __init__(self, pages):
+    def __init__(self, pages, *, pdf=False):
+        self.pdf = pdf
+        self.blocks = 256
         self.pages = {int(pid): page for pid, page in (pages or {}).items()}
         self.calls = 256
         self.source = 1024 * 1024
@@ -265,10 +275,10 @@ class WikiMarkup(HTMLParser):
     """Keep document structure and text, without formatter-supplied styles or embedded resources."""
 
     def __init__(self, page, links, *, targets=None, origin=None, parent=None, images=None, local_files=False,
-                 recent=None, inclusions=None, stack=()):
+                 recent=None, expansions=None, stack=()):
         super().__init__()
         self.page, self.links = page, links
-        self.inclusions = inclusions or Inclusions(None)
+        self.expansions = expansions or Expansions(None)
         self.stack = stack
         self.nested_bytes = 0
         self.targets = targets or HeadingTargets()
@@ -289,7 +299,7 @@ class WikiMarkup(HTMLParser):
         # Protect macro arguments from emphasis, links and typographic substitutions.
         self.formatting = formatting
         if self.stack:
-            self.current = tuple(self.inclusions.pages[self.stack[-1]]["current"])
+            self.current = tuple(self.expansions.pages[self.stack[-1]]["current"])
         else:
             self.current = None if draft else ("", self.page)
         if WIKI_MACRO.search(text):
@@ -315,20 +325,40 @@ class WikiMarkup(HTMLParser):
             return error("Circular inclusion detected")
         if pid is not None and len(self.stack) >= MAX_INCLUDE_DEPTH:
             raise ValueError("Excessive Wiki inclusion depth")
-        page = self.inclusions.pages.get(pid)
+        page = self.expansions.pages.get(pid)
         if page is None:
             return error("Page not found")
-        self.inclusions.consume(page["text"])
+        self.expansions.consume(page["text"])
+        return self._nested(page["text"], page.get("images"), (*self.stack, pid))
+
+    def _collapse(self, call):
+        self.expansions.blocks -= 1
+        if self.expansions.blocks < 0:
+            raise ValueError("Too many collapsed Wiki blocks")
+        show, hide = collapse_labels(call)
+        text = (call["block"] or "").strip()
+        body = self._nested(text, self.images, self.stack) if text else ""
+        body = f'<div class="collapsed-text">{body}</div>'
+        if self.expansions.pdf:
+            label = f'<strong>{escape(show)}</strong>' if call["args"] else ""
+            return f'<div class="wiki-collapse">{label}{body}</div>'
+        name = ""
+        if not show.strip() or not hide.strip():
+            name = f' aria-label="{escape(show.strip() or hide.strip() or "Details")}"'
+        return (f'<details class="wiki-collapse"><summary{name}><span class="show-label">{escape(show)}</span>'
+                f'<span class="hide-label">{escape(hide)}</span></summary>{body}</details>')
+
+    def _nested(self, text, images, stack):
         child = WikiMarkup(self.page, self.links, targets=self.targets, origin=self.origin, parent=self.parent,
-                           local_files=self.local_files, images=page.get("images"), recent=self.recent,
-                           inclusions=self.inclusions, stack=(*self.stack, pid))
-        child.feed_source(page["text"], self.formatting)
+                           local_files=self.local_files, images=images, recent=self.recent,
+                           expansions=self.expansions, stack=stack)
+        child.feed_source(text, self.formatting, draft=self.current is None)
         fragment = child._fragment()
         size = len(fragment.encode())
         self.nested_bytes += size
-        self.inclusions.output -= size - child.nested_bytes
-        if self.inclusions.output < 0:
-            raise ValueError("Excessive Wiki inclusion output")
+        self.expansions.output -= size - child.nested_bytes
+        if self.expansions.output < 0:
+            raise ValueError("Excessive Wiki macro output")
         return fragment
 
     def _macro(self, match):
@@ -343,6 +373,8 @@ class WikiMarkup(HTMLParser):
             return (f'<div class="flash error">Error executing the <strong>{name}</strong> macro '
                     f'({message})</div>')
 
+        if name == "collapse":
+            return self._collapse(call)
         if call["block"]:
             return error("This macro does not accept a block of text")
         if name == "include":
@@ -447,6 +479,9 @@ class WikiMarkup(HTMLParser):
         href = attributes.get("href") or ""
         if tag == "a" and href.startswith(("https://", "http://", "mailto:", "#")):
             self.parts.append(f'<a href="{escape(href)}">')
+        elif self.stack and tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            # Only host headings, including those in collapsed blocks, have editable source sections.
+            self.parts.append(f"<{tag} data-included>")
         else:
             self.parts.append(f"<{tag}>")
 
@@ -508,17 +543,16 @@ class WikiMarkup(HTMLParser):
         css = "wiki-page new" if missing else "wiki-page"
         return f'<a class="{css}" {destination}>{match[3] or escape(label)}</a>'
 
-    def _fragment(self, base=None, page=None):
+    def _fragment(self):
         self.close()
         self._flush()
         markup = "".join(self.parts)
-        # Edit numbers refer only to the host source. Heading IDs and the TOC cover the expanded page.
-        if page and page.get("sections"):
-            markup = _section_links(markup, base, page)
         return self.tokens.sub(self._macro, markup) if self.tokens else markup
 
     def result(self, base=None, page=None):
-        markup = self._fragment(base, page)
+        markup = self._fragment()
+        if page and page.get("sections"):
+            markup = _section_links(markup, base, page)
         headings = []
 
         def heading(match):
@@ -531,7 +565,7 @@ class WikiMarkup(HTMLParser):
             link = f'<a class="wiki-anchor" href="#{target}" aria-label="Link to {item}"></a>'
             return f'<h{level} id="{target}">{match[2]}{link}</h{level}>'
 
-        markup = re.sub(r"<h([1-6])>(.*?)</h\1>", heading, markup, flags=re.S)
+        markup = re.sub(r"<h([1-6])(?: data-included)?>(.*?)</h\1>", heading, markup, flags=re.S)
         return _replace_toc(markup, headings)
 
 
@@ -550,7 +584,7 @@ def _format(text, formatting):
 def preview(title, text, formatting, images, links, parent, recent=None, includes=None):
     targets = HeadingTargets(PREVIEW_IDS)
     parser = WikiMarkup(title, links, targets=targets, parent=parent, images=images, recent=recent,
-                        inclusions=Inclusions(includes))
+                        expansions=Expansions(includes))
     if text.strip():
         parser.feed_source(text, formatting, draft=parent is None)
     return targets.resolve(parser.result().encode()) or b'<p class="empty-preview">Nothing to preview</p>'
@@ -584,12 +618,12 @@ def _file_list(attachments):
     return "".join(parts) + "</ul></section>"
 
 
-def _article(page, formatting, base, targets, pdf, inline, links, origin, version, recent, inclusions):
+def _article(page, formatting, base, targets, pdf, inline, links, origin, version, recent, expansions):
     multiple = targets.multiple
     title = page["title"]
     parser = WikiMarkup(title, links, targets=targets, origin=None if inline else origin,
                         parent=title if inline and not version else None, local_files=not inline and not pdf,
-                        images=page.get("images"), recent=recent, inclusions=inclusions)
+                        images=page.get("images"), recent=recent, expansions=expansions)
     parser.feed_source(page["text"], formatting)
     parts = ['<article>']
     if inline and page.get("attachments"):
@@ -635,9 +669,9 @@ def render(pages, project, base, formatting, pdf, multiple, inline, export, edit
     if len({title_key(page["title"]) for page in pages}) != len(pages):
         raise ValueError("Ambiguous Wiki link targets")
     targets = HeadingTargets((page["title"] for page in pages) if multiple else (), multiple)
-    inclusions = Inclusions(includes)
+    expansions = Expansions(includes, pdf=pdf)
     for page in pages:
-        article = _article(page, formatting, base, targets, pdf, inline, links, origin, version, recent, inclusions)
+        article = _article(page, formatting, base, targets, pdf, inline, links, origin, version, recent, expansions)
         output.extend(article.encode())
         if len(output) > MAX_OUTPUT:
             raise ValueError("Excessive markup")
