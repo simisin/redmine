@@ -445,6 +445,24 @@ Install `python -m pip install -r requirements-python-wiki.txt` in the service e
 
 Test the same Wiki with `bundle exec rails test test/integration/api_test/python_core_test.rb -i /native_wiki_date_index/`. Compare page order, historical TXT, archive names, entry bytes, local DOS timestamps and UTC extra fields. Check PDF text and installed fonts with a multilingual fixture. The offline renderer supports CommonMark, Textile and plain text. Keep Rails for browser sessions, plugins, other macros and exact Rails formatting.
 
+#### Collapsible Wiki sections
+
+Use a block to hide details until the reader opens them. Put the closing braces at the start of a line.
+
+```text
+{{collapse("Show steps, including setup", Hide steps)
+## Setup
+
+{{include(Guide)}}
+}}
+```
+
+Omit both labels for Show and Hide. A single label applies to both states. Quote labels containing commas. Prefix the opening braces with `!` for a literal example.
+
+Page views, previews and HTML downloads use native disclosure controls. PDF exports show expanded text. Host headings inside a block keep their section numbers. Included headings appear in the table of contents without host edit links. A document can expand 256 collapse calls, including those inside included pages. TXT and ZIP preserve source.
+
+Check with `python -m unittest python_tests.test_python_core -k wiki_collapse` and `bundle exec rails test test/integration/api_test/python_core_test.rb -i /native_wiki_collapse/`.
+
 #### Included Wiki pages
 
 Use `{{include(Guide)}}` to insert the latest saved content, even from a historical view. Use `{{include(cookbook:Guide)}}` for a visible project or `{{include(cookbook:)}}` for its start page. Escape a literal example with `!{{include(Guide)}}`. The reader checks Wiki access and one-hop redirects before loading content. Missing and unavailable pages show the same error.
@@ -825,7 +843,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, migrate the Wiki collapse macro. Compare block formatting, custom labels and section editing with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, migrate the Wiki thumbnail macro. Compare attachment lookup, image sizing, labels and download permissions with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

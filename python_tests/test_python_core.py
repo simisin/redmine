@@ -5392,6 +5392,108 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             repeated = await client.post(root + "/preview", headers=key, json={"text": "[[abc]] " * 300})
             self.assertEqual(300, repeated.text.count('class="wiki-page"'))
 
+    async def test_wiki_collapse_preserves_host_sections_and_included_headings(self):
+        oauth, key = self._wiki_export_credentials()
+        root = "/projects/1/wiki/"
+        source = ('# Guide\n\n{{toc}}\n\n## Before\n\n{{collapse("Show, please", Hide details)\n'
+                  '## Setup\n\n**Instructions** [[abc]]\n\n{{include(Guide)}}\n\n'
+                  '{{recent_pages(days=99999,limit=1)}}\n}}\n\n## After')
+        with self.db:
+            self.db.execute("UPDATE wiki_pages SET title='Guide' WHERE id=1")
+            self.db.execute("UPDATE wiki_contents SET text='## Setup' WHERE page_id=1")
+            self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2", (source,))
+            self.db.execute("UPDATE wiki_content_versions SET data=? WHERE version=2", (source,))
+        async with self._editor_client() as client:
+            for suffix in ("abc", "abc/2", "abc.html", "export.html"):
+                response = await client.get(root + suffix, headers=oauth)
+                self.assertEqual(200, response.status_code, suffix)
+                prefix = "abc_" if suffix == "export.html" else ""
+                self.assertIn('<details class="wiki-collapse"><summary>', response.text)
+                self.assertIn('<span class="show-label">Show, please</span>', response.text)
+                self.assertIn('<span class="hide-label">Hide details</span>', response.text)
+                details = response.text.split("<details", 1)[1].split("</details>", 1)[0]
+                self.assertIn("<strong>Instructions</strong>", details)
+                self.assertIn('class="recent-pages"', details)
+                self.assertNotIn("data-included", response.text)
+                for anchor in ("Setup", "Setup-2"):
+                    self.assertIn(f'<a href="#{prefix}{anchor}">Setup</a>', response.text)
+                    self.assertIn(f'<h2 id="{prefix}{anchor}">', details)
+                if suffix == "abc":
+                    self.assertEqual(3, response.text.count("edit?section="))
+                    self.assertEqual(1, details.count("edit?section="))
+                    self.assertIn('edit?section=3"', details)
+                    self.assertIn('edit?section=4"', response.text.split("</details>")[1])
+                    self.assertIn('href="/projects/cookbook/wiki/Abc">abc</a>', details)
+                else:
+                    self.assertNotIn("edit?section=", response.text)
+            self.assertEqual(source, (await client.get(root + "abc.txt", headers=key)).text)
+            self.assertEqual(200, (await client.get(root + "export.pdf", headers=key)).status_code)
+            draft = (await client.get(root + "abc/edit.json?section=3", headers=key)).json()["wiki_edit"]
+            self.assertTrue(draft["text"].startswith("## Setup"))
+            self.assertTrue(draft["text"].endswith("}}"))
+            replacement = draft["text"].replace("Instructions", "Revised")
+            request = {"wiki_page": {"text": replacement, "page_id": 2, "version": 3},
+                       "section": 3, "section_hash": draft["section_hash"]}
+            self.assertEqual(204, (await client.post(root + "abc/edit", headers=key, json=request)).status_code)
+            saved = await client.get(root + "abc", headers=key)
+            self.assertIn("<strong>Revised</strong>", saved.text.split("</details>")[0])
+            self.assertIn('id="After"', saved.text.split("</details>")[1])
+
+    async def test_wiki_collapse_preview_labels_literals_images_and_page_context(self):
+        oauth, key, files = self._wiki_credentials()
+        root = "/projects/1/wiki/"
+        self.db.executescript("""
+            UPDATE attachments SET filename='logo.png' WHERE id=3;
+            INSERT INTO wiki_pages(id,wiki_id,title,parent_id) VALUES(4,1,'Child',2);
+            INSERT INTO wiki_contents(page_id,version,text) VALUES(4,1,'Details');
+        """)
+        text = ('{{COLLAPSE\r\n![Logo](logo.png)\r\n\r\n{{child_pages}}\r\n}}\r\n\r\n'
+                '{{collapse("<More> & ""notes""")\nText\n}}\n\n!{{collapse\n{{include(abc)}}\n}}\n\n'
+                '~~~\n{{collapse\nCode\n}}\n~~~\n\n[Link](https://example.org "{{collapse}}")')
+        async with self._editor_client(files=files, download_mode="oauth+api-key") as client:
+            preview = await client.post(root + "abc/preview", headers=oauth, json={"text": text})
+            self.assertEqual(200, preview.status_code)
+            self.assertEqual(2, preview.text.count("<details"))
+            self.assertIn('class="show-label">Show</span>', preview.text)
+            self.assertIn('class="hide-label">Hide</span>', preview.text)
+            self.assertEqual(2, preview.text.count("&lt;More&gt; &amp; &quot;notes&quot;"))
+            self.assertIn('src="/attachments/download/3/logo.png"', preview.text)
+            self.assertIn('href="/projects/cookbook/wiki/Child">Child</a>', preview.text)
+            self.assertIn("{{collapse\n{{include(abc)}}\n}}", preview.text)
+            self.assertIn("<code>{{collapse\nCode\n}}", preview.text)
+            self.assertNotIn("Current", preview.text)
+            self.db.executescript("INSERT INTO settings VALUES('text_formatting','textile');")
+            draft = {"text": "{{collapse(Notes)\n*Important*\n\n{{child_pages}}\n}}"}
+            new = await client.post(root + "New/preview", headers=key, json=draft)
+            self.assertIn("<strong>Important</strong>", new.text)
+            self.assertIn("can be called from wiki pages only", new.text)
+
+    async def test_wiki_collapse_shares_inclusion_stack_and_document_limits(self):
+        _, key = self._wiki_export_credentials()
+        path = "/projects/1/wiki/abc"
+        source = "{{collapse\n{{include(Old)}}\n}}"
+        with self.db:
+            self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2", (source,))
+        async with self._editor_client() as client:
+            view = await client.get(path, headers=key)
+            self.assertEqual(2, view.text.count("<details"))
+            self.assertEqual(1, view.text.count("Circular inclusion detected"))
+            for count, status in ((256, 200), (257, 503)):
+                body = {"text": "{{collapse\nMessage\n}}\n\n" * count}
+                response = await client.post(path + "/preview", headers=key, json=body)
+                self.assertEqual(status, response.status_code)
+                if status == 200:
+                    self.assertEqual(count, response.text.count("<details"))
+            escaped = {"text": "!{{collapse\nSample\n}}\n\n" * 257}
+            literal = await client.post(path + "/preview", headers=key, json=escaped)
+            self.assertEqual(257, literal.text.count("{{collapse"))
+            empty = await client.post(path + "/preview", headers=key, json={"text": '{{collapse("")\nText\n}}'})
+            self.assertIn('<summary aria-label="Details">', empty.text)
+            with self.db:
+                self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2", ("{{collapse\nBlock\n}}\n\n" * 129,))
+            repeated = {"text": "{{include(abc)}}\n\n{{include(abc)}}"}
+            self.assertEqual(503, (await client.post(path + "/preview", headers=key, json=repeated)).status_code)
+
     async def test_wiki_include_nested_headings_and_host_sections_across_formats(self):
         oauth, key = self._wiki_export_credentials()
         root = "/projects/1/wiki/"

@@ -11,7 +11,8 @@ from python_core_projects import ProjectNotFound, ProjectUnavailable, project_ro
 from python_core_resources import project_wiki, resource_permissions
 from python_core_wiki import MAX_TEXT, WIKI_TITLE, bounded_text
 from python_core_wiki_names import (
-    MAX_INCLUDE_DEPTH, SEGMENT_SAFE, WIKI_LINK, WIKI_MACRO, _titleize, child_options, include_target, link_name, title_key,
+    MAX_INCLUDE_DEPTH, SEGMENT_SAFE, WIKI_LINK, _titleize, child_options, include_target, link_name, reference_macros,
+    title_key,
 )
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
@@ -31,9 +32,7 @@ def _references(pages, depths):
     refs = set()
     includes = set()
     for current, text in pages:
-        for call in WIKI_MACRO.finditer(text):
-            if call["escaped"] or call["block"]:
-                continue
+        for call in reference_macros(text):
             if call["name"].lower() == "include":
                 target = include_target(call)
                 includes.add(target)

@@ -3950,6 +3950,46 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     redirect&.destroy!
   end
 
+  test 'native wiki collapse matches Rails labels and block text' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    path = '/projects/ecookbook/wiki/Another_page'
+    content = WikiPage.find(2).content
+    previous = content.text
+    content.update_column(:text, <<~TEXT)
+      {{collapse
+      First
+      }}
+
+      {{collapse(Notes)
+      Second
+      }}
+
+      {{collapse("More, please", Less)
+      Third
+      }}
+    TEXT
+    log_user('jsmith', 'jsmith')
+    with_settings(:text_formatting => 'none') do
+      get path
+      assert_response :success
+      expected = css_select('.wiki.wiki-page').first
+      result = native_responses([path], :auth_headers => headers).first
+      assert_equal 200, result['status']
+      actual = Nokogiri::HTML(result['wiki_html']).at_css('article')
+      assert_equal 3, actual.css('details:not([open])').size
+      labels = expected.css('a.collapsible').map {|link| link.text.strip}
+      assert_equal ['Show', 'Hide', 'Notes', 'Notes', 'More, please', 'Less'], labels
+      assert_equal labels, actual.css('summary span').map(&:text)
+      bodies = expected.css('.collapsed-text').map {|block| block.text.strip}
+      assert_equal %w(First Second Third), bodies
+      assert_equal bodies, actual.css('.collapsed-text').map {|block| block.text.strip}
+    end
+  ensure
+    content.update_column(:text, previous) if content && previous
+    token&.destroy!
+  end
+
   test 'native wiki includes match Rails for nested calls, repeated pages and cycles' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
