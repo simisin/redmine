@@ -443,7 +443,15 @@ Use a disposable plugin-free SQLite copy in UTC. Set `REDMINE_PYTHON_CORE_WIKI_M
 
 Install `python -m pip install -r requirements-python-wiki.txt` in the service environment for formatted page views, HTML and PDF. Use Linux with Pango and fonts covering the project languages. The date and title indexes, TXT and ZIP do not use these packages. The rendering process has a 30-second deadline, a 20-second CPU limit and a 1.5 GiB address space limit. Allow at most 256 pages, 48 KiB per page, 1 MiB of source per export and 8 MiB of output. Missing render dependencies, invalid hierarchies and exceeded limits return 503.
 
-Test the same Wiki with `bundle exec rails test test/integration/api_test/python_core_test.rb -i /native_wiki_date_index/`. Compare page order, historical TXT, archive names, entry bytes, local DOS timestamps and UTC extra fields. Check PDF text and installed fonts with a multilingual fixture. The offline renderer supports CommonMark, Textile and plain text. Keep Rails for browser sessions, plugins, macros, embedded images and exact Rails formatting.
+Test the same Wiki with `bundle exec rails test test/integration/api_test/python_core_test.rb -i /native_wiki_date_index/`. Compare page order, historical TXT, archive names, entry bytes, local DOS timestamps and UTC extra fields. Check PDF text and installed fonts with a multilingual fixture. The offline renderer supports CommonMark, Textile and plain text. Keep Rails for browser sessions, plugins, macros and exact Rails formatting.
+
+#### Wiki attachments
+
+Enable [authenticated downloads](#authenticated-attachment-downloads) on the paired SQLite and attachment copies. Use the same credential on the page and file requests. To prepare a private copy with legacy digests, run the Rails task `bundle exec rake redmine:attachments:update_digests` against the copy, then verify the SHA-256 values and file sizes. The task skips unreadable files. Keep unsupported files on Rails.
+
+Use `![Label](diagram.png)` in CommonMark or `!diagram.png!` in Textile. The reader and preview match local raster filenames without regard to case. The newest creation time wins, with the highest ID breaking ties. Stored revisions use the current page attachment list. Missing images and external URLs display alternative text. Browser views include download links for page files. Turning download mode off disables new image and file links.
+
+Single and combined HTML and PDF exports embed verified local raster images without fetching external resources. Allow up to 256 attachments, 4 MiB of candidate image files per export and 16 million pixels per image. The 8 MiB output limit still applies. Keep larger exports on Rails. Compare file transfers and page markup with `bundle exec rails test test/integration/api_test/python_core_test.rb -i /native_wiki_images/`.
 
 #### Wiki links
 
@@ -787,7 +795,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, migrate embedded Wiki attachments in authenticated page views. Compare inline image selection, attachment visibility and historical page behavior with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, migrate Wiki table-of-contents macros and section navigation. Compare heading levels, duplicate anchors and literal blocks with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

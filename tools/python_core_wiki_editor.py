@@ -16,6 +16,7 @@ from python_core_project_tree import permitted
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, query_parameters
 from python_core_resources import resource_permissions
 from python_core_wiki import WIKI_ROOT, WIKI_TITLE, WikiRedirect, _content, _page, _redirect, _titleize, bounded_text, MAX_TEXT
+from python_core_wiki_attachments import preview_images
 from python_core_wiki_export import WikiDocument, _render, editable, wiki_format
 from python_core_wiki_links import resolve_links, wiki_base
 from python_core_wiki_render import _path, _pretty, _start
@@ -32,7 +33,6 @@ WIKI_EDITOR_PATH = re.compile(
 )
 FORM_POLICY = b"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'"
 EDITOR_SCRIPT = Path(__file__).with_suffix(".js")
-IMAGE = re.compile(r".+\.(?:png|jpe?g|gif|webp|avif)$", re.I)
 EDITOR_STYLE = """
 body{background:#f5f8fb;margin:1.5rem auto}main{background:white;padding:clamp(.85rem,3vw,2rem);border-radius:1rem}
 form{display:grid;gap:1rem}label{font-weight:600;display:block}
@@ -130,13 +130,7 @@ def _preview(db, caller, access, page, title, body, headers, files, downloads):
     if not isinstance(removed, list) or len(removed) > MAX_ROWS:
         raise InvalidProjectQuery
     excluded = {identifier(value) for value in removed}
-    images = {}
-    if downloads:
-        names = {item["id"]: item["filename"] for item in _attachments(db, page) if item["id"] not in excluded}
-        names.update({aid: attrs[0] for aid, attrs in staged.items()})
-        for aid, name in names.items():
-            if IMAGE.fullmatch(name):
-                images[name] = f"/attachments/download/{aid}"
+    images = preview_images(db, page, staged, excluded) if downloads else {}
     links = resolve_links(db, caller, access.project, access.wiki, [text])
     return dict(preview=True, title=title, text=text, formatting=wiki_format(db), images=images,
                 links=links, parent=title if page else None)

@@ -24,10 +24,12 @@ from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row, query_parameters, resource_snapshot,
 )
 from python_core_resources import project_wiki, resource_permissions, wiki_page_rows
+from python_core_storage import FileChanges
 from python_core_time_policy import ZONES
 from python_core_wiki import (
     MAX_TEXT, WIKI_ROOT, WIKI_TITLE, WIKI_VERSION, WikiRedirect, _content, _one, _page, _redirect,
 )
+from python_core_wiki_attachments import prepare_images
 from python_core_wiki_links import resolve_links, wiki_base
 from python_core_wiki_names import SEGMENT_SAFE, _titleize
 from python_core_wiki_render import MAX_OUTPUT, index_html
@@ -142,7 +144,8 @@ def editable(db, caller, grants, page, title):
 
 
 def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool, origin: str,
-                   thumbnails: str, language: bytes, credential=None, *, editor_enabled=False) -> WikiDocument | WikiRedirect:
+                   thumbnails: str, language: bytes, credential=None, *, editor_enabled=False,
+                   files: Path | None = None) -> WikiDocument | WikiRedirect:
     index, fmt = route["index"], route["format"] or "html"
     listing = index in ("index", "date_index")
     if (listing and fmt != "html") or (index == "export" and fmt == "txt") or (not index and fmt == "zip"):
@@ -208,9 +211,11 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 pages[pid]["edit"] = True
         if fmt == "zip":
             zone = _user_zone(db, caller.user["id"])
-        elif fmt == "pdf":
-            add_attachments(db, "WikiPage", pages, origin, thumbnails, author_resolver(db, language, caller))
-        if not listing and fmt in ("html", "pdf"):
+        elif not listing and fmt in ("html", "pdf"):
+            if fmt == "pdf" or files is not None:
+                add_attachments(db, "WikiPage", pages, "", thumbnails, author_resolver(db, language, caller))
+            if files is not None:
+                prepare_images(db, pages, storage=FileChanges(path, files) if download else None)
             formatting = wiki_format(db)
             links = resolve_links(db, caller, project, wiki, (p["text"] for p in pages.values()))
 
@@ -228,4 +233,10 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         content = _render(dict(pages=items, project=name, base=base, formatting=formatting, pdf=fmt == "pdf",
                                create=create and not download, links=links, origin=origin,
                                multiple=bool(index), inline=not download, export=export, edits=edits, version=version))
-    return WikiDocument(content, fmt, filename)
+    policy = CSP
+    if files is not None and fmt == "html" and not listing:
+        if download:
+            policy += b"; img-src data:"
+        elif items[0].get("attachments"):
+            policy += b" allow-downloads; img-src 'self'"
+    return WikiDocument(content, fmt, filename, policy)

@@ -3950,6 +3950,52 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     redirect&.destroy!
   end
 
+  test 'native wiki images match Rails on current and historical pages and transfer converted files' do
+    https!
+    set_fixtures_attachments_directory
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    attachment = Attachment.find(16)
+    previous = attachment.attributes.slice('container_type', 'container_id', 'digest')
+    attachment.update_columns(:container_type => 'WikiPage', :container_id => 4)
+    attachment.update_digest_to_sha256!
+    assert_equal 64, attachment.reload.digest.length
+    assert_download_parity(headers, attachment)
+    log_user('jsmith', 'jsmith')
+    with_settings(:text_formatting => 'textile') do
+      path = '/projects/ecookbook/wiki/Page_with_an_inline_image'
+      files = WikiPage.find(4).attachments.order(:created_on, :id).pluck(:id, :filename, :description)
+      script = <<~PYTHON
+        import json, sys
+        sys.path.insert(0, sys.argv[1])
+        from python_core_wiki_attachments import image_index
+        from python_core_wiki_render import WikiMarkup
+        items = [dict(id=i, filename=n, description=d) for i,n,d in json.load(sys.stdin)]
+        parser = WikiMarkup("Page_with_an_inline_image", {}, images=image_index(items))
+        parser.feed('<img src="logo.gif" alt="">')
+        print(parser.result())
+      PYTHON
+      output, error, status = Open3.capture3(
+        'python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s, :stdin_data => files.to_json
+      )
+      assert status.success?, error.lines.last
+      image = Nokogiri::HTML.fragment(output).at_css('img')
+      attributes = %w[src alt title loading]
+      [path, "#{path}/1"].each do |target|
+        get target
+        assert_response :success
+        expected = css_select('.wiki.wiki-page img').first
+        attributes.each do |attribute|
+          assert_equal expected[attribute], image[attribute], attribute
+        end
+      end
+    end
+  ensure
+    attachment.update_columns(previous) if previous
+    token&.destroy!
+    https!(false)
+  end
+
   test 'native wiki links match Rails destinations, anchors, labels and missing parents' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}

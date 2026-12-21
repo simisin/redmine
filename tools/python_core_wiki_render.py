@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import re
 import sys
@@ -11,7 +13,7 @@ from collections import Counter, defaultdict
 from html import escape, unescape
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote_plus
 
 if __name__ == "__main__":
     # Isolated mode excludes the script directory. Import only from this installed tool directory.
@@ -31,6 +33,11 @@ li{padding:.2rem 0}ul.pages-hierarchy{border-left:2px solid #dbe4ec;list-style:n
 time,small{color:#536a7a}pre,code{background:#f2f5f8;white-space:pre-wrap}pre{padding:1rem}
 table{border-collapse:collapse}td,th{padding:.4rem;border:1px solid #cddae6}
 article{margin:2rem 0;border-top:1px solid #cedbe7}
+.attachments{margin-top:2rem;padding:1rem;background:#f3f7fb;border-radius:.6rem}
+.attachments h2{margin:0;font-size:1.1rem}.attachments ul{padding:0;list-style:none;margin:0}
+.attachments li{display:flex;flex-wrap:wrap;gap:.25rem 1rem;padding:.65rem 0;border-bottom:1px solid #dbe4ec}
+.attachments li:last-child{border:0}.attachments li span{flex-basis:100%}
+.attachments li small{margin-left:auto}
 @media print{body{margin:0;padding:0;font-size:10pt;font-family:"DejaVu Sans","Noto Sans CJK JP",sans-serif}article+article{break-before:page}article{margin:0}}
 """
 EMPHASIS = frozenset("em strong b i del s ins sub sup".split())
@@ -124,6 +131,25 @@ def _anchor(text):
     return re.sub(r"\s+(?:-+\s*)?", "-", clean, flags=re.ASCII)
 
 
+DENSITY = re.compile(r"@([1-9]x)\.(?:bmp|gif|jpg|jpe|jpeg|png)$", re.I)
+
+
+def _embedded_image(data):
+    """Accept only raster formats identified by the isolated image decoder."""
+    from PIL import Image
+
+    try:
+        raw = base64.b64decode(data, validate=True)
+        with Image.open(io.BytesIO(raw), formats=("AVIF", "BMP", "GIF", "JPEG", "PNG", "WEBP")) as image:
+            if image.width * image.height > 16_000_000:
+                return None
+            media = Image.MIME[image.format]
+            image.verify()
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+        return None
+    return f"data:{media};base64,{data}"
+
+
 class WikiMarkup(HTMLParser):
     """Keep document structure and text, without formatter-supplied styles or embedded resources."""
 
@@ -133,9 +159,40 @@ class WikiMarkup(HTMLParser):
         self.origin, self.parent = origin, parent
         self.local_files = local_files
         self.images = images or {}
+        self.image_bytes = 0
         self.prose = []
         self.parts = []
         self.literal = 0
+
+    def _image(self, attrs):
+        src = attrs.get("src") or ""
+        alt = attrs.get("alt") or ""
+        title = attrs.get("title") or ""
+        try:
+            name = unquote_plus(src, errors="strict").casefold()
+        except UnicodeError:
+            return escape(alt)
+        image = self.images.get(name)
+        if not image or "/" in src or ":" in src:
+            return escape(alt)
+        if "src" not in image:
+            image["src"] = _embedded_image(image["data"])
+        url = image["src"]
+        if not url:
+            return escape(alt)
+        self.image_bytes += len(url)
+        if self.image_bytes > MAX_OUTPUT:
+            raise ValueError("Excessive inline images")
+        description = image["description"].replace('"', "")
+        if not alt.strip() and description.strip():
+            title = alt = description
+        result = f'<img src="{escape(url)}" alt="{escape(alt)}" loading="lazy"'
+        if title:
+            result += f' title="{escape(title)}"'
+        density = DENSITY.search(name)
+        if density and not url.startswith("data:"):
+            result += f' srcset="{escape(url)} {density[1]}"'
+        return result + ">"
 
     def handle_starttag(self, tag, attrs):
         if tag in EMPHASIS and not self.literal:
@@ -144,12 +201,8 @@ class WikiMarkup(HTMLParser):
         self._flush()
         attributes = dict(attrs)
         if tag == "img":
-            name = unquote(attributes.get("src") or "")
-            alt = escape(attributes.get("alt") or "")
-            if name in self.images:
-                self.parts.append(f'<img src="{escape(self.images[name])}" alt="{alt}">')
-            else:
-                self.parts.append(alt)
+            self.parts.append(self._image(attributes))
+            return
         if tag in ("hr", "br"):
             self.parts.append(f"<{tag}>")
         if tag not in BLOCKS:
@@ -267,10 +320,24 @@ def _section_links(markup, base, page):
     return "".join(parts) + markup[offset:]
 
 
+def _file_list(attachments):
+    parts = ['<section class="attachments" aria-labelledby="files-heading">',
+             f'<h2 id="files-heading">Attachments ({len(attachments)})</h2><ul>']
+    for item in attachments:
+        name = escape(item["filename"])
+        url = escape(item["content_url"])
+        parts.append(f'<li><a download href="{url}">{name}</a><small>{item["filesize"]:,} B</small>')
+        if item["description"]:
+            parts.append(f'<span>{escape(item["description"])}</span>')
+        parts.append("</li>")
+    return "".join(parts) + "</ul></section>"
+
+
 def _article(page, formatting, base, multiple, pdf, inline, links, origin, version):
     title = page["title"]
     parser = WikiMarkup(title, links, multiple=multiple, origin=None if inline else origin,
-                        parent=title if inline and not version else None, local_files=not inline and not pdf)
+                        parent=title if inline and not version else None, local_files=not inline and not pdf,
+                        images=page.get("images"))
     parser.feed(_format(page["text"], formatting))
     parts = ['<article>']
     markup = parser.result()
@@ -282,6 +349,8 @@ def _article(page, formatting, base, multiple, pdf, inline, links, origin, versi
         tag = "h2" if multiple else "h1"
         parts.append(f'<{tag}>{_pretty(title)}</{tag}>')
     parts.append(_section_links(markup, base, page) if page.get("sections") else markup)
+    if inline and page.get("attachments"):
+        parts.append(_file_list(page["attachments"]))
     if pdf and page.get("attachments"):
         parts.append("<h3>Attachments</h3><table>")
         for item in page["attachments"]:
@@ -316,7 +385,7 @@ def render(pages, project, base, formatting, pdf, multiple, inline, export, edit
     if pdf:
         from weasyprint import HTML
         from weasyprint.urls import URLFetcher
-        offline = URLFetcher(allowed_protocols=(), allow_redirects=False, fail_on_errors=True)
+        offline = URLFetcher(allowed_protocols=("data",), allow_redirects=False, fail_on_errors=True)
         return HTML(string=output.decode(), url_fetcher=offline).write_pdf()
     return bytes(output)
 
