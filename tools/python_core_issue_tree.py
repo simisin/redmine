@@ -133,7 +133,7 @@ class IssueTree:
         self.old = issue["parent_id"] if issue else None
         self.new = self.old
         self.updated = {}
-        self.date_journals = {}
+        self.related_journals = {}
         self.all_access = None
 
     def select(self, attrs, pid, tracker, status, rules, errors):
@@ -198,11 +198,22 @@ class IssueTree:
             errors.append(FieldError("start_date", "earlier_than_minimum_start_date",
                                      substitutions=(("date", minimum.isoformat()),)))
 
-    def _record_dates(self, iid, assigned, details):
-        jid = record_journal(self.db, iid, self.access.uid, self.stamp, "", False, details)
-        self.date_journals[iid] = jid
+    def journal_update(self, iid, assigned, details, notes, private):
+        journals = []
+        if private and details:
+            journals.append(record_journal(self.db, iid, self.access.uid, self.stamp, None, False, details))
+            details = []
+        if details or notes and notes.strip():
+            journals.append(record_journal(self.db, iid, self.access.uid, self.stamp, notes, private, details))
+        if not journals:
+            return None
         auto_watchers(self.db, self.access.uid, iid, assigned, "issue_contributed_to")
-        enqueue_update(self.db, iid, self.caller, jid)
+        for jid in journals:
+            enqueue_update(self.db, iid, self.caller, jid)
+        return journals[-1]
+
+    def _record_dates(self, iid, assigned, details):
+        self.related_journals[iid] = self.journal_update(iid, assigned, details, "", False)
 
     def _totals(self, children, parent):
         if not any(c["rgt"] > c["lft"] + 1 for c in children):
@@ -249,7 +260,7 @@ class IssueTree:
             values["done_ratio"] = _progress(children, self._totals(children, parent["id"]), by_status)
         return {key: value for key, value in values.items() if value != parent[key]}
 
-    def _roll_up(self, parent_id, *, recursive=True):
+    def roll_up(self, parent_id, *, recursive=True):
         seen = set()
         while parent_id:
             if parent_id in seen or len(seen) >= MAX_DEPTH:
@@ -279,7 +290,7 @@ class IssueTree:
         # Descendants are saved in tree order. Refresh their parents bottom up
         # before recalculating ancestors outside the transferred branch.
         for parent in dict.fromkeys(parents):
-            self._roll_up(parent, recursive=False)
+            self.roll_up(parent, recursive=False)
         self.updated.pop(iid, None)
         if self.old != self.new:
             _relocate(self.db, iid, self.old, self.new)
@@ -294,8 +305,8 @@ class IssueTree:
                         WHERE m.id=? AND a.root_id=c.root_id AND a.lft<c.lft AND a.rgt>c.rgt
                     )
                 """, (iid,))
-            self._roll_up(self.old)
-        self._roll_up(self.new)
+            self.roll_up(self.old)
+        self.roll_up(self.new)
 
     def _hook(self, iid, pid, journal=None):
         if self.settings.get("webhooks_enabled") == "1":
@@ -303,7 +314,7 @@ class IssueTree:
 
     def notify_rollups(self):
         for ancestor, pid in self.updated.items():
-            self._hook(ancestor, pid, self.date_journals.get(ancestor))
+            self._hook(ancestor, pid, self.related_journals.get(ancestor))
 
     def journal_parents(self, iid):
         # Rails delivers the visible parent journals before the child's webhook.

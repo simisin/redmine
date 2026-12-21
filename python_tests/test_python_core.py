@@ -2164,6 +2164,68 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((1,), self.db.execute("SELECT count(*) FROM python_issue_updates").fetchone())
             self.assertEqual((None,), self.db.execute("SELECT value FROM custom_values WHERE custom_field_id=171").fetchone())
 
+    def _duplicate_credentials(self):
+        credentials = self._update_credentials()
+        self.db.executescript("""
+            DELETE FROM issue_relations;
+            UPDATE issues SET is_private=0,done_ratio=30 WHERE id IN (1,2,5);
+            UPDATE issues SET status_id=2 WHERE id=5;
+            INSERT INTO issue_relations VALUES(1,2,1,'duplicates',NULL),(2,5,2,'duplicates',NULL),
+                (3,5,1,'duplicates',NULL);
+            INSERT INTO settings VALUES('issue_done_ratio','issue_status');
+        """)
+        return credentials
+
+    async def test_issue_update_duplicate_closure_serializes_and_splits_notes(self):
+        oauth, key, _ = self._duplicate_credentials()
+        self.db.executescript("UPDATE issue_statuses SET default_done_ratio=25 WHERE id=2;")
+        attrs = {"issue": {"status_id": 1, "private_notes": True, "notes": "Internal", "lock_version": 0}}
+        async with self._account_client(issue_update_mode="oauth+api-key") as client:
+            results = await asyncio.gather(*(client.patch("/issues/1.json", headers=h, json=attrs) for h in (oauth, key)))
+            self.assertEqual([204, 422], sorted(r.status_code for r in results))
+        self.assertEqual([(1, 100, 1, 1)] * 3, self.db.execute("""
+            SELECT status_id,done_ratio,lock_version,closed_on=updated_on FROM issues WHERE id IN (1,2,5)
+        """).fetchall())
+        self.assertEqual([(iid, note, private) for iid in (5, 2, 1) for note, private in ((None, 0), ("Internal", 1))],
+                         self.db.execute("SELECT journalized_id,notes,private_notes FROM journals WHERE id>4 ORDER BY id").fetchall())
+        self.assertEqual([(5,), (7,), (9,)], self.db.execute(
+            "SELECT journal_id FROM journal_details WHERE journal_id>4 AND prop_key='status_id' ORDER BY id").fetchall())
+        self.assertEqual([("25", "100")] * 3, self.db.execute(
+            "SELECT old_value,value FROM journal_details WHERE journal_id>4 AND prop_key='done_ratio'").fetchall())
+        events = [json.loads(row[0])["data"]["issue"]["id"] for row in self.db.execute(
+            "SELECT payload FROM python_webhook_deliveries ORDER BY id")]
+        self.assertEqual([1, 2, 5], events)
+
+    async def test_issue_update_duplicate_closure_rollback(self):
+        oauth, _, _ = self._duplicate_credentials()
+        async with self._account_client(issue_update_mode="oauth") as client:
+            for sql, code in (
+                ("INSERT INTO issue_board_limits VALUES(1,1,2);", 422),
+                ("DELETE FROM issue_board_limits; INSERT INTO issue_relations VALUES(4,1,5,'duplicates',NULL);", 503),
+                ("DELETE FROM issue_relations WHERE id=4; DROP TABLE python_webhook_deliveries;", 503),
+            ):
+                self.db.executescript(sql)
+                before = list(self.db.iterdump())
+                result = await client.put("/issues/1.xml", headers=oauth, json={"issue": {"status_id": 1}})
+                self.assertEqual(code, result.status_code)
+                self.assertEqual(before, list(self.db.iterdump()))
+
+    async def test_issue_update_duplicate_closure_disabled_or_wrong_direction(self):
+        oauth, _, _ = self._duplicate_credentials()
+        self.db.executescript("INSERT INTO settings VALUES('close_duplicate_issues','0');")
+        async with self._account_client(issue_update_mode="oauth") as client:
+            data = {"issue": {"status_id": 1}}
+            self.assertEqual(204, (await client.patch("/issues/1.json", headers=oauth, json=data)).status_code)
+            self.assertEqual([(2,), (2,)], self.db.execute("SELECT status_id FROM issues WHERE id IN (2,5)").fetchall())
+            self.db.executescript("""
+                UPDATE settings SET value='1' WHERE name='close_duplicate_issues';
+                UPDATE issues SET status_id=2 WHERE id=1;
+                UPDATE issues SET tracker_id=1 WHERE id=5;
+            """)
+            self.assertEqual(204, (await client.put("/issues/5.xml", headers=oauth, json=data)).status_code)
+            self.assertEqual([(1, 2), (2, 2), (5, 1)], self.db.execute(
+                "SELECT id,status_id FROM issues WHERE id IN (1,2,5) ORDER BY id").fetchall())
+
     async def test_issue_update_private_split_and_delivery_revocation(self):
         oauth, _, _ = self._update_credentials()
         self.db.executescript("""

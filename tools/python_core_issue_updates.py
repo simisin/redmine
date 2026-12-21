@@ -8,13 +8,12 @@ from python_catalog import WriteOperation
 from python_core_auth import authenticated_snapshot
 from python_core_content_writes import _bind, _content_settings, _text_field, _uploads
 from python_core_issue_includes import _allowed_statuses, _rows, workflow_roles
-from python_core_issue_mail import enqueue_update
+from python_core_duplicates import close_duplicates, duplicate_closures
 from python_core_issue_moves import (
     after_project_change, allowed, destination, editable, move_subtasks, prepare_subtasks,
 )
 from python_core_issue_policy import CORE_FIELDS, _optional, _rules, board_slots, flag_value, values_for
 from python_core_issue_tree import IssueTree, protect_derived_fields
-from python_core_journals import auto_watchers, record_journal
 from python_core_issues import project_access
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row,
@@ -69,17 +68,7 @@ def _transition(db, access, issue, attrs):
     return status, rules
 
 
-def _check_effects(db, issue, values, status, settings, errors):
-    changed = {name for name in values if issue[name] != values[name]}
-    if "status_id" not in changed:
-        return
-    if not issue["was_closed"] and status["is_closed"] and settings.get("close_duplicate_issues", "1") == "1":
-        if db.execute("""
-            SELECT 1 FROM issue_relations r JOIN issues i ON i.id=r.issue_from_id
-            JOIN issue_statuses s ON s.id=i.status_id WHERE r.relation_type='duplicates'
-            AND r.issue_to_id=? AND s.is_closed=0
-        """, (issue["id"],)).fetchone():
-            raise ValueError("Cascading closure requires Rails")
+def _check_reopening(db, issue, values, status, errors):
     if issue["was_closed"] and not status["is_closed"] and db.execute(
         "SELECT 1 FROM versions WHERE id=? AND status='closed'", (values["fixed_version_id"],)
     ).fetchone():
@@ -133,7 +122,8 @@ def _removals(db, iid, requested):
     }
 
 
-def _save(db, storage, project, access, issue, attrs, values, fields, tracker, status, uploads, settings, tree, subtasks):
+def _save(db, storage, project, access, issue, attrs, values, fields, tracker, status, uploads,
+          settings, tree, subtasks, closures):
     iid = issue["id"]
     notes = _text_field(attrs.get("notes", ""))
     has_notes = bool(notes and notes.strip())
@@ -141,11 +131,15 @@ def _save(db, storage, project, access, issue, attrs, values, fields, tracker, s
     removals = _removals(db, iid, attrs.get("deleted_attachment_ids", []))
     details = [("attachment", str(aid), None, data[0]) for aid, data in uploads.items()]
     details.extend(("attachment", str(aid), name, None) for aid, name in removals.items())
-    details.extend(_details(issue, values, tracker, fields))
+    before = issue
+    if settings.get("issue_done_ratio") == "issue_status" and issue["previous_ratio"] is not None:
+        before = dict(issue, done_ratio=issue["previous_ratio"])
+    details.extend(_details(before, values, tracker, fields))
     stamp = tree.stamp
     changes = {k: v for k, v in values.items() if issue[k] != v}
     if not issue["was_closed"] and status["is_closed"]:
         changes["closed_on"] = stamp
+        close_duplicates(db, tree, closures, status, notes, private)
     # ActsAsCustomizable touches the issue when a saved custom value is the only change.
     saved_custom_value = any(
         not multiple or set(after).difference(row["value"] for row in rows)
@@ -172,19 +166,10 @@ def _save(db, storage, project, access, issue, attrs, values, fields, tracker, s
     tree.apply(iid, parents=(child.parent for child in reversed(subtasks)))
     _bind(db, access.uid, "Issue", iid, uploads)
     storage.remove(db, removals)
-    journals = []
-    if private and details:
-        journals.append(record_journal(db, iid, access.uid, stamp, None, False, details))
-        details = []
-    if details or has_notes:
-        journals.append(record_journal(db, iid, access.uid, stamp, notes, private, details))
-    if journals:
-        auto_watchers(db, access.uid, iid, values["assigned_to_id"], "issue_contributed_to")
-        for jid in journals:
-            enqueue_update(db, iid, access.caller, jid)
+    journal = tree.journal_update(iid, values["assigned_to_id"], details, notes, private)
     tree.journal_parents(iid)
-    if settings.get("webhooks_enabled") == "1" and (changes or journals):
-        enqueue_issue(db, project, iid, journal=journals[-1] if journals else None, event="issue.updated")
+    if settings.get("webhooks_enabled") == "1" and (changes or journal):
+        enqueue_issue(db, project, iid, journal=journal, event="issue.updated")
     tree.notify_rollups()
     if changes.keys() & {"status_id", "project_id"}:
         affected = {status["id"]} | {child.status for child in subtasks}
@@ -200,7 +185,8 @@ def update_issue(path, route, method, credential, query, headers, body, language
     with (FileChanges(path, files) as storage,
           authenticated_snapshot(path, credential, operation=WriteOperation.UPDATE_ISSUE) as (db, caller)):
         issue = db.execute("""
-            SELECT i.*,s.is_closed AS was_closed,coalesce(t.fields_bits,0) AS previous_bits
+            SELECT i.*,s.is_closed AS was_closed,s.default_done_ratio AS previous_ratio,
+                   coalesce(t.fields_bits,0) AS previous_bits
             FROM issues i JOIN issue_statuses s ON s.id=i.status_id JOIN trackers t ON t.id=i.tracker_id WHERE i.id=?
         """, (iid,)).fetchone()
         if not issue:
@@ -242,15 +228,18 @@ def update_issue(path, route, method, credential, query, headers, body, language
         fields = prepare_fields(db, "Issue", pid, iid, attrs, access.roles[pid], caller.admin, today, errors,
                                 tracker=tid, rules=rules, moved_from=original if original != (pid, tid) else None)
         uploads = _uploads(db, access.uid, attrs.get("uploads", []), settings, errors)
-        _check_effects(db, issue, values, status, settings, errors)
+        _check_reopening(db, issue, values, status, errors)
         lock = str(move_lock if original != (pid, tid) else attrs.get("lock_version", issue["lock_version"]))
         if not re.fullmatch(r"[0-9]{1,19}", lock):
             raise InvalidProjectQuery
         if errors or int(lock) != issue["lock_version"]:
             return validation_errors(db, access.uid, language, errors, route["format"])
         tree.validate(values)
+        closures = duplicate_closures(db, issue, pid, status, settings, errors)
+        if errors:
+            return validation_errors(db, access.uid, language, errors, route["format"])
         subtasks = prepare_subtasks(db, project, access, issue, status, today, settings, language, errors)
         if errors:
             return validation_errors(db, access.uid, language, errors, route["format"])
         return _save(db, storage, project, access, issue, attrs, values, fields, tracker, status, uploads,
-                     settings, tree, subtasks)
+                     settings, tree, subtasks, closures)

@@ -492,6 +492,82 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'issue updates close converging duplicates once and preserve private notes and parent progress' do
+    https!
+    user = User.generate!(:language => 'en')
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1, 2])
+    role = Role.generate!(:permissions => [:view_issues, :edit_issues, :add_issue_notes, :set_notes_private])
+    User.add_to_project(user, project, role)
+    token = Token.create!(:user => user, :action => 'api')
+    WorkflowTransition.create!(:role_id => role.id, :tracker_id => 1, :old_status_id => 1, :new_status_id => 5)
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0', :close_duplicate_issues => '1',
+                    :parent_issue_done_ratio => 'derived', :issue_done_ratio => 'issue_field') do
+        attrs = {:project => project, :author => user, :tracker_id => 1, :status_id => 1}
+        original, parent, untouched = Array.new(3) {Issue.generate!(attrs.dup)}
+        middle = Issue.generate!(attrs.merge(:tracker_id => 2))
+        last = Issue.generate!(attrs.merge(:parent_issue_id => parent.id, :done_ratio => 35))
+        closed = Issue.generate!(attrs.merge(:status_id => 6))
+        [[middle, original], [last, middle], [last, original], [closed, original], [untouched, closed]].each do |from, to|
+          IssueRelation.create!(:issue_from => from, :issue_to => to, :relation_type => 'duplicates')
+        end
+        Issue.where(:project => project).update_all(:updated_on => 1.hour.ago)
+        path = "/issues/#{original.id}.json"
+        data = {:status_id => 5, :notes => 'Internal', :private_notes => true}
+        headers = {'X-Redmine-API-Key' => token.value}
+        assert_issue_changes([[:patch, path, data, 204]], headers)
+        assert_equal 100, parent.reload.done_ratio
+        [original, middle, last].each do |issue|
+          assert_equal 5, issue.reload.status_id
+          assert_equal ['Internal'], issue.journals.where(:private_notes => true).pluck(:notes)
+        end
+        assert_equal 6, closed.reload.status_id
+        assert_equal 1, untouched.reload.status_id
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    project&.reload&.destroy!
+    role&.destroy!
+    user&.destroy!
+  end
+
+  test 'issue updates handle WIP limits before and after saving duplicates' do
+    https!
+    user = User.generate!(:language => 'en', :admin => true)
+    project, other = Array.new(2) {Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])}
+    token = Token.create!(:user => user, :action => 'api')
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '0', :close_duplicate_issues => '1',
+                    :cross_project_issue_relations => '1') do
+        attrs = {:project => project, :author => user, :tracker_id => 1, :status_id => 1}
+        original, local = Array.new(2) {Issue.generate!(attrs.dup)}
+        remote = Issue.generate!(attrs.merge(:project => other))
+        Issue.generate!(attrs.merge(:project => other, :status_id => 5))
+        [local, remote].each do |duplicate|
+          IssueRelation.create!(:issue_from => duplicate, :issue_to => original, :relation_type => 'duplicates')
+        end
+        IssueBoardLimit.create!(:project => other, :issue_status_id => 5, :maximum_issues => 1)
+        limit = IssueBoardLimit.create!(:project => project, :issue_status_id => 5, :maximum_issues => 1)
+        headers = {'X-Redmine-API-Key' => token.value}
+        path = "/issues/#{original.id}.xml"
+        assert_issue_changes([[:put, path, {:status_id => 5}, 422]], headers)
+        assert_not local.reload.closed?
+        limit.update!(:maximum_issues => 2)
+        assert_issue_changes([[:put, path, {:status_id => 5}, 204]], headers)
+        assert local.reload.closed?
+        assert_not remote.reload.closed?
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    project&.reload&.destroy!
+    other&.reload&.destroy!
+    user&.destroy!
+  end
+
   test 'issue updates compare journal mail and webhook arguments with Rails' do
     https!
     user = User.generate!(:language => 'en', :admin => true)
@@ -515,6 +591,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
         predecessor = Issue.generate!(:project => project, :author => user, :tracker_id => 1, :status_id => 1)
         successor = Issue.generate!(:project => project, :author => user, :tracker_id => 1, :status_id => 1)
         IssueRelation.create!(:issue_from => predecessor, :issue_to => successor, :relation_type => 'precedes')
+        duplicate = Issue.generate!(:project => project, :author => user, :tracker_id => 1, :status_id => 1)
+        IssueRelation.create!(:issue_from => duplicate, :issue_to => predecessor, :relation_type => 'duplicates')
+        nested = Issue.generate!(:project => project, :author => user, :tracker_id => 1, :status_id => 1)
+        IssueRelation.create!(:issue_from => nested, :issue_to => duplicate, :relation_type => 'duplicates')
         Issue.where(:project => project).update_all(:updated_on => 1.hour.ago)
         path = "/issues/#{issue.id}.json"
         clear_enqueued_jobs
@@ -523,7 +603,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           [:put, path, {:subject => 'Revised', :notes => 'Hidden', :private_notes => true}, 204],
           [:put, path, {:subject => ''}, 422],
           [:patch, path, {:project_id => destination.id}, 204],
-          [:patch, "/issues/#{predecessor.id}.json", {:due_date => '2026-12-18'}, 204]
+          [:patch, "/issues/#{predecessor.id}.json", {:due_date => '2026-12-18'}, 204],
+          [:put, "/issues/#{predecessor.id}.json", {:status_id => 5, :notes => 'Closed'}, 204]
         ]
         before = ActionMailer::Base.deliveries.size
         assert_resource_writes(steps, {'X-Redmine-API-Key' => token.value}, :issue, []) do |target, result|
@@ -534,10 +615,12 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           before += messages.size
           assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('issue_mail')
           if response.status == 204
-            assert_equal [reader.mail] * (target == path ? 1 : 2), messages.flat_map(&:to)
+            expected = target == path ? 1 : 2
+            expected = 3 if predecessor.reload.closed?
+            assert_equal [reader.mail] * expected, messages.flat_map(&:to)
           end
         end
-        assert_equal 6, enqueued_jobs.count {|job| job[:job] == WebhookJob}
+        assert_equal 9, enqueued_jobs.count {|job| job[:job] == WebhookJob}
       end
     end
   ensure
