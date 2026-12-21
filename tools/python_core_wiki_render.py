@@ -32,7 +32,17 @@ h1,h2,h3{line-height:1.25;break-after:avoid}
 li{padding:.2rem 0}ul.pages-hierarchy{border-left:2px solid #dbe4ec;list-style:none;padding-left:1.2rem}
 time,small{color:#536a7a}pre,code{background:#f2f5f8;white-space:pre-wrap}pre{padding:1rem}
 table{border-collapse:collapse}td,th{padding:.4rem;border:1px solid #cddae6}
-article{margin:2rem 0;border-top:1px solid #cedbe7}
+article{display:flow-root;margin:2rem 0;border-top:1px solid #cedbe7}
+.wiki-anchor{padding:0 .35em;color:#55718b;text-decoration:none;font-weight:400}
+.wiki-anchor::before{content:"¶"}.wiki-anchor:is(:hover,:focus-visible){color:#155e9c;text-decoration:underline}
+:target{scroll-margin-top:1rem;background:#fff4cd}
+.toc{list-style:none;padding:.85rem 1.15rem;background:#f1f6fa;border-radius:.6rem;overflow-wrap:anywhere}
+.toc ul{list-style:none;margin-left:.25rem;border-left:2px solid #d2e0ed;padding-left:.85rem}
+.toc li{padding:.12rem 0}.toc a{text-decoration:none}.toc a:is(:hover,:focus-visible){text-decoration:underline}
+@media screen and (min-width:46rem){
+.toc.left,.toc.right{box-sizing:border-box;width:35%;max-width:22rem}
+.toc.left{float:left;margin:0 1.5rem 1rem 0}.toc.right{float:right;margin:0 0 1rem 1.5rem}}
+@media print{.wiki-anchor{display:none}}
 .attachments{margin-top:2rem;padding:1rem;background:#f3f7fb;border-radius:.6rem}
 .attachments h2{margin:0;font-size:1.1rem}.attachments ul{padding:0;list-style:none;margin:0}
 .attachments li{display:flex;flex-wrap:wrap;gap:.25rem 1rem;padding:.65rem 0;border-bottom:1px solid #dbe4ec}
@@ -150,12 +160,89 @@ def _embedded_image(data):
     return f"data:{media};base64,{data}"
 
 
+TOC = re.compile(r"<p>\{\{(&lt;|&gt;)?toc\}\}</p>", re.I)
+PREVIEW_IDS = ("wiki_form", "content_text", "show_preview", "size", "preview", "files", "message")
+
+
+def _replace_toc(markup, headings):
+    """Expand standalone paragraphs after collecting this page's rendered headings."""
+    if not TOC.search(markup):
+        return markup
+    if not headings:
+        return TOC.sub("", markup)
+    root = current = min(level for level, _, _ in headings)
+    items = ["<li><strong>Table of contents</strong></li><li>"]
+    for index, (level, target, label) in enumerate(headings):
+        if level > current:
+            items.append("<ul><li>" * (level - current))
+        elif index:
+            items.append("</li></ul>" * (current - level) + "</li><li>")
+        items.append(f'<a href="#{target}">{label}</a>')
+        current = level
+    items.append("</li></ul>" * (current - root + 1))
+    body = "".join(items)
+    # Charge each copy before substitution so repeated macros cannot multiply a large outline unchecked.
+    size = len(body.encode())
+    remaining = MAX_OUTPUT - len(markup.encode())
+
+    def table(match):
+        nonlocal remaining
+        alignment = {"&lt;": " left", "&gt;": " right"}.get((match[1] or "").lower(), "")
+        start = f'<ul class="toc{alignment}">'
+        remaining -= len(start) + size - len(match[0])
+        if remaining < 0:
+            raise ValueError("Excessive Wiki table of contents")
+        return start + body
+
+    return TOC.sub(table, markup)
+
+
+class HeadingTargets:
+    """Resolve forward references after all pages have claimed their document IDs."""
+
+    def __init__(self, reserved=(), multiple=False):
+        self.used = set(reserved)
+        self.multiple = multiple
+        self.names = {}
+        self.references = []
+        self.counts = Counter()
+
+    def _base(self, page, anchor):
+        return (page + "_" if self.multiple else "") + anchor
+
+    def allocate(self, page, anchor):
+        base = self._base(page, anchor or "heading")
+        name = base
+        while name in self.used:
+            self.counts[base] += 1
+            name = f"{base}-{self.counts[base] + 1}"
+        self.used.add(name)
+        self.names.setdefault((page, anchor), name)
+        return escape(name)
+
+    def reference(self, page, anchor):
+        self.references.append((page, anchor))
+        return f'data-wiki-section="{len(self.references) - 1}"'
+
+    def resolve(self, output):
+        if not self.references:
+            return output
+
+        def href(match):
+            key = self.references[int(match[1])]
+            target = self.names.get(key, self._base(*key))
+            return f'href="#{escape(target)}"'.encode()
+
+        return re.sub(rb'data-wiki-section="([0-9]+)"', href, output)
+
+
 class WikiMarkup(HTMLParser):
     """Keep document structure and text, without formatter-supplied styles or embedded resources."""
 
-    def __init__(self, page, links, *, multiple=False, origin=None, parent=None, images=None, local_files=False):
+    def __init__(self, page, links, *, targets=None, origin=None, parent=None, images=None, local_files=False):
         super().__init__()
-        self.page, self.links, self.multiple = page, links, multiple
+        self.page, self.links = page, links
+        self.targets = targets or HeadingTargets()
         self.origin, self.parent = origin, parent
         self.local_files = local_files
         self.images = images or {}
@@ -245,7 +332,7 @@ class WikiMarkup(HTMLParser):
         anchor = _anchor(section)
         missing = False
         if reference.startswith("#") and section:
-            href = "#" + (self.page + "_" if self.multiple else "") + anchor
+            destination = self.targets.reference(self.page, anchor)
             label = reference
         else:
             item = self.links.get(project, {}).get(page)
@@ -254,10 +341,10 @@ class WikiMarkup(HTMLParser):
             title = item.get("title")
             label = page if page.strip() else project
             missing = item["missing"]
-            if title and self.multiple:
-                href = "#" + title + ("_" + anchor if anchor else "")
-            elif title == self.page and anchor:
-                href = "#" + anchor
+            if title and anchor and (self.targets.multiple or title == self.page):
+                destination = self.targets.reference(title, anchor)
+            elif title and self.targets.multiple:
+                destination = f'href="#{escape(title)}"'
             else:
                 if self.local_files and title:
                     href = _path(title) + ".html"
@@ -267,23 +354,27 @@ class WikiMarkup(HTMLParser):
                         href += "?parent=" + quote(self.parent, safe="")
                 if anchor:
                     href += "#" + quote(anchor, safe="")
+                destination = f'href="{escape(href)}"'
         css = "wiki-page new" if missing else "wiki-page"
-        return f'<a class="{css}" href="{escape(href)}">{match[3] or escape(label)}</a>'
+        return f'<a class="{css}" {destination}>{match[3] or escape(label)}</a>'
 
     def result(self):
         self.close()
         self._flush()
-        counts = Counter()
+        headings = []
 
         def heading(match):
+            level = int(match[1])
             label = unescape(re.sub("<[^>]+>", "", match[2])).strip()
-            name = (self.page + "_" if self.multiple else "") + _anchor(label)
-            counts[name] += 1
-            if counts[name] > 1:
-                name += "-" + str(counts[name])
-            return f'<h{match[1]} id="{escape(name)}">{match[2]}</h{match[1]}>'
+            target = self.targets.allocate(self.page, _anchor(label))
+            item = escape(label) or target
+            if level <= 4:
+                headings.append((level, target, item))
+            link = f'<a class="wiki-anchor" href="#{target}" aria-label="Link to {item}"></a>'
+            return f'<h{level} id="{target}">{match[2]}{link}</h{level}>'
 
-        return re.sub(r"<h([1-6])>(.*?)</h\1>", heading, "".join(self.parts), flags=re.S)
+        markup = re.sub(r"<h([1-6])>(.*?)</h\1>", heading, "".join(self.parts), flags=re.S)
+        return _replace_toc(markup, headings)
 
 
 def _format(text, formatting):
@@ -299,10 +390,11 @@ def _format(text, formatting):
 
 
 def preview(title, text, formatting, images, links, parent):
-    parser = WikiMarkup(title, links, parent=parent, images=images)
+    targets = HeadingTargets(PREVIEW_IDS)
+    parser = WikiMarkup(title, links, targets=targets, parent=parent, images=images)
     if text.strip():
         parser.feed(_format(text, formatting))
-    return parser.result().encode() or b'<p class="empty-preview">Nothing to preview</p>'
+    return targets.resolve(parser.result().encode()) or b'<p class="empty-preview">Nothing to preview</p>'
 
 
 def _section_links(markup, base, page):
@@ -333,13 +425,18 @@ def _file_list(attachments):
     return "".join(parts) + "</ul></section>"
 
 
-def _article(page, formatting, base, multiple, pdf, inline, links, origin, version):
+def _article(page, formatting, base, targets, pdf, inline, links, origin, version):
+    multiple = targets.multiple
     title = page["title"]
-    parser = WikiMarkup(title, links, multiple=multiple, origin=None if inline else origin,
+    parser = WikiMarkup(title, links, targets=targets, origin=None if inline else origin,
                         parent=title if inline and not version else None, local_files=not inline and not pdf,
                         images=page.get("images"))
     parser.feed(_format(page["text"], formatting))
     parts = ['<article>']
+    if inline and page.get("attachments"):
+        targets.used.add("files-heading")
+    if page.get("sections"):
+        targets.used.update(f"section-{number}" for number in range(2, len(page["sections"]) + 1))
     markup = parser.result()
     if multiple:
         parts.append(f'<a name="{escape(title)}"></a>')
@@ -377,11 +474,15 @@ def render(pages, project, base, formatting, pdf, multiple, inline, export, edit
             output.extend(_nav(base, export, pages[0]["title"], edits, version, create, pages[0].get("edit")).encode())
     if len({title_key(page["title"]) for page in pages}) != len(pages):
         raise ValueError("Ambiguous Wiki link targets")
+    targets = HeadingTargets((page["title"] for page in pages) if multiple else (), multiple)
     for page in pages:
-        output.extend(_article(page, formatting, base, multiple, pdf, inline, links, origin, version).encode())
+        output.extend(_article(page, formatting, base, targets, pdf, inline, links, origin, version).encode())
         if len(output) > MAX_OUTPUT:
             raise ValueError("Excessive markup")
     output.extend(b"</main></body></html>")
+    output = targets.resolve(output)
+    if len(output) > MAX_OUTPUT:
+        raise ValueError("Excessive markup")
     if pdf:
         from weasyprint import HTML
         from weasyprint.urls import URLFetcher

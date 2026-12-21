@@ -3950,6 +3950,58 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     redirect&.destroy!
   end
 
+  test 'native wiki toc matches Rails nesting, labels, alignment and heading links' do
+    content = WikiPage.find(2).content
+    previous = content.text
+    source = <<~TEXT
+      {{>toc}}
+
+      h1. Guide
+
+      h3. *First* steps
+
+      h2. Setup
+
+      h2. Setup
+
+      h4. Detail
+
+      h5. More
+
+      h6. End
+    TEXT
+    content.update_column(:text, source)
+    log_user('jsmith', 'jsmith')
+    with_settings(:text_formatting => 'textile') do
+      get '/projects/ecookbook/wiki/Another_page'
+      assert_response :success
+      expected = css_select('.wiki.wiki-page').first
+      # Exercise the renderer without optional Python formatter packages in the Rails test environment.
+      script = <<~PYTHON
+        import sys
+        sys.path.insert(0, sys.argv[1])
+        from python_core_wiki_render import WikiMarkup
+        parser = WikiMarkup("Another_page", {})
+        parser.feed("<p>{{&gt;toc}}</p><h1>Guide</h1><h3><strong>First</strong> steps</h3>"
+                    "<h2>Setup</h2><h2>Setup</h2><h4>Detail</h4><h5>More</h5><h6>End</h6>")
+        print(parser.result())
+      PYTHON
+      output, error, status = Open3.capture3('python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s)
+      assert status.success?, error.lines.last
+      actual = Nokogiri::HTML.fragment(output)
+      outline = lambda do |page|
+        page.css('ul.toc.right a').map {|a| [a['href'], a.text, a.ancestors('ul').size]}
+      end
+      assert_equal 5, outline.call(expected).size
+      assert_equal outline.call(expected), outline.call(actual)
+      links = expected.css('a.wiki-anchor').pluck('href')
+      assert_equal 7, links.size
+      assert_equal links, actual.css('a.wiki-anchor').pluck('href')
+    end
+  ensure
+    content.update_column(:text, previous) if content && previous
+  end
+
   test 'native wiki images match Rails on current and historical pages and transfer converted files' do
     https!
     set_fixtures_attachments_directory
