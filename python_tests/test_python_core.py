@@ -5165,6 +5165,123 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(str(len(response.content)), head.headers["content-length"])
             self.assertEqual(b"", head.content)
 
+    async def test_wiki_links_check_destination_permissions_and_redirect_scope(self):
+        oauth, key = self._wiki_export_credentials()
+        path = "/projects/1/wiki/abc"
+        source = "[[private:]] [[Internal:Hidden#Top|Check]] [[Moved]] [[Old#Heading]] [[Chain]] [[unknown:]]"
+        with self.db:
+            self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2", (source,))
+        async with self._editor_client() as client:
+            disabled = await client.get(path, headers=key)
+            self.assertIn("[[Internal:Hidden#Top|Check]]", disabled.text)
+            self.assertIn("[[Moved]]", disabled.text)
+            for suffix in ("Moved", "Moved/edit"):
+                self.assertEqual(404, (await client.get("/projects/1/wiki/" + suffix, headers=key)).status_code)
+            self.assertIn('href="#Heading">Old</a>', disabled.text)
+            self.assertIn("[[Chain]]", disabled.text)
+            self.assertIn("[[unknown:]]", disabled.text)
+            self.db.executescript("INSERT INTO enabled_modules(project_id,name) VALUES(2,'wiki');")
+            visible = await client.get(path, headers=key)
+            self.assertIn('href="/projects/private/wiki">private</a>', visible.text)
+            self.assertIn('href="/projects/private/wiki/Hidden#Top">Check</a>', visible.text)
+            self.assertIn('href="/projects/cookbook/wiki/Moved">Moved</a>', visible.text)
+            moved = await client.get("/projects/1/wiki/Moved", headers=key)
+            self.assertEqual("https://redmine.example/projects/private/wiki/Hidden", moved.headers["location"])
+            limited = await client.get(path, headers=oauth)
+            self.assertIn("[[Old#Heading]]", limited.text)
+            self.assertIn("[[Moved]]", limited.text)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes=scopes || ' view_project';")
+            preview = await client.post(path + "/preview", headers=oauth, json={"text": source})
+            self.assertIn('href="/projects/private/wiki/Hidden#Top">Check</a>', preview.text)
+            self.assertIn('href="#Heading">Old</a>', preview.text)
+            for url in (path + ".html", "/projects/1/wiki/export.html"):
+                export = await client.get(url, headers=key)
+                self.assertIn('href="https://redmine.example/projects/private/wiki/Hidden#Top"', export.text)
+                self.assertNotIn(">Private<", export.text)
+            self.db.executescript("UPDATE projects SET name='Internal' WHERE id=3;")
+            ambiguous = await client.get(path, headers=key)
+            self.assertIn("[[Internal:Hidden#Top|Check]]", ambiguous.text)
+            self.assertIn('href="/projects/private/wiki">private</a>', ambiguous.text)
+            for change in ("UPDATE projects SET status=9 WHERE id=2;",
+                           "UPDATE projects SET status=1 WHERE id=2; DELETE FROM member_roles WHERE member_id=5;"):
+                self.db.executescript(change)
+                denied = await client.get(path, headers=key)
+                self.assertIn("[[private:]]", denied.text)
+                self.assertIn("[[Moved]]", denied.text)
+                self.assertNotIn("/projects/private", denied.text)
+                self.assertEqual(404, (await client.get("/projects/1/wiki/Moved", headers=key)).status_code)
+
+    async def test_wiki_links_missing_pages_preserve_parent_only_for_current_content(self):
+        _, key = self._wiki_export_credentials()
+        root = "/projects/cookbook/wiki/"
+        source = "[[New chapter#First steps]] [[Sidebar]] [[Old]]"
+        with self.db:
+            self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2", (source,))
+            self.db.execute("UPDATE wiki_content_versions SET data=? WHERE page_id=2 AND version=2", (source,))
+        async with self._editor_client() as client:
+            live = await client.get(root + "abc", headers=key)
+            self.assertIn('class="wiki-page new" href="' + root + 'New_chapter?parent=abc#First-steps">New chapter</a>', live.text)
+            old = await client.get(root + "abc/2", headers=key)
+            self.assertIn('href="' + root + 'New_chapter#First-steps"', old.text)
+            self.assertNotIn("New_chapter?parent=", old.text)
+            link = await client.get(root + "New_chapter?parent=abc", headers=key)
+            self.assertEqual(302, link.status_code)
+            self.assertEqual(root + "New_chapter/edit?parent=abc", link.headers["location"])
+            draft = await client.get(link.headers["location"], headers=key)
+            self.assertIn('<option value="2" selected>abc</option>', draft.text)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM wiki_pages WHERE title='New_chapter'").fetchone())
+            self.assertEqual(200, (await client.get(root + "abc?parent=Other", headers=key)).status_code)
+            for suffix in ("Sidebar?parent=abc", "New_chapter/2", "New_chapter.html", "%20"):
+                self.assertEqual(404, (await client.get(root + suffix, headers=key)).status_code)
+            self.assertEqual(400, (await client.get(root + "abc?version=2&parent=abc", headers=key)).status_code)
+        async with self._account_client(wiki_mode="oauth+api-key") as client:
+            self.assertEqual(404, (await client.get(root + "New_chapter?parent=abc", headers=key)).status_code)
+
+    async def test_wiki_links_preserve_labels_literal_regions_and_canonical_export_anchors(self):
+        _, key = self._wiki_export_credentials()
+        root = "/projects/1/wiki/"
+        source = ("# Setup\n\n[[Old#Setup|Current]] [[#Setup]] [[Other page#日本 語|**Next**]] "
+                  "[[[Shelf]Book:Other page]] ![[No page]] `[[Code]]` [[Broken < less]]")
+        with self.db:
+            self.db.execute("UPDATE projects SET name='[Shelf]Book' WHERE id=1")
+            self.db.execute("UPDATE wiki_pages SET title='Other_page' WHERE id=1")
+            self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2", (source,))
+            self.db.execute("UPDATE wiki_contents SET text='# 日本 語' WHERE page_id=1")
+        async with self._editor_client() as client:
+            live = await client.get(root + "abc", headers=key)
+            self.assertIn('href="#Setup">Current</a>', live.text)
+            self.assertIn('href="/projects/cookbook/wiki/Other_page">Other page</a>', live.text)
+            self.assertIn('href="/projects/cookbook/wiki/Other_page#%E6%97%A5%E6%9C%AC-%E8%AA%9E"><strong>Next</strong>', live.text)
+            self.assertIn('[[No page]] <code>[[Code]]</code>', live.text)
+            self.assertIn('Broken_%3C_less?parent=abc">Broken &lt; less</a>', live.text)
+            full = await client.get(root + "export", headers=key)
+            self.assertIn('href="#Other_page_日本-語"', full.text)
+            self.assertIn('id="Other_page_日本-語"', full.text)
+            self.assertEqual(2, full.text.count('href="#abc_Setup"'))
+            accent = "Cafe\u0301"
+            fragment = await client.post(root + "abc/preview", headers=key,
+                                         json={"text": f"## {accent}\n\n[[#{accent}]]"})
+            self.assertIn(f'id="{accent}"', fragment.text)
+            self.assertIn(f'href="#{accent}"', fragment.text)
+            self.db.executescript("INSERT INTO settings VALUES('text_formatting','textile');")
+            labels = "[[Other page|*Next*]] [[Other page|With _styled_ *title*]]"
+            preview = await client.post(root + "abc/preview", headers=key, json={"text": labels})
+            self.assertIn('href="/projects/cookbook/wiki/Other_page">*Next*</a>', preview.text)
+            self.assertIn('href="/projects/cookbook/wiki/Other_page">With <em>styled</em> <strong>title</strong>', preview.text)
+
+    async def test_wiki_links_bound_unique_targets_and_skip_raw_downloads(self):
+        _, key = self._wiki_export_credentials()
+        root = "/projects/1/wiki/abc"
+        async with self._editor_client() as client:
+            for source in (" ".join(f"[[Page {i}]]" for i in range(257)),
+                           " ".join(f"[[project{i}:]]" for i in range(33))):
+                with self.db:
+                    self.db.execute("UPDATE wiki_contents SET text=? WHERE page_id=2", (source,))
+                self.assertEqual(503, (await client.get(root, headers=key)).status_code)
+                self.assertEqual(source, (await client.get(root + ".txt", headers=key)).text)
+            repeated = await client.post(root + "/preview", headers=key, json={"text": "[[abc]] " * 300})
+            self.assertEqual(300, repeated.text.count('class="wiki-page"'))
+
     async def test_wiki_views_render_links_headings_and_pdfs(self):
         oauth, key = self._wiki_export_credentials()
         root = "/projects/1/wiki/"

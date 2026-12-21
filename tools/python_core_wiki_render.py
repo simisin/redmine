@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import unicodedata
 from collections import Counter, defaultdict
 from html import escape, unescape
 from html.parser import HTMLParser
@@ -16,14 +17,14 @@ if __name__ == "__main__":
     # Isolated mode excludes the script directory. Import only from this installed tool directory.
     sys.path.append(str(Path(__file__).resolve().parent))
 
-from python_core_wiki_names import SEGMENT_SAFE, _titleize, title_key
+from python_core_wiki_names import SEGMENT_SAFE, WIKI_LINK, link_name, title_key
 
 MAX_OUTPUT = 8 * 1024 * 1024
 STYLE = """
 @page {size:A4;margin:18mm;@bottom-center{content:counter(page) " / " counter(pages);font-size:9pt}}
 body{margin:2rem auto;padding:0 1rem;max-width:64rem;color:#172d42;font:1rem/1.6 system-ui;overflow-wrap:anywhere}
 nav{display:flex;flex-wrap:wrap;gap:1rem;padding:.75rem 0;border-block:1px solid #dbe4ec}
-a{color:#155e9c;text-underline-offset:.2em}
+a{color:#155e9c;text-underline-offset:.2em}.wiki-page.new{color:#9f361f;text-decoration-style:dashed}
 .section-edit{float:right;font-size:.875rem;margin-left:1rem}img{max-width:100%;height:auto}
 h1,h2,h3{line-height:1.25;break-after:avoid}
 li{padding:.2rem 0}ul.pages-hierarchy{border-left:2px solid #dbe4ec;list-style:none;padding-left:1.2rem}
@@ -32,7 +33,7 @@ table{border-collapse:collapse}td,th{padding:.4rem;border:1px solid #cddae6}
 article{margin:2rem 0;border-top:1px solid #cedbe7}
 @media print{body{margin:0;padding:0;font-size:10pt;font-family:"DejaVu Sans","Noto Sans CJK JP",sans-serif}article+article{break-before:page}article{margin:0}}
 """
-WIKI_LINK = re.compile(r"(!)?\[\[([^\n|\[\]]+)(?:\|([^\n|\[\]]+))?\]\]")
+EMPHASIS = frozenset("em strong b i del s ins sub sup".split())
 BLOCKS = frozenset(
     "p blockquote pre code kbd em strong b i del s ins sub sup ul ol li table thead tbody tr th td "
     "h1 h2 h3 h4 h5 h6 a dl dt dd".split()
@@ -117,21 +118,30 @@ def index_html(pages, project, base, index, export, create=False):
 
 
 def _anchor(text):
-    return re.sub(r"\s+(?:-+\s*)?", "-", re.sub(r"[^\s\w-]", "", text))
+    # Ruby's Word property includes combining marks and connector punctuation.
+    clean = "".join(char for char in text if char in " \t\r\n\f\v-"
+                    or unicodedata.category(char) in {"Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Mc", "Me", "Nd", "Nl", "Pc"})
+    return re.sub(r"\s+(?:-+\s*)?", "-", clean, flags=re.ASCII)
 
 
 class WikiMarkup(HTMLParser):
     """Keep document structure and text, without formatter-supplied styles or embedded resources."""
 
-    def __init__(self, page, base, multiple, titles, images=None):
+    def __init__(self, page, links, *, multiple=False, origin=None, parent=None, images=None, local_files=False):
         super().__init__()
-        self.titles = titles
+        self.page, self.links, self.multiple = page, links, multiple
+        self.origin, self.parent = origin, parent
+        self.local_files = local_files
         self.images = images or {}
-        self.page, self.base, self.multiple = page, base, multiple
+        self.prose = []
         self.parts = []
         self.literal = 0
 
     def handle_starttag(self, tag, attrs):
+        if tag in EMPHASIS and not self.literal:
+            self.prose.append(f"<{tag}>")
+            return
+        self._flush()
         attributes = dict(attrs)
         if tag == "img":
             name = unquote(attributes.get("src") or "")
@@ -153,37 +163,63 @@ class WikiMarkup(HTMLParser):
             self.parts.append(f"<{tag}>")
 
     def handle_endtag(self, tag):
+        if tag in EMPHASIS and not self.literal:
+            self.prose.append(f"</{tag}>")
+            return
+        self._flush()
         if tag in ("code", "pre", "kbd", "a"):
             self.literal = max(0, self.literal - 1)
         if tag in BLOCKS:
             self.parts.append(f"</{tag}>")
 
     def handle_data(self, data):
-        pos = 0
-        if not self.literal:
-            for match in WIKI_LINK.finditer(data):
-                self.parts.append(escape(data[pos:match.start()]))
-                target, _, section = match[2].partition("#")
-                if match[1] or ":" in target:
-                    self.parts.append(escape(match[0].removeprefix("!")))
+        if self.literal:
+            self.parts.append(escape(data))
+        else:
+            self.prose.append(escape(data))
+
+    def _flush(self):
+        # Only escaped text and plain emphasis tags can appear in a formatted label.
+        if self.prose:
+            self.parts.append(WIKI_LINK.sub(self._link, "".join(self.prose)))
+            self.prose.clear()
+
+    def _link(self, match):
+        if match[1] or "<" in match[2]:
+            return match[0].removeprefix("!")
+        reference = unescape(match[2])
+        project, page, section = link_name(reference)
+        anchor = _anchor(section)
+        missing = False
+        if reference.startswith("#") and section:
+            href = "#" + (self.page + "_" if self.multiple else "") + anchor
+            label = reference
+        else:
+            item = self.links.get(project, {}).get(page)
+            if item is None:
+                return match[0]
+            title = item.get("title")
+            label = page if page.strip() else project
+            missing = item["missing"]
+            if title and self.multiple:
+                href = "#" + title + ("_" + anchor if anchor else "")
+            elif title == self.page and anchor:
+                href = "#" + anchor
+            else:
+                if self.local_files and title:
+                    href = _path(title) + ".html"
                 else:
-                    normalized = _titleize(target)
-                    title = self.titles.get(title_key(normalized), normalized)
-                    suffix = _anchor(section)
-                    if self.multiple:
-                        href = "#" + (title or self.page) + ("_" + suffix if suffix else "")
-                    elif not title or (title == self.page and suffix):
-                        href = "#" + suffix
-                    else:
-                        href = self.base + _path(title) + ("" if self.base else ".html")
-                        if suffix:
-                            href += "#" + suffix
-                    self.parts.append(f'<a class="wiki-page" href="{escape(href)}">{escape(match[3] or match[2])}</a>')
-                pos = match.end()
-        self.parts.append(escape(data[pos:]))
+                    href = (self.origin or "") + item["path"]
+                    if missing and item["local"] and self.parent:
+                        href += "?parent=" + quote(self.parent, safe="")
+                if anchor:
+                    href += "#" + quote(anchor, safe="")
+        css = "wiki-page new" if missing else "wiki-page"
+        return f'<a class="{css}" href="{escape(href)}">{match[3] or escape(label)}</a>'
 
     def result(self):
         self.close()
+        self._flush()
         counts = Counter()
 
         def heading(match):
@@ -209,8 +245,8 @@ def _format(text, formatting):
     raise ValueError("Unknown Wiki formatter")
 
 
-def preview(title, base, text, formatting, images):
-    parser = WikiMarkup(title, base, False, {title_key(title): title}, images)
+def preview(title, text, formatting, images, links, parent):
+    parser = WikiMarkup(title, links, parent=parent, images=images)
     if text.strip():
         parser.feed(_format(text, formatting))
     return parser.result().encode() or b'<p class="empty-preview">Nothing to preview</p>'
@@ -231,9 +267,10 @@ def _section_links(markup, base, page):
     return "".join(parts) + markup[offset:]
 
 
-def _article(page, formatting, base, multiple, pdf, inline, titles):
+def _article(page, formatting, base, multiple, pdf, inline, links, origin, version):
     title = page["title"]
-    parser = WikiMarkup(title, base, multiple, titles)
+    parser = WikiMarkup(title, links, multiple=multiple, origin=None if inline else origin,
+                        parent=title if inline and not version else None, local_files=not inline and not pdf)
     parser.feed(_format(page["text"], formatting))
     parts = ['<article>']
     markup = parser.result()
@@ -255,7 +292,7 @@ def _article(page, formatting, base, multiple, pdf, inline, titles):
     return "".join(parts) + "</article>"
 
 
-def render(pages, project, base, formatting, pdf, multiple, inline, export, edits, version, create=False):
+def render(pages, project, base, formatting, pdf, multiple, inline, export, edits, version, links, origin, create=False):
     title = project if multiple else pages[0]["title"].replace("_", " ")
     output = bytearray(_start(title).encode())
     if multiple:
@@ -269,11 +306,10 @@ def render(pages, project, base, formatting, pdf, multiple, inline, export, edit
         output.extend(f'<small>{escape(project)} · v{pages[0]["version"]}</small>'.encode())
         if inline:
             output.extend(_nav(base, export, pages[0]["title"], edits, version, create, pages[0].get("edit")).encode())
-    titles = {title_key(page["title"]): page["title"] for page in pages}
-    if len(titles) != len(pages):
+    if len({title_key(page["title"]) for page in pages}) != len(pages):
         raise ValueError("Ambiguous Wiki link targets")
     for page in pages:
-        output.extend(_article(page, formatting, base if inline else "", multiple, pdf, inline, titles).encode())
+        output.extend(_article(page, formatting, base, multiple, pdf, inline, links, origin, version).encode())
         if len(output) > MAX_OUTPUT:
             raise ValueError("Excessive markup")
     output.extend(b"</main></body></html>")

@@ -62,7 +62,7 @@ def _page(db: sqlite3.Connection, wiki: int, title: str) -> sqlite3.Row | None:
 
 
 def _redirect(db: sqlite3.Connection, wiki: int, title: str, origin: str, action: str | None,
-              caller: Caller | None) -> WikiRedirect | None:
+              caller: Caller | None, *, check_wiki=False) -> WikiRedirect | None:
     visible, args = project_visibility("p", caller)
     target = _one(db.execute(f"""
         SELECT r.redirects_to, w.id, p.id AS project_id, p.identifier FROM wiki_redirects r
@@ -74,6 +74,12 @@ def _redirect(db: sqlite3.Connection, wiki: int, title: str, origin: str, action
         return None
     if target["project_id"] is None:
         raise ProjectNotFound
+    if check_wiki and target["id"] != wiki:
+        try:
+            project = project_row(db, str(target["project_id"]), caller)
+            resource_permissions(db, project, "wiki", caller)
+        except ProjectUnavailable as exc:
+            raise ProjectNotFound from exc
     page = _page(db, _id(target["id"]), _text(target["redirects_to"], required=True))
     if page is None:
         raise ProjectNotFound

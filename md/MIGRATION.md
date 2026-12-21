@@ -443,7 +443,15 @@ Use a disposable plugin-free SQLite copy in UTC. Set `REDMINE_PYTHON_CORE_WIKI_M
 
 Install `python -m pip install -r requirements-python-wiki.txt` in the service environment for formatted page views, HTML and PDF. Use Linux with Pango and fonts covering the project languages. The date and title indexes, TXT and ZIP do not use these packages. The rendering process has a 30-second deadline, a 20-second CPU limit and a 1.5 GiB address space limit. Allow at most 256 pages, 48 KiB per page, 1 MiB of source per export and 8 MiB of output. Missing render dependencies, invalid hierarchies and exceeded limits return 503.
 
-Test the same Wiki with `bundle exec rails test test/integration/api_test/python_core_test.rb -i /native_wiki_date_index/`. Compare page order, historical TXT, archive names, entry bytes, local DOS timestamps and UTC extra fields. Check PDF text and installed fonts with a multilingual fixture. The offline renderer supports CommonMark, Textile and plain text. It keeps text, document structure and same-project Wiki links. Keep Rails for browser sessions, plugins, macros, embedded images, cross-project link resolution and exact Rails formatting.
+Test the same Wiki with `bundle exec rails test test/integration/api_test/python_core_test.rb -i /native_wiki_date_index/`. Compare page order, historical TXT, archive names, entry bytes, local DOS timestamps and UTC extra fields. Check PDF text and installed fonts with a multilingual fixture. The offline renderer supports CommonMark, Textile and plain text. Keep Rails for browser sessions, plugins, macros, embedded images and exact Rails formatting.
+
+#### Wiki links
+
+Use `[[Page#Heading|Label]]`, `[[project:Page]]` or `[[project:]]` in pages and previews. A project identifier takes precedence over a unique project name. The reader checks access to each Wiki and follows at most one title redirect. OAuth callers need `view_project` for redirects. Unavailable destinations and ambiguous names retain their original markup. Use `![[Page]]` for literal text.
+
+Missing pages have a dashed underline. Opening one with editing enabled and the required permissions starts a draft. Current pages suggest themselves as the parent for new pages in the same Wiki. Historical revisions omit this suggestion. Combined exports use stored local page names for internal anchors. Single-page HTML uses sibling HTML files for local pages. Single-page PDFs and links outside the exported Wiki point back to the server and still require authorization.
+
+Each render accepts up to 256 distinct project and page pairs and 32 linked projects. The reader batches lookups before closing its snapshot. The offline renderer receives paths and local anchor names without credentials or linked page bodies. TXT and ZIP preserve the original markup. Compare destinations with `bundle exec rails test test/integration/api_test/python_core_test.rb -i /native_wiki_links/`.
 
 ### Wiki history
 
@@ -779,7 +787,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, migrate Wiki link resolution across redirects and projects. Compare permissions, section anchors and missing targets with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, migrate embedded Wiki attachments in authenticated page views. Compare inline image selection, attachment visibility and historical page behavior with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

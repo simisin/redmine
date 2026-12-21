@@ -3950,6 +3950,36 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     redirect&.destroy!
   end
 
+  test 'native wiki links match Rails destinations, anchors, labels and missing parents' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    path = '/projects/ecookbook/wiki/Another_page'
+    content = WikiPage.find(2).content
+    previous = content.text
+    redirect = WikiRedirect.create!(:wiki_id => 1, :title => 'Former', :redirects_to => 'Another_page')
+    content.update_column(:text, '[[CookBook documentation#First steps]] [[Another page#Setup|Here]] ' \
+                                 '[[#Setup]] [[Former#Setup]] [[New chapter#First steps|Next]] ' \
+                                 '[[onlinestore:]] [[OnlineStore:Start page]] [[onlinestore:No page]] ' \
+                                 '[[private-child:Wiki]] ![[Escaped]]')
+    log_user('jsmith', 'jsmith')
+    with_settings(:text_formatting => 'none') do
+      get path
+      assert_response :success
+      expected = css_select('.wiki a.wiki-page').map {|a| [a['href'], a['class'], a.text]}
+      assert_equal 8, expected.size
+      result = native_responses([path], :auth_headers => headers).first
+      assert_equal 200, result['status']
+      article = Nokogiri::HTML(result['wiki_html']).at_css('article')
+      assert_equal expected, article.css('a.wiki-page').map {|a| [a['href'], a['class'], a.text]}
+      assert_includes article.text, '[[private-child:Wiki]]'
+      assert_includes article.text, '[[Escaped]]'
+    end
+  ensure
+    content.update_column(:text, previous) if content && previous
+    redirect&.destroy!
+    token&.destroy!
+  end
+
   test 'native wiki editor matches Rails section tokens, new headings and restore locks' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -6001,6 +6031,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           ).fetchall()
               if credentials:
                   result["digest"] = hashlib.sha256(response).hexdigest()
+                  if path.endswith("/wiki/Another_page"):
+                      result["wiki_html"] = response.decode()
                   if path.endswith("/wiki/date_index"):
                       result["index_html"] = response.decode()
                   if path.endswith("/wiki/export.zip"):
