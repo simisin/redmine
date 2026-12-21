@@ -155,9 +155,10 @@ def _watchers(db: sqlite3.Connection, access: Access, item: dict, resolve: Resol
 
 
 def workflow_roles(db, access, pid):
-    roles = access.roles[pid]
     if access.admin:
         roles = _rows(db, "SELECT id,permissions FROM roles", (), MAX_VALUES)
+    else:
+        roles = access.roles[pid]
     return {_id(r["id"]) for r in roles if permissions_for([r]) & {"add_issues", "edit_issues"}}
 
 

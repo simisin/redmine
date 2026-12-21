@@ -4897,6 +4897,154 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return credentials
 
+    def _version_webhook_credentials(self):
+        oauth, key, _ = self._update_credentials()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :manage_versions\n- :view_time_entries\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='manage_versions';
+            UPDATE member_roles SET role_id=9 WHERE member_id=5;
+            UPDATE settings SET value='---\n- issue_fixed_version_updated\n' WHERE name='notified_events';
+            UPDATE webhooks SET events='---\n- version.created\n- version.updated\n- version.deleted\n- issue.updated\n'
+                WHERE id=3;
+            INSERT INTO projects_webhooks VALUES(2,3);
+            INSERT INTO custom_fields(id,type,name,field_format,position,visible,multiple)
+                VALUES(181,'VersionCustomField','Code','string',1,0,0);
+            INSERT INTO custom_fields_roles VALUES(181,9);
+            UPDATE issues SET fixed_version_id=10 WHERE id IN (1,3);
+        """)
+        return oauth, key
+
+    async def test_version_webhook_rechecks_state_and_claims_deletion_once(self):
+        oauth, key = self._version_webhook_credentials()
+        async with self._account_client(version_write_mode="oauth+api-key") as client:
+            data = {"version": {"name": "Staged", "custom_field_values": {"181": "Internal"}}}
+            result = await client.post("/projects/1/versions.json", headers=oauth, json=data)
+            self.assertEqual(201, result.status_code)
+            vid = result.json()["version"]["id"]
+            path = f"/versions/{vid}.xml"
+            self.assertEqual(204, (await client.patch(path, headers=key, data={"version[name]": "Ready"})).status_code)
+            with patch("python_core_webhook_http.post", return_value="sent") as send:
+                self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
+                self.assertEqual("sent", webhooks.deliver_next(self.path, None))
+                event = json.loads(send.call_args.args[2])
+                self.assertEqual("version.updated", event["type"])
+                version = event["data"]["version"]
+                self.assertEqual("Ready", version["name"])
+                self.assertEqual("Internal", version["custom_fields"][0]["value"])
+                self.assertNotIn("spent_hours", version)
+                self.assertEqual(204, (await client.delete(path, headers=oauth)).status_code)
+                outcomes = await asyncio.gather(*(asyncio.to_thread(webhooks.deliver_next, self.path, None) for _ in range(2)))
+                self.assertEqual(["empty", "sent"], sorted(outcomes))
+                self.assertEqual(2, send.call_count)
+                event = json.loads(send.call_args.args[2])
+                self.assertEqual("version.deleted", event["type"])
+                self.assertEqual(vid, event["data"]["version"]["id"])
+                self.assertIsNone(event["data"]["version"]["custom_fields"][0]["value"])
+
+    async def test_version_webhook_deleted_visibility_and_reused_id(self):
+        _, key = self._version_webhook_credentials()
+        self.db.executescript("INSERT INTO versions(id,project_id,name,sharing) VALUES(20,1,'Delete','none');")
+        baseline = sqlite3.connect(":memory:")
+        self.addCleanup(baseline.close)
+        self.db.backup(baseline)
+        async with self._account_client(version_write_mode="oauth+api-key") as client:
+            for change in (
+                "DELETE FROM custom_fields_roles WHERE custom_field_id=181",
+                "UPDATE roles SET permissions='---\n- :use_webhooks\n' WHERE id IN (8,9)",
+                "DELETE FROM enabled_modules WHERE name='issue_tracking'",
+                "INSERT INTO versions(id,project_id,name) VALUES(20,2,'Replacement')",
+                "UPDATE webhooks SET active=0 WHERE id=3",
+            ):
+                self.assertEqual(204, (await client.delete("/versions/20.json", headers=key)).status_code)
+                with self.db:
+                    self.db.execute(change)
+                with patch("python_core_webhook_http.post") as send:
+                    self.assertEqual("skipped", webhooks.deliver_next(self.path, None), change)
+                    send.assert_not_called()
+                baseline.backup(self.db)
+
+    async def test_version_webhook_required_link_depends_on_assignable_versions(self):
+        oauth, key = self._version_webhook_credentials()
+        self.db.executescript("""
+            INSERT INTO workflows VALUES('WorkflowPermission',9,1,2,0,0,0,'fixed_version_id','required');
+        """)
+        path = "/versions/10.json"
+        data = {"version": {"sharing": "none"}}
+        state = "SELECT fixed_version_id,lock_version FROM issues WHERE id=1"
+        async with self._account_client(version_write_mode="oauth+api-key") as client:
+            self.assertEqual(204, (await client.patch(path, headers=oauth, json=data)).status_code)
+            self.assertEqual((10, 0), self.db.execute(state).fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_issue_updates").fetchone())
+            self.assertEqual([("version.updated",)], self.db.execute("SELECT event FROM python_webhook_deliveries").fetchall())
+            self.db.executescript("""
+                UPDATE versions SET sharing='system' WHERE id=10;
+                UPDATE versions SET status='closed' WHERE id<>10;
+                DELETE FROM python_webhook_deliveries;
+            """)
+            self.assertEqual(204, (await client.patch(path, headers=key, json=data)).status_code)
+            self.assertEqual((None, 1), self.db.execute(state).fetchone())
+            self.assertEqual([(1, 23)], self.db.execute("SELECT issue_id,user_id FROM python_issue_updates").fetchall())
+
+    async def test_version_webhook_unsharing_rejects_oversized_batches_and_missing_trackers(self):
+        _, key = self._version_webhook_credentials()
+        with self.db:
+            self.db.executemany("INSERT INTO issues(id,project_id,root_id,fixed_version_id,is_private,tracker_id) "
+                                "VALUES(?,1,?,10,0,1)", [(i, i) for i in range(100, 356)])
+        async with self._account_client(version_write_mode="oauth+api-key") as client:
+            for count in (257, 1):
+                if count == 1:
+                    self.db.executescript("DELETE FROM issues WHERE id>=100; UPDATE issues SET tracker_id=999 WHERE id=1;")
+                response = await client.patch("/versions/10.json", headers=key, json={"version": {"sharing": "none"}})
+                self.assertEqual(503, response.status_code)
+                self.assertEqual(("system",), self.db.execute("SELECT sharing FROM versions WHERE id=10").fetchone())
+                self.assertEqual((count,), self.db.execute(
+                    "SELECT count(*) FROM issues WHERE project_id=1 AND fixed_version_id=10").fetchone())
+                self.assertIsNone(self.db.execute("SELECT 1 FROM python_webhook_deliveries").fetchone())
+                self.assertIsNone(self.db.execute("SELECT 1 FROM python_issue_updates").fetchone())
+
+    async def test_version_webhook_unsharing_queues_and_rollback(self):
+        oauth, key = self._version_webhook_credentials()
+        self.db.executescript("DROP TABLE python_issue_updates;")
+        path = "/versions/10.json"
+        data = {"version": {"sharing": "none"}}
+        async with self._account_client(version_write_mode="oauth+api-key") as client:
+            self.assertEqual(503, (await client.patch(path, headers=key, json=data)).status_code)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_webhook_deliveries").fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM journals WHERE id>4").fetchone())
+            self.assertIsNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+            self.assertEqual(("system",), self.db.execute("SELECT sharing FROM versions WHERE id=10").fetchone())
+            self.assertEqual((10, 0), self.db.execute("SELECT fixed_version_id,lock_version FROM issues WHERE id=1").fetchone())
+            issue_mail.initialize(self.path)
+            self.assertEqual(204, (await client.patch(path, headers=oauth, json=data)).status_code)
+            self.assertEqual(422, (await client.delete(path, headers=key)).status_code)
+        self.assertEqual([(None, 1), (10, 0)], self.db.execute(
+            "SELECT fixed_version_id,lock_version FROM issues WHERE id IN (1,3) ORDER BY id").fetchall())
+        self.assertEqual([(1, 23)], self.db.execute("SELECT issue_id,user_id FROM python_issue_updates").fetchall())
+        self.assertEqual([(1, "issue.updated"), (2, "version.updated")], self.db.execute(
+            "SELECT project_id,event FROM python_webhook_deliveries ORDER BY project_id").fetchall())
+        _, mail = issue_mail.updates.claim(self.path)
+        self.assertIn("fixed_version_id", mail.get_body(("plain",)).get_content())
+
+    async def test_version_webhook_failure_rolls_back_writes(self):
+        _, key = self._version_webhook_credentials()
+        self.db.executescript("""
+            INSERT INTO versions(id,project_id,name,sharing) VALUES(20,1,'Initial','none');
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES('Version',20,181,'Kept');
+            UPDATE projects SET default_version_id=20 WHERE id=1;
+            DROP TABLE python_webhook_deliveries;
+        """)
+        async with self._account_client(version_write_mode="oauth+api-key") as client:
+            for method, path in (("POST", "/projects/1/versions.json"), ("PATCH", "/versions/20.json"),
+                                 ("DELETE", "/versions/20.json")):
+                data = {"version": {"name": "Changed", "default_project_version": True}}
+                response = await client.request(method, path, headers=key, json=None if method == "DELETE" else data)
+                self.assertEqual(503, response.status_code)
+                self.assertIsNone(self.db.execute("SELECT updated_on FROM tokens").fetchone()[0])
+                self.assertEqual([("Initial",)], self.db.execute("SELECT name FROM versions WHERE id>=20").fetchall())
+                self.assertEqual((20,), self.db.execute("SELECT default_version_id FROM projects WHERE id=1").fetchone())
+                self.assertEqual([("Kept",)], self.db.execute(
+                    "SELECT value FROM custom_values WHERE customized_type='Version'").fetchall())
+
     async def test_version_write_modes_management_and_sharing(self):
         oauth, key = self._version_credentials()
         path = "/projects/cookbook/versions.json"

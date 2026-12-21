@@ -10,13 +10,14 @@ from python_core_auth import authenticated_snapshot
 from python_core_custom_fields import _list_values
 from python_core_membership_writes import GrantChanges, bounded_rows
 from python_core_project_jobs import schedule
-from python_core_project_tree import ProjectTree, check_versions, inherit, permitted
+from python_core_project_tree import ProjectTree, inherit, permitted
 from python_core_projects import (
     PROJECT_PATH, InvalidProjectQuery, ProjectNotFound, ProjectQuery, ProjectUnavailable,
     default_version, global_permission, permissions_for, project_roles, project_row, render_projects,
 )
 from python_core_storage import FileChanges
 from python_core_time_policy import local_day
+from python_core_version_writes import check_versions
 from python_core_write_fields import decode_record, prepare_fields, save_fields
 from python_core_writes import FieldError, WriteResponse, identifier, validation_errors
 from python_tracker_xml_route import _text
@@ -314,8 +315,6 @@ def _save(db, tree, pid, caller, attrs, language, fmt, host, now):
         pid = db.execute(f"INSERT INTO projects({columns}) VALUES({marks})", tuple(values.values())).lastrowid
     if moved or name != old.get("name"):
         tree.place(pid, parent, name)
-    if moved and old:
-        check_versions(db, pid, caller, stamp)
     if moved or inherits != old.get("inherit_members", 0):
         inherit(db, pid, parent if inherits else None)
     if creator_role and not db.execute("SELECT 1 FROM members WHERE project_id=? AND user_id=?", (pid, uid)).fetchone():
@@ -323,6 +322,8 @@ def _save(db, tree, pid, caller, attrs, language, fmt, host, now):
     _check_defaults(db, pid, caller, values, old)
     _save_links(db, pid, links)
     save_fields(db, "Project", pid, fields)
+    if moved and old:
+        check_versions(db, pid, caller, now.strftime("%Y-%m-%d %H:%M:%S.%f"))
     if old:
         return WriteResponse(204)
     query = ProjectQuery.parse(PROJECT_PATH.fullmatch(f"/projects/{pid}.{fmt}"), b"", False)
