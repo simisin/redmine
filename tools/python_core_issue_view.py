@@ -1,15 +1,23 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Authenticated, read-only destination for issue links."""
 
+import json
 import re
+from functools import partial
 from html import escape
 
+from python_catalog import MAX_BODY
+from python_core_attachments import encoded_filename
 from python_core_downloads import CSP
 from python_core_issues import read_issues
-from python_core_projects import InvalidProjectQuery
-from python_core_wiki_export import WikiDocument
+from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row
+from python_core_resources import project_wiki, resource_permissions
+from python_core_wiki_attachments import image_index, prepare_images
+from python_core_wiki_export import WikiDocument, _render, wiki_format
 from python_core_wiki_issues import resolve_issues
-from python_core_wiki_render import MAX_OUTPUT, Expansions, _start
+from python_core_wiki_links import resolve_links
+from python_core_wiki_recent import resolve_recent
+from python_core_wiki_render import MAX_OUTPUT, _start
 from python_tracker_xml_route import _text
 
 ISSUE_VIEW_PATH = re.compile(r"/issues/(?P<id>[0-9]{1,19})(?:\.(?P<format>html))?")
@@ -20,7 +28,8 @@ dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(12rem,100%),1fr
 padding:1rem 1.25rem;background:#f1f6fa;border-radius:.6rem}
 dt{font-size:.875rem;color:#425b70}dd{margin:0;font-weight:600}
 progress{vertical-align:middle;max-width:55%;margin-right:.6rem;accent-color:#12675c}
-.prose{white-space:pre-wrap}section{margin-top:2rem}article{margin:0;padding:1rem}
+.wiki{display:flow-root;overflow-x:auto}.wiki h1{font-size:1.4rem}.wiki h2{font-size:1.2rem}
+section{margin-top:2rem}article{margin:0;padding:1rem}
 article:target{border-left:4px solid #d18e21}article:has(:target){background:#fff4cd}
 article time{display:block;font-size:.875rem;font-variant-numeric:tabular-nums}
 .journal-link{float:right;margin-left:1rem;font-weight:600}
@@ -70,11 +79,7 @@ def _changes(details, fields, statuses):
     return "".join(parts) + "</ul>"
 
 
-def _history(db, issue, links):
-    journals = issue["journals"]
-    if not journals:
-        return ""
-    fields = {str(field["id"]): field["name"] for field in issue.get("custom_fields", [])}
+def _status_names(db, journals):
     ids = {value for entry in journals for change in entry["details"] if change["name"] == "status_id"
            for value in (change["old_value"], change["new_value"]) if value}
     statuses = {}
@@ -82,6 +87,14 @@ def _history(db, issue, links):
         marks = ",".join("?" for _ in ids)
         rows = db.execute(f"SELECT id,name FROM issue_statuses WHERE id IN ({marks})", tuple(ids))
         statuses = {str(row[0]): _text(row[1], required=True) for row in rows}
+    return statuses
+
+
+def _history(issue, statuses, fragments):
+    journals = issue["journals"]
+    if not journals:
+        return ""
+    fields = {str(field["id"]): field["name"] for field in issue.get("custom_fields", [])}
     parts = ['<section id="history"><h2>History</h2>']
     for entry in journals:
         index = entry["note_index"]
@@ -96,15 +109,61 @@ def _history(db, issue, links):
         parts.append(f'<time datetime="{stamp}">{date}</time>')
         if entry["details"]:
             parts.append(_changes(entry["details"], fields, statuses))
-        if (entry["notes"] or "").strip():
-            parts.append(f'<p class="prose">{links.references(escape(entry["notes"]))}</p>')
+        name = f'journal-{entry["id"]}-notes'
+        if name in fragments:
+            parts.append(f'<div id="{name}" class="wiki journal-note">{fragments[name]}</div>')
         parts.append("</div></article>")
     return "".join(parts) + "</section>"
 
 
-def _summary(db, caller, issue, language):
-    texts = [issue["description"] or "", *(entry["notes"] or "" for entry in issue["journals"])]
-    links = Expansions(None, issues=resolve_issues(db, caller, texts, language, formatting=None))
+def _wiki_context(db, caller, pid, texts, downloads, thumbnails):
+    try:
+        project = project_row(db, str(pid), caller)
+        resource_permissions(db, project, "wiki", caller)
+        wiki = project_wiki(db, project)
+    except (ProjectNotFound, ProjectUnavailable):
+        return {}, {}, {}
+    links, includes = resolve_links(db, caller, project, wiki, ((None, text) for text in texts))
+    if downloads and includes:
+        prepare_images(db, {}, includes, storage=None, thumbnails=thumbnails)
+    sources = [*texts, *(page["text"] for page in includes.values())]
+    return links, includes, resolve_recent(db, caller, project, sources)
+
+
+def _prepare(db, caller, issue, language, *, wiki_enabled, downloads, thumbnails):
+    statuses = _status_names(db, issue["journals"])
+    blocks = {}
+    history_size = 0
+    if (issue["description"] or "").strip():
+        blocks["issue_description_wiki"] = issue["description"]
+    for entry in issue["journals"]:
+        for change in entry["details"]:
+            if change["property"] == "attr" and change["name"] == "description":
+                history_size += sum(len((change[key] or "").encode()) for key in ("old_value", "new_value"))
+        if (entry["notes"] or "").strip():
+            blocks[f'journal-{entry["id"]}-notes'] = entry["notes"]
+    texts = list(blocks.values())
+    if history_size + sum(len(text.encode()) for text in texts) > MAX_BODY:
+        raise ValueError("Excessive issue text")
+    if not blocks:
+        return issue, statuses, None
+    links, includes, recent = {}, {}, {}
+    if wiki_enabled and caller.permits_scope("view_wiki_pages"):
+        links, includes, recent = _wiki_context(db, caller, issue["project"]["id"], texts, downloads, thumbnails)
+        texts.extend(page["text"] for page in includes.values())
+    formatting = wiki_format(db)
+    files = issue.get("attachments", [])
+    attachments = {}
+    for file in files:
+        aid, name = file["id"], file["filename"]
+        path = f"/attachments/{aid}" if "thumbnail_url" in file else f"/attachments/download/{aid}/{encoded_filename(name)}"
+        attachments[name.casefold()] = dict(name=name, path=path)
+    return issue, statuses, dict(blocks=blocks, formatting=formatting, links=links,
+                                 includes=includes, recent=recent, images=image_index(files, thumbnails),
+                                 attachments=attachments, issues=resolve_issues(db, caller, texts, language, formatting))
+
+
+def _summary(issue, statuses, fragments, downloads):
     reference = f'{issue["tracker"]["name"]} #{issue["id"]}'
     subject = escape(issue["subject"])
     badge = " · Private" if issue["is_private"] else ""
@@ -119,8 +178,9 @@ def _summary(db, caller, issue, language):
     for label, value in _fields(issue):
         parts.append(f"<div><dt>{escape(label)}</dt><dd>{escape(value)}</dd></div>")
     parts.append("</dl>")
-    if issue["description"]:
-        parts.append(f'<section><h2>Description</h2><p class="prose">{links.references(escape(issue["description"]))}</p></section>')
+    if "issue_description_wiki" in fragments:
+        parts.append('<section><h2>Description</h2><div id="issue_description_wiki" class="wiki">'
+                     + fragments["issue_description_wiki"] + "</div></section>")
     if issue.get("children"):
         parts.append("<section><h2>Subtasks</h2><ul>")
         for child in issue["children"]:
@@ -131,18 +191,22 @@ def _summary(db, caller, issue, language):
         for file in issue["attachments"]:
             parts.append(f'<li><a href="{escape(file["content_url"])}">{escape(file["filename"])}</a></li>')
         parts.append("</ul></section>")
-    parts.append(_history(db, issue, links))
+    parts.append(_history(issue, statuses, fragments))
     parts.append("</main></body></html>")
     content = "".join(parts).encode()
     if len(content) > MAX_OUTPUT:
         raise ValueError("Excessive issue output")
-    policy = CSP + b" allow-downloads" if issue.get("attachments") else CSP
+    policy = CSP + b" allow-downloads; img-src 'self'" if downloads else CSP
     return WikiDocument(content, "html", None, policy)
 
 
-def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *, credential, downloads):
+def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *, credential, downloads, wiki_enabled=False):
     if query:
         raise InvalidProjectQuery
     includes = b"include=children,journals" + (b",attachments" if downloads else b"")
-    return read_issues(path, route, includes, nometa, origin, thumbnails, language,
-                       credential=credential, render_detail=_summary)
+    prepare = partial(_prepare, wiki_enabled=wiki_enabled, downloads=downloads, thumbnails=thumbnails)
+    issue, statuses, payload = read_issues(path, route, includes, nometa, origin, thumbnails, language,
+                                          credential=credential, render_detail=prepare)
+    # Release the snapshot before starting the isolated formatter.
+    fragments = json.loads(_render(payload)) if payload else {}
+    return _summary(issue, statuses, fragments, downloads)

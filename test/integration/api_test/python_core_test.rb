@@ -4026,6 +4026,36 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native wiki markup in issue descriptions and journal notes matches Rails destinations' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    issue = Issue.find(1)
+    journal = Journal.find(2)
+    description = issue.description
+    notes = journal.notes
+    issue.update_column(:description, 'Read [[Another page|Guide]] and #1')
+    journal.update_column(:notes, 'Follow #2 and #note-1')
+    log_user('jsmith', 'jsmith')
+    with_settings(:text_formatting => 'none') do
+      get '/issues/1'
+      assert_response :success
+      response = native_responses(['/issues/1'], :auth_headers => headers).first
+      assert_equal 200, response['status']
+      summary = Nokogiri::HTML(response['issue_html'])
+      ['#issue_description_wiki.wiki', '#journal-2-notes.wiki.journal-note'].each do |selector|
+        expected = css_select(selector).first
+        actual = summary.at_css(selector)
+        assert_equal 2, expected.css('a').size
+        assert_equal expected.css('a').pluck('href'), actual.css('a').pluck('href')
+        assert_equal expected.text.strip, actual.text.strip
+      end
+    end
+  ensure
+    issue&.update_column(:description, description)
+    journal&.update_column(:notes, notes)
+    token&.destroy!
+  end
+
   test 'native wiki inline references and issue history match Rails anchors' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}

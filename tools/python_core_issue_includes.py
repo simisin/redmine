@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from python_catalog import MAX_ROWS, MAX_VALUES, _boolean
 from python_core_attachments import ResolveNames, add_attachments
 from python_core_projects import InvalidProjectQuery, permissions_for, project_roles, project_visibility, timestamp
+from python_news_detail_xml_route import _text as bounded_text
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
     from python_core_issues import Access
 
 MAX_DEPTH = 32
+MAX_ISSUE_PROSE = 48 * 1024
 RELATION_TYPES = (
     "relates", "duplicates", "duplicated", "blocks", "blocked", "precedes", "follows",
     "copied_to", "copied_from",
@@ -207,7 +209,7 @@ def _allowed_statuses(db: sqlite3.Connection, access: Access, item: dict, *, tra
         })
 
 
-def _journal_details(db: sqlite3.Connection, access: Access, roles: list, journals: list) -> dict:
+def _journal_details(db: sqlite3.Connection, access: Access, roles: list, journals: list, *, html=False) -> dict:
     details = defaultdict(list)
     if not journals:
         return details
@@ -227,9 +229,10 @@ def _journal_details(db: sqlite3.Connection, access: Access, roles: list, journa
         ORDER BY d.id
     """, (*journal_ids, access.admin, *role_ids, *args), MAX_VALUES)
     for row in rows:
+        prose = html and row["property"] == "attr" and row["prop_key"] == "description"
         details[row["journal_id"]].append({
             "property": _text(row["property"], required=True), "name": _text(row["prop_key"], required=True),
-            "old_value": _text(row["old_value"]), "new_value": _text(row["value"]),
+            "old_value": issue_prose(row["old_value"], prose), "new_value": issue_prose(row["value"], prose),
         })
     return details
 
@@ -256,6 +259,10 @@ def visible_journal(db, access, issue, jid, *, mail=False):
     }
 
 
+def issue_prose(value, html):
+    return bounded_text(value, MAX_ISSUE_PROSE) if html else _text(value)
+
+
 def _journals(db: sqlite3.Connection, access: Access, item: dict, resolve: ResolveNames, numbered: bool) -> None:
     roles = access.roles[item["project"]["id"]]
     can_read_private = access.permits(item["project"]["id"], "view_private_notes")
@@ -268,8 +275,8 @@ def _journals(db: sqlite3.Connection, access: Access, item: dict, resolve: Resol
         ) WHERE private_notes=0 OR ?=1 OR user_id=?
         ORDER BY created_on, id
     """, (item["id"], can_read_private, access.uid))
-    details = _journal_details(db, access, roles, journals)
-    journals = [r for r in journals if (_text(r["notes"]) or "").strip() or details[r["id"]]]
+    details = _journal_details(db, access, roles, journals, html=numbered)
+    journals = [r for r in journals if (issue_prose(r["notes"], numbered) or "").strip() or details[r["id"]]]
     users = resolve({_id(r[k]) for r in journals for k in ("user_id", "updated_by_id") if r[k]})
     item["journals"] = []
     for row in journals:
