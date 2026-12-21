@@ -185,7 +185,11 @@ def _tag(name: str, value: object) -> str:
         return f"<{name}/>"
     if isinstance(value, bool):
         value = "true" if value else "false"
-    return f"<{name}>{_escape_text(str(value))}</{name}>"
+    text = _escape_text(str(value))
+    if name == "html":
+        # XML parsers normalize literal carriage returns in a Wiki comparison.
+        text = text.replace("\r", "&#13;")
+    return f"<{name}>{text}</{name}>"
 
 
 def _attributes(item: dict) -> str:
@@ -220,6 +224,8 @@ ASSOCIATIONS = {
 
 
 NESTED_ARRAYS = {
+    "revisions": ("revision", ()),
+    "lines": ("line", ()),
     "possible_values": ("possible_value", ()),
     "memberships": ("membership", ()),
     "attachments": ("attachment", ()),

@@ -420,6 +420,18 @@ The project must be active with issue tracking enabled. Require `manage_categori
 
 For create and update, send a UTF-8 JSON object such as `{"issue_category":{"name":"Testing","assigned_to_id":3}}`, an XML `issue_category` element or URL-encoded fields such as `issue_category[name]`. Use an explicit Content-Length up to 8 KiB. Only name and assignee are editable. The API accepts a positive principal ID independently of the UI choices. Send null or an empty value to clear it. Blank names, names over 60 characters and exact duplicates within the same project return 422. Check localized validation messages and built-in principal names with the caller's language.
 
+### Wiki history
+
+For a plugin-free SQLite copy, enable `REDMINE_PYTHON_CORE_WIKI_MODE=oauth` or `oauth+api-key`. Use HTTPS and require both `view_wiki_pages` and `view_wiki_edits`. Send a credential header on every request, including navigation. Keep session-based browsing on Rails. Set the mode back to `off` and restart to disable these routes and authenticated Wiki reads.
+
+Use GET or HEAD under `/projects/{project}/wiki/{title}/`. The standalone service returns HTML by default. Append `.json` or `.xml` for the Python representations of these Rails browser actions.
+
+- `history` lists stored revision metadata in descending order. Use `page` or `offset` and `limit` (default 25, maximum 100). The data root is `wiki_history`. Send `X-Redmine-Nometa` to omit pagination fields.
+- `diff` compares the current numbered snapshot with its previous available version. Use `{version}/diff` or `diff?version=3` to choose the target and `version_from` to select the other revision. The `wiki_diff` result orders versions chronologically and contains escaped comparison markup in `html`. Missing versions return 404.
+- `{version}/annotate` returns `wiki_annotate` with numbered lines, text, versions and available authors. If history starts after version one, inherited lines can have an unknown author. Old titles redirect to the HTML action without query parameters.
+
+Compare the same SQLite data with Rails using `bundle exec rails test test/integration/api_test/python_core_test.rb -i /native_wiki_history/`. Test plain and compressed text, repeated lines, deleted revisions and both permissions before routing traffic. Keep larger comparisons on Rails. The service limits each revision to 48 KiB and comparisons to 250,000 candidate matches. Annotation examines at most 256 revisions, 4,096 lines per revision and 1 MiB of decoded text in total. Responses are limited to 1 MiB. Exceeding a limit returns 503.
+
 ### Wiki page writes
 
 Set `REDMINE_PYTHON_CORE_WIKI_WRITE_MODE` to `oauth` or `oauth+api-key` on a disposable, plugin-free SQLite copy. The default is `off`. Follow the [watcher transport requirements](#issue-watcher-writes) and enable Wiki reads independently.
@@ -679,7 +691,7 @@ Enable each resource separately with `oauth` or `oauth+api-key`. All five switch
 
 | Switch | Paths | Access |
 | --- | --- | --- |
-| `REDMINE_PYTHON_CORE_WIKI_MODE` | Project wiki index, start page, named pages and numbered revisions | Require `view_wiki_pages` and add `view_wiki_edits` for explicit revisions. An old title redirects only when the caller can view the destination project. |
+| `REDMINE_PYTHON_CORE_WIKI_MODE` | Project wiki index, start page, named pages, numbered revisions and [history actions](#wiki-history) | Require `view_wiki_pages` and add `view_wiki_edits` for explicit revisions. An old title redirects only when the caller can view the destination project. |
 | `REDMINE_PYTHON_CORE_NEWS_MODE` | `/news`, `/projects/{id-or-identifier}/news`, `/news/{id}` | Require `view_news`. Check the global grant for an unscoped list and apply project access before counting and paging. |
 | `REDMINE_PYTHON_CORE_DOCUMENT_MODE` | `/projects/{id-or-identifier}/documents`, `/documents/{id}` | Require `view_documents`. Rails omits hidden document fields even for administrators. |
 | `REDMINE_PYTHON_CORE_FILE_MODE` | `/projects/{id-or-identifier}/files` | Require `view_files`. Include files belonging to the project and its own versions. |
@@ -742,7 +754,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, migrate Wiki history listing, comparison and annotation. Compare revision gaps, ordering, visibility and line attribution with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, migrate the Wiki date index and export formats. Compare page order, visibility, links and archive contents with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

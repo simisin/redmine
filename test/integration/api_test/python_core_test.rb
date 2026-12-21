@@ -3950,6 +3950,40 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     redirect&.destroy!
   end
 
+  test 'native wiki history matches Rails word comparisons and line authors' do
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    page = WikiPage.find(1)
+    records = page.content.versions.reorder(:version).to_a
+    saved = records.map {|record| record.attributes.slice('data', 'compression')}
+    texts = ["  one\r\nsame\r\ntwo\r\nsame\r\nend", "two\nsame\n<old> & 'one'\nsame\nend\n",
+             "same\r\nsame\r\n<new> & \"two\"\r\nend\r\n\r\n"]
+    records.zip(texts).each do |record, text|
+      record.update_columns(:data => Zlib::Deflate.deflate(text), :compression => 'gzip')
+    end
+    root = "/projects/1/wiki/#{page.title}"
+    paths = %w[history.json?limit=2 diff.json 1/diff.json?version_from=3 2/diff.json 2/annotate.json 3/annotate.json]
+    results = native_responses(paths.map {|path| "#{root}/#{path}"}, :auth_headers => headers)
+    results.each {|result| assert_equal 200, result['status']}
+    history = results.shift['data']['wiki_history']
+    assert_equal records.size, history['total_count']
+    assert_equal records.reverse.take(2).map(&:version), history['revisions'].pluck('version')
+    [page.diff, page.diff(1, 3), page.diff(2)].each do |diff|
+      actual = results.shift['data']['wiki_diff']
+      assert_equal diff.content_to.version, actual['version']
+      assert_equal diff.content_from.version, actual['version_from']
+      assert_equal diff.to_html.to_s, actual['html']
+    end
+    [2, 3].each do |version|
+      lines = results.shift['data']['wiki_annotate']['lines']
+      expected = page.annotate(version).lines.map {|number, author, text| [number, author&.id, text]}
+      assert_equal expected, lines.map {|line| [line['version'], line.dig('author', 'id'), line['text']]}
+    end
+  ensure
+    records.zip(saved).each {|record, attrs| record.update_columns(attrs)} if saved
+    token&.destroy!
+  end
+
   test 'native wiki revisions require the additional history permission' do
     role = Role.generate!(:permissions => [:view_wiki_pages])
     member = Member.create!(:project => Project.find(1), :principal => Group.anonymous, :roles => [role])
@@ -5892,6 +5926,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           ).fetchall()
               if credentials:
                   result["digest"] = hashlib.sha256(response).hexdigest()
+                  if "/wiki/" in path and path.endswith(("/history.json", "/diff.json", "/annotate.json")) and response:
+                      result["data"] = json.loads(response)
               else:
                   result["body"] = response.decode()
               output.append(result)
