@@ -31,7 +31,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
   def queue_adapter_for_test
     prefixes = %w[test_project_writes_ test_project_deletion_ test_file_writes_ test_content_notices_ test_content_webhooks_
                   test_relation_callbacks_ test_issue_creation_ test_issue_attachment_ test_issue_updates_ test_issue_deletion_
-                  test_time_entry_webhooks_ test_version_callbacks_]
+                  test_time_entry_webhooks_ test_version_callbacks_ test_wiki_writes_]
     ActiveJob::QueueAdapters::TestAdapter.new if name.start_with?(*prefixes)
   end
 
@@ -73,6 +73,17 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     "FROM attachments WHERE container_type='Issue' ORDER BY id",
     'SELECT issue_id,project_sprint_id FROM issue_sprint_assignments ORDER BY issue_id',
     'SELECT id,issue_id,project_id,active,version,last_move_version FROM git_host_change_request_issue_links ORDER BY id'
+  ].freeze
+
+  WIKI_STATE = [
+    'SELECT id,start_page FROM wikis ORDER BY id',
+    'SELECT id,wiki_id,title,protected,parent_id,datetime(created_on) FROM wiki_pages ORDER BY id',
+    'SELECT id,page_id,author_id,text,comments,version,datetime(updated_on) FROM wiki_contents ORDER BY id',
+    'SELECT wiki_content_id,page_id,author_id,hex(data),compression,comments,version,datetime(updated_on) ' \
+    'FROM wiki_content_versions ORDER BY id',
+    'SELECT wiki_id,title,redirects_to_wiki_id,redirects_to FROM wiki_redirects ORDER BY id',
+    "SELECT watchable_id,user_id FROM watchers WHERE watchable_type='WikiPage' ORDER BY id",
+    "SELECT id,container_id,filename,description,content_type FROM attachments WHERE container_type='WikiPage' ORDER BY id"
   ].freeze
 
   VERSION_STATE = (ISSUE_STATE + [
@@ -202,7 +213,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           assert_equal 3, jobs.count {|job| JSON.parse(job[:args].last)['type'] == 'time_entry.deleted'}
           perform_enqueued_jobs(:only => Mailer::DeliveryJob)
           messages = ActionMailer::Base.deliveries.drop(before)
-          assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('issue_mail')
+          assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('notification_mail')
           assert_equal [reader.mail], messages.flat_map(&:to)
         end
       end
@@ -865,7 +876,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           perform_enqueued_jobs(:only => Mailer::DeliveryJob)
           messages = ActionMailer::Base.deliveries.drop(before)
           before += messages.size
-          assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('issue_mail')
+          assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('notification_mail')
           if response.status == 204
             expected = target == path ? 1 : 2
             expected = 3 if predecessor.reload.closed?
@@ -1121,7 +1132,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           perform_enqueued_jobs(:only => Mailer::DeliveryJob)
           messages = ActionMailer::Base.deliveries.drop(before)
           before += messages.size
-          assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('issue_mail')
+          assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('notification_mail')
           assert_equal [reader.mail], messages.flat_map(&:to) if response.status == 201
         end
 
@@ -1136,7 +1147,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
             assert_equal jobs.pluck(:args), result.fetch('hooks'), path
             perform_enqueued_jobs(:only => Mailer::DeliveryJob)
             messages = ActionMailer::Base.deliveries.drop(before)
-            assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('issue_mail')
+            assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('notification_mail')
             assert_equal [reader.mail, reader.mail], messages.flat_map(&:to)
           end
           clear_enqueued_jobs
@@ -1152,7 +1163,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
             assert_equal [reader.mail] * 5, messages.flat_map(&:to)
             updates, additions = messages.partition {|mail| !mail.subject.include?('] (New) ')}
             assert_equal 2, additions.size
-            assert_equal (updates + additions).map {|mail| [mail.to.first, mail.subject]}, result.fetch('issue_mail')
+            assert_equal (updates + additions).map {|mail| [mail.to.first, mail.subject]}, result.fetch('notification_mail')
           end
         end
       end
@@ -1419,7 +1430,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           perform_enqueued_jobs(:only => Mailer::DeliveryJob)
           messages = ActionMailer::Base.deliveries.drop(before)
           assert_equal removed ? [reader.mail] : [], messages.flat_map(&:to)
-          assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('issue_mail')
+          assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('notification_mail')
         end
       end
     end
@@ -2125,10 +2136,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           [:post, "/issues/#{remote.id}/relations.json", {:issue_to_id => d.id, :relation_type => 'precedes'}, 201],
           [:post, path, {:issue_to_id => parent.id, :relation_type => 'precedes'}, 201]
         ]
-        assert_issue_callbacks(steps, headers, :relation)
+        assert_write_callbacks(steps, headers, :relation)
         relation = IssueRelation.find_by!(:issue_from_id => a.id, :issue_to_id => remote.id)
         detail = "/relations/#{relation.id}.xml"
-        assert_issue_callbacks([[:delete, detail, nil, 204], [:delete, detail, nil, 404]], headers, :relation)
+        assert_write_callbacks([[:delete, detail, nil, 204], [:delete, detail, nil, 404]], headers, :relation)
       end
     end
   ensure
@@ -2249,6 +2260,100 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     other&.destroy!
   end
 
+  test 'wiki writes compare history, conflicts, hierarchy, mail and webhooks with Rails' do
+    https!
+    user = User.generate!(:language => 'en')
+    user.pref.update!(:no_self_notified => '1')
+    reader = User.generate!(:language => 'en', :mail_notification => 'only_my_events')
+    role = Role.generate!(:permissions => [:view_wiki_pages, :edit_wiki_pages, :rename_wiki_pages, :manage_wiki,
+                                           :delete_wiki_pages, :use_webhooks])
+    project = Project.generate!(:enabled_module_names => %w[wiki])
+    User.add_to_project(user, project, role)
+    User.add_to_project(reader, project, role)
+    wiki = project.wiki || Wiki.create!(:project => project, :start_page => 'Wiki')
+    wiki.add_watcher(reader)
+    hook = Webhook.new(:user => reader, :events => %w[wiki_page.created wiki_page.updated wiki_page.deleted],
+                       :active => true, :url => 'https://receiver.example/wiki')
+    hook.save!(:validate => false)
+    hook.projects << project
+    token = Token.create!(:user => user, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    path = "/projects/#{project.id}/wiki"
+    root = "#{path}/Start_here.json"
+    child = "#{path}/Child.xml"
+    steps = [
+      [:put, "#{path}/Sidebar.json", {:text => 'Protected'}, 403],
+      [:delete, root, nil, 404],
+      [:put, root, {:text => 'First', :comments => 'Created', :is_start_page => '1'}, 201],
+      [:put, child, {:text => 'Nested & saved', :parent_title => 'Start here'}, 201],
+      [:put, root, {:text => 'Second', :comments => 'Edited', :version => '1'}, 204],
+      [:patch, root, {:text => 'Conflict', :version => 1}, 409],
+      [:put, root, {:text => ''}, 422],
+      [:put, root, {:text => 'Second', :comments => 'Ignored'}, 204],
+      [:patch, root, {:text => 'Third', :title => 'New name', :version => 2}, 204],
+      [:delete, "#{path}/New_name.json", nil, 204],
+      [:delete, child, nil, 204]
+    ]
+    Rails.logger.silence do
+      with_settings(:notified_events => %w[wiki_content_added wiki_content_updated],
+                    :webhooks_enabled => '1', :wiki_compression => 'gzip') do
+        assert_write_callbacks(steps, headers, :wiki_page)
+      end
+    end
+  ensure
+    https!(false)
+    hook&.destroy!
+    token&.destroy!
+    project&.reload&.destroy!
+    role&.destroy!
+    reader&.destroy!
+    user&.destroy!
+  end
+
+  test 'wiki writes compare uploads, reassignments and nested deletion order with Rails' do
+    https!
+    set_tmp_attachments_directory
+    user = User.generate!(:language => 'en', :admin => true)
+    project = Project.generate!(:enabled_module_names => %w[wiki])
+    wiki = project.wiki || Wiki.create!(:project => project, :start_page => 'Wiki')
+    hook = Webhook.new(:user => user, :events => %w[wiki_page.created wiki_page.updated wiki_page.deleted],
+                       :active => true, :url => 'https://receiver.example/wiki')
+    hook.save!(:validate => false)
+    hook.projects << project
+    token = Token.create!(:user => user, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    content = SecureRandom.hex(32)
+    file = mock_file_with_options(:original_filename => 'draft.txt', :content_type => 'text/plain',
+                                  :content => content, :size => content.bytesize)
+    attachment = Attachment.create!(:author => user, :file => file)
+    path = "/projects/#{project.id}/wiki"
+    pages = [%w[Guide], %w[Old], %w[Alpha Old], %w[Beta Old], %w[Leaf Alpha], %w[Child Beta], %w[Last Leaf]]
+    steps = pages.map do |title, parent|
+      attrs = {:text => "Content for #{title}", :parent_title => parent}
+      attrs[:uploads] = [{:token => attachment.token, :filename => 'draft.txt'}] if title == 'Guide'
+      [:put, "#{path}/#{title}.json", attrs, 201]
+    end
+    Rails.logger.silence do
+      with_settings(:notified_events => [], :webhooks_enabled => '1', :wiki_compression => '') do
+        assert_write_callbacks(steps, headers, :wiki_page, :seed => [attachment.id, content])
+        guide = wiki.pages.find_by!(:title => 'Guide')
+        assert_equal guide, attachment.reload.container
+        steps = [
+          [:delete, "#{path}/Old.json?todo=reassign&reassign_to_id=#{guide.id}", nil, 204],
+          [:delete, "#{path}/Guide.xml?todo=destroy", nil, 204]
+        ]
+        assert_write_callbacks(steps, headers, :wiki_page, :seed => [attachment.id, content])
+        assert_empty wiki.pages.reload
+      end
+    end
+  ensure
+    https!(false)
+    hook&.destroy!
+    token&.destroy!
+    project&.reload&.destroy!
+    user&.destroy!
+  end
+
   test 'version callbacks leave required links alone when another open version exists' do
     https!
     user = User.generate!(:language => 'en')
@@ -2269,7 +2374,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     headers = {'X-Redmine-API-Key' => token.value}
     Rails.logger.silence do
       with_settings(:notified_events => %w[issue_updated], :webhooks_enabled => '1') do
-        assert_issue_callbacks([[:patch, "/versions/#{version.id}.json", {:sharing => 'none'}, 204]], headers, :version)
+        assert_write_callbacks([[:patch, "/versions/#{version.id}.json", {:sharing => 'none'}, 204]], headers, :version)
         assert_equal 'none', version.reload.sharing
         assert_equal version.id, issue.reload.fixed_version_id
       end
@@ -2324,11 +2429,11 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     ]
     Rails.logger.silence do
       with_settings(:notified_events => %w[issue_fixed_version_updated], :webhooks_enabled => '1') do
-        assert_issue_callbacks(steps, headers, :version)
+        assert_write_callbacks(steps, headers, :version)
         assert_nil issue.reload.fixed_version_id
         assert_nil disabled.reload.fixed_version_id
         assert_equal moved.id, other.reload.fixed_version_id
-        assert_issue_callbacks([[:patch, "/projects/#{child.id}.json", {:parent_id => nil}, 204]], headers, :project)
+        assert_write_callbacks([[:patch, "/projects/#{child.id}.json", {:parent_id => nil}, 204]], headers, :project)
         assert_nil other.reload.fixed_version_id
       end
     end
@@ -4800,7 +4905,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       else
         public_send(method, path, :headers => headers)
       end
-      if response.status == 201
+      if response.status == 201 && key != :wiki_page
         created_ids << Integer(response.headers.fetch('Location').split('/').last)
       end
       assert_equal expected, response.status, path
@@ -5096,11 +5201,11 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
-  def assert_issue_callbacks(steps, headers, key)
+  def assert_write_callbacks(steps, headers, key, seed: nil)
     clear_enqueued_jobs
     before = ActionMailer::Base.deliveries.size
-    state = key == :relation ? ISSUE_STATE : VERSION_STATE
-    assert_resource_writes(steps, headers, key, [], :callback_state => state) do |path, result|
+    state = {:relation => ISSUE_STATE, :version => VERSION_STATE, :project => VERSION_STATE, :wiki_page => WIKI_STATE}.fetch(key)
+    assert_resource_writes(steps, headers, key, [], :callback_state => state, :seed => seed) do |path, result|
       state.zip(result.fetch('stored_state')).each do |sql, rows|
         assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, "#{path} #{sql}"
       end
@@ -5110,7 +5215,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       messages = ActionMailer::Base.deliveries.drop(before)
       before += messages.size
       expected = messages.map {|mail| [mail.to.first, mail.subject]}
-      assert_equal expected.sort, result.fetch('issue_mail').sort, path
+      assert_equal expected.sort, result.fetch('notification_mail').sort, path
     end
   end
 
@@ -5198,6 +5303,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       import python_core_time_writes
       import python_core_user_query
       import python_core_version_writes
+      import python_core_wiki_writes
+      import python_core_wiki_mail
 
       class QueryClock(datetime):
           @classmethod
@@ -5218,6 +5325,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       python_core_user_query.datetime = QueryClock
       python_core_time_writes.datetime = QueryClock
       python_core_version_writes.datetime = QueryClock
+      python_core_wiki_writes.datetime = QueryClock
 
       async def run(directory):
           database = Path(sys.argv[2])
@@ -5241,6 +5349,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               "/relations" in path or method in ("PUT", "PATCH", "DELETE") and path.startswith("/issues/")
               for (method, _), path in zip(writes, sys.argv[7:])
           )
+          wiki = writes and any("/wiki/" in path for path in sys.argv[7:])
+          if wiki:
+              python_core_wiki_mail.initialize(database)
           if creation or updating:
               python_core_issue_mail.initialize(database)
           if hooks:
@@ -5275,7 +5386,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            version_mode=mode, version_write_mode=mode, project_write_mode=mode,
                            issue_write_mode=mode, issue_update_mode=mode, issue_delete_mode=mode,
                            news_write_mode=mode, news_comment_mode=mode, document_write_mode=mode,
-                           wiki_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
+                           wiki_mode=mode, wiki_write_mode=mode, news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
                            file_write_mode=mode, document_attachment_mode=mode,
                            search_mode=mode, catalog_mode=mode, user_index_mode=mode, custom_field_mode=mode)
           output = []
@@ -5316,13 +5427,14 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   result["disk_digests"] = sorted(hashlib.sha256(p.read_bytes()).hexdigest()
                                                   for p in files.rglob("*")
                                                   if p.is_file() and p.name != python_core_storage.MARKER)
-              if creation or updating:
-                  result["issue_mail"] = []
-                  for queue in (python_core_issue_mail.updates, python_core_issue_mail.queue):
+              if creation or updating or wiki:
+                  result["notification_mail"] = []
+                  queues = (python_core_wiki_mail.queue,) if wiki else (python_core_issue_mail.updates, python_core_issue_mail.queue)
+                  for queue in queues:
                       while claim := queue.claim(database):
                           _, email = claim
                           assert email is not None
-                          result["issue_mail"].append([str(email["To"]), str(email["Subject"])])
+                          result["notification_mail"].append([str(email["To"]), str(email["Subject"])])
               if notices:
                   result["notices"] = []
                   while claim := python_core_content_mail.queue.claim(database):
@@ -5449,7 +5561,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       Redmine::Configuration['avatar_server_url'], *paths,
       :stdin_data => JSON.generate([auth_headers, writes, Time.current.to_i, stored_state, run_deletion,
                                     run_deletion || stored_state == PROJECT_STATE,
-                                    [CONTENT_STATE, ISSUE_STATE, TIME_STATE, VERSION_STATE].include?(stored_state), seed,
+                                    [CONTENT_STATE, ISSUE_STATE, TIME_STATE, VERSION_STATE, WIKI_STATE].include?(stored_state), seed,
                                     stored_state == VERSION_STATE])
     )
     assert status.success?, error.lines.last

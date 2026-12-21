@@ -31,6 +31,7 @@ import python_core_project_jobs as project_jobs
 import python_core_storage as storage
 import python_core_webhook_http as webhook_http
 import python_core_webhooks as webhooks
+import python_core_wiki_mail as wiki_mail
 from python_core_locale import LOCALES, format_date
 from python_core_projects import ProjectUnavailable
 from python_core import CATALOG, PythonCore, create_app
@@ -4057,6 +4058,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
     async def test_project_deletion_cascades_scoped_content_and_rechecks_changes(self):
         _, key = self._project_write_credentials()
         project_jobs.initialize(self.path)
+        wiki_mail.initialize(self.path)
         self.db.executescript("""
             INSERT INTO news VALUES(1,6,'Before'),(2,2,'Other');
             WITH RECURSIVE batch(n) AS (VALUES(3) UNION ALL SELECT n+1 FROM batch WHERE n<520)
@@ -4896,6 +4898,157 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             UPDATE oauth_access_tokens SET scopes='manage_versions';
         """)
         return credentials
+
+    def _wiki_credentials(self):
+        credentials = self._update_credentials()
+        self.db.executescript(WIKI_CONTENT + """
+            ALTER TABLE wiki_pages ADD COLUMN protected INTEGER DEFAULT 0;
+            ALTER TABLE wiki_redirects ADD COLUMN created_on TEXT;
+            ALTER TABLE wiki_contents RENAME TO old_contents;
+            CREATE TABLE wiki_contents(id INTEGER PRIMARY KEY AUTOINCREMENT,page_id INTEGER,author_id INTEGER,
+                                       text TEXT,comments TEXT,version INTEGER,updated_on TEXT);
+            INSERT INTO wiki_contents SELECT id,page_id,author_id,text,comments,version,updated_on FROM old_contents;
+            DROP TABLE old_contents;
+            UPDATE roles SET permissions=permissions || '- :edit_wiki_pages\n- :rename_wiki_pages\n- :delete_wiki_pages\n'
+                || '- :manage_wiki\n- :delete_wiki_pages_attachments\n' WHERE id=9;
+            UPDATE roles SET permissions=permissions || '- :view_wiki_pages\n- :view_wiki_edits\n' WHERE id IN (8,9);
+            UPDATE oauth_access_tokens SET scopes='edit_wiki_pages view_wiki_pages view_wiki_edits';
+            UPDATE settings SET value='---\n- wiki_content_added\n- wiki_content_updated\n' WHERE name='notified_events';
+            INSERT INTO settings VALUES('wiki_compression','gzip');
+            UPDATE webhooks SET events='---\n- wiki_page.created\n- wiki_page.updated\n- wiki_page.deleted\n' WHERE id=3;
+        """)
+        wiki_mail.initialize(self.path)
+        return credentials
+
+    async def test_wiki_writes_modes_protection_and_history(self):
+        oauth, key, _ = self._wiki_credentials()
+        path = "/projects/1/wiki/Notes.json"
+        data = {"wiki_page": {"text": "Original", "parent_title": "abc"}}
+        async with self._account_client(wiki_mode="oauth+api-key") as client:
+            self.assertEqual(405, (await client.put(path, headers=key, json=data)).status_code)
+        async with self._account_client(wiki_mode="oauth+api-key", wiki_write_mode="oauth+api-key") as client:
+            self.assertEqual(401, (await client.put(path, json=data)).status_code)
+            self.assertEqual(405, (await client.put("/projects/1/wiki/abc/2.xml", headers=key, json=data)).status_code)
+            self.assertEqual(403, (await client.put("/projects/1/wiki/Sidebar.json", headers=key, json=data)).status_code)
+            self.assertEqual(403, (await client.put("/projects/1/wiki/Moved.json", headers=key, json=data)).status_code)
+            first = await client.put(path, headers=oauth, json=data)
+            self.assertEqual(201, first.status_code)
+            self.assertEqual({"title": "abc"}, first.json()["wiki_page"]["parent"])
+            self.assertEqual(403, (await client.delete(path, headers=oauth)).status_code)
+            xml = b"<wiki_page><text>Changed</text><version>1</version></wiki_page>"
+            headers = {**key, "Content-Type": "application/xml"}
+            self.assertEqual(204, (await client.patch(path, headers=headers, content=xml)).status_code)
+            stale = {"wiki_page": {"text": "Stale", "version": 1, "title": "Discarded"}}
+            self.assertEqual(409, (await client.put(path, headers=key, json=stale)).status_code)
+            old = await client.get("/projects/1/wiki/Notes/1.json", headers=oauth)
+            self.assertEqual("Original", old.json()["wiki_page"]["text"])
+            self.assertEqual("Changed", (await client.get(path, headers=key)).json()["wiki_page"]["text"])
+            self.assertEqual([(1, "gzip"), (2, "gzip")], self.db.execute(
+                "SELECT version,compression FROM wiki_content_versions WHERE page_id=4 ORDER BY version").fetchall())
+            self.db.executescript("UPDATE wiki_pages SET protected=1 WHERE id=4;")
+            self.assertEqual(403, (await client.delete(path, headers=key)).status_code)
+            self.db.executescript("UPDATE roles SET permissions=permissions || '- :protect_wiki_pages\n' WHERE id=9;")
+            self.assertEqual(204, (await client.delete(path, headers=key)).status_code)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM wiki_content_versions WHERE page_id=4").fetchone())
+
+    async def test_wiki_writes_notifications_recheck_current_page_and_permissions(self):
+        oauth, key, _ = self._wiki_credentials()
+        path = "/projects/1/wiki/Delivery.json"
+        self.db.executescript("""
+            UPDATE members SET mail_notification=0 WHERE user_id=23;
+            INSERT INTO watchers(watchable_type,watchable_id,user_id) VALUES('Wiki',1,22);
+        """)
+        async with self._account_client(wiki_write_mode="oauth+api-key") as client:
+            result = await client.put(path, headers=oauth, data={"wiki_page[text]": "One"})
+            self.assertEqual(201, result.status_code)
+            _, message = wiki_mail.queue.claim(self.path)
+            self.assertEqual("reader@example.test", message["To"])
+            self.assertIn("/wiki/Delivery", message.get_body(("plain",)).get_content())
+            self.db.executescript("UPDATE watchers SET watchable_type='WikiPage',watchable_id=4 WHERE watchable_type='Wiki';")
+            self.assertEqual(204, (await client.patch(path, headers=key, json={"wiki_page": {"text": "Two"}})).status_code)
+            with patch("python_core_webhook_http.post", return_value="sent") as send:
+                self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
+                self.assertEqual("sent", webhooks.deliver_next(self.path, None))
+                self.assertEqual("Two", json.loads(send.call_args.args[2])["data"]["wiki_page"]["text"])
+                self.db.executescript("DELETE FROM watchers WHERE watchable_type='WikiPage';")
+                self.assertIsNone(wiki_mail.queue.claim(self.path)[1])
+                self.assertEqual(204, (await client.delete(path, headers=key)).status_code)
+                self.assertEqual(201, (await client.put(path, headers=key, json={"wiki_page": {"text": "Reused"}})).status_code)
+                self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
+                self.db.executescript("UPDATE roles SET permissions='---\n- :use_webhooks\n' WHERE id IN (8,9);")
+                self.assertEqual("skipped", webhooks.deliver_next(self.path, None))
+                self.assertEqual(1, send.call_count)
+
+    async def test_wiki_writes_tree_rename_reassign_and_cascade(self):
+        _, key, _ = self._wiki_credentials()
+        base = "/projects/1/wiki/"
+        async with self._account_client(wiki_write_mode="oauth+api-key") as client:
+            for title, parent in (("Root", None), ("Leaf", "Root"), ("Twig", "Leaf"), ("Other", None)):
+                data = {"wiki_page": {"text": title, "parent_title": parent}}
+                self.assertEqual(201, (await client.put(base + title + ".json", headers=key, json=data)).status_code)
+            data = {"wiki_page": {"text": "Cycle", "parent_title": "Twig"}}
+            self.assertEqual(422, (await client.patch(base + "Root.json", headers=key, json=data)).status_code)
+            data = {"wiki_page": {"text": "Moved", "title": "New root", "is_start_page": "1"}}
+            self.assertEqual(204, (await client.patch(base + "Root.json", headers=key, json=data)).status_code)
+            self.assertEqual(("New_root",), self.db.execute("SELECT start_page FROM wikis WHERE id=1").fetchone())
+            self.assertEqual(302, (await client.delete(base + "Root.json", headers=key)).status_code)
+            path = base + "New_root.json?todo=reassign&reassign_to_id="
+            self.assertEqual(400, (await client.delete(path + "6", headers=key)).status_code)
+            self.assertEqual(204, (await client.delete(path + "7", headers=key)).status_code)
+            self.assertEqual((7,), self.db.execute("SELECT parent_id FROM wiki_pages WHERE id=5").fetchone())
+            self.db.executescript("UPDATE wiki_pages SET protected=1 WHERE id=6;")
+            path = base + "Other.json?todo=destroy"
+            self.assertEqual(403, (await client.delete(path, headers=key)).status_code)
+            self.assertEqual((3,), self.db.execute("SELECT count(*) FROM wiki_pages WHERE id>=4").fetchone())
+            self.db.executescript("UPDATE wiki_pages SET protected=0 WHERE id=6;")
+            self.assertEqual(204, (await client.delete(path, headers=key)).status_code)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM wiki_pages WHERE id>=4").fetchone())
+
+    async def test_wiki_writes_plain_history_mentions_and_concurrent_edits(self):
+        oauth, key, _ = self._wiki_credentials()
+        self.db.executescript("""
+            UPDATE members SET mail_notification=0 WHERE user_id=23;
+            UPDATE settings SET value='' WHERE name='wiki_compression';
+            ALTER TABLE python_webhook_deliveries DROP COLUMN wiki_page_id;
+            ALTER TABLE python_webhook_deliveries DROP COLUMN wiki_snapshot;
+        """)
+        webhooks.initialize(self.path)
+        path = "/projects/1/wiki/Plain.json"
+        async with self._account_client(wiki_write_mode="oauth+api-key") as client:
+            data = {"wiki_page": {"text": "Hi @other"}}
+            self.assertEqual(201, (await client.put(path, headers=oauth, json=data)).status_code)
+            webhooks.initialize(self.path)
+            self.assertEqual((1,), self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone())
+            self.assertEqual((b"Hi @other", ""), self.db.execute(
+                "SELECT data,compression FROM wiki_content_versions WHERE page_id=4").fetchone())
+            self.assertEqual("reader@example.test", wiki_mail.queue.claim(self.path)[1]["To"])
+            edits = await asyncio.gather(*(client.patch(path, headers=key, json={
+                "wiki_page": {"version": 1, "text": f"Change {number} @other"}}) for number in range(2)))
+            self.assertEqual([204, 409], sorted(response.status_code for response in edits))
+            self.assertIsNone(wiki_mail.queue.claim(self.path))
+            self.assertEqual((2,), self.db.execute(
+                "SELECT count(*) FROM wiki_content_versions WHERE page_id=4").fetchone())
+
+    async def test_wiki_writes_uploads_and_rollback(self):
+        _, key, root = self._wiki_credentials()
+        path = "/projects/1/wiki/With_files.json"
+        async with self._account_client(wiki_write_mode="oauth+api-key", attachment_write_mode="oauth+api-key",
+                                        files=root) as client:
+            upload = await self._binary(client, key, b"Wiki content")
+            data = {"wiki_page": {"text": "Files", "uploads": [{"token": upload["token"]}]}}
+            self.db.executescript("DROP TABLE python_webhook_deliveries;")
+            self.assertEqual(503, (await client.put(path, headers=key, json=data)).status_code)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM wiki_pages WHERE title='With_files'").fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_wiki_notifications").fetchone())
+            webhooks.initialize(self.path)
+            result = await client.put(path + "?include=attachments", headers=key, json=data)
+            self.assertEqual(201, result.status_code)
+            self.assertEqual(upload["id"], result.json()["wiki_page"]["attachments"][0]["id"])
+            filename = self._disk_file(root, upload["id"])
+            self.assertTrue(filename.exists())
+            data = {"wiki_page": {"text": "Gone", "deleted_attachment_ids": [upload["id"]]}}
+            self.assertEqual(204, (await client.patch(path, headers=key, json=data)).status_code)
+            self.assertFalse(filename.exists())
 
     def _version_webhook_credentials(self):
         oauth, key, _ = self._update_credentials()

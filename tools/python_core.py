@@ -49,6 +49,7 @@ from python_core_users import DEFAULT_AVATAR_SERVER, USER_PATH, read_user, read_
 from python_core_version_writes import change_version
 from python_core_watchers import WATCHER_PATH, change_watchers
 from python_core_writes import MAX_BODY as WRITE_LIMIT
+from python_core_wiki_writes import change_wiki
 from python_core_wiki import WIKI_PATH, WikiRedirect, encoded_wiki_path, read_wiki
 
 CATALOG = {
@@ -85,7 +86,7 @@ class PythonCore:
                  time_entry_mode: str = "off", query_mode: str = "off",
                  membership_mode: str = "off", role_mode: str = "off", group_mode: str = "off",
                  relation_mode: str = "off", category_mode: str = "off", version_mode: str = "off",
-                 wiki_mode: str = "off", news_mode: str = "off", document_mode: str = "off",
+                 wiki_mode: str = "off", wiki_write_mode: str = "off", news_mode: str = "off", document_mode: str = "off",
                  file_mode: str = "off", attachment_mode: str = "off", search_mode: str = "off",
                  catalog_mode: str = "off", user_index_mode: str = "off", custom_field_mode: str = "off",
                  profile_mode: str = "off", watcher_mode: str = "off", category_write_mode: str = "off",
@@ -108,7 +109,7 @@ class PythonCore:
         modes = (account_mode, project_mode, issue_mode, issue_write_mode, issue_update_mode, issue_delete_mode,
                  time_entry_mode, query_mode,
                  membership_mode, role_mode, group_mode, relation_mode, category_mode, version_mode,
-                 wiki_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
+                 wiki_mode, wiki_write_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
                  catalog_mode, user_index_mode, custom_field_mode, profile_mode, watcher_mode, category_write_mode,
                  version_write_mode, relation_write_mode, time_entry_write_mode, membership_write_mode, group_write_mode,
                  project_write_mode, news_write_mode, document_write_mode, attachment_write_mode, download_mode,
@@ -143,6 +144,7 @@ class PythonCore:
         self.category_mode = category_mode
         self.version_mode = version_mode
         self.wiki_mode = wiki_mode
+        self.wiki_write_mode = wiki_write_mode
         self.news_mode = news_mode
         self.document_mode = document_mode
         self.file_mode = file_mode
@@ -261,6 +263,8 @@ class PythonCore:
             write_mode = self.group_write_mode
         elif project or action:
             write_mode = self.project_write_mode
+        elif linked and reader is read_wiki and linked["title"] and not linked["version"]:
+            write_mode = self.wiki_write_mode
         elif linked and reader is read_news:
             write_mode = self.news_write_mode
         elif linked and reader is read_issues:
@@ -299,6 +303,8 @@ class PythonCore:
                     allowed += ("PUT", "PATCH")
                 if self.issue_delete_mode != "off":
                     allowed += ("DELETE",)
+        elif resource_write and linked and reader is read_wiki:
+            allowed += ("PUT", "PATCH", "DELETE")
         elif resource_write and (time_entry or membership or group or linked):
             allowed += ("PUT", "PATCH", "DELETE") if (time_entry or membership or group or linked)["id"] else ("POST",)
         elif resource_write and relation:
@@ -455,6 +461,8 @@ class PythonCore:
                                                  allow_time=_accepts(self.time_entry_write_mode, credential[0]))
                             else:
                                 writer = partial(create_issue, files=storage, host=self.host, thumbnails=self.thumbnails)
+                        elif linked and reader is read_wiki:
+                            writer = partial(change_wiki, host=self.host, files=storage, thumbnails=self.thumbnails)
                         elif linked:
                             writer = partial(change_content, files=storage, news=reader is read_news, host=self.host,
                                              thumbnails=self.thumbnails)
@@ -624,6 +632,7 @@ def create_app() -> PythonCore:
         category_write_mode=os.environ.get("REDMINE_PYTHON_CORE_CATEGORY_WRITE_MODE", "off"),
         version_mode=os.environ.get("REDMINE_PYTHON_CORE_VERSION_MODE", "off"),
         version_write_mode=os.environ.get("REDMINE_PYTHON_CORE_VERSION_WRITE_MODE", "off"),
+        wiki_write_mode=os.environ.get("REDMINE_PYTHON_CORE_WIKI_WRITE_MODE", "off"),
         wiki_mode=os.environ.get("REDMINE_PYTHON_CORE_WIKI_MODE", "off"),
         news_mode=os.environ.get("REDMINE_PYTHON_CORE_NEWS_MODE", "off"),
         document_mode=os.environ.get("REDMINE_PYTHON_CORE_DOCUMENT_MODE", "off"),
