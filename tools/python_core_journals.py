@@ -70,12 +70,11 @@ class IssueJournals:
     """Reuse an endpoint's journal for all details in the same request."""
 
     def __init__(self, db: sqlite3.Connection, caller: Caller, stamp: str, *, fixed_version=False):
-        events = db.execute("SELECT value FROM settings WHERE name='notified_events'").fetchone()
-        blocked = {"issue_updated"}
         if fixed_version:
-            blocked.add("issue_fixed_version_updated")
-        if not events or blocked.intersection(_list_values(events[0])):
-            raise ValueError("Issue mail delivery requires Rails")
+            events = db.execute("SELECT value FROM settings WHERE name='notified_events'").fetchone()
+            blocked = {"issue_updated", "issue_fixed_version_updated"}
+            if not events or blocked.intersection(_list_values(events[0])):
+                raise ValueError("Issue mail delivery requires Rails")
         self.db = db
         self.caller = caller
         self.stamp = stamp
@@ -87,16 +86,10 @@ class IssueJournals:
 
     def add(self, issue: int, assigned: int | None, prop: str, key: str, old: str | None, new: str | None):
         if issue not in self.ids:
-            self.ids[issue] = self.db.execute("""
-                INSERT INTO journals(journalized_type,journalized_id,user_id,notes,created_on,updated_on,private_notes)
-                VALUES('Issue',?,?,'',?,?,0)
-            """, (issue, self.caller.user["id"], self.stamp, self.stamp)).lastrowid
-            _auto_watch(self.db, issue, self.caller, "issue_contributed_to")
-            user = self.db.execute(
-                "SELECT id,admin FROM users WHERE id=? AND type='User' AND status=1", (assigned,)
-            ).fetchone()
-            if user:
-                _auto_watch(self.db, issue, Caller(user, None), "issue_assigned_to_me")
+            uid = self.caller.user["id"]
+            self.ids[issue] = record_journal(self.db, issue, uid, self.stamp, "", False, [(prop, key, old, new)])
+            auto_watchers(self.db, uid, issue, assigned, "issue_contributed_to")
+            return
         self.db.execute("""
             INSERT INTO journal_details(journal_id,property,prop_key,old_value,value)
             VALUES(?,?,?,?,?)

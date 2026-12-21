@@ -12,10 +12,12 @@ from pathlib import Path
 from python_catalog import WriteOperation, document
 from python_core_auth import authenticated_snapshot
 from python_core_issue_includes import RELATION_TYPES, relation_item
+from python_core_issue_mail import enqueue_update
 from python_core_issues import project_access
 from python_core_journals import IssueJournals
 from python_core_projects import InvalidProjectQuery
 from python_core_schedule import Schedule, circular
+from python_core_webhooks import enqueue_issue
 from python_core_writes import FieldError, WriteResponse, decode_body, unique_fields, validation_errors
 
 REVERSE = {"duplicated": "duplicates", "blocked": "blocks", "follows": "precedes", "copied_from": "copied_to"}
@@ -145,18 +147,40 @@ def _manages(access, issue):
     return issue["status"] == 1 and access.permits(issue["project_id"], "manage_issue_relations")
 
 
-def _history(db, caller):
-    if db.execute("SELECT 1 FROM settings WHERE name='webhooks_enabled' AND value='1'").fetchone():
-        raise ValueError("Issue webhooks require Rails")
-    stamp = datetime.now(UTC).replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
-    return IssueJournals(db, caller, stamp)
+class _RelationHistory(IssueJournals):
+    """Keep the controller's source journal across successful targets."""
 
+    def __init__(self, db, caller, source_id=None):
+        stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
+        super().__init__(db, caller, stamp)
+        self.source_id = source_id
+        self.source_journal = None
+        self.updated = {}
+        self.scheduled = {}
 
-def _record(history, source, target, kind, *, removed=False):
-    for issue, other, label in ((source, target, kind), (target, source, OTHER[kind])):
-        value = str(other["id"])
-        history.add(issue["id"], issue["assigned_to_id"], "relation", label,
-                    value if removed else None, None if removed else value)
+    def record_dates(self, issue, assigned, details):
+        super().record_dates(issue, assigned, details)
+        self.scheduled[issue] = self.ids[issue]
+
+    def record(self, source, target, kind, *, removed=False):
+        for issue, other, label in ((source, target, kind), (target, source, OTHER[kind])):
+            value = str(other["id"])
+            self.add(issue["id"], issue["assigned_to_id"], "relation", label,
+                     value if removed else None, None if removed else value)
+
+        # Journal mail runs once per new journal. A relation alone never saves the issue.
+        for iid, jid in self.ids.items():
+            if jid != self.source_journal:
+                enqueue_update(self.db, iid, self.caller, jid)
+        if self.updated and self.db.execute(
+                "SELECT 1 FROM settings WHERE name='webhooks_enabled' AND value='1'").fetchone():
+            for iid, pid in self.updated.items():
+                enqueue_issue(self.db, {"id": pid}, iid, event="issue.updated", journal=self.scheduled.get(iid))
+        self.updated.clear()
+        self.scheduled.clear()
+        if self.source_id is not None:
+            self.source_journal = self.ids[self.source_id]
+            self.ids = {self.source_id: self.source_journal}
 
 
 def _delete(db, access, caller, rid):
@@ -168,9 +192,9 @@ def _delete(db, access, caller, rid):
         return WriteResponse(403)
     if row["relation_type"] not in OTHER:
         raise ValueError("Unknown relation type")
-    history = _history(db, caller)
+    history = _RelationHistory(db, caller)
     db.execute("DELETE FROM issue_relations WHERE id=?", (rid,))
-    _record(history, *ends, row["relation_type"], removed=True)
+    history.record(*ends, row["relation_type"], removed=True)
     return WriteResponse(204)
 
 
@@ -206,15 +230,15 @@ def change_relation(path: Path, route: re.Match, method: str, credential: tuple[
             if errors:
                 continue
             if history is None:
-                history = _history(db, caller)
+                history = _RelationHistory(db, caller, identifier)
             if stored == "precedes":
                 if schedule is None:
-                    schedule = Schedule(db, history.stamp, history.record_dates)
+                    schedule = Schedule(db, history.stamp, history.record_dates, updated=history.updated)
                 schedule.follow(left["due_date"] or left["start_date"], right["id"], delay)
             rid = db.execute("""
                 INSERT INTO issue_relations(issue_from_id,issue_to_id,relation_type,delay) VALUES(?,?,?,?)
             """, (left["id"], right["id"], stored, delay)).lastrowid
-            _record(history, left, right, stored)
+            history.record(left, right, stored)
         if errors:
             return validation_errors(db, caller.user["id"], language, errors, route["format"])
         row = db.execute("SELECT * FROM issue_relations WHERE id=?", (rid,)).fetchone()

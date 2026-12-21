@@ -112,6 +112,22 @@ class Access:
         elif grants[visibility] is not None:
             grants[visibility].update(ids)
 
+    def journal_access(self, db, pid, jid):
+        """Check relation peers outside this project without changing issue totals."""
+        visible, args = project_visibility("p", self.caller, permission=None)
+        peers = db.execute(f"""
+            SELECT DISTINCT p.id FROM journal_details d JOIN issues i ON i.id=coalesce(d.value,d.old_value)
+            JOIN projects p ON p.id=i.project_id JOIN enabled_modules m ON m.project_id=p.id
+            WHERE d.journal_id=? AND d.property='relation' AND p.id<>? AND p.status IN (1,5)
+            AND m.name='issue_tracking' AND {visible} LIMIT ?
+        """, (jid, pid, *args, MAX_ROWS)).fetchall()
+        if not peers:
+            return self
+        if len(peers) >= MAX_ROWS:
+            raise ValueError("Too many related projects")
+        projects = [pid, *(_id(row[0]) for row in peers)]
+        return access_for_projects(db, projects, self.caller, issue_projects=set(projects), time_projects=set())
+
     def visible(self) -> tuple[str, list[int]]:
         clauses, args = [], []
         for visibility in ("public", "all", "default", "own"):

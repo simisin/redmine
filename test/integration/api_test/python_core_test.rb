@@ -30,7 +30,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
 
   def queue_adapter_for_test
     prefixes = %w[test_project_writes_ test_project_deletion_ test_file_writes_ test_content_notices_ test_content_webhooks_
-                  test_issue_creation_ test_issue_attachment_ test_issue_updates_ test_issue_deletion_ test_time_entry_webhooks_]
+                  test_relation_callbacks_ test_issue_creation_ test_issue_attachment_ test_issue_updates_ test_issue_deletion_
+                  test_time_entry_webhooks_]
     ActiveJob::QueueAdapters::TestAdapter.new if name.start_with?(*prefixes)
   end
 
@@ -2075,6 +2076,64 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     member&.destroy!
     user&.destroy!
     role&.destroy!
+  end
+
+  test 'relation callbacks compare journal mail and scheduled issue webhooks with Rails' do
+    https!
+    user = User.generate!(:language => 'en', :admin => true)
+    user.pref.update!(:no_self_notified => '1')
+    reader = User.generate!(:language => 'en', :mail_notification => 'all')
+    local = User.generate!(:language => 'en', :mail_notification => 'all')
+    role = Role.generate!(:permissions => [:view_issues, :use_webhooks])
+    project, other = Array.new(2) do
+      Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1], :is_public => false)
+    end
+    User.add_to_project(reader, project, role)
+    User.add_to_project(reader, other, role)
+    User.add_to_project(local, project, role)
+    hooks = [reader, local].map do |owner|
+      hook = Webhook.new(:user => owner, :events => %w[issue.updated], :active => true,
+                         :url => "https://receiver.example/relation/#{owner.id}")
+      hook.save!(:validate => false)
+      hook.projects << project
+      hook
+    end
+    token = Token.create!(:user => user, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    Rails.logger.silence do
+      with_settings(:notified_events => %w[issue_updated], :webhooks_enabled => '1', :cross_project_issue_relations => '1',
+                    :non_working_week_days => %w[6 7]) do
+        attrs = {:project => project, :author => user, :tracker_id => 1, :status_id => 1,
+                 :start_date => '2026-12-17', :due_date => '2026-12-18'}
+        a, b, c, d, parent = Array.new(5) {|i| Issue.generate!(attrs.merge(:subject => "Relation #{i}"))}
+        Issue.generate!(attrs.merge(:parent_issue_id => parent.id, :subject => 'Leaf'))
+        remote = Issue.generate!(attrs.merge(:project => other, :subject => 'External'))
+        Issue.where(:project => [project, other]).update_all(:updated_on => 1.hour.ago)
+        path = "/issues/#{a.id}/relations.json"
+        steps = [
+          [:post, path, {:issue_to_id => [d.id, remote.id, 'unknown'], :relation_type => 'blocks'}, 422],
+          [:post, path, {:issue_to_id => d.id}, 422],
+          [:post, "/issues/#{c.id}/relations.xml", {:issue_to_id => b.id, :relation_type => 'follows'}, 201],
+          [:post, path, {:issue_to_id => b.id, :relation_type => 'precedes', :delay => 1}, 201],
+          [:post, "/issues/#{remote.id}/relations.json", {:issue_to_id => d.id, :relation_type => 'precedes'}, 201],
+          [:post, path, {:issue_to_id => parent.id, :relation_type => 'precedes'}, 201]
+        ]
+        assert_relation_callbacks(steps, headers)
+        relation = IssueRelation.find_by!(:issue_from_id => a.id, :issue_to_id => remote.id)
+        detail = "/relations/#{relation.id}.xml"
+        assert_relation_callbacks([[:delete, detail, nil, 204], [:delete, detail, nil, 404]], headers)
+      end
+    end
+  ensure
+    https!(false)
+    hooks&.each(&:destroy!)
+    token&.destroy!
+    project&.reload&.destroy!
+    other&.reload&.destroy!
+    role&.destroy!
+    reader&.destroy!
+    local&.destroy!
+    user&.destroy!
   end
 
   test 'relation writes match Rails validation, direction, batches, dates and journals' do
@@ -4625,7 +4684,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       [method.upcase, payload]
     end
     state = TIME_STATE if key == :time_entry
-    state = ISSUE_STATE if [:issue, :attachment].include?(key)
+    state = ISSUE_STATE if [:issue, :attachment, :relation].include?(key)
     state = PROJECT_STATE if key == :project
     state = CONTENT_STATE if [:news, :document].include?(key)
     results = native_responses(steps.map(&:second), :auth_headers => headers, :writes => writes, :stored_state => state, :seed => seed)
@@ -4932,6 +4991,23 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  def assert_relation_callbacks(steps, headers)
+    clear_enqueued_jobs
+    before = ActionMailer::Base.deliveries.size
+    assert_resource_writes(steps, headers, :relation, []) do |path, result|
+      ISSUE_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
+        assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, "#{path} #{sql}"
+      end
+      jobs = enqueued_jobs.select {|job| job[:job] == WebhookJob}
+      assert_equal jobs.pluck(:args), result.fetch('hooks'), path
+      perform_enqueued_jobs(:only => Mailer::DeliveryJob)
+      messages = ActionMailer::Base.deliveries.drop(before)
+      before += messages.size
+      expected = messages.map {|mail| [mail.to.first, mail.subject]}
+      assert_equal expected.sort, result.fetch('issue_mail').sort, path
+    end
+  end
+
   def assert_relation_parity(steps, headers)
     assert_resource_writes(steps, headers, :relation, []) do |path, result|
       rows = IssueRelation.order(:id).pluck(:id, :issue_from_id, :issue_to_id, :relation_type, :delay)
@@ -4999,6 +5075,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       sys.path.insert(0, sys.argv[1])
       from python_core import PythonCore
       import python_core_attachment_writes
+      import python_core_relation_writes
       import python_core_storage
       import python_core_issue_tree
       import python_core_issue_deletion
@@ -5031,6 +5108,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       python_core_issue_updates.datetime = QueryClock
       python_core_issue_writes.datetime = QueryClock
       python_core_attachment_writes.datetime = QueryClock
+      python_core_relation_writes.datetime = QueryClock
       python_core_user_query.datetime = QueryClock
       python_core_time_writes.datetime = QueryClock
       python_core_version_writes.datetime = QueryClock
@@ -5053,8 +5131,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           notices = writes and any(path.endswith(("/add_attachment", "/comments")) for path in sys.argv[7:])
           creation = writes and any(method == "POST" and path.split("?")[0].endswith(("/issues.json", "/issues.xml"))
                                     for (method, _), path in zip(writes, sys.argv[7:]))
-          updating = seed or writes and any(method in ("PUT", "PATCH", "DELETE") and path.startswith("/issues/")
-                                    for (method, _), path in zip(writes, sys.argv[7:]))
+          updating = seed or writes and any(
+              "/relations" in path or method in ("PUT", "PATCH", "DELETE") and path.startswith("/issues/")
+              for (method, _), path in zip(writes, sys.argv[7:])
+          )
           if creation or updating:
               python_core_issue_mail.initialize(database)
           if hooks:
