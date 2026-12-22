@@ -104,6 +104,9 @@ def check_creation(db, access, pid, attrs, tracker, status, rules, source, param
     check_attributes(fields, submitted)
     if "custom_field_values" in attrs:
         check_custom(_custom(db, access, issue, source, rules), attrs)
+    # Bulk options are validated across the selection, including leaves without attachments.
+    if "copy_from" not in params:
+        return
     options = copy_options(db, source, settings, pid)
     for name in params.keys() & (copying.OPTIONS - {"copy_from"}):
         if name not in options or params[name] != "1":

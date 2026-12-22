@@ -198,22 +198,29 @@ def _cell(name, row, settings, people, extra):
     return text
 
 
-def table(db, access, rows, settings, resolve, selected, custom, *, bulk_enabled=False):
+def table(db, access, rows, settings, resolve, selected, custom, *, bulk_enabled=False, copy_enabled=False):
     people, extras = _extras(db, access, rows, selected, resolve, custom)
     parts = ['<div class="results" tabindex="0" role="region" aria-label="Issues">'
              '<table><thead><tr><th scope="col" data-column="id">#</th>']
     for name, label in selected.items():
         parts.append(f'<th scope="col" data-column="{name}">{escape(label)}</th>')
     parts.append("</tr></thead><tbody>")
-    selectable = False
+    actions = set()
     for row in rows:
         iid = _id(row["id"])
         closed = " closed" if row["is_closed"] else ""
         private = '<span class="private">Private</span>' if row["is_private"] else ""
         checkbox = ""
-        if bulk_enabled and row["project_status"] == 1 and editable(access, row):
-            selectable = True
-            checkbox = f'<input type="checkbox" name="ids[]" value="{iid}" aria-label="Select issue #{iid}">'
+        if row["project_status"] == 1:
+            available = []
+            if bulk_enabled and editable(access, row):
+                available.append("edit")
+            if copy_enabled and access.permits(row["project_id"], "copy_issues"):
+                available.append("copy")
+            if available:
+                actions.update(available)
+                checkbox = (f'<input type="checkbox" name="ids[]" value="{iid}" aria-label="Select issue #{iid}" '
+                            f'data-actions="{" ".join(available)}">')
         parts.append(f'<tr id="issue-{iid}" class="ticket{closed}"><th scope="row">'
                      f'{checkbox}<a href="/issues/{iid}">#{iid}</a>{private}</th>')
         for name, label in selected.items():
@@ -221,8 +228,12 @@ def table(db, access, rows, settings, resolve, selected, custom, *, bulk_enabled
             parts.append(f'<td data-column="{name}" data-label="{escape(label)}">{content}</td>')
         parts.append("</tr>")
     parts.append("</tbody></table></div>")
-    if selectable:
+    if actions:
         parts.insert(0, '<form class="batch" method="get" action="/issues/bulk_edit">')
-        parts.append('<footer><button type="submit">Edit selected issues</button>'
-                     '<output aria-live="polite"></output></footer></form>')
+        parts.append("<footer>")
+        if "edit" in actions:
+            parts.append('<button type="submit" data-action="edit">Edit selected issues</button>')
+        if "copy" in actions:
+            parts.append('<button type="submit" data-action="copy" name="copy" value="1">Copy selected issues</button>')
+        parts.append('<output aria-live="polite"></output></footer></form>')
     return "".join(parts)

@@ -7,6 +7,7 @@ from urllib.parse import parse_qsl
 
 from python_catalog import WriteOperation
 from python_core_auth import authenticated_snapshot
+from python_core_issue_bulk_copy import bulk_copy
 from python_core_issue_bulk_form import CLEARABLE, LABELS, TARGET, failures, form
 from python_core_issue_moves import editable
 from python_core_issue_updates import apply_update, issue_source
@@ -66,8 +67,13 @@ def _parse(raw, saving):
     except ValueError as error:
         raise InvalidProjectQuery from error
     ids, locks, changes, clear = set(), {}, [], set()
+    options = {}
     for key, value in pairs:
-        if key == "ids[]":
+        if key in ("copy", "copy_subtasks", "copy_attachments", "copy_watchers", "link_copy", "follow"):
+            if key in options or value not in ("0", "1"):
+                raise InvalidProjectQuery
+            options[key] = value
+        elif key == "ids[]":
             iid = identifier(value)
             if iid in ids:
                 raise InvalidProjectQuery
@@ -85,25 +91,33 @@ def _parse(raw, saving):
             changes.append((key, value))
     if not 1 <= len(ids) <= 100 or ((saving or locks) and ids != locks.keys()):
         raise InvalidProjectQuery
-    return sorted(ids), locks, _attributes(changes, clear, saving)
+    copying = options.pop("copy", None)
+    if copying == "0" or options and (not copying or not saving):
+        raise InvalidProjectQuery
+    return sorted(ids), locks, _attributes(changes, clear, saving), options if copying else None
 
 
-def bulk_editor(path, route, method, credential, query, headers, body, *, host, language):
+def bulk_editor(path, route, method, credential, query, headers, body, *, host, language, allow_copy, allow_edit):
     saving = bool(route["save"])
     submit = method in ("POST", "PATCH")
     if submit:
         check_form_request(headers, host)
     if (submit and query) or (not submit and len(query) > 8192):
         raise InvalidProjectQuery
-    ids, locks, attrs = _parse(body if submit else query, saving)
-    operation = WriteOperation.UPDATE_ISSUE if saving else None
-    with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
-        sources = [issue_source(db, caller, iid) for iid in ids]
-        if not all(editable(access, issue) for _, access, issue in sources):
+    ids, locks, attrs, options = _parse(body if submit else query, saving)
+    copying = options is not None
+    if not (allow_copy if copying else allow_edit):
+        raise ProjectUnavailable
+    operation = WriteOperation.COPY_ISSUE if copying else WriteOperation.UPDATE_ISSUE
+    with authenticated_snapshot(path, credential, operation=operation if saving else None) as (db, caller):
+        sources = [issue_source(db, caller, iid, copying=copying) for iid in ids]
+        if not copying and not all(editable(access, issue) for _, access, issue in sources):
             raise ProjectUnavailable
         if locks and any(locks[row["id"]] != row["lock_version"] for _, _, row in sources):
             return WriteResponse(409)
         sources.sort(key=lambda s: (s[2]["root_id"] or 0, s[2]["lft"] or 0, s[2]["id"]))
+        if copying:
+            return bulk_copy(db, path, caller, sources, attrs, options, saving, language)
         if not saving or not attrs:
             return form(db, sources, attrs, empty=saving)
 

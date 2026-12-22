@@ -166,6 +166,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     if pid:
         parts.append('<a href="/issues">All projects</a>')
     parts.append(f'<header><h1>{escape(title)}</h1>')
+    projects = {}
     if creation_enabled:
         projects, _, _ = destination_choices(db, access.caller)
         if projects and (not pid or pid in projects):
@@ -192,7 +193,8 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
                            selected, save_action, metadata["total_count"]))
     parts.append(_navigation(base, params, **metadata))
     if rows:
-        parts.append(table(db, access, rows, settings, resolve, selected, custom, bulk_enabled=bulk_enabled))
+        parts.append(table(db, access, rows, settings, resolve, selected, custom, bulk_enabled=bulk_enabled,
+                           copy_enabled=bool(projects)))
     else:
         parts.append("<p>No issues on this page.</p>")
     nonce = secrets.token_urlsafe(24)

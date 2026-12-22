@@ -259,6 +259,7 @@ class PythonCore:
         if self.issue_mode != "off":
             if self.issue_update_mode != "off":
                 issue_form = ISSUE_EDITOR_PATH.fullmatch(path)
+            if self.issue_update_mode != "off" or self.issue_write_mode != "off":
                 bulk = BULK_PATH.fullmatch(path)
             if self.issue_write_mode != "off" and (not issue_form or issue_form["preview"]):
                 candidate = ISSUE_NEW_PATH.fullmatch(path)
@@ -448,7 +449,13 @@ class PythonCore:
                     if not (_accepts(self.query_write_mode, header) and _accepts(self.query_mode, header)):
                         return await respond(403)
                     mode = self.issue_mode
-                elif issue_form or bulk:
+                elif bulk:
+                    allow_copy = _accepts(self.issue_write_mode, header)
+                    allow_edit = _accepts(self.issue_update_mode, header)
+                    if not (allow_copy or allow_edit):
+                        return await respond(403)
+                    mode = self.issue_mode
+                elif issue_form:
                     if not _accepts(self.issue_write_mode if creating else self.issue_update_mode, header):
                         return await respond(403)
                     mode = self.issue_mode
@@ -514,7 +521,8 @@ class PythonCore:
                     credential = credentials[0] if credentials else None
                     if query_form or bulk:
                         result = await asyncio.to_thread(
-                            partial(bulk_editor, language=language) if bulk else query_editor,
+                            partial(bulk_editor, language=language, allow_copy=allow_copy,
+                                    allow_edit=allow_edit) if bulk else query_editor,
                             self.database, bulk or query_form,
                             method, credential, raw_query, headers, bytes(payload), host=self.host,
                         )

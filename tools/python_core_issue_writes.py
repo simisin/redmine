@@ -99,24 +99,10 @@ def create_issue(path, route, method, credential, query, headers, body, language
         sources = copying.sources(db, caller, params) if copying_issue else [None]
         if editor and not source_current(sources[0], attrs.pop("lock_version", None)):
             return WriteResponse(409)
-        created = []
-        ids = {}
-        for index, source in enumerate(sources):
-            parent = None
-            if index:
-                parent = ids.get(source["parent_id"])
-                if not parent or not _visible(db, caller, source):
-                    continue
-            errors = []
-            saved = creation.save(source, {} if index else attrs, parent, errors)
-            if errors:
-                if index:
-                    # Rails skips invalid children and their descendants.
-                    continue
-                return validation_errors(db, access.uid, language, errors, fmt)
-            created.append(saved)
-            if source:
-                ids[source["id"]] = saved.id
+        errors = []
+        created = creation.save_tree(sources, attrs, errors)
+        if errors:
+            return validation_errors(db, access.uid, language, errors, fmt)
         creation.notify(created)
         iid = created[0].id
         if editor:
@@ -146,7 +132,27 @@ class Creation:
     now: datetime
     editor: bool = False
 
-    def save(self, source, attrs, parent, errors):
+    def save_tree(self, sources, attrs, errors, *, notes=""):
+        created, ids = [], {}
+        for index, source in enumerate(sources):
+            parent = None
+            if index:
+                parent = ids.get(source["parent_id"])
+                if not parent or not _visible(self.db, self.access.caller, source):
+                    continue
+            saved = self.save(source, {} if index else attrs, parent, [] if index else errors,
+                              notes="" if index else notes)
+            if not saved:
+                # Rails skips invalid children and their descendants.
+                if index:
+                    continue
+                return []
+            created.append(saved)
+            if source:
+                ids[source["id"]] = saved.id
+        return created
+
+    def save(self, source, attrs, parent, errors, *, notes=""):
         db, access, settings = self.db, self.access, self.settings
         pid, uid = self.project["id"], access.uid
         child = parent is not None
@@ -199,7 +205,7 @@ class Creation:
                   strict=self.editor and "watcher_user_ids" in attrs)
         saved = CreatedIssue(iid, tree)
         if source:
-            saved.link = copying.link(db, tree, source, pid, iid, values["assigned_to_id"], self.params)
+            saved.link = copying.link(db, tree, source, pid, iid, values["assigned_to_id"], self.params, notes=notes)
             if self.editor and not child and self.params.get("link_copy") == "1" and not saved.link:
                 # Roll back the new issue and all bindings when the requested link would be invalid.
                 raise ProjectUnavailable

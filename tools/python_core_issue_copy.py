@@ -26,7 +26,12 @@ def sources(db, caller, params):
     pid = source["project_id"]
     if not project_access(db, caller=caller, project_id=pid).permits(pid, "copy_issues"):
         raise ProjectUnavailable
-    if not params.get("copy_subtasks") or source["rgt"] == source["lft"] + 1:
+    return source_tree(db, source, params.get("copy_subtasks"))
+
+
+def source_tree(db, source, subtasks):
+    """Expand an authorized source without reloading its root."""
+    if not subtasks or source["rgt"] == source["lft"] + 1:
         return [source]
     _verify(db, source["root_id"])
     return [source, *_rows(db, """
@@ -114,7 +119,17 @@ def bind_attachments(db, iid, ids):
     """, [(iid, aid) for aid in ids])
 
 
-def link(db, tree, source, pid, iid, assigned, params):
+def link(db, tree, source, pid, iid, assigned, params, *, notes=""):
+    result = _link_original(db, tree, source, pid, iid, params)
+    if result or notes:
+        # The copy's journal starts before insertion. It does not send a separate update email.
+        details = [("relation", "copied_from", None, str(source["id"]))] if result else []
+        record_journal(db, iid, tree.access.uid, tree.stamp, notes, False, details)
+        auto_watchers(db, tree.access.uid, iid, assigned, "issue_contributed_to")
+    return result
+
+
+def _link_original(db, tree, source, pid, iid, params):
     if not _enabled(tree.settings.get("link_copied_issue", "ask"), params.get("link_copy")):
         return
     if source["project_id"] != pid and tree.settings.get("cross_project_issue_relations") != "1":
@@ -131,8 +146,4 @@ def link(db, tree, source, pid, iid, assigned, params):
     journal = record_journal(db, original, tree.access.uid, tree.stamp, "", False,
                              [("relation", "copied_to", None, str(iid))])
     auto_watchers(db, tree.access.uid, original, source["assigned_to_id"], "issue_contributed_to")
-    # The copy's journal starts before insertion. It does not send a separate update email.
-    record_journal(db, iid, tree.access.uid, tree.stamp, "", False,
-                   [("relation", "copied_from", None, str(original))])
-    auto_watchers(db, tree.access.uid, iid, assigned, "issue_contributed_to")
     return original, journal
