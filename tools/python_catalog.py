@@ -597,6 +597,8 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_DELETE, "tokens", None),
         (sqlite3.SQLITE_INSERT, "python_user_notifications", None),
     })
+    CREATE_USER_FORM = CREATE_USER | {(sqlite3.SQLITE_UPDATE, "user_preferences", "others")}
+    UPDATE_USER_FORM = UPDATE_USER | {(sqlite3.SQLITE_UPDATE, "user_preferences", "others")}
     CREATE_GROUP = frozenset({
         (sqlite3.SQLITE_INSERT, "users", None),
         (sqlite3.SQLITE_INSERT, "groups_users", None),

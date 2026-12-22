@@ -9977,6 +9977,181 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return credentials
 
+    def _user_editor_client(self, **options):
+        modes = dict.fromkeys(("user_index_mode", "user_write_mode", "group_write_mode"), "oauth+api-key")
+        return self._account_client(**(modes | options))
+
+    async def _user_revision(self, client, headers, uid=None):
+        response = await client.get(f"/users/{uid}/edit" if uid else "/users/new", headers=headers)
+        self.assertEqual(200, response.status_code)
+        return response.text.split('name="revision" value="')[1].split('"')[0]
+
+    async def test_user_editor_authorization_and_form_boundaries(self):
+        oauth, key = self._user_write_credentials()
+        path = "/users/21/edit"
+        async with self._account_client(user_write_mode="oauth") as client:
+            self.assertEqual(404, (await client.get(path, headers=oauth)).status_code)
+        async with self._user_editor_client(user_write_mode="oauth", group_write_mode="off") as client:
+            self.assertEqual(401, (await client.get(path)).status_code)
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            self.assertEqual(405, (await client.get("/users/21", headers=oauth)).status_code)
+            self.assertEqual(404, (await client.get("/users/40/edit", headers=oauth)).status_code)
+            self.assertEqual(405, (await client.post("/users/new", headers=oauth)).status_code)
+            self.assertNotIn("New user", (await client.get("/users", headers=key)).text)
+            index = await client.get("/users", headers=oauth)
+            self.assertIn('href="/users/new"', index.text)
+            self.assertIn('href="/users/21/edit"', index.text)
+            self.assertEqual(b"", (await client.head(path, headers=oauth)).content)
+            page = await client.get(path, headers=oauth)
+            self.assertIn("no-store", page.headers["cache-control"])
+            self.assertNotIn("user[group_ids]", page.text)
+            data = {"revision": await self._user_revision(client, oauth, 21), "user[lastname]": "Changed"}
+            origin = {**oauth, "Origin": "https://elsewhere.example"}
+            self.assertEqual(403, (await client.patch("/users/21", headers=origin, data=data)).status_code)
+            self.assertEqual(400, (await client.patch("/users/21", headers=oauth, json=data)).status_code)
+            self.assertEqual(400, (await client.post("/users/21", headers=oauth, data=data)).status_code)
+            for field in ("user[group_ids][]", "user[notified_project_ids][]", "user[custom_field_values][12]"):
+                result = await client.put("/users/21", headers=oauth, data={**data, field: "40"})
+                self.assertEqual(403, result.status_code)
+            for field, value in (("user[admin]", ["1", "0"]), ("pref[comments_sorting]", "bad"),
+                                 ("pref[auto_watch_on][]", "bad"), ("user[hashed_password]", "test")):
+                result = await client.put("/users/21", headers=oauth, data={**data, field: value})
+                self.assertEqual(400, result.status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+            self.assertEqual(403, (await client.put("/users/21", headers=oauth, data=data)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='admin'; UPDATE users SET admin=0 WHERE id=23;")
+            self.assertEqual(403, (await client.put("/users/21", headers=oauth, data=data)).status_code)
+        self.assertEqual(("User",), self.db.execute("SELECT lastname FROM users WHERE id=21").fetchone())
+
+    async def test_user_editor_create_validation_generation_and_continue(self):
+        oauth, key = self._user_write_credentials()
+        secret = secrets.token_urlsafe(25)
+        async with self._user_editor_client() as client:
+            form = {"user[login]": "editor", "user[firstname]": "New", "user[lastname]": "Account",
+                    "user[mail]": "editor@example.test", "revision": await self._user_revision(client, oauth)}
+            for changes in ({}, {"user[password]": secret}, {"user[password]": secret, "user[generate_password]": "1"},
+                            {"user[auth_source_id]": "1", "user[generate_password]": "1"},
+                            {"user[password]": secret, "user[password_confirmation]": secret, "user[login]": "other"}):
+                result = await client.post("/users", headers=key, data={**form, **changes})
+                self.assertEqual(422, result.status_code)
+                self.assertNotIn(secret, result.text)
+                self.assertIn('value="editor@example.test"', result.text)
+            form.update({"user[generate_password]": "1", "pref[hide_mail]": "0", "pref[time_zone]": "Tokyo",
+                         "pref[auto_watch_on][]": ["", "issue_assigned_to_me"], "user[custom_field_values][41][]": ["", "Blue"],
+                         "send_information": "1", "continue": "1"})
+            result = await client.post("/users", headers=oauth, data=form)
+            self.assertEqual(302, result.status_code)
+            self.assertTrue(result.headers["location"].startswith("/users/new?"))
+            again = await client.get(result.headers["location"], headers=key)
+            self.assertIn('<option value="1" selected>Yes</option>', again.text)
+            self.assertNotIn("editor@example.test", again.text)
+            row = self.db.execute("""
+                SELECT u.id,p.hide_mail,p.time_zone,p.others,length(u.hashed_password)>0
+                FROM users u JOIN user_preferences p ON u.id=p.user_id WHERE u.login='editor'
+            """).fetchone()
+            self.assertEqual((0, "Tokyo"), row[1:3])
+            self.assertIn(":auto_watch_on:\n- issue_assigned_to_me\n", row[3])
+            self.assertIn("  - issuesassignedtome\n", row[3])
+            self.assertIn(":my_page_settings: {}", row[3])
+            self.assertTrue(row[4])
+            self.assertEqual(("Blue",), self.db.execute(
+                "SELECT value FROM custom_values WHERE customized_id=? AND custom_field_id=41", (row[0],)).fetchone())
+            self.assertEqual("editor@example.test", user_mail.queue.claim(self.path)[1]["To"])
+            result = await client.post("/users", headers=key, data={"revision": form["revision"], "user[login]": "ext",
+                "user[firstname]": "Directory", "user[lastname]": "Account", "user[mail]": "ext@example.test",
+                "user[auth_source_id]": "1"})
+            self.assertEqual(302, result.status_code)
+            self.assertEqual((1, ""), self.db.execute("SELECT auth_source_id,hashed_password FROM users WHERE login='ext'").fetchone())
+
+    async def test_user_editor_atomic_groups_notifications_and_preferences(self):
+        oauth, key = self._user_write_credentials()
+        layout = ":my_page_layout:\n  left:\n  - latestnews\n:bookmarked_project_ids: '1,5'\n"
+        with self.db:
+            self.db.execute("INSERT INTO user_preferences(user_id,hide_mail,others) VALUES(21,1,?)",
+                            ("---\n" + layout + ":auto_watch_on:\n- issue_created\n",))
+            self.db.execute("UPDATE users SET firstname='<Sample & User>' WHERE id=21")
+        async with self._user_editor_client() as client:
+            page = await client.get("/users/21/edit", headers=key)
+            self.assertIn("&lt;Sample &amp; User&gt;", page.text)
+            self.assertIn("QA &amp; Ops", page.text)
+            self.assertIn("hidden item", page.text)
+            self.assertNotIn("my_page_layout", page.text)
+            form = {"revision": await self._user_revision(client, oauth, 21), "_method": "put",
+                    "user[lastname]": "Edited", "user[group_ids][]": ["", "40"], "user[mail_notification]": "selected",
+                    "pref[comments_sorting]": "desc", "pref[auto_watch_on][]": [""], "pref[recently_used_projects]": "5",
+                    "pref[no_self_notified]": "1", "pref[textarea_font]": "monospace", "pref[time_zone]": "Tokyo",
+                    "user[custom_field_values][41][]": ["", "Red", "Blue"], "send_information": "1"}
+            with patch("python_core_user_editor.save_options", side_effect=ValueError("Interrupted")):
+                result = await client.post("/users/21", headers=key, data=form)
+                self.assertEqual(503, result.status_code)
+            self.assertEqual(("User",), self.db.execute("SELECT lastname FROM users WHERE id=21").fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM groups_users WHERE group_id=40").fetchone())
+            self.assertIsNone(user_mail.queue.claim(self.path))
+            result = await client.post("/users/21", headers=key, data=form)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("/users/21/edit", result.headers["location"])
+            self.assertEqual(409, (await client.post("/users/21", headers=oauth, data=form)).status_code)
+            self.assertEqual("Test@example.test", user_mail.queue.claim(self.path)[1]["To"])
+            time_zone, raw = self.db.execute("SELECT time_zone,others FROM user_preferences WHERE user_id=21").fetchone()
+            self.assertEqual("Tokyo", time_zone)
+            for value in (layout, ":auto_watch_on: []", ":no_self_notified: '1'", ":comments_sorting: desc",
+                          ":recently_used_projects: 5", ":textarea_font: monospace"):
+                self.assertIn(value, raw)
+            self.assertIsNotNone(self.db.execute("SELECT 1 FROM groups_users WHERE user_id=21 AND group_id=40").fetchone())
+            next_form = {"revision": await self._user_revision(client, key, 21), "user[notified_project_ids][]": ["1"]}
+            self.assertEqual(302, (await client.patch("/users/21", headers=oauth, data=next_form)).status_code)
+            self.assertEqual((1,), self.db.execute(
+                "SELECT mail_notification FROM members WHERE user_id=21 AND project_id=1").fetchone())
+
+    async def test_user_editor_legacy_fields_archived_projects_and_stale_preferences(self):
+        oauth, key = self._user_write_credentials()
+        self.db.executescript("""
+            UPDATE users SET language='legacy' WHERE id=21;
+            UPDATE projects SET status=9 WHERE id=1;
+            INSERT INTO user_preferences(user_id,hide_mail,time_zone,others) VALUES(21,1,'Mid-Atlantic','--- {}');
+        """)
+        async with self._user_editor_client() as client:
+            self.assertNotIn('value="selected"', (await client.get("/users/new", headers=oauth)).text)
+            page = await client.get("/users/21/edit", headers=oauth)
+            self.assertNotIn('name="user[notified_project_ids][]" value="1"', page.text)
+            form = {"revision": await self._user_revision(client, key, 21), "user[lastname]": "Updated",
+                    "user[language]": "legacy", "pref[time_zone]": "Mid-Atlantic"}
+            for other in ({"user[notified_project_ids][]": "1"}, {"user[group_ids][]": "999"}):
+                self.assertEqual(403, (await client.patch("/users/21", headers=key, data={**form, **other})).status_code)
+            changed = {**form, "pref[time_zone]": "Missing/Zone"}
+            self.assertEqual(400, (await client.patch("/users/21", headers=key, data=changed)).status_code)
+            self.db.executescript("UPDATE projects SET status=1 WHERE id=1;")
+            self.assertEqual(409, (await client.patch("/users/21", headers=key, data=form)).status_code)
+            form["revision"] = await self._user_revision(client, key, 21)
+            self.db.executescript("UPDATE user_preferences SET hide_mail=0 WHERE user_id=21;")
+            self.assertEqual(409, (await client.patch("/users/21", headers=key, data=form)).status_code)
+            form["revision"] = await self._user_revision(client, key, 21)
+            password = secrets.token_urlsafe(24)
+            form.update({"user[password]": password, "user[password_confirmation]": password})
+            result = await client.patch("/users/21", headers=oauth, data=form)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual(("legacy", "Updated", "Mid-Atlantic", 0, 1), self.db.execute("""
+                SELECT language,lastname,time_zone,hide_mail,length(hashed_password)>0
+                FROM users JOIN user_preferences ON user_id=id WHERE id=21
+            """).fetchone())
+
+    async def test_user_editor_self_privileges_and_opaque_settings(self):
+        oauth, key = self._user_write_credentials()
+        self.db.executescript("""
+            INSERT INTO user_preferences(user_id,hide_mail,others) VALUES(23,1,'--- {legacy: true}');
+            INSERT INTO settings VALUES('force_default_language_for_loggedin','1');
+        """)
+        async with self._user_editor_client() as client:
+            page = await client.get("/users/23/edit", headers=key)
+            self.assertIn("Additional preferences", page.text)
+            for name in ("user[admin]", "user[status]", "user[language]", "pref[no_self_notified]", "send_information"):
+                self.assertNotIn(f'name="{name}"', page.text)
+                data = {"revision": await self._user_revision(client, key, 23), name: "1"}
+                self.assertEqual(403, (await client.patch("/users/23", headers=oauth, data=data)).status_code)
+            data = {"revision": await self._user_revision(client, key, 23), "user[firstname]": "Updated"}
+            self.assertEqual(302, (await client.patch("/users/23", headers=key, data=data)).status_code)
+            self.assertEqual(("--- {legacy: true}",), self.db.execute("SELECT others FROM user_preferences WHERE user_id=23").fetchone())
+
     async def test_user_write_gates_and_errors(self):
         oauth, key = self._user_write_credentials()
         path = "/users.json"

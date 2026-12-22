@@ -56,7 +56,7 @@ from python_core_time_entries import TIME_PATH, read_time_entries
 from python_core_imports import IMPORT_PATH, import_methods, import_page
 from python_core_time_menu import TIME_FORM, time_form, time_methods
 from python_core_time_writes import TIME_ISSUE_PATH, change_time_entry
-from python_core_user_admin import USER_ADMIN, user_admin
+from python_core_user_admin import USER_ADMIN, admin_methods, user_admin
 from python_core_user_deletion import delete_user
 from python_core_user_import import load_cipher
 from python_core_user_writes import change_user
@@ -367,8 +367,8 @@ class PythonCore:
             write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
-        if admin_page and admin_page["action"]:
-            allowed = ("POST", "DELETE") if admin_page["action"] == "destroy" else ("POST",)
+        if admin_page:
+            allowed = admin_methods(admin_page, self.user_write_mode != "off")
         elif wizard:
             allowed = import_methods(wizard)
         elif time_page:
@@ -587,6 +587,8 @@ class PythonCore:
                         if admin_page:
                             handler = partial(user_admin, self.database, admin_page, language=language,
                                               status=can_change_status, remove=can_remove_users,
+                                              writable=_accepts(self.user_write_mode, header),
+                                              groups=_accepts(self.group_write_mode, header),
                                               imports=_accepts(self.user_import_mode, header),
                                               files=self.files if _accepts(self.attachment_write_mode, header) else None)
                         elif wizard:

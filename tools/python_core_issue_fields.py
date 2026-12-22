@@ -125,12 +125,12 @@ def check_custom(controls, attrs):
                 raise ProjectUnavailable
 
 
-def custom_html(controls):
+def custom_html(controls, *, model="issue"):
     parts = []
     for fid, (field, choices, current, required) in controls.items():
         suffix = "[]" if field["multiple"] else ""
-        attrs = (f'id="issue_custom_field_values_{fid}" data-custom-id="{fid}" '
-                 f'name="issue[custom_field_values][{fid}]{suffix}"')
+        attrs = (f'id="{model}_custom_field_values_{fid}" data-custom-id="{fid}" '
+                 f'name="{model}[custom_field_values][{fid}]{suffix}"')
         label = escape(_text(field["name"], required=True))
         if required:
             attrs += " required"
