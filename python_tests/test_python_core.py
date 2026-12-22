@@ -48,7 +48,7 @@ INSERT INTO settings VALUES('login_required','0'),('rest_api_enabled','1');
 CREATE TABLE users(id INTEGER PRIMARY KEY,type TEXT,status INTEGER,admin INTEGER);
 INSERT INTO users VALUES(6,'AnonymousUser',0,0);
 CREATE TABLE queries(id INTEGER PRIMARY KEY, type TEXT, name TEXT, visibility INTEGER, project_id INTEGER,
-                     filters TEXT, sort_criteria TEXT, group_by TEXT, user_id INTEGER DEFAULT 23);
+                     filters TEXT, sort_criteria TEXT, group_by TEXT, user_id INTEGER DEFAULT 23, column_names TEXT);
 INSERT INTO queries(id,type,name,visibility,project_id) VALUES
     (1,'IssueQuery','Project & public',2,1),(2,'IssueQuery','Private query',0,NULL),
     (3,'IssueQuery','Private project',2,2),(4,'IssueQuery','Global',2,NULL),
@@ -2909,8 +2909,118 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                           "watcher_id=23", "include=attachments", "key=token", "nometa=1", "query_id=1&status_id=*"):
                 self.assertEqual(400, (await client.get(path + "?" + query, headers=key)).status_code, query)
 
+    async def test_issue_list_ordered_columns_and_scoped_filters(self):
+        oauth, _, _ = self._creation_credentials()
+        self.db.executescript("""
+            INSERT INTO trackers(id,position,name) VALUES(3,3,'Restricted tracker');
+            INSERT INTO projects_trackers VALUES(1,2),(2,3);
+            INSERT INTO enumerations(id,position,type,name,active) VALUES(9,2,'IssuePriority','Past & retired',0);
+            UPDATE issues SET priority_id=9,due_date='2027-02-01' WHERE id=5;
+            INSERT INTO settings VALUES('issue_list_default_columns','---\n- subject\n- priority\n');
+        """)
+        path = "/projects/1/issues"
+        async with self._new_issue_client() as client:
+            default = await client.get(path, headers=oauth)
+            self.assertNotIn("Restricted tracker", default.text)
+            self.assertNotIn('data-column="project"', default.text)
+            self.assertIn('data-column="project"', (await client.get("/issues", headers=oauth)).text)
+            self.assertIn("Past &amp; retired", default.text)
+            filters = "?tracker_id=2&priority_id=9&status_id=*&c[]=due_date&c[]=author&c[]=subject"
+            page = await client.get(path + filters, headers=oauth)
+            self.assertEqual(200, page.status_code)
+            self.assertIn('id="issue-5"', page.text)
+            self.assertNotIn('id="issue-1"', page.text)
+            self.assertIn('value="9" selected>Past &amp; retired', page.text)
+            self.assertIn('value="2" selected>Task', page.text)
+            self.assertIn('data-label="Due date">2027-02-01', page.text)
+            self.assertLess(page.text.index('data-column="due_date"'), page.text.index('data-column="subject"'))
+            self.assertNotIn('data-column="priority"', page.text)
+            ids = await client.get(path + "?c[]=id", headers=oauth)
+            self.assertIn('href="/issues/1">#1', ids.text)
+            self.assertNotIn("Lunch &amp; dinner", ids.text)
+            for invalid in ("tracker_id=3", "priority_id=1", "c[]=subject&c[]=subject", "c[]=unsupported",
+                            "tracker_id=1&tracker_id=2", "query_id=1&priority_id=8", "c[]=cf_172"):
+                self.assertEqual(400, (await client.get(path + "?" + invalid, headers=oauth)).status_code, invalid)
+            full = await client.get(path + "?q=Lunch&tracker_id=1&priority_id=8&status_id=*&assigned_to_id=!*"
+                                    "&watcher_id=me&sort=id&limit=1&page=2&c[]=subject", headers=oauth)
+            self.assertEqual(200, full.status_code)
+            self.assertEqual(400, (await client.get("/issues.json?c[]=subject", headers=oauth)).status_code)
+
+    async def test_issue_list_saved_columns_and_custom_values(self):
+        oauth, _, _ = self._creation_credentials()
+        self.db.executescript("""
+            UPDATE queries SET column_names='---\n- :cf_171\n- :cf_172\n- :assigned_to\n- :subject\n' WHERE id=1;
+            UPDATE trackers SET fields_bits=1 WHERE id=1;
+            UPDATE roles SET issues_visibility='all' WHERE id=9;
+            UPDATE custom_fields SET name='Build <target>', multiple=1 WHERE id=171;
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES
+                ('Issue',1,171,'A&B'),('Issue',1,171,'<script>'),('Issue',1,172,'Private value');
+        """)
+        path = "/projects/1/issues?query_id=1"
+        async with self._new_issue_client() as client:
+            saved = await client.get(path + "&sort=id&limit=1", headers=oauth)
+            self.assertEqual(200, saved.status_code)
+            self.assertIn("Build &lt;target&gt;", saved.text)
+            self.assertIn("A&amp;B, &lt;script&gt;", saved.text)
+            self.assertNotIn("Private value", saved.text)
+            self.assertNotIn("cf_172", saved.text)
+            self.assertNotIn('data-column="assigned_to"', saved.text)
+            self.assertIn('href="/projects/1/issues?query_id=1&amp;sort=id&amp;limit=1&amp;page=2"', saved.text)
+            override = await client.get(path + "&limit=1&c[]=author&c[]=subject", headers=oauth)
+            self.assertNotIn('data-column="cf_171"', override.text)
+            self.assertIn('c%5B%5D=author&amp;c%5B%5D=subject&amp;page=2', override.text)
+            self.db.executescript("INSERT INTO custom_fields_roles VALUES(172,9);")
+            self.assertIn("Private value", (await client.get(path, headers=oauth)).text)
+            self.db.executescript("UPDATE queries SET column_names='--- !ruby/object:Unknown' WHERE id=1;")
+            self.assertEqual(503, (await client.get(path, headers=oauth)).status_code)
+            self.db.executescript("UPDATE queries SET visibility=0 WHERE id=1;")
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+
+    async def test_issue_list_custom_columns_isolate_project_grants_and_unselected_values(self):
+        oauth, _, _ = self._creation_credentials()
+        self.db.executescript("""
+            INSERT INTO projects_trackers VALUES(2,1);
+            UPDATE issues SET is_private=0 WHERE id=3;
+            INSERT INTO custom_fields_roles VALUES(172,9);
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES
+                ('Issue',1,172,'Visible here'),('Issue',3,172,'Hidden elsewhere');
+        """)
+        with self.db:
+            self.db.executemany("""
+                INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value)
+                VALUES('Issue',1,171,?)
+            """, [(str(i),) for i in range(2050)])
+        async with self._new_issue_client() as client:
+            listing = await client.get("/issues?c[]=cf_172", headers=oauth)
+            self.assertEqual(200, listing.status_code)
+            self.assertIn('id="issue-3"', listing.text)
+            self.assertIn("Visible here", listing.text)
+            self.assertNotIn("Hidden elsewhere", listing.text)
+            scoped = await client.get("/projects/2/issues", headers=oauth)
+            self.assertEqual(200, scoped.status_code)
+            self.assertNotIn("cf_172", scoped.text)
+
+    async def test_issue_list_scoped_spent_hours(self):
+        oauth, key = self._issue_credentials()
+        self._field_schema()
+        self.db.executescript("""
+            UPDATE roles SET time_entries_visibility='own' WHERE id=9;
+            UPDATE time_entries SET user_id=21 WHERE issue_id=1;
+            INSERT INTO time_entries(issue_id,user_id,hours) VALUES(1,23,12);
+        """)
+        async with self._account_client(issue_mode="oauth+api-key") as client:
+            path = "/projects/1/issues?c[]=spent_hours&c[]=estimated_hours"
+            self.assertEqual(400, (await client.get(path, headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues view_time_entries';")
+            for headers in (oauth, key):
+                page = await client.get(path, headers=headers)
+                self.assertIn('data-label="Spent hours">1.25', page.text)
+                self.assertIn('data-label="Estimated hours">2.50', page.text)
+                self.assertNotIn("13.25", page.text)
+
     async def test_issue_list_saved_queries_revalidate_visibility(self):
         oauth, key = self._issue_credentials()
+        self._field_schema()
         self.db.executescript("""
             CREATE TABLE queries_roles(query_id INTEGER,role_id INTEGER);
             INSERT INTO queries_roles VALUES(5,9);
@@ -8256,6 +8366,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_authenticated_issue_privacy_per_role_and_tracker(self):
         oauth, key = self._issue_credentials()
+        self._field_schema()
         self.db.executescript("""
             UPDATE roles SET permissions='---\n- :view_issues\n', issues_visibility='all',
               settings='---\npermissions_all_trackers:\n  view_issues: ''0''\npermissions_tracker_ids:\n  view_issues:\n  - 2\n'

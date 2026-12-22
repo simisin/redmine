@@ -2,14 +2,17 @@
 """Authenticated global and project issue lists for the standalone core."""
 
 import re
+import secrets
 from functools import partial
 from html import escape
-from urllib.parse import urlencode
+from pathlib import Path
+from urllib.parse import parse_qsl, urlencode
 
+from python_core_issue_columns import choices, table
 from python_core_issue_form import destination_choices
 from python_core_issue_includes import _rows
-from python_core_issues import done_ratio, read_issues
-from python_core_projects import InvalidProjectQuery, query_parameters, timestamp
+from python_core_issues import read_issues
+from python_core_projects import InvalidProjectQuery
 from python_core_queries import query_page
 from python_core_wiki_editor import FORM_POLICY
 from python_core_wiki_export import WikiDocument
@@ -18,16 +21,17 @@ from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
 ISSUE_LIST_PATH = re.compile(r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100}))?/issues(?:\.(?P<format>html))?")
-FILTERS = {"q", "status_id", "assigned_to_id", "watcher_id"}
+SCRIPT = Path(__file__).with_suffix(".js")
+FILTERS = {"q", "status_id", "assigned_to_id", "watcher_id", "tracker_id", "priority_id"}
 SORT = {"id:desc": "Newest first", "id": "Oldest first", "updated_on:desc": "Recently updated",
         "priority:desc": "Highest priority", "subject": "Subject A–Z", "status": "Status",
         "due_date": "Due date", "done_ratio:desc": "Most complete"}
 STYLE = """
 body{max-width:74rem;background:#f5f8fb;margin-block:1.5rem}
-header,nav,form,.meta{display:flex;flex-wrap:wrap;align-items:center;gap:.75rem}
+header,nav,form{display:flex;flex-wrap:wrap;align-items:center;gap:.75rem}
 header,nav{justify-content:space-between;border:0}h1{margin:.3rem 0;font-size:1.8rem}
 header>a,button{background:#135e58;color:white;text-decoration:none;border:0;cursor:pointer;font-weight:650}
-form,ol,details{background:white;border:1px solid #d6e0ea;border-radius:.75rem}
+form,.results,details{background:white;border:1px solid #d6e0ea;border-radius:.75rem}
 form{padding:1rem;align-items:end;margin:.75rem 0}details{padding:.6rem 1rem}summary{cursor:pointer}
 details a{display:inline-block;margin:.5rem 1.5rem 0 0}
 label{display:grid;min-width:0;font-size:.875rem;font-weight:600;gap:.25rem}
@@ -36,15 +40,26 @@ input,select,button,header>a{font:inherit;box-sizing:border-box;border-radius:.4
 input,select{background:white;color:inherit;border:1px solid #8299ae;min-width:0;max-width:100%}
 button,header>a{font-weight:650}button:hover,header>a:hover{background:#104946}
 :focus-visible{outline:3px solid #216ba6;outline-offset:3px}
-ol{list-style:none;padding:0;margin:0}li{padding:1rem 1.25rem;display:grid;align-items:center;
-gap:1rem;grid-template-columns:minmax(0,1fr) minmax(0,12rem) 9rem}
-li+li{border-top:1px solid #dbe4ec}li:hover{background:#f7fbfe}
-.meta,nav{font-size:.875rem}.meta{color:#435c72;gap:.5rem;margin-bottom:.25rem}
-.subject{font-weight:650}.state,.private{border-radius:1rem;background:#dcf3ed;color:#135e58;padding:.08rem .6rem}
-.closed .state{background:#e9edf3;color:#42566e}.private{background:#fff1d9;color:#713b15}
-progress{width:5rem;accent-color:#12675c}small,time{display:block}nav a{font-weight:650}
-@media(max-width:46rem){li{grid-template-columns:minmax(0,1fr) auto;gap:.75rem;padding:.9rem}
-li>div:first-child{grid-column:1/-1}label{flex:1 1 8rem}.search{flex-basis:100%}}
+.results{overflow:auto}table{width:100%;font-size:.9rem}
+td,th{text-align:left;border:0;padding:.85rem .75rem;border-bottom:1px solid #dde6ee;min-width:5rem}
+thead{background:#e8f0f7;color:#365066}tbody tr:hover{background:#f7fbfe}
+[data-column=subject]{min-width:15rem}td[data-column$="_on"],td[data-column$="_date"]{white-space:nowrap}
+.subject{font-weight:650}.state,.private{display:inline-block;border-radius:1rem;background:#dcf3ed;
+color:#135e58;padding:.08rem .6rem}.closed .state{background:#e9edf3;color:#42566e}
+.private{background:#fff1d9;color:#713b15;font-size:.8rem}
+progress{width:5rem;accent-color:#12675c}nav{font-size:.875rem}nav a{font-weight:650}
+.picker{min-width:0}.picker[open]{flex-basis:100%}.picker summary{font-weight:600;color:#155e9c}
+#columns{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(16rem,100%),1fr));gap:.4rem 1rem;
+padding:.6rem 0}#columns div,#columns label{display:flex;align-items:center;gap:.35rem}
+#columns label{flex:1;cursor:pointer}#columns button{background:#e8f0f7;color:#224f73;padding:.3rem .7rem}
+output{font-size:.875rem;color:#435c72}
+@media(max-width:46rem){label{flex:1 1 8rem}.search{flex-basis:100%}
+.results{background:none;border:0}table,tbody,tr{display:block}thead{position:absolute;
+width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+tbody tr{background:white;border:1px solid #d6e0ea;border-radius:.75rem;margin-bottom:.75rem;padding:.75rem}
+tbody th{padding:.25rem 0;display:flex;gap:.5rem}td,td[data-column]{border:0;padding:.25rem 0;
+min-width:0;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.6fr);gap:.5rem}
+td::before{content:attr(data-label);color:#435c72}td:empty{display:none}td .state{justify-self:start}}
 """
 
 
@@ -56,7 +71,18 @@ def _select(name, label, choices, selected):
     return f'<label>{label}<select name="{name}">{options}</select></label>'
 
 
-def _controls(db, base, params, limit, group, page_sizes):
+def _column_picker(available, selected):
+    parts = ['<details class="picker"><summary>Columns</summary><input type="hidden" name="c[]" value="id">'
+             '<div id="columns">']
+    for name, label in (selected | available).items():
+        checked = " checked" if name in selected else ""
+        parts.append(f'<div><label><input type="checkbox" name="c[]" value="{name}"{checked}>'
+                     f'{escape(label)}</label></div>')
+    parts.append('</div><output aria-live="polite"></output></details>')
+    return "".join(parts)
+
+
+def _controls(db, base, params, limit, group, page_sizes, trackers, available, selected):
     parts = [f'<form method="get" action="{base}">']
     if "query_id" in params:
         identifier = escape(params["query_id"])
@@ -72,6 +98,13 @@ def _controls(db, base, params, limit, group, page_sizes):
         parts.append(f'<label class="search">Subject<input type="search" name="q" maxlength="128" '
                      f'value="{escape(params.get("q", ""))}"></label>')
         parts.append(_select("status_id", "Status", statuses, status))
+        priorities = _rows(db, "SELECT id,name FROM enumerations WHERE type='IssuePriority' ORDER BY position,id", ())
+        priority_names = {str(_id(r["id"])): _text(r["name"], required=True) for r in priorities}
+        for name, label, values in (("tracker_id", "Tracker", trackers), ("priority_id", "Priority", priority_names)):
+            value = params.get(name, "")
+            if value and value not in values:
+                raise InvalidProjectQuery
+            parts.append(_select(name, label, {"": "Any", **values}, value))
         parts.append(_select("assigned_to_id", "Assignee", {"": "Anyone", "me": "Me", "!*": "Unassigned",
                                                             "*": "Assigned"}, params.get("assigned_to_id", "")))
         checked = " checked" if "watcher_id" in params else ""
@@ -81,6 +114,7 @@ def _controls(db, base, params, limit, group, page_sizes):
     sort = params.get("sort", "" if "query_id" in params else "id:desc")
     parts.append(_select("sort", "Sort within groups" if group else "Sort by", sorts, sort))
     parts.append(_select("per_page", "Per page", sizes, str(limit)))
+    parts.append(_column_picker(available, selected))
     parts.append(f'<button type="submit">Apply</button><a href="{base}">Reset</a></form>')
     return "".join(parts)
 
@@ -92,33 +126,9 @@ def _navigation(base, params, total_count, offset, limit):
     links = [f'<nav aria-label="Issue pages"><span>{interval} of {total_count} {unit}</span>']
     for rel, label, number in (("prev", "Previous", page - 1), ("next", "Next", page + 1)):
         if number > 0 and (rel == "prev" or offset + limit < total_count):
-            query = escape(urlencode(dict(params, page=number)))
+            query = escape(urlencode(dict(params, page=number), doseq=True))
             links.append(f'<a rel="{rel}" href="{base}?{query}">{label}</a>')
     return "".join(links) + "</nav>"
-
-
-def _entry(row, settings, people):
-    iid = _id(row["id"])
-    ratio = done_ratio(row, settings)
-    if type(ratio) is not int or not 0 <= ratio <= 100:
-        raise ValueError("Invalid issue progress")
-    project, tracker, status, priority, subject = (
-        escape(_text(row[name], required=True))
-        for name in ("project_name", "tracker_name", "status_name", "priority_name", "subject")
-    )
-    assignee = escape(people.get(row["assigned_to_id"], {}).get("name", "Unassigned"))
-    updated = timestamp(row["updated_on"])
-    date = f'<time datetime="{updated}">Updated {updated[:10]}</time>' if updated else ""
-    closed = " closed" if row["is_closed"] else ""
-    private = '<span class="private">Private</span>' if row["is_private"] else ""
-    return (
-        f'<li id="issue-{iid}" class="ticket{closed}"><div><div class="meta">{project} · {tracker} #{iid}'
-        f'<span class="state">{status}</span>{private}<span>{priority}</span></div>'
-        f'<a class="subject" href="/issues/{iid}">{subject}</a></div>'
-        f'<div><small>Assignee</small>{assignee}</div><div>'
-        f'<progress aria-label="Progress" value="{ratio}" max="100"></progress> {ratio}%'
-        f'{date}</div></li>'
-    )
 
 
 def _render(db, access, pid, rows, settings, resolve, metadata, group, page_sizes, *,
@@ -144,25 +154,50 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
             for item in queries:
                 parts.append(f'<a href="{base}?query_id={item["id"]}">{escape(item["name"])}</a>')
             parts.append("</details>")
-    parts.append(_controls(db, base, params, metadata["limit"], group, page_sizes))
+    trackers, available, selected, custom = choices(db, access, pid, params)
+    parts.append(_controls(db, base, params, metadata["limit"], group, page_sizes, trackers, available, selected))
     parts.append(_navigation(base, params, **metadata))
     if rows:
-        people = resolve({_id(row["assigned_to_id"]) for row in rows if row["assigned_to_id"]})
-        parts.append('<ol aria-label="Issues">')
-        parts.extend(_entry(row, settings, people) for row in rows)
-        parts.append("</ol>")
+        parts.append(table(db, access, rows, settings, resolve, selected, custom))
     else:
         parts.append("<p>No issues on this page.</p>")
-    parts.append("</main></body></html>")
+    nonce = secrets.token_urlsafe(24)
+    parts.append(f'<script nonce="{nonce}">{SCRIPT.read_text(encoding="utf-8")}</script></main></body></html>')
     content = "".join(parts).encode()
     if len(content) > MAX_OUTPUT:
         raise ValueError("Excessive issue list output")
-    return WikiDocument(content, "html", None, FORM_POLICY)
+    policy = FORM_POLICY + f"; script-src 'nonce-{nonce}'".encode()
+    return WikiDocument(content, "html", None, policy)
+
+
+def _parameters(query):
+    # Rails sends one c[] per column. Other parameters remain single-valued.
+    if len(query) > 8192:
+        raise InvalidProjectQuery
+    try:
+        pairs = parse_qsl(query.decode("ascii"), keep_blank_values=True, strict_parsing=True,
+                          max_num_fields=300, errors="strict")
+    except ValueError as error:
+        raise InvalidProjectQuery from error
+    allowed = FILTERS | {"sort", "page", "per_page", "limit", "project_id", "query_id"}
+    params = {}
+    for name, value in pairs:
+        if name == "c[]":
+            if value:
+                columns = params.setdefault(name, [])
+                if value in columns:
+                    raise InvalidProjectQuery
+                columns.append(value)
+        elif name in allowed and name not in params:
+            params[name] = value
+        else:
+            raise InvalidProjectQuery
+    return params
 
 
 def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
                     credential, creation_enabled, queries_enabled):
-    params = query_parameters(query, FILTERS | {"sort", "page", "per_page", "limit", "project_id", "query_id"})
+    params = _parameters(query)
     if route["key"] and "project_id" in params:
         raise InvalidProjectQuery
     key = params.pop("project_id", route["key"])
@@ -174,7 +209,7 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
         params["limit"] = params.pop("per_page")
     if "query_id" in params and params.keys() & FILTERS:
         raise InvalidProjectQuery
-    for name in ("assigned_to_id", "q", "sort"):
+    for name in ("assigned_to_id", "q", "sort", "priority_id", "tracker_id"):
         if params.get(name) == "":
             del params[name]
     if (params.get("sort", "id:desc") not in SORT or params.get("watcher_id", "me") != "me"
@@ -182,6 +217,7 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
             or len(params.get("q", "")) > 128):
         raise InvalidProjectQuery
     api = params.copy()
+    api.pop("c[]", None)
     subject = api.pop("q", "").strip()
     if subject:
         api["subject"] = subject

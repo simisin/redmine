@@ -45,7 +45,8 @@ BASE = " FROM issues i JOIN issue_statuses s ON s.id=i.status_id JOIN projects p
 LIST_COLUMNS = """
     SELECT i.id, i.is_private, p.name AS project_name, tr.name AS tracker_name, s.name AS status_name,
            s.is_closed, s.default_done_ratio, pr.name AS priority_name, i.assigned_to_id, i.subject,
-           i.done_ratio, i.updated_on
+           i.done_ratio, i.updated_on, i.author_id, i.project_id, i.tracker_id, i.start_date, i.due_date, i.estimated_hours,
+           i.created_on, i.closed_on, c.name AS category_name, v.name AS fixed_version_name
 """
 COLUMNS = """
     SELECT i.id, i.is_private, i.project_id, p.name AS project_name, i.tracker_id, tr.name AS tracker_name,
@@ -527,7 +528,8 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 *, credential: tuple[bytes, bytes] | None = None, render_detail=None, render_list=None):
     detail = route["id"]
     allowed = {"include"} if detail else PARAMS | {"include"} | CONDITIONS
-    params = query_parameters(query, allowed, extra=None if detail else CUSTOM_FIELD)
+    params = query_parameters(query, allowed, extra=None if detail else CUSTOM_FIELD,
+                              max_fields=9 if render_list else 8)
     direct = {k: v for k, v in params.items() if k in CONDITIONS or CUSTOM_FIELD.fullmatch(k)}
     if render_list and "subject" in direct:
         # The search box accepts one literal operand, including pipes and leading operators.
