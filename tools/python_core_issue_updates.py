@@ -7,6 +7,7 @@ import re
 from python_catalog import WriteOperation
 from python_core_auth import authenticated_snapshot
 from python_core_content_writes import _bind, _content_settings, _text_field, _uploads
+from python_core_issue_form import can_edit, check_submission
 from python_core_issue_includes import _allowed_statuses, _rows, workflow_roles
 from python_core_duplicates import close_duplicates, duplicate_closures
 from python_core_issue_moves import (
@@ -196,32 +197,48 @@ def _logs_time(attrs):
     return False
 
 
-def update_issue(path, route, method, credential, query, headers, body, language, *, files, allow_time=False):
+def issue_source(db, caller, iid):
+    issue = db.execute("""
+        SELECT i.*,s.is_closed AS was_closed,s.default_done_ratio AS previous_ratio,
+               coalesce(t.fields_bits,0) AS previous_bits
+        FROM issues i JOIN issue_statuses s ON s.id=i.status_id JOIN trackers t ON t.id=i.tracker_id WHERE i.id=?
+    """, (iid,)).fetchone()
+    if not issue:
+        raise ProjectNotFound
+    pid = issue["project_id"]
+    project = project_row(db, str(pid), caller)
+    if project["status"] != 1:
+        raise ProjectUnavailable
+    access = project_access(db, caller=caller, project_id=pid)
+    _authorize_source(db, access, issue)
+    return project, access, issue
+
+
+def update_issue(path, route, method, credential, query, headers, body, language, *,
+                 files, allow_time=False, editor=False):
     if query or method not in ("PUT", "PATCH"):
         raise InvalidProjectQuery
     iid = identifier(route["id"])
     operation = WriteOperation.UPDATE_ISSUE_WITH_TIME if allow_time else WriteOperation.UPDATE_ISSUE
     with (FileChanges(path, files) as storage,
           authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
-        issue = db.execute("""
-            SELECT i.*,s.is_closed AS was_closed,s.default_done_ratio AS previous_ratio,
-                   coalesce(t.fields_bits,0) AS previous_bits
-            FROM issues i JOIN issue_statuses s ON s.id=i.status_id JOIN trackers t ON t.id=i.tracker_id WHERE i.id=?
-        """, (iid,)).fetchone()
-        if not issue:
-            raise ProjectNotFound
-        pid = issue["project_id"]
-        project = project_row(db, str(pid), caller)
-        if project["status"] != 1:
-            raise ProjectUnavailable
-        access = project_access(db, caller=caller, project_id=pid)
-        _authorize_source(db, access, issue)
+        project, access, issue = issue_source(db, caller, iid)
         attrs, time = decode_issue_update(headers, body)
         if time and not _logs_time(time):
             time = None
         if time and not allow_time:
             raise InvalidProjectQuery
-        attrs = {key: "" if value == "none" else value for key, value in attrs.items()}
+        if editor:
+            if not can_edit(access, issue):
+                raise ProjectUnavailable
+            lock = attrs.get("lock_version")
+            if type(lock) not in (int, str) or not re.fullmatch(r"[0-9]{1,19}", str(lock)):
+                raise InvalidProjectQuery
+            if int(lock) != issue["lock_version"]:
+                return WriteResponse(409)
+            check_submission(db, access, issue, attrs, time, files is not None, allow_time)
+        else:
+            attrs = {key: "" if value == "none" else value for key, value in attrs.items()}
         # Preserve a supplied lock across moves even when the destination only permits creation.
         move_lock = attrs.get("lock_version", issue["lock_version"])
         project, access, target, tracker = destination(db, project, access, issue, attrs)
@@ -229,6 +246,8 @@ def update_issue(path, route, method, credential, query, headers, body, language
         original = (issue["project_id"], issue["tracker_id"])
         attrs = _attributes(access, target, attrs)
         status, rules = _transition(db, access, target, attrs)
+        if editor and any(rules.get(key) == "readonly" for key in attrs if key != "status_id"):
+            raise ProjectUnavailable
         if (pid, status["id"]) != (issue["project_id"], issue["status_id"]):
             if board_slots(db, pid, status["id"]) < 1:
                 return validation_errors(db, access.uid, language,

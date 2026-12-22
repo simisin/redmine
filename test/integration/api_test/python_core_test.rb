@@ -4026,6 +4026,46 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native issue editor matches Rails form values, preview links and stored edits' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    path = '/issues/1/edit'
+    preview = '/issues/preview?issue_id=1&project_id=ecookbook'
+    draft = {:text => 'See [[Another page|Guide]] and #2'}
+    attrs = {:subject => 'Updated by editor', :notes => 'Reviewed', :lock_version => Issue.find(1).lock_version}
+    log_user('jsmith', 'jsmith')
+    with_settings(:text_formatting => 'none') do
+      results = native_responses(
+        [path, preview, path, path], :auth_headers => headers,
+        :writes => [['GET', nil], ['POST', draft], ['POST', {:issue => attrs}], ['POST', {:issue => attrs}]],
+        :stored_state => ['SELECT subject,lock_version FROM issues WHERE id=1',
+                          "SELECT notes FROM journals WHERE journalized_type='Issue' AND journalized_id=1 ORDER BY id"]
+      )
+      assert_equal [200, 200, 204, 409], results.pluck('status')
+      get path
+      assert_response :success
+      form = Nokogiri::HTML(results.first['issue_html']).at_css('#issue-form')
+      ['#issue_subject', '#issue_lock_version'].each do |selector|
+        assert_equal css_select(selector).first['value'], form.at_css(selector)['value']
+      end
+      ['#issue_description', '#issue_notes'].each do |selector|
+        assert_equal css_select(selector).first.text.strip, form.at_css(selector).text.strip
+      end
+      assert_equal css_select('#issue_status_id option').pluck('value'), form.css('#issue_status_id option').pluck('value')
+      post preview, :params => draft
+      assert_response :success
+      assert_equal css_select('a').pluck('href'), Nokogiri::HTML.fragment(results.second['preview']).css('a').pluck('href')
+      put '/issues/1', :params => {:issue => attrs}
+      assert_response :redirect
+      issue = Issue.find(1)
+      assert_equal [[[issue.subject, issue.lock_version]], issue.journals.order(:id).pluck(:notes).zip],
+                   results.third['stored_state']
+      assert_equal results.third['stored_state'], results.last['stored_state']
+    end
+  ensure
+    token&.destroy!
+  end
+
   test 'native wiki markup in issue descriptions and journal notes matches Rails destinations' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -6234,7 +6274,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           creation = writes and any(method == "POST" and path.split("?")[0].endswith(("/issues.json", "/issues.xml"))
                                     for (method, _), path in zip(writes, sys.argv[7:]))
           updating = seed or version_callbacks or writes and any(
-              "/relations" in path or method in ("PUT", "PATCH", "DELETE") and path.startswith("/issues/")
+              "/relations" in path or path.startswith("/issues/") and (method in ("PUT", "PATCH", "DELETE") or path.endswith("/edit"))
               for (method, _), path in zip(writes, sys.argv[7:])
           )
           wiki = writes and any("/wiki/" in path for path in sys.argv[7:])
@@ -6432,7 +6472,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           ).fetchall()
               if credentials:
                   result["digest"] = hashlib.sha256(response).hexdigest()
-                  if path == "/issues/1":
+                  if path in ("/issues/1", "/issues/1/edit"):
                       result["issue_html"] = response.decode()
                   if path.endswith("/wiki/Another_page"):
                       result["wiki_html"] = response.decode()

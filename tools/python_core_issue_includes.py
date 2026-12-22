@@ -209,7 +209,7 @@ def _allowed_statuses(db: sqlite3.Connection, access: Access, item: dict, *, tra
         })
 
 
-def _journal_details(db: sqlite3.Connection, access: Access, roles: list, journals: list, *, html=False) -> dict:
+def _journal_details(db: sqlite3.Connection, access: Access, roles: list, journals: list, *, extended_prose=False) -> dict:
     details = defaultdict(list)
     if not journals:
         return details
@@ -229,7 +229,7 @@ def _journal_details(db: sqlite3.Connection, access: Access, roles: list, journa
         ORDER BY d.id
     """, (*journal_ids, access.admin, *role_ids, *args), MAX_VALUES)
     for row in rows:
-        prose = html and row["property"] == "attr" and row["prop_key"] == "description"
+        prose = extended_prose and row["property"] == "attr" and row["prop_key"] == "description"
         details[row["journal_id"]].append({
             "property": _text(row["property"], required=True), "name": _text(row["prop_key"], required=True),
             "old_value": issue_prose(row["old_value"], prose), "new_value": issue_prose(row["value"], prose),
@@ -248,7 +248,8 @@ def visible_journal(db, access, issue, jid, *, mail=False):
         return None
     if row["private_notes"] and not access.permits(pid, "view_private_notes") and (mail or access.uid != row["user_id"]):
         return None
-    details = _journal_details(db, access.journal_access(db, pid, jid), access.roles[pid], [row])[jid]
+    details = _journal_details(db, access.journal_access(db, pid, jid), access.roles[pid], [row],
+                               extended_prose=True)[jid]
     if mail and not details and not (row["notes"] or "").strip():
         return None
     user = access.resolve_names(db, {}, b"")({row["user_id"]})[row["user_id"]]
@@ -259,8 +260,8 @@ def visible_journal(db, access, issue, jid, *, mail=False):
     }
 
 
-def issue_prose(value, html):
-    return bounded_text(value, MAX_ISSUE_PROSE) if html else _text(value)
+def issue_prose(value, extended):
+    return bounded_text(value, MAX_ISSUE_PROSE) if extended else _text(value)
 
 
 def _journals(db: sqlite3.Connection, access: Access, item: dict, resolve: ResolveNames, numbered: bool) -> None:
@@ -275,7 +276,7 @@ def _journals(db: sqlite3.Connection, access: Access, item: dict, resolve: Resol
         ) WHERE private_notes=0 OR ?=1 OR user_id=?
         ORDER BY created_on, id
     """, (item["id"], can_read_private, access.uid))
-    details = _journal_details(db, access, roles, journals, html=numbered)
+    details = _journal_details(db, access, roles, journals, extended_prose=numbered)
     journals = [r for r in journals if (issue_prose(r["notes"], numbered) or "").strip() or details[r["id"]]]
     users = resolve({_id(r[k]) for r in journals for k in ("user_id", "updated_by_id") if r[k]})
     item["journals"] = []
