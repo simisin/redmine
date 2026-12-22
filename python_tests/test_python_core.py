@@ -9977,6 +9977,116 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return credentials
 
+    async def test_user_export_requires_admin_and_read_access(self):
+        oauth, key = self._user_write_credentials()
+        async with self._account_client() as client:
+            self.assertEqual(404, (await client.get("/users.csv", headers=key)).status_code)
+        async with self._account_client(user_index_mode="oauth", scheme="http") as client:
+            self.assertEqual(403, (await client.get("/users.csv", headers=oauth)).status_code)
+        async with self._account_client(user_index_mode="oauth") as client:
+            self.assertEqual(401, (await client.get("/users.csv")).status_code)
+            self.assertEqual(403, (await client.get("/users.csv", headers=key)).status_code)
+            self.assertEqual(405, (await client.post("/users.csv", headers=oauth)).status_code)
+            response = await client.head("/users.csv", headers=oauth)
+            self.assertEqual(200, response.status_code)
+            self.assertEqual(b"", response.content)
+            self.assertIn("no-store", response.headers["cache-control"])
+            self.assertIn("users.csv", response.headers["content-disposition"])
+            self.assertIn("text/csv", response.headers["content-type"])
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+            self.assertEqual(403, (await client.get("/users.csv", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='admin'; UPDATE users SET admin=0 WHERE id=23;")
+            self.assertEqual(403, (await client.get("/users.csv", headers=oauth)).status_code)
+
+    async def test_user_export_filter_column_and_value_scope(self):
+        oauth, key = self._user_write_credentials()
+        self.db.executescript("""
+            UPDATE custom_fields SET is_filter=1,name='=<Skills>' WHERE id=41;
+            UPDATE custom_fields SET format_store='---\nfull_width_layout: "1"\n' WHERE id=42;
+            UPDATE users SET twofa_scheme='totp',auth_source_id=1,firstname=' +example',hashed_password='excluded' WHERE id=21;
+            INSERT INTO users(id,type,status,admin,login) VALUES(24,'User',3,0,'locked');
+            INSERT INTO queries(id,type,name,visibility,filters,column_names)
+                VALUES(9,'UserQuery','My users',0,'---\ncf_41:\n  :operator: "="\n  :values:\n  - A\n',
+                       '---\n- :mail\n- :cf_42\n- :cf_41\n');
+        """)
+        async with self._account_client(user_index_mode="oauth+api-key") as client:
+            listing = await client.get("/users?status=*&limit=1&sort=login:desc", headers=key)
+            form = listing.text.split('action="/users.csv">')[1].split("</form>")[0]
+            self.assertIn("=&lt;Skills&gt;", form)
+            self.assertIn('name="sort" value="login:desc"', form)
+            self.assertIn('name="status" value="*"', form)
+            self.assertNotIn('name="limit"', form)
+            path = "/users.csv?limit=1&offset=1&status=*&sort=login:desc&c[]=login&c[]=admin"
+            self.assertEqual(b"Login,Administrator\ntest,No\nother,Yes\nlocked,No\n",
+                             (await client.get(path, headers=oauth)).content)
+            path = "/users.csv?query_id=9&encoding=UTF-8&c[]=login"
+            response = await client.get(path, headers=key)
+            self.assertIn("my_users.csv", response.headers["content-disposition"])
+            self.assertEqual('Email,Private,"\t=<Skills>"\nTest@example.test,hidden item,"A, B"\n',
+                             response.content.decode("utf-8-sig"))
+            path = "/users.csv?cf_41=A&c[]=all_inline&field_separator=%3B"
+            response = await client.get(path, headers=key)
+            self.assertEqual(200, response.status_code)
+            self.assertIn(b'"\t +example"', response.content)
+            self.assertIn(b"Directory;Authenticator app;A, B", response.content)
+            for term in (b"unrelated", b"hidden item", b"excluded", b"other@example.test", b"locked"):
+                self.assertNotIn(term, response.content)
+            path = "/users.csv?f[]=login&op[login]=%3D&v[login][]=locked&c[]=login"
+            self.assertEqual(b"Login\nlocked\n", (await client.get(path, headers=key)).content)
+
+    async def test_user_export_localized_dates_and_typed_fields(self):
+        _, key = self._user_write_credentials()
+        self.db.executescript("""
+            UPDATE users SET language='ja' WHERE id=23;
+            INSERT INTO user_preferences(user_id,time_zone) VALUES(23,'Tokyo');
+            INSERT INTO custom_fields(id,type,name,field_format) VALUES
+                (90,'UserCustomField','Rate','float'),(91,'UserCustomField','Level','enumeration'),
+                (92,'UserCustomField','Start','date'),(93,'UserCustomField','Active','bool');
+            INSERT INTO custom_field_enumerations VALUES(6,91,1,1,'Silver'),(6,94,1,1,'unrelated');
+            INSERT INTO custom_values VALUES(90,'Principal',21,90,'12.5'),(91,'Principal',21,91,'6'),
+                (92,'Principal',21,92,'2026-04-01'),(93,'Principal',21,93,'1');
+        """)
+        async with self._user_editor_client() as client:
+            path = "/users.csv?login=test&c[]=created_on&c[]=cf_90&c[]=cf_91&c[]=cf_92&c[]=cf_93"
+            response = await client.get(path, headers=key)
+            self.assertEqual(200, response.status_code)
+            self.assertEqual(["2020/01/02 12:04,12.50,Silver,2026/04/01,はい"],
+                             response.content.decode("cp932").splitlines()[1:])
+
+    async def test_user_export_attachment_ownership_and_unselected_settings(self):
+        _, key = self._user_delete_credentials()
+        self.db.executescript("""
+            UPDATE custom_fields SET name='File' WHERE id=72;
+            UPDATE custom_fields SET format_store='unsupported' WHERE id=41;
+            INSERT INTO custom_values VALUES(94,'Principal',21,72,'74'),(95,'Principal',23,72,'74');
+            INSERT INTO attachments(id,container_type,container_id,filename) VALUES(74,'CustomValue',94,'owned.txt');
+        """)
+        async with self._user_editor_client() as client:
+            response = await client.get("/users.csv?c[]=login&c[]=cf_72", headers=key)
+            self.assertEqual(200, response.status_code)
+            self.assertEqual(b'Login,File\nother,\ntest,owned.txt\n', response.content)
+
+    async def test_user_export_rejects_ambiguous_queries_and_oversized_results(self):
+        _, key = self._user_write_credentials()
+        self.db.executescript("INSERT INTO settings(name,value) VALUES('twofa','0');")
+        async with self._user_editor_client() as client:
+            for query in ("c[]=hashed_password", "c[]=twofa_scheme", "c[]=login&c[]=login", "c[]=cf_999",
+                          "f[]=status", "op[login]=*", "v[login][]=test", "status=1&status=3", "cf_42=X",
+                          "query_id=1&f[]=", "f[]=&status=1", "field_separator=x", "fields[]=&f[]=",
+                          "c[]=login&query[column_names][]=mail", "encoding=invalid", "name=%FF", "sort=unknown"):
+                response = await client.get("/users.csv?" + query, headers=key)
+                self.assertEqual(400, response.status_code, query)
+            for limit in ("python_core_user_export.MAX_VALUES", "python_core_user_export.MAX_OUTPUT",
+                          "python_core_time_columns.MAX_OUTPUT"):
+                with patch(limit, 1):
+                    response = await client.get("/users.csv", headers=key)
+                    self.assertEqual(422, response.status_code)
+                    self.assertNotIn("content-disposition", response.headers)
+                    self.assertNotIn("Test@example.test", response.text)
+            with patch("python_core_user_export.MAX_COLUMNS", 1):
+                response = await client.get("/users.csv?c[]=login&c[]=mail", headers=key)
+                self.assertEqual(422, response.status_code)
+
     def _user_editor_client(self, **options):
         modes = dict.fromkeys(("user_index_mode", "user_write_mode", "group_write_mode"), "oauth+api-key")
         return self._account_client(**(modes | options))

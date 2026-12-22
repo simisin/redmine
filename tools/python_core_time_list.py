@@ -2,20 +2,18 @@
 """Build a permission-scoped time table for the HTML list and CSV export."""
 
 import re
-from datetime import date, datetime
-from functools import lru_cache, partial
+from datetime import date
+from functools import partial
 from urllib.parse import urlencode
 
-from python_catalog import MAX_VALUES
 from python_core_issue_list import _parameters
-from python_core_locale import anonymous_locale, caller_language, format_date, label
-from python_core_projects import InvalidProjectQuery, timestamp
+from python_core_locale import anonymous_locale, caller_language, label
+from python_core_projects import InvalidProjectQuery
 from python_core_time_atom import feed
-from python_core_time_columns import choices, csv_document, detail_rows, field_values
+from python_core_time_columns import choices, csv_document, date_cells, detail_rows, field_values
 from python_core_time_entries import DIRECT, PARAMS, read_time_entries, rounded_minutes
 from python_core_time_html import listing
 from python_core_time_policy import _format
-from python_core_wiki import user_zone
 from python_core_wiki_names import _titleize
 from python_core_wiki_render import MAX_OUTPUT
 from python_tracker_xml_route import _text
@@ -68,16 +66,7 @@ def _cells(db, access, rows, settings, language, locale, selected, fields, csv):
     parents = _parents(db, access, rows) if "issue.parent" in selected else {}
     custom = {key: field_values(db, access, rows, *fields[key]) for key in selected if key in fields}
     decimal = label(locale, "general_csv_decimal_separator")
-    zone = None
-    if "created_on" in selected:
-        zone = user_zone(db, access.uid)
-        clock = settings.get("time_format") or label(locale, "time", indent=6)
-        if not re.fullmatch(r"(?:%[HIMSp]|[ .:]){1,24}", clock):
-            raise ValueError("Unsupported time format")
-
-    @lru_cache(maxsize=MAX_VALUES)
-    def day(raw):
-        return format_date(db, locale, raw)
+    day, moment = date_cells(db, access.uid, settings, locale)
 
     def cell(row, key):
         if key in custom:
@@ -90,8 +79,7 @@ def _cells(db, access, rows, settings, language, locale, selected, fields, csv):
         if key == "spent_on":
             return day(row[key])
         if key == "created_on":
-            local = datetime.fromisoformat(timestamp(row[key])).astimezone(zone)
-            return day(local.date().isoformat()) + " " + local.strftime(clock)
+            return moment(row[key])
         if key == "tweek":
             return str(date.fromisoformat(row["spent_on"]).isocalendar().week)
         if key in ("user", "author"):

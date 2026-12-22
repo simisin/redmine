@@ -251,6 +251,32 @@ GROUP_VALUE = """COALESCE((SELECT v.value FROM custom_values v WHERE v.customize
     AND v.customized_id=i.id AND v.custom_field_id=? ORDER BY v.id DESC LIMIT 1), '')"""
 
 
+def custom_condition(field, expression, args, today):
+    kind = field["field_format"]
+    if field["is_filter"] != 1 or kind not in ("list", "string", "text", "bool", "int", "float", "date"):
+        raise ValueError("Unsupported custom field filter")
+    if isinstance(expression, str):
+        expression = text_expression(expression, kind) if kind in ("string", "text") else short_filter(kind, expression)
+    operator, values = expression
+    if not 1 <= len(values) <= 100:
+        raise ValueError("Invalid custom field value count")
+    args.append(field["id"])
+    if kind in ("string", "text") and operator in MATCH:
+        condition = text_match("v.value", operator, values, args)
+        if operator == "!~":
+            condition += " OR v.value IS NULL"
+    elif kind in ("int", "float", "date") or operator in ("*", "!*"):
+        condition = range_condition(kind, "v.value", operator, values, args, today, custom=True)
+    elif operator in ("=", "!") and all(values):
+        condition = "v.value IN (" + ",".join("?" for _ in values) + ")"
+        args.extend(values)
+    else:
+        raise ValueError("Unsupported custom field comparison")
+    # Exclude a record if any of its values matches an excluded value.
+    prefix = "NOT " if operator == "!" else ""
+    return prefix, condition
+
+
 def apply_conditions(db: sqlite3.Connection, conditions: dict, project_id: int | None, roles: dict,
                      clauses: list, args: list, caller: Caller | None = None) -> None:
     today = date.today()
@@ -264,28 +290,7 @@ def apply_conditions(db: sqlite3.Connection, conditions: dict, project_id: int |
             clauses.append(range_condition(kind, "i." + name, operator, values, args, today))
             continue
         field = _field(db, name, project_id)
-        kind = field["field_format"]
-        if field["is_filter"] != 1 or kind not in ("list", "string", "text", "bool", "int", "float", "date"):
-            raise ValueError("Unsupported custom field filter")
-        if isinstance(expression, str):
-            expression = text_expression(expression, kind) if kind in ("string", "text") else short_filter(kind, expression)
-        operator, values = expression
-        if not 1 <= len(values) <= 100:
-            raise ValueError("Invalid custom field value count")
-        args.append(field["id"])
-        if kind in ("string", "text") and operator in MATCH:
-            condition = text_match("v.value", operator, values, args)
-            if operator == "!~":
-                condition += " OR v.value IS NULL"
-        elif kind in ("int", "float", "date") or operator in ("*", "!*"):
-            condition = range_condition(kind, "v.value", operator, values, args, today, custom=True)
-        elif operator in ("=", "!") and all(values):
-            condition = "v.value IN (" + ",".join("?" for _ in values) + ")"
-            args.extend(values)
-        else:
-            raise ValueError("Unsupported custom field comparison")
-        # Exclude an issue if any of its values matches an excluded value.
-        prefix = "NOT " if operator == "!" else ""
+        prefix, condition = custom_condition(field, expression, args, today)
         clauses.append(f"{prefix}EXISTS (SELECT 1 {FIELD_VALUES} AND ({condition}))")
 
 
