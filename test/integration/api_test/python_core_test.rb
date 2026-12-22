@@ -4213,6 +4213,56 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     User.current = nil
   end
 
+  test 'native user editor matches Rails accounts, preferences, custom values and group roles' do
+    log_user('admin', 'admin')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    sql = [
+      'SELECT u.login,u.firstname,u.lastname,e.address,u.language,u.status,u.mail_notification,' \
+      'p.hide_mail,p.time_zone,length(u.hashed_password)>0 FROM users u ' \
+      'JOIN email_addresses e ON e.user_id=u.id AND e.is_default=1 LEFT JOIN user_preferences p ON p.user_id=u.id ' \
+      "WHERE u.login='formuser' OR u.id=2 ORDER BY u.id",
+      'SELECT group_id FROM groups_users WHERE user_id=2 ORDER BY group_id',
+      'SELECT m.project_id,m.mail_notification,r.role_id,r.inherited_from FROM members m ' \
+      'JOIN member_roles r ON r.member_id=m.id WHERE m.user_id=2 ORDER BY 1,2,3,4',
+      "SELECT u.login,c.value FROM custom_values c JOIN users u ON c.customized_id=u.id AND c.customized_type='Principal' " \
+      "WHERE (u.id=2 OR u.login='formuser') AND c.custom_field_id=4 ORDER BY u.login",
+      'SELECT others FROM user_preferences WHERE user_id=2'
+    ]
+    create = {'user[login]' => 'formuser', 'user[firstname]' => 'Form', 'user[lastname]' => 'Example',
+              'user[mail]' => 'formuser@example.test', 'user[language]' => 'ja', 'user[generate_password]' => '1',
+              'user[custom_field_values][4]' => '123', 'pref[hide_mail]' => '0', 'pref[time_zone]' => 'Tokyo'}
+    update = {'user[lastname]' => 'Updated', 'user[group_ids][]' => %w[10 11], 'user[mail_notification]' => 'selected',
+              'user[notified_project_ids][]' => ['2'], 'user[custom_field_values][4]' => '456',
+              'pref[comments_sorting]' => 'desc', 'pref[auto_watch_on][]' => ['issue_assigned_to_me'],
+              'pref[recently_used_projects]' => '7', 'pref[no_self_notified]' => '1'}
+    paths = %w[/users/new /users /users/2/edit /users/2]
+    writes = [['GET', nil], ['POST', create], ['GET', nil], ['PUT', update]]
+    native = native_responses(paths, :auth_headers => headers, :writes => writes, :stored_state => sql)
+    assert_equal [200, 302, 200, 302], native.pluck('status')
+    User.transaction do
+      paths.zip(writes, native).each do |path, (method, params), result|
+        process method.downcase.to_sym, path, :params => params && Rack::Utils.parse_nested_query(URI.encode_www_form(params))
+        assert_equal response.status, result['status'], path
+        next unless params
+
+        assert_equal URI.parse(response.location).path, result['headers']['location']
+        sql.zip(result['stored_state']).each do |statement, rows|
+          if statement == sql.last
+            native_preferences = UserPreference.type_for_attribute('others').deserialize(rows.first.first)
+            assert_equal User.find(2).pref.others, native_preferences
+          else
+            assert_equal User.connection.select_rows(statement), rows, statement
+          end
+        end
+      end
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native user writes match Rails creation, group roles, notifications and lock effects' do
     token = Token.create!(:user => User.find(1), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -7220,6 +7270,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           body = urlencode(dict(params, revision=revision, next="1")).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
+                      elif path == "/users" or path.startswith("/users/") and path[7:].isdigit():
+                          body = urlencode(dict(params, revision=output[-1]["user_revision"]), doseq=True).encode()
+                          media = b"application/x-www-form-urlencoded"
+                          request_headers.append((b"origin", b"https://www.example.com"))
                       elif path.startswith("/users/bulk_"):
                           if path == "/users/bulk_destroy" and "confirm" in params:
                               params = dict(params, revision=output[-1]["user_revision"])
@@ -7247,7 +7301,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               assert not parts[-1].get("more_body")
               response = b"".join(part["body"] for part in parts)
               result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
-              if path == "/users/bulk_destroy" and result["status"] == 200:
+              if (path in ("/users/bulk_destroy", "/users/new") or path.startswith("/users/") and path.endswith("/edit")) and result["status"] == 200:
                   result["user_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
               if binary:
                   result["disk_digests"] = sorted(hashlib.sha256(p.read_bytes()).hexdigest()

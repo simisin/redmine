@@ -18,11 +18,12 @@ from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUn
 from python_core_storage import FileChanges
 from python_core_time_html import TIME_STYLE, _hidden
 from python_core_user_deletion import change_status, remove_account
+from python_core_user_editor import edit_user
 from python_core_user_query import INDEX_PARAMETERS, user_query
 from python_core_wiki_render import _start
 from python_core_writes import WriteResponse, check_form_request, identifier, unique_fields
 
-USER_ADMIN = re.compile(r"/users(?:/bulk_(?P<action>lock|unlock|destroy))?")
+USER_ADMIN = re.compile(r"/users(?:/bulk_(?P<action>lock|unlock|destroy)|/(?P<new>new)|/(?P<id>[1-9][0-9]{0,18})(?P<edit>/edit)?)?")
 STATES = {"1": "Active", "2": "Registered", "3": "Locked", "*": "All statuses"}
 SORTS = {"login": "Login", "lastname,firstname": "Last name", "created_on:desc": "Newest",
          "last_login_on:desc": "Last sign-in", "status,login": "Status"}
@@ -67,17 +68,29 @@ refresh();
 """
 
 
+def admin_methods(route, writable):
+    if route["action"]:
+        return ("POST", "DELETE") if route["action"] == "destroy" else ("POST",)
+    if route["new"] or route["edit"]:
+        return ("GET", "HEAD")
+    if route["id"]:
+        return ("POST", "PUT", "PATCH")
+    return ("GET", "HEAD", "POST") if writable else ("GET", "HEAD")
+
+
 def _account(row):
     return escape(" ".join(filter(None, (row["firstname"], row["lastname"]))))
 
 
-def _row(row, uid, selectable):
+def _row(row, uid, selectable, writable):
     login = escape(row["login"])
     if row["id"] == uid:
         login += " <small>(you)</small>"
     elif selectable:
         login = (f'<label><input type="checkbox" name="ids[]" value="{row["id"]}" '
                  f'aria-label="Select {login}">{login}</label>')
+    if writable:
+        login += f' <a href="/users/{row["id"]}/edit" aria-label="Edit {escape(row["login"])}">Edit</a>'
     state = str(row["status"])
     if state not in ("1", "2", "3"):
         raise ValueError("Invalid account status")
@@ -104,7 +117,7 @@ def _filters(params):
     return "".join(parts)
 
 
-def _listing(db, caller, params, language, status, remove, imports):
+def _listing(db, caller, params, language, status, remove, imports, writable):
     if not params.get("sort"):
         params.pop("sort", None)
     where, args, order = user_query(db, caller, params, language)
@@ -112,6 +125,8 @@ def _listing(db, caller, params, language, status, remove, imports):
     total = db.execute("SELECT count(*)" + where, args).fetchone()[0]
     rows = db.execute(COLUMNS + where + f" ORDER BY {order},u.id LIMIT ? OFFSET ?", (*args, limit, offset)).fetchall()
     parts = [_start("Users", STYLE), '<header><div><p>Administration</p><h1>Users</h1></div>']
+    if writable:
+        parts.append('<a href="/users/new">New user</a>')
     if imports:
         parts.append('<a href="/users/imports/new">Import CSV</a>')
     parts.extend(["</header>", _filters(params)])
@@ -130,7 +145,7 @@ def _listing(db, caller, params, language, status, remove, imports):
     if rows:
         parts.append('<table aria-label="Users"><thead><tr><th>Login</th><th>Name</th><th>Email</th>'
                      '<th>Access</th><th>Status</th><th>Last sign-in</th></tr></thead><tbody>')
-        parts.extend(_row(row, caller.uid, selectable) for row in rows)
+        parts.extend(_row(row, caller.uid, selectable, writable) for row in rows)
         parts.append("</tbody></table>")
     else:
         parts.append('<p role="status">No users on this page.</p>')
@@ -200,8 +215,13 @@ def _review(rows, revision, yes, status, error):
     return page(parts)
 
 
-def user_admin(path, route, method, credential, query, headers, body, *, host, language, status, remove, imports, files):
+def user_admin(path, route, method, credential, query, headers, body, *, host, language, status, remove, imports,
+               files, writable, groups):
     action = route["action"]
+    if route["new"] or route["id"] or not action and method == "POST":
+        if not writable:
+            raise ProjectUnavailable
+        return edit_user(path, route, method, credential, query, headers, body, host, language, groups)
     operation = None
     if action:
         if not (remove if action == "destroy" else status):
@@ -215,7 +235,7 @@ def user_admin(path, route, method, credential, query, headers, body, *, host, l
             raise ProjectUnavailable
         if not action:
             params = query_parameters(query, INDEX_PARAMETERS - {"include", "nometa"}, max_fields=len(INDEX_PARAMETERS))
-            return _listing(db, caller, params, language, status, remove, imports)
+            return _listing(db, caller, params, language, status, remove, imports, writable)
         if not ids:
             return page([_start("Users", STYLE), '<p role="alert">Select at least one user.</p>'
                          '<a href="/users">Back to users</a>'], 422)

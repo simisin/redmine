@@ -60,6 +60,10 @@ def _flag(value):
 def _decode(query, headers, body):
     params = query_parameters(query, {"include", "send_information"})
     data = decode_body(headers, body, json_fields=lambda data: data, xml_fields=_xml_user, form_fields=_form_user)
+    return user_attributes(data, params)
+
+
+def user_attributes(data, params):
     if (not isinstance(data, dict) or data.keys() - {"user", "pref", "send_information"}
             or data.keys() & params.keys()):
         raise InvalidProjectQuery
@@ -216,6 +220,63 @@ def _update(db, uid, old, values, password, address, email, now):
         revoke_login_tokens(db, uid)
 
 
+def load_account(db, uid):
+    if uid is None:
+        return {}, None
+    row = db.execute("""
+        SELECT login,firstname,lastname,admin,status,language,auth_source_id,must_change_passwd,mail_notification,
+               updated_on,created_on,passwd_changed_on,twofa_scheme
+        FROM users WHERE id=? AND type='User'
+    """, (uid,)).fetchone()
+    if not row:
+        raise ProjectNotFound
+    old = dict(row)
+    addresses = db.execute("SELECT id,address FROM email_addresses WHERE user_id=? AND is_default=1 LIMIT 2",
+                           (uid,)).fetchall()
+    if len(addresses) > 1:
+        raise ValueError("Ambiguous primary email")
+    address = addresses[0] if addresses else None
+    return old, address
+
+
+def save_account(db, caller, uid, old, address, attrs, pref, notify):
+    """Validate the entire account before saving it in the caller's transaction."""
+    create = uid is None
+    if create and "group_ids" in attrs:
+        raise InvalidProjectQuery
+    remove, add = _groups(db, uid, attrs["group_ids"]) if "group_ids" in attrs else ((), ())
+    projects = _ids(attrs["notified_project_ids"]) if "notified_project_ids" in attrs else None
+    now, policy, errors = datetime.now(UTC), user_policy(db), []
+    values, email = _identity(db, uid, attrs, old, address, policy, errors)
+    _account(db, attrs, old, policy, values, errors)
+    password = _password(db, uid, attrs, old, values, email, policy, errors)
+    fields = prepare_fields(db, "User", None, uid, attrs, [], True, local_day(db, caller.uid, now), errors)
+    if errors:
+        return uid, errors
+    actor = caller.user["login"]
+    if create:
+        salt, digest = password_hash(password) if password else (None, "")
+        uid = insert_user(db, now, values["login"], values["firstname"], values["lastname"], email,
+                          values["admin"], values["status"], values["language"], values["auth_source_id"],
+                          values["must_change_passwd"], salt, digest, values["mail_notification"])
+        enqueue(db, actor, uid, values["login"], notify, values["admin"] and values["status"] == 1)
+    else:
+        _update(db, uid, old, values, password, address, email, now)
+        enqueue_changes(db, actor, uid, old, values, address, email, bool(password), notify and uid != caller.uid)
+    _preferences(db, uid, pref, policy)
+    save_fields(db, "User", uid, fields)
+    for gid in sorted(add):
+        _change_users(db, gid, [uid], [])
+    for gid in sorted(remove):
+        _change_users(db, gid, [], [uid])
+    if projects is not None and not create:
+        db.execute("UPDATE members SET mail_notification=0 WHERE user_id=?", (uid,))
+        if values["mail_notification"] == "selected":
+            db.executemany("UPDATE members SET mail_notification=1 WHERE user_id=? AND project_id=?",
+                           [(uid, pid) for pid in projects])
+    return uid, []
+
+
 def change_user(path, route, method, credential, query, headers, body, language, *, host, avatar_server, allow_groups):
     attrs, pref, notify, includes = _decode(query, headers, body)
     create = method == "POST"
@@ -224,53 +285,12 @@ def change_user(path, route, method, credential, query, headers, body, language,
         if not caller.admin or "group_ids" in attrs and not allow_groups:
             raise ProjectUnavailable
         uid = None
-        old, address = {}, None
         if not create:
             uid = caller.uid if route["id"] == "current" else identifier(route["id"])
-            row = db.execute("""
-                SELECT login,firstname,lastname,admin,status,language,auth_source_id,must_change_passwd,mail_notification
-                FROM users WHERE id=? AND type='User'
-            """, (uid,)).fetchone()
-            if not row:
-                raise ProjectNotFound
-            old = dict(row)
-            addresses = db.execute("SELECT id,address FROM email_addresses WHERE user_id=? AND is_default=1 LIMIT 2",
-                                   (uid,)).fetchall()
-            if len(addresses) > 1:
-                raise ValueError("Ambiguous primary email")
-            address = addresses[0] if addresses else None
-        if create and "group_ids" in attrs:
-            raise InvalidProjectQuery
-        remove, add = _groups(db, uid, attrs["group_ids"]) if "group_ids" in attrs else ((), ())
-        projects = _ids(attrs["notified_project_ids"]) if "notified_project_ids" in attrs else None
-        now, policy, errors = datetime.now(UTC), user_policy(db), []
-        values, email = _identity(db, uid, attrs, old, address, policy, errors)
-        _account(db, attrs, old, policy, values, errors)
-        password = _password(db, uid, attrs, old, values, email, policy, errors)
-        fields = prepare_fields(db, "User", None, uid, attrs, [], True, local_day(db, caller.uid, now), errors)
+        old, address = load_account(db, uid)
+        uid, errors = save_account(db, caller, uid, old, address, attrs, pref, notify)
         if errors:
             return validation_errors(db, caller.uid, language, errors, route["format"])
-        actor = caller.user["login"]
-        if create:
-            salt, digest = password_hash(password) if password else (None, "")
-            uid = insert_user(db, now, values["login"], values["firstname"], values["lastname"], email,
-                              values["admin"], values["status"], values["language"], values["auth_source_id"],
-                              values["must_change_passwd"], salt, digest, values["mail_notification"])
-            enqueue(db, actor, uid, values["login"], notify, values["admin"] and values["status"] == 1)
-        else:
-            _update(db, uid, old, values, password, address, email, now)
-            enqueue_changes(db, actor, uid, old, values, address, email, bool(password), notify and uid != caller.uid)
-        _preferences(db, uid, pref, policy)
-        save_fields(db, "User", uid, fields)
-        for gid in sorted(add):
-            _change_users(db, gid, [uid], [])
-        for gid in sorted(remove):
-            _change_users(db, gid, [], [uid])
-        if projects is not None and not create:
-            db.execute("UPDATE members SET mail_notification=0 WHERE user_id=?", (uid,))
-            if values["mail_notification"] == "selected":
-                db.executemany("UPDATE members SET mail_notification=1 WHERE user_id=? AND project_id=?",
-                               [(uid, pid) for pid in projects])
         if not create:
             return WriteResponse(204)
         result = profile_document(db, uid, caller, includes, avatar_server, route["format"])

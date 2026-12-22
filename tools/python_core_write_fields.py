@@ -124,7 +124,7 @@ def _form(pairs, name):
             arrays[array[1]].append(value)
         elif scalar:
             fields.append((scalar[1], value))
-        elif field and field[2] and name == "issue":
+        elif field and field[2] and name in ("issue", "user"):
             multi[field[1]].append(value)
         elif field and not field[2]:
             custom.append((field[1], value))
