@@ -429,6 +429,14 @@ For `issue.deleted` compare per-subscriber snapshots and event order with Rails.
 
 Keep larger operations on Rails. Limits include 256 issues per deletion, 2,048 nodes in the original tree, 32 levels below its root, 2,048 ordinary attachments, 32,768 dependent records and 256 deletion deliveries totaling at most 8 MiB. Inconsistent trees, unsupported Active Storage or attachment custom values and missing required queues return 503.
 
+#### Bulk issue deletion
+
+Enable issue reading and deletion for the same credential. Choose **Delete selected issues** from an issue list. Review the total number of issues and attachments, including subtasks in other projects. The review lists only the selected subjects. With positive total hours, choose whether to delete time, retain it on the projects or move it to another issue. Reassignment requires a single source project across the explicit selection and a surviving target in that project. The site setting for required issue links controls whether you can retain project time.
+
+GET or HEAD `/issues/bulk_delete` accepts repeated `ids[]`. The confirmation posts to that path. DELETE `/issues` also accepts the same URL-encoded confirmation. Forward the original HTTPS Origin. Submit the reviewed IDs, `revision`, `confirm=1`, `todo` and any replacement ID. If the selection, subtree locks, time entries or attachment membership change, review again after a 409. Invalid time choices return a 422 form.
+
+**API requests delete immediately.** Send DELETE to `/issues.json` or `/issues.xml` with repeated `ids[]` in the query or form, or a top-level JSON `ids` array. The [single issue time options](#issue-deletion) apply to the aggregate hours of the entire selection. The default deletes time entries. Require visibility and delete permission on each explicitly selected issue, including selected descendants. Submit up to 100 distinct IDs. The subtree and callback limits apply across the whole request. Overlapping branches are removed once. Permission, validation and callback failures roll back the entire operation. File cleanup follows commit.
+
 ### Issue watcher writes
 
 Set `REDMINE_PYTHON_CORE_WATCHER_MODE` to `oauth` or `oauth+api-key` independently of the read switches. The default is `off`. Apply the [account transport rules](#authenticated-account-reads) and use a writable, plugin-free SQLite database. Both modes require checkpoint control for WAL writes. These routes require one valid credential and never fall back to anonymous access.
@@ -934,7 +942,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, implement bulk issue deletion. Compare permissions, descendant selection, time entry disposition and attachment cleanup with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, implement the standalone issue context menu. Compare the available actions and destinations against Rails for single and multiple selections, tracker permissions and mixed projects. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

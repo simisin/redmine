@@ -7,7 +7,7 @@ from html import escape
 
 from python_catalog import MAX_VALUES, custom_field
 from python_core_issue_includes import _rows
-from python_core_issue_moves import editable
+from python_core_issue_moves import allowed, editable
 from python_core_issue_policy import CORE_FIELDS
 from python_core_issues import _hours, _marks, done_ratio
 from python_core_projects import InvalidProjectQuery, timestamp
@@ -198,7 +198,8 @@ def _cell(name, row, settings, people, extra):
     return text
 
 
-def table(db, access, rows, settings, resolve, selected, custom, *, bulk_enabled=False, copy_enabled=False):
+def table(db, access, rows, settings, resolve, selected, custom, *, bulk_enabled=False, copy_enabled=False,
+          delete_enabled=False):
     people, extras = _extras(db, access, rows, selected, resolve, custom)
     parts = ['<div class="results" tabindex="0" role="region" aria-label="Issues">'
              '<table><thead><tr><th scope="col" data-column="id">#</th>']
@@ -217,6 +218,8 @@ def table(db, access, rows, settings, resolve, selected, custom, *, bulk_enabled
                 available.append("edit")
             if copy_enabled and access.permits(row["project_id"], "copy_issues"):
                 available.append("copy")
+            if delete_enabled and allowed(access, row, "delete_issues"):
+                available.append("delete")
             if available:
                 actions.update(available)
                 checkbox = (f'<input type="checkbox" name="ids[]" value="{iid}" aria-label="Select issue #{iid}" '
@@ -235,5 +238,8 @@ def table(db, access, rows, settings, resolve, selected, custom, *, bulk_enabled
             parts.append('<button type="submit" data-action="edit">Edit selected issues</button>')
         if "copy" in actions:
             parts.append('<button type="submit" data-action="copy" name="copy" value="1">Copy selected issues</button>')
+        if "delete" in actions:
+            parts.append('<button type="submit" data-action="delete" formaction="/issues/bulk_delete">'
+                         'Delete selected issues</button>')
         parts.append('<output aria-live="polite"></output></footer></form>')
     return "".join(parts)
