@@ -4136,10 +4136,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
-  test 'native user deletion matches Rails ownership, access, group and lock effects' do
-    token = Token.create!(:user => User.find(1), :action => 'api')
-    headers = {'X-Redmine-API-Key' => token.value}
-    sessions = %w[session recovery autologin].map {|action| Token.create!(:user => User.find(8), :action => action)}
+  def user_deletion_state
     sql = [
       'SELECT id,status FROM users ORDER BY id',
       'SELECT id,author_id,assigned_to_id,lock_version FROM issues ORDER BY id',
@@ -4163,6 +4160,40 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     %w[changesets email_addresses members queries reactions tokens user_preferences watchers webhooks].each do |table|
       sql << "SELECT id,user_id FROM #{table} ORDER BY id"
     end
+    sql
+  end
+
+  test 'native user bulk actions preserve the acting administrator and match Rails callbacks' do
+    log_user('admin', 'admin')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    ids = [1, 2, 8, 10]
+    sql = user_deletion_state
+    paths = %w[/users/bulk_lock /users/bulk_unlock /users/bulk_destroy /users/bulk_destroy]
+    writes = %w[POST POST DELETE DELETE].map {|method| [method, {'ids[]' => ids}]}
+    writes.last.last['confirm'] = 'Yes'
+    native = native_responses(paths, :auth_headers => headers, :writes => writes, :stored_state => sql)
+    assert_equal [302, 302, 200, 302], native.pluck('status')
+    User.transaction do
+      paths.zip(native, writes).each do |path, result, (method, fields)|
+        process method.downcase.to_sym, path, :params => fields.except('ids[]').merge(:ids => ids)
+        assert_equal response.status, result['status'], path
+        sql.zip(result['stored_state']).each do |statement, rows|
+          assert_equal User.connection.select_rows(statement), rows, "#{path} #{statement}"
+        end
+      end
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    token&.destroy!
+    User.current = nil
+  end
+
+  test 'native user deletion matches Rails ownership, access, group and lock effects' do
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    sessions = %w[session recovery autologin].map {|action| Token.create!(:user => User.find(8), :action => action)}
+    sql = user_deletion_state
     paths = %w[/users/8.xml?lock=1 /users/2.json /users/8.xml /users/2.xml /users/10.json]
     native = native_responses(paths, :auth_headers => headers, :writes => paths.map {['DELETE', nil]}, :stored_state => sql)
     assert_equal [204, 204, 204, 404, 404], native.pluck('status')
@@ -7147,7 +7178,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            time_entry_mode=mode, time_entry_write_mode=mode, query_mode=mode, query_write_mode=mode,
                            membership_mode=mode,
                            membership_write_mode=mode, role_mode=mode, group_mode=mode, group_write_mode=mode,
-                           user_write_mode=mode, user_delete_mode=mode,
+                           user_write_mode=mode, user_delete_mode=mode, user_bulk_mode=mode,
                            relation_mode=mode, relation_write_mode=mode, category_mode=mode, category_write_mode=mode,
                            version_mode=mode, version_write_mode=mode, project_write_mode=mode,
                            issue_write_mode=mode, issue_update_mode=mode, issue_delete_mode=mode,
@@ -7189,6 +7220,11 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           body = urlencode(dict(params, revision=revision, next="1")).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
+                      elif path.startswith("/users/bulk_"):
+                          if path == "/users/bulk_destroy" and "confirm" in params:
+                              params = dict(params, revision=output[-1]["user_revision"])
+                          body, media = urlencode(params, doseq=True).encode(), b"application/x-www-form-urlencoded"
+                          request_headers.append((b"origin", b"https://www.example.com"))
                       elif path.endswith(("/queries", "/bulk_update", "/time_entries", "/time_entries/new", "/time_entries/destroy")):
                           body, media = urlencode(params, doseq=True).encode(), b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
@@ -7211,6 +7247,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               assert not parts[-1].get("more_body")
               response = b"".join(part["body"] for part in parts)
               result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
+              if path == "/users/bulk_destroy" and result["status"] == 200:
+                  result["user_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
               if binary:
                   result["disk_digests"] = sorted(hashlib.sha256(p.read_bytes()).hexdigest()
                                                   for p in files.rglob("*")

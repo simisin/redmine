@@ -121,6 +121,30 @@ def _remove(db, uid, storage, stamp):
         raise ValueError("Account changed during deletion")
 
 
+def change_status(db, actor, user, status, now):
+    """Run User#update_attribute callbacks without changing unrelated preferences."""
+    uid = user["id"]
+    fields = prepare_fields(db, "User", None, uid, {}, [], True, now.date(), [])
+    save_fields(db, "User", uid, fields)
+    stamp = now.replace(tzinfo=None).isoformat(" ")
+    if user["status"] == status:
+        if fields:
+            db.execute("UPDATE users SET updated_on=? WHERE id=?", (stamp, uid))
+        return
+    db.execute("UPDATE users SET status=?,updated_on=? WHERE id=?", (status, stamp, uid))
+    if status == 3:
+        revoke_login_tokens(db, uid)
+    if user["admin"]:
+        enqueue(db, actor, uid, user["login"], False, True, removed=status == 3)
+
+
+def remove_account(db, actor, user, storage, now):
+    uid = user["id"]
+    _remove(db, uid, storage, now.replace(tzinfo=None).isoformat(" "))
+    if user["admin"] and user["status"] == 1:
+        enqueue(db, actor, uid, user["login"], False, True, removed=True)
+
+
 def delete_user(path, route, method, credential, query, headers, body, language, *, files):
     if method != "DELETE" or not route["id"]:
         raise InvalidProjectQuery
@@ -131,25 +155,14 @@ def delete_user(path, route, method, credential, query, headers, body, language,
         if not caller.admin:
             raise ProjectUnavailable
         uid = caller.uid if route["id"] == "current" else identifier(route["id"])
-        user = db.execute("SELECT login,status,admin FROM users WHERE id=? AND type='User'", (uid,)).fetchone()
+        user = db.execute("SELECT id,login,status,admin FROM users WHERE id=? AND type='User'", (uid,)).fetchone()
         if not user:
             raise ProjectNotFound
         if uid == caller.uid and not _can_remove_self(db, uid):
             return WriteResponse(422)
         now = datetime.now(UTC)
-        stamp = now.replace(tzinfo=None).isoformat(" ")
         if lock:
-            # User#update_attribute skips validation but runs the custom field save callback.
-            fields = prepare_fields(db, "User", None, uid, {}, [], True, now.date(), [])
-            save_fields(db, "User", uid, fields)
-            if user["status"] == 3:
-                if fields:
-                    db.execute("UPDATE users SET updated_on=? WHERE id=?", (stamp, uid))
-                return WriteResponse(204)
-            db.execute("UPDATE users SET status=3,updated_on=? WHERE id=?", (stamp, uid))
-            revoke_login_tokens(db, uid)
+            change_status(db, caller.user["login"], user, 3, now)
         else:
-            _remove(db, uid, storage, stamp)
-        if user["admin"] and (lock or user["status"] == 1):
-            enqueue(db, caller.user["login"], uid, user["login"], False, True, removed=True)
+            remove_account(db, caller.user["login"], user, storage, now)
         return WriteResponse(204)
