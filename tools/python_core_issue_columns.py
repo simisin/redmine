@@ -1,0 +1,206 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Resolve Rails issue list preferences and render authorized table cells."""
+
+import re
+from collections import defaultdict
+from html import escape
+
+from python_catalog import MAX_VALUES, custom_field
+from python_core_issue_includes import _rows
+from python_core_issue_policy import CORE_FIELDS
+from python_core_issues import _hours, _marks, done_ratio
+from python_core_projects import InvalidProjectQuery, timestamp
+from python_tracker_xml_route import _text
+from python_trackers_route import _id
+from python_versions_route import _date
+
+DEFAULT = ("tracker", "status", "priority", "subject", "assigned_to", "updated_on")
+LABELS = {
+    "project": "Project", "tracker": "Tracker", "status": "Status", "priority": "Priority",
+    "subject": "Subject", "author": "Author", "assigned_to": "Assignee", "updated_on": "Updated",
+    "category": "Category", "fixed_version": "Target version", "start_date": "Start date",
+    "due_date": "Due date", "estimated_hours": "Estimated hours", "done_ratio": "Progress",
+    "created_on": "Created", "closed_on": "Closed",
+}
+
+
+def _preferences(raw):
+    """Accept only plain field names and Ruby symbols from a serialized array."""
+    raw = _text(raw)
+    if not raw or raw.strip() == "--- []":
+        return []
+    header, *lines = raw.splitlines()
+    if header.rstrip() != "---":
+        raise ValueError("Invalid column preferences")
+    fields = []
+    for line in lines:
+        match = re.fullmatch(r"- :?([a-z][a-z0-9_.]*)", line.rstrip())
+        if not match:
+            raise ValueError("Unsupported column preference")
+        fields.append(match[1])
+    return fields
+
+
+def _selection(db, pid, params, available):
+    fields = params.get("c[]")
+    if fields is None:
+        if "query_id" in params:
+            # The caller has already authorized this query in the same snapshot.
+            row = db.execute("SELECT column_names FROM queries WHERE id=?", (params["query_id"],)).fetchone()
+            fields = _preferences(row[0])
+        if not fields:
+            row = db.execute("SELECT value FROM settings WHERE name='issue_list_default_columns'").fetchone()
+            fields = _preferences(row[0]) if row else DEFAULT
+            if pid is None:
+                fields = ["project", *fields]
+    elif any(name not in available and name not in ("id", "all_inline") for name in fields):
+        raise InvalidProjectQuery
+    if "all_inline" in fields:
+        fields = available
+    return {name: available[name] for name in fields if name in available}
+
+
+def _tracker_choices(db, access, pid):
+    projects = set(access.trackers)
+    if pid:
+        projects = {row[0] for row in _rows(db, f"""
+            SELECT p.id FROM projects p JOIN projects root ON root.id=?
+            WHERE p.id IN ({_marks(projects)}) AND p.lft>=root.lft AND p.rgt<=root.rgt
+        """, (pid, *projects))}
+    rows = _rows(db, f"""
+        SELECT pt.project_id,t.id,t.name,t.fields_bits FROM projects_trackers pt
+        JOIN trackers t ON t.id=pt.tracker_id WHERE pt.project_id IN ({_marks(projects)})
+        ORDER BY t.position,t.id
+    """, tuple(projects), MAX_VALUES)
+    trackers, pairs = {}, set()
+    disabled = None
+    for project, tid, name, bits in rows:
+        if not any(ids is None or tid in ids for ids in access.trackers[project].values()):
+            continue
+        pairs.add((project, tid))
+        trackers[str(_id(tid))] = _text(name, required=True)
+        disabled = (bits or 0) if disabled is None else disabled & (bits or 0)
+    hidden = {name.removesuffix("_id") for i, name in enumerate(CORE_FIELDS) if (disabled or 0) & (1 << i)}
+    return trackers, pairs, hidden
+
+
+def _assignments(db, sql, ids):
+    result = defaultdict(set)
+    for field, value in _rows(db, sql + f" WHERE custom_field_id IN ({_marks(ids)})", tuple(ids), MAX_VALUES):
+        result[field].add(value)
+    return result
+
+
+def _custom_columns(db, access, pairs):
+    # Read each association once. Joining all three multiplies the result by every role and project.
+    fields = _rows(db, """
+        SELECT id,name,visible,is_for_all,multiple FROM custom_fields
+        WHERE type='IssueCustomField' AND field_format IN ('string','list','int','float','date','bool')
+        ORDER BY position,id
+    """, ())
+    if not fields or not pairs:
+        return {}
+    ids = [_id(field["id"]) for field in fields]
+    trackers = _assignments(db, "SELECT custom_field_id,tracker_id FROM custom_fields_trackers", ids)
+    projects = _assignments(db, "SELECT custom_field_id,project_id FROM custom_fields_projects", ids)
+    roles = _assignments(db, "SELECT custom_field_id,role_id FROM custom_fields_roles", ids)
+    grants = {p: {r["id"] for r in access.roles[p]} for p in {pid for pid, _ in pairs}}
+    columns = {}
+    for field in fields:
+        fid = field["id"]
+        allowed = {pair for pair in pairs
+                   if pair[1] in trackers[fid] and (field["is_for_all"] == 1 or pair[0] in projects[fid])
+                   and (field["visible"] == 1 or access.admin or roles[fid] & grants[pair[0]])}
+        if allowed:
+            columns[f"cf_{fid}"] = (field, allowed)
+    return columns
+
+
+def choices(db, access, pid, params):
+    trackers, pairs, hidden = _tracker_choices(db, access, pid)
+    available = {key: label for key, label in LABELS.items() if key not in hidden}
+    time_projects = access.show_hours & access.trackers.keys()
+    if time_projects and (pid is None or pid in time_projects):
+        available["spent_hours"] = "Spent hours"
+    custom = _custom_columns(db, access, pairs)
+    available.update({name: _text(field["name"], required=True) for name, (field, _) in custom.items()})
+    selected = _selection(db, pid, params, available)
+    return trackers, available, selected, custom
+
+
+def _extras(db, access, rows, selected, resolve, custom):
+    people = resolve({_id(r[key + "_id"]) for r in rows for key in ("assigned_to", "author")
+                      if key in selected and r[key + "_id"]})
+    extras = {r["id"]: {} for r in rows}
+    if "spent_hours" in selected:
+        scope, args = access.time_scope()
+        times = dict(db.execute(f"""
+            SELECT t.issue_id,total(t.hours) FROM time_entries t
+            WHERE t.issue_id IN ({_marks(extras)}) AND {scope} GROUP BY t.issue_id
+        """, (*extras, *args)))
+        for row in rows:
+            if row["project_id"] in access.show_hours:
+                extras[row["id"]]["spent_hours"] = f'{_hours(times.get(row["id"], 0)):.2f}'
+    ids = {custom[name][0]["id"]: name for name in selected if name in custom}
+    if ids:
+        pairs = {r["id"]: (r["project_id"], r["tracker_id"]) for r in rows}
+        values = defaultdict(list)
+        for iid, fid, value in _rows(db, f"""
+            SELECT customized_id,custom_field_id,value FROM custom_values WHERE customized_type='Issue'
+            AND customized_id IN ({_marks(extras)}) AND custom_field_id IN ({_marks(ids)}) ORDER BY id
+        """, (*extras, *ids), MAX_VALUES):
+            name = ids[fid]
+            if pairs[iid] in custom[name][1]:
+                values[iid, name].append(_text(value))
+        for (iid, name), entries in values.items():
+            value = custom_field(custom[name][0], entries)["value"]
+            extras[iid][name] = ", ".join(value) if isinstance(value, list) else value
+    return people, extras
+
+
+def _cell(name, row, settings, people, extra):
+    if name == "subject":
+        text = escape(_text(row["subject"], required=True))
+        return f'<a class="subject" href="/issues/{_id(row["id"])}">{text}</a>'
+    if name == "status":
+        return f'<span class="state">{escape(_text(row["status_name"], required=True))}</span>'
+    if name in ("assigned_to", "author"):
+        fallback = "Unassigned" if name == "assigned_to" else ""
+        return escape(people.get(row[name + "_id"], {}).get("name", fallback))
+    if name in ("created_on", "updated_on", "closed_on"):
+        date = timestamp(row[name])
+        return f'<time datetime="{date}">{date[:10]}</time>' if date else ""
+    if name in ("start_date", "due_date"):
+        return _date(row[name]) or ""
+    if name == "estimated_hours":
+        hours = _hours(row[name])
+        return f"{hours:.2f}" if hours is not None else ""
+    if name == "done_ratio":
+        ratio = done_ratio(row, settings)
+        if type(ratio) is not int or not 0 <= ratio <= 100:
+            raise ValueError("Invalid issue progress")
+        return f'<span><progress aria-label="Progress" value="{ratio}" max="100"></progress> {ratio}%</span>'
+    if name.startswith("cf_") or name == "spent_hours":
+        return escape(extra.get(name) or "")
+    return escape(_text(row[name + "_name"]) or "")
+
+
+def table(db, access, rows, settings, resolve, selected, custom):
+    people, extras = _extras(db, access, rows, selected, resolve, custom)
+    parts = ['<div class="results" tabindex="0" role="region" aria-label="Issues">'
+             '<table><thead><tr><th scope="col" data-column="id">#</th>']
+    for name, label in selected.items():
+        parts.append(f'<th scope="col" data-column="{name}">{escape(label)}</th>')
+    parts.append("</tr></thead><tbody>")
+    for row in rows:
+        iid = _id(row["id"])
+        closed = " closed" if row["is_closed"] else ""
+        private = '<span class="private">Private</span>' if row["is_private"] else ""
+        parts.append(f'<tr id="issue-{iid}" class="ticket{closed}"><th scope="row">'
+                     f'<a href="/issues/{iid}">#{iid}</a>{private}</th>')
+        for name, label in selected.items():
+            content = _cell(name, row, settings, people, extras[iid])
+            parts.append(f'<td data-column="{name}" data-label="{escape(label)}">{content}</td>')
+        parts.append("</tr>")
+    parts.append("</tbody></table></div>")
+    return "".join(parts)

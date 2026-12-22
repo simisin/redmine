@@ -4034,7 +4034,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       ['/issues', 'sort=id:desc'],
       ['/projects/ecookbook/issues', 'sort=id&status_id=*'],
       ['/issues', 'sort=id&assigned_to_id=me&status_id=*'],
-      ['/issues', 'sort=id&status_id=*&per_page=10&page=2']
+      ['/issues', 'sort=id&status_id=*&per_page=10&page=2'],
+      ['/projects/ecookbook/issues', 'sort=id&tracker_id=1&priority_id=4&c[]=priority&c[]=author&c[]=subject']
     ]
     with_settings(:per_page_options => '10,25,50') do
       results = native_responses(cases.map {|path, query| "#{path}?#{query}"}, :auth_headers => headers)
@@ -4045,11 +4046,42 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
         assert_not_empty expected
         assert_equal 200, results[index]['status']
         page = Nokogiri::HTML(results[index]['issue_html'])
-        assert_equal expected, page.css('li.ticket').pluck('id'), query
+        assert_equal expected, page.css('tr.ticket').pluck('id'), query
+        columns = css_select('table.issues thead th:not(.checkbox):not(.buttons)').pluck('class')
+        assert_equal columns, page.css('thead th').pluck('data-column'), query
         assert_equal expected.map {|id| id.sub('issue-', '/issues/')}, page.css('a.subject').pluck('href')
       end
     end
   ensure
+    token&.destroy!
+  end
+
+  test 'native issue list reads Rails column preferences from the authorized saved query' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    query = IssueQuery.new(:project_id => 1, :name => 'Ordered fields', :user_id => 2)
+    query.column_names = %w(subject priority tracker category estimated_hours)
+    query.save!
+    path = "/projects/ecookbook/issues?query_id=#{query.id}"
+    get path
+    assert_response :success
+    result = native_responses([path], :auth_headers => headers).first
+    assert_equal 200, result['status']
+    page = Nokogiri::HTML(result['issue_html'])
+    expected = css_select('table.issues thead th:not(.checkbox):not(.buttons)').pluck('class')
+    assert_equal %w(id subject priority tracker category estimated_hours), expected
+    assert_equal expected, page.css('thead th').pluck('data-column')
+    assert_not_empty css_select('tr.issue')
+    fields = %w(subject priority tracker category)
+    css_select('tr.issue').each do |row|
+      fields.each do |column|
+        actual = page.at_css("##{row['id']} td[data-column='#{column}']")
+        assert_equal row.at_css("td.#{column}").text.strip, actual.text.strip
+      end
+    end
+  ensure
+    query&.destroy!
     token&.destroy!
   end
 
