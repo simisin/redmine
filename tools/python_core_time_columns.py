@@ -88,7 +88,8 @@ def detail_rows(db, access, where, args, order, page=None, group=None):
         summary = (f", {partition} AS group_id, count(*) OVER (PARTITION BY {partition}) AS group_count,"
                    f" total(t.hours) OVER (PARTITION BY {partition}) AS group_hours")
     statement = f"""
-        SELECT t.id,t.spent_on,t.hours,t.author_id AS author,t.user_id AS user,t.project_id AS project,p.name AS project_name,
+        SELECT t.id,t.spent_on,t.hours,t.author_id AS author,t.user_id AS user,t.project_id AS project,
+               p.name AS project_name,p.identifier AS project_key,
                t.created_on,t.comments,i.parent_id,a.name AS entry_activity,t.activity_id,
                coalesce(a.parent_id,a.id) AS activity,coalesce(parent.name,a.name) AS activity_name,
                i.id AS issue,i.subject,i.tracker_id AS tracker,tr.name AS tracker_name,

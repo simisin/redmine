@@ -580,6 +580,10 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_INSERT, "time_entries", None),
         (sqlite3.SQLITE_INSERT, "custom_values", None),
     })
+    STAGE_TIME_IMPORT = frozenset({(sqlite3.SQLITE_INSERT, "imports", None)} | {
+        (sqlite3.SQLITE_UPDATE, "imports", column) for column in ("settings", "finished", "total_items", "updated_at")
+    })
+    RUN_TIME_IMPORT = CREATE_TIME_ENTRY | STAGE_TIME_IMPORT | {(sqlite3.SQLITE_INSERT, "import_items", None)}
     UPDATE_TIME_ENTRY = frozenset(_WEBHOOK | {
         (sqlite3.SQLITE_UPDATE, "time_entries", column) for column in
         ("project_id", "issue_id", "user_id", "activity_id", "hours", "comments",

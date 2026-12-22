@@ -4108,6 +4108,77 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native time atom matches Rails event titles, author, timestamps and links' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    paths = %w[/time_entries.atom /projects/ecookbook/time_entries.atom /time_entries.atom?issue_id=1]
+    with_settings :text_formatting => '', :feeds_limit => '15' do
+      results = native_responses(paths, :auth_headers => headers)
+      paths.zip(results).each do |path, result|
+        assert_equal 200, result['status'], path
+        get path
+        assert_response :success
+        feeds = [response.body, result.fetch('time_html')].map {|body| Nokogiri::XML(body).remove_namespaces!}
+        assert_equal feeds.first.at_xpath('/feed/title').text, feeds.last.at_xpath('/feed/title').text
+        entries = feeds.map do |feed|
+          feed.xpath('/feed/entry').map do |entry|
+            [entry.at_xpath('title').text, entry.at_xpath('author/name').text, entry.at_xpath('author/email')&.text,
+             Time.iso8601(entry.at_xpath('updated').text).utc, URI.parse(entry.at_xpath('id').text).request_uri,
+             Nokogiri::HTML.fragment(entry.at_xpath('content').text).text.strip]
+          end
+        end
+        assert_not_empty entries.first
+        assert_equal entries.first, entries.last, path
+      end
+    end
+  ensure
+    token&.destroy!
+  end
+
+  test 'native time import matches Rails CSV rows, errors, activity and overtime values' do
+    User.current = User.find(2)
+    token = Token.create!(:user => User.current, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    csv = Rails.root.join('test/fixtures/files/import_time_entries.csv').read
+    mapping = {'project_id' => '1', 'issue_id' => '1', 'spent_on' => '2', 'hours' => '3',
+               'comments' => '4', 'activity' => '5', 'cf_10' => '6'}
+    options = {'separator' => ';', 'wrapper' => '"', 'encoding' => 'UTF-8', 'date_format' => '%Y-%m-%d'}
+    fields = mapping.except('project_id').transform_keys {|key| "import_settings[mapping][#{key}]"}
+    paths = %w[/imports /imports/current/settings /imports/current/mapping /imports/current/run]
+    steps = [
+      ['POST', csv], ['POST', options.transform_keys {|key| "import_settings[#{key}]"}],
+      ['POST', fields], ['POST', {}]
+    ]
+    stored = ['SELECT settings,total_items,finished FROM imports ORDER BY id DESC LIMIT 1',
+              'SELECT position,message FROM import_items WHERE import_id=(SELECT max(id) FROM imports) ORDER BY position']
+    results = native_responses(paths, :auth_headers => headers, :writes => steps, :stored_state => stored)
+    assert_equal [302, 302, 302, 302], results.pluck('status')
+    native = results.last
+    record, items = native.fetch('stored_state')
+    settings, total, finished = record.first
+    import = TimeEntryImport.new(:user => User.current)
+    import.file = uploaded_test_file('import_time_entries.csv', 'text/csv')
+    import.settings = options.merge('mapping' => mapping)
+    import.save!
+    import.run
+    assert_equal import.mapping, TimeEntryImport.type_for_attribute('settings').deserialize(settings).fetch('mapping')
+    assert_equal [import.total_items, 1], [total, finished]
+    assert_equal import.items.order(:position).pluck(:position, :message), items
+    actual = native.fetch('entries').last(3)
+    assert_equal 3, import.saved_objects.size
+    import.saved_objects.zip(actual).each do |entry, row|
+      assert_equal [entry.project_id, entry.issue_id, entry.user_id, entry.author_id, entry.activity_id, entry.hours,
+                    entry.comments, entry.spent_on.to_s, entry.tyear, entry.tmonth, entry.tweek], row.drop(1)
+      assert_includes native.fetch('values'), [row.first, 10, entry.custom_field_value(10)]
+    end
+  ensure
+    import&.saved_objects&.destroy_all
+    import&.destroy!
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native time export matches Rails CSV across scopes, columns and saved queries' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -6886,7 +6957,22 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   if method in ("GET", "HEAD") and params:
                       request_headers.extend((k.lower().encode(), v.encode()) for k, v in params.items())
                   elif params is not None:
-                      if path.endswith(("/queries", "/bulk_update", "/time_entries", "/time_entries/new", "/time_entries/destroy")):
+                      if path == "/imports":
+                          body = ('--testboundary\\r\\nContent-Disposition: form-data; name="type"\\r\\n\\r\\nTimeEntryImport\\r\\n'
+                                  '--testboundary\\r\\nContent-Disposition: form-data; name="project_id"\\r\\n\\r\\n1\\r\\n'
+                                  '--testboundary\\r\\nContent-Disposition: form-data; name="file"; filename="time.csv"\\r\\n\\r\\n'
+                                  + params + '\\r\\n--testboundary--\\r\\n').encode()
+                          media = b"multipart/form-data; boundary=testboundary"
+                          request_headers.append((b"origin", b"https://www.example.com"))
+                      elif path.startswith("/imports/current/"):
+                          path = output[-1]["headers"]["location"]
+                          with closing(sqlite3.connect(database)) as db:
+                              stored = db.execute("SELECT settings FROM imports ORDER BY id DESC LIMIT 1").fetchone()
+                          revision = json.loads(stored[0])["revision"]
+                          body = urlencode(dict(params, revision=revision, next="1")).encode()
+                          media = b"application/x-www-form-urlencoded"
+                          request_headers.append((b"origin", b"https://www.example.com"))
+                      elif path.endswith(("/queries", "/bulk_update", "/time_entries", "/time_entries/new", "/time_entries/destroy")):
                           body, media = urlencode(params, doseq=True).encode(), b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
                       elif path.startswith("/uploads."):
@@ -6977,7 +7063,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           ).fetchall()
                           result["defaults"] = db.execute("SELECT id,default_assigned_to_id FROM projects ORDER BY id").fetchall()
                           result["assignees"] = db.execute("SELECT id,assigned_to_id FROM issue_categories ORDER BY id").fetchall()
-                      elif "/time_entries" in path:
+                      elif "/time_entries" in path or path.startswith("/imports/"):
                           result["entries"] = db.execute(
                               "SELECT id,project_id,issue_id,user_id,author_id,activity_id,hours,comments,spent_on,"
                               "tyear,tmonth,tweek FROM time_entries ORDER BY id"
