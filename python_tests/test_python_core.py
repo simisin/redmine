@@ -10299,6 +10299,147 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(200, response.status_code)
         return response.text.split('name="revision" value="')[1].split('"')[0]
 
+    def _member_admin_client(self, **options):
+        return self._user_editor_client(**({"membership_mode": "oauth+api-key",
+                                            "membership_write_mode": "oauth+api-key"} | options))
+
+    async def test_member_admin_user_tab_permissions_and_mail(self):
+        oauth, key = self._user_write_credentials()
+        self.db.executescript("""
+            UPDATE users SET mail_notification='selected' WHERE id=21;
+            UPDATE members SET mail_notification=1 WHERE id=1;
+        """)
+        url = "/users/21/edit?tab=memberships"
+        base = "/users/21/memberships"
+        async with self._user_editor_client() as client:
+            self.assertEqual(403, (await client.get(url, headers=key)).status_code)
+        async with self._member_admin_client(user_write_mode="off") as client:
+            result = await client.get(url, headers=key)
+            self.assertEqual(200, result.status_code)
+            self.assertNotIn("Edit roles", result.text)
+            self.assertIn("Notifications on", result.text)
+            self.assertEqual(1, result.text.count("Reviewer &amp; editor (inherited)"))
+            self.assertIn("Internal", result.text)
+            self.assertIn("Closed", result.text)
+            self.assertNotIn("Archive", result.text)
+            self.assertEqual(403, (await client.get(base + "/new", headers=key)).status_code)
+        async with self._member_admin_client() as client:
+            self.assertIn(url, (await client.get("/users/21/edit", headers=key)).text)
+            self.assertIn(url, (await client.get("/users", headers=key)).text)
+            self.assertEqual(404, (await client.get("/users/22/edit?tab=memberships", headers=key)).status_code)
+            self.assertEqual(404, (await client.get(base + "/2/edit", headers=key)).status_code)
+            self.assertEqual(403, (await client.get(base + "/6/edit", headers=key)).status_code)
+            form = await client.get(base + "/1/edit", headers=key)
+            self.assertIn('value="8" checked disabled', form.text)
+            self.assertNotIn("Remove project", form.text)
+            revision = await self._group_revision(client, key, base + "/1/edit")
+            change = {"revision": revision, "_method": "put", "membership[role_ids][]": ""}
+            failed = await client.post(base + "/1", headers={**key, "Origin": "https://other.example"}, data=change)
+            self.assertEqual(403, failed.status_code)
+            self.assertEqual(302, (await client.post(base + "/1", headers=oauth, data=change)).status_code)
+            self.assertEqual(409, (await client.post(base + "/1", headers=key, data=change)).status_code)
+            self.assertEqual((1,), self.db.execute("SELECT mail_notification FROM members WHERE id=1").fetchone())
+            self.assertEqual([(8,), (8,)], self.db.execute("SELECT role_id FROM member_roles WHERE member_id=1").fetchall())
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='manage_members';")
+            self.assertEqual(403, (await client.get(url, headers=oauth)).status_code)
+
+    async def test_member_admin_bulk_projects_propagation_and_removal(self):
+        _, key = self._user_write_credentials()
+        self.db.executescript("UPDATE projects SET inherit_members=1 WHERE id=3;")
+        base = "/users/21/memberships"
+        async with self._member_admin_client() as client:
+            form = await client.get(base + "/new", headers=key)
+            self.assertIn('value="1" disabled', form.text)
+            revision = await self._group_revision(client, key, base + "/new")
+            data = {"revision": revision, "membership[project_ids][]": ["2", "5"], "membership[role_ids][]": "9"}
+            self.assertEqual(403, (await client.post(base, headers=key, data=data)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM member_roles WHERE member_id=5 AND role_id=9").fetchone())
+            data["membership[project_ids][]"] = ["2", "3"]
+            result = await client.post(base, headers=key, data=data)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("/users/21/edit?tab=memberships", result.headers["location"])
+            mid, = self.db.execute("SELECT id FROM members WHERE user_id=21 AND project_id=3").fetchone()
+            self.assertEqual((1, 1), self.db.execute(
+                "SELECT count(*),count(inherited_from) FROM member_roles WHERE member_id=?", (mid,)).fetchone())
+            remove = {"revision": await self._group_revision(client, key, f"{base}/{mid}/edit"),
+                      "_method": "delete", "confirm": "1"}
+            self.assertEqual(422, (await client.post(f"{base}/{mid}", headers=key, data=remove)).status_code)
+            remove["revision"] = await self._group_revision(client, key, base + "/5/edit")
+            self.assertEqual(302, (await client.post(base + "/5", headers=key, data=remove)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM members WHERE id IN (?,5)", (mid,)).fetchall())
+
+    async def test_member_admin_project_settings_search_write_and_csv(self):
+        oauth, key = self._user_write_credentials()
+        base = "/projects/cookbook/memberships"
+        settings = "/projects/cookbook/settings/members"
+        async with self._member_admin_client(membership_write_mode="off") as client:
+            self.assertEqual(401, (await client.get(settings)).status_code)
+            self.assertNotIn("Add members", (await client.get(settings, headers=key)).text)
+            self.assertEqual(403, (await client.get(base + "/new", headers=key)).status_code)
+        async with self._member_admin_client() as client:
+            response = await client.get("/projects/1/settings?tab=members", headers=key)
+            self.assertEqual(200, response.status_code)
+            self.assertIn("QA &amp; Ops", response.text)
+            self.assertIn("Download CSV", response.text)
+            self.assertEqual(403, (await client.get("/projects/4/settings/members", headers=key)).status_code)
+            self.db.executescript("INSERT INTO settings(name,value) VALUES('user_format','lastname_firstname');")
+            form = await client.get(base + "/autocomplete?q=Other", headers=key)
+            self.assertIn("User Other", form.text)
+            self.db.executescript("DELETE FROM settings WHERE name='user_format';")
+            self.assertIn('value="23"', form.text)
+            self.assertNotIn('value="21"', form.text)
+            revision = await self._group_revision(client, key, base + "/new")
+            data = {"revision": revision, "membership[user_ids][]": ["23", "21"], "membership[role_ids][]": "8"}
+            self.assertEqual(403, (await client.post(base, headers=key, data=data)).status_code)
+            data["membership[user_ids][]"] = ["23"]
+            self.assertEqual(302, (await client.post(base, headers=key, data=data)).status_code)
+            self.assertEqual(409, (await client.post(base, headers=key, data=data)).status_code)
+            mid, = self.db.execute("SELECT id FROM members WHERE user_id=23 AND project_id=1").fetchone()
+            url = f"/memberships/{mid}"
+            export = await client.get(base + ".csv?encoding=utf-8", headers=oauth)
+            self.assertEqual(200, export.status_code)
+            self.assertIn("cookbook-members.csv", export.headers["content-disposition"])
+            self.assertIn("Other User,User,Reviewer & editor,Cookbook", export.content.decode("utf-8-sig"))
+            self.assertEqual(400, (await client.get(base + ".csv?encoding=no", headers=key)).status_code)
+            revision = await self._group_revision(client, key, url + "/edit")
+            change = {"revision": revision, "membership[role_ids][]": "9"}
+            self.assertEqual(302, (await client.patch(url, headers=key, data=change)).status_code)
+            delete = {"revision": await self._group_revision(client, key, url + "/edit"), "_method": "delete"}
+            self.assertEqual(422, (await client.post(url, headers=key, data=delete)).status_code)
+            self.assertEqual(302, (await client.post(url, headers=key, data={**delete, "confirm": "1"})).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM members WHERE id=?", (mid,)).fetchone())
+
+    async def test_member_admin_project_manager_visibility_and_protected_roles(self):
+        oauth, key = self._user_write_credentials()
+        self.db.executescript("""
+            UPDATE oauth_access_tokens SET resource_owner_id=21,scopes='view_members';
+            UPDATE roles SET all_roles_managed=0,users_visibility='members_of_visible_projects';
+            INSERT INTO roles_managed_roles VALUES(9,8);
+            INSERT INTO users(id,type,status,admin,firstname,lastname,login) VALUES(41,'User',1,0,'Hidden','User','hidden');
+        """)
+        base = "/projects/cookbook/memberships"
+        async with self._member_admin_client() as client:
+            self.assertEqual(200, (await client.get(base + ".csv", headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get(base + "/new", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='manage_members';")
+            self.assertEqual(403, (await client.get(base + ".csv", headers=oauth)).status_code)
+            form = await client.get(base + "/new", headers=oauth)
+            self.assertNotIn("Hidden", form.text)
+            self.assertNotIn("Manager", form.text)
+            data = {"revision": await self._group_revision(client, oauth, base + "/new"),
+                    "membership[user_id]": "41", "membership[role_ids][]": "8"}
+            self.assertEqual(403, (await client.post(base, headers=oauth, data=data)).status_code)
+            data["membership[user_id]"] = "23"
+            data["membership[role_ids][]"] = "9"
+            self.assertEqual(403, (await client.post(base, headers=oauth, data=data)).status_code)
+            form = await client.get("/memberships/10/edit", headers=oauth)
+            self.assertIn('value="9" checked disabled', form.text)
+            self.assertNotIn("Remove member", form.text)
+            data = {"revision": await self._group_revision(client, oauth, "/memberships/10/edit"),
+                    "_method": "delete", "confirm": "1"}
+            self.assertEqual(422, (await client.post("/memberships/10", headers=oauth, data=data)).status_code)
+            self.assertEqual(409, (await client.post("/memberships/10", headers=key, data=data)).status_code)
+
     async def test_user_editor_authorization_and_form_boundaries(self):
         oauth, key = self._user_write_credentials()
         path = "/users/21/edit"
