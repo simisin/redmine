@@ -51,9 +51,11 @@ def upload(headers, body):
         values[name] = raw[:-2]
     data = values.get(b"file", b"")
     pid = values.get(b"project_id", b"")
-    if values.get(b"type") != b"TimeEntryImport" or not 0 < len(data) <= MAX_FILE or pid and not pid.isdigit():
+    if values.get(b"type") not in (b"TimeEntryImport", b"IssueImport") or not 0 < len(data) <= MAX_FILE:
         raise InvalidProjectQuery
-    return data, pid.decode()
+    if pid and not pid.isdigit():
+        raise InvalidProjectQuery
+    return data, pid.decode(), values[b"type"] == b"IssueImport"
 
 
 def guess(data):

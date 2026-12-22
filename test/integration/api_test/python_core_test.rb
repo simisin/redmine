@@ -4136,6 +4136,55 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native issue import matches Rails for forward and backward parent references' do
+    compare_issue_import('import_subtasks.csv', {'tracker' => '1', 'subject' => '2', 'parent_issue_id' => '3'}, 4)
+  end
+
+  test 'native issue import matches Rails for status, assignment, dates, custom values and existing parents' do
+    mapping = {'priority' => '0', 'subject' => '1', 'description' => '2', 'start_date' => '3', 'due_date' => '4',
+               'parent_issue_id' => '5', 'is_private' => '6', 'done_ratio' => '7', 'cf_1' => '8', 'fixed_version' => '9',
+               'category' => '10', 'assigned_to' => '11', 'estimated_hours' => '12', 'tracker' => '13', 'status' => '14'}
+    compare_issue_import('import_issues.csv', mapping, 3)
+  end
+
+  def compare_issue_import(file, mapping, expected)
+    User.current = User.find(2)
+    token = Token.create!(:user => User.current, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    csv = Rails.root.join('test/fixtures/files', file).read
+    options = {'separator' => ';', 'wrapper' => '"', 'encoding' => 'UTF-8', 'date_format' => '%Y-%m-%d'}
+    fields = mapping.transform_keys {|key| "import_settings[mapping][#{key}]"}
+    paths = %w[/imports /imports/current/settings /imports/current/mapping /imports/current/run]
+    steps = [
+      ['POST', {'issues' => csv}], ['POST', options.transform_keys {|key| "import_settings[#{key}]"}],
+      ['POST', fields], ['POST', {}]
+    ]
+    sql = <<~SQL
+      SELECT t.position,t.message,i.project_id,i.tracker_id,i.status_id,i.subject,i.description,i.author_id,
+             i.assigned_to_id,i.priority_id,i.category_id,i.fixed_version_id,i.start_date,i.due_date,i.estimated_hours,
+             i.done_ratio,i.is_private,p.subject,v.value
+      FROM import_items t LEFT JOIN issues i ON i.id=t.obj_id LEFT JOIN issues p ON p.id=i.parent_id
+      LEFT JOIN custom_values v ON v.customized_id=i.id AND v.customized_type='Issue' AND v.custom_field_id=1
+      WHERE t.import_id=(SELECT max(id) FROM imports) ORDER BY t.position
+    SQL
+    results = native_responses(paths, :auth_headers => headers, :writes => steps, :stored_state => [sql])
+    assert_equal [302, 302, 302, 302], results.pluck('status')
+    Issue.transaction do
+      import = IssueImport.new(:user => User.current)
+      import.file = uploaded_test_file(file, 'text/csv')
+      import.settings = options.merge('mapping' => mapping.merge('project_id' => '1'))
+      import.save!
+      import.run
+      assert_equal expected, import.saved_objects.size
+      assert_equal Issue.connection.select_rows(sql), results.last.fetch('stored_state').first
+      import.destroy!
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native time import matches Rails CSV rows, errors, activity and overtime values' do
     User.current = User.find(2)
     token = Token.create!(:user => User.current, :action => 'api')
@@ -6903,7 +6952,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           wiki = writes and any("/wiki/" in path for path in sys.argv[7:])
           if wiki:
               python_core_wiki_mail.initialize(database)
-          if creation or updating:
+          if creation or updating or writes and '/imports' in sys.argv[7:]:
               python_core_issue_mail.initialize(database)
           if hooks:
               python_core_webhooks.initialize(database)
@@ -6958,7 +7007,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       request_headers.extend((k.lower().encode(), v.encode()) for k, v in params.items())
                   elif params is not None:
                       if path == "/imports":
-                          body = ('--testboundary\\r\\nContent-Disposition: form-data; name="type"\\r\\n\\r\\nTimeEntryImport\\r\\n'
+                          kind = "IssueImport" if isinstance(params, dict) else "TimeEntryImport"
+                          if isinstance(params, dict):
+                              params = params["issues"]
+                          body = (f'--testboundary\\r\\nContent-Disposition: form-data; name="type"\\r\\n\\r\\n{kind}\\r\\n'
                                   '--testboundary\\r\\nContent-Disposition: form-data; name="project_id"\\r\\n\\r\\n1\\r\\n'
                                   '--testboundary\\r\\nContent-Disposition: form-data; name="file"; filename="time.csv"\\r\\n\\r\\n'
                                   + params + '\\r\\n--testboundary--\\r\\n').encode()

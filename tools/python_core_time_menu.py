@@ -16,7 +16,6 @@ from python_core_issues import project_access
 from python_core_locale import language_settings
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
 from python_core_time_list import time_list
-from python_core_time_import import time_import
 from python_core_time_form import CUSTOM, SCALAR, activity_options, form_attributes, log_projects, time_fields
 from python_core_time_new import new_time
 from python_core_time_policy import rounded_minutes
@@ -32,16 +31,11 @@ from python_trackers_route import _id
 TIME_FORM = re.compile(
     r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100})|/issues/(?P<issue>[1-9][0-9]{0,18}))?"
     r"/time_entries(?P<suffix>\.html|\.csv|\.atom|/new|/report(?:\.csv|\.html)?)?"
-    r"|(?P<upload>/time_entries/imports/new|/imports)|/imports/(?P<token>[0-9a-f]{40})(?:/(?P<stage>settings|mapping|run))?"
     r"|/time_entries/(?:(?P<id>[1-9][0-9]{0,18})/edit|(?P<action>context_menu|bulk_edit|bulk_update|destroy))"
 )
 
 
 def time_methods(route):
-    if route["upload"] == "/imports":
-        return ("POST",)
-    if route["upload"] or route["token"]:
-        return ("GET", "HEAD", "POST") if route["stage"] else ("GET", "HEAD")
     if route["suffix"] == "/new":
         return ("GET", "HEAD", "POST")
     if not any(route[name] for name in ("id", "action", "suffix")):
@@ -141,10 +135,6 @@ def _save(db, access, rows, attrs, language, *, deleting=False):
 
 
 def time_form(path, route, method, credential, query, headers, body, *, host, language, writable, queries, query_writes):
-    if route["upload"] or route["token"]:
-        if not writable:
-            raise ProjectUnavailable
-        return time_import(path, route, method, credential, query, headers, body, host, language)
     action = route["action"]
     if not action and not route["id"]:
         if route["suffix"] == "/new" or method == "POST":

@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Owner-scoped time imports using Redmine's import records and five-row batches."""
+"""Owner-scoped CSV imports using Redmine's import records and five-row batches."""
 
 import base64
 import json
+import re
 import secrets
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from html import escape
 from urllib.parse import parse_qsl
@@ -11,12 +13,62 @@ from urllib.parse import parse_qsl
 from python_catalog import WriteOperation
 from python_core_auth import authenticated_snapshot
 from python_core_import_csv import InvalidCSV, configure, guess, parse, preview, settings_form, upload
+from python_core_import_mapping import BATCH, mapping_form, validate_mapping
+from python_core_issue_form import destination_choices
+from python_core_issue_import import IssueChoices, import_issues
+from python_core_issue_rows import IssueRows
 from python_core_issues import project_access
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, global_permission
 from python_core_time_form import log_projects
 from python_core_time_html import _hidden, _home, _select, page
-from python_core_time_mapping import BATCH, Choices, mapping_form, run_batch, validate_mapping
+from python_core_time_mapping import Choices, run_batch
 from python_core_writes import WriteResponse, check_form_request, identifier, unique_fields
+
+
+IMPORT_PATH = re.compile(
+    r"(?P<upload>/(?:issues|time_entries)/imports/new|/imports)"
+    r"|/imports/(?P<token>[0-9a-f]{40}(?:[0-9a-f]{8})?)(?:/(?P<stage>settings|mapping|run))?"
+)
+
+
+def import_methods(route):
+    if route["upload"] == "/imports":
+        return ("POST",)
+    return ("GET", "HEAD", "POST") if route["stage"] else ("GET", "HEAD")
+
+
+@dataclass(frozen=True)
+class Wizard:
+    issues: bool
+    modes: dict
+    trackers: dict
+
+    @property
+    def kind(self):
+        return "IssueImport" if self.issues else "TimeEntryImport"
+
+    @property
+    def marker(self):
+        return "python_issue_import" if self.issues else "python_time_import"
+
+    @property
+    def title(self):
+        return "Import issues" if self.issues else "Import time entries"
+
+    @property
+    def base(self):
+        return "/issues" if self.issues else "/time_entries"
+
+    def home(self, title):
+        parts = _home(title)
+        if self.issues:
+            parts[1] = '<a href="/issues">Issues</a>'
+        return parts
+
+    def choices(self, db, access, pid):
+        if self.issues:
+            return IssueChoices.load(db, access, pid, self.modes, self.trackers[pid])
+        return Choices.load(db, access, pid)
 
 
 def _pairs(raw):
@@ -31,13 +83,13 @@ def _redirect(token, stage=""):
     return WriteResponse(302, location=(f"/imports/{token}" + ("/" + stage if stage else "")).encode())
 
 
-def _new(projects, pid):
-    return page(_home("Import time entries") + [
+def _new(wizard, projects, pid):
+    return page(wizard.home(wizard.title) + [
         '<form action="/imports" method="post" enctype="multipart/form-data">',
-        _hidden("type", "TimeEntryImport"),
+        _hidden("type", wizard.kind),
         _select("project_id", "Project", projects, str(pid), blank="Select a project"),
         '<label>CSV file (up to 36 KiB)<input name="file" type="file" accept=".csv,text/csv" required></label>',
-        '<p>Uploading replaces your unfinished import. Previously saved time entries will remain.</p>',
+        '<p>Uploading replaces your unfinished import of this type. Saved records remain.</p>',
         '<button>Upload</button></form>'])
 
 
@@ -48,41 +100,47 @@ def _encode(settings):
     return text
 
 
-def _create(db, uid, pid, data, now):
-    token = secrets.token_hex(20)
-    settings = dict(python_time_import=1, data=base64.b64encode(data).decode(), processed=0,
+def _create(wizard, db, uid, pid, data, now):
+    token = secrets.token_hex(24 if wizard.issues else 20)
+    settings = dict({wizard.marker: 1}, data=base64.b64encode(data).decode(), processed=0,
                     stage="settings", revision=secrets.token_hex(16), mapping={"project_id": str(pid)}, **guess(data))
     # Rails creates 32-character filenames. Only retire uploads created by this wizard.
     db.execute("""
         UPDATE imports SET settings=?,finished=1,updated_at=?
-        WHERE user_id=? AND type='TimeEntryImport' AND finished=0 AND length(filename)=40
-          AND instr(settings, '{"python_time_import":1,')=1 AND filename NOT GLOB '*[^0-9a-f]*'
-    """, ('{"python_time_import":1,"cancelled":true}', now, uid))
+        WHERE user_id=? AND type=? AND finished=0 AND length(filename)=?
+          AND instr(settings, ?)=1 AND filename NOT GLOB '*[^0-9a-f]*'
+    """, (_encode({wizard.marker: 1, "cancelled": True}), now, uid, wizard.kind, len(token), _prefix(wizard)))
     db.execute("""
         INSERT INTO imports(user_id,type,filename,settings,created_at,updated_at,finished)
-        VALUES(?,'TimeEntryImport',?,?,?,?,0)
-    """, (uid, token, _encode(settings), now, now))
+        VALUES(?,?,?,?,?,?,0)
+    """, (uid, wizard.kind, token, _encode(settings), now, now))
     return _redirect(token, "settings")
 
 
-def _results(db, record, settings):
-    parts = _home("Import results")
+def _prefix(wizard):
+    return '{"' + wizard.marker + '":1,'
+
+
+def _results(wizard, db, record, settings):
+    parts = wizard.home("Import results")
     if settings.get("cancelled"):
-        parts.append("<p>Import cancelled. Previously saved time entries remain.</p>")
+        parts.append("<p>Import cancelled. Previously saved records remain.</p>")
     items = db.execute("SELECT position,obj_id,message FROM import_items WHERE import_id=? ORDER BY position LIMIT 2049",
                        (record["id"],)).fetchall()
     count = sum(row["obj_id"] is not None for row in items)
     parts.append(f"<p>{count} saved, {len(items) - count} failed.</p><ol>")
     for position, tid, message in items:
-        text = f"Time entry #{tid}" if tid else escape(message or "Invalid row")
+        text = escape(message or "Invalid row")
+        if tid:
+            text = f'<a href="/issues/{tid}">Issue #{tid}</a>' if wizard.issues else f"Time entry #{tid}"
         parts.append(f"<li>Row {position} · {text}</li>")
-    return page(parts + ['</ol><a href="/time_entries/imports/new">Import another file</a>'])
+    return page(parts + [f'</ol><a href="{wizard.base}/imports/new">Import another file</a>'])
 
 
-def _form(db, access, language, token, settings, projects, rows=None, error=None, selections=None):
+def _form(wizard, db, access, language, token, settings, projects, rows=None, error=None, selections=None):
     stage = settings["stage"]
     pid = identifier(settings["mapping"]["project_id"])
-    parts = _home({"settings": "CSV settings", "mapping": "Map columns", "run": "Import time entries"}[stage])
+    parts = wizard.home({"settings": "CSV settings", "mapping": "Map columns", "run": wizard.title}[stage])
     if error:
         parts.append(f'<p role="alert">{escape(error)}</p>')
     parts.append(f'<form method="post" action="/imports/{token}/{stage}">')
@@ -90,25 +148,33 @@ def _form(db, access, language, token, settings, projects, rows=None, error=None
     if stage == "settings":
         parts.append(_select("project_id", "Project", projects, str(pid), blank="Select a project"))
         parts.extend(settings_form(settings))
+        if wizard.issues:
+            checked = " checked" if settings.get("notifications") == "1" else ""
+            parts.append(f'<label><input name="import_settings[notifications]" type="checkbox" value="1"{checked}> '
+                         'Send new issue notifications</label>')
         submit = "Preview"
     else:
         size = len(rows) - 1
         parts.append(f'<h2>{escape(projects[pid])}</h2><p>{size} {"row" if size == 1 else "rows"}</p>')
         parts.append(preview(rows))
         if stage == "mapping":
-            choices = Choices.load(db, access, pid)
+            choices = wizard.choices(db, access, pid)
             parts.append('<div class="grid">')
             parts.extend(mapping_form(db, access, language, rows[0], choices, selections or settings["mapping"]))
             parts.append("</div>")
             submit = "Review"
         else:
             done = settings["processed"]
-            parts.append(f'<p>{done} of {len(rows) - 1} processed. Issues use their own project.</p>')
+            note = "Parents are created first." if wizard.issues else "Issues use their own project."
+            parts.append(f'<p>{done} of {len(rows) - 1} processed. {note}</p>')
             parts.append("<ul>")
             for key, value in settings["mapping"].items():
                 if key == "project_id":
                     continue
-                title = value.replace("value:", "#") if value.startswith("value:") else rows[0][int(value)]
+                if key in ("create_categories", "create_versions"):
+                    title = "Yes"
+                else:
+                    title = value.replace("value:", "#") if value.startswith("value:") else rows[0][int(value)]
                 parts.append(f"<li>{escape(key)} → {escape(title)}</li>")
             parts.append("</ul>")
             count = min(BATCH, len(rows) - 1 - done)
@@ -120,7 +186,7 @@ def _form(db, access, language, token, settings, projects, rows=None, error=None
     return page(parts, status=422 if error else 200)
 
 
-def _update(db, access, record, settings, params, projects, now, language):
+def _update(wizard, db, access, record, settings, params, projects, now, language):
     token = record["filename"]
     stage = settings["stage"]
     if params.pop("revision", None) != settings["revision"]:
@@ -142,32 +208,47 @@ def _update(db, access, record, settings, params, projects, now, language):
             if pid not in projects:
                 raise ProjectUnavailable
             settings["mapping"] = {"project_id": str(pid)}
+            if wizard.issues:
+                notify = params.pop("import_settings[notifications]", "0")
+                if notify not in ("0", "1"):
+                    raise InvalidProjectQuery
+                settings["notifications"] = notify
             settings.update(configure(params))
         try:
             rows = parse(settings)
         except InvalidCSV as exc:
-            return _form(db, access, language, token, settings, projects, error=str(exc))
+            return _form(wizard, db, access, language, token, settings, projects, error=str(exc))
         total = len(rows) - 1
         if stage == "settings":
             settings["stage"] = "mapping"
         elif stage == "mapping":
-            choices = Choices.load(db, access, pid)
+            choices = wizard.choices(db, access, pid)
             selections = {key: params.get(f"import_settings[mapping][{key}]", "") for key in choices.constants()}
             try:
-                settings["mapping"] = validate_mapping(params, choices, rows[0], pid)
+                mapping = validate_mapping(params, choices, rows[0], pid)
+                if wizard.issues:
+                    IssueRows(rows, mapping)
+                settings["mapping"] = mapping
+            except InvalidCSV as exc:
+                return _form(wizard, db, access, language, token, settings, projects, rows, str(exc), selections)
             except InvalidProjectQuery:
-                return _form(db, access, language, token, settings, projects, rows,
+                return _form(wizard, db, access, language, token, settings, projects, rows,
                              "Select a column or fixed value for each required field.", selections)
             settings["stage"] = "run"
         elif stage == "run" and not params:
-            count, unique, first, last = db.execute("""
-                SELECT count(*),count(DISTINCT position),min(position),max(position)
-                FROM import_items WHERE import_id=?
-            """, (record["id"],)).fetchone()
-            if (record["total_items"] != total or count != unique or count != settings["processed"]
-                    or count and (first != 1 or last != count)):
+            previous = db.execute("""
+                SELECT position,obj_id FROM import_items WHERE import_id=? ORDER BY id LIMIT 2049
+            """, (record["id"],)).fetchall()
+            data = IssueRows(rows, settings["mapping"]) if wizard.issues else None
+            order = data.order if data else list(range(1, total + 1))
+            if (record["total_items"] != total or len(previous) != settings["processed"]
+                    or [item["position"] for item in previous] != order[:len(previous)]):
                 return WriteResponse(409)
-            finished = run_batch(db, access, language, record, settings, rows, projects, now)
+            if wizard.issues:
+                choices = wizard.choices(db, access, pid)
+                finished = import_issues(db, access, record, settings, data, dict(previous), now, language, choices)
+            else:
+                finished = run_batch(db, access, language, record, settings, rows, projects, now)
         else:
             raise InvalidProjectQuery
     if finished:
@@ -180,31 +261,42 @@ def _update(db, access, record, settings, params, projects, now, language):
     return _redirect(token, settings.get("stage"))
 
 
-def time_import(path, route, method, credential, query, headers, body, host, language):
+def import_page(path, route, method, credential, query, headers, body, *, host, language, issues, time, **modes):
     submit = method == "POST"
     creating = route["upload"] == "/imports"
     stage = route["stage"]
     if query and (submit or not route["upload"]) or len(query) > 128:
         raise InvalidProjectQuery
-    operation = None
-    if submit:
-        operation = WriteOperation.RUN_TIME_IMPORT if stage == "run" else WriteOperation.STAGE_TIME_IMPORT
-        if creating:
-            check_form_request(headers, host, content_type=b"multipart/form-data")
-        else:
+    if creating:
+        check_form_request(headers, host, content_type=b"multipart/form-data")
+        data, target, issue_kind = upload(headers, body)
+    else:
+        issue_kind = route["upload"] == "/issues/imports/new" or len(route["token"] or "") == 48
+        if submit:
             check_form_request(headers, host)
+    if not (issues if issue_kind else time):
+        if creating:
+            raise InvalidProjectQuery
+        raise ProjectUnavailable
+    trackers = {}
+    operation = WriteOperation.STAGE_IMPORT if submit else None
+    if submit and stage == "run":
+        operation = WriteOperation.RUN_ISSUE_IMPORT if issue_kind else WriteOperation.RUN_TIME_IMPORT
     with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
-        if not all(global_permission(db, caller, permission) for permission in ("import_time_entries", "log_time")):
-            raise ProjectUnavailable
-        access = project_access(db, caller=caller)
-        projects = log_projects(db, access)
+        if issue_kind:
+            projects, trackers, access = destination_choices(db, caller)
+            projects = {pid: name for pid, name in projects.items() if access.permits(pid, "import_issues")}
+        else:
+            if not all(global_permission(db, caller, permission) for permission in ("import_time_entries", "log_time")):
+                raise ProjectUnavailable
+            access = project_access(db, caller=caller)
+            projects = log_projects(db, access)
+        wizard = Wizard(issue_kind, modes, trackers)
         if not projects:
             raise ProjectUnavailable
         now = datetime.now(UTC)
         if route["upload"]:
-            if creating:
-                data, target = upload(headers, body)
-            else:
+            if not creating:
                 params = _pairs(query)
                 target = params.pop("project_id", None)
                 if params:
@@ -213,27 +305,27 @@ def time_import(path, route, method, credential, query, headers, body, host, lan
             if pid not in projects:
                 raise ProjectUnavailable
             if creating:
-                return _create(db, access.uid, pid, data, now.replace(tzinfo=None).isoformat(" "))
-            return _new(projects, pid)
+                return _create(wizard, db, access.uid, pid, data, now.replace(tzinfo=None).isoformat(" "))
+            return _new(wizard, projects, pid)
         token = route["token"]
         records = db.execute("""
             SELECT id,filename,settings,total_items,finished FROM imports
-            WHERE user_id=? AND filename=? AND type='TimeEntryImport' LIMIT 2
-        """, (access.uid, token)).fetchall()
+            WHERE user_id=? AND filename=? AND type=? LIMIT 2
+        """, (access.uid, token, wizard.kind)).fetchall()
         if (len(records) != 1 or not records[0]["settings"]
-                or not records[0]["settings"].startswith('{"python_time_import":1,')):
+                or not records[0]["settings"].startswith(_prefix(wizard))):
             raise ProjectNotFound
         record = records[0]
         settings = json.loads(record["settings"])
-        if settings.get("python_time_import") != 1:
+        if settings.get(wizard.marker) != 1:
             raise ProjectNotFound
         if record["finished"]:
-            return _redirect(token) if stage else _results(db, record, settings)
+            return _redirect(token) if stage else _results(wizard, db, record, settings)
         if identifier(settings["mapping"]["project_id"]) not in projects:
             raise ProjectUnavailable
         if stage != settings["stage"]:
             return WriteResponse(409) if submit else _redirect(token, settings["stage"])
         if submit:
-            return _update(db, access, record, settings, _pairs(body), projects, now, language)
+            return _update(wizard, db, access, record, settings, _pairs(body), projects, now, language)
         rows = None if stage == "settings" else parse(settings)
-        return _form(db, access, language, token, settings, projects, rows)
+        return _form(wizard, db, access, language, token, settings, projects, rows)

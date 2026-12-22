@@ -683,7 +683,17 @@ Enable both time entry modes and grant `import_time_entries` and `log_time` to u
 
 Each confirmation processes up to five rows. Failed rows retain their position and message. Successful entries, field values, webhooks and progress commit together per batch. Reopen the import URL to resume. A stale submission returns 409 while unfinished. Finishing, cancelling or replacing the import clears the staged CSV from the current record. Existing successful entries remain. Treat database backups and journals as sensitive since an unfinished import stores the file in the owner's `imports.settings` record. Finish or cancel the wizard before returning the database to Rails.
 
-Limits are 36 KiB per file, 2,048 data rows, 128 columns and 4,096 UTF-8 bytes per cell. One unfinished Python time import is available per user. Rails upload files, plugin fields and other import types still require Rails.
+Limits are 36 KiB per file, 2,048 data rows, 128 columns and 4,096 UTF-8 bytes per cell. Each user can have one unfinished import of each type. Rails upload files, plugin fields and other import types still require Rails.
+
+### Issue CSV imports
+
+Enable both issue read and creation modes for the same credential. Grant `import_issues` and `add_issues` for the destination. Choose **Import CSV** on the project issue list or open `/issues/imports/new`. The same file limits, preview, five-row batches, resume and data retention rules apply as for time entries. New issue email is opt-in. Parent rollups and relation updates follow their usual notification rules.
+
+Map the subject and choose a fixed tracker or a column of tracker names. Match dates to the selected format. Other columns can supply status, priority, description, assignee, privacy, estimated hours, progress, category, version and editable custom values. Separate multiple choices with commas. Use `1`, `0`, `yes`, `no` or the corresponding localized yes or no for privacy. Unrecognized privacy values fail the row. Creating missing categories or versions requires the corresponding write mode and management permission. A failed row rolls back its new categories and versions. The normal workflow, visibility and Kanban limits apply.
+
+With subtask permission, use `#123` for an existing parent or a one-based data row number for a parent in the file. Mapping a unique ID replaces row numbers with those IDs. Supply a distinct nonempty ID without a leading `#` for every row. Parents are saved first, so database IDs and callback order can differ from Rails. The results retain the original row numbers. Cycles and duplicate keys prevent confirmation. A missing or failed parent fails its child.
+
+Enable relation writes and grant `manage_issue_relations` to map relation columns. Separate references with commas and optionally append a delay such as `3 -2d` for precedes or follows. The limit is 2,048 declarations. Links are checked when both endpoints are available. Invalid or invisible links are skipped. Cancelling between batches leaves successful rows in place without links to unprocessed rows. Verify the resulting issue tree and links before resuming normal work.
 
 ### Time entry forms and reports
 
@@ -984,7 +994,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, extend standalone imports to issues. Compare project and tracker mapping, new and existing parent links, custom fields, assignment, row errors and saved issues against Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, compare user CSV imports with Rails. Check administrator authorization, account activation, unique logins, required fields and credential delivery before enabling writes. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

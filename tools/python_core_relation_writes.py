@@ -198,6 +198,18 @@ def _delete(db, access, caller, rid):
     return WriteResponse(204)
 
 
+def insert_relation(db, history, left, right, stored, delay, schedule=None):
+    if stored == "precedes":
+        if schedule is None:
+            schedule = Schedule(db, history.stamp, history.record_dates, updated=history.updated)
+        schedule.follow(left["due_date"] or left["start_date"], right["id"], delay)
+    rid = db.execute("""
+        INSERT INTO issue_relations(issue_from_id,issue_to_id,relation_type,delay) VALUES(?,?,?,?)
+    """, (left["id"], right["id"], stored, delay)).lastrowid
+    history.record(left, right, stored)
+    return rid, schedule
+
+
 def change_relation(path: Path, route: re.Match, method: str, credential: tuple[bytes, bytes],
                     query: bytes, headers: list, body: bytes, language: bytes, *, host: bytes) -> WriteResponse:
     if query or method == "DELETE" and body:
@@ -231,14 +243,7 @@ def change_relation(path: Path, route: re.Match, method: str, credential: tuple[
                 continue
             if history is None:
                 history = _RelationHistory(db, caller, identifier)
-            if stored == "precedes":
-                if schedule is None:
-                    schedule = Schedule(db, history.stamp, history.record_dates, updated=history.updated)
-                schedule.follow(left["due_date"] or left["start_date"], right["id"], delay)
-            rid = db.execute("""
-                INSERT INTO issue_relations(issue_from_id,issue_to_id,relation_type,delay) VALUES(?,?,?,?)
-            """, (left["id"], right["id"], stored, delay)).lastrowid
-            history.record(left, right, stored)
+            rid, schedule = insert_relation(db, history, left, right, stored, delay, schedule)
         if errors:
             return validation_errors(db, caller.user["id"], language, errors, route["format"])
         row = db.execute("SELECT * FROM issue_relations WHERE id=?", (rid,)).fetchone()
