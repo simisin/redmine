@@ -212,9 +212,12 @@ def _time_payload(db, project, tid, hook, event, deleted_at=None):
     return json_bytes({"type": event, "timestamp": stamp, "data": {"time_entry": data}})
 
 
-def enqueue_time_entry(db, project, tid, event="time_entry.created", now=None):
+def enqueue_time_entry(db, project, tid, event="time_entry.created", now=None, *, limit=None):
     stamp = now.astimezone().isoformat(timespec="seconds") if now else None
-    _enqueue(db, project, event, lambda hook: _time_payload(db, project, tid, hook, event, stamp))
+    batch = _deliveries(db, project, event, lambda hook: _time_payload(db, project, tid, hook, event, stamp))
+    if limit is not None:
+        limit.account(batch)
+    save_deliveries(db, batch)
 
 
 def _deleted_time_visible(db, project, hook, item):

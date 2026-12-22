@@ -1,0 +1,221 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""HTML for authenticated time lists, actions, editing and deletion reviews."""
+
+import secrets
+from html import escape
+from urllib.parse import urlencode
+
+from python_core_issue_bulk_form import STYLE, page
+from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE, choice_buttons
+from python_core_wiki_editor import FORM_POLICY
+from python_core_wiki_export import WikiDocument
+from python_core_wiki_render import MAX_OUTPUT, _start
+
+TIME_STYLE = STYLE + MENU_STYLE + """
+main{max-width:72rem}h1{margin-block:.5rem}form.batch{display:block}
+.filters,footer,nav{display:flex;flex-wrap:wrap;align-items:end;gap:.8rem;margin:1rem 0}
+.filters input{max-width:11rem}nav{justify-content:space-between}
+.time-table{overflow:auto}th,td{text-align:left;border:0;border-bottom:1px solid #dce4ed;padding:.7rem}
+td:last-child{overflow-wrap:anywhere;min-width:9rem}th:first-child,td:first-child{white-space:nowrap}
+tr:hover,thead{background:#f1f6fb}.hours{font-variant-numeric:tabular-nums}
+[role=alert]{overflow-wrap:anywhere}button.danger{color:white;background:#a32a23}
+:focus-visible{outline:3px solid #216ba6;outline-offset:2px}
+@media(max-width:42rem){
+thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+tr,tbody,table{display:block}tr{border:1px solid #dce4ed;margin:.65rem 0;border-radius:.5rem}
+td{display:grid;grid-template-columns:6rem minmax(0,1fr);overflow-wrap:anywhere;border:none;padding:.32rem .6rem}
+td::before{content:attr(data-label);font-weight:600;color:#42566e}td:first-child{display:block;background:#edf3fa}
+}
+"""
+
+
+def _hidden(key, value):
+    return f'<input type="hidden" name="{escape(key)}" value="{escape(str(value))}">'
+
+
+def _home(title):
+    return [_start(title, TIME_STYLE), '<a href="/time_entries">Spent time</a>', f"<h1>{escape(title)}</h1>"]
+
+
+def listing(db, access, pid, items, params, metadata):
+    base = f"/projects/{pid}/time_entries" if pid else "/time_entries"
+    parts = [_start("Spent time", TIME_STYLE)]
+    if pid:
+        parts.append('<a href="/time_entries">All projects</a>')
+        project = db.execute("SELECT name FROM projects WHERE id=?", (pid,)).fetchone()[0]
+        parts.append(f'<h1>{escape(project)} · Spent time</h1>')
+    else:
+        parts.append("<h1>Spent time</h1>")
+    params = {k: v for k, v in params.items() if k not in ("project_id", "page", "offset")}
+    if "query_id" not in params:
+        parts.append(f'<form class="filters" action="{base}" method="get">')
+        filters = {"issue_id": "Issue ID", "from": "From", "to": "To"}
+        for name, label in filters.items():
+            kind = "text" if name == "issue_id" else "date"
+            parts.append(f'<label>{label}<input type="{kind}" name="{name}" '
+                         f'value="{escape(params.get(name, ""))}"></label>')
+        parts.extend(_hidden(k, v) for k, v in params.items() if k not in filters)
+        parts.append('<button type="submit">Apply</button>')
+        parts.append(f'<a href="{base}">Reset</a></form>')
+    count, offset, limit = (metadata[k] for k in ("total_count", "offset", "limit"))
+    parts.append(f'<nav aria-label="Time entry pages"><span>{count} entries</span>')
+    for delta, rel, label in ((-limit, "prev", "Previous"), (limit, "next", "Next")):
+        if (delta < 0 and offset) or (delta > 0 and offset + limit < count):
+            query = urlencode(dict(params, offset=max(0, offset + delta)))
+            parts.append(f'<a rel="{rel}" href="{base}?{escape(query)}">{label}</a>')
+    parts.append("</nav>")
+    if not items:
+        return page(parts + ["<p>No time entries on this page.</p>"])
+    labels = ("Date", "Project", "Issue", "User", "Activity", "Hours", "Comment")
+    parts.append('<form class="batch" method="get" action="/time_entries/context_menu">'
+                 '<div class="time-table" tabindex="0" role="region" aria-label="Time entries">'
+                 '<table data-time-entries><thead><tr><th scope="col">Entry</th>')
+    parts.extend(f'<th scope="col">{label}</th>' for label in labels)
+    parts.append("</tr></thead><tbody>")
+    for tid, item in items.items():
+        parts.append(f'<tr class="time-entry" id="time-entry-{tid}"><td>'
+                     f'<input type="checkbox" data-actions="menu" name="ids[]" value="{tid}" aria-label="Select entry #{tid}">'
+                     f'<a class="open-menu" href="/time_entries/context_menu?ids%5B%5D={tid}" '
+                     f'aria-label="Actions for entry #{tid}">#{tid} ⋯</a></td>')
+        issue = f'#{item["issue"]["id"]}' if "issue" in item else "—"
+        values = (item["spent_on"], item["project"]["name"], issue, item["user"]["name"],
+                  item.get("activity", {}).get("name", "—"), item["hours"], item["comments"] or "")
+        for label, value in zip(labels, values):
+            parts.append(f'<td data-label="{label}">{escape(str(value))}</td>')
+        parts.append("</tr>")
+    nonce = secrets.token_urlsafe(24)
+    parts.append('</tbody></table></div><footer>'
+                 '<button type="submit" data-action="menu">Actions</button><output aria-live="polite"></output>'
+                 f'</footer></form><script nonce="{nonce}">{MENU_SCRIPT.read_text(encoding="utf-8")}</script>'
+                 '</main></body></html>')
+    content = "".join(parts).encode()
+    if len(content) > MAX_OUTPUT:
+        raise ValueError("Excessive time list output")
+    policy = FORM_POLICY + f"; connect-src 'self'; script-src 'nonce-{nonce}'".encode()
+    return WikiDocument(content, "html", None, policy)
+
+
+def selection_inputs(ids, revision):
+    return "".join(_hidden("ids[]", tid) for tid in ids) + _hidden("revision", revision)
+
+
+def menu(ids, revision, editable, activities, fields, current):
+    single = len(ids) == 1
+    title = f"Time entry #{ids[0]}" if single else f"{len(ids)} time entries"
+    parts = [_start(title, TIME_STYLE), '<a href="/time_entries">Spent time</a>',
+             f'<section id="time-actions"><h2>{title}</h2>']
+    if not editable:
+        return page(parts + ["<p>This selection is read-only.</p></section>"])
+    query = escape(urlencode({"ids[]": ids}, doseq=True))
+    link = f"/time_entries/{ids[0]}/edit" if single else f"/time_entries/bulk_edit?{query}"
+    parts.append(f'<nav><a href="{link}">{"Edit" if single else "Bulk edit"}</a>'
+                 f'<a class="delete" href="/time_entries/destroy?{query}">Delete…</a></nav>')
+    parts.append('<form method="post" action="/time_entries/bulk_update">' + selection_inputs(ids, revision))
+    if activities:
+        parts.append(choice_buttons("time_entry[activity_id]", "Activity", activities,
+                                    str(current["activity_id"]) if single else None))
+    for fid, (field, choices, values) in fields.items():
+        if field["multiple"] or not choices:
+            continue
+        options = dict(choices)
+        if not field["is_required"]:
+            options["__none__"] = "None"
+        selected = values[0] if values else "__none__"
+        parts.append(choice_buttons(f"time_entry[custom_field_values][{fid}]", field["name"], options,
+                                    selected if single else None))
+    return page(parts + ["</form></section>"])
+
+
+def _select(name, title, options, selected=None, *, multiple=False, clear=False):
+    parts = [f'<label>{escape(title)}<select name="{name}"{" multiple" if multiple else ""}>']
+    if not multiple:
+        parts.append('<option value="">No change</option>')
+    if clear:
+        parts.append('<option value="__none__">Clear</option>')
+    for key, label in options.items():
+        mark = " selected" if str(key) == selected else ""
+        parts.append(f'<option value="{escape(str(key))}"{mark}>{escape(label)}</option>')
+    return "".join(parts) + "</select></label>"
+
+
+def _summary(rows):
+    parts = ["<ul>"]
+    for row in rows:
+        issue = f' · Issue #{row["issue_id"]}' if row["issue_id"] else ""
+        parts.append(f'<li>#{row["id"]} · {escape(row["spent_on"])} · {escape(row["project_name"])}'
+                     f' · {escape(row["person"])}{issue} · {row["hours"]} h · {escape(row["comments"] or "")}</li>')
+    return "".join(parts) + "</ul>"
+
+
+def review(rows, ids, revision):
+    parts = _home("Delete time entries")
+    parts.extend([_summary(rows), '<p>This permanently deletes the selected entries and their custom values.</p>',
+                  '<form method="post" action="/time_entries/destroy">', selection_inputs(ids, revision),
+                  '<div class="actions"><button type="submit" name="confirm" value="1" class="danger">'
+                  'Permanently delete</button><a href="/time_entries">Cancel</a></div></form>'])
+    return page(parts)
+
+
+def editor(rows, ids, revision, projects, target, activities, fields, assign):
+    single = len(rows) == 1
+    parts = _home(f"Edit time entry #{ids[0]}" if single else "Bulk edit time entries")
+    hidden = selection_inputs(ids, revision)
+    parts.append(_summary(rows))
+    if projects:
+        parts.extend(['<form method="post" action="/time_entries/bulk_edit">', hidden,
+                      _select("time_entry[project_id]", "Project", projects, target),
+                      '<button type="submit">Review destination</button></form>'])
+    parts.extend(['<form id="time-form" method="post" action="/time_entries/bulk_update">', hidden])
+    if target:
+        parts.extend([_hidden("time_entry[project_id]", target), f'<strong>Project · {escape(projects[int(target)])}</strong>'])
+    if not single:
+        parts.append("<small>Leave a field blank to keep its value on each entry.</small>")
+    parts.append('<div class="grid">')
+    current = rows[0] if single else {}
+    for key, label, kind in (("issue_id", "Issue ID", "text"), ("spent_on", "Date", "date"),
+                             ("hours", "Hours", "text"), ("comments", "Comment", "text"),
+                             ("user_id", "User ID", "text")):
+        if key == "user_id" and not assign:
+            continue
+        value = current.get(key)
+        text = escape(str(value)) if value is not None else ""
+        if key == "comments":
+            parts.append(f'<div><label>{label}<textarea name="time_entry[comments]" rows="3">\n{text}</textarea></label>')
+        else:
+            parts.append(f'<div><label>{label}<input type="{kind}" name="time_entry[{key}]" value="{text}"></label>')
+        if key in ("issue_id", "comments") and not single:
+            parts.append(f'<label><input type="checkbox" name="clear[]" value="{key}"> Clear {label}</label>')
+        parts.append("</div>")
+    if activities:
+        parts.append(_select("time_entry[activity_id]", "Activity", activities, str(current.get("activity_id"))))
+    for fid, (field, choices, values) in fields.items():
+        name = f"time_entry[custom_field_values][{fid}]"
+        label = field["name"]
+        if choices is not None:
+            multiple = bool(field["multiple"])
+            selected = values[0] if values and single and not multiple else None
+            parts.append(_select(name + ("[]" if multiple else ""), label, choices, selected,
+                                 clear=not field["is_required"], multiple=multiple))
+        else:
+            value = escape(values[0]) if values and single else ""
+            kind = "date" if field["field_format"] == "date" else "text"
+            if field["field_format"] == "text":
+                parts.append(f'<div><label>{escape(label)}<textarea name="{name}" rows="3">\n{value}</textarea></label>')
+            else:
+                parts.append(f'<div><label>{escape(label)}<input type="{kind}" name="{name}" value="{value}"></label>')
+            if not single and not field["is_required"]:
+                parts.append(f'<label><input type="checkbox" name="clear[]" value="{fid}"> Clear {escape(label)}</label>')
+            parts.append("</div>")
+    parts.append('</div><div class="actions"><button type="submit">Save changes</button>'
+                 '<a href="/time_entries">Cancel</a></div></form>')
+    return page(parts)
+
+
+def failures(total, errors):
+    query = escape(urlencode({"ids[]": list(errors)}, doseq=True))
+    parts = _home("Time entry results")
+    parts.append(f'<p role="alert">Saved {total - len(errors)} of {total} entries.</p><ul>')
+    for tid, messages in errors.items():
+        parts.append(f'<li>#{tid} · {escape(" ".join(messages))}</li>')
+    parts.append(f'</ul><a href="/time_entries/bulk_edit?{query}">Review failed entries</a>')
+    return page(parts, 422)

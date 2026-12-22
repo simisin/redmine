@@ -9523,6 +9523,172 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((21, 23), self.db.execute("SELECT author_id,user_id FROM time_entries WHERE id=8").fetchone())
                 self.assertEqual(403, (await client.delete("/time_entries/8.xml", headers=key)).status_code)
 
+    def _time_menu_client(self, **modes):
+        return self._account_client(time_entry_mode="oauth+api-key", time_entry_write_mode="oauth+api-key", **modes)
+
+    @staticmethod
+    def _time_revision(page):
+        return page.text.split('name="revision" value="')[1].split('"')[0]
+
+    async def test_time_menu_list_permissions_and_selection(self):
+        oauth, key = self._time_write_credentials()
+        path = "/time_entries/context_menu"
+        url = "/projects/cookbook/time_entries?issue_id=1"
+        async with self._account_client(time_entry_write_mode="oauth") as client:
+            self.assertEqual(404, (await client.get(url, headers=oauth)).status_code)
+        async with self._account_client(time_entry_mode="oauth+api-key", time_entry_write_mode="oauth") as client:
+            self.assertEqual(401, (await client.get(path)).status_code)
+            self.assertEqual(405, (await client.get("/time_entries/bulk_update", headers=key)).status_code)
+            self.assertEqual(404, (await client.get(path, headers=key)).status_code)
+            listing = await client.get(url, headers=key)
+            self.assertEqual(200, listing.status_code)
+            self.assertEqual("private, no-store", listing.headers["cache-control"])
+            self.assertIn("Test &amp; verify", listing.text)
+            self.assertNotIn("Follow up", listing.text)
+            self.assertIn('id="time-entry-1"', listing.text)
+            self.assertIn('value="1"', listing.text)
+            self.assertEqual(b"", (await client.head(url, headers=key)).content)
+            self.assertEqual(400, (await client.get(url + "&issue_id=2", headers=key)).status_code)
+            for invalid in ("ids[]=0", "ids[]=1&ids[]=1", "ids[]=1&duplicate=1",
+                            "&".join(f"ids[]={i}" for i in range(1, 102))):
+                self.assertEqual(400, (await client.get(path + "?" + invalid, headers=key)).status_code)
+            page = await client.get(path + "?ids[]=1", headers=key)
+            self.assertIn("read-only", page.text)
+            self.assertNotIn("/time_entries/destroy", page.text)
+            self.assertEqual(403, (await client.get("/time_entries/1/edit", headers=key)).status_code)
+            page = await client.get(path + "?ids[]=1", headers=oauth)
+            self.assertIn('href="/time_entries/1/edit"', page.text)
+            self.assertIn('/time_entries/destroy?', page.text)
+            self.assertIn('name="time_entry[activity_id]" value="2" aria-current="true" disabled', page.text)
+            self.assertEqual(403, (await client.post(path, headers=oauth, data={"ids[]": "1"})).status_code)
+            self.db.executescript("UPDATE roles SET time_entries_visibility='own' WHERE id IN (8,9);")
+            denied = await client.get(path + "?ids[]=1&ids[]=2", headers=oauth)
+            self.assertEqual(404, denied.status_code)
+            self.assertNotIn("Test", denied.text)
+            self.assertEqual(404, (await client.get(path + "?ids[]=1&ids[]=99999", headers=oauth)).status_code)
+
+    async def test_time_menu_bulk_custom_fields_and_stale_revision(self):
+        _, key = self._time_write_credentials()
+        auth = {**key, "Origin": "https://redmine.example"}
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :edit_time_entries\n',time_entries_visibility='all' WHERE id=9;
+            UPDATE custom_fields SET field_format='list',name='Type <label>',visible=1,
+                possible_values='---\n- Coding\n- Testing\n' WHERE id=30;
+            INSERT INTO custom_fields(id,position,type,name,field_format,visible,multiple)
+                VALUES(31,2,'TimeEntryCustomField','Secret','bool',0,0),
+                      (32,3,'TimeEntryCustomField','Multi','list',1,1);
+            UPDATE custom_fields SET possible_values='---\n- Alpha\n- Beta\n' WHERE id=32;
+            INSERT INTO enumerations VALUES(15,3,'TimeEntryActivity',NULL,'Support',0,1,NULL);
+        """)
+        path = "/time_entries/context_menu"
+        save = "/time_entries/bulk_update"
+        async with self._time_menu_client() as client:
+            page = await client.post(path, headers=auth, data={"ids[]": ["2", "1"], "back_url": "//outside.example"})
+            self.assertEqual(200, page.status_code)
+            self.assertIn(">Bulk edit</a>", page.text)
+            self.assertIn("Type &lt;label&gt;", page.text)
+            self.assertIn('value="__none__"', page.text)
+            for hidden in ("outside.example", "Multi", "Secret"):
+                self.assertNotIn(hidden, page.text)
+            data = {"ids[]": ["1", "2"], "revision": self._time_revision(page)}
+            wrong = {**auth, "Origin": "https://other.example"}
+            self.assertEqual(403, (await client.post(save, headers=wrong, data=data)).status_code)
+            hidden = {**data, "time_entry[custom_field_values][31]": "1"}
+            self.assertEqual(403, (await client.post(save, headers=auth, data=hidden)).status_code)
+            data.update({"time_entry[activity_id]": "15", "time_entry[custom_field_values][30]": "Testing",
+                         "time_entry[custom_field_values][32][]": ["Alpha", "Beta"]})
+            for status in (302, 409):
+                self.assertEqual(status, (await client.post(save, headers=auth, data=data)).status_code)
+            self.assertEqual([(15,), (15,)], self.db.execute("SELECT activity_id FROM time_entries WHERE id IN (1,2)").fetchall())
+            self.assertEqual([(30, "Testing"), (31, None), (32, "Alpha"), (32, "Beta")] * 2, self.db.execute(
+                "SELECT custom_field_id,value FROM custom_values WHERE customized_type='TimeEntry' "
+                "ORDER BY customized_id,custom_field_id,id").fetchall())
+            page = await client.get("/time_entries/bulk_edit?ids[]=1&ids[]=2", headers=auth)
+            data["revision"] = self._time_revision(page)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_time_entries\n' WHERE id=9;")
+            self.assertEqual(403, (await client.post(save, headers=auth, data=data)).status_code)
+
+    async def test_time_menu_move_and_calendar_buckets(self):
+        oauth, _ = self._time_write_credentials()
+        auth = {**oauth, "Origin": "https://redmine.example"}
+        self.db.executescript("UPDATE member_roles SET role_id=9 WHERE member_id=5;")
+        async with self._time_menu_client() as client:
+            page = await client.get("/time_entries/1/edit", headers=auth)
+            self.assertIn('name="time_entry[hours]" value="1.125"', page.text)
+            data = {"ids[]": "1", "revision": self._time_revision(page), "time_entry[project_id]": "2"}
+            preview = await client.post("/time_entries/bulk_edit", headers=auth, data=data)
+            self.assertEqual(200, preview.status_code)
+            self.assertIn('name="time_entry[project_id]" value="2"', preview.text)
+            data.update({"time_entry[activity_id]": "1", "time_entry[issue_id]": "3",
+                         "time_entry[spent_on]": "2021-01-01", "time_entry[hours]": "2:15"})
+            self.assertEqual(302, (await client.post("/time_entries/bulk_update", headers=auth, data=data)).status_code)
+            self.assertEqual((2, 3, 1, 2.25, 2021, 1, 53), self.db.execute(
+                "SELECT project_id,issue_id,activity_id,hours,tyear,tmonth,tweek FROM time_entries WHERE id=1").fetchone())
+
+    async def test_time_menu_project_intersection_and_implicit_move(self):
+        oauth, key = self._time_write_credentials()
+        auth = {**oauth, "Origin": "https://redmine.example"}
+        self.db.executescript("""
+            UPDATE member_roles SET role_id=9 WHERE member_id=5;
+            UPDATE time_entries SET comments='Line one' || char(10) || '</textarea>' WHERE id=1;
+            INSERT INTO enumerations VALUES(15,3,'TimeEntryActivity',NULL,'Support',0,1,NULL);
+        """)
+        async with self._time_menu_client() as client:
+            mixed = await client.get("/time_entries/context_menu?ids[]=1&ids[]=5", headers=auth)
+            self.assertEqual(200, mixed.status_code)
+            self.assertIn('value="15">Support', mixed.text)
+            for value in ("1", "2"):
+                self.assertNotIn(f'name="time_entry[activity_id]" value="{value}"', mixed.text)
+            form = await client.get("/time_entries/1/edit", headers=key)
+            self.assertIn("Line one\n&lt;/textarea&gt;", form.text)
+            data = {"ids[]": "1", "revision": self._time_revision(form), "time_entry[issue_id]": "3",
+                    "time_entry[activity_id]": "1"}
+            changed = await client.post("/time_entries/bulk_update", headers=auth, data=data)
+            self.assertEqual(302, changed.status_code)
+            self.assertEqual((2, 3, 1), self.db.execute(
+                "SELECT project_id,issue_id,activity_id FROM time_entries WHERE id=1").fetchone())
+
+    async def test_time_menu_partial_update_and_atomic_delete(self):
+        _, key = self._time_webhook_credentials()
+        auth = {**key, "Origin": "https://redmine.example"}
+        self.db.executescript("""
+            UPDATE time_entries SET user_id=21,activity_id=2,issue_id=1,spent_on='2025-01-10' WHERE id IN (1,2);
+        """)
+        async with self._time_menu_client() as client:
+            path = "/time_entries/destroy"
+            page = await client.get("/time_entries/context_menu?ids[]=1&ids[]=2", headers=key)
+            data = {"ids[]": ["1", "2"], "revision": self._time_revision(page), "time_entry[hours]": "1.5"}
+            result = await client.post("/time_entries/bulk_update", headers=auth, data=data)
+            self.assertEqual(422, result.status_code)
+            self.assertIn("Saved 1 of 2", result.text)
+            self.assertEqual([(1.5,), (0.25,)], self.db.execute("SELECT hours FROM time_entries WHERE id IN (1,2) ORDER BY id").fetchall())
+            self.assertEqual(1, self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone()[0])
+            data.pop("time_entry[hours]")
+            data["confirm"] = "1"
+            self.assertEqual(409, (await client.post(path, headers=auth, data=data)).status_code)
+            review = await client.get(path + "?ids[]=1&ids[]=2", headers=auth)
+            self.assertIn("Permanently delete", review.text)
+            data["revision"] = self._time_revision(review)
+            self.db.executescript("UPDATE custom_values SET value='Changed' WHERE customized_type='TimeEntry';")
+            self.assertEqual(409, (await client.post(path, headers=auth, data=data)).status_code)
+            data["revision"] = self._time_revision(await client.get(path + "?ids[]=1&ids[]=2", headers=auth))
+            self.db.executescript("""
+                CREATE TRIGGER stop_second BEFORE DELETE ON time_entries WHEN old.id=2
+                BEGIN SELECT raise(ABORT, 'blocked'); END;
+            """)
+            self.assertEqual(503, (await client.post(path, headers=auth, data=data)).status_code)
+            self.assertEqual(2, self.db.execute("SELECT count(*) FROM time_entries WHERE id IN (1,2)").fetchone()[0])
+            self.assertEqual(1, self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone()[0])
+            self.db.executescript("DROP TRIGGER stop_second;")
+            with patch("python_core_webhooks.DeliveryLimit.account", side_effect=[None, ValueError("Limit")]):
+                self.assertEqual(503, (await client.post(path, headers=auth, data=data)).status_code)
+            self.assertEqual(2, self.db.execute("SELECT count(*) FROM time_entries WHERE id IN (1,2)").fetchone()[0])
+            self.assertEqual(1, self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone()[0])
+            self.assertEqual(302, (await client.post(path, headers=auth, data=data)).status_code)
+            self.assertEqual(0, self.db.execute("SELECT count(*) FROM time_entries WHERE id IN (1,2)").fetchone()[0])
+            self.assertEqual(0, self.db.execute("SELECT count(*) FROM custom_values WHERE customized_type='TimeEntry'").fetchone()[0])
+            self.assertEqual(3, self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone()[0])
+
     def _time_webhook_credentials(self):
         oauth, key, _ = self._issue_log_credentials()
         self.db.executescript("""

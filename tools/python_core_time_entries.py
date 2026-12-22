@@ -225,9 +225,17 @@ def time_items(db, rows, access: Access, settings: dict, language: bytes) -> dic
 
 
 def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bool, language: bytes,
-                      credential: tuple[bytes, bytes] | None = None) -> bytes:
+                      credential: tuple[bytes, bytes] | None = None, *, render_list=None):
     detail = route["id"]
-    params = query_parameters(query, set() if detail else PARAMS)
+    params = query_parameters(query, set() if detail else PARAMS, max_fields=20 if render_list else 8)
+    if render_list:
+        if not credential:
+            raise LoginRequired
+        if "nometa" in params:
+            raise InvalidProjectQuery
+        for field in ("issue_id", "from", "to"):
+            if params.get(field) == "":
+                del params[field]
     if (route["key"] and "project_id" in params) or params.get("project_id") == "":
         raise InvalidProjectQuery
     offset, limit = pagination(params)
@@ -264,6 +272,8 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
         if detail and not rows:
             raise ProjectUnavailable if caller else LoginRequired
         items = time_items(db, rows, access, settings, language)
+        if render_list:
+            return render_list(db, access, project_id, items, params, metadata)
         if detail:
             return document("time_entry", items[int(detail)], route["format"])
         return document("time_entries", list(items.values()), route["format"], **metadata)

@@ -56,7 +56,7 @@ def _member_grant(access, pid, permission):
     )
 
 
-def _editable(db, access, entry):
+def editable_time(db, access, entry):
     pid = entry["project_id"]
     own = entry["user_id"] == access.uid
     if not _active(db, pid) or pid not in access.show_hours or not own and pid not in access.time_projects:
@@ -84,6 +84,16 @@ def _issue(db, access, iid):
     """, (*args, iid)).fetchone()
 
 
+def _can_follow(db, access, issue):
+    return issue and issue["allowed"] and _loggable(db, access, issue["project_id"])
+
+
+def issue_destination(db, access, iid):
+    """A changed issue can move time only to a visible project where logging is allowed."""
+    issue = _issue(db, access, iid)
+    return issue["project_id"] if _can_follow(db, access, issue) else None
+
+
 def _initial(db, route, access):
     """Resolve the route first. Rails selects a default activity before assigning body fields."""
     params = route.groupdict()
@@ -91,7 +101,7 @@ def _initial(db, route, access):
         row = db.execute("SELECT * FROM time_entries WHERE id=?", (_id(params["id"]),)).fetchone()
         if row is None:
             return WriteResponse(404)
-        if not _editable(db, access, row):
+        if not editable_time(db, access, row):
             return WriteResponse(403)
         return dict(row)
     pid = iid = None
@@ -120,7 +130,7 @@ def _initial(db, route, access):
                 activity_id=default_activity(db, pid, access.uid), comments=None, hours=None)
 
 
-def _attributes(db, access, initial, attrs, settings, now, errors, *, bound_issue=None):
+def time_attributes(db, access, initial, attrs, settings, now, errors, *, bound_issue=None):
     creating = "id" not in initial
     old = {} if creating else initial
     values = initial.copy()
@@ -129,8 +139,8 @@ def _attributes(db, access, initial, attrs, settings, now, errors, *, bound_issu
             values[key] = _id(attrs[key])
     issue = bound_issue or _issue(db, access, values["issue_id"])
     changed_issue = values["issue_id"] != old.get("issue_id")
-    if (bound_issue is None and issue and changed_issue and _id(attrs.get("project_id")) is None
-            and issue["allowed"] and _loggable(db, access, issue["project_id"])):
+    if (bound_issue is None and changed_issue and _id(attrs.get("project_id")) is None
+            and _can_follow(db, access, issue)):
         values["project_id"] = issue["project_id"]
     pid, uid = values["project_id"], values["user_id"]
     exists = bound_issue is not None or bool(pid and db.execute("SELECT 1 FROM projects WHERE id=?", (pid,)).fetchone())
@@ -184,7 +194,7 @@ def _attributes(db, access, initial, attrs, settings, now, errors, *, bound_issu
     return values, changes
 
 
-def _time_settings(db):
+def time_settings(db):
     return dict(db.execute("""
         SELECT name,value FROM settings WHERE name IN (
             'timelog_required_fields','timelog_accept_0_hours','timelog_max_hours_per_day',
@@ -212,7 +222,7 @@ def prepare_issue_time(db, access, issue, values, status, attrs, now, errors):
     initial = dict(project_id=pid, issue_id=iid, user_id=access.uid, author_id=access.uid,
                    activity_id=default_activity(db, issue["project_id"], access.uid), comments=None, hours=None)
     child_errors = []
-    result = _attributes(db, access, initial, attrs, _time_settings(db), now, child_errors, bound_issue=pending)
+    result = time_attributes(db, access, initial, attrs, time_settings(db), now, child_errors, bound_issue=pending)
     if child_errors:
         # Issue#save exposes the association error, not the individual time entry errors.
         errors.insert(0, FieldError("time_entries", "invalid"))
@@ -230,6 +240,34 @@ def insert_time_entry(db, values, changes, stamp):
     return tid
 
 
+def remove_time(db, initial, hooks, now, *, limit=None):
+    tid = initial["id"]
+    if hooks:
+        enqueue_time_entry(db, {"id": initial["project_id"]}, tid, "time_entry.deleted", now, limit=limit)
+    delete_fields(db, "TimeEntry", tid)
+    if db.execute("DELETE FROM time_entries WHERE id=?", (tid,)).rowcount != 1:
+        raise ValueError("Time entry deletion failed")
+
+
+def persist_time(db, initial, result, hooks, now, *, limit=None):
+    tid = initial.get("id")
+    values, changes = result
+    stamp = now.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
+    if tid is None:
+        tid = insert_time_entry(db, values, changes, stamp)
+    elif initial != values or changes:
+        db.execute("""
+            UPDATE time_entries SET project_id=:project_id,issue_id=:issue_id,user_id=:user_id,
+                activity_id=:activity_id,hours=:hours,comments=:comments,spent_on=:spent_on,
+                tyear=:tyear,tmonth=:tmonth,tweek=:tweek,updated_on=:stamp WHERE id=:id
+        """, dict(values, stamp=stamp))
+        save_fields(db, "TimeEntry", tid, changes)
+    if hooks:
+        event = "time_entry.created" if "id" not in initial else "time_entry.updated"
+        enqueue_time_entry(db, {"id": values["project_id"]}, tid, event, limit=limit)
+    return tid
+
+
 def change_time_entry(path: Path, route: re.Match, method: str, credential: tuple[bytes, bytes],
                       query: bytes, headers: list, body: bytes, language: bytes, *, host: bytes) -> WriteResponse:
     if query or method == "DELETE" and body:
@@ -240,36 +278,19 @@ def change_time_entry(path: Path, route: re.Match, method: str, credential: tupl
         initial = _initial(db, route, access)
         if isinstance(initial, WriteResponse):
             return initial
-        settings = _time_settings(db)
+        settings = time_settings(db)
         hooks = settings.get("webhooks_enabled") == "1"
         now = datetime.now(UTC)
-        tid = initial.get("id")
         if method == "DELETE":
-            if hooks:
-                enqueue_time_entry(db, {"id": initial["project_id"]}, tid, "time_entry.deleted", now)
-            delete_fields(db, "TimeEntry", tid)
-            db.execute("DELETE FROM time_entries WHERE id=?", (tid,))
+            remove_time(db, initial, hooks, now)
             return WriteResponse(204)
         errors = []
-        result = _attributes(db, access, initial, attrs, settings, now, errors)
+        result = time_attributes(db, access, initial, attrs, settings, now, errors)
         if errors:
             return validation_errors(db, access.uid, language, errors, route["format"])
         if isinstance(result, WriteResponse):
             return result
-        values, changes = result
-        stamp = now.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
-        if tid is None:
-            tid = insert_time_entry(db, values, changes, stamp)
-        elif initial != values or changes:
-            db.execute("""
-                UPDATE time_entries SET project_id=:project_id,issue_id=:issue_id,user_id=:user_id,
-                    activity_id=:activity_id,hours=:hours,comments=:comments,spent_on=:spent_on,
-                    tyear=:tyear,tmonth=:tmonth,tweek=:tweek,updated_on=:stamp WHERE id=:id
-            """, dict(values, stamp=stamp))
-            save_fields(db, "TimeEntry", tid, changes)
-        if hooks:
-            event = "time_entry.created" if method == "POST" else "time_entry.updated"
-            enqueue_time_entry(db, {"id": values["project_id"]}, tid, event)
+        tid = persist_time(db, initial, result, hooks, now)
         if method != "POST":
             return WriteResponse(204)
         rows = db.execute(COLUMNS + BASE + " WHERE t.id=?", (tid,)).fetchall()

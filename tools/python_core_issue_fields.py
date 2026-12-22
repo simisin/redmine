@@ -16,7 +16,7 @@ from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
 
-def _choices(db, access, pid, field):
+def field_choices(db, access, pid, field):
     kind = field["field_format"]
     if kind == "bool":
         return {"1": "Yes", "0": "No"}
@@ -98,10 +98,10 @@ def custom_controls(db, access, issue, source_access, source, rules, *, creating
         if kind in ("user", "version"):
             key = kind, field["format_store"]
             if key not in options:
-                options[key] = _choices(db, access, pid, field)
+                options[key] = field_choices(db, access, pid, field)
             choices = options[key]
         else:
-            choices = _choices(db, access, pid, field)
+            choices = field_choices(db, access, pid, field)
         if field["multiple"] and choices is None:
             continue
         count += len(choices or {})
