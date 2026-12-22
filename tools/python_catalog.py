@@ -395,6 +395,17 @@ _WIKI_CONTENT_UPDATES = {(sqlite3.SQLITE_UPDATE, "wiki_contents", column) for co
 class WriteOperation(Enum):
     """Each authenticated mutation grants only its direct SQLite operations."""
 
+    CREATE_QUERY = frozenset({(sqlite3.SQLITE_INSERT, "queries", None), (sqlite3.SQLITE_INSERT, "queries_roles", None)})
+    UPDATE_QUERY = frozenset({
+        (sqlite3.SQLITE_INSERT, "queries_roles", None), (sqlite3.SQLITE_DELETE, "queries_roles", None),
+        (sqlite3.SQLITE_UPDATE, "projects", "default_issue_query_id"),
+    } | {(sqlite3.SQLITE_UPDATE, "queries", column) for column in (
+        "name", "description", "visibility", "filters", "sort_criteria", "column_names", "group_by",
+    )})
+    DELETE_QUERY = frozenset({
+        (sqlite3.SQLITE_DELETE, "queries_roles", None), (sqlite3.SQLITE_DELETE, "queries", None),
+        (sqlite3.SQLITE_UPDATE, "projects", "default_issue_query_id"),
+    })
     ADD_WATCHER = frozenset({(sqlite3.SQLITE_INSERT, "watchers", None)})
     REMOVE_WATCHER = frozenset({(sqlite3.SQLITE_DELETE, "watchers", None)})
     UPLOAD = frozenset({(sqlite3.SQLITE_INSERT, "attachments", None)})

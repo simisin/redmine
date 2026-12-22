@@ -14,6 +14,7 @@ from python_core_issue_includes import _rows
 from python_core_issues import read_issues
 from python_core_projects import InvalidProjectQuery
 from python_core_queries import query_page
+from python_core_query_writes import rights
 from python_core_wiki_editor import FORM_POLICY
 from python_core_wiki_export import WikiDocument
 from python_core_wiki_render import MAX_OUTPUT, _start
@@ -82,40 +83,49 @@ def _column_picker(available, selected):
     return "".join(parts)
 
 
-def _controls(db, base, params, limit, group, page_sizes, trackers, available, selected):
+def filter_controls(db, params, trackers):
+    parts = []
+    statuses = {"open": "Open", "*": "Any status", "closed": "Closed"}
+    for row in _rows(db, "SELECT id,name FROM issue_statuses ORDER BY position,id", ()):
+        statuses[str(_id(row["id"]))] = _text(row["name"], required=True)
+    status = params.get("status_id", "open")
+    if status not in statuses:
+        raise InvalidProjectQuery
+    parts.append(f'<label class="search">Subject<input type="search" name="q" maxlength="128" '
+                 f'value="{escape(params.get("q", ""))}"></label>')
+    parts.append(_select("status_id", "Status", statuses, status))
+    priorities = _rows(db, "SELECT id,name FROM enumerations WHERE type='IssuePriority' ORDER BY position,id", ())
+    priority_names = {str(_id(r["id"])): _text(r["name"], required=True) for r in priorities}
+    for name, label, values in (("tracker_id", "Tracker", trackers), ("priority_id", "Priority", priority_names)):
+        value = params.get(name, "")
+        if value and value not in values:
+            raise InvalidProjectQuery
+        parts.append(_select(name, label, {"": "Any", **values}, value))
+    parts.append(_select("assigned_to_id", "Assignee", {"": "Anyone", "me": "Me", "!*": "Unassigned",
+                                                        "*": "Assigned"}, params.get("assigned_to_id", "")))
+    checked = " checked" if "watcher_id" in params else ""
+    parts.append(f'<label class="watch"><input type="checkbox" name="watcher_id" value="me"{checked}>Watching</label>')
+    return "".join(parts)
+
+
+def _controls(db, base, params, limit, group, page_sizes, trackers, available, selected, save_action):
     parts = [f'<form method="get" action="{base}">']
     if "query_id" in params:
         identifier = escape(params["query_id"])
         parts.append(f'<input type="hidden" name="query_id" value="{identifier}"><span>Saved query #{identifier}</span>')
         sorts = {"": "Saved order", **SORT}
     else:
-        statuses = {"open": "Open", "*": "Any status", "closed": "Closed"}
-        for row in _rows(db, "SELECT id,name FROM issue_statuses ORDER BY position,id", ()):
-            statuses[str(_id(row["id"]))] = _text(row["name"], required=True)
-        status = params.get("status_id", "open")
-        if status not in statuses:
-            raise InvalidProjectQuery
-        parts.append(f'<label class="search">Subject<input type="search" name="q" maxlength="128" '
-                     f'value="{escape(params.get("q", ""))}"></label>')
-        parts.append(_select("status_id", "Status", statuses, status))
-        priorities = _rows(db, "SELECT id,name FROM enumerations WHERE type='IssuePriority' ORDER BY position,id", ())
-        priority_names = {str(_id(r["id"])): _text(r["name"], required=True) for r in priorities}
-        for name, label, values in (("tracker_id", "Tracker", trackers), ("priority_id", "Priority", priority_names)):
-            value = params.get(name, "")
-            if value and value not in values:
-                raise InvalidProjectQuery
-            parts.append(_select(name, label, {"": "Any", **values}, value))
-        parts.append(_select("assigned_to_id", "Assignee", {"": "Anyone", "me": "Me", "!*": "Unassigned",
-                                                            "*": "Assigned"}, params.get("assigned_to_id", "")))
-        checked = " checked" if "watcher_id" in params else ""
-        parts.append(f'<label class="watch"><input type="checkbox" name="watcher_id" value="me"{checked}>Watching</label>')
+        parts.append(filter_controls(db, params, trackers))
         sorts = SORT
     sizes = {str(n): str(n) for n in sorted({*page_sizes, limit})}
     sort = params.get("sort", "" if "query_id" in params else "id:desc")
     parts.append(_select("sort", "Sort within groups" if group else "Sort by", sorts, sort))
     parts.append(_select("per_page", "Per page", sizes, str(limit)))
     parts.append(_column_picker(available, selected))
-    parts.append(f'<button type="submit">Apply</button><a href="{base}">Reset</a></form>')
+    parts.append('<button type="submit">Apply</button>')
+    if save_action:
+        parts.append(f'<button type="submit" formaction="{save_action}">Save query</button>')
+    parts.append(f'<a href="{base}">Reset</a></form>')
     return "".join(parts)
 
 
@@ -132,7 +142,7 @@ def _navigation(base, params, total_count, offset, limit):
 
 
 def _render(db, access, pid, rows, settings, resolve, metadata, group, page_sizes, *,
-            params, creation_enabled, queries_enabled):
+            params, creation_enabled, queries_enabled, query_writes):
     base = f"/projects/{pid}/issues" if pid else "/issues"
     title = "Issues"
     if pid:
@@ -146,6 +156,15 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
         projects, _, _ = destination_choices(db, access.caller)
         if projects and (not pid or pid in projects):
             parts.append(f'<a href="{base}/new">New issue</a>')
+    save_action = None
+    if queries_enabled and query_writes:
+        if "query_id" in params:
+            row = db.execute("SELECT project_id,user_id,visibility FROM queries WHERE id=?",
+                             (params["query_id"],)).fetchone()
+            if rights(db, access, row["project_id"], row)[0]:
+                parts.append(f'<a href="/queries/{params["query_id"]}/edit">Edit query</a>')
+        elif rights(db, access, pid)[0]:
+            save_action = f"/projects/{pid}/queries/new" if pid else "/queries/new"
     parts.append("</header>")
     if queries_enabled:
         queries, _ = query_page(db, {"limit": "100"}, {pid} if pid else set(), True, access.caller)
@@ -155,7 +174,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
                 parts.append(f'<a href="{base}?query_id={item["id"]}">{escape(item["name"])}</a>')
             parts.append("</details>")
     trackers, available, selected, custom = choices(db, access, pid, params)
-    parts.append(_controls(db, base, params, metadata["limit"], group, page_sizes, trackers, available, selected))
+    parts.append(_controls(db, base, params, metadata["limit"], group, page_sizes, trackers, available, selected, save_action))
     parts.append(_navigation(base, params, **metadata))
     if rows:
         parts.append(table(db, access, rows, settings, resolve, selected, custom))
@@ -170,19 +189,24 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     return WikiDocument(content, "html", None, policy)
 
 
-def _parameters(query):
+def _parameters(query, *, form=False):
     # Rails sends one c[] per column. Other parameters remain single-valued.
-    if len(query) > 8192:
+    if len(query) > (32768 if form else 8192):
         raise InvalidProjectQuery
     try:
         pairs = parse_qsl(query.decode("ascii"), keep_blank_values=True, strict_parsing=True,
-                          max_num_fields=300, errors="strict")
+                          max_num_fields=600 if form else 300, errors="strict")
     except ValueError as error:
         raise InvalidProjectQuery from error
     allowed = FILTERS | {"sort", "page", "per_page", "limit", "project_id", "query_id"}
+    repeated = {"c[]"}
+    if form:
+        allowed = FILTERS | {"sort", "group_by", "default_columns", "query[name]", "query[description]",
+                             "query[visibility]", "revision", "_method", "keep_definition"}
+        repeated.add("query[role_ids][]")
     params = {}
     for name, value in pairs:
-        if name == "c[]":
+        if name in repeated:
             if value:
                 columns = params.setdefault(name, [])
                 if value in columns:
@@ -196,7 +220,7 @@ def _parameters(query):
 
 
 def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
-                    credential, creation_enabled, queries_enabled):
+                    credential, creation_enabled, queries_enabled, query_writes=False):
     params = _parameters(query)
     if route["key"] and "project_id" in params:
         raise InvalidProjectQuery
@@ -222,6 +246,7 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
     if subject:
         api["subject"] = subject
     # Preserve only user-supplied filters in links, never a saved query's expanded predicates.
-    render = partial(_render, params=params, creation_enabled=creation_enabled, queries_enabled=queries_enabled)
+    render = partial(_render, params=params, creation_enabled=creation_enabled, queries_enabled=queries_enabled,
+                     query_writes=query_writes)
     return read_issues(path, {"id": None, "key": key}, urlencode(api).encode(), False, origin, thumbnails,
                        language, credential=credential, render_list=render)

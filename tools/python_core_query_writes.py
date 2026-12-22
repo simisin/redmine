@@ -1,0 +1,138 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Permissions, literal Rails serialization and transactional issue query changes."""
+
+import hashlib
+import json
+
+from python_core_issue_columns import _preferences
+from python_core_issue_includes import _rows
+from python_core_project_tree import permitted
+from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, global_permission
+from python_core_queries import saved_filters, saved_sort
+from python_core_writes import identifier
+from python_tracker_xml_route import _text
+
+
+def rights(db, access, pid, row=None):
+    """Return edit and sharing rights for the query's own scope."""
+    caller = access.caller
+    if pid is not None:
+        if pid not in access.trackers or not db.execute(
+            "SELECT 1 FROM projects WHERE id=? AND status=1", (pid,)
+        ).fetchone():
+            return False, False
+        manage = permitted(db, caller, pid, "manage_public_queries")
+        save = access.permits(pid, "save_queries") or manage
+    else:
+        if not global_permission(db, caller, "view_issues"):
+            return False, False
+        manage = caller.admin
+        save = global_permission(db, caller, "save_queries") or global_permission(db, caller, "manage_public_queries")
+    if row is None:
+        return save, manage
+    if row["visibility"] == 0:
+        return caller.admin or (save and row["user_id"] == access.uid), manage
+    return manage, manage
+
+
+def current(db, access, raw_id):
+    row = db.execute("SELECT * FROM queries WHERE type='IssueQuery' AND id=?", (identifier(raw_id),)).fetchone()
+    if not row:
+        raise ProjectNotFound
+    allowed, share = rights(db, access, row["project_id"], row)
+    if not allowed:
+        raise ProjectUnavailable
+    roles = [str(role[0]) for role in _rows(
+        db, "SELECT role_id FROM queries_roles WHERE query_id=? ORDER BY role_id", (row["id"],)
+    )]
+    # Queries have no lock_version. Compare the complete stored record and membership on submit.
+    revision = hashlib.sha256(json.dumps([dict(row), roles], sort_keys=True).encode()).hexdigest()
+    return row, roles, revision, share
+
+
+def read_definition(row):
+    """Return None when the form cannot represent the complete saved definition."""
+    try:
+        params = {"status_id": "*", "group_by": row["group_by"] or ""}
+        for name, (operator, values) in saved_filters(row["filters"]).items():
+            if len(values) != 1:
+                return None
+            value = values[0]
+            if name == "status_id" and operator in ("o", "c", "*"):
+                params[name] = {"o": "open", "c": "closed", "*": "*"}[operator]
+            elif name == "assigned_to_id" and operator in ("*", "!*"):
+                params[name] = operator
+            elif name == "subject" and operator == "~" and value and value == value.strip():
+                params["q"] = value
+            elif name in ("assigned_to_id", "watcher_id") and operator == "=" and value == "me":
+                params[name] = value
+            elif name in ("status_id", "tracker_id", "priority_id") and operator == "=" and value.isdecimal():
+                params[name] = value
+            else:
+                return None
+        params["sort"] = saved_sort(row["sort_criteria"], "id:desc").removesuffix(":asc")
+        columns = _preferences(row["column_names"])
+        if columns:
+            params["c[]"] = columns
+        return params
+    except ValueError:
+        return None
+
+
+def definition(params, selected, *, use_defaults):
+    """Write only fixed keys and quoted scalar values read by Rails and the Python reader."""
+    status = params.get("status_id", "open")
+    operator = {"open": "o", "closed": "c", "*": "*"}.get(status, "=")
+    filters = {"status_id": (operator, status if operator == "=" else "")}
+    for key in ("tracker_id", "priority_id", "assigned_to_id", "watcher_id"):
+        value = params.get(key)
+        if value:
+            filters[key] = (value, "") if value in ("*", "!*") else ("=", value)
+    if params.get("q", "").strip():
+        filters["subject"] = ("~", params["q"].strip())
+    text = "---\n"
+    for key, (operation, value) in filters.items():
+        text += f"{key}:\n  :operator: {json.dumps(operation)}\n  :values:\n  - {json.dumps(value, ensure_ascii=False)}\n"
+    name, _, direction = params.get("sort", "id:desc").partition(":")
+    sort = f"---\n- - {name}\n  - {direction or 'asc'}\n"
+    columns = None
+    if "c[]" in params and "default_columns" not in params and not use_defaults:
+        columns = "---\n" + "".join(f"- :{key}\n" for key in (selected or ["id"]))
+    try:
+        _text(columns)
+        _text(text)
+    except ValueError as error:
+        raise InvalidProjectQuery from error
+    return text, sort, columns, params.get("group_by") or None
+
+
+def _detach(db, qid):
+    db.execute("UPDATE projects SET default_issue_query_id=NULL WHERE default_issue_query_id=?", (qid,))
+
+
+def remove(db, qid):
+    _detach(db, qid)
+    db.execute("DELETE FROM queries_roles WHERE query_id=?", (qid,))
+    db.execute("DELETE FROM queries WHERE id=? AND type='IssueQuery'", (qid,))
+
+
+def save(db, access, pid, row, name, description, visibility, role_ids, fields):
+    if row is None:
+        qid = db.execute("""
+            INSERT INTO queries(type,project_id,user_id,name,description,visibility,filters,sort_criteria,column_names,group_by)
+            VALUES('IssueQuery',?,?,?,?,?,?,?,?,?)
+        """, (pid, access.uid, name, description, visibility, *fields)).lastrowid
+    else:
+        qid = row["id"]
+        db.execute("UPDATE queries SET name=?,description=?,visibility=? WHERE id=?",
+                   (name, description, visibility, qid))
+        if fields is not None:
+            db.execute("UPDATE queries SET filters=?,sort_criteria=?,column_names=?,group_by=? WHERE id=?",
+                       (*fields, qid))
+        db.execute("DELETE FROM queries_roles WHERE query_id=?", (qid,))
+        if visibility != 2:
+            _detach(db, qid)
+    if visibility == 1:
+        db.executemany("INSERT INTO queries_roles(query_id,role_id) VALUES(?,?)",
+                       [(qid, int(role)) for role in role_ids])
+    return qid

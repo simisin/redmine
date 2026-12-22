@@ -39,6 +39,7 @@ from python_core_issue_deletion import delete_issue
 from python_core_issue_editor import ISSUE_EDITOR_PATH, ISSUE_NEW_PATH, issue_editor, new_preview
 from python_core_issue_updates import update_issue
 from python_core_issue_writes import create_issue
+from python_core_query_editor import QUERY_FORM_PATH, query_editor
 from python_core_issue_list import ISSUE_LIST_PATH, read_issue_list
 from python_core_issue_view import ISSUE_VIEW_PATH, read_issue_view
 from python_core_issues import ISSUE_PATH, RELATION_PATH, read_issues, read_queries, read_relations
@@ -91,7 +92,7 @@ class PythonCore:
                  avatar_server: str = DEFAULT_AVATAR_SERVER, account_mode: str = "off",
                  project_mode: str = "off", issue_mode: str = "off",
                  issue_write_mode: str = "off", issue_update_mode: str = "off", issue_delete_mode: str = "off",
-                 time_entry_mode: str = "off", query_mode: str = "off",
+                 time_entry_mode: str = "off", query_mode: str = "off", query_write_mode: str = "off",
                  membership_mode: str = "off", role_mode: str = "off", group_mode: str = "off",
                  relation_mode: str = "off", category_mode: str = "off", version_mode: str = "off",
                  wiki_mode: str = "off", wiki_write_mode: str = "off", wiki_action_mode: str = "off",
@@ -116,7 +117,7 @@ class PythonCore:
             raise ValueError("Invalid public scheme")
         self.public_scheme = public_scheme
         modes = (account_mode, project_mode, issue_mode, issue_write_mode, issue_update_mode, issue_delete_mode,
-                 time_entry_mode, query_mode,
+                 time_entry_mode, query_mode, query_write_mode,
                  membership_mode, role_mode, group_mode, relation_mode, category_mode, version_mode,
                  wiki_mode, wiki_write_mode, wiki_action_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
                  catalog_mode, user_index_mode, custom_field_mode, profile_mode, watcher_mode, category_write_mode,
@@ -139,6 +140,7 @@ class PythonCore:
         self.time_entry_mode = time_entry_mode
         self.time_entry_write_mode = time_entry_write_mode
         self.query_mode = query_mode
+        self.query_write_mode = query_write_mode
         self.membership_mode = membership_mode
         self.membership_write_mode = membership_write_mode
         self.role_mode = role_mode
@@ -248,6 +250,9 @@ class PythonCore:
         editor = None
         if self.wiki_mode != "off" and self.wiki_write_mode != "off":
             editor = WIKI_EDITOR_PATH.fullmatch(path)
+        query_form = None
+        if "off" not in (self.issue_mode, self.query_mode, self.query_write_mode):
+            query_form = QUERY_FORM_PATH.fullmatch(path)
         issue_form = None
         creating = False
         if self.issue_mode != "off":
@@ -280,7 +285,7 @@ class PythonCore:
             creating = False
         dynamic = (project or action or resource or queries or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or fields or watcher or binary or download
-                   or document_upload or comment or wiki_action or editor or issue_form)
+                   or document_upload or comment or wiki_action or editor or issue_form or query_form)
         expected = encoded_download_path(download) if download and download.re is DOWNLOAD_PATH else path.encode()
         raw = scope.get("raw_path", expected)
         wiki_view = linked and reader in (read_wiki_history, read_wiki_view)
@@ -331,7 +336,10 @@ class PythonCore:
             write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
-        if creating and not (issue_form["preview"] or issue_form["new"] or issue_form["copy"]):
+        if query_form:
+            if not (query_form["new"] or query_form["edit"]):
+                allowed = ("POST", "PATCH", "PUT", "DELETE") if query_form["id"] else ("POST",)
+        elif creating and not (issue_form["preview"] or issue_form["new"] or issue_form["copy"]):
             allowed += ("POST",)
         elif creating and issue_form["copy"]:
             allowed = ("GET", "HEAD")
@@ -376,13 +384,13 @@ class PythonCore:
             return await respond(405, extra=((b"allow", ", ".join(allowed).encode()),))
         length = 0
         lengths = [v for k, v in headers if k == b"content-length"]
-        optional_body = action or wiki_action or method == "DELETE"
-        if (not optional_body and method in ("POST", "PUT", "PATCH")) or resource_write and lengths:
-            digits = 9 if binary else 6 if editor or issue_form else 4
+        optional_body = action or wiki_action or (method == "DELETE" and not query_form)
+        if (not optional_body and method in ("POST", "PUT", "PATCH", "DELETE")) or resource_write and lengths:
+            digits = 9 if binary else 6 if editor or issue_form or query_form else 4
             if len(lengths) != 1 or not 1 <= len(lengths[0]) <= digits or not lengths[0].isdigit():
                 return await respond(400)
             length = int(lengths[0])
-            if not binary and (length > (EDIT_LIMIT if editor or issue_form else WRITE_LIMIT) or not length and not optional_body):
+            if not binary and (length > (EDIT_LIMIT if editor or issue_form or query_form else WRITE_LIMIT) or not length and not optional_body):
                 return await respond(400)
         if (scope.get("query_string") and (not dynamic or fields or watcher or download)) or any(
             key == b"transfer-encoding" or key == b"content-length" and value != str(length).encode()
@@ -423,7 +431,7 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
-            if (watcher or resource_write or download or wiki_view or issue_view or editor or issue_form) and not credentials:
+            if (watcher or resource_write or download or wiki_view or issue_view or editor or issue_form or query_form) and not credentials:
                 return await respond(401)
             allow_other = False
             if credentials:
@@ -431,7 +439,11 @@ class PythonCore:
                     return await respond(403)
                 header = credentials[0][0]
                 mode = "off"
-                if issue_form:
+                if query_form:
+                    if not (_accepts(self.query_write_mode, header) and _accepts(self.query_mode, header)):
+                        return await respond(403)
+                    mode = self.issue_mode
+                elif issue_form:
                     if not _accepts(self.issue_write_mode if creating else self.issue_update_mode, header):
                         return await respond(403)
                     mode = self.issue_mode
@@ -495,6 +507,14 @@ class PythonCore:
                     nometa = any(k == b"x-redmine-nometa" for k, _ in headers)
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
+                    if query_form:
+                        result = await asyncio.to_thread(
+                            query_editor, self.database, query_form, method, credential, raw_query, headers,
+                            bytes(payload), host=self.host,
+                        )
+                        if isinstance(result, WikiDocument):
+                            return await respond(result.status, result.content, result.headers())
+                        return await respond(result.status, result.body, result.response_headers("html"))
                     if issue_form:
                         result = await asyncio.to_thread(
                             issue_editor, self.database, issue_form, method, credential, raw_query, headers,
@@ -639,6 +659,7 @@ class PythonCore:
                         if credential:
                             if reader is read_issue_list:
                                 reader = partial(reader, queries_enabled=_accepts(self.query_mode, header),
+                                                 query_writes=_accepts(self.query_write_mode, header),
                                                  creation_enabled=_accepts(self.issue_write_mode, header))
                             elif issue_view:
                                 reader = partial(reader, wiki_enabled=_accepts(self.wiki_mode, header),
@@ -734,6 +755,7 @@ def create_app() -> PythonCore:
         document_attachment_mode=os.environ.get("REDMINE_PYTHON_CORE_DOCUMENT_ATTACHMENT_MODE", "off"),
         group_write_mode=os.environ.get("REDMINE_PYTHON_CORE_GROUP_WRITE_MODE", "off"),
         query_mode=os.environ.get("REDMINE_PYTHON_CORE_QUERY_MODE", "off"),
+        query_write_mode=os.environ.get("REDMINE_PYTHON_CORE_QUERY_WRITE_MODE", "off"),
         membership_mode=os.environ.get("REDMINE_PYTHON_CORE_MEMBERSHIP_MODE", "off"),
         role_mode=os.environ.get("REDMINE_PYTHON_CORE_ROLE_MODE", "off"),
         group_mode=os.environ.get("REDMINE_PYTHON_CORE_GROUP_MODE", "off"),

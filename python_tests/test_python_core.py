@@ -2841,6 +2841,166 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
     def _new_issue_client(self, **options):
         return self._account_client(issue_mode="oauth+api-key", issue_write_mode="oauth+api-key", **options)
 
+    def _query_editor_credentials(self):
+        oauth, key, _ = self._creation_credentials()
+        self.db.executescript("""
+            ALTER TABLE projects ADD COLUMN default_issue_query_id INTEGER;
+            ALTER TABLE queries ADD COLUMN description TEXT;
+            ALTER TABLE queries ADD COLUMN options TEXT;
+            CREATE TABLE queries_roles(query_id INTEGER,role_id INTEGER,UNIQUE(query_id,role_id));
+            UPDATE roles SET permissions=permissions || '- :save_queries\n- :manage_public_queries\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='view_issues save_queries';
+        """)
+        return tuple({**headers, "Origin": "https://redmine.example"} for headers in (oauth, key))
+
+    def _query_editor_client(self, mode="oauth+api-key"):
+        return self._account_client(issue_mode="oauth+api-key", query_mode="oauth+api-key", query_write_mode=mode)
+
+    async def _query_revision(self, client, path, headers):
+        response = await client.get(path + "/edit", headers=headers)
+        self.assertEqual(200, response.status_code)
+        return response.text.split('name="revision" value="')[1].split('"')[0]
+
+    async def test_query_editor_round_trip_and_stale_edits(self):
+        oauth, key = self._query_editor_credentials()
+        path = "/projects/cookbook/queries"
+        async with self._query_editor_client() as client:
+            listing = await client.get("/projects/1/issues", headers=oauth)
+            self.assertIn('formaction="/projects/1/queries/new"', listing.text)
+            new = await client.get(path + "/new?q=Lunch&c[]=priority&c[]=subject", headers=oauth)
+            self.assertIn('value="Lunch"', new.text)
+            self.assertNotIn("query[visibility]", new.text)
+            self.assertEqual("private, no-store", new.headers["cache-control"])
+            data = {"query[name]": 'My "lunch" <list>', "query[description]": "Test & review",
+                    "status_id": "open", "q": "Lunch", "sort": "subject", "group_by": "priority",
+                    "tracker_id": "1", "priority_id": "8", "c[]": ["priority", "subject"]}
+            created = await client.post(path, headers=oauth, data=data)
+            self.assertEqual(302, created.status_code)
+            location = created.headers["location"]
+            self.assertTrue(location.startswith("/projects/1/issues?query_id="))
+            member = "/queries/" + location.split("=")[1]
+            result = await client.get(location, headers=key)
+            self.assertIn('id="issue-1"', result.text)
+            self.assertIn(f'href="{member}/edit"', result.text)
+            self.assertIn('My &quot;lunch&quot; &lt;list&gt;', result.text)
+            self.assertLess(result.text.index('data-column="priority"'), result.text.index('data-column="subject"'))
+            data["revision"] = await self._query_revision(client, member, key)
+            data.update({"query[name]": "Updated", "q": "Absent", "status_id": "closed"})
+            updated = await client.patch(member, headers=oauth, data=data)
+            self.assertEqual(302, updated.status_code)
+            self.assertIn("No issues on this page", (await client.get(location, headers=oauth)).text)
+            self.assertEqual(409, (await client.post(member, headers=key, data=data)).status_code)
+            data["revision"] = await self._query_revision(client, member, key)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+            self.assertEqual(403, (await client.post(member, headers=oauth, data=data)).status_code)
+            self.assertEqual(302, (await client.post(member, headers=key, data={
+                "revision": data["revision"], "_method": "delete"})).status_code)
+            self.assertEqual(404, (await client.get(location, headers=key)).status_code)
+
+    async def test_query_editor_role_visibility_defaults_and_rollback(self):
+        oauth, key = self._query_editor_credentials()
+        async with self._query_editor_client() as client:
+            data = {"query[name]": "Team", "query[visibility]": "1", "status_id": "open", "sort": "id"}
+            path = "/projects/1/queries"
+            self.assertEqual(403, (await client.post(path, headers=oauth, data=data)).status_code)
+            self.assertEqual(422, (await client.post(path, headers=key, data=data)).status_code)
+            data["query[role_ids][]"] = ["8", "9"]
+            result = await client.post(path, headers=key, data=data)
+            self.assertEqual(302, result.status_code)
+            qid = int(result.headers["location"].split("=")[1])
+            member = f"/queries/{qid}"
+            self.assertEqual(403, (await client.get(member + "/edit", headers=oauth)).status_code)
+            data["revision"] = await self._query_revision(client, member, key)
+            data["query[visibility]"] = "2"
+            self.assertEqual(302, (await client.put(member, headers=key, data=data)).status_code)
+            self.assertEqual([], self.db.execute("SELECT * FROM queries_roles").fetchall())
+            with self.db:
+                self.db.execute("UPDATE projects SET default_issue_query_id=? WHERE id=1", (qid,))
+            data["revision"] = await self._query_revision(client, member, key)
+            data["query[visibility]"] = "1"
+            self.db.executescript("""
+                CREATE TRIGGER guard BEFORE INSERT ON queries_roles
+                BEGIN UPDATE projects SET name='Unexpected'; END;
+            """)
+            self.assertEqual(503, (await client.post(member, headers=key, data=data)).status_code)
+            self.assertEqual((2, qid), self.db.execute(
+                "SELECT visibility,default_issue_query_id FROM queries JOIN projects ON projects.id=queries.project_id "
+                "WHERE queries.id=?", (qid,)).fetchone())
+            self.db.executescript("DROP TRIGGER guard;")
+            self.assertEqual(302, (await client.post(member, headers=key, data=data)).status_code)
+            self.assertIsNone(self.db.execute("SELECT default_issue_query_id FROM projects WHERE id=1").fetchone()[0])
+            stamp = await self._query_revision(client, member, key)
+            self.db.executescript("DELETE FROM queries_roles WHERE role_id=8;")
+            deleted = await client.request("DELETE", member, headers=key, data={"revision": stamp})
+            self.assertEqual(409, deleted.status_code)
+            stamp = await self._query_revision(client, member, key)
+            deleted = await client.request("DELETE", member, headers=key, data={"revision": stamp})
+            self.assertEqual(302, deleted.status_code)
+            self.assertEqual([], self.db.execute("SELECT * FROM queries_roles").fetchall())
+
+    async def test_query_editor_mode_origin_and_ownership(self):
+        oauth, key = self._query_editor_credentials()
+        path = "/queries"
+        async with self._query_editor_client("off") as client:
+            self.assertEqual(404, (await client.get(path + "/new", headers=oauth)).status_code)
+        async with self._query_editor_client("oauth") as client:
+            self.assertEqual(401, (await client.get(path + "/new")).status_code)
+            self.assertEqual(403, (await client.get(path + "/new", headers=key)).status_code)
+            self.assertEqual(405, (await client.get(path, headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get("/queries/2/edit", headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get("/queries/4/edit", headers=oauth)).status_code)
+            self.assertEqual(404, (await client.get("/queries/6/edit", headers=oauth)).status_code)
+            data = {"query[name]": "Private global selection"}
+            for origin in ("", "https://external.example"):
+                self.assertEqual(403, (await client.post(path, headers={**oauth, "Origin": origin}, data=data)).status_code)
+            self.assertEqual(422, (await client.post(path, headers=oauth, data={"query[name]": " "})).status_code)
+            self.assertEqual(403, (await client.post(path, headers=oauth, data={**data, "query[visibility]": "2"})).status_code)
+            for extra in ({"user_id": "23"}, {"query[name]": ["A", "B"]}, {"_method": "patch"},
+                          {"q": "bad\nline"}, {"query[name]": "bad\x01"}, {"q": "bad\x80"}, {"sort": "unavailable"}, {"priority_id": "1"}, {"group_by": "bad"}):
+                self.assertEqual(400, (await client.post(path, headers=oauth, data={**data, **extra})).status_code)
+            self.assertEqual(8, self.db.execute("SELECT count(*) FROM queries").fetchone()[0])
+            self.assertEqual(302, (await client.post(path, headers=oauth, data=data)).status_code)
+            self.assertEqual((21, None, 0), self.db.execute(
+                "SELECT user_id,project_id,visibility FROM queries WHERE name='Private global selection'").fetchone())
+
+    async def test_query_editor_default_columns_and_omitted_metadata(self):
+        _, key = self._query_editor_credentials()
+        async with self._query_editor_client() as client:
+            path = "/projects/1/queries"
+            data = {"query[name]": "Defaults", "query[visibility]": "2", "query[description]": "Keep this",
+                    "c[]": ["id", "tracker", "status", "priority", "subject", "assigned_to", "updated_on"]}
+            result = await client.post(path, headers=key, data=data)
+            qid = result.headers["location"].split("=")[1]
+            member = f"/queries/{qid}"
+            query = "SELECT column_names,visibility,description FROM queries WHERE id=?"
+            self.assertEqual((None, 2, "Keep this"), self.db.execute(query, (qid,)).fetchone())
+            form = await client.get(member + "/edit", headers=key)
+            self.assertNotIn('name="default_columns" value="1" checked', form.text)
+            stamp = await self._query_revision(client, member, key)
+            edit = {"revision": stamp, "query[name]": "New selection", "sort": "id", "status_id": "open",
+                    "c[]": ["id", "subject", "tracker"]}
+            self.assertEqual(302, (await client.post(member, headers=key, data=edit)).status_code)
+            self.assertEqual(("---\n- :subject\n- :tracker\n", 2, "Keep this"), self.db.execute(query, (qid,)).fetchone())
+            edit.update({"revision": await self._query_revision(client, member, key), "default_columns": "1"})
+            self.assertEqual(302, (await client.post(member, headers=key, data=edit)).status_code)
+            self.assertEqual((None, 2, "Keep this"), self.db.execute(query, (qid,)).fetchone())
+
+    async def test_query_editor_preserves_advanced_definitions_and_owner(self):
+        _, key = self._query_editor_credentials()
+        self.db.executescript("""
+            UPDATE queries SET filters='---\nauthor_id:\n  :operator: "="\n  :values:\n  - me\n',
+              column_names='---\n- :description\n', options='--- {}\n' WHERE id=1;
+        """)
+        query = "SELECT user_id,filters,sort_criteria,column_names,options FROM queries WHERE id=1"
+        original = self.db.execute(query).fetchone()
+        async with self._query_editor_client() as client:
+            path = "/queries/1"
+            stamp = await self._query_revision(client, path, key)
+            data = {"revision": stamp, "query[name]": "New title", "query[visibility]": "2", "keep_definition": "1"}
+            self.assertEqual(409, (await client.post(path, headers=key, data={**data, "sort": "id"})).status_code)
+            self.assertEqual(302, (await client.post(path, headers=key, data=data)).status_code)
+            self.assertEqual(original, self.db.execute(query).fetchone())
+
     async def test_issue_list_authentication_methods_and_action_links(self):
         oauth, key, _ = self._creation_credentials()
         path = "/projects/cookbook/issues"
