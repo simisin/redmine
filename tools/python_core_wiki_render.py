@@ -722,7 +722,15 @@ def _format(text, formatting):
 def issue_fragments(blocks, formatting, links, images, attachments, includes, issues, recent):
     """Keep headings, attachment scope and expansion limits consistent across a single issue."""
     # Keep hidden journal numbers unavailable as heading targets without passing any hidden IDs.
-    targets = HeadingTargets(["history", *blocks], reserved_pattern=re.compile(r"(?:note|change)-[0-9]+"))
+    reserved = ["history", *blocks]
+    if "preview" in blocks:
+        reserved.extend(("issue-form", "files", "message", "log_time", "preview_description", "preview_notes",
+                         "issue_lock_version", "issue_subject", "issue_description", "issue_is_private",
+                         "issue_status_id", "issue_priority_id", "issue_assigned_to_id", "issue_fixed_version_id",
+                         "issue_category_id", "issue_start_date", "issue_due_date", "issue_done_ratio",
+                         "issue_estimated_hours", "issue_notes", "issue_private_notes", "time_entry_hours",
+                         "time_entry_activity_id", "time_entry_comments"))
+    targets = HeadingTargets(reserved, reserved_pattern=re.compile(r"(?:note|change)-[0-9]+"))
     expansions = Expansions(includes, issues=issues, attachments=attachments)
     remaining = MAX_OUTPUT
     result = {}

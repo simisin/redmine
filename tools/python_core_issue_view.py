@@ -9,6 +9,8 @@ from html import escape
 from python_catalog import MAX_BODY
 from python_core_attachments import encoded_filename
 from python_core_downloads import CSP
+from python_core_issue_form import can_edit
+from python_core_issue_updates import issue_source
 from python_core_issues import read_issues
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row
 from python_core_resources import project_wiki, resource_permissions
@@ -130,7 +132,13 @@ def _wiki_context(db, caller, pid, texts, downloads, thumbnails):
     return links, includes, resolve_recent(db, caller, project, sources)
 
 
-def _prepare(db, caller, issue, language, *, wiki_enabled, downloads, thumbnails):
+def _prepare(db, caller, issue, language, *, wiki_enabled, downloads, thumbnails, editor_enabled):
+    if editor_enabled:
+        try:
+            _, access, row = issue_source(db, caller, issue["id"])
+            editor_enabled = can_edit(access, row)
+        except ProjectUnavailable:
+            editor_enabled = False
     statuses = _status_names(db, issue["journals"])
     blocks = {}
     history_size = 0
@@ -142,37 +150,47 @@ def _prepare(db, caller, issue, language, *, wiki_enabled, downloads, thumbnails
                 history_size += sum(len((change[key] or "").encode()) for key in ("old_value", "new_value"))
         if (entry["notes"] or "").strip():
             blocks[f'journal-{entry["id"]}-notes'] = entry["notes"]
+    payload = issue_markup(db, caller, issue["project"]["id"], blocks, issue.get("attachments", []),
+                           language, wiki_enabled, downloads, thumbnails, history_size)
+    return issue, statuses, payload, editor_enabled
+
+
+def issue_markup(db, caller, pid, blocks, files, language, wiki_enabled, downloads, thumbnails, history_size=0):
     texts = list(blocks.values())
     if history_size + sum(len(text.encode()) for text in texts) > MAX_BODY:
         raise ValueError("Excessive issue text")
     if not blocks:
-        return issue, statuses, None
+        return None
     links, includes, recent = {}, {}, {}
     if wiki_enabled and caller.permits_scope("view_wiki_pages"):
-        links, includes, recent = _wiki_context(db, caller, issue["project"]["id"], texts, downloads, thumbnails)
+        links, includes, recent = _wiki_context(db, caller, pid, texts, downloads, thumbnails)
         texts.extend(page["text"] for page in includes.values())
     formatting = wiki_format(db)
-    files = issue.get("attachments", [])
     attachments = {}
     for file in files:
         aid, name = file["id"], file["filename"]
-        path = f"/attachments/{aid}" if "thumbnail_url" in file else f"/attachments/download/{aid}/{encoded_filename(name)}"
+        if file.get("staged"):
+            path = f"/attachments/download/{aid}"
+        else:
+            path = (f"/attachments/{aid}" if "thumbnail_url" in file
+                    else f"/attachments/download/{aid}/{encoded_filename(name)}")
         attachments[name.casefold()] = dict(name=name, path=path)
-    return issue, statuses, dict(blocks=blocks, formatting=formatting, links=links,
-                                 includes=includes, recent=recent, images=image_index(files, thumbnails),
-                                 attachments=attachments, issues=resolve_issues(db, caller, texts, language, formatting))
+    return dict(blocks=blocks, formatting=formatting, links=links, includes=includes, recent=recent,
+                images=image_index(files, thumbnails), attachments=attachments,
+                issues=resolve_issues(db, caller, texts, language, formatting))
 
 
-def _summary(issue, statuses, fragments, downloads):
+def _summary(issue, statuses, fragments, downloads, editor_enabled):
     reference = f'{issue["tracker"]["name"]} #{issue["id"]}'
     subject = escape(issue["subject"])
     badge = " · Private" if issue["is_private"] else ""
     ratio = issue["done_ratio"]
     if type(ratio) is not int or not 0 <= ratio <= 100:
         raise ValueError("Invalid issue progress")
+    edit = f'<a class="journal-link" href="/issues/{issue["id"]}/edit">Edit</a>' if editor_enabled else ""
     parts = [
         _start(f'{reference} · {issue["subject"]}', STYLE),
-        f'<header><p>{escape(issue["project"]["name"])} · {escape(reference)}{badge}</p><h1>{subject}</h1>',
+        f'<header>{edit}<p>{escape(issue["project"]["name"])} · {escape(reference)}{badge}</p><h1>{subject}</h1>',
         f'<progress aria-label="Progress" max="100" value="{ratio}"></progress>{ratio}% complete</header><dl>',
     ]
     for label, value in _fields(issue):
@@ -200,13 +218,16 @@ def _summary(issue, statuses, fragments, downloads):
     return WikiDocument(content, "html", None, policy)
 
 
-def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *, credential, downloads, wiki_enabled=False):
+def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
+                    credential, downloads, wiki_enabled=False, editor_enabled=False):
     if query:
         raise InvalidProjectQuery
     includes = b"include=children,journals" + (b",attachments" if downloads else b"")
-    prepare = partial(_prepare, wiki_enabled=wiki_enabled, downloads=downloads, thumbnails=thumbnails)
-    issue, statuses, payload = read_issues(path, route, includes, nometa, origin, thumbnails, language,
-                                          credential=credential, render_detail=prepare)
+    prepare = partial(_prepare, wiki_enabled=wiki_enabled, downloads=downloads, thumbnails=thumbnails,
+                      editor_enabled=editor_enabled)
+    issue, statuses, payload, editor_enabled = read_issues(
+        path, route, includes, nometa, origin, thumbnails, language, credential=credential, render_detail=prepare,
+    )
     # Release the snapshot before starting the isolated formatter.
     fragments = json.loads(_render(payload)) if payload else {}
-    return _summary(issue, statuses, fragments, downloads)
+    return _summary(issue, statuses, fragments, downloads, editor_enabled)

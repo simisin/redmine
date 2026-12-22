@@ -1,0 +1,213 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Authenticated issue forms and preview fragments for the standalone Python core."""
+
+import json
+import re
+import secrets
+from html import escape
+from pathlib import Path
+
+from python_catalog import MAX_ROWS
+from python_core_attachments import thumbnail_kind
+from python_core_auth import authenticated_snapshot
+from python_core_content_writes import _content_settings, _uploads
+from python_core_issue_form import can_edit, controls
+from python_core_issue_includes import _rows, issue_prose
+from python_core_issue_updates import issue_source, update_issue
+from python_core_issue_view import issue_markup
+from python_core_projects import InvalidProjectQuery, ProjectUnavailable, query_parameters
+from python_core_time_policy import default_activity
+from python_core_wiki_editor import EDITOR_STYLE, FORM_POLICY
+from python_core_wiki_export import WikiDocument, _render, wiki_format
+from python_core_wiki_render import _start
+from python_core_writes import decode_body, identifier, unique_fields
+from python_tracker_xml_route import _text
+from python_trackers_route import _id
+
+ISSUE_EDITOR_PATH = re.compile(r"/issues/(?:(?P<id>[1-9][0-9]{0,18})/edit|(?P<preview>preview))")
+SCRIPT = Path(__file__).with_suffix(".js")
+STYLE = """
+main{box-shadow:0 2px 12px #162f4712}header{border-bottom:1px solid #dbe4ec;margin-bottom:1.5rem}
+header h1{font-size:1.55rem;margin:.45rem 0 1rem}header a{font-weight:600}
+fieldset{border-radius:.65rem;padding:1rem;margin:0}legend{font-weight:700;color:#224f73;padding:0 .35rem}
+.grid{display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(min(15rem,100%),1fr))}
+.grid>*{min-width:0}label input,label select{font-weight:400}textarea{min-height:6rem}
+.check{display:flex;gap:.55rem;align-items:center;font-weight:500}input[type=checkbox]{width:1.1rem;height:1.1rem}
+.prose-field{display:grid;gap:.45rem}.prose-field .actions{justify-content:space-between}
+.preview{background:#f7fafc;border-left:3px solid #12675c;padding:0 1rem;overflow:auto;max-height:30rem}
+.footer{border-top:1px solid #dbe4ec;padding-top:1rem}#message{margin:0;color:#116352}#message.error{color:#963819}#message:empty{display:none}
+:focus-visible{outline:3px solid #155e9c;outline-offset:2px}
+@media(max-width:35rem){body{margin:.5rem auto;padding:0 .4rem}fieldset{padding:.7rem}}
+"""
+
+
+def _preview_files(db, access, issue, data, files, downloads, thumbnails):
+    removed = data.get("deleted_attachment_ids", [])
+    uploads = data.get("uploads", [])
+    if not isinstance(removed, list) or not isinstance(uploads, list) or len(uploads) + len(removed) > MAX_ROWS:
+        raise InvalidProjectQuery
+    if (removed or uploads) and files is None:
+        raise ProjectUnavailable
+    excluded = {identifier(aid) for aid in removed}
+    if excluded:
+        available = controls(db, access, issue, True, False, requested=data).get("deleted_attachment_ids", {})
+        if not excluded.issubset(available):
+            raise ProjectUnavailable
+    errors = []
+    staged = _uploads(db, access.uid, uploads, _content_settings(db), errors)
+    if errors:
+        raise InvalidProjectQuery
+    if not downloads:
+        return []
+    items = []
+    for row in _rows(db, """
+        SELECT id, filename, description FROM attachments
+        WHERE container_type='Issue' AND container_id=? ORDER BY created_on,id
+    """, (issue["id"],)):
+        if row["id"] in excluded:
+            continue
+        name = _text(row["filename"], required=True)
+        if name in (".", "..") or "/" in name or "\\" in name:
+            raise ValueError("Invalid attachment name")
+        item = dict(id=_id(row["id"]), filename=name, description=_text(row["description"]))
+        if thumbnail_kind(name, thumbnails):
+            item["thumbnail_url"] = True
+        items.append(item)
+    for aid, (name, _, description) in staged.items():
+        items.append(dict(id=aid, filename=name, description=description, staged=True))
+    if len(items) > MAX_ROWS:
+        raise InvalidProjectQuery
+    return items
+
+
+def _preview(db, caller, access, issue, headers, body, language, files, downloads, thumbnails, wiki_enabled):
+    def reject(_):
+        raise InvalidProjectQuery
+
+    data = decode_body(headers, body, json_fields=lambda data: data, form_fields=unique_fields, xml_fields=reject)
+    if not isinstance(data, dict) or data.keys() - {"text", "uploads", "deleted_attachment_ids"}:
+        raise InvalidProjectQuery
+    text = data.get("text")
+    if not isinstance(text, str):
+        raise InvalidProjectQuery
+    try:
+        issue_prose(text, True)
+    except ValueError as error:
+        raise InvalidProjectQuery from error
+    items = _preview_files(db, access, issue, data, files, downloads, thumbnails)
+    blocks = {"preview": text} if text.strip() else {}
+    return issue_markup(db, caller, issue["project_id"], blocks, items, language, wiki_enabled, downloads, thumbnails)
+
+
+def issue_editor(path, route, method, credential, query, headers, body, language, *,
+                 host, files, downloads, thumbnails, allow_time, wiki_enabled):
+    origins = [value.lower() for name, value in headers if name == b"origin"]
+    if origins and origins != [b"https://" + host]:
+        raise ProjectUnavailable
+    if route["preview"]:
+        params = query_parameters(query, {"issue_id", "project_id"})
+        iid = identifier(params.get("issue_id"))
+    else:
+        if query:
+            raise InvalidProjectQuery
+        iid = identifier(route["id"])
+        if method == "POST":
+            return update_issue(path, {"id": iid, "format": "json"}, "PATCH", credential, query, headers,
+                                body, language, files=files, allow_time=allow_time, editor=True)
+    with authenticated_snapshot(path, credential) as (db, caller):
+        project, access, issue = issue_source(db, caller, iid)
+        if not can_edit(access, issue):
+            raise ProjectUnavailable
+        if route["preview"]:
+            if params.get("project_id") not in (None, project["identifier"], str(project["id"])):
+                raise InvalidProjectQuery
+            payload = _preview(db, caller, access, issue, headers, body, language, files, downloads,
+                               thumbnails, wiki_enabled)
+        else:
+            fields = controls(db, access, issue, files is not None, allow_time)
+            activity = default_activity(db, project["id"], access.uid) if "time_entry" in fields else None
+            return _form(project, issue, fields, wiki_format(db), activity)
+    fragment = json.loads(_render(payload))["preview"] if payload else ""
+    content = fragment.encode() or b'<p class="empty-preview">Nothing to preview</p>'
+    return WikiDocument(content, "html", None, FORM_POLICY + b"; img-src 'self'")
+
+
+def _select(field, label, choices, current, *, optional=True, model="issue"):
+    html = [f'<label>{label}<select id="{model}_{field}" name="{model}[{field}]">']
+    if optional:
+        html.append('<option value="">Unassigned</option>')
+    if current and current not in choices:
+        html.append(f'<option value="{_id(current)}" selected>Current (#{current})</option>')
+    for key, name in choices.items():
+        selected = " selected" if key == current else ""
+        html.append(f'<option value="{key}"{selected}>{escape(name)}</option>')
+    return "".join(html) + "</select></label>"
+
+
+def _textarea(field, label, text, rows):
+    return f"""<div class="prose-field">
+<div class="actions"><label for="issue_{field}">{label}</label>
+<button type="button" data-preview="{field}" aria-controls="preview_{field}" disabled>Preview {label.lower()}</button></div>
+<textarea class="wiki-edit" id="issue_{field}" name="issue[{field}]" rows="{rows}">
+{escape(text)}</textarea>
+<small data-size="{field}"></small>
+<section id="preview_{field}" class="preview wiki" aria-label="{label} preview" hidden></section></div>"""
+
+
+def _form(project, issue, fields, formatting, activity):
+    iid = _id(issue["id"])
+    version = issue["lock_version"]
+    if type(version) is not int or version < 0:
+        raise ValueError("Invalid lock version")
+    nonce = secrets.token_urlsafe(24)
+    policy = FORM_POLICY + f"; script-src 'nonce-{nonce}'; connect-src 'self'; img-src 'self'".encode()
+    title = escape(_text(issue["subject"], required=True))
+    parts = [_start(f"Edit issue #{iid}", EDITOR_STYLE + STYLE), f"""
+<header><a href="/issues/{iid}">{escape(_text(project["name"], required=True))} / #{iid}</a>
+<h1>Edit issue</h1><p>{title}</p></header>
+<form id="issue-form" action="/issues/{iid}/edit" method="post" data-issue="{iid}">
+<input type="hidden" id="issue_lock_version" name="issue[lock_version]" value="{version}">
+<noscript>Enable JavaScript to preview and save changes.</noscript>"""]
+    if "subject" in fields:
+        parts.append(f'<label>Subject<input name="issue[subject]" id="issue_subject" value="{title}" '
+                     'maxlength="255" required></label>')
+    if "is_private" in fields:
+        checked = " checked" if issue["is_private"] else ""
+        parts.append(f'<label class="check"><input type="checkbox" id="issue_is_private" '
+                     f'name="issue[is_private]" value="1"{checked}>Private issue</label>')
+    if "description" in fields:
+        parts.append(_textarea("description", "Description", issue_prose(issue["description"], True) or "", 10))
+    properties = []
+    for key, label in (("status_id", "Status"), ("priority_id", "Priority"), ("assigned_to_id", "Assignee"),
+                       ("category_id", "Category"), ("fixed_version_id", "Target version")):
+        if key in fields and (fields[key] or issue[key]):
+            properties.append(_select(key, label, fields[key], issue[key], optional=key not in ("status_id", "priority_id")))
+    for key, label, attrs in (("start_date", "Start date", 'type="date"'), ("due_date", "Due date", 'type="date"'),
+                              ("estimated_hours", "Estimated hours", 'type="text"'),
+                              ("done_ratio", "Progress (%)", 'type="number" min="0" max="100"')):
+        if key in fields:
+            value = "" if issue[key] is None else escape(str(issue[key]))
+            properties.append(f'<label>{label}<input {attrs} id="issue_{key}" name="issue[{key}]" value="{value}"></label>')
+    if properties:
+        parts.append('<fieldset><legend>Properties</legend><div class="grid">' + "".join(properties) + '</div></fieldset>')
+    if "time_entry" in fields:
+        parts.append('<fieldset id="log_time"><legend>Log time</legend><div class="grid">'
+                     '<label>Hours<input id="time_entry_hours" name="time_entry[hours]" placeholder="1h 30m"></label>')
+        parts.append(_select("activity_id", "Activity", fields["time_entry"], activity, model="time_entry"))
+        parts.append('<label>Comments<input name="time_entry[comments]" id="time_entry_comments"></label></div></fieldset>')
+    if "notes" in fields:
+        parts.append(_textarea("notes", "Notes", "", 5))
+        if "private_notes" in fields:
+            parts.append('<label class="check"><input type="checkbox" id="issue_private_notes" '
+                         'name="issue[private_notes]" value="1">Private notes</label>')
+    if "uploads" in fields:
+        parts.append('<fieldset><legend>Attachments</legend><label>Upload files<input type="file" multiple id="files"></label>')
+        for aid, filename in fields.get("deleted_attachment_ids", {}).items():
+            parts.append(f'<label class="check"><input type="checkbox" name="issue[deleted_attachment_ids][]" '
+                         f'value="{aid}">Remove {escape(filename)}</label>')
+        parts.append("</fieldset>")
+    parts.append(f"""<p role="status" id="message" aria-live="polite"></p>
+<div class="actions footer"><button type="submit" disabled>Save changes</button>
+<a href="/issues/{iid}">Cancel</a><small>{escape(formatting)} · Version {version}</small></div>
+</form><script nonce="{nonce}">{SCRIPT.read_text(encoding="utf-8")}</script></main></body></html>""")
+    return WikiDocument("".join(parts).encode(), "html", None, policy)

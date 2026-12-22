@@ -397,7 +397,7 @@ def done_ratio(row, settings):
     return row["done_ratio"]
 
 
-def _items(db, rows, access, settings, resolve, *, html=False):
+def _items(db, rows, access, settings, resolve, *, extended_prose=False):
     estimates, times = _totals(db, rows, access)
     people = resolve({_id(r[k]) for r in rows for k in ("author_id", "assigned_to_id") if r[k]})
     items = {}
@@ -415,7 +415,7 @@ def _items(db, rows, access, settings, resolve, *, html=False):
         item["status"]["is_closed"] = _boolean(row["is_closed"])
         if row["parent_id"] is not None:
             item["parent"] = {"id": _id(row["parent_id"])}
-        item.update(subject=_text(row["subject"], required=True), description=issue_prose(row["description"], html),
+        item.update(subject=_text(row["subject"], required=True), description=issue_prose(row["description"], extended_prose),
                     start_date=_date(row["start_date"]), due_date=_date(row["due_date"]),
                     done_ratio=done_ratio(row, settings), is_private=_boolean(row["is_private"]), estimated_hours=_hours(row["estimated_hours"]),
                     total_estimated_hours=_hours(estimates.get(iid, row["estimated_hours"])))
@@ -445,7 +445,8 @@ def issue_item(db, iid, access, *, language=b"", requested=(), origin="", thumbn
     """))
     row = created_row if created_row is not None else issue_row(db, iid)
     resolve = access.resolve_names(db, settings, language)
-    items = _items(db, [row], access, settings, resolve)
+    # Mail and webhooks read persisted issue text. Creation responses retain their API limits.
+    items = _items(db, [row], access, settings, resolve, extended_prose=created_row is None)
     if requested:
         add_includes(db, access, items, requested, True, origin, thumbnails, resolve)
     return items[0]
@@ -568,7 +569,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         if detail and not rows:
             raise ProjectUnavailable if caller else LoginRequired
         resolve = access.resolve_names(db, settings, language)
-        items = _items(db, rows, access, settings, resolve, html=render_detail is not None)
+        items = _items(db, rows, access, settings, resolve, extended_prose=render_detail is not None)
         if items and requested:
             add_includes(db, access, items, requested, bool(detail), origin, thumbnails, resolve,
                          numbered=render_detail is not None)

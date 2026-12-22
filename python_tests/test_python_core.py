@@ -1742,6 +1742,170 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                        for d in e.get("journal", {}).get("details", []) if d["prop_key"] == "child_id"]
         self.assertEqual(["6", "7"], child_links)
 
+    def _issue_editor_client(self, **options):
+        return self._account_client(issue_mode="oauth+api-key", issue_update_mode="oauth+api-key", **options)
+
+    async def test_issue_editor_routes_permissions_and_draft(self):
+        oauth, key, root = self._update_credentials()
+        path = "/issues/1/edit"
+        async with self._account_client(issue_mode="oauth+api-key") as client:
+            self.assertEqual(404, (await client.get(path, headers=key)).status_code)
+            self.assertNotIn('href="/issues/1/edit"', (await client.get("/issues/1", headers=key)).text)
+        async with self._account_client(issue_update_mode="oauth+api-key") as client:
+            self.assertEqual(404, (await client.get(path, headers=key)).status_code)
+        async with self._account_client(issue_mode="oauth", issue_update_mode="oauth+api-key") as client:
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+        async with self._account_client(issue_mode="oauth+api-key", issue_update_mode="oauth") as client:
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+        with self.db:
+            self.db.execute("UPDATE issues SET description=? WHERE id=1", ("</textarea> & <script>",))
+        async with self._issue_editor_client(files=root, attachment_write_mode="oauth") as client:
+            self.assertEqual(401, (await client.get(path)).status_code)
+            self.assertEqual(404, (await client.get("/issues/999/edit", headers=key)).status_code)
+            self.assertEqual(403, (await client.get("/issues/2/edit", headers=key)).status_code)
+            self.assertEqual(405, (await client.put(path, headers=key, json={})).status_code)
+            self.assertEqual(400, (await client.get(path + "?edit=1", headers=key)).status_code)
+            self.assertEqual(403, (await client.post(path, json={}, headers={**key, "Origin": "https://other.example"})).status_code)
+            for headers in (oauth, key):
+                self.assertIn('href="/issues/1/edit"', (await client.get("/issues/1", headers=headers)).text)
+                page = await client.get(path, headers=headers)
+                self.assertEqual(200, page.status_code)
+                self.assertEqual("private, no-store", page.headers["cache-control"])
+                self.assertIn("script-src 'nonce-", page.headers["content-security-policy"])
+                for part in ('id="issue-form"', 'name="issue[lock_version]" value="0"', 'value="Lunch &amp; dinner"',
+                             '&lt;/textarea&gt; &amp; &lt;script&gt;', 'id="issue_status_id"', 'id="issue_notes"',
+                             'id="issue_private_notes"', 'id="issue_assigned_to_id"', '>Feature</option>'):
+                    self.assertIn(part, page.text)
+                self.assertNotIn(">Private</option>", page.text)
+                self.assertEqual(headers == oauth, 'id="files"' in page.text)
+                self.assertEqual(b"", (await client.head(path, headers=headers)).content)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            self.assertNotIn('href="/issues/1/edit"', (await client.get("/issues/1", headers=oauth)).text)
+            self.db.executescript("UPDATE projects SET status=5 WHERE id=1;")
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            self.assertNotIn('href="/issues/1/edit"', (await client.get("/issues/1", headers=key)).text)
+
+    async def test_issue_editor_notes_only_lock_and_revoked_privacy(self):
+        oauth, key, _ = self._update_credentials()
+        path = "/issues/1/edit"
+        data = {"issue": {"lock_version": 0, "notes": "For reviewers", "private_notes": True}}
+        self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues add_issue_notes set_notes_private';")
+        async with self._issue_editor_client() as client:
+            page = await client.get(path, headers=oauth)
+            self.assertIn('id="issue_private_notes"', page.text)
+            self.assertNotIn('id="issue_subject"', page.text)
+            self.assertNotIn('id="issue_description"', page.text)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues add_issue_notes';")
+            self.assertEqual(403, (await client.post(path, headers=oauth, json=data)).status_code)
+            self.assertEqual(403, (await client.post(path, headers=oauth, json={
+                "issue": {"lock_version": 0, "subject": "Not allowed"}})).status_code)
+            self.assertEqual(400, (await client.post(path, headers=key, json={"issue": {"notes": "No lock"}})).status_code)
+            self.assertEqual(204, (await client.post(path, headers=key, json=data)).status_code)
+            data["issue"].pop("private_notes")
+            self.assertEqual(409, (await client.post(path, headers=oauth, json=data)).status_code)
+            self.assertEqual([("For reviewers", 1)], self.db.execute(
+                "SELECT notes,private_notes FROM journals WHERE id>4").fetchall())
+            self.assertEqual(204, (await client.post(path, headers=oauth, data={
+                "issue[notes]": "Public reply", "issue[lock_version]": "1"})).status_code)
+            self.assertEqual(("Public reply", 0), self.db.execute(
+                "SELECT notes,private_notes FROM journals ORDER BY id DESC LIMIT 1").fetchone())
+
+    async def test_issue_editor_preview_file_scope_and_save(self):
+        oauth, key = self._wiki_issue_credentials()
+        root = self.path.parent / "files"
+        self.db.executescript("""
+            UPDATE oauth_access_tokens SET scopes=scopes || ' view_issues edit_issues add_issue_notes';
+            UPDATE attachments SET filename='plan.png' WHERE id=1;
+            UPDATE wiki_contents SET text='**Included**' WHERE page_id=2;
+        """)
+        path = "/issues/preview?issue_id=1&project_id=cookbook"
+        async with self._issue_editor_client(wiki_mode="oauth", files=root, download_mode="oauth",
+                                             attachment_write_mode="oauth+api-key", thumbnails="images") as client:
+            upload = await self._binary(client, oauth, b"draft", "draft.png")
+            data = {"text": "**Test** #1 [[abc]] {{include(abc)}} ![Plan](plan.png) ![New](draft.png)",
+                    "uploads": [{"token": upload["token"]}]}
+            result = await client.post(path, headers=oauth, json=data)
+            self.assertEqual(200, result.status_code)
+            for part in ('<strong>Test</strong>', 'href="/issues/1"', '<strong>Included</strong>',
+                         'src="/attachments/download/1/plan.png"', f'src="/attachments/download/{upload["id"]}"'):
+                self.assertIn(part, result.text)
+            self.assertNotIn(upload["token"], result.text)
+            hidden = await client.put(path, headers=key, json=data)
+            self.assertNotIn("Included", hidden.text)
+            self.assertNotIn("/attachments/", hidden.text)
+            omitted = await client.patch(path, headers=oauth, json=dict(data, deleted_attachment_ids=[1]))
+            self.assertNotIn("/attachments/download/1/", omitted.text)
+            self.assertEqual(400, (await client.post(path.replace("cookbook", "private"), headers=oauth, json=data)).status_code)
+            self.assertEqual(400, (await client.post(path, headers=oauth, json={"text": "x" * 49153})).status_code)
+            self.assertIn("empty-preview", (await client.post(path, headers=key, data={"text": " "})).text)
+            self.assertEqual((None,), self.db.execute(
+                "SELECT container_type FROM attachments WHERE id=?", (upload["id"],)).fetchone())
+            self.assertEqual(4, self.db.execute("SELECT count(*) FROM journals").fetchone()[0])
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_webhook_deliveries").fetchone())
+            other = await self._binary(client, key, b"another", "other.png")
+            with self.db:
+                self.db.execute("UPDATE attachments SET author_id=23 WHERE id=?", (other["id"],))
+            self.assertEqual(400, (await client.post(path, headers=oauth, json={
+                "text": "Test", "uploads": [{"token": other["token"]}]})).status_code)
+            attrs = {"lock_version": 0, "uploads": data["uploads"], "description": "![New](draft.png)"}
+            self.assertEqual(204, (await client.post("/issues/1/edit", headers=oauth, json={"issue": attrs})).status_code)
+            self.assertEqual(("Issue", 1), self.db.execute(
+                "SELECT container_type,container_id FROM attachments WHERE id=?", (upload["id"],)).fetchone())
+            self.assertIn(f'src="/attachments/download/{upload["id"]}/draft.png"',
+                          (await client.get("/issues/1", headers=oauth)).text)
+
+            remove = {"issue": {"lock_version": 1, "deleted_attachment_ids": [upload["id"]]}}
+            self.assertEqual(204, (await client.post("/issues/1/edit", headers=oauth, json=remove)).status_code)
+            self.assertIsNone(self.db.execute("SELECT id FROM attachments WHERE id=?", (upload["id"],)).fetchone())
+
+    async def test_issue_editor_notifies_with_long_description_and_preserves_api_limit(self):
+        oauth, _, _ = self._update_credentials()
+        before = "Before " + "a" * 5000
+        after = "After " + "b" * 5000
+        with self.db:
+            self.db.execute("UPDATE issues SET description=? WHERE id=1", (before,))
+        async with self._issue_editor_client() as client:
+            self.assertIn(before, (await client.get("/issues/1/edit", headers=oauth)).text)
+            data = {"issue": {"lock_version": 0, "description": after}}
+            saved = await client.post("/issues/1/edit", headers=oauth, json=data)
+            self.assertEqual(204, saved.status_code)
+            event = json.loads(self.db.execute(
+                "SELECT payload FROM python_webhook_deliveries WHERE event='issue.updated'").fetchone()[0])
+            self.assertEqual(after, event["data"]["issue"]["description"])
+            changes = event["data"]["journal"]["details"]
+            self.assertIn((before, after), [(change["old_value"], change["value"]) for change in changes])
+            self.assertEqual(503, (await client.get("/issues/1.json", headers=oauth)).status_code)
+            self.assertIn(after, (await client.get("/issues/1", headers=oauth)).text)
+            data["issue"].update(lock_version=1, description="c" * 8193)
+            self.assertEqual(400, (await client.post("/issues/1/edit", headers=oauth, json=data)).status_code)
+
+    async def test_issue_editor_workflow_and_atomic_time_entry(self):
+        oauth, key, _ = self._issue_log_credentials()
+        path = "/issues/1/edit"
+        self.db.executescript("""
+            INSERT INTO workflows VALUES('WorkflowPermission',9,1,1,0,0,0,'subject','readonly');
+            INSERT INTO issue_board_limits VALUES(1,1,1);
+        """)
+        async with self._issue_editor_client(time_entry_write_mode="oauth") as client:
+            self.assertIn('id="log_time"', (await client.get(path, headers=oauth)).text)
+            self.assertNotIn('id="log_time"', (await client.get(path, headers=key)).text)
+            attrs = {"lock_version": 0, "status_id": 1, "subject": "Will be read only"}
+            payload = {"issue": attrs, "time_entry": {"hours": "30m"}}
+            self.assertEqual(403, (await client.post(path, headers=oauth, json=payload)).status_code)
+            attrs.pop("subject")
+            self.assertEqual(422, (await client.post(path, headers=oauth, json=payload)).status_code)
+            self.db.executescript("UPDATE issue_board_limits SET maximum_issues=2;")
+            self.assertIsNone(self.db.execute("SELECT id FROM time_entries WHERE id>6").fetchone())
+            attrs.update(description="none", category_id=1, done_ratio=80, estimated_hours="3h", notes="Reviewed")
+            self.assertEqual(204, (await client.post(path, headers=oauth, json=payload)).status_code)
+            self.assertEqual((1, "none", 1, 80, 3), self.db.execute(
+                "SELECT status_id,description,category_id,done_ratio,estimated_hours FROM issues WHERE id=1").fetchone())
+            self.assertEqual([(1, 0.5)], self.db.execute("SELECT issue_id,hours FROM time_entries WHERE id>6").fetchall())
+            self.assertNotIn('id="issue_subject"', (await client.get(path, headers=oauth)).text)
+            self.assertEqual(409, (await client.post(path, headers=oauth, json=payload)).status_code)
+            self.assertEqual(1, self.db.execute("SELECT count(*) FROM time_entries WHERE id>6").fetchone()[0])
+
     async def test_issue_update_parent_visibility_policy_and_cycles(self):
         oauth, key, _ = self._tree_credentials()
         self.db.executescript("""

@@ -36,6 +36,7 @@ from python_core_projects import (
 )
 from python_core_resources import RESOURCE_PATH, read_resource
 from python_core_issue_deletion import delete_issue
+from python_core_issue_editor import ISSUE_EDITOR_PATH, issue_editor
 from python_core_issue_updates import update_issue
 from python_core_issue_writes import create_issue
 from python_core_issue_view import ISSUE_VIEW_PATH, read_issue_view
@@ -246,6 +247,9 @@ class PythonCore:
         editor = None
         if self.wiki_mode != "off" and self.wiki_write_mode != "off":
             editor = WIKI_EDITOR_PATH.fullmatch(path)
+        issue_form = None
+        if self.issue_mode != "off" and self.issue_update_mode != "off":
+            issue_form = ISSUE_EDITOR_PATH.fullmatch(path)
         wiki_action = None
         if self.wiki_action_mode != "off" and method not in ("GET", "HEAD"):
             wiki_action = WIKI_ACTION_PATH.fullmatch(path)
@@ -262,7 +266,7 @@ class PythonCore:
                 break
         dynamic = (project or action or resource or queries or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or fields or watcher or binary or download
-                   or document_upload or comment or wiki_action or editor)
+                   or document_upload or comment or wiki_action or editor or issue_form)
         expected = encoded_download_path(download) if download and download.re is DOWNLOAD_PATH else path.encode()
         raw = scope.get("raw_path", expected)
         wiki_view = linked and reader in (read_wiki_history, read_wiki_view)
@@ -313,8 +317,8 @@ class PythonCore:
             write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
-        if editor:
-            allowed = ("POST", "PUT", "PATCH") if editor["preview"] else ("GET", "HEAD", "POST")
+        if editor or issue_form:
+            allowed = ("POST", "PUT", "PATCH") if (editor or issue_form)["preview"] else ("GET", "HEAD", "POST")
         elif wiki_action:
             if linked:
                 # Formatted revision URLs also support the existing read methods.
@@ -356,11 +360,11 @@ class PythonCore:
         lengths = [v for k, v in headers if k == b"content-length"]
         optional_body = action or wiki_action or method == "DELETE"
         if (not optional_body and method in ("POST", "PUT", "PATCH")) or resource_write and lengths:
-            digits = 9 if binary else 6 if editor else 4
+            digits = 9 if binary else 6 if editor or issue_form else 4
             if len(lengths) != 1 or not 1 <= len(lengths[0]) <= digits or not lengths[0].isdigit():
                 return await respond(400)
             length = int(lengths[0])
-            if not binary and (length > (EDIT_LIMIT if editor else WRITE_LIMIT) or not length and not optional_body):
+            if not binary and (length > (EDIT_LIMIT if editor or issue_form else WRITE_LIMIT) or not length and not optional_body):
                 return await respond(400)
         if (scope.get("query_string") and (not dynamic or fields or watcher or download)) or any(
             key == b"transfer-encoding" or key == b"content-length" and value != str(length).encode()
@@ -401,7 +405,7 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
-            if (watcher or resource_write or download or wiki_view or issue_view or editor) and not credentials:
+            if (watcher or resource_write or download or wiki_view or issue_view or editor or issue_form) and not credentials:
                 return await respond(401)
             allow_other = False
             if credentials:
@@ -409,7 +413,11 @@ class PythonCore:
                     return await respond(403)
                 header = credentials[0][0]
                 mode = "off"
-                if editor:
+                if issue_form:
+                    if not _accepts(self.issue_update_mode, header):
+                        return await respond(403)
+                    mode = self.issue_mode
+                elif editor:
                     if not _accepts(self.wiki_write_mode, header):
                         return await respond(403)
                     mode = self.wiki_mode
@@ -469,6 +477,18 @@ class PythonCore:
                     nometa = any(k == b"x-redmine-nometa" for k, _ in headers)
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
+                    if issue_form:
+                        result = await asyncio.to_thread(
+                            issue_editor, self.database, issue_form, method, credential, raw_query, headers,
+                            bytes(payload), language, host=self.host, thumbnails=self.thumbnails,
+                            files=self.files if _accepts(self.attachment_write_mode, header) else None,
+                            downloads=self.files is not None and _accepts(self.download_mode, header),
+                            allow_time=_accepts(self.time_entry_write_mode, header),
+                            wiki_enabled=_accepts(self.wiki_mode, header),
+                        )
+                        if isinstance(result, WikiDocument):
+                            return await respond(result.status, result.content, result.headers())
+                        return await respond(result.status, result.body, result.response_headers("json"))
                     if editor:
                         storage = self.files if _accepts(self.attachment_write_mode, header) else None
                         result = await asyncio.to_thread(
@@ -601,6 +621,7 @@ class PythonCore:
                         if credential:
                             if issue_view:
                                 reader = partial(reader, wiki_enabled=_accepts(self.wiki_mode, header),
+                                                 editor_enabled=_accepts(self.issue_update_mode, header),
                                                  downloads=self.files is not None
                                                  and _accepts(self.download_mode, header))
                             elif reader is read_wiki_view:
