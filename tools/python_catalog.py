@@ -584,6 +584,12 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "imports", column) for column in ("settings", "finished", "total_items", "updated_at")
     })
     RUN_TIME_IMPORT = CREATE_TIME_ENTRY | STAGE_IMPORT | {(sqlite3.SQLITE_INSERT, "import_items", None)}
+    RUN_USER_IMPORT = STAGE_IMPORT | {
+        (sqlite3.SQLITE_INSERT, table, None) for table in (
+            "users", "email_addresses", "custom_values", "import_items", "python_user_notifications")
+    }
+    DELIVER_USERS = frozenset((sqlite3.SQLITE_UPDATE, "python_user_notifications", column)
+                              for column in ("state", "sent_on"))
     RUN_ISSUE_IMPORT = STAGE_IMPORT | _ISSUE_TREE | _WEBHOOK | {
         (sqlite3.SQLITE_INSERT, table, None) for table in (
             "issues", "import_items", "issue_relations", "issue_categories", "versions", "python_issue_notifications")

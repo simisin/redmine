@@ -56,6 +56,7 @@ from python_core_time_entries import TIME_PATH, read_time_entries
 from python_core_imports import IMPORT_PATH, import_methods, import_page
 from python_core_time_menu import TIME_FORM, time_form, time_methods
 from python_core_time_writes import TIME_ISSUE_PATH, change_time_entry
+from python_core_user_import import load_cipher
 from python_core_users import DEFAULT_AVATAR_SERVER, USER_PATH, read_user, read_user_index
 from python_core_version_writes import change_version
 from python_core_watchers import WATCHER_PATH, change_watchers
@@ -104,6 +105,7 @@ class PythonCore:
                  news_mode: str = "off", document_mode: str = "off",
                  file_mode: str = "off", attachment_mode: str = "off", search_mode: str = "off",
                  catalog_mode: str = "off", user_index_mode: str = "off", custom_field_mode: str = "off",
+                 user_import_mode: str = "off", user_import_key: Path | None = None,
                  profile_mode: str = "off", watcher_mode: str = "off", category_write_mode: str = "off",
                  version_write_mode: str = "off", relation_write_mode: str = "off",
                  time_entry_write_mode: str = "off", membership_write_mode: str = "off", group_write_mode: str = "off",
@@ -125,7 +127,7 @@ class PythonCore:
                  time_entry_mode, query_mode, query_write_mode,
                  membership_mode, role_mode, group_mode, relation_mode, category_mode, version_mode,
                  wiki_mode, wiki_write_mode, wiki_action_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
-                 catalog_mode, user_index_mode, custom_field_mode, profile_mode, watcher_mode, category_write_mode,
+                 catalog_mode, user_index_mode, user_import_mode, custom_field_mode, profile_mode, watcher_mode, category_write_mode,
                  version_write_mode, relation_write_mode, time_entry_write_mode, membership_write_mode, group_write_mode,
                  project_write_mode, news_write_mode, document_write_mode, attachment_write_mode, download_mode,
                  file_write_mode, document_attachment_mode, news_comment_mode)
@@ -170,6 +172,8 @@ class PythonCore:
         self.search_mode = search_mode
         self.catalog_mode = catalog_mode
         self.user_index_mode = user_index_mode
+        self.user_import_mode = user_import_mode
+        self.user_import_cipher = load_cipher(user_import_key) if user_import_mode != "off" else None
         self.custom_field_mode = custom_field_mode
         if thumbnails not in ("none", "images", "images_and_pdf"):
             raise ValueError("Invalid attachment thumbnail mode")
@@ -248,7 +252,8 @@ class PythonCore:
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
         watcher = WATCHER_PATH.fullmatch(path) if self.watcher_mode != "off" else None
-        wizard = IMPORT_PATH.fullmatch(path) if self.issue_mode != "off" or self.time_entry_mode != "off" else None
+        imports = (self.issue_mode, self.time_entry_mode, self.user_import_mode)
+        wizard = IMPORT_PATH.fullmatch(path) if any(mode != "off" for mode in imports) else None
         time_page = TIME_FORM.fullmatch(path) if self.time_entry_mode != "off" else None
         time_entry = TIME_PATH.fullmatch(path)
         time_issue = TIME_ISSUE_PATH.fullmatch(path) if self.time_entry_write_mode != "off" else None
@@ -468,9 +473,10 @@ class PythonCore:
                 if wizard:
                     allow_issues = _accepts(self.issue_mode, header) and _accepts(self.issue_write_mode, header)
                     allow_time_import = _accepts(self.time_entry_mode, header) and _accepts(self.time_entry_write_mode, header)
-                    if not (allow_issues or allow_time_import):
+                    allow_users = _accepts(self.user_index_mode, header) and _accepts(self.user_import_mode, header)
+                    if not (allow_issues or allow_time_import or allow_users):
                         return await respond(403)
-                    mode = self.issue_mode if allow_issues else self.time_entry_mode
+                    mode = self.user_index_mode if allow_users else self.issue_mode if allow_issues else self.time_entry_mode
                 elif query_form:
                     if not (_accepts(self.query_write_mode, header) and _accepts(self.query_mode, header)):
                         return await respond(403)
@@ -556,7 +562,8 @@ class PythonCore:
                     if query_form or bulk or delete_form or menu or time_page or wizard:
                         if wizard:
                             handler = partial(import_page, self.database, wizard, language=language,
-                                              issues=allow_issues, time=allow_time_import,
+                                              issues=allow_issues, time=allow_time_import, users=allow_users,
+                                              cipher=self.user_import_cipher,
                                               relations=_accepts(self.relation_write_mode, header),
                                               versions=_accepts(self.version_write_mode, header),
                                               categories=_accepts(self.category_write_mode, header))
@@ -807,6 +814,7 @@ class PythonCore:
 def create_app() -> PythonCore:
     """Configure the standalone service explicitly, independently of the Rails front."""
     files = os.environ.get("REDMINE_PYTHON_CORE_FILES")
+    key = os.environ.get("REDMINE_PYTHON_CORE_USER_IMPORT_KEY_FILE")
     return PythonCore(
         database=Path(os.environ["REDMINE_PYTHON_CORE_SQLITE_DB"]),
         files=Path(files) if files else None,
@@ -854,6 +862,8 @@ def create_app() -> PythonCore:
         attachment_mode=os.environ.get("REDMINE_PYTHON_CORE_ATTACHMENT_MODE", "off"),
         search_mode=os.environ.get("REDMINE_PYTHON_CORE_SEARCH_MODE", "off"),
         catalog_mode=os.environ.get("REDMINE_PYTHON_CORE_CATALOG_MODE", "off"),
+        user_import_mode=os.environ.get("REDMINE_PYTHON_CORE_USER_IMPORT_MODE", "off"),
+        user_import_key=Path(key) if key else None,
         user_index_mode=os.environ.get("REDMINE_PYTHON_CORE_USER_INDEX_MODE", "off"),
         custom_field_mode=os.environ.get("REDMINE_PYTHON_CORE_CUSTOM_FIELD_MODE", "off"),
     )

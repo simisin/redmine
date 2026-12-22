@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import python_core_content_mail as content_mail
 import python_core_file_mail as file_mail
 import python_core_issue_mail as issue_mail
+import python_core_user_mail as user_mail
 import python_core_project_jobs as project_jobs
 import python_core_storage as storage
 import python_core_webhook_http as webhook_http
@@ -9614,6 +9615,165 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             UPDATE roles SET permissions=permissions || '- :import_time_entries\n' WHERE id=9;
             UPDATE oauth_access_tokens SET scopes=scopes || ' import_time_entries';
         """)
+
+    def _user_import_credentials(self):
+        oauth, key = self._account_credentials()
+        self._field_schema()
+        self._import_schema()
+        self.db.executescript("""
+            ALTER TABLE users ADD COLUMN hashed_password TEXT;
+            ALTER TABLE users ADD COLUMN salt TEXT;
+            ALTER TABLE users ADD COLUMN mail_notification TEXT;
+            ALTER TABLE email_addresses RENAME TO original_addresses;
+            CREATE TABLE email_addresses(id INTEGER PRIMARY KEY,user_id INTEGER,address TEXT,is_default INTEGER,
+                                         notify INTEGER,created_on TEXT,updated_on TEXT);
+            INSERT INTO email_addresses(user_id,address,is_default,notify)
+                SELECT user_id,address,is_default,1 FROM original_addresses;
+            INSERT INTO email_addresses(user_id,address,is_default,notify) VALUES(23,'owner@example.test',1,1);
+            UPDATE users SET language='en' WHERE id=23;
+            UPDATE tokens SET user_id=23;
+            UPDATE oauth_access_tokens SET resource_owner_id=23,scopes='admin';
+            UPDATE custom_fields SET field_format='list',possible_values='---\n- Red\n- Blue\n' WHERE id=41;
+        """)
+        user_mail.initialize(self.path)
+        self.import_key = self.path.parent / "import.key"
+        self.import_key.write_bytes(secrets.token_bytes(32))
+        self.import_key.chmod(0o600)
+        return tuple({**h, "Origin": "https://redmine.example"} for h in (oauth, key))
+
+    def _user_import_client(self, mode="oauth+api-key", index="oauth+api-key"):
+        return self._account_client(user_import_mode=mode, user_index_mode=index, user_import_key=self.import_key)
+
+    async def _upload_users(self, client, actor, data, notify=False):
+        result = await client.post("/imports", headers=actor, data={"type": "UserImport"},
+                                   files={"file": ("users.csv", data, "text/csv")})
+        self.assertEqual(302, result.status_code)
+        base = result.headers["location"].removesuffix("/settings")
+        options = {"encoding": "UTF-8", "wrapper": '"', "separator": ";", "date_format": "%Y-%m-%d",
+                   "notifications": str(int(notify))}
+        await self._import_step(client, actor, base + "/settings",
+                                {f"import_settings[{k}]": v for k, v in options.items()})
+        return base
+
+    async def _map_users(self, client, actor, base, expected=302, **extra):
+        mapping = dict(login="0", firstname="1", lastname="2", mail="3", **extra)
+        return await self._import_step(client, actor, base + "/mapping",
+                                       {f"import_settings[mapping][{k}]": v for k, v in mapping.items()}, status=expected)
+
+    async def test_user_import_credentials_admin_and_notifications(self):
+        oauth, key = self._user_import_credentials()
+        secret = secrets.token_urlsafe(24)
+        csv = (f"login;firstname;lastname;mail;password;admin;status;language;auth_source;change;skills\n"
+               f"sample;User;One;sample@example.test;{secret};yes;active;JA;;1;Red, Blue\n"
+               "external;User;Two;two@example.test;;no;locked;ab;Directory;0;\n"
+               "pending;User;Three;three@example.test;;no;registered;fr;;0;\n")
+        async with self._user_import_client() as client:
+            base = await self._upload_users(client, oauth, csv.encode(), notify=True)
+            stored = json.loads(self.db.execute("SELECT settings FROM imports").fetchone()[0])
+            self.assertNotIn(secret.encode(), base64.b64decode(stored["data"]))
+            await self._map_users(client, key, base, expected=422, password="4", admin="5")
+            await self._map_users(client, key, base, expected=422, cf_42="4")
+            await self._map_users(client, key, base, expected=422, password="4", cf_42="04")
+            await self._map_users(client, key, base, password="4", admin="5", allow_admin="1", status="6",
+                                  language="7", auth_source="8", must_change_passwd="9", cf_41="10")
+            for suffix in ("/mapping", "/run"):
+                page = await client.get(base + suffix, headers=key, follow_redirects=True)
+                self.assertNotIn(secret, page.text)
+                self.assertNotIn("sample@example.test", page.text)
+            await self._import_step(client, oauth, base + "/run")
+            self.assertIn("3 saved, 0 failed", (await client.get(base, headers=key)).text)
+        self.assertEqual([("sample", 1, 1, "ja", None, 1), ("external", 0, 3, "en", 1, 0),
+                          ("pending", 0, 2, "fr", None, 0)], self.db.execute("""
+            SELECT login,admin,status,language,auth_source_id,must_change_passwd FROM users
+            JOIN import_items ON obj_id=users.id ORDER BY position
+        """).fetchall())
+        self.assertEqual([("Blue",), ("Red",)], self.db.execute("""
+            SELECT value FROM custom_values WHERE customized_type='Principal' AND custom_field_id=41 AND
+                customized_id=(SELECT id FROM users WHERE login='sample') ORDER BY value
+        """).fetchall())
+        self.assertNotIn("data", json.loads(self.db.execute("SELECT settings FROM imports").fetchone()[0]))
+        self.assertNotIn(secret.encode(), self.path.read_bytes())
+        self.assertEqual(2, self.db.execute("SELECT count(*) FROM python_user_notifications WHERE kind='admin'").fetchone()[0])
+        with self.db:
+            self.db.execute("UPDATE users SET admin=0 WHERE id=23")
+            self.db.execute("UPDATE email_addresses SET address='changed@example.test' WHERE address='three@example.test'")
+        messages = [user_mail.queue.claim(self.path)[1] for _ in range(5)]
+        self.assertEqual(2, sum(m is not None for m in messages))
+        self.assertNotIn("X-Redmine-Sender", messages[0])
+        for message in filter(None, messages):
+            self.assertEqual("sample@example.test", message["To"])
+            self.assertNotIn(secret, message.get_body(("plain",)).get_content())
+
+    async def test_user_import_incomplete_rows_and_role_notice_snapshot(self):
+        oauth, _ = self._user_import_credentials()
+        data = (b"Login;First;Last;Email;Admin;Status\nshort;A;B;short@example.test;1\n"
+                b"manager;A;B;manager@example.test;1;active\n")
+        async with self._user_import_client() as client:
+            base = await self._upload_users(client, oauth, data)
+            await self._map_users(client, oauth, base, admin="4", status="5", allow_admin="1")
+            await self._import_step(client, oauth, base + "/run")
+            self.assertIn("1 saved, 1 failed", (await client.get(base, headers=oauth)).text)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM users WHERE login='short'").fetchone())
+        with self.db:
+            self.db.execute("UPDATE users SET login='renamed' WHERE login='manager'")
+        _, message = user_mail.queue.claim(self.path)
+        self.assertIn("manager", message.get_body(("plain",)).get_content())
+        self.assertNotIn("renamed", message.get_body(("plain",)).get_content())
+
+    async def test_user_import_rechecks_role_scope_token_and_key(self):
+        oauth, key = self._user_import_credentials()
+        url = "/users/imports/new"
+        async with self._user_import_client(mode="oauth") as client:
+            self.assertEqual(401, (await client.get(url)).status_code)
+            self.assertEqual(403, (await client.get(url, headers=key)).status_code)
+            self.assertEqual(200, (await client.get(url, headers=oauth)).status_code)
+            base = await self._upload_users(client, oauth, b"L;F;S;M\nnew;U;One;u@example.test\n")
+            await self._map_users(client, oauth, base)
+            with self.db:
+                self.db.execute("UPDATE oauth_access_tokens SET scopes='view_issues'")
+            self.assertEqual(403, (await client.get(base + "/run", headers=oauth)).status_code)
+            self.db.executescript("""
+                UPDATE oauth_access_tokens SET scopes='admin',resource_owner_id=21;
+            """)
+            self.assertEqual(403, (await client.get(base + "/run", headers=oauth)).status_code)
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
+            self.assertEqual(404, (await client.get(base + "/run", headers=oauth)).status_code)
+        async with self._user_import_client(index="off") as client:
+            self.assertEqual(403, (await client.get(url, headers=key)).status_code)
+        self.import_key.write_bytes(secrets.token_bytes(32))
+        async with self._user_import_client() as client:
+            self.assertEqual(503, (await client.get(base + "/run", headers=key)).status_code)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM import_items").fetchone())
+        self.import_key.chmod(0o644)
+        with self.assertRaises(ValueError):
+            self._user_import_client()
+
+    async def test_user_import_domains_policy_duplicates_rollback_and_progress(self):
+        oauth, key = self._user_import_credentials()
+        self.db.executescript("""
+            INSERT INTO settings VALUES('email_domains_allowed','example.test .example.test');
+            INSERT INTO settings VALUES('email_domains_denied','deny.example.test');
+            INSERT INTO settings VALUES('password_required_char_classes','---\n- uppercase\n- special_chars\n');
+        """)
+        valid = "U!" + secrets.token_hex(10)
+        rows = [("ok", "allowed@example.test", valid, ""), ("OK", "x@example.test", valid, ""),
+                ("other2", "TEST@example.test", valid, ""), ("weak", "a@example.test", valid.lower(), ""),
+                ("invalid", "a@example.test", valid, "Unknown"), ("denied", "a@deny.example.test", valid, ""),
+                ("outside", "a@outside.test", valid, ""), ("final", "b@ok.example.test", valid, "")]
+        data = "L;F;S;M;P;A\n" + "".join(f"{login};A;B;{email};{pw};{auth}\n" for login, email, pw, auth in rows)
+        async with self._user_import_client() as client:
+            base = await self._upload_users(client, key, data.encode())
+            await self._map_users(client, key, base, password="4", auth_source="5")
+            with patch("python_core_user_import.enqueue", side_effect=ValueError("Failed")):
+                await self._import_step(client, oauth, base + "/run", status=503)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM users WHERE login='ok'").fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM email_addresses WHERE address='allowed@example.test'").fetchone())
+            _, stale = await self._import_step(client, oauth, base + "/run")
+            self.assertEqual(409, (await client.post(base + "/run", headers=key, data=stale)).status_code)
+            await self._import_step(client, key, base + "/run")
+            self.assertIn("2 saved, 6 failed", (await client.get(base, headers=key)).text)
+        self.assertEqual(6, self.db.execute("SELECT count(*) FROM import_items WHERE message IS NOT NULL").fetchone()[0])
+        self.assertIsNone(self.db.execute("SELECT 1 FROM python_user_notifications").fetchone())
 
     def _issue_import_schema(self):
         self._import_schema()
