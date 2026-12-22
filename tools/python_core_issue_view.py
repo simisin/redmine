@@ -155,9 +155,9 @@ def _prepare(db, caller, issue, language, *, wiki_enabled, downloads, thumbnails
             blocks[f'journal-{entry["id"]}-notes'] = entry["notes"]
     payload = issue_markup(db, caller, issue["project"]["id"], blocks, issue.get("attachments", []),
                            language, wiki_enabled, downloads, thumbnails, history_size)
-    actions = []
     iid = issue["id"]
     pid = issue["project"]["id"]
+    actions = [(f"/projects/{pid}/issues", "Issues")]
     if editor_enabled:
         actions.append((f"/issues/{iid}/edit", "Edit"))
     if creation_enabled and db.execute("SELECT 1 FROM projects WHERE id=? AND status=1", (pid,)).fetchone():

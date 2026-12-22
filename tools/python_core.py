@@ -39,6 +39,7 @@ from python_core_issue_deletion import delete_issue
 from python_core_issue_editor import ISSUE_EDITOR_PATH, ISSUE_NEW_PATH, issue_editor, new_preview
 from python_core_issue_updates import update_issue
 from python_core_issue_writes import create_issue
+from python_core_issue_list import ISSUE_LIST_PATH, read_issue_list
 from python_core_issue_view import ISSUE_VIEW_PATH, read_issue_view
 from python_core_issues import ISSUE_PATH, RELATION_PATH, read_issues, read_queries, read_relations
 from python_core_memberships import MEMBERSHIP_PATH, ROLE_PATH, read_memberships, read_roles
@@ -263,6 +264,7 @@ class PythonCore:
             wiki_action = WIKI_ACTION_PATH.fullmatch(path)
         # Readers that build absolute URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (ISSUE_VIEW_PATH, read_issue_view),
+                                (ISSUE_LIST_PATH, read_issue_list),
                                 (NEWS_PATH, read_news),
                                 (DOCUMENT_PATH, read_documents), (WIKI_PATH, read_wiki),
                                 (WIKI_HISTORY_PATH, read_wiki_history), (WIKI_VIEW_PATH, read_wiki_view),
@@ -272,13 +274,17 @@ class PythonCore:
             linked = pattern.fullmatch(path)
             if linked:
                 break
+        # The extensionless collection accepts both the new issue POST and ordinary list reads.
+        if linked and reader is read_issue_list and method in ("GET", "HEAD"):
+            issue_form = None
+            creating = False
         dynamic = (project or action or resource or queries or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or fields or watcher or binary or download
                    or document_upload or comment or wiki_action or editor or issue_form)
         expected = encoded_download_path(download) if download and download.re is DOWNLOAD_PATH else path.encode()
         raw = scope.get("raw_path", expected)
         wiki_view = linked and reader in (read_wiki_history, read_wiki_view)
-        issue_view = linked and reader is read_issue_view
+        issue_view = linked and reader in (read_issue_view, read_issue_list)
         if issue_view and self.issue_mode == "off":
             return await respond(404)
         if wiki_view and self.wiki_mode == "off":
@@ -326,7 +332,7 @@ class PythonCore:
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
         if creating and not (issue_form["preview"] or issue_form["new"] or issue_form["copy"]):
-            allowed = ("POST",)
+            allowed += ("POST",)
         elif creating and issue_form["copy"]:
             allowed = ("GET", "HEAD")
         elif editor or issue_form:
@@ -631,7 +637,10 @@ class PythonCore:
                             return await respond(400)
                         origin = f"{scheme}://{self.host.decode('ascii')}"
                         if credential:
-                            if issue_view:
+                            if reader is read_issue_list:
+                                reader = partial(reader, queries_enabled=_accepts(self.query_mode, header),
+                                                 creation_enabled=_accepts(self.issue_write_mode, header))
+                            elif issue_view:
                                 reader = partial(reader, wiki_enabled=_accepts(self.wiki_mode, header),
                                                  editor_enabled=_accepts(self.issue_update_mode, header),
                                                  creation_enabled=_accepts(self.issue_write_mode, header),
