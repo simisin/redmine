@@ -43,9 +43,33 @@
   const list = document.querySelector("table .open-menu")?.closest("table");
   if (!list || !window.HTMLDialogElement) return;
   const batch = list.closest("form.batch");
+  if (batch) {
+    const boxes = [...batch.querySelectorAll('input[name="ids[]"]')];
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    batch.querySelector("footer").prepend(toggle);
+    function refreshSelection() {
+      const selection = boxes.filter(box => box.checked);
+      const count = selection.length;
+      toggle.textContent = count === boxes.length ? "Clear selection" : "Select all on page";
+      batch.querySelector("output").textContent = count + " selected";
+      for (const button of batch.querySelectorAll("[data-action]")) {
+        button.disabled = !count || selection.some(box => !box.dataset.actions.split(" ").includes(button.dataset.action));
+      }
+    }
+    toggle.addEventListener("click", () => {
+      const checked = !boxes.every(box => box.checked);
+      for (const box of boxes) box.checked = checked;
+      refreshSelection();
+    });
+    batch.addEventListener("change", refreshSelection);
+    window.addEventListener("pageshow", refreshSelection);
+    refreshSelection();
+  }
   const dialog = document.createElement("dialog");
-  dialog.id = "issue-dialog";
-  dialog.setAttribute("aria-label", "Issue actions");
+  const time = list.hasAttribute("data-time-entries");
+  dialog.id = time ? "time-dialog" : "issue-dialog";
+  dialog.setAttribute("aria-label", time ? "Time entry actions" : "Issue actions");
   const close = document.createElement("button");
   close.type = "button";
   close.textContent = "Close";
@@ -56,18 +80,18 @@
     if (dialog.open) return;
     const message = document.createElement("p");
     message.setAttribute("role", "status");
-    message.textContent = "Loading issue actions…";
+    message.textContent = "Loading actions…";
     dialog.replaceChildren(close, message);
     dialog.showModal();
     const picker = document.querySelector(".picker");
-    for (const input of picker.querySelectorAll('input[name="c[]"]')) {
+    for (const input of picker?.querySelectorAll('input[name="c[]"]') || []) {
       if (input.checked || input.type === "hidden") url.searchParams.append("c[]", input.value);
     }
     try {
       const response = await fetch(url, {mode: "same-origin", redirect: "error"});
       if (!response.ok) throw new Error();
       const page = new DOMParser().parseFromString(await response.text(), "text/html");
-      const actions = page.getElementById("issue-actions");
+      const actions = page.getElementById(time ? "time-actions" : "issue-actions");
       if (!actions) throw new Error();
       message.replaceWith(actions);
     } catch {
@@ -84,7 +108,7 @@
   });
 
   function showRow(event) {
-    const row = event.target.closest("tr.ticket");
+    const row = event.target.closest("tr.ticket, tr.time-entry");
     if (!row) return;
     event.preventDefault();
     const box = row.querySelector('input[name="ids[]"]');

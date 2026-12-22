@@ -4108,6 +4108,63 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native time menu matches Rails activity shortcuts, editable fields and saved rows' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    field = TimeEntryCustomField.generate!(:name => 'Phase', :field_format => 'list', :possible_values => %w[Plan Build])
+    ids = [1, 2]
+    paths = [[1], ids, [1, 4]].map {|selection| "/time_entries/context_menu?#{selection.to_query('ids')}"}
+    pages = native_responses(paths, :auth_headers => headers)
+    paths.zip(pages).each do |path, page|
+      assert_equal 200, page['status'], path
+      native = Nokogiri::HTML(page.fetch('time_html'))
+      get path
+      assert_response :success
+      assert_equal css_select('a.icon-edit:not(.disabled)').any?, native.css('#time-actions nav a:not(.delete)').any?
+      assert_equal css_select('a.icon-del:not(.disabled)').any?, native.css('#time-actions a.delete').any?
+      options = css_select('a[data-method="post"]').filter_map do |link|
+        Rack::Utils.parse_nested_query(URI.parse(link['href']).query).dig('time_entry', 'activity_id')
+      end
+      assert_equal options.sort, native.css("button[name='time_entry[activity_id]']:not([disabled])").pluck('value').sort
+    end
+    form = Nokogiri::HTML(pages[1].fetch('time_html'))
+    key = "time_entry[custom_field_values][#{field.id}]"
+    assert_equal %w[Plan Build __none__], form.css("button[name='#{key}']").pluck('value')
+    data = {'ids[]' => ids, 'revision' => form.at_css('input[name=revision]')['value'], key => 'Build',
+            'time_entry[activity_id]' => '10', 'time_entry[hours]' => '1:15', 'time_entry[comments]' => 'Review'}
+    path = '/time_entries/bulk_update'
+    result = native_responses([path], :auth_headers => headers, :writes => [['POST', data]]).first
+    assert_equal 302, result['status']
+    post path, :params => {:ids => ids, :time_entry => {:custom_field_values => {field.id.to_s => 'Build'},
+                                                       :activity_id => '10', :hours => '1:15', :comments => 'Review'}}
+    assert_response :redirect
+    rows = TimeEntry.where(:id => ids).order(:id).pluck(:id, :activity_id, :hours, :comments)
+    assert_equal rows, result['entries'].select {|r| ids.include?(r.first)}.map {|r| r.values_at(0, 5, 6, 7)}
+    values = CustomValue.where(:customized_type => 'TimeEntry', :custom_field_id => field.id).order(:customized_id)
+    assert_equal values.pluck(:customized_id, :custom_field_id, :value), result['values'].select {|r| r[1] == field.id}
+  end
+
+  test 'native time menu matches Rails deletion and denies inaccessible entries' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    path = '/time_entries/destroy'
+    ids = [1, 2]
+    page = native_responses(["#{path}?#{ids.to_query('ids')}"], :auth_headers => headers).first
+    assert_equal 200, page['status']
+    revision = Nokogiri::HTML(page.fetch('time_html')).at_css('input[name=revision]')['value']
+    data = {'ids[]' => ids, 'revision' => revision, 'confirm' => '1'}
+    result = native_responses([path], :auth_headers => headers, :writes => [['DELETE', data]]).first
+    assert_equal 302, result['status']
+    delete path, :params => {:ids => ids}
+    assert_response :redirect
+    assert_equal TimeEntry.order(:id).ids, result['entries'].map(&:first)
+    token = Token.create!(:user => User.find(4), :action => 'api')
+    denied = native_responses(['/time_entries/context_menu?ids[]=5'], :auth_headers => {'X-Redmine-API-Key' => token.value})
+    assert_equal 404, denied.first['status']
+  end
+
   test 'native issue menu matches Rails actions across one or more projects' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -6698,7 +6755,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   if method in ("GET", "HEAD") and params:
                       request_headers.extend((k.lower().encode(), v.encode()) for k, v in params.items())
                   elif params is not None:
-                      if path.endswith(("/queries", "/bulk_update")):
+                      if path.endswith(("/queries", "/bulk_update")) or path == "/time_entries/destroy":
                           body, media = urlencode(params, doseq=True).encode(), b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
                       elif path.startswith("/uploads."):
@@ -6842,6 +6899,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   result["digest"] = hashlib.sha256(response).hexdigest()
                   if path in ("/issues/1", "/issues/1/edit") or path.endswith(("/issues", "/issues/new", "/copy", "/bulk_edit", "/bulk_update", "/context_menu")):
                       result["issue_html"] = response.decode()
+                  if "/time_entries" in path and not path.endswith((".xml", ".json")):
+                      result["time_html"] = response.decode()
                   if path.endswith("/issues.csv"):
                       result["issue_csv"] = base64.b64encode(response).decode()
                   if path.endswith("/wiki/Another_page"):

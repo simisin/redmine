@@ -27,23 +27,23 @@ from python_tracker_xml_route import _text
 MENU_SCRIPT = Path(__file__).with_suffix(".js")
 MENU_STYLE = """
 .open-menu{display:inline-block;padding:.25rem .5rem;text-decoration:none;font-weight:bold}
-#issue-dialog{width:min(31rem,90vw);max-height:85dvh;box-sizing:border-box;border:1px solid #ccd9e5;
+:is(#issue-dialog,#time-dialog){width:min(31rem,90vw);max-height:85dvh;box-sizing:border-box;border:1px solid #ccd9e5;
  border-radius:1rem;padding:1rem;color:#17344f;box-shadow:0 1rem 4rem #10253933}
-#issue-dialog::backdrop{background:#10253966}
-#issue-dialog>button{float:right;background:#e8f0f7;color:#17344f}
-#issue-actions{overflow-wrap:anywhere}#issue-actions h2{margin:.25rem 0 .8rem;font-size:1.25rem}
-#issue-actions nav,#issue-actions form,.menu-link{display:flex;gap:.5rem;flex-wrap:wrap;
+:is(#issue-dialog,#time-dialog)::backdrop{background:#10253966}
+:is(#issue-dialog,#time-dialog)>button{float:right;background:#e8f0f7;color:#17344f}
+:is(#issue-actions,#time-actions){overflow-wrap:anywhere}:is(#issue-actions,#time-actions) h2{margin:.25rem 0 .8rem;font-size:1.25rem}
+:is(#issue-actions,#time-actions) nav,:is(#issue-actions,#time-actions) form,.menu-link{display:flex;gap:.5rem;flex-wrap:wrap;
  align-items:center;border:none;padding:0;margin:.75rem 0}
-#issue-actions nav a,#issue-actions button{background:#e8f0f7;color:#16486a;text-decoration:none;
+:is(#issue-actions,#time-actions) nav a,:is(#issue-actions,#time-actions) button{background:#e8f0f7;color:#16486a;text-decoration:none;
  font-weight:600;padding:.55rem .8rem;border-radius:.5rem;border:0;cursor:pointer}
-#issue-actions nav a:hover,#issue-actions button:hover,#issue-actions [aria-current=true]{background:#135e58;color:white}
-#issue-actions .delete{color:#97231e;background:#fff0ee}
-#issue-actions details{width:100%;box-sizing:border-box;padding:.55rem .75rem;
+:is(#issue-actions,#time-actions) nav a:hover,:is(#issue-actions,#time-actions) button:hover,:is(#issue-actions,#time-actions) [aria-current=true]{background:#135e58;color:white}
+:is(#issue-actions,#time-actions) .delete{color:#97231e;background:#fff0ee}
+:is(#issue-actions,#time-actions) details{width:100%;box-sizing:border-box;padding:.55rem .75rem;
  border:1px solid #d6e0ea;border-radius:.5rem}
-#issue-actions summary{font-weight:600;cursor:pointer}
-#issue-actions details button{margin:.4rem .25rem 0 0}
-#issue-actions input,#issue-actions select{max-width:100%;box-sizing:border-box}
-#issue-actions .menu-link input{flex:1;min-width:7rem}#issue-actions output{display:block}
+:is(#issue-actions,#time-actions) summary{font-weight:600;cursor:pointer}
+:is(#issue-actions,#time-actions) details button{margin:.4rem .25rem 0 0}
+:is(#issue-actions,#time-actions) input,:is(#issue-actions,#time-actions) select{max-width:100%;box-sizing:border-box}
+:is(#issue-actions,#time-actions) .menu-link input{flex:1;min-width:7rem}:is(#issue-actions,#time-actions) output{display:block}
 """
 LIST = re.compile(r"(?:/projects/[a-zA-Z0-9_-]{1,100})?/issues(?:/gantt|/calendar)?")
 
@@ -113,7 +113,7 @@ def _watchers(db, caller, sources, hidden):
     return "".join(parts)
 
 
-def _buttons(field, label, choices, current):
+def choice_buttons(field, label, choices, current):
     parts = [f"<details><summary>{escape(label)}</summary>"]
     for key, name in choices.items():
         selected = ' aria-current="true" disabled' if str(key) == current else ""
@@ -157,14 +157,14 @@ def _quick(db, sources, hidden, trackers):
         if choices:
             selected = str(issue[name]) if issue[name] is not None else "none"
             label = "Tracker" if name == "tracker_id" else LABELS[name]
-            parts.append(_buttons(f"issue[{name}]", label, choices, selected if single else None))
+            parts.append(choice_buttons(f"issue[{name}]", label, choices, selected if single else None))
     for fid, (field, choices) in custom.items():
         if not choices or field["multiple"]:
             continue
         options_by_value = {k: v for k, v in choices.items() if k and k != "__none__"}
         if fid not in required:
             options_by_value["__none__"] = "None"
-        parts.append(_buttons(f"issue[custom_field_values][{fid}]", _text(field["name"], required=True),
+        parts.append(choice_buttons(f"issue[custom_field_values][{fid}]", _text(field["name"], required=True),
                               options_by_value, current.get(fid)))
     if not parts:
         return ""

@@ -657,6 +657,14 @@ Initialize the [webhook worker](#news-webhooks) and [issue update mail queue](#i
 
 A sharing reduction or project move can also trigger `issue.updated` on the affected issue's project. Check both `issue_updated` and `issue_fixed_version_updated` mail preferences. Compare the exact webhook jobs, journals, locks, recipients and stored project tree with `bundle exec rails test test/integration/api_test/python_core_test.rb -i /version_callbacks/` on SQLite. A queue failure or more than 256 affected issues rolls back the transaction. Keep production writes, attachment-valued fields, Ruby regular expressions and localized decimal input on Rails.
 
+### Time entry list and context menu
+
+Enable `REDMINE_PYTHON_CORE_TIME_ENTRY_MODE` for authenticated HTML at `/time_entries` and `/projects/{key}/time_entries`. Filter by issue ID or date range, or open the spent time link on a visible issue. The list uses the same time visibility, sort and saved-query rules as the time entry API. Use a row link, right-click, Shift+F10 or select up to 100 entries and choose **Actions**. Row links and the selection form work without JavaScript.
+
+The menu at `/time_entries/context_menu` accepts GET, HEAD and same-origin form POST with repeated `ids[]`. All entries must be visible. Editing also requires the [time entry write mode](#time-entry-writes) for the same credential and permission to edit every entry. Choose an activity or supported single-value custom field shared by the selection. Use `/time_entries/{id}/edit` or `/time_entries/bulk_edit` to edit more fields. Review a destination project before moving entries. Blank bulk fields preserve existing values.
+
+Submit URL-encoded forms to `/time_entries/bulk_update`. Stale selections return 409. As in Rails, valid entries can be saved when others fail validation. The 422 page links to failed entries. GET `/time_entries/destroy` reviews the selection. Confirm with POST or DELETE and the deletion revision. Deletion is atomic, including custom values and queued callbacks. Plugin hooks and unsupported fields still require Rails.
+
 ### Time entry writes
 
 Set `REDMINE_PYTHON_CORE_TIME_ENTRY_WRITE_MODE` to `oauth` or `oauth+api-key` on a disposable, plugin-free SQLite database. The default is `off`, independent of time entry reads. Follow the [watcher transport and SQLite requirements](#issue-watcher-writes). Use UTF-8 JSON, XML rooted at `time_entry` or URL-encoded fields with an explicit Content-Length of at most 8 KiB. Omit query strings.
@@ -950,7 +958,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, implement the standalone time entry context menu. Compare project and issue selections, edit and delete permissions, and saved time entries against Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, complete the standalone time entry creation form and spent time report. Compare project and issue defaults, worker grants, grouping, totals and exports against Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 
