@@ -56,6 +56,8 @@ padding:.6rem 0}#columns div,#columns label{display:flex;align-items:center;gap:
 #columns label{flex:1;cursor:pointer}#columns button{background:#e8f0f7;color:#224f73;padding:.3rem .7rem}
 .downloads{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;flex-basis:100%;border-top:1px solid #dde6ee;padding-top:.75rem}
 .downloads button{background:#e8f0f7;color:#224f73}
+.batch{display:block;padding:.6rem}.batch .results{border:0}.batch input{margin-right:.6rem;vertical-align:middle}
+.batch footer{display:flex;align-items:center;gap:1rem;flex-wrap:wrap;padding:.6rem}
 output{font-size:.875rem;color:#435c72}
 @media(max-width:46rem){label{flex:1 1 8rem}.search{flex-basis:100%}
 .results{background:none;border:0}table,tbody,tr{display:block}thead{position:absolute;
@@ -154,7 +156,7 @@ def _navigation(base, params, total_count, offset, limit):
 
 
 def _render(db, access, pid, rows, settings, resolve, metadata, group, page_sizes, *,
-            params, creation_enabled, queries_enabled, query_writes):
+            params, creation_enabled, queries_enabled, query_writes, bulk_enabled):
     base = f"/projects/{pid}/issues" if pid else "/issues"
     title = "Issues"
     if pid:
@@ -190,7 +192,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
                            selected, save_action, metadata["total_count"]))
     parts.append(_navigation(base, params, **metadata))
     if rows:
-        parts.append(table(db, access, rows, settings, resolve, selected, custom))
+        parts.append(table(db, access, rows, settings, resolve, selected, custom, bulk_enabled=bulk_enabled))
     else:
         parts.append("<p>No issues on this page.</p>")
     nonce = secrets.token_urlsafe(24)
@@ -237,7 +239,7 @@ def _parameters(query, *, form=False, fmt=None):
 
 
 def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
-                    credential, creation_enabled, queries_enabled, query_writes=False):
+                    credential, creation_enabled, queries_enabled, query_writes=False, bulk_enabled=False):
     fmt = route["format"]
     params = _parameters(query, fmt=fmt)
     csv_options = export.options(params) if fmt == "csv" else None
@@ -274,6 +276,6 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
         return export.document(table, fmt, csv_options)
     # Preserve only user-supplied filters in links, never a saved query's expanded predicates.
     render = partial(_render, params=params, creation_enabled=creation_enabled, queries_enabled=queries_enabled,
-                     query_writes=query_writes)
+                     query_writes=query_writes, bulk_enabled=bulk_enabled)
     return read_issues(path, {"id": None, "key": key}, urlencode(api).encode(), False, origin, thumbnails,
                        language, credential=credential, render_list=render)

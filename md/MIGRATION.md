@@ -220,7 +220,7 @@ Set `REDMINE_PYTHON_CORE_ISSUE_MODE` to `oauth` or `oauth+api-key` to enable GET
 
 For an authenticated HTML list, open `/issues` or `/projects/{id-or-identifier}/issues` with the same issue read mode. Both routes also accept `.html` and HEAD. Use a trusted same-origin gateway that supplies the credential for navigation and form submissions. The list defaults to open issues, newest first. Search subjects with `q` (up to 128 characters), choose a tracker, priority, status or assignee filter, restrict results to watched issues, select a sort order and page through the results. The smallest configured page size is the default (normally 25), with a maximum of 100. Filters live in the URL. Avoid sensitive search terms.
 
-The list uses the same visibility and saved query checks as the issue API. Enable `REDMINE_PYTHON_CORE_QUERY_MODE` for the same credential to show links to the first 100 visible global and current-project issue queries. Opening a query replaces the manual filters. Saved grouping affects row order only. The list displays timestamps as UTC dates. Creation links require issue creation mode and an eligible project and tracker. The collection POST still submits the new issue form. Bulk changes and session filters remain on Rails.
+The list uses the same visibility and saved query checks as the issue API. Enable `REDMINE_PYTHON_CORE_QUERY_MODE` for the same credential to show links to the first 100 visible global and current-project issue queries. Opening a query replaces the manual filters. Saved grouping affects row order only. The list displays timestamps as UTC dates. Creation links require issue creation mode and an eligible project and tracker. The collection POST still submits the new issue form. Session filters remain on Rails.
 
 Open **Columns**, select the fields to display, adjust their order and press **Apply**. Repeated `c[]` parameters preserve the column order through pagination. The ID remains first. Without an explicit selection the list reads the authorized saved query's columns, then the site defaults. Global defaults include the project. Column changes affect the URL until you save a query. Use **Reset** to return to the unfiltered list. A browser without JavaScript can select fields and apply filters.
 
@@ -313,6 +313,14 @@ Drain update mail separately from creation mail using the local relay. Keep the 
 ```sh
 python3 tools/python_core_issue_mail.py deliver-update-next "$DATABASE" --smtp-port "$SMTP_PORT"
 ```
+
+#### Bulk issue editing
+
+Enable the issue reader and update mode for the same credential and initialize the update mail and webhook queues as described above. Select editable issues on the global or project list and choose **Edit selected issues**. The selection covers one page, up to 100 issues. The editor requires permission to edit attributes on every selected issue. Permission to add notes alone is insufficient.
+
+Use **Review destination** before entering changes to preview project and tracker options. Review the displayed destination on the save form. Project or tracker changes can clear fields and affect subtasks. The form shows shared options for the selected issues. Leave a field blank to keep its current value. Use **Clear** to remove a value. Notes apply to each saved issue. The server checks the final workflow and permissions again on save.
+
+GET or HEAD `/issues/bulk_edit` accepts repeated `ids[]`. The destination preview posts to the same path. Submit URL-encoded changes by POST or PATCH to `/issues/bulk_update` with one `lock_versions[id]` per selected issue. Forward the browser's original HTTPS Origin on form submissions. Reopen the selection after a 409 conflict. A denied edit or unexpected failure rolls back the batch. A 422 validation result lists failed issues and links to a fresh selection of those issues only. Successfully saved issues retain their journals and queued notifications. Use Rails for bulk copying, plugin hooks and selections exceeding the standalone transaction limits.
 
 #### Temporary Pillow restriction
 
@@ -920,7 +928,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, implement authenticated issue bulk editing. Compare the permitted shared fields, workflow rules, validation outcomes and persisted journals with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, implement bulk issue copying. Compare destination permissions, attachments, watchers, descendants and links with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

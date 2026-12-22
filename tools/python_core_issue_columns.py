@@ -7,6 +7,7 @@ from html import escape
 
 from python_catalog import MAX_VALUES, custom_field
 from python_core_issue_includes import _rows
+from python_core_issue_moves import editable
 from python_core_issue_policy import CORE_FIELDS
 from python_core_issues import _hours, _marks, done_ratio
 from python_core_projects import InvalidProjectQuery, timestamp
@@ -197,22 +198,31 @@ def _cell(name, row, settings, people, extra):
     return text
 
 
-def table(db, access, rows, settings, resolve, selected, custom):
+def table(db, access, rows, settings, resolve, selected, custom, *, bulk_enabled=False):
     people, extras = _extras(db, access, rows, selected, resolve, custom)
     parts = ['<div class="results" tabindex="0" role="region" aria-label="Issues">'
              '<table><thead><tr><th scope="col" data-column="id">#</th>']
     for name, label in selected.items():
         parts.append(f'<th scope="col" data-column="{name}">{escape(label)}</th>')
     parts.append("</tr></thead><tbody>")
+    selectable = False
     for row in rows:
         iid = _id(row["id"])
         closed = " closed" if row["is_closed"] else ""
         private = '<span class="private">Private</span>' if row["is_private"] else ""
+        checkbox = ""
+        if bulk_enabled and row["project_status"] == 1 and editable(access, row):
+            selectable = True
+            checkbox = f'<input type="checkbox" name="ids[]" value="{iid}" aria-label="Select issue #{iid}">'
         parts.append(f'<tr id="issue-{iid}" class="ticket{closed}"><th scope="row">'
-                     f'<a href="/issues/{iid}">#{iid}</a>{private}</th>')
+                     f'{checkbox}<a href="/issues/{iid}">#{iid}</a>{private}</th>')
         for name, label in selected.items():
             content = _cell(name, row, settings, people, extras[iid])
             parts.append(f'<td data-column="{name}" data-label="{escape(label)}">{content}</td>')
         parts.append("</tr>")
     parts.append("</tbody></table></div>")
+    if selectable:
+        parts.insert(0, '<form class="batch" method="get" action="/issues/bulk_edit">')
+        parts.append('<footer><button type="submit">Edit selected issues</button>'
+                     '<output aria-live="polite"></output></footer></form>')
     return "".join(parts)

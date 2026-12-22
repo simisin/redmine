@@ -248,64 +248,74 @@ def update_issue(path, route, method, credential, query, headers, body, language
             time = None
         if time and not allow_time:
             raise InvalidProjectQuery
-        move_lock = attrs.get("lock_version", issue["lock_version"])
-        if editor:
-            if not can_edit(access, issue):
-                raise ProjectUnavailable
-            lock = attrs.get("lock_version")
-            if type(lock) not in (int, str) or not re.fullmatch(r"[0-9]{1,19}", str(lock)):
-                raise InvalidProjectQuery
-            if int(lock) != issue["lock_version"]:
-                return WriteResponse(409)
-            source_access = access
-            project, access, target, tracker, status, rules = editor_context(db, project, access, issue, attrs)
-            if "custom_field_values" in attrs:
-                check_custom(custom_controls(db, access, target, source_access, issue, rules), attrs)
-            check_submission(db, access, target, attrs, time, files is not None, allow_time, rules)
-        else:
-            attrs = {key: "" if value == "none" else value for key, value in attrs.items()}
-            project, access, target, tracker = destination(db, project, access, issue, attrs)
-            attrs = _attributes(access, target, attrs)
-            status, rules = _transition(db, access, target, attrs)
-        pid, tid = target["project_id"], target["tracker_id"]
-        original = (issue["project_id"], issue["tracker_id"])
-        if (pid, status["id"]) != (issue["project_id"], issue["status_id"]):
-            if board_slots(db, pid, status["id"]) < 1:
-                return validation_errors(db, access.uid, language,
-                                         [FieldError("status", "error_kanban_wip_limit_reached")], route["format"])
-        settings = _content_settings(db)
-        settings.update(db.execute("""
-            SELECT name,value FROM settings WHERE name IN
-                ('issue_group_assignment','issue_done_ratio','close_duplicate_issues','cross_project_issue_relations',
-                 'cross_project_subtasks','parent_issue_dates','parent_issue_priority','parent_issue_done_ratio')
-        """))
-        now = datetime.now(UTC)
-        today = local_day(db, access.uid, now)
-        errors = []
-        protect_derived_fields(attrs, issue, settings)
-        values = values_for(db, project, access, attrs, tracker, status, rules, today, settings, errors, current=target)
-        tree = IssueTree(db, access, settings, now, issue)
-        values.update(project_id=pid, tracker_id=tid, status_id=status["id"],
-                      parent_id=tree.select(attrs, pid, tracker, status, rules, errors))
-        tree.check_start(values["start_date"], errors)
-        fields = prepare_fields(db, "Issue", pid, iid, attrs, access.roles[pid], caller.admin, today, errors,
-                                tracker=tid, rules=rules, moved_from=original if original != (pid, tid) else None)
-        uploads = _uploads(db, access.uid, attrs.get("uploads", []), settings, errors)
-        _check_reopening(db, issue, values, status, errors)
-        lock = str(move_lock if original != (pid, tid) else attrs.get("lock_version", issue["lock_version"]))
-        if not re.fullmatch(r"[0-9]{1,19}", lock):
+        return apply_update(db, storage, caller, project, access, issue, attrs, language, route["format"],
+                            editor=editor, files=files is not None, allow_time=allow_time, time=time)
+
+
+def apply_update(db, storage, caller, project, access, issue, attrs, language, fmt, *,
+                 editor, files=False, allow_time=False, time=None, bulk=False):
+    """Validate before saving a single authorized issue in the caller's transaction."""
+    iid = issue["id"]
+    move_lock = attrs.get("lock_version", issue["lock_version"])
+    if editor:
+        if not can_edit(access, issue):
+            raise ProjectUnavailable
+        lock = attrs.get("lock_version")
+        if type(lock) not in (int, str) or not re.fullmatch(r"[0-9]{1,19}", str(lock)):
             raise InvalidProjectQuery
-        entry = None
-        if time:
-            entry = prepare_issue_time(db, access, issue, values, status, time, now, errors)
-        if errors or int(lock) != issue["lock_version"]:
-            return validation_errors(db, access.uid, language, errors, route["format"])
-        tree.validate(values)
-        closures = duplicate_closures(db, issue, pid, status, settings, errors)
-        if errors:
-            return validation_errors(db, access.uid, language, errors, route["format"])
-        subtasks = prepare_subtasks(db, project, access, issue, status, today, settings, language, errors)
-        if errors:
-            return validation_errors(db, access.uid, language, errors, route["format"])
-        return _save(db, storage, project, access, issue, attrs, values, fields, tracker, status, uploads,
-                     settings, tree, subtasks, closures, entry)
+        if int(lock) != issue["lock_version"]:
+            return WriteResponse(409)
+        source_access = access
+        project, access, target, tracker, status, rules = editor_context(db, project, access, issue, attrs)
+        if bulk and not editable(access, target):
+            raise ProjectUnavailable
+        if "custom_field_values" in attrs:
+            check_custom(custom_controls(db, access, target, source_access, issue, rules), attrs)
+        check_submission(db, access, target, attrs, time, files, allow_time, rules)
+    else:
+        attrs = {key: "" if value == "none" else value for key, value in attrs.items()}
+        project, access, target, tracker = destination(db, project, access, issue, attrs)
+        attrs = _attributes(access, target, attrs)
+        status, rules = _transition(db, access, target, attrs)
+    pid, tid = target["project_id"], target["tracker_id"]
+    original = (issue["project_id"], issue["tracker_id"])
+    if (pid, status["id"]) != (issue["project_id"], issue["status_id"]):
+        if board_slots(db, pid, status["id"]) < 1:
+            return validation_errors(db, access.uid, language,
+                                     [FieldError("status", "error_kanban_wip_limit_reached")], fmt)
+    settings = _content_settings(db)
+    settings.update(db.execute("""
+        SELECT name,value FROM settings WHERE name IN
+            ('issue_group_assignment','issue_done_ratio','close_duplicate_issues','cross_project_issue_relations',
+             'cross_project_subtasks','parent_issue_dates','parent_issue_priority','parent_issue_done_ratio')
+    """))
+    now = datetime.now(UTC)
+    today = local_day(db, access.uid, now)
+    errors = []
+    protect_derived_fields(attrs, issue, settings)
+    values = values_for(db, project, access, attrs, tracker, status, rules, today, settings, errors, current=target)
+    tree = IssueTree(db, access, settings, now, issue)
+    values.update(project_id=pid, tracker_id=tid, status_id=status["id"],
+                  parent_id=tree.select(attrs, pid, tracker, status, rules, errors))
+    tree.check_start(values["start_date"], errors)
+    fields = prepare_fields(db, "Issue", pid, iid, attrs, access.roles[pid], caller.admin, today, errors,
+                            tracker=tid, rules=rules, moved_from=original if original != (pid, tid) else None)
+    uploads = _uploads(db, access.uid, attrs.get("uploads", []), settings, errors)
+    _check_reopening(db, issue, values, status, errors)
+    lock = str(move_lock if original != (pid, tid) else attrs.get("lock_version", issue["lock_version"]))
+    if not re.fullmatch(r"[0-9]{1,19}", lock):
+        raise InvalidProjectQuery
+    entry = None
+    if time:
+        entry = prepare_issue_time(db, access, issue, values, status, time, now, errors)
+    if errors or int(lock) != issue["lock_version"]:
+        return validation_errors(db, access.uid, language, errors, fmt)
+    tree.validate(values)
+    closures = duplicate_closures(db, issue, pid, status, settings, errors)
+    if errors:
+        return validation_errors(db, access.uid, language, errors, fmt)
+    subtasks = prepare_subtasks(db, project, access, issue, status, today, settings, language, errors)
+    if errors:
+        return validation_errors(db, access.uid, language, errors, fmt)
+    return _save(db, storage, project, access, issue, attrs, values, fields, tracker, status, uploads,
+                 settings, tree, subtasks, closures, entry)
