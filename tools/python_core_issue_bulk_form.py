@@ -60,13 +60,18 @@ def _intersection(left, right):
     return {key: label for key, label in left.items() if key in right}
 
 
-def _edit_controls(db, sources, context):
+def edit_controls(db, sources, context, *, menu_trackers=None):
     for project, access, issue in sources:
         _, dest, target, _, _, rules = editor_context(db, project, access, issue, context.copy())
         if not editable(dest, target):
             raise ProjectUnavailable
         current = controls(db, dest, target, False, False, requested=LABELS, rules=rules)
-        transfer_choices(db, access, issue, target, current, rules)
+        if menu_trackers is None:
+            transfer_choices(db, access, issue, target, current, rules)
+        elif rules.get("tracker_id") != "readonly":
+            # The menu only changes trackers within the current project.
+            current["tracker_id"] = {tid: label for tid, label in menu_trackers.get(project["id"], {}).items()
+                                     if editable(access, dict(issue, tracker_id=tid))}
         yield current, custom_controls(db, dest, target, access, issue, rules)
 
 
@@ -107,7 +112,7 @@ def _widget(name, label, choices, *, selected=None, clear=None, kind="text", mul
 
 def form(db, sources, context, *, empty=False, copy_fields=None, options=None, review_only=False):
     copying = copy_fields is not None
-    fields, custom = shared_fields(copy_fields if copying else _edit_controls(db, sources, context))
+    fields, custom = shared_fields(copy_fields if copying else edit_controls(db, sources, context))
     title = "Bulk copy issues" if copying else "Bulk edit issues"
     parts = [_start(title, STYLE), '<a href="/issues">Issues</a>',
              f'<h1>{title} ({len(sources)})</h1>', '<ul>']

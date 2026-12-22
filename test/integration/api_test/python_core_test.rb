@@ -4108,6 +4108,37 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native issue menu matches Rails actions across one or more projects' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    paths = [[1], [1, 2], [1, 2, 6]].map do |ids|
+      "/issues/context_menu?#{ids.to_query('ids')}&back_url=/issues"
+    end
+    results = native_responses(paths, :auth_headers => headers, :writes => paths.map {['GET', nil]})
+    paths.zip(results).each do |path, result|
+      assert_equal 200, result['status'], path
+      native = Nokogiri::HTML(result['issue_html'])
+      get path
+      assert_response :success
+      links = native.css('#issue-actions nav a')
+      assert_equal css_select('a.icon-edit').first['href'], links.first['href']
+      assert_equal css_select('a.icon-del').any?, links.any? {|link| link['class'] == 'delete'}
+      assert_equal css_select('a.icon-list').any?, links.any? {|link| link.text == 'Filter'}
+      rails_url = URI.parse(css_select('a.icon-copy-link').first['data-clipboard-text'])
+      native_url = URI.parse(native.at_css('input[readonly]')['value'])
+      assert_equal rails_url.path, native_url.path
+      assert_equal Rack::Utils.parse_nested_query(rails_url.query), Rack::Utils.parse_nested_query(native_url.query)
+      %w(status_id priority_id).each do |field|
+        values = css_select('a[data-method="patch"]').filter_map do |link|
+          Rack::Utils.parse_nested_query(URI.parse(link['href']).query).dig('issue', field)
+        end
+        assert_not_empty values
+        assert_equal values.sort, native.css("button[name='issue[#{field}]']:not([disabled])").pluck('value').sort
+      end
+    end
+  end
+
   test 'native issue bulk copy matches Rails fields, attachments, watchers and linked journals' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -6809,7 +6840,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           ).fetchall()
               if credentials:
                   result["digest"] = hashlib.sha256(response).hexdigest()
-                  if path in ("/issues/1", "/issues/1/edit") or path.endswith(("/issues", "/issues/new", "/copy", "/bulk_edit", "/bulk_update")):
+                  if path in ("/issues/1", "/issues/1/edit") or path.endswith(("/issues", "/issues/new", "/copy", "/bulk_edit", "/bulk_update", "/context_menu")):
                       result["issue_html"] = response.decode()
                   if path.endswith("/issues.csv"):
                       result["issue_csv"] = base64.b64encode(response).decode()

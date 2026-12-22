@@ -15,7 +15,7 @@ from python_core_issue_fields import custom_controls, custom_html
 from python_core_issue_form import can_edit, controls, parent_value, transfer_choices
 from python_core_issue_includes import _rows, issue_prose
 from python_core_issue_new import CONTEXT, draft
-from python_core_issue_updates import editor_context, issue_source, update_issue
+from python_core_issue_updates import editor_context, issue_source, update_issue, visible_source
 from python_core_issue_view import issue_markup
 from python_core_issue_writes import create_issue
 from python_core_issues import project_access
@@ -119,7 +119,11 @@ def new_preview(query):
 
 
 def _new_form(path, route, credential, query, method, headers, body, files):
-    params = query_parameters(query, {*CONTEXT, "copy_from", "lock_version", "issue[tracker_id]", "issue[status_id]"})
+    params = query_parameters(query, {*CONTEXT, "copy_from", "lock_version", "issue[tracker_id]",
+                                      "issue[status_id]", "issue[parent_issue_id]"})
+    parent = params.pop("issue[parent_issue_id]", None)
+    if parent is not None and (method == "POST" or route["copy"] or "copy_from" in params):
+        raise InvalidProjectQuery
     for name in ("tracker_id", "status_id"):
         nested = f"issue[{name}]"
         if nested in params:
@@ -145,6 +149,12 @@ def _new_form(path, route, credential, query, method, headers, body, files):
         if result is None:
             return WriteResponse(409)
         project, issue, fields, custom, selection = result
+        if parent is not None:
+            _, _, source = visible_source(db, caller, identifier(parent))
+            if ("parent_issue_id" not in fields or source["project_id"] != project["id"]
+                    or source["was_closed"]):
+                raise ProjectUnavailable
+            issue["parent_issue_id"] = str(source["id"])
         return _form(project, issue, fields, wiki_format(db), None, custom, selection)
 
 

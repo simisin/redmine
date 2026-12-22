@@ -42,6 +42,7 @@ from python_core_issue_editor import ISSUE_EDITOR_PATH, ISSUE_NEW_PATH, issue_ed
 from python_core_issue_updates import update_issue
 from python_core_issue_writes import create_issue
 from python_core_query_editor import QUERY_FORM_PATH, query_editor
+from python_core_issue_menu import context_menu
 from python_core_issue_list import ISSUE_LIST_PATH, read_issue_list
 from python_core_issue_view import ISSUE_VIEW_PATH, read_issue_view
 from python_core_issues import ISSUE_PATH, RELATION_PATH, read_issues, read_queries, read_relations
@@ -257,6 +258,8 @@ class PythonCore:
             query_form = QUERY_FORM_PATH.fullmatch(path)
         delete_form = ("off" not in (self.issue_mode, self.issue_delete_mode)
                        and (path == "/issues/bulk_delete" or path == "/issues" and method == "DELETE"))
+        menu_watch = path == "/issues/context_menu/watchers" and self.watcher_mode != "off"
+        menu = self.issue_mode != "off" and (path == "/issues/context_menu" or menu_watch)
         issue_form = bulk = None
         creating = False
         if self.issue_mode != "off":
@@ -291,7 +294,8 @@ class PythonCore:
             creating = False
         dynamic = (project or action or resource or queries or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or fields or watcher or binary or download
-                   or document_upload or comment or wiki_action or editor or issue_form or query_form or bulk or delete_form)
+                   or document_upload or comment or wiki_action or editor or issue_form or query_form
+                   or bulk or delete_form or menu)
         expected = encoded_download_path(download) if download and download.re is DOWNLOAD_PATH else path.encode()
         raw = scope.get("raw_path", expected)
         wiki_view = linked and reader in (read_wiki_history, read_wiki_view)
@@ -342,7 +346,9 @@ class PythonCore:
             write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
-        if delete_form:
+        if menu:
+            allowed = ("POST",) if menu_watch else ("GET", "HEAD", "POST")
+        elif delete_form:
             allowed = ("DELETE",) if path == "/issues" else ("GET", "HEAD", "POST")
         elif bulk:
             allowed = ("POST", "PATCH") if bulk["save"] else ("GET", "HEAD", "POST")
@@ -395,7 +401,7 @@ class PythonCore:
         length = 0
         lengths = [v for k, v in headers if k == b"content-length"]
         optional_body = action or wiki_action or (method == "DELETE" and not query_form and not delete_form)
-        editing = editor or issue_form or query_form or bulk or delete_form
+        editing = editor or issue_form or query_form or bulk or delete_form or menu
         if (not optional_body and method in ("POST", "PUT", "PATCH", "DELETE")) or resource_write and lengths:
             digits = 9 if binary else 6 if editing else 4
             if len(lengths) != 1 or not 1 <= len(lengths[0]) <= digits or not lengths[0].isdigit():
@@ -452,6 +458,10 @@ class PythonCore:
                 mode = "off"
                 if query_form:
                     if not (_accepts(self.query_write_mode, header) and _accepts(self.query_mode, header)):
+                        return await respond(403)
+                    mode = self.issue_mode
+                elif menu:
+                    if menu_watch and not _accepts(self.watcher_mode, header):
                         return await respond(403)
                     mode = self.issue_mode
                 elif delete_form:
@@ -528,8 +538,15 @@ class PythonCore:
                     nometa = any(k == b"x-redmine-nometa" for k, _ in headers)
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
-                    if query_form or bulk or delete_form:
-                        if delete_form:
+                    if query_form or bulk or delete_form or menu:
+                        if menu:
+                            handler = partial(context_menu, self.database, watching=menu_watch,
+                                              can_edit=_accepts(self.issue_update_mode, header),
+                                              can_create=_accepts(self.issue_write_mode, header),
+                                              can_delete=_accepts(self.issue_delete_mode, header),
+                                              can_watch=_accepts(self.watcher_mode, header),
+                                              can_log=_accepts(self.time_entry_write_mode, header))
+                        elif delete_form:
                             files = self.files if _accepts(self.attachment_write_mode, header) else None
                             handler = partial(bulk_delete, self.database, files=files)
                         elif bulk:

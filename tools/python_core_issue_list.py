@@ -10,8 +10,10 @@ from urllib.parse import parse_qsl, urlencode
 
 import python_core_issue_export as export
 from python_core_issue_columns import choices, table
+from python_core_issue_deletion import selected_ids
 from python_core_issue_form import destination_choices
 from python_core_issue_includes import _rows
+from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE
 from python_core_issues import export_limit, read_issues
 from python_core_projects import InvalidProjectQuery
 from python_core_queries import query_page
@@ -115,6 +117,9 @@ def filter_controls(db, params, trackers):
 
 def _controls(db, base, params, limit, group, page_sizes, trackers, available, selected, save_action, total):
     parts = [f'<form method="get" action="{base}">']
+    if "issue_id" in params:
+        parts.append(f'<input type="hidden" name="issue_id" value="{escape(params["issue_id"])}">'
+                     f'<span>Selected issues · <a href="{base}">Show all</a></span>')
     if "query_id" in params:
         identifier = escape(params["query_id"])
         parts.append(f'<input type="hidden" name="query_id" value="{identifier}"><span>Saved query #{identifier}</span>')
@@ -162,7 +167,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     if pid:
         name = db.execute("SELECT name FROM projects WHERE id=?", (pid,)).fetchone()[0]
         title = _text(name, required=True) + " · Issues"
-    parts = [_start(title, STYLE)]
+    parts = [_start(title, STYLE + MENU_STYLE)]
     if pid:
         parts.append('<a href="/issues">All projects</a>')
     parts.append(f'<header><h1>{escape(title)}</h1>')
@@ -178,7 +183,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
                              (params["query_id"],)).fetchone()
             if rights(db, access, row["project_id"], row)[0]:
                 parts.append(f'<a href="/queries/{params["query_id"]}/edit">Edit query</a>')
-        elif rights(db, access, pid)[0]:
+        elif "issue_id" not in params and rights(db, access, pid)[0]:
             save_action = f"/projects/{pid}/queries/new" if pid else "/queries/new"
     parts.append("</header>")
     if queries_enabled:
@@ -193,16 +198,17 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
                            selected, save_action, metadata["total_count"]))
     parts.append(_navigation(base, params, **metadata))
     if rows:
-        parts.append(table(db, access, rows, settings, resolve, selected, custom, bulk_enabled=bulk_enabled,
+        parts.append(table(db, access, rows, settings, resolve, selected, custom, base=base, bulk_enabled=bulk_enabled,
                            copy_enabled=bool(projects), delete_enabled=delete_enabled))
     else:
         parts.append("<p>No issues on this page.</p>")
     nonce = secrets.token_urlsafe(24)
-    parts.append(f'<script nonce="{nonce}">{SCRIPT.read_text(encoding="utf-8")}</script></main></body></html>')
+    parts.append(f'<script nonce="{nonce}">{SCRIPT.read_text(encoding="utf-8")}</script>'
+                 f'<script nonce="{nonce}">{MENU_SCRIPT.read_text(encoding="utf-8")}</script></main></body></html>')
     content = "".join(parts).encode()
     if len(content) > MAX_OUTPUT:
         raise ValueError("Excessive issue list output")
-    policy = FORM_POLICY + f"; script-src 'nonce-{nonce}'".encode()
+    policy = FORM_POLICY + f"; connect-src 'self'; script-src 'nonce-{nonce}'".encode()
     return WikiDocument(content, "html", None, policy)
 
 
@@ -215,7 +221,7 @@ def _parameters(query, *, form=False, fmt=None):
                           max_num_fields=600 if form else 300, errors="strict")
     except ValueError as error:
         raise InvalidProjectQuery from error
-    allowed = FILTERS | {"sort", "page", "per_page", "limit", "project_id", "query_id"}
+    allowed = FILTERS | {"sort", "page", "per_page", "limit", "project_id", "query_id", "issue_id", "set_filter"}
     if fmt in ("csv", "pdf"):
         allowed.add("query_name")
     if fmt == "csv":
@@ -258,7 +264,9 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
         if "limit" in params:
             raise InvalidProjectQuery
         params["limit"] = params.pop("per_page")
-    if "query_id" in params and params.keys() & FILTERS:
+    if "set_filter" in params and (params.pop("set_filter") != "1" or "issue_id" not in params):
+        raise InvalidProjectQuery
+    if "query_id" in params and params.keys() & (FILTERS | {"issue_id"}):
         raise InvalidProjectQuery
     for name in ("assigned_to_id", "q", "sort", "priority_id", "tracker_id"):
         if params.get(name) == "":
@@ -269,16 +277,18 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
         raise InvalidProjectQuery
     api = params.copy()
     api.pop("c[]", None)
+    # A full selection of 100 IDs can exceed the API query budget even before filtering.
+    issue_ids = selected_ids({"ids": api.pop("issue_id").split(",")}) if "issue_id" in api else ()
     subject = api.pop("q", "").strip()
     if subject:
         api["subject"] = subject
     if fmt in ("csv", "pdf"):
         table = read_issues(path, {"id": None, "key": key}, urlencode(api).encode(), False, origin, thumbnails,
-                            language, credential=credential, exporting=True,
+                            language, credential=credential, exporting=True, issue_ids=issue_ids,
                             render_list=partial(export.snapshot, params=params, title=title))
         return export.document(table, fmt, csv_options)
     # Preserve only user-supplied filters in links, never a saved query's expanded predicates.
     render = partial(_render, params=params, creation_enabled=creation_enabled, queries_enabled=queries_enabled,
                      query_writes=query_writes, bulk_enabled=bulk_enabled, delete_enabled=delete_enabled)
     return read_issues(path, {"id": None, "key": key}, urlencode(api).encode(), False, origin, thumbnails,
-                       language, credential=credential, render_list=render)
+                       language, credential=credential, render_list=render, issue_ids=issue_ids)

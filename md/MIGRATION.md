@@ -314,6 +314,14 @@ Drain update mail separately from creation mail using the local relay. Keep the 
 python3 tools/python_core_issue_mail.py deliver-update-next "$DATABASE" --smtp-port "$SMTP_PORT"
 ```
 
+#### Issue context menu
+
+With authenticated issue reads enabled, open **Actions** on the issue list or use the row menu, right-click or Shift+F10. A checked row uses the current selection. An unchecked row starts a new selection. The row link and selection form also work without JavaScript. Use **Filter** to show selected issues across statuses, or copy the link to share a view subject to the recipient's permissions.
+
+GET, HEAD and same-origin form POST to `/issues/context_menu` accept up to 100 distinct `ids[]`. All must be visible. Write actions require the corresponding mode and permissions. Field shortcuts submit the selected IDs and lock versions to the bulk update form. Its validation, partial success and notification rules apply. Deletion opens the review page only from list, calendar or Gantt paths. Subtask creation checks the parent and project before prefilling the form. Time logging uses the issue time entry API.
+
+Watcher changes require same-origin POST to `/issues/context_menu/watchers`. OAuth self-watch and unwatch require the add and delete watcher scopes respectively. Adding another watcher by ID checks eligibility and the caller's permission across all selected issues before any change. Rails plugin menu hooks remain on Rails.
+
 #### Bulk issue editing
 
 Enable the issue reader and update mode for the same credential and initialize the update mail and webhook queues as described above. Select editable issues on the global or project list and choose **Edit selected issues**. The selection covers one page, up to 100 issues. The editor requires permission to edit attributes on every selected issue. Permission to add notes alone is insufficient.
@@ -942,7 +950,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, implement the standalone issue context menu. Compare the available actions and destinations against Rails for single and multiple selections, tracker permissions and mixed projects. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, implement the standalone time entry context menu. Compare project and issue selections, edit and delete permissions, and saved time entries against Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 
