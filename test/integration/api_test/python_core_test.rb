@@ -4066,6 +4066,61 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native issue bulk edit compares shared controls, saved fields and journals with Rails' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    ids = [2, 1]
+    form_path = '/issues/bulk_edit?ids[]=2&ids[]=1'
+    path = '/issues/bulk_update'
+    data = {'ids[]' => ids, 'notes' => 'Batch review', 'issue[priority_id]' => '7', 'issue[assigned_to_id]' => ''}
+    Issue.where(:id => ids).each {|issue| data["lock_versions[#{issue.id}]"] = issue.lock_version}
+    state = ['SELECT id,priority_id,assigned_to_id,lock_version FROM issues WHERE id IN (1,2) ORDER BY id',
+             'SELECT j.journalized_id,j.user_id,j.notes,d.property,d.prop_key,d.old_value,d.value ' \
+             "FROM journals j JOIN journal_details d ON d.journal_id=j.id WHERE j.notes='Batch review' ORDER BY j.id,d.id"]
+    page, result = native_responses([form_path, path], :auth_headers => headers, :stored_state => state,
+                                    :writes => [['GET', nil], ['POST', data]])
+    assert_equal 200, page['status']
+    native = Nokogiri::HTML(page['issue_html'])
+    get form_path
+    assert_response :success
+    %w(priority_id status_id).each do |key|
+      selector = "select[name='issue[#{key}]'] option"
+      assert_equal css_select(selector).pluck('value').reject(&:blank?).sort,
+                   native.css(selector).pluck('value').reject(&:blank?).sort
+    end
+    post path, :params => {:ids => ids, :notes => 'Batch review', :issue => {:priority_id => '7', :assigned_to_id => ''}}
+    assert_response :redirect
+    assert_equal 302, result['status']
+    assert_equal 2, result['stored_state'].last.size
+    assert_equal state.map {|sql| ActiveRecord::Base.connection.select_rows(sql)}, result['stored_state']
+  ensure
+    token&.destroy!
+  end
+
+  test 'native issue bulk edit retains successful changes on mixed validation results' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    path = '/issues/bulk_update'
+    issues = Issue.where(:id => [1, 2]).order(:id).to_a
+    data = {'ids[]' => [1, 2], 'issue[due_date]' => '2026-04-01', 'notes' => 'Batch dates'}
+    issues.each do |issue|
+      issue.update_columns(:start_date => Date.new(2026, issue.id == 1 ? 3 : 5, 1), :due_date => nil)
+      data["lock_versions[#{issue.id}]"] = issue.lock_version
+    end
+    state = ['SELECT id,due_date,lock_version FROM issues WHERE id IN (1,2) ORDER BY id',
+             "SELECT journalized_id,notes FROM journals WHERE notes='Batch dates' ORDER BY id"]
+    result = native_responses([path], :auth_headers => headers, :stored_state => state, :writes => [['POST', data]]).first
+    post path, :params => {:ids => [1, 2], :notes => 'Batch dates', :issue => {:due_date => '2026-04-01'}}
+    assert_response :success
+    assert_equal 422, result['status']
+    assert_equal [[1, 'Batch dates']], result['stored_state'].last
+    assert_equal state.map {|sql| ActiveRecord::Base.connection.select_rows(sql)}, result['stored_state']
+  ensure
+    token&.destroy!
+  end
+
   test 'native issue list exports match Rails CSV cells for filtered and saved queries' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -6452,7 +6507,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           creation = writes and any(method == "POST" and path.split("?")[0].endswith(("/issues.json", "/issues.xml", "/issues"))
                                     for (method, _), path in zip(writes, sys.argv[7:]))
           updating = seed or version_callbacks or writes and any(
-              "/relations" in path or path.startswith("/issues/") and (method in ("PUT", "PATCH", "DELETE") or path.endswith("/edit"))
+              "/relations" in path or path.startswith("/issues/") and (method in ("PUT", "PATCH", "DELETE") or path.endswith(("/edit", "/bulk_update")))
               for (method, _), path in zip(writes, sys.argv[7:])
           )
           wiki = writes and any("/wiki/" in path for path in sys.argv[7:])
@@ -6512,7 +6567,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   if method in ("GET", "HEAD") and params:
                       request_headers.extend((k.lower().encode(), v.encode()) for k, v in params.items())
                   elif params is not None:
-                      if path.endswith("/queries"):
+                      if path.endswith(("/queries", "/bulk_update")):
                           body, media = urlencode(params, doseq=True).encode(), b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
                       elif path.startswith("/uploads."):
@@ -6654,7 +6709,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           ).fetchall()
               if credentials:
                   result["digest"] = hashlib.sha256(response).hexdigest()
-                  if path in ("/issues/1", "/issues/1/edit") or path.endswith(("/issues", "/issues/new", "/copy")):
+                  if path in ("/issues/1", "/issues/1/edit") or path.endswith(("/issues", "/issues/new", "/copy", "/bulk_edit")):
                       result["issue_html"] = response.decode()
                   if path.endswith("/issues.csv"):
                       result["issue_csv"] = base64.b64encode(response).decode()

@@ -17,7 +17,7 @@ from python_core_query_writes import current, definition, read_definition, remov
 from python_core_wiki_editor import FORM_POLICY
 from python_core_wiki_export import WikiDocument
 from python_core_wiki_render import MAX_OUTPUT, _start
-from python_core_writes import WriteResponse
+from python_core_writes import WriteResponse, check_form_request
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
@@ -34,16 +34,6 @@ legend{font-weight:650}fieldset label{display:inline-flex;align-items:center;mar
 """
 GROUPS_MENU = {"": "No grouping", **{key: key.replace("_", " ").capitalize() for key in sorted(GROUPS)}}
 ROLE_FIELD = "query[role_ids][]"
-
-
-def _submission(headers, host, body):
-    origins = [v.lower() for k, v in headers if k == b"origin"]
-    if origins != [b"https://" + host] or any(k == b"sec-fetch-site" and v != b"same-origin" for k, v in headers):
-        raise ProjectUnavailable
-    media = [v.lower() for k, v in headers if k == b"content-type"]
-    if len(media) != 1 or media[0].split(b";")[0].strip() != b"application/x-www-form-urlencoded":
-        raise InvalidProjectQuery
-    return _parameters(body, form=True)
 
 
 def _validate_text(value):
@@ -136,7 +126,9 @@ def query_editor(path, route, method, credential, query, headers, body, *, host)
     writing = method not in ("GET", "HEAD")
     if query and (writing or route["id"]):
         raise InvalidProjectQuery
-    params = _submission(headers, host, body) if writing else _parameters(query)
+    if writing:
+        check_form_request(headers, host)
+    params = _parameters(body if writing else query, form=writing)
     if not writing and params.keys() - (FILTERS | {"sort", "c[]", "per_page", "limit", "page"}):
         raise InvalidProjectQuery
     override = params.pop("_method", None)

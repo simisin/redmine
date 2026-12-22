@@ -12,7 +12,7 @@ from xml.etree import ElementTree
 
 from python_catalog import document
 from python_core_locale import anonymous_locale, caller_language, format_date, label, language_settings
-from python_core_projects import InvalidProjectQuery
+from python_core_projects import InvalidProjectQuery, ProjectUnavailable
 from python_tracker_xml_route import _escape_text
 
 MAX_BODY = 8192
@@ -31,6 +31,15 @@ def unique_fields(pairs) -> dict:
     if len(fields) != len(pairs):
         raise InvalidProjectQuery
     return fields
+
+
+def check_form_request(headers, host):
+    origins = [v.lower() for k, v in headers if k == b"origin"]
+    if origins != [b"https://" + host] or any(k == b"sec-fetch-site" and v != b"same-origin" for k, v in headers):
+        raise ProjectUnavailable
+    media = [v.lower() for k, v in headers if k == b"content-type"]
+    if len(media) != 1 or media[0].split(b";")[0].strip() != b"application/x-www-form-urlencoded":
+        raise InvalidProjectQuery
 
 
 def decode_body(headers: list, body: bytes, *, json_fields, xml_fields, form_fields):

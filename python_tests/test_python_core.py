@@ -1745,6 +1745,166 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
     def _issue_editor_client(self, **options):
         return self._account_client(issue_mode="oauth+api-key", issue_update_mode="oauth+api-key", **options)
 
+    def _bulk_credentials(self):
+        oauth, key, _ = self._update_credentials()
+        self.db.executescript("""
+            UPDATE issues SET is_private=0 WHERE id=2;
+            UPDATE issues SET subject='Review <draft>',assigned_to_id=21 WHERE id=1;
+            DELETE FROM custom_values WHERE customized_type='Issue' AND custom_field_id=10;
+            INSERT INTO enumerations(id,position,type,name,is_default,active)
+                VALUES(9,2,'IssuePriority','High',0,1);
+        """)
+        return tuple({**header, "Origin": "https://redmine.example"} for header in (oauth, key))
+
+    async def test_issue_bulk_edit_scope_and_shared_fields(self):
+        oauth, key = self._bulk_credentials()
+        path = "/issues/bulk_edit?ids[]=2&ids[]=1"
+        async with self._account_client(issue_mode="oauth") as client:
+            self.assertEqual(404, (await client.get(path, headers=oauth)).status_code)
+            self.assertNotIn("Edit selected issues", (await client.get("/issues", headers=oauth)).text)
+        async with self._account_client(issue_mode="oauth+api-key", issue_update_mode="oauth") as client:
+            self.assertEqual(401, (await client.get(path)).status_code)
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            self.assertEqual(405, (await client.get("/issues/bulk_update", headers=oauth)).status_code)
+            self.assertEqual(400, (await client.get(path + "&ids[]=1", headers=oauth)).status_code)
+            self.assertEqual(400, (await client.get(path + "&copy=1", headers=oauth)).status_code)
+            self.assertEqual(404, (await client.get(path + "&ids[]=99", headers=oauth)).status_code)
+            self.assertEqual(200, (await client.head(path, headers=oauth)).status_code)
+            listing = await client.get("/issues", headers=oauth)
+            self.assertIn('aria-label="Select issue #1"', listing.text)
+            page = await client.get(path, headers=oauth)
+            self.assertEqual(200, page.status_code)
+            self.assertIn("Review &lt;draft&gt;", page.text)
+            self.assertIn('name="lock_versions[2]" value="0"', page.text)
+            self.assertIn('name="issue[custom_field_values][171]"', page.text)
+            self.assertNotIn('name="issue[custom_field_values][172]"', page.text)
+            self.assertNotIn('name="issue[subject]"', page.text)
+            self.db.executescript("""
+                UPDATE issues SET tracker_id=2 WHERE id=2;
+                INSERT INTO workflows VALUES('WorkflowPermission',9,2,2,0,0,0,'priority_id','readonly');
+            """)
+            page = await client.get(path, headers=oauth)
+            self.assertNotIn('name="issue[priority_id]"', page.text)
+            self.assertNotIn('name="issue[custom_field_values][171]"', page.text)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues add_issue_notes';")
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+
+    async def test_issue_bulk_edit_saves_journals_and_detects_conflicts(self):
+        oauth, key = self._bulk_credentials()
+        path = "/issues/bulk_update"
+        data = {"ids[]": ["2", "1"], "lock_versions[1]": "0", "lock_versions[2]": "0",
+                "issue[priority_id]": "9", "issue[assigned_to_id]": "none", "issue[done_ratio]": "",
+                "issue[custom_field_values][171]": "release", "notes": "Shared update"}
+        async with self._issue_editor_client() as client:
+            for origin in ("https://other.example", ""):
+                headers = {**oauth, "Origin": origin}
+                self.assertEqual(403, (await client.post(path, headers=headers, data=data)).status_code)
+            self.assertEqual(400, (await client.post(path, headers=key, json=data)).status_code)
+            self.assertEqual(400, (await client.post(path, headers=key, data={**data, "ids[]": ["1"]})).status_code)
+            self.assertEqual(409, (await client.post(path, headers=oauth, data={**data, "lock_versions[2]": "2"})).status_code)
+            response = await client.patch(path, headers=oauth, data=data)
+            self.assertEqual(302, response.status_code)
+            self.assertEqual("/projects/1/issues", response.headers["location"])
+            self.assertEqual(409, (await client.post(path, headers=key, data=data)).status_code)
+        self.assertEqual([(9, None, 1)] * 2, self.db.execute(
+            "SELECT priority_id,assigned_to_id,lock_version FROM issues WHERE id IN (1,2)").fetchall())
+        self.assertEqual([(1,), (2,)], self.db.execute(
+            "SELECT journalized_id FROM journals WHERE notes='Shared update' ORDER BY id").fetchall())
+        self.assertEqual([(1,), (2,)], self.db.execute(
+            "SELECT customized_id FROM custom_values WHERE custom_field_id=171 AND value='release' ORDER BY id").fetchall())
+        events = [json.loads(row[0])["data"]["issue"]["id"] for row in self.db.execute(
+            "SELECT payload FROM python_webhook_deliveries ORDER BY id")]
+        self.assertEqual([1, 2], events)
+
+    async def test_issue_bulk_edit_mixed_results_and_late_denial(self):
+        oauth, key = self._bulk_credentials()
+        path = "/issues/bulk_update"
+        data = {"ids[]": ["2", "1"], "lock_versions[1]": "0", "lock_versions[2]": "0",
+                "issue[priority_id]": "9", "notes": "Batch"}
+        async with self._issue_editor_client() as client:
+            self.db.executescript("""
+                UPDATE issues SET tracker_id=2 WHERE id=2;
+                INSERT INTO workflows VALUES('WorkflowPermission',9,2,2,0,0,0,'priority_id','readonly');
+            """)
+            self.assertEqual(403, (await client.post(path, headers=oauth, data=data)).status_code)
+            self.assertEqual((8, 0), self.db.execute("SELECT priority_id,lock_version FROM issues WHERE id=1").fetchone())
+            self.assertFalse(self.db.execute("SELECT 1 FROM python_webhook_deliveries").fetchall())
+            self.assertFalse(self.db.execute("SELECT 1 FROM journals WHERE notes='Batch'").fetchall())
+            self.db.executescript("""
+                UPDATE issues SET tracker_id=1,start_date='2026-05-01' WHERE id=2;
+                UPDATE issues SET start_date='2026-03-01' WHERE id=1;
+            """)
+            data["issue[due_date]"] = "2026-04-01"
+            response = await client.post(path, headers=key, data=data)
+            self.assertEqual(422, response.status_code)
+            self.assertIn("Saved 1 of 2", response.text)
+            self.assertIn('href="/issues/bulk_edit?ids%5B%5D=2"', response.text)
+            self.assertEqual([(9, 1), (8, 0)], self.db.execute(
+                "SELECT priority_id,lock_version FROM issues WHERE id IN (1,2) ORDER BY id").fetchall())
+            self.assertEqual([(1,)], self.db.execute("SELECT journalized_id FROM journals WHERE notes='Batch'").fetchall())
+
+    async def test_issue_bulk_edit_respects_wip_and_clear(self):
+        oauth, _ = self._bulk_credentials()
+        self.db.executescript("""
+            INSERT INTO issue_board_limits VALUES(1,1,2);
+            UPDATE issues SET author_id=21 WHERE id=2;
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES('Issue',1,171,'before');
+        """)
+        data = {"ids[]": ["1", "2"], "lock_versions[1]": "0", "lock_versions[2]": "0",
+                "issue[status_id]": "1", "issue[estimated_hours]": "", "clear[]": "issue[estimated_hours]",
+                "issue[custom_field_values][171]": "__none__"}
+        async with self._issue_editor_client() as client:
+            response = await client.post("/issues/bulk_update", headers=oauth, data=data)
+            self.assertEqual(422, response.status_code)
+            self.assertIn("Saved 1 of 2", response.text)
+        self.assertEqual([(1, None), (2, 30)], self.db.execute(
+            "SELECT status_id,estimated_hours FROM issues WHERE id IN (1,2) ORDER BY id").fetchall())
+        self.assertFalse(self.db.execute("SELECT 1 FROM custom_values WHERE custom_field_id=171 AND value='before'").fetchall())
+
+    async def test_issue_bulk_edit_same_tree_reloads_after_parent_move(self):
+        oauth, _, _ = self._subtree_credentials()
+        self.db.executescript("UPDATE issues SET is_private=0 WHERE id=2;")
+        headers = {**oauth, "Origin": "https://redmine.example"}
+        data = {"ids[]": ["2", "1"], "lock_versions[1]": "0", "lock_versions[2]": "0",
+                "issue[project_id]": "2", "notes": "Moved together"}
+        async with self._issue_editor_client() as client:
+            responses = await asyncio.gather(*(client.post("/issues/bulk_update", headers=headers, data=data)
+                                               for _ in range(2)))
+            self.assertEqual([302, 409], sorted(r.status_code for r in responses))
+        self.assertEqual([(1, 2), (2, 2), (5, 2)], self.db.execute(
+            "SELECT id,project_id FROM issues WHERE root_id=1 ORDER BY lft").fetchall())
+        self.assertEqual([(1,), (2,)], self.db.execute(
+            "SELECT journalized_id FROM journals WHERE notes='Moved together' ORDER BY id").fetchall())
+
+    async def test_issue_bulk_edit_read_only_project_and_empty_form(self):
+        oauth, _ = self._bulk_credentials()
+        data = {"ids[]": "1", "lock_versions[1]": "0", "issue[done_ratio]": "", "notes": ""}
+        async with self._issue_editor_client() as client:
+            response = await client.post("/issues/bulk_update", headers=oauth, data=data)
+            self.assertEqual(422, response.status_code)
+            self.assertIn("Choose at least one change", response.text)
+            self.db.executescript("UPDATE projects SET status=5 WHERE id=1;")
+            listing = await client.get("/issues", headers=oauth)
+            self.assertIn('id="issue-1"', listing.text)
+            self.assertNotIn('aria-label="Select issue #1"', listing.text)
+            self.assertEqual(403, (await client.post("/issues/bulk_update", headers=oauth, data=data)).status_code)
+
+    async def test_issue_bulk_edit_destination_and_revocation(self):
+        oauth, _, _ = self._move_credentials()
+        headers = {**oauth, "Origin": "https://redmine.example"}
+        data = {"ids[]": "1", "lock_versions[1]": "0", "issue[project_id]": "2"}
+        async with self._issue_editor_client() as client:
+            page = await client.post("/issues/bulk_edit", headers=headers, data=data)
+            self.assertEqual(200, page.status_code)
+            self.assertIn('name="issue[custom_field_values][173]"', page.text)
+            self.assertNotIn('name="issue[custom_field_values][171]"', page.text)
+            self.assertEqual((1,), self.db.execute("SELECT project_id FROM issues WHERE id=1").fetchone())
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues edit_issues';")
+            self.assertEqual(403, (await client.post("/issues/bulk_update", headers=headers, data=data)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues edit_issues add_issues';")
+            self.assertEqual(302, (await client.post("/issues/bulk_update", headers=headers, data=data)).status_code)
+            self.assertEqual((2, 2), self.db.execute("SELECT project_id,tracker_id FROM issues WHERE id=1").fetchone())
+
     async def test_issue_editor_routes_permissions_and_draft(self):
         oauth, key, root = self._update_credentials()
         path = "/issues/1/edit"
