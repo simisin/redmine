@@ -4026,6 +4026,46 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native query editor writes Rails issue query filters, sort, columns and role associations' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    path = '/projects/ecookbook/queries'
+    name = 'Recipe issues'
+    columns = %w(subject priority author)
+    fields = %w(type project_id user_id name description visibility filters column_names sort_criteria group_by)
+    data = {'query[name]' => name, 'query[description]' => 'A & B', 'query[visibility]' => '1',
+            'query[role_ids][]' => %w(1 2), 'tracker_id' => '1', 'status_id' => 'open',
+            'q' => 'recipes', 'c[]' => columns, 'sort' => 'id:desc', 'group_by' => 'priority'}
+    state = ["SELECT #{fields.join(',')} FROM queries WHERE name='Recipe issues'",
+             "SELECT role_id FROM queries_roles WHERE query_id=(SELECT id FROM queries WHERE name='Recipe issues') ORDER BY role_id"]
+    result = native_responses([path], :auth_headers => headers, :writes => [['POST', data]], :stored_state => state).first
+    assert_equal 302, result['status']
+    stored, assignments = result['stored_state']
+    assert_equal 1, stored.size
+    native = IssueQuery.instantiate(fields.zip(stored.first).to_h)
+    native.association(:roles).target = Role.where(:id => assignments.flatten).to_a
+    assert native.valid?, native.errors.full_messages.join(', ')
+    post path, :params => {
+      :f => %w(status_id tracker_id subject), :op => {'status_id' => 'o', 'tracker_id' => '=', 'subject' => '~'},
+      :v => {'status_id' => [''], 'tracker_id' => ['1'], 'subject' => ['recipes']},
+      :query => {:name => name, :description => 'A & B', :visibility => '1', :role_ids => %w(1 2)},
+      :sort => 'id:desc', :group_by => 'priority', :c => columns
+    }
+    assert_response :redirect
+    saved = IssueQuery.find_by!(:name => name)
+    assert_equal saved.role_ids.sort, assignments.flatten
+    assert_equal saved.attributes.slice(*fields), native.attributes.slice(*fields)
+    assert_not_empty saved.issues
+    assert_equal saved.issues.map(&:id), native.issues.map(&:id)
+    page = native_responses(["/projects/1/issues?query_id=#{saved.id}"], :auth_headers => headers).first
+    assert_equal 200, page['status']
+    assert_equal saved.issues.map {|issue| "issue-#{issue.id}"}, Nokogiri::HTML(page['issue_html']).css('tr.ticket').pluck('id')
+  ensure
+    saved&.destroy!
+    token&.destroy!
+  end
+
   test 'native issue list matches visible Rails rows across projects, filters and pages' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -6318,7 +6358,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       from contextlib import closing
       from datetime import datetime
       from pathlib import Path
-      from urllib.parse import unquote
+      from urllib.parse import unquote, urlencode
       sys.path.insert(0, sys.argv[1])
       from python_core import PythonCore
       import python_core_attachment_writes
@@ -6416,7 +6456,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3], download_mode=mode,
                            files=files, avatar_server=sys.argv[6], attachment_write_mode=mode if binary else "off",
                            account_mode=mode, profile_mode=mode, project_mode=mode, issue_mode=mode, watcher_mode=mode,
-                           time_entry_mode=mode, time_entry_write_mode=mode, query_mode=mode, membership_mode=mode,
+                           time_entry_mode=mode, time_entry_write_mode=mode, query_mode=mode, query_write_mode=mode,
+                           membership_mode=mode,
                            membership_write_mode=mode, role_mode=mode, group_mode=mode, group_write_mode=mode,
                            relation_mode=mode, relation_write_mode=mode, category_mode=mode, category_write_mode=mode,
                            version_mode=mode, version_write_mode=mode, project_write_mode=mode,
@@ -6441,7 +6482,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   if method in ("GET", "HEAD") and params:
                       request_headers.extend((k.lower().encode(), v.encode()) for k, v in params.items())
                   elif params is not None:
-                      if path.startswith("/uploads."):
+                      if path.endswith("/queries"):
+                          body, media = urlencode(params, doseq=True).encode(), b"application/x-www-form-urlencoded"
+                          request_headers.append((b"origin", b"https://www.example.com"))
+                      elif path.startswith("/uploads."):
                           body, media = params.encode(), b"application/octet-stream"
                       else:
                           body, media = json.dumps(params).encode(), b"application/json"
