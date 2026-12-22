@@ -2838,6 +2838,160 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return credentials
 
+    def _new_issue_client(self, **options):
+        return self._account_client(issue_mode="oauth+api-key", issue_write_mode="oauth+api-key", **options)
+
+    async def test_issue_create_form_gates_defaults_and_refresh(self):
+        oauth, key, root = self._creation_credentials()
+        path = "/projects/cookbook/issues/new"
+        for options in ({"issue_mode": "oauth"}, {"issue_write_mode": "oauth"}):
+            async with self._account_client(**options) as client:
+                self.assertEqual(404, (await client.get(path, headers=oauth)).status_code)
+        async with self._account_client(issue_mode="oauth+api-key", issue_write_mode="oauth") as client:
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            self.assertEqual(401, (await client.get(path)).status_code)
+            self.assertEqual(403, (await client.get(path, headers={**oauth, "Origin": "https://example.com"})).status_code)
+        self.db.executescript("""
+            ALTER TABLE enumerations ADD COLUMN position_name TEXT;
+            INSERT INTO projects_trackers VALUES(1,2);
+            UPDATE trackers SET default_status_id=1 WHERE id=2;
+            INSERT INTO workflows VALUES('WorkflowPermission',9,2,1,0,0,0,'description','readonly');
+            INSERT INTO settings VALUES('default_issue_due_date_offset','3');
+        """)
+        async with self._new_issue_client(files=root, attachment_write_mode="oauth") as client:
+            for headers in (oauth, key):
+                summary = await client.get("/issues/1", headers=headers)
+                self.assertIn('href="/projects/1/issues/new"', summary.text)
+                self.assertNotIn('/issues/1/copy"', summary.text)
+                for url in (path, "/issues/new", "/issues/new?project_id=1"):
+                    draft = await client.get(url, headers=headers)
+                    self.assertEqual(200, draft.status_code)
+                    self.assertEqual("private, no-store", draft.headers["cache-control"])
+                    self.assertEqual(b"", (await client.head(url, headers=headers)).content)
+                    for text in ('action="/projects/1/issues"', 'id="issue_subject"', 'id="issue_description"',
+                                 'id="issue_tracker_id"', 'id="issue_status_id"', 'value="stable"',
+                                 'name="issue[watcher_user_ids][]"', '>Create and continue</button>'):
+                        self.assertIn(text, draft.text)
+                    self.assertNotIn('id="issue_notes"', draft.text)
+                    self.assertNotIn('id="issue_custom_field_values_172"', draft.text)
+                    self.assertNotIn('id="issue_lock_version"', draft.text)
+                    self.assertEqual(headers == oauth, 'id="files"' in draft.text)
+            changed = await client.post(path, headers=oauth, data={"issue[tracker_id]": "2"})
+            self.assertEqual(200, changed.status_code)
+            self.assertIn('value="2" selected>Task', changed.text)
+            self.assertNotIn('id="issue_description"', changed.text)
+            self.assertNotIn('id="issue_custom_field_values_171"', changed.text)
+            for query in ("tracker_id=99", "status_id=99"):
+                self.assertEqual(403, (await client.get(path + "?" + query, headers=oauth)).status_code)
+            for query in ("tracker_id=2&issue[tracker_id]=1", "project_id=2", "unknown=1", "lock_version=0"):
+                self.assertEqual(400, (await client.get(path + "?" + query, headers=key)).status_code)
+            self.assertEqual(403, (await client.get("/projects/2/issues/new", headers=key)).status_code)
+            self.assertEqual(404, (await client.get("/issues/1/edit", headers=key)).status_code)
+            self.assertEqual(404, (await client.post("/projects/2/issues/preview?project_id=1", headers=oauth,
+                                                     json={"text": "Review"})).status_code)
+            draft = await client.post("/issues/preview?project_id=1", headers=oauth, json={"text": "Review #1"})
+            self.assertEqual(200, draft.status_code)
+            self.assertIn('href="/issues/1"', draft.text)
+            self.assertEqual(404, (await client.post("/issues/preview?issue_id=1", headers=oauth,
+                                                     json={"text": "Review"})).status_code)
+            self.assertEqual((5,), self.db.execute("SELECT count(*) FROM issues").fetchone())
+
+    async def test_issue_create_form_validation_attachments_and_rollback(self):
+        oauth, key, root = self._creation_credentials()
+        webhooks.initialize(self.path)
+        path = "/projects/1/issues"
+        async with self._new_issue_client(files=root, attachment_write_mode="oauth") as client:
+            upload = await self._binary(client, oauth, b"report")
+            attrs = {"subject": "Created by form", "project_id": 1, "tracker_id": 1, "status_id": 2,
+                     "custom_field_values": {"171": "release"}, "watcher_user_ids": [21],
+                     "uploads": [{"token": upload["token"]}]}
+            self.assertEqual(403, (await client.post(path, headers=key, json={"issue": attrs})).status_code)
+            for denied in ({"author_id": 23}, {"status_id": 1}, {"tracker_id": 2}, {"parent_issue_id": 1},
+                           {"custom_field_values": {"172": "no"}}, {"watcher_user_ids": [999]}, {"is_private": True}):
+                response = await client.post(path, headers=oauth, json={"issue": {**attrs, **denied}})
+                self.assertEqual(403, response.status_code, denied)
+            self.assertEqual(422, (await client.post(path, headers=oauth, json={"issue": {**attrs, "subject": ""}})).status_code)
+            self.assertEqual((None,), self.db.execute("SELECT container_id FROM attachments WHERE id=?", (upload["id"],)).fetchone())
+            self.assertEqual((0,), self.db.execute("SELECT count(*) FROM python_issue_notifications").fetchone())
+            self.assertEqual((0,), self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone())
+            response = await client.post(path, headers=oauth, json={"issue": attrs})
+            self.assertEqual(201, response.status_code)
+            self.assertEqual("https://redmine.example/issues/6", response.headers["location"])
+            self.assertEqual(b"", response.content)
+            item = (await client.get("/issues/6.json?include=attachments", headers=key)).json()["issue"]
+            self.assertEqual("Created by form", item["subject"])
+            self.assertEqual(upload["id"], item["attachments"][0]["id"])
+            self.assertEqual("release", item["custom_fields"][0]["value"])
+            self.assertEqual((1,), self.db.execute("SELECT count(*) FROM python_issue_notifications").fetchone())
+            self.assertEqual((1,), self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone())
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+            self.assertEqual(403, (await client.post("/issues", headers=oauth, json={"issue": attrs})).status_code)
+
+    async def test_issue_create_form_copy_options_lock_and_permissions(self):
+        oauth, key, _ = self._copy_credentials()
+        path = "/projects/1/issues/1/copy"
+        async with self._new_issue_client() as client:
+            self.assertIn(f'href="{path}"', (await client.get("/issues/1", headers=oauth)).text)
+            for url in (path, "/issues/new?project_id=1&copy_from=1&lock_version=3"):
+                draft = await client.get(url, headers=oauth)
+                self.assertEqual(200, draft.status_code)
+                for text in ('value="Lunch &amp; dinner"', 'value="branch"', 'id="copy_attachments"',
+                             'id="copy_subtasks"', 'id="link_copy"', 'name="issue[lock_version]" value="3"'):
+                    self.assertIn(text, draft.text)
+                self.assertNotIn('id="issue_notes"', draft.text)
+            self.assertEqual(409, (await client.get(path + "?lock_version=2", headers=key)).status_code)
+            self.assertEqual(405, (await client.post(path, headers=oauth, json={})).status_code)
+            data = {"copy_from": "1", "link_copy": "1", "copy_subtasks": "1", "copy_attachments": "1",
+                    "issue[project_id]": "1", "issue[subject]": "Copied by form"}
+            self.assertEqual(400, (await client.post("/issues", headers=oauth, data=data)).status_code)
+            data["issue[lock_version]"] = "2"
+            self.assertEqual(409, (await client.post("/issues", headers=oauth, data=data)).status_code)
+            self.assertEqual((5,), self.db.execute("SELECT count(*) FROM issues").fetchone())
+            data["issue[lock_version]"] = "3"
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='add_issues view_issues';")
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            self.assertEqual(403, (await client.post("/issues", headers=oauth, data=data)).status_code)
+            response = await client.post("/projects/1/issues", headers=key, data=data)
+            self.assertEqual(201, response.status_code)
+            self.assertEqual([(6, None), (7, 6)], self.db.execute(
+                "SELECT id,parent_id FROM issues WHERE id>=6 ORDER BY id").fetchall())
+            self.assertEqual([(1, 6), (2, 7)], self.db.execute(
+                "SELECT issue_from_id,issue_to_id FROM issue_relations WHERE relation_type='copied_to' ORDER BY id").fetchall())
+            self.assertIn((23,), self.db.execute("SELECT user_id FROM watchers WHERE watchable_id=6").fetchall())
+            self.assertEqual([(6, 0)], self.db.execute(
+                "SELECT container_id,downloads FROM attachments WHERE disk_filename='manual.png' AND container_id=6").fetchall())
+
+    async def test_issue_create_form_copy_link_failure_rolls_back(self):
+        _, key, _ = self._copy_credentials()
+        async with self._new_issue_client() as client:
+            data = {"copy_from": 1, "link_copy": "1", "issue": {"lock_version": 3, "parent_issue_id": 1}}
+            before = list(self.db.iterdump())
+            response = await client.post("/projects/1/issues", headers=key, json=data)
+            self.assertEqual(403, response.status_code)
+            self.assertEqual(before, list(self.db.iterdump()))
+
+    async def test_issue_create_form_copy_cross_project_visibility(self):
+        _, key, _ = self._copy_credentials()
+        self.db.executescript("""
+            INSERT INTO projects_trackers VALUES(2,1);
+            INSERT INTO member_roles VALUES(5,9,11,NULL);
+            DELETE FROM member_roles WHERE member_id=1 AND role_id=8;
+            INSERT INTO custom_fields_roles VALUES(172,8);
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES('Issue',1,172,'restricted');
+            INSERT INTO settings VALUES('link_copied_issue','no'),('copy_attachments_on_issue_copy','no');
+        """)
+        async with self._new_issue_client() as client:
+            draft = await client.get("/projects/2/issues/1/copy", headers=key)
+            self.assertEqual(200, draft.status_code)
+            self.assertNotIn('value="restricted"', draft.text)
+            self.assertNotIn('id="copy_attachments"', draft.text)
+            data = {"copy_from": 1, "copy_attachments": "1", "issue": {"lock_version": 3}}
+            self.assertEqual(400, (await client.post("/projects/2/issues", headers=key, json=data)).status_code)
+            data.pop("copy_attachments")
+            self.assertEqual(201, (await client.post("/projects/2/issues", headers=key, json=data)).status_code)
+            self.assertEqual(("safe",), self.db.execute(
+                "SELECT value FROM custom_values WHERE custom_field_id=172 AND customized_id=6").fetchone())
+
     async def test_issue_create_copy_options_and_atomic_failure(self):
         oauth, _, _ = self._copy_credentials()
         data = {"copy_from": 1, "copy_attachments": "1", "link_copy": "1", "copy_subtasks": "1",

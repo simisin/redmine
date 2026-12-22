@@ -9,9 +9,10 @@ import sqlite3
 import python_core_issue_copy as copying
 from python_catalog import WriteOperation, document
 from python_core_auth import authenticated_snapshot
-from python_core_content_writes import _authorize, _bind, _content_settings, _uploads
+from python_core_content_writes import _authorize, _bind, _uploads
 from python_core_issue_includes import issue_includes
 from python_core_issue_mail import enqueue as enqueue_mail, enqueue_update, mail_enabled
+from python_core_issue_new import check_creation, creation_settings, source_current
 from python_core_issue_policy import board_slots, values_for, workflow
 from python_core_issues import Access, access_for_projects, issue_item, issue_row
 from python_core_issue_tree import IssueTree, _visible
@@ -27,13 +28,15 @@ from python_core_write_fields import decode_creation, prepare_fields, save_field
 from python_core_writes import FieldError, WriteResponse, identifier, validation_errors
 
 
-def _watchers(db, access, pid, iid, assigned, requested):
+def _watchers(db, access, pid, iid, assigned, requested, *, strict=False):
     if access.permits(pid, "add_issue_watchers"):
         if not isinstance(requested, list) or len(requested) > MAX_USERS:
             raise InvalidProjectQuery
         for uid in dict.fromkeys(identifier(v) for v in requested if v not in ("", None)):
             if _eligible(db, iid, access.caller, uid):
                 insert_watcher(db, iid, uid)
+            elif strict:
+                raise ProjectUnavailable
     auto_watchers(db, access.uid, iid, assigned, "issue_created")
 
 
@@ -51,13 +54,15 @@ def _insert(db, pid, uid, tracker, status, values, now, version):
     return iid
 
 
-def create_issue(path, route, method, credential, query, headers, body, language, *, files, host, thumbnails):
+def create_issue(path, route, method, credential, query, headers, body, language, *, files, host, thumbnails, editor=False):
     params = query_parameters(query, {"project_id", "include"} | copying.OPTIONS)
     requested = issue_includes(params.get("include", ""), True)
     if method != "POST" or requested - {"watchers", "attachments"}:
         raise InvalidProjectQuery
     attrs = decode_creation(headers, body, params, copying.OPTIONS)
     copying_issue = "copy_from" in params
+    if editor and (query or "include" in params or not copying_issue and "lock_version" in attrs):
+        raise InvalidProjectQuery
     if attrs.get("notes") or attrs.keys() & copying.OPTIONS or (params.keys() & copying.OPTIONS and not copying_issue):
         raise InvalidProjectQuery
     keys = [str(v) for v in (route["key"], params.get("project_id"), attrs.get("project_id")) if v is not None]
@@ -85,19 +90,15 @@ def create_issue(path, route, method, credential, query, headers, body, language
         hours = db.execute("SELECT 1 FROM enabled_modules WHERE project_id=? AND name='time_tracking'", (pid,))
         access = access_for_projects(db, [pid], caller, issue_projects={pid},
                                      time_projects={pid} if hours.fetchone() else set())
-        settings = _content_settings(db)
-        settings.update(db.execute("""
-            SELECT name,value FROM settings WHERE name IN ('default_issue_start_date_to_creation_date',
-                'default_issue_due_date_offset','issue_group_assignment','issue_done_ratio','cross_project_subtasks',
-                'parent_issue_dates','parent_issue_priority','parent_issue_done_ratio','link_copied_issue',
-                'copy_attachments_on_issue_copy','cross_project_issue_relations')
-        """))
+        settings = creation_settings(db)
         now = datetime.now(UTC)
         # The controller decides watcher inheritance before assigning issue.project_id.
         if route["key"]:
             params["project_id"] = route["key"]
-        creation = Creation(db, storage, project, access, roles, settings, params, now)
+        creation = Creation(db, storage, project, access, roles, settings, params, now, editor)
         sources = copying.sources(db, caller, params) if copying_issue else [None]
+        if editor and not source_current(sources[0], attrs.pop("lock_version", None)):
+            return WriteResponse(409)
         created = []
         ids = {}
         for index, source in enumerate(sources):
@@ -118,6 +119,8 @@ def create_issue(path, route, method, credential, query, headers, body, language
                 ids[source["id"]] = saved.id
         creation.notify(created)
         iid = created[0].id
+        if editor:
+            return WriteResponse(201, location=f"{origin}/issues/{iid}".encode())
         item = issue_item(db, iid, access, language=language, requested=requested, created_row=created[0].initial,
                           origin=origin, thumbnails=thumbnails)
         return WriteResponse(201, document("issue", item, fmt), f"{origin}/issues/{iid}".encode())
@@ -141,14 +144,18 @@ class Creation:
     settings: dict
     params: dict
     now: datetime
+    editor: bool = False
 
     def save(self, source, attrs, parent, errors):
         db, access, settings = self.db, self.access, self.settings
         pid, uid = self.project["id"], access.uid
         child = parent is not None
-        tracker, status, rules = workflow(db, access, pid, attrs, errors, source=source, child=child)
+        tracker, status, rules, _ = workflow(db, access, pid, attrs, errors, source=source, child=child)
         if not tracker or not status:
             raise ProjectUnavailable
+        if self.editor and not child:
+            check_creation(db, access, pid, attrs, tracker, status, rules, source, self.params, settings,
+                           self.storage.root is not None)
         if errors:
             return
         if board_slots(db, pid, status["id"]) < 1:
@@ -159,7 +166,8 @@ class Creation:
         if source:
             copied = copying.inherited_fields(db, source, pid, tracker["id"], access, attrs, settings,
                                               child=child)
-            fields_from_source = copying.custom_values(db, source)
+            restrict = self.editor and source["project_id"] != pid
+            fields_from_source = copying.custom_values(db, source, caller=access.caller if restrict else None)
             attachments = copying.attachments(db, source, self.params, settings, errors)
             parent = parent or copied["parent_id"]
         today = local_day(db, uid, self.now)
@@ -187,10 +195,14 @@ class Creation:
         if (source and "project_id" in self.params and "watcher_user_ids" not in attrs
                 and access.permits(pid, "add_issue_watchers")):
             watchers = copying.watchers(db, source, access.caller)
-        _watchers(db, access, pid, iid, values["assigned_to_id"], watchers)
+        _watchers(db, access, pid, iid, values["assigned_to_id"], watchers,
+                  strict=self.editor and "watcher_user_ids" in attrs)
         saved = CreatedIssue(iid, tree)
         if source:
             saved.link = copying.link(db, tree, source, pid, iid, values["assigned_to_id"], self.params)
+            if self.editor and not child and self.params.get("link_copy") == "1" and not saved.link:
+                # Roll back the new issue and all bindings when the requested link would be invalid.
+                raise ProjectUnavailable
             # Creation callbacks see the inserted instance before descendant rollups.
             if source["rgt"] > source["lft"] + 1:
                 saved.initial = issue_row(db, iid)

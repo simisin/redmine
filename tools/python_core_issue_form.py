@@ -39,8 +39,18 @@ def transfer_choices(db, access, source, target, fields, rules):
         return
     pid = source["project_id"]
     origin = _rules(db, workflow_roles(db, access, pid), source["tracker_id"], source["status_id"])
+    projects, choices, available = destination_choices(db, access.caller, target=target, current=pid)
+    trackers = choices.get(target["project_id"])
+    if origin.get("project_id") != "readonly" and len(projects) > 1:
+        fields["project_id"] = projects
+    if trackers and editable(available, target) and rules.get("tracker_id") != "readonly":
+        fields["tracker_id"] = trackers
+
+
+def destination_choices(db, caller, *, target=None, current=None):
+    """Collect visible issue projects and scoped trackers in tree order."""
     projects, trackers = {}, {}
-    visible, args = project_visibility("p", access.caller, None)
+    visible, args = project_visibility("p", caller, None)
     rows = _rows(db, f"""
         SELECT p.id,p.name,t.id,t.name FROM projects p JOIN projects_trackers pt ON pt.project_id=p.id
         JOIN trackers t ON t.id=pt.tracker_id WHERE p.status=1 AND {visible}
@@ -48,20 +58,15 @@ def transfer_choices(db, access, source, target, fields, rules):
         ORDER BY p.lft,p.id,t.position,t.id
     """, args, MAX_VALUES)
     ids = {row[0] for row in rows}
-    if target["project_id"] not in ids:
-        return
-    available = access_for_projects(db, sorted(ids), access.caller, issue_projects=ids, time_projects=set())
+    available = access_for_projects(db, sorted(ids), caller, issue_projects=ids, time_projects=set())
     for project, name, tid, tracker in rows:
         candidate = {"project_id": project, "tracker_id": tid}
         add = allowed(available, candidate, "add_issues")
-        if project == pid or add:
+        if project == current or add:
             projects[_id(project)] = _text(name, required=True)
-        if project == target["project_id"] and (tid == target["tracker_id"] or add):
-            trackers[_id(tid)] = _text(tracker, required=True)
-    if origin.get("project_id") != "readonly" and len(projects) > 1:
-        fields["project_id"] = projects
-    if editable(available, target) and rules.get("tracker_id") != "readonly" and trackers:
-        fields["tracker_id"] = trackers
+        if add or (target and project == target["project_id"] and tid == target["tracker_id"]):
+            trackers.setdefault(project, {})[_id(tid)] = _text(tracker, required=True)
+    return projects, trackers, available
 
 
 def _assignees(db, access, issue, groups):
@@ -90,7 +95,7 @@ def _options(rows):
 
 def _choices(db, access, issue, fields, settings):
     pid = issue["project_id"]
-    if "status_id" in fields:
+    if "status_id" in fields and issue["id"] is not None:
         item = {"id": issue["id"], "project": {"id": pid}}
         _allowed_statuses(db, access, item, tracker=issue["tracker_id"], initial=issue["status_id"])
         fields["status_id"] = {s["id"]: s["name"] for s in item["allowed_statuses"]}
@@ -113,11 +118,11 @@ def _choices(db, access, issue, fields, settings):
         fields["assigned_to_id"] = _assignees(db, access, issue, settings.get("issue_group_assignment") == "1")
 
 
-def controls(db, access, issue, files, allow_time, *, requested=None, rules=None):
+def controls(db, access, issue, files, allow_time, *, requested=None, rules=None, creating=False):
     """A value of None denotes a scalar field. Mappings contain admissible choices."""
     pid = issue["project_id"]
     fields = {}
-    if editable(access, issue):
+    if creating or editable(access, issue):
         if rules is None:
             rules = _rules(db, workflow_roles(db, access, pid), issue["tracker_id"], issue["status_id"])
         settings = dict(db.execute("""
@@ -135,23 +140,24 @@ def controls(db, access, issue, files, allow_time, *, requested=None, rules=None
             fields["is_private"] = None
         if settings.get("issue_done_ratio") == "issue_status":
             fields.pop("done_ratio", None)
-        protect_derived_fields(fields, issue, settings)
+        if not creating:
+            protect_derived_fields(fields, issue, settings)
         for name, rule in rules.items():
             if rule == "readonly":
                 fields.pop(name, None)
         if requested is not None:
             fields = {key: value for key, value in fields.items() if key in requested}
         _choices(db, access, issue, fields, settings)
-        if files and (requested is None or "deleted_attachment_ids" in requested):
+        if files and not creating and (requested is None or "deleted_attachment_ids" in requested):
             fields["deleted_attachment_ids"] = _options(_rows(db, """
                 SELECT id,filename FROM attachments WHERE container_type='Issue' AND container_id=?
                 ORDER BY created_on,id
             """, (issue["id"],)))
-    if allowed(access, issue, "add_issue_notes"):
+    if not creating and allowed(access, issue, "add_issue_notes"):
         fields["notes"] = None
         if access.permits(pid, "set_notes_private"):
             fields["private_notes"] = None
-    if files and can_edit(access, issue):
+    if files and (creating or can_edit(access, issue)):
         fields["uploads"] = None
     if allow_time and _loggable(db, access, pid):
         ids = activities(db, pid)
@@ -166,6 +172,17 @@ def controls(db, access, issue, files, allow_time, *, requested=None, rules=None
 def check_submission(db, access, issue, attrs, time, files, allow_time, rules):
     """An editor must never report success after dropping an unauthorized change."""
     fields = controls(db, access, issue, files, allow_time and bool(time), requested=attrs, rules=rules)
+    check_attributes(fields, attrs)
+    if time:
+        if "time_entry" not in fields:
+            raise ProjectUnavailable
+        if time.keys() - {"hours", "activity_id", "comments"}:
+            raise InvalidProjectQuery
+        if "activity_id" in time and identifier(time["activity_id"]) not in fields["time_entry"]:
+            raise ProjectUnavailable
+
+
+def check_attributes(fields, attrs):
     attachment_count = 0
     for key, value in attrs.items():
         if key in ("lock_version", "custom_field_values"):
@@ -194,10 +211,3 @@ def check_submission(db, access, issue, attrs, time, files, allow_time, rules):
             continue
         elif not isinstance(value, str):
             raise InvalidProjectQuery
-    if time:
-        if "time_entry" not in fields:
-            raise ProjectUnavailable
-        if time.keys() - {"hours", "activity_id", "comments"}:
-            raise InvalidProjectQuery
-        if "activity_id" in time and identifier(time["activity_id"]) not in fields["time_entry"]:
-            raise ProjectUnavailable

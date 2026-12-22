@@ -4026,6 +4026,47 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native issue editor compares creation and copy forms and persisted values with Rails' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    path = '/projects/ecookbook/issues'
+    attrs = {:subject => 'New form comparison', :tracker_id => '1', :custom_field_values => {'2' => 'Initial'}}
+    copy = {:copy_from => '1', :issue => {:subject => 'Copied form comparison', :lock_version => Issue.find(1).lock_version}}
+    columns = %w(project_id tracker_id status_id author_id subject priority_id category_id fixed_version_id)
+    with_settings(:link_copied_issue => 'ask', :copy_attachments_on_issue_copy => 'ask') do
+      results = native_responses(
+        ["#{path}/new", "#{path}/1/copy", path, path], :auth_headers => headers,
+        :writes => [['GET', nil], ['GET', nil], ['POST', {:issue => attrs}], ['POST', copy]],
+        :stored_state => ["SELECT #{columns.join(',')} FROM issues WHERE subject LIKE '%form comparison' ORDER BY id"]
+      )
+      assert_equal [200, 200, 201, 201], results.pluck('status')
+      ["#{path}/new", "#{path}/1/copy"].each_with_index do |url, index|
+        get url
+        assert_response :success
+        form = Nokogiri::HTML(results[index]['issue_html']).at_css('#issue-form')
+        ['#issue_subject', '#issue_custom_field_values_2'].each do |selector|
+          assert_equal css_select(selector).first['value'].to_s, form.at_css(selector)['value'].to_s
+        end
+        ['#issue_tracker_id', '#issue_status_id', '#issue_priority_id'].each do |selector|
+          expected = css_select("#{selector} option").pluck('value').compact_blank.sort
+          assert_not_empty expected
+          assert_equal expected, form.css("#{selector} option").pluck('value').compact_blank.sort
+        end
+        assert_equal css_select('#link_copy[checked]').size, form.css('#link_copy[checked]').size
+      end
+      post path, :params => {:issue => attrs}
+      assert_response :redirect
+      post path, :params => {:copy_from => '1', :issue => copy[:issue].except(:lock_version)}
+      assert_response :redirect
+      actual = Issue.where("subject LIKE '%form comparison'").order(:id).pluck(*columns)
+      assert_equal 2, actual.length
+      assert_equal actual, results.last['stored_state'].first
+    end
+  ensure
+    token&.destroy!
+  end
+
   test 'native issue editor matches Rails form values, preview links and stored edits' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -6279,7 +6320,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           binary = seed or writes and any(path.startswith("/uploads.") for path in sys.argv[7:])
           downloads = writes and any(path.startswith("/attachments/download/") for path in sys.argv[7:])
           notices = writes and any(path.endswith(("/add_attachment", "/comments")) for path in sys.argv[7:])
-          creation = writes and any(method == "POST" and path.split("?")[0].endswith(("/issues.json", "/issues.xml"))
+          creation = writes and any(method == "POST" and path.split("?")[0].endswith(("/issues.json", "/issues.xml", "/issues"))
                                     for (method, _), path in zip(writes, sys.argv[7:]))
           updating = seed or version_callbacks or writes and any(
               "/relations" in path or path.startswith("/issues/") and (method in ("PUT", "PATCH", "DELETE") or path.endswith("/edit"))
@@ -6480,7 +6521,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           ).fetchall()
               if credentials:
                   result["digest"] = hashlib.sha256(response).hexdigest()
-                  if path in ("/issues/1", "/issues/1/edit"):
+                  if path in ("/issues/1", "/issues/1/edit") or path.endswith(("/issues/new", "/copy")):
                       result["issue_html"] = response.decode()
                   if path.endswith("/wiki/Another_page"):
                       result["wiki_html"] = response.decode()

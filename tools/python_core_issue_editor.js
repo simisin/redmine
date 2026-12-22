@@ -3,7 +3,8 @@
   "use strict";
   let form, controls, initial, files, message;
   const staged = new WeakMap();
-  const issue = "/issues/" + document.getElementById("issue-form").dataset.issue;
+  const creating = !document.getElementById("issue-form").dataset.issue;
+  const lock = node => node.elements["issue[lock_version]"]?.value;
   const selectors = ["project_id", "tracker_id", "status_id"];
   let busy = false;
 
@@ -38,7 +39,8 @@
   }
 
   function changes() {
-    const attrs = {...JSON.parse(form.dataset.selection), lock_version: form.elements["issue[lock_version]"].value};
+    const attrs = JSON.parse(form.dataset.selection);
+    if (lock(form) !== undefined) attrs.lock_version = lock(form);
     for (const control of controls) {
       if (!changed(control)) continue;
       const key = /^issue\[([a-z_]+)\]$/.exec(control.name);
@@ -49,6 +51,15 @@
       }
     }
     const payload = {issue: attrs};
+    if (creating) {
+      if (form.dataset.copyFrom) payload.copy_from = form.dataset.copyFrom;
+      for (const checkbox of form.querySelectorAll("[data-copy-option]:checked")) {
+        payload[checkbox.name] = checkbox.value;
+      }
+      const watchers = form.querySelectorAll('input[name="issue[watcher_user_ids][]"]');
+      if (watchers.length) attrs.watcher_user_ids = Array.from(watchers).filter(c => c.checked).map(c => c.value);
+      return payload;
+    }
     const time = {};
     for (const key of ["hours", "activity_id", "comments"]) {
       const text = form.elements["time_entry[" + key + "]"]?.value;
@@ -76,7 +87,7 @@
     });
   }
 
-  async function submit(field) {
+  async function submit(field, another = false) {
     if (busy) return;
     message.classList.remove("error");
     const payload = field ? {text: form.elements["issue[" + field + "]"].value} : changes();
@@ -84,11 +95,12 @@
     const removed = form.querySelectorAll('input[name="issue[deleted_attachment_ids][]"]:checked');
     if (removed.length) attrs.deleted_attachment_ids = Array.from(removed, node => node.value);
     const uploads = Array.from(files?.files || []);
-    if (!field && !uploads.length && Object.keys(attrs).length === 1 && !payload.time_entry) {
+    if (!creating && !field && !uploads.length && Object.keys(attrs).length === 1 && !payload.time_entry) {
       message.textContent = "No changes to save.";
       return;
     }
     busy = true;
+    let created = false;
     message.textContent = field ? "Preparing preview…" : "Saving…";
     controls.forEach(control => { control.disabled = true; });
     try {
@@ -101,7 +113,8 @@
       }
       if (uploads.length) attrs.uploads = uploads.map(file => ({token: staged.get(file)}));
       if (field) {
-        const response = await send("/issues/preview?issue_id=" + form.dataset.issue, JSON.stringify(payload));
+        const target = creating ? "project_id=" + JSON.parse(form.dataset.selection).project_id : "issue_id=" + form.dataset.issue;
+        const response = await send("/issues/preview?" + target, JSON.stringify(payload));
         const preview = form.querySelector("#preview_" + field);
         clearPreviews();
         preview.innerHTML = await response.text();
@@ -109,15 +122,26 @@
         preview.scrollIntoView({block: "nearest"});
         message.textContent = "Preview ready. Changes are unsaved.";
       } else {
-        await send(issue + "/edit", JSON.stringify(payload));
-        window.location.assign(issue);
+        const response = await send(form.action, JSON.stringify(payload));
+        if (creating) {
+          created = true;
+          const target = new URL(response.headers.get("Location"), location.href);
+          if (target.origin !== location.origin || !/^\/issues\/[1-9][0-9]*$/.test(target.pathname)) {
+            throw new Error("Issue created. Check the project before submitting again.");
+          }
+          window.location.assign(another ? form.action + "/new" : target.pathname);
+        } else {
+          window.location.assign("/issues/" + form.dataset.issue);
+        }
       }
     } catch (error) {
       message.classList.add("error");
       message.textContent = error.message;
     } finally {
-      controls.forEach(control => { control.disabled = false; });
-      busy = false;
+      if (!created) {
+        controls.forEach(control => { control.disabled = false; });
+        busy = false;
+      }
     }
   }
 
@@ -149,7 +173,9 @@
   async function refresh(control) {
     if (busy) return;
     busy = true;
-    const query = new URLSearchParams({lock_version: form.elements["issue[lock_version]"].value});
+    const query = new URLSearchParams();
+    if (lock(form) !== undefined) query.set("lock_version", lock(form));
+    if (form.dataset.copyFrom) query.set("copy_from", form.dataset.copyFrom);
     if (control) {
       const selection = JSON.parse(form.dataset.selection);
       for (const name of selectors) {
@@ -164,17 +190,17 @@
     message.textContent = "Updating fields…";
     controls.forEach(node => { node.disabled = true; });
     try {
-      const response = await send(issue + "/edit?" + query);
+      const response = await send((creating ? "/issues/new" : form.action) + "?" + query);
       const page = new DOMParser().parseFromString(await response.text(), "text/html");
       const next = page.getElementById("issue-form");
       if (!next || next.dataset.issue !== form.dataset.issue ||
-          next.elements["issue[lock_version]"].value !== query.get("lock_version")) {
+          next.dataset.copyFrom !== form.dataset.copyFrom || lock(next) !== lock(form)) {
         throw new Error("Unable to refresh fields. Your draft is still here.");
       }
       const nextControls = elements(next);
       const baseline = new Map(nextControls.map(node => [node, value(node)]));
       restoreDraft(next, nextControls);
-      document.querySelector("header a").textContent = page.querySelector("header a").textContent;
+      document.querySelector("header").replaceWith(page.querySelector("header"));
       form.replaceWith(next);
       bind(next, baseline);
       message.textContent = "Fields updated. Changes are unsaved.";
@@ -203,7 +229,7 @@
     });
     form.addEventListener("submit", event => {
       event.preventDefault();
-      submit(null);
+      submit(null, event.submitter?.hasAttribute("data-continue"));
     });
     for (const name of selectors) {
       const control = form.elements["issue[" + name + "]"];
@@ -214,7 +240,7 @@
       button.addEventListener("click", () => submit(button.dataset.preview));
       button.disabled = false;
     });
-    form.querySelector("button[type=submit]").disabled = false;
+    form.querySelectorAll("button[type=submit]").forEach(button => { button.disabled = false; });
   }
 
   bind(document.getElementById("issue-form"));

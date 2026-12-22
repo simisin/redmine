@@ -50,9 +50,19 @@ def inherited_fields(db, source, pid, tracker, access, attrs, settings, *, child
     return values
 
 
-def custom_values(db, source):
+def custom_values(db, source, *, caller=None):
     # Only carry fields belonging to the original tracker and project.
     result = defaultdict(list)
+    hidden = set()
+    if caller and not caller.admin:
+        pid = source["project_id"]
+        roles = project_access(db, caller=caller, project_id=pid).roles[pid]
+        marks = ",".join("?" for _ in roles) or "NULL"
+        hidden = {row[0] for row in _rows(db, f"""
+            SELECT f.id FROM custom_fields f WHERE f.type='IssueCustomField' AND f.visible=0
+            AND NOT EXISTS (SELECT 1 FROM custom_fields_roles r WHERE r.custom_field_id=f.id
+                            AND r.role_id IN ({marks}))
+        """, tuple(r["id"] for r in roles), MAX_VALUES)}
     for fid, value in _rows(db, """
         SELECT f.id,v.value FROM custom_fields f
         LEFT JOIN custom_values v ON v.custom_field_id=f.id AND v.customized_type='Issue' AND v.customized_id=?
@@ -61,7 +71,8 @@ def custom_values(db, source):
         AND f.id IN (SELECT custom_field_id FROM custom_fields_trackers WHERE tracker_id=?)
         ORDER BY f.position,f.id,v.id
     """, (source["id"], source["project_id"], source["tracker_id"]), MAX_VALUES):
-        result[fid].append(value)
+        if fid not in hidden:
+            result[fid].append(value)
     return result
 
 

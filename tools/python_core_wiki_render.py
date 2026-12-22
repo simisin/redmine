@@ -726,6 +726,7 @@ def issue_fragments(blocks, formatting, links, images, attachments, includes, is
     if "preview" in blocks:
         reserved.extend(("issue-form", "files", "message", "log_time", "preview_description", "preview_notes",
                          "issue_project_id", "issue_tracker_id", "issue_parent_issue_id",
+                         "link_copy", "copy_subtasks", "copy_attachments",
                          "issue_lock_version", "issue_subject", "issue_description", "issue_is_private",
                          "issue_status_id", "issue_priority_id", "issue_assigned_to_id", "issue_fixed_version_id",
                          "issue_category_id", "issue_start_date", "issue_due_date", "issue_done_ratio",
