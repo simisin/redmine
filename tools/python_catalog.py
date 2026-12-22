@@ -580,10 +580,14 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_INSERT, "time_entries", None),
         (sqlite3.SQLITE_INSERT, "custom_values", None),
     })
-    STAGE_TIME_IMPORT = frozenset({(sqlite3.SQLITE_INSERT, "imports", None)} | {
+    STAGE_IMPORT = frozenset({(sqlite3.SQLITE_INSERT, "imports", None)} | {
         (sqlite3.SQLITE_UPDATE, "imports", column) for column in ("settings", "finished", "total_items", "updated_at")
     })
-    RUN_TIME_IMPORT = CREATE_TIME_ENTRY | STAGE_TIME_IMPORT | {(sqlite3.SQLITE_INSERT, "import_items", None)}
+    RUN_TIME_IMPORT = CREATE_TIME_ENTRY | STAGE_IMPORT | {(sqlite3.SQLITE_INSERT, "import_items", None)}
+    RUN_ISSUE_IMPORT = STAGE_IMPORT | _ISSUE_TREE | _WEBHOOK | {
+        (sqlite3.SQLITE_INSERT, table, None) for table in (
+            "issues", "import_items", "issue_relations", "issue_categories", "versions", "python_issue_notifications")
+    }
     UPDATE_TIME_ENTRY = frozenset(_WEBHOOK | {
         (sqlite3.SQLITE_UPDATE, "time_entries", column) for column in
         ("project_id", "issue_id", "user_id", "activity_id", "hours", "comments",
@@ -625,6 +629,8 @@ def _authorize(action: int, table: str, column: str, database: str, source: str 
                record_token_use: bool, operation: WriteOperation | None) -> int:
     if source is None and (
         action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_TRANSACTION)
+        or (operation is WriteOperation.RUN_ISSUE_IMPORT and action == sqlite3.SQLITE_SAVEPOINT
+            and column == "issue_row" and table in ("BEGIN", "ROLLBACK", "RELEASE"))
         or (record_token_use and action == sqlite3.SQLITE_UPDATE
             and (database, table, column) == ("main", "tokens", "updated_on"))
         or (operation is not None and database == "main" and (action, table, column) in operation.value)

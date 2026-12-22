@@ -123,7 +123,7 @@ class CreatedIssue:
 @dataclass
 class Creation:
     db: sqlite3.Connection
-    storage: FileChanges
+    storage: FileChanges | None
     project: sqlite3.Row
     access: Access
     roles: list
@@ -216,8 +216,8 @@ class Creation:
             raise ValueError("Board capacity changed during issue creation")
         return saved
 
-    def notify(self, created):
-        mail = mail_enabled(self.db)
+    def notify(self, created, *, notify_authorized=True):
+        mail = notify_authorized and mail_enabled(self.db)
         # Active Record runs after_commit once per record even when a child resaves its parent.
         registered = {issue.id for issue in created}
         for issue in created:

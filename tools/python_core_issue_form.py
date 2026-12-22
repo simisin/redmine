@@ -69,9 +69,10 @@ def destination_choices(db, caller, *, target=None, current=None):
     return projects, trackers, available
 
 
-def _assignees(db, access, issue, groups):
+def _assignees(db, access, issue, groups, *, lookup=False):
     pid = issue["project_id"]
-    members = access.permits(pid, "view_members")
+    # Redmine marks view_members public. Keep form listings restricted to explicit grants.
+    members = access.caller.permits_scope("view_members") if lookup else access.permits(pid, "view_members")
     rows = _rows(db, """
         SELECT DISTINCT u.id, r.settings FROM members m JOIN users u ON u.id=m.user_id
         JOIN member_roles mr ON mr.member_id=m.id JOIN roles r ON r.id=mr.role_id
@@ -93,7 +94,7 @@ def _options(rows):
     return {_id(key): _text(name, required=True) for key, name in rows}
 
 
-def _choices(db, access, issue, fields, settings):
+def _choices(db, access, issue, fields, settings, lookup):
     pid = issue["project_id"]
     if "status_id" in fields and issue["id"] is not None:
         item = {"id": issue["id"], "project": {"id": pid}}
@@ -115,10 +116,11 @@ def _choices(db, access, issue, fields, settings):
             AND (owner.id=target.id OR {visible})
         """ + VERSION_SHARING + " ORDER BY v.effective_date,v.name,v.id", (pid, *args)))
     if "assigned_to_id" in fields:
-        fields["assigned_to_id"] = _assignees(db, access, issue, settings.get("issue_group_assignment") == "1")
+        fields["assigned_to_id"] = _assignees(db, access, issue, settings.get("issue_group_assignment") == "1",
+                                              lookup=lookup)
 
 
-def controls(db, access, issue, files, allow_time, *, requested=None, rules=None, creating=False):
+def controls(db, access, issue, files, allow_time, *, requested=None, rules=None, creating=False, lookup=False):
     """A value of None denotes a scalar field. Mappings contain admissible choices."""
     pid = issue["project_id"]
     fields = {}
@@ -147,7 +149,7 @@ def controls(db, access, issue, files, allow_time, *, requested=None, rules=None
                 fields.pop(name, None)
         if requested is not None:
             fields = {key: value for key, value in fields.items() if key in requested}
-        _choices(db, access, issue, fields, settings)
+        _choices(db, access, issue, fields, settings, lookup)
         if files and not creating and (requested is None or "deleted_attachment_ids" in requested):
             fields["deleted_attachment_ids"] = _options(_rows(db, """
                 SELECT id,filename FROM attachments WHERE container_type='Issue' AND container_id=?

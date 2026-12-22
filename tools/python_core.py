@@ -53,6 +53,7 @@ from python_core_queries import QUERY_PATH
 from python_core_relation_writes import change_relation
 from python_core_search import SEARCH_PATH, read_search
 from python_core_time_entries import TIME_PATH, read_time_entries
+from python_core_imports import IMPORT_PATH, import_methods, import_page
 from python_core_time_menu import TIME_FORM, time_form, time_methods
 from python_core_time_writes import TIME_ISSUE_PATH, change_time_entry
 from python_core_users import DEFAULT_AVATAR_SERVER, USER_PATH, read_user, read_user_index
@@ -247,6 +248,7 @@ class PythonCore:
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
         watcher = WATCHER_PATH.fullmatch(path) if self.watcher_mode != "off" else None
+        wizard = IMPORT_PATH.fullmatch(path) if self.issue_mode != "off" or self.time_entry_mode != "off" else None
         time_page = TIME_FORM.fullmatch(path) if self.time_entry_mode != "off" else None
         time_entry = TIME_PATH.fullmatch(path)
         time_issue = TIME_ISSUE_PATH.fullmatch(path) if self.time_entry_write_mode != "off" else None
@@ -298,7 +300,7 @@ class PythonCore:
         dynamic = (project or action or resource or queries or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or fields or watcher or binary or download
                    or document_upload or comment or wiki_action or editor or issue_form or query_form
-                   or bulk or delete_form or menu or time_page)
+                   or bulk or delete_form or menu or time_page or wizard)
         expected = encoded_download_path(download) if download and download.re is DOWNLOAD_PATH else path.encode()
         raw = scope.get("raw_path", expected)
         wiki_view = linked and reader in (read_wiki_history, read_wiki_view)
@@ -349,7 +351,9 @@ class PythonCore:
             write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
-        if time_page:
+        if wizard:
+            allowed = import_methods(wizard)
+        elif time_page:
             allowed = time_methods(time_page)
         elif menu:
             allowed = ("POST",) if menu_watch else ("GET", "HEAD", "POST")
@@ -406,7 +410,7 @@ class PythonCore:
         length = 0
         lengths = [v for k, v in headers if k == b"content-length"]
         optional_body = action or wiki_action or (method == "DELETE" and not (query_form or delete_form or time_page))
-        editing = editor or issue_form or query_form or bulk or delete_form or menu or time_page
+        editing = editor or issue_form or query_form or bulk or delete_form or menu or time_page or wizard
         if (not optional_body and method in ("POST", "PUT", "PATCH", "DELETE")) or resource_write and lengths:
             digits = 9 if binary else 6 if editing else 4
             if len(lengths) != 1 or not 1 <= len(lengths[0]) <= digits or not lengths[0].isdigit():
@@ -461,7 +465,13 @@ class PythonCore:
                     return await respond(403)
                 header = credentials[0][0]
                 mode = "off"
-                if query_form:
+                if wizard:
+                    allow_issues = _accepts(self.issue_mode, header) and _accepts(self.issue_write_mode, header)
+                    allow_time_import = _accepts(self.time_entry_mode, header) and _accepts(self.time_entry_write_mode, header)
+                    if not (allow_issues or allow_time_import):
+                        return await respond(403)
+                    mode = self.issue_mode if allow_issues else self.time_entry_mode
+                elif query_form:
                     if not (_accepts(self.query_write_mode, header) and _accepts(self.query_mode, header)):
                         return await respond(403)
                     mode = self.issue_mode if _accepts(self.issue_mode, header) else self.time_entry_mode
@@ -543,8 +553,14 @@ class PythonCore:
                     nometa = any(k == b"x-redmine-nometa" for k, _ in headers)
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
-                    if query_form or bulk or delete_form or menu or time_page:
-                        if time_page:
+                    if query_form or bulk or delete_form or menu or time_page or wizard:
+                        if wizard:
+                            handler = partial(import_page, self.database, wizard, language=language,
+                                              issues=allow_issues, time=allow_time_import,
+                                              relations=_accepts(self.relation_write_mode, header),
+                                              versions=_accepts(self.version_write_mode, header),
+                                              categories=_accepts(self.category_write_mode, header))
+                        elif time_page:
                             handler = partial(time_form, self.database, time_page, language=language,
                                               writable=_accepts(self.time_entry_write_mode, header),
                                               queries=_accepts(self.query_mode, header),

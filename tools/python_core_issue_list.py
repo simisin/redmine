@@ -174,9 +174,12 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     parts.append(f'<header><h1>{escape(title)}</h1>')
     projects = {}
     if creation_enabled:
-        projects, _, _ = destination_choices(db, access.caller)
+        projects, _, creation_access = destination_choices(db, access.caller)
         if projects and (not pid or pid in projects):
             parts.append(f'<a href="{base}/new">New issue</a>')
+            if any(creation_access.permits(p, "import_issues") for p in ([pid] if pid else projects)):
+                suffix = f"?project_id={pid}" if pid else ""
+                parts.append(f'<a href="/issues/imports/new{suffix}">Import CSV</a>')
     save_action = None
     if queries_enabled and query_writes:
         if "query_id" in params:

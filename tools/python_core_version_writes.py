@@ -166,6 +166,14 @@ def check_versions(db, pid, caller, stamp, *, version_id=None):
             enqueue_issue(db, {"id": project_id}, iid, event="issue.updated", journal=jid)
 
 
+def insert_version(db, pid, values, stamp):
+    return db.execute("""
+        INSERT INTO versions(project_id,name,description,status,sharing,wiki_page_title,effective_date,
+                             created_on,updated_on)
+        VALUES(:pid,:name,:description,:status,:sharing,:wiki_page_title,:effective_date,:stamp,:stamp)
+    """, dict(values, pid=pid, stamp=stamp)).lastrowid
+
+
 def change_version(path: Path, route: re.Match, method: str, credential: tuple[bytes, bytes],
                    query: bytes, headers: list, body: bytes, language: bytes, *, host: bytes, files=None) -> WriteResponse:
     if query or method == "DELETE" and body:
@@ -192,11 +200,7 @@ def change_version(path: Path, route: re.Match, method: str, credential: tuple[b
         if errors:
             return validation_errors(db, caller.user["id"], language, errors, route["format"])
         if vid is None:
-            vid = db.execute("""
-                INSERT INTO versions(project_id,name,description,status,sharing,wiki_page_title,effective_date,
-                                     created_on,updated_on)
-                VALUES(:pid,:name,:description,:status,:sharing,:wiki_page_title,:effective_date,:stamp,:stamp)
-            """, dict(values, pid=pid, stamp=stamp)).lastrowid
+            vid = insert_version(db, pid, values, stamp)
         elif current != values or changes:
             db.execute("""
                 UPDATE versions SET name=:name,description=:description,status=:status,sharing=:sharing,

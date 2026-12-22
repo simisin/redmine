@@ -9615,6 +9615,165 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             UPDATE oauth_access_tokens SET scopes=scopes || ' import_time_entries';
         """)
 
+    def _issue_import_schema(self):
+        self._import_schema()
+        self.db.executescript("""
+            ALTER TABLE import_items ADD COLUMN unique_id TEXT;
+            UPDATE roles SET permissions=permissions ||
+                '- :import_issues\n- :manage_issue_relations\n- :manage_categories\n- :manage_versions\n- :view_members\n'
+                WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes=scopes ||
+                ' import_issues manage_issue_relations manage_categories manage_versions view_members';
+            UPDATE settings SET value='---\n- issue_added\n' WHERE name='notified_events';
+            UPDATE webhooks SET events='---\n- issue.created\n' WHERE id=3;
+        """)
+
+    async def _issue_upload(self, client, actor, data, notify="0"):
+        result = await client.post("/imports", headers=actor, data={"project_id": "1", "type": "IssueImport"},
+                                   files={"file": ("issues.csv", data, "text/csv")})
+        self.assertEqual(302, result.status_code)
+        base = result.headers["location"].removesuffix("/settings")
+        options = {"encoding": "UTF-8", "wrapper": '"', "separator": ";", "date_format": "%Y-%m-%d",
+                   "notifications": notify}
+        await self._import_step(client, actor, base + "/settings",
+                                {f"import_settings[{k}]": v for k, v in options.items()})
+        return base
+
+    async def _issue_mapping(self, client, actor, base, status=302, **fields):
+        mapping = {"subject": "0", "tracker": "value:1", **fields}
+        return await self._import_step(client, actor, base + "/mapping",
+                                       {f"import_settings[mapping][{k}]": v for k, v in mapping.items()}, status=status)
+
+    async def test_issue_import_forward_parents_and_relations_across_batches(self):
+        oauth, _, _ = self._tree_credentials()
+        self._issue_import_schema()
+        actor = {**oauth, "Origin": "https://redmine.example"}
+        data = (b"Subject;Key;Parent;Next\nChild;a;g;\nSource;b;;f -2d\nThird;c;;\nFourth;d;;\n"
+                b"Existing;e;#1;\nTarget;f;;\nRoot;g;;\n")
+        async with self._new_issue_client(relation_write_mode="oauth") as client:
+            base = await self._issue_upload(client, actor, data)
+            await self._issue_mapping(client, actor, base, unique_id="1", parent_issue_id="2", relation_precedes="3")
+            url = base + "/run"
+            _, stale = await self._import_step(client, actor, url)
+            self.assertEqual(409, (await client.post(url, headers=actor, data=stale)).status_code)
+            self.assertEqual([(7,), (1,), (2,), (3,), (4,)],
+                             self.db.execute("SELECT position FROM import_items ORDER BY id").fetchall())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM issue_relations").fetchone())
+            with self.db:
+                self.db.execute("UPDATE import_items SET position=6 WHERE unique_id='g'")
+            await self._import_step(client, actor, url, status=409)
+            with self.db:
+                self.db.execute("UPDATE import_items SET position=7 WHERE unique_id='g'")
+            await self._import_step(client, actor, url)
+            self.assertIn("7 saved, 0 failed", (await client.get(base, headers=actor)).text)
+            records = dict(self.db.execute("SELECT unique_id,obj_id FROM import_items"))
+            self.assertEqual((records["b"], records["f"], "precedes", -2), self.db.execute(
+                "SELECT issue_from_id,issue_to_id,relation_type,delay FROM issue_relations").fetchone())
+            self.assertEqual((records["g"], 1), tuple(self.db.execute(
+                "SELECT parent_id FROM issues WHERE id=?", (records[key],)).fetchone()[0] for key in ("a", "e")))
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_issue_notifications").fetchone())
+
+    async def test_issue_import_invalid_rows_rollback_and_mapping(self):
+        _, key, _ = self._tree_credentials()
+        self._issue_import_schema()
+        actor = {**key, "Origin": "https://redmine.example"}
+        data = (b"Subject;Tracker;Category;Version;Priority;Date;Build;Worker;Parent\n"
+                b"New job;bug;Reports;Release;High;2025-01-10;rc;other;\n"
+                b";Bug;Unused;Discard;;;;;\nInvalid;Unknown;;;;;;;\nOrphan;Bug;;;;;;;2\n")
+        async with self._new_issue_client(category_write_mode="oauth+api-key",
+                                          version_write_mode="oauth+api-key") as client:
+            base = await self._issue_upload(client, actor, data, notify="1")
+            await self._issue_mapping(client, actor, base, tracker="1", category="2", fixed_version="3",
+                                      create_categories="1", create_versions="1", priority="4", start_date="5",
+                                      cf_171="6", assigned_to="7", parent_issue_id="8")
+            await self._import_step(client, actor, base + "/run")
+            self.assertIn("1 saved, 3 failed", (await client.get(base, headers=actor)).text)
+            self.assertEqual(("Reports", "Release", 9, "2025-01-10", "rc", 23), self.db.execute("""
+                SELECT c.name,v.name,i.priority_id,i.start_date,f.value,i.assigned_to_id FROM issues i
+                JOIN issue_categories c ON c.id=i.category_id JOIN versions v ON v.id=i.fixed_version_id
+                JOIN custom_values f ON f.customized_id=i.id AND f.customized_type='Issue' AND f.custom_field_id=171
+                WHERE i.subject='New job'
+            """).fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM issue_categories WHERE name='Unused'").fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM versions WHERE name='Discard'").fetchone())
+            self.assertEqual(3, self.db.execute("SELECT count(*) FROM import_items WHERE message IS NOT NULL").fetchone()[0])
+            self.assertEqual(1, self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone()[0])
+            self.assertIsNotNone(self.db.execute("SELECT 1 FROM python_issue_notifications").fetchone())
+
+    async def test_issue_import_modes_grant_loss_and_ambiguous_references(self):
+        oauth, _, _ = self._tree_credentials()
+        self._issue_import_schema()
+        actor = {**oauth, "Origin": "https://redmine.example"}
+        async with self._new_issue_client() as client:
+            self.assertEqual(403, (await client.get("/time_entries/imports/new", headers=actor)).status_code)
+            base = await self._issue_upload(client, actor, b"Subject;Parent;Key\nA;2;x\nB;1;x\n")
+            page = await client.get(base + "/mapping", headers=actor)
+            for name in ("create_versions", "create_categories", "relation_blocks", "cf_172"):
+                self.assertNotIn(f"[{name}]", page.text)
+            await self._issue_mapping(client, actor, base, status=422, create_categories="1")
+            await self._issue_mapping(client, actor, base, status=422, parent_issue_id="1")
+            await self._issue_mapping(client, actor, base, status=422, unique_id="2")
+            await self._issue_mapping(client, actor, base, parent_issue_id="2")
+            with self.db:
+                self.db.execute("UPDATE oauth_access_tokens SET scopes='view_issues add_issues import_issues'")
+            await self._import_step(client, actor, base + "/run", status=403)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM import_items").fetchone())
+            with self.db:
+                self.db.execute("UPDATE oauth_access_tokens SET scopes='view_issues add_issues'")
+            self.assertEqual(403, (await client.get(base + "/run", headers=actor)).status_code)
+
+    async def test_issue_import_resumed_parent_must_still_belong_to_destination(self):
+        _, key, _ = self._tree_credentials()
+        self._issue_import_schema()
+        actor = {**key, "Origin": "https://redmine.example"}
+        data = b"Subject;Parent\nParent;\nTwo;\nThree;\nFour;\nFive;\nLate child;1\n"
+        async with self._new_issue_client() as client:
+            base = await self._issue_upload(client, actor, data)
+            await self._issue_mapping(client, actor, base, parent_issue_id="1")
+            await self._import_step(client, actor, base + "/run")
+            with self.db:
+                self.db.execute("UPDATE settings SET value='system' WHERE name='cross_project_subtasks'")
+                self.db.execute("UPDATE issues SET project_id=2 WHERE subject='Parent'")
+            await self._import_step(client, actor, base + "/run")
+            self.assertIn("5 saved, 1 failed", (await client.get(base, headers=actor)).text)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM issues WHERE subject='Late child'").fetchone())
+
+    async def test_issue_import_localized_privacy_rejects_unrecognized_values(self):
+        _, key, _ = self._tree_credentials()
+        self._issue_import_schema()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :set_own_issues_private\n' WHERE id=9;
+            UPDATE users SET language='fa' WHERE id=21;
+        """)
+        actor = {**key, "Origin": "https://redmine.example"}
+        data = "Subject;Private\nInternal;آری\nPublic;no\nUncertain;maybe\n".encode()
+        async with self._new_issue_client() as client:
+            base = await self._issue_upload(client, actor, data)
+            await self._issue_mapping(client, actor, base, is_private="1")
+            await self._import_step(client, actor, base + "/run")
+            self.assertEqual([("Internal", 1), ("Public", 0)], self.db.execute("""
+                SELECT subject,is_private FROM issues JOIN import_items ON issues.id=import_items.obj_id
+                ORDER BY import_items.position
+            """).fetchall())
+            self.assertIn("2 saved, 1 failed", (await client.get(base, headers=actor)).text)
+
+    async def test_issue_import_wip_and_atomic_callbacks(self):
+        oauth, _, _ = self._tree_credentials()
+        self._issue_import_schema()
+        actor = {**oauth, "Origin": "https://redmine.example"}
+        async with self._new_issue_client() as client:
+            base = await self._issue_upload(client, actor, b"Subject;Priority\nFirst;High\nSecond;High\n")
+            await self._issue_mapping(client, actor, base, priority="1")
+            with patch("python_core_issue_writes.enqueue_issue", side_effect=[None, ValueError("Failed")]):
+                await self._import_step(client, actor, base + "/run", status=503)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM import_items").fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM issues WHERE subject IN ('First','Second')").fetchone())
+            with self.db:
+                self.db.execute("""INSERT INTO issue_board_limits
+                    SELECT 1,2,count(*)+1 FROM issues WHERE project_id=1 AND status_id=2""")
+            await self._import_step(client, actor, base + "/run")
+            self.assertIn("1 saved, 1 failed", (await client.get(base, headers=actor)).text)
+
     async def _upload_time(self, client, actor, data):
         result = await client.post("/imports", headers=actor, data={"project_id": "1", "type": "TimeEntryImport"},
                                    files={"file": ("time.csv", data, "text/csv")})
