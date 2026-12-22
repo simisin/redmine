@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+(() => {
+  "use strict";
+  document.addEventListener("click", async event => {
+    const button = event.target.closest("#issue-actions [data-copy-url]");
+    if (!button) return;
+    const input = button.previousElementSibling;
+    try {
+      await navigator.clipboard.writeText(input.value);
+      button.textContent = "Copied";
+    } catch {
+      input.select();
+      button.textContent = "Copy manually";
+    }
+  });
+
+  document.addEventListener("submit", async event => {
+    const form = event.target;
+    if (!form.matches("#issue-actions [data-log-time]")) return;
+    event.preventDefault();
+    const button = form.querySelector("button");
+    if (button.disabled) return;
+    button.disabled = true;
+    const output = form.querySelector("output");
+    output.textContent = "Saving…";
+    try {
+      const response = await fetch(form.action, {
+        method: "POST", mode: "same-origin", redirect: "error", body: new URLSearchParams(new FormData(form))
+      });
+      if (response.ok) {
+        form.reset();
+        output.textContent = "Time logged.";
+      } else {
+        output.textContent = response.status === 422 ? (await response.json()).errors.join(" ") : "Unable to log time.";
+      }
+    } catch {
+      output.textContent = "Check time entries before trying again.";
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  const list = document.querySelector("table .open-menu")?.closest("table");
+  if (!list || !window.HTMLDialogElement) return;
+  const batch = list.closest("form.batch");
+  const dialog = document.createElement("dialog");
+  dialog.id = "issue-dialog";
+  dialog.setAttribute("aria-label", "Issue actions");
+  const close = document.createElement("button");
+  close.type = "button";
+  close.textContent = "Close";
+  close.addEventListener("click", () => dialog.close());
+  document.body.append(dialog);
+
+  async function openMenu(url) {
+    if (dialog.open) return;
+    const message = document.createElement("p");
+    message.setAttribute("role", "status");
+    message.textContent = "Loading issue actions…";
+    dialog.replaceChildren(close, message);
+    dialog.showModal();
+    const picker = document.querySelector(".picker");
+    for (const input of picker.querySelectorAll('input[name="c[]"]')) {
+      if (input.checked || input.type === "hidden") url.searchParams.append("c[]", input.value);
+    }
+    try {
+      const response = await fetch(url, {mode: "same-origin", redirect: "error"});
+      if (!response.ok) throw new Error();
+      const page = new DOMParser().parseFromString(await response.text(), "text/html");
+      const actions = page.getElementById("issue-actions");
+      if (!actions) throw new Error();
+      message.replaceWith(actions);
+    } catch {
+      message.textContent = "Cannot load actions. Refresh the list and check your selection.";
+    }
+  }
+
+  batch?.addEventListener("submit", event => {
+    if (event.submitter?.dataset.action !== "menu") return;
+    event.preventDefault();
+    const url = new URL(batch.action);
+    url.search = new URLSearchParams(new FormData(batch, event.submitter));
+    openMenu(url);
+  });
+
+  function showRow(event) {
+    const row = event.target.closest("tr.ticket");
+    if (!row) return;
+    event.preventDefault();
+    const box = row.querySelector('input[name="ids[]"]');
+    if (!box) return openMenu(new URL(row.querySelector(".open-menu").href));
+    if (!box.checked) {
+      for (const other of batch.querySelectorAll('input[name="ids[]"]')) other.checked = other === box;
+      box.dispatchEvent(new Event("change", {bubbles: true}));
+    }
+    batch.requestSubmit(batch.querySelector('[data-action="menu"]'));
+  }
+  list.addEventListener("contextmenu", showRow);
+  list.addEventListener("keydown", event => {
+    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) showRow(event);
+  });
+  list.addEventListener("click", event => {
+    if (event.target.closest(".open-menu") && !event.ctrlKey && !event.metaKey && !event.shiftKey) showRow(event);
+  });
+})();

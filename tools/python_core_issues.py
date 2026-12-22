@@ -537,7 +537,7 @@ def _list_sizes(db):
 
 def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 origin: str, thumbnails: str, language: bytes = b"",
-                *, credential: tuple[bytes, bytes] | None = None, render_detail=None, render_list=None, exporting=False):
+                *, credential: tuple[bytes, bytes] | None = None, render_detail=None, render_list=None, exporting=False, issue_ids=()):
     detail = route["id"]
     allowed = {"include"} if detail else PARAMS | {"include"} | CONDITIONS
     params = query_parameters(query, allowed, extra=None if detail else CUSTOM_FIELD,
@@ -580,6 +580,9 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             key = route["key"] or params.get("project_id")
             project_id = project_scope(db, key, access)
             apply_subprojects(project_id, params, settings, clauses, args)
+            if issue_ids:
+                clauses.append(f"i.id IN ({_marks(issue_ids)})")
+                args.extend(issue_ids)
             if "query_id" in params:
                 saved = saved_issue_query(db, params["query_id"], project_id, caller, access.roles)
                 params = {**saved.params, **params}

@@ -219,6 +219,9 @@
     form = node;
     controls = elements(form);
     initial = baseline || new Map(controls.map(control => [control, value(control)]));
+    // A parent supplied by the subtask link is an explicit choice, not a server default.
+    const parent = form.elements["issue[parent_issue_id]"];
+    if (!baseline && creating && !form.dataset.copyFrom && parent?.value) initial.set(parent, "");
     message = form.querySelector("#message");
     files = form.querySelector("#files");
     updateSizes();

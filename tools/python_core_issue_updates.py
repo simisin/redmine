@@ -28,14 +28,21 @@ from python_core_write_fields import decode_issue_update, prepare_fields, save_f
 from python_core_writes import FieldError, WriteResponse, identifier, validation_errors
 
 
-def _authorize_source(db, access, issue, *, copying=False):
-    pid = issue["project_id"]
+def _check_visible(db, access, issue):
     visible, args = access.visible()
     if not db.execute(f"SELECT 1 FROM issues i WHERE i.id=? AND {visible}", (issue["id"], *args)).fetchone():
         raise ProjectUnavailable
+
+
+def issue_source(db, caller, iid, *, copying=False):
+    project, access, issue = visible_source(db, caller, iid)
+    if project["status"] != 1:
+        raise ProjectUnavailable
+    pid = issue["project_id"]
     permissions = ("copy_issues",) if copying else ("edit_issues", "edit_own_issues", "add_issue_notes")
     if not any(access.permits(pid, p) for p in permissions):
         raise ProjectUnavailable
+    return project, access, issue
 
 
 def _attributes(access, issue, attrs):
@@ -218,7 +225,7 @@ def _logs_time(attrs):
     return False
 
 
-def issue_source(db, caller, iid, *, copying=False):
+def visible_source(db, caller, iid):
     issue = db.execute("""
         SELECT i.*,s.is_closed AS was_closed,s.default_done_ratio AS previous_ratio,
                coalesce(t.fields_bits,0) AS previous_bits
@@ -228,10 +235,8 @@ def issue_source(db, caller, iid, *, copying=False):
         raise ProjectNotFound
     pid = issue["project_id"]
     project = project_row(db, str(pid), caller)
-    if project["status"] != 1:
-        raise ProjectUnavailable
     access = project_access(db, caller=caller, project_id=pid)
-    _authorize_source(db, access, issue, copying=copying)
+    _check_visible(db, access, issue)
     return project, access, issue
 
 

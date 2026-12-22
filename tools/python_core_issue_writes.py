@@ -22,7 +22,7 @@ from python_core_projects import (
 )
 from python_core_storage import FileChanges
 from python_core_time_policy import local_day
-from python_core_watchers import MAX_USERS, _eligible, insert_watcher
+from python_core_watchers import MAX_USERS, eligible_watcher, insert_watcher
 from python_core_webhooks import enqueue_issue
 from python_core_write_fields import decode_creation, prepare_fields, save_fields
 from python_core_writes import FieldError, WriteResponse, identifier, validation_errors
@@ -33,7 +33,7 @@ def _watchers(db, access, pid, iid, assigned, requested, *, strict=False):
         if not isinstance(requested, list) or len(requested) > MAX_USERS:
             raise InvalidProjectQuery
         for uid in dict.fromkeys(identifier(v) for v in requested if v not in ("", None)):
-            if _eligible(db, iid, access.caller, uid):
+            if eligible_watcher(db, iid, access.caller, uid):
                 insert_watcher(db, iid, uid)
             elif strict:
                 raise ProjectUnavailable

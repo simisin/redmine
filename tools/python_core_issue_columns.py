@@ -198,7 +198,7 @@ def _cell(name, row, settings, people, extra):
     return text
 
 
-def table(db, access, rows, settings, resolve, selected, custom, *, bulk_enabled=False, copy_enabled=False,
+def table(db, access, rows, settings, resolve, selected, custom, *, base, bulk_enabled=False, copy_enabled=False,
           delete_enabled=False):
     people, extras = _extras(db, access, rows, selected, resolve, custom)
     parts = ['<div class="results" tabindex="0" role="region" aria-label="Issues">'
@@ -213,31 +213,33 @@ def table(db, access, rows, settings, resolve, selected, custom, *, bulk_enabled
         private = '<span class="private">Private</span>' if row["is_private"] else ""
         checkbox = ""
         if row["project_status"] == 1:
-            available = []
+            available = ["menu"]
             if bulk_enabled and editable(access, row):
                 available.append("edit")
             if copy_enabled and access.permits(row["project_id"], "copy_issues"):
                 available.append("copy")
             if delete_enabled and allowed(access, row, "delete_issues"):
                 available.append("delete")
-            if available:
-                actions.update(available)
-                checkbox = (f'<input type="checkbox" name="ids[]" value="{iid}" aria-label="Select issue #{iid}" '
-                            f'data-actions="{" ".join(available)}">')
+            actions.update(available)
+            checkbox = (f'<input type="checkbox" name="ids[]" value="{iid}" aria-label="Select issue #{iid}" '
+                        f'data-actions="{" ".join(available)}">')
         parts.append(f'<tr id="issue-{iid}" class="ticket{closed}"><th scope="row">'
-                     f'{checkbox}<a href="/issues/{iid}">#{iid}</a>{private}</th>')
+                     f'{checkbox}<a href="/issues/{iid}">#{iid}</a>{private} '
+                     f'<a class="open-menu" aria-label="Actions for issue #{iid}" '
+                     f'href="/issues/context_menu?ids%5B%5D={iid}&amp;back_url={base}">⋯</a></th>')
         for name, label in selected.items():
             content = _cell(name, row, settings, people, extras[iid])
             parts.append(f'<td data-column="{name}" data-label="{escape(label)}">{content}</td>')
         parts.append("</tr>")
     parts.append("</tbody></table></div>")
     if actions:
-        parts.insert(0, '<form class="batch" method="get" action="/issues/bulk_edit">')
-        parts.append("<footer>")
+        parts.insert(0, '<form class="batch" method="get" action="/issues/context_menu">')
+        parts.append(f'<footer><button type="submit" data-action="menu" name="back_url" value="{base}">'
+                     'Actions</button>')
         if "edit" in actions:
-            parts.append('<button type="submit" data-action="edit">Edit selected issues</button>')
+            parts.append('<button type="submit" data-action="edit" formaction="/issues/bulk_edit">Edit selected issues</button>')
         if "copy" in actions:
-            parts.append('<button type="submit" data-action="copy" name="copy" value="1">Copy selected issues</button>')
+            parts.append('<button type="submit" data-action="copy" formaction="/issues/bulk_edit" name="copy" value="1">Copy selected issues</button>')
         if "delete" in actions:
             parts.append('<button type="submit" data-action="delete" formaction="/issues/bulk_delete">'
                          'Delete selected issues</button>')

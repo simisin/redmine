@@ -80,7 +80,7 @@ def watcher_visible(db: sqlite3.Connection, issue: int, caller: Caller, permissi
     return db.execute(f"SELECT 1 FROM issues i WHERE i.id=? AND {condition}", (issue, *args)).fetchone() is not None
 
 
-def _eligible(db: sqlite3.Connection, issue: int, caller: Caller, uid: int) -> bool:
+def eligible_watcher(db: sqlite3.Connection, issue: int, caller: Caller, uid: int) -> bool:
     user = db.execute("""
         SELECT id, type, admin FROM users WHERE id=? AND status=1 AND type IN ('User','Group')
     """, (uid,)).fetchone()
@@ -115,6 +115,6 @@ def change_watchers(path: Path, match: re.Match, credential: tuple[bytes, bytes]
                        (issue, uid))
         else:
             for uid in targets:
-                if _eligible(db, issue, caller, uid):
+                if eligible_watcher(db, issue, caller, uid):
                     insert_watcher(db, issue, uid)
     return 204

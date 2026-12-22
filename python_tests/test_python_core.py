@@ -1745,6 +1745,129 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
     def _issue_editor_client(self, **options):
         return self._account_client(issue_mode="oauth+api-key", issue_update_mode="oauth+api-key", **options)
 
+    async def test_issue_menu_selection_auth_and_visibility(self):
+        oauth, key, _ = self._update_credentials()
+        path = "/issues/context_menu"
+        async with self._account_client() as client:
+            self.assertEqual(404, (await client.get(path, headers=key)).status_code)
+        async with self._account_client(issue_mode="oauth+api-key", issue_update_mode="oauth") as client:
+            self.assertEqual(401, (await client.get(path)).status_code)
+            self.assertEqual(405, (await client.delete(path, headers=key)).status_code)
+            self.assertEqual(404, (await client.get(path, headers=key)).status_code)
+            for query in ("ids[]=1&ids[]=1", "ids[]=0", "ids[]=1&c[]=<script>", "ids[]=1&copy=1",
+                          "&".join(f"ids[]={i}" for i in range(1, 102))):
+                self.assertEqual(400, (await client.get(path + "?" + query, headers=key)).status_code)
+            self.assertEqual(403, (await client.get(path + "?ids[]=1&ids[]=2", headers=oauth)).status_code)
+            self.assertEqual(404, (await client.get(path + "?ids[]=1&ids[]=999", headers=key)).status_code)
+            self.assertEqual(403, (await client.post(path, headers=key, data={"ids[]": "1"})).status_code)
+            url = path + "?ids[]=1"
+            page = await client.get(url, headers=key)
+            self.assertEqual(200, page.status_code)
+            self.assertEqual("private, no-store", page.headers["cache-control"])
+            self.assertIn("https://redmine.example/issues/1", page.text)
+            self.assertNotIn("/issues/1/edit", page.text)
+            self.assertEqual(b"", (await client.head(url, headers=key)).content)
+            self.assertIn("/issues/1/edit", (await client.get(url, headers=oauth)).text)
+            self.db.executescript("""
+                UPDATE roles SET settings='---\npermissions_all_trackers:\n  edit_issues: ''0''\npermissions_tracker_ids:\n  edit_issues:\n  - 2\n' WHERE id=9;
+            """)
+            page = await client.get(url, headers=oauth)
+            self.assertEqual(200, page.status_code)
+            self.assertNotIn("/issues/bulk_update", page.text)
+            self.assertNotIn("/issues/1/edit", page.text)
+
+    async def test_issue_menu_quick_actions_and_filter(self):
+        oauth, key = self._bulk_credentials()
+        path = "/issues/context_menu"
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :delete_issues\n' WHERE id=9;
+            INSERT INTO settings VALUES('issue_done_ratio_interval','25');
+            UPDATE custom_fields SET field_format='bool',name='Flag <field>' WHERE id=171;
+        """)
+        async with self._issue_editor_client(issue_delete_mode="oauth+api-key") as client:
+            page = await client.post(path, headers=key, data={"ids[]": "1", "back_url": "//outside.example"})
+            self.assertEqual(200, page.status_code)
+            self.assertIn("Review &lt;draft&gt;", page.text)
+            self.assertNotIn("outside.example", page.text)
+            self.assertNotIn("/issues/bulk_delete", page.text)
+            self.assertIn('name="issue[done_ratio]" value="25"', page.text)
+            self.assertNotIn('name="issue[status_id]" value="none"', page.text)
+            self.assertIn('name="issue[status_id]" value="2" aria-current="true" disabled', page.text)
+            self.assertIn('name="issue[custom_field_values][171]" value="__none__"', page.text)
+            self.assertIn("Flag &lt;field&gt;", page.text)
+            page = await client.get(path + "?ids[]=2&ids[]=1&back_url=/issues&c[]=subject", headers=key)
+            self.assertEqual(200, page.status_code)
+            for fragment in ('name="lock_versions[1]" value="0"', 'name="lock_versions[2]" value="0"',
+                             '/issues/bulk_edit?ids%5B%5D=1', '/issues/bulk_delete?', 'value="9">High'):
+                self.assertIn(fragment, page.text)
+            url = "/projects/cookbook/issues?set_filter=1&status_id=%2A&issue_id=1%2C2&c%5B%5D=subject"
+            self.assertIn(url.replace("&", "&amp;"), page.text)
+            listing = await client.get(url, headers=key)
+            self.assertEqual(200, listing.status_code)
+            self.assertEqual(2, listing.text.count('<tr id="issue-'))
+            self.assertIn('name="issue_id" value="1,2"', listing.text)
+            self.assertNotIn("Save query", listing.text)
+            large = ",".join(["1", *(str(2**63 - n) for n in range(1, 100))])
+            result = await client.get("/issues", params={"issue_id": large, "status_id": "*"}, headers=key)
+            self.assertEqual(200, result.status_code)
+            self.assertEqual(1, result.text.count('<tr id="issue-'))
+            for invalid in ("1,1", "1,0", str(2**63), large + ",2"):
+                self.assertEqual(400, (await client.get("/issues", params={"issue_id": invalid}, headers=key)).status_code)
+            data = {"ids[]": ["1", "2"], "lock_versions[1]": "0", "lock_versions[2]": "0",
+                    "issue[priority_id]": "9"}
+            for expected in (302, 409):
+                response = await client.post("/issues/bulk_update", headers=oauth, data=data)
+                self.assertEqual(expected, response.status_code)
+            self.assertEqual([(9,), (9,)], self.db.execute("SELECT priority_id FROM issues WHERE id IN (1,2)").fetchall())
+
+    async def test_issue_menu_subtask_copy_and_watchers(self):
+        oauth, key, _ = self._copy_credentials()
+        key = {**key, "Origin": "https://redmine.example"}
+        oauth = {**oauth, "Origin": "https://redmine.example"}
+        path = "/issues/context_menu"
+        watch = path + "/watchers"
+        async with self._new_issue_client(watcher_mode="oauth+api-key") as client:
+            page = await client.get(path + "?ids[]=1", headers=key)
+            self.assertEqual(200, page.status_code)
+            self.assertIn('/projects/cookbook/issues/1/copy', page.text)
+            self.assertIn('>Add subtask</a>', page.text)
+            url = "/projects/cookbook/issues/new?issue%5Bparent_issue_id%5D=1&issue%5Btracker_id%5D=1"
+            self.assertIn(url.replace("&", "&amp;"), page.text)
+            form = await client.get(url, headers=key)
+            self.assertIn('name="issue[parent_issue_id]" value="1"', form.text)
+            self.assertEqual(400, (await client.get(url + "&copy_from=1", headers=key)).status_code)
+            data = {"ids[]": ["1", "2"], "action": "watch"}
+            self.assertEqual(403, (await client.post(watch, data=data, headers={**key, "Origin": "https://other.example"})).status_code)
+            self.db.executescript("UPDATE issues SET is_private=1 WHERE id=2; UPDATE issues SET author_id=23 WHERE id=2;")
+            self.assertEqual(403, (await client.post(watch, headers=key, data=data)).status_code)
+            self.assertEqual(0, self.db.execute("SELECT count(*) FROM watchers WHERE user_id=21 AND watchable_type='Issue'").fetchone()[0])
+            self.db.executescript("UPDATE issues SET is_private=0 WHERE id=2;")
+            for _ in range(2):
+                self.assertEqual(303, (await client.post(watch, headers=key, data=data)).status_code)
+            page = await client.get(path + "?ids[]=1&ids[]=2", headers=key)
+            self.assertIn('value="unwatch"', page.text)
+            self.assertNotIn("Add subtask", page.text)
+            self.assertIn("&amp;copy=1", page.text)
+            data["action"] = "unwatch"
+            self.assertEqual(403, (await client.post(watch, headers=oauth, data=data)).status_code)
+            self.assertEqual(303, (await client.post(watch, headers=key, data=data)).status_code)
+            self.assertIn('value="watch"', (await client.get(path + "?ids[]=2", headers=key)).text)
+            data.update(action="add", user_id="23")
+            self.assertEqual(303, (await client.post(watch, headers=key, data=data)).status_code)
+            self.assertEqual(2, self.db.execute("SELECT count(*) FROM watchers WHERE user_id=23 AND watchable_type='Issue'").fetchone()[0])
+
+    async def test_issue_menu_log_time(self):
+        oauth, key, _ = self._issue_log_credentials()
+        self.db.executescript("UPDATE member_roles SET role_id=8 WHERE member_id=6;")
+        path = "/issues/context_menu?ids[]=1"
+        async with self._account_client(issue_mode="oauth+api-key", time_entry_write_mode="oauth") as client:
+            self.assertNotIn("data-log-time ", (await client.get(path, headers=key)).text)
+            page = await client.get(path, headers=oauth)
+            self.assertIn('action="/issues/1/time_entries.json"', page.text)
+            result = await client.post("/issues/1/time_entries.json", headers=oauth,
+                                       data={"time_entry[hours]": "1", "time_entry[comments]": "Review"})
+            self.assertEqual(201, result.status_code)
+
     def _bulk_credentials(self):
         oauth, key, _ = self._update_credentials()
         self.db.executescript("""
