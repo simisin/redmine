@@ -847,12 +847,14 @@ def render(pages, project, base, formatting, pdf, multiple, inline, export, edit
     output = targets.resolve(output)
     if len(output) > MAX_OUTPUT:
         raise ValueError("Excessive markup")
-    if pdf:
-        from weasyprint import HTML
-        from weasyprint.urls import URLFetcher
-        offline = URLFetcher(allowed_protocols=("data",), allow_redirects=False, fail_on_errors=True)
-        return HTML(string=output.decode(), url_fetcher=offline).write_pdf()
-    return bytes(output)
+    return offline_pdf(output.decode()) if pdf else bytes(output)
+
+
+def offline_pdf(markup):
+    from weasyprint import HTML
+    from weasyprint.urls import URLFetcher
+    offline = URLFetcher(allowed_protocols=("data",), allow_redirects=False, fail_on_errors=True)
+    return HTML(string=markup, url_fetcher=offline).write_pdf()
 
 
 if __name__ == "__main__":
@@ -862,7 +864,10 @@ if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
     resource.setrlimit(resource.RLIMIT_AS, (1536 << 20, 1536 << 20))
     payload = json.load(sys.stdin)
-    if "blocks" in payload:
+    if "issue_table" in payload:
+        from python_core_issue_export import pdf_markup
+        result = offline_pdf(pdf_markup(**payload["issue_table"]))
+    elif "blocks" in payload:
         result = issue_fragments(**payload)
     else:
         result = preview(**payload) if payload.pop("preview", False) else render(**payload)

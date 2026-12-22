@@ -8,10 +8,11 @@ from html import escape
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode
 
+import python_core_issue_export as export
 from python_core_issue_columns import choices, table
 from python_core_issue_form import destination_choices
 from python_core_issue_includes import _rows
-from python_core_issues import read_issues
+from python_core_issues import export_limit, read_issues
 from python_core_projects import InvalidProjectQuery
 from python_core_queries import query_page
 from python_core_query_writes import rights
@@ -21,7 +22,7 @@ from python_core_wiki_render import MAX_OUTPUT, _start
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
-ISSUE_LIST_PATH = re.compile(r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100}))?/issues(?:\.(?P<format>html))?")
+ISSUE_LIST_PATH = re.compile(r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100}))?/issues(?:\.(?P<format>html|csv|pdf))?")
 SCRIPT = Path(__file__).with_suffix(".js")
 FILTERS = {"q", "status_id", "assigned_to_id", "watcher_id", "tracker_id", "priority_id"}
 SORT = {"id:desc": "Newest first", "id": "Oldest first", "updated_on:desc": "Recently updated",
@@ -53,6 +54,8 @@ progress{width:5rem;accent-color:#12675c}nav{font-size:.875rem}nav a{font-weight
 #columns{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(16rem,100%),1fr));gap:.4rem 1rem;
 padding:.6rem 0}#columns div,#columns label{display:flex;align-items:center;gap:.35rem}
 #columns label{flex:1;cursor:pointer}#columns button{background:#e8f0f7;color:#224f73;padding:.3rem .7rem}
+.downloads{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;flex-basis:100%;border-top:1px solid #dde6ee;padding-top:.75rem}
+.downloads button{background:#e8f0f7;color:#224f73}
 output{font-size:.875rem;color:#435c72}
 @media(max-width:46rem){label{flex:1 1 8rem}.search{flex-basis:100%}
 .results{background:none;border:0}table,tbody,tr{display:block}thead{position:absolute;
@@ -108,7 +111,7 @@ def filter_controls(db, params, trackers):
     return "".join(parts)
 
 
-def _controls(db, base, params, limit, group, page_sizes, trackers, available, selected, save_action):
+def _controls(db, base, params, limit, group, page_sizes, trackers, available, selected, save_action, total):
     parts = [f'<form method="get" action="{base}">']
     if "query_id" in params:
         identifier = escape(params["query_id"])
@@ -125,7 +128,16 @@ def _controls(db, base, params, limit, group, page_sizes, trackers, available, s
     parts.append('<button type="submit">Apply</button>')
     if save_action:
         parts.append(f'<button type="submit" formaction="{save_action}">Save query</button>')
-    parts.append(f'<a href="{base}">Reset</a></form>')
+    parts.append(f'<a href="{base}">Reset</a>')
+    maximum = export_limit(db)
+    if maximum is not None:
+        parts.append('<div class="downloads" role="group" aria-label="Download issues">Export results')
+        for fmt in ("csv", "pdf"):
+            parts.append(f'<button type="submit" formaction="{base}.{fmt}">{fmt.upper()}</button>')
+        if total > maximum:
+            parts.append(f'<span>Only the first {maximum} of {total} issues will be exported.</span>')
+        parts.append("</div>")
+    parts.append("</form>")
     return "".join(parts)
 
 
@@ -174,7 +186,8 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
                 parts.append(f'<a href="{base}?query_id={item["id"]}">{escape(item["name"])}</a>')
             parts.append("</details>")
     trackers, available, selected, custom = choices(db, access, pid, params)
-    parts.append(_controls(db, base, params, metadata["limit"], group, page_sizes, trackers, available, selected, save_action))
+    parts.append(_controls(db, base, params, metadata["limit"], group, page_sizes, trackers, available,
+                           selected, save_action, metadata["total_count"]))
     parts.append(_navigation(base, params, **metadata))
     if rows:
         parts.append(table(db, access, rows, settings, resolve, selected, custom))
@@ -189,7 +202,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     return WikiDocument(content, "html", None, policy)
 
 
-def _parameters(query, *, form=False):
+def _parameters(query, *, form=False, fmt=None):
     # Rails sends one c[] per column. Other parameters remain single-valued.
     if len(query) > (32768 if form else 8192):
         raise InvalidProjectQuery
@@ -199,6 +212,10 @@ def _parameters(query, *, form=False):
     except ValueError as error:
         raise InvalidProjectQuery from error
     allowed = FILTERS | {"sort", "page", "per_page", "limit", "project_id", "query_id"}
+    if fmt in ("csv", "pdf"):
+        allowed.add("query_name")
+    if fmt == "csv":
+        allowed.update(("encoding", "field_separator"))
     repeated = {"c[]"}
     if form:
         allowed = FILTERS | {"sort", "group_by", "default_columns", "query[name]", "query[description]",
@@ -221,7 +238,12 @@ def _parameters(query, *, form=False):
 
 def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
                     credential, creation_enabled, queries_enabled, query_writes=False):
-    params = _parameters(query)
+    fmt = route["format"]
+    params = _parameters(query, fmt=fmt)
+    csv_options = export.options(params) if fmt == "csv" else None
+    title = params.pop("query_name", "").strip()
+    if len(title) > 255 or any(not char.isprintable() for char in title):
+        raise InvalidProjectQuery
     if route["key"] and "project_id" in params:
         raise InvalidProjectQuery
     key = params.pop("project_id", route["key"])
@@ -245,6 +267,11 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
     subject = api.pop("q", "").strip()
     if subject:
         api["subject"] = subject
+    if fmt in ("csv", "pdf"):
+        table = read_issues(path, {"id": None, "key": key}, urlencode(api).encode(), False, origin, thumbnails,
+                            language, credential=credential, exporting=True,
+                            render_list=partial(export.snapshot, params=params, title=title))
+        return export.document(table, fmt, csv_options)
     # Preserve only user-supplied filters in links, never a saved query's expanded predicates.
     render = partial(_render, params=params, creation_enabled=creation_enabled, queries_enabled=queries_enabled,
                      query_writes=query_writes)

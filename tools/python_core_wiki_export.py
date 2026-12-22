@@ -45,6 +45,7 @@ WIKI_VIEW_PATH = re.compile(
 MEDIA = {
     "json": b"application/json; charset=utf-8",
     "html": b"text/html; charset=utf-8", "txt": b"text/plain; charset=utf-8",
+    "csv": b"text/csv; header=present",
     "zip": b"application/zip", "pdf": b"application/pdf",
 }
 

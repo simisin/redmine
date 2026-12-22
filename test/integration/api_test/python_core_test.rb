@@ -4066,6 +4066,36 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native issue list exports match Rails CSV cells for filtered and saved queries' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    query = IssueQuery.new(:project_id => 1, :name => 'Team report', :user_id => 2)
+    query.column_names = %w(subject status priority tracker category estimated_hours done_ratio)
+    query.save!
+    paths = [
+      '/issues.csv?sort=id:desc&c[]=project&c[]=tracker&c[]=priority&c[]=subject&c[]=assigned_to',
+      '/projects/ecookbook/issues.csv?sort=id&status_id=*&tracker_id=1&c[]=subject&c[]=author&c[]=due_date',
+      '/issues.csv?sort=id&c[]=created_on&c[]=updated_on&c[]=start_date&c[]=fixed_version',
+      "/projects/ecookbook/issues.csv?query_id=#{query.id}&sort=id&field_separator=%3B"
+    ].map {|path| "#{path}&encoding=UTF-8"}
+    with_settings(:issues_export_limit => '4') do
+      results = native_responses(paths, :auth_headers => headers)
+      paths.each_with_index do |path, index|
+        get path
+        assert_response :success
+        assert_equal 200, results[index]['status']
+        assert_equal response.headers['Content-Disposition'].split(';').second,
+                     results[index]['headers']['content-disposition'].split(';').second
+        assert_operator response.body.lines.size, :>, 1
+        assert_equal response.body.b, Base64.strict_decode64(results[index]['issue_csv']), path
+      end
+    end
+  ensure
+    query&.destroy!
+    token&.destroy!
+  end
+
   test 'native issue list matches visible Rails rows across projects, filters and pages' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -6626,6 +6656,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   result["digest"] = hashlib.sha256(response).hexdigest()
                   if path in ("/issues/1", "/issues/1/edit") or path.endswith(("/issues", "/issues/new", "/copy")):
                       result["issue_html"] = response.decode()
+                  if path.endswith("/issues.csv"):
+                      result["issue_csv"] = base64.b64encode(response).decode()
                   if path.endswith("/wiki/Another_page"):
                       result["wiki_html"] = response.decode()
                   if path.endswith("/wiki/date_index"):

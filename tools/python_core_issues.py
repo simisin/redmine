@@ -516,6 +516,18 @@ def read_queries(path: Path, extension: str, query: bytes, nometa: bool,
         return document("queries", items, extension, **metadata)
 
 
+def export_limit(db):
+    """Return None to disable exports without interrupting ordinary list navigation."""
+    rows = db.execute("SELECT value FROM settings WHERE name='issues_export_limit' LIMIT 2").fetchall()
+    if not rows:
+        return 500
+    raw = rows[0][0]
+    if len(rows) != 1 or not isinstance(raw, str) or not re.fullmatch(r"[0-9]{1,9}", raw):
+        return None
+    limit = int(raw)
+    return limit if limit <= 5000 else None
+
+
 def _list_sizes(db):
     row = db.execute("SELECT value FROM settings WHERE name='per_page_options'").fetchone()
     raw = _text(row[0]) if row else "25,50,100"
@@ -525,7 +537,7 @@ def _list_sizes(db):
 
 def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 origin: str, thumbnails: str, language: bytes = b"",
-                *, credential: tuple[bytes, bytes] | None = None, render_detail=None, render_list=None):
+                *, credential: tuple[bytes, bytes] | None = None, render_detail=None, render_list=None, exporting=False):
     detail = route["id"]
     allowed = {"include"} if detail else PARAMS | {"include"} | CONDITIONS
     params = query_parameters(query, allowed, extra=None if detail else CUSTOM_FIELD,
@@ -580,14 +592,19 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 except (ValueError, OverflowError) as error:
                     raise InvalidProjectQuery from error
             _filter(db, params, clauses, args, access)
+        if exporting:
+            offset, limit = 0, export_limit(db)
+            if limit is None:
+                raise ValueError("Unsupported issue export limit")
         order, order_args = _sort(params.get("sort", "id:desc"), group, group_field)
         where = " WHERE " + " AND ".join(clauses)
         if not (detail or nometa or params.get("nometa", "").strip()):
             total = db.execute("SELECT count(*)" + BASE + where, args).fetchone()[0]
             metadata = {"total_count": total, "offset": offset, "limit": limit}
         columns = LIST_COLUMNS if render_list else COLUMNS
-        rows = db.execute(columns + BASE + LINKS + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
-                          (*args, *order_args, limit, offset)).fetchall()
+        cursor = db.execute(columns + BASE + LINKS + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
+                            (*args, *order_args, limit, offset))
+        rows = cursor if exporting else cursor.fetchall()
         if detail and not rows:
             raise ProjectUnavailable if caller else LoginRequired
         resolve = access.resolve_names(db, settings, language)

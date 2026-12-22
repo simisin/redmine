@@ -3001,6 +3001,92 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(302, (await client.post(path, headers=key, data=data)).status_code)
             self.assertEqual(original, self.db.execute(query).fetchone())
 
+    async def test_issue_list_download_methods_and_limits(self):
+        oauth, key, _ = self._creation_credentials()
+        path = "/projects/cookbook/issues"
+        async with self._account_client() as client:
+            self.assertEqual(404, (await client.get(path + ".csv", headers=oauth)).status_code)
+        async with self._account_client(issue_mode="oauth") as client:
+            for suffix in (".csv", ".pdf"):
+                self.assertEqual(401, (await client.get(path + suffix)).status_code)
+                self.assertEqual(403, (await client.get(path + suffix, headers=key)).status_code)
+                self.assertEqual(405, (await client.post(path + suffix, headers=oauth)).status_code)
+            with self.db:
+                self.db.executemany("INSERT INTO issues(id,project_id,root_id,is_private) VALUES(?,1,?,0)",
+                                    [(n, n) for n in range(10, 150)])
+                self.db.execute("INSERT INTO settings VALUES('issues_export_limit','103')")
+            page = await client.get(path, headers=oauth)
+            self.assertIn('formaction="/projects/1/issues.csv"', page.text)
+            self.assertIn('formaction="/projects/1/issues.pdf"', page.text)
+            self.assertIn("Only the first 103 of", page.text)
+            url = path + ".csv?sort=id:desc&per_page=1&page=3&c[]=id"
+            response = await client.get(url, headers=oauth)
+            self.assertEqual(200, response.status_code)
+            self.assertEqual(["#", *map(str, range(149, 46, -1))], response.content.decode("utf-8-sig").splitlines())
+            self.assertEqual("text/csv; header=present", response.headers["content-type"])
+            self.assertEqual("private, no-store", response.headers["cache-control"])
+            self.assertIn('attachment; filename="issues.csv"', response.headers["content-disposition"])
+            head = await client.head(url, headers=oauth)
+            self.assertEqual((200, b""), (head.status_code, head.content))
+            for invalid in ("5001", "-1", "wrong"):
+                with self.db:
+                    self.db.execute("UPDATE settings SET value=? WHERE name='issues_export_limit'", (invalid,))
+                self.assertEqual(503, (await client.get(url, headers=oauth)).status_code)
+                page = await client.get(path, headers=oauth)
+                self.assertEqual(200, page.status_code)
+                self.assertNotIn('formaction="/projects/1/issues.csv"', page.text)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='add_issues';")
+            self.assertEqual(403, (await client.get(path + ".pdf", headers=oauth)).status_code)
+
+    async def test_issue_list_csv_quotes_and_preserves_literal_cells(self):
+        oauth, key, _ = self._creation_credentials()
+        self.db.executescript("""
+            UPDATE custom_fields SET name='＠Build' WHERE id=171;
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value)
+                VALUES('Issue',1,171,'a,"b"' || char(10) || 'c');
+            UPDATE issues SET subject=' \u200b＝SUM(1,2) 日本語 café' WHERE id=1;
+        """)
+        path = "/issues.csv?q=SUM&c[]=subject&c[]=cf_171&c[]=estimated_hours&c[]=done_ratio"
+        async with self._new_issue_client() as client:
+            result = await client.get(path, headers=key)
+            self.assertEqual(200, result.status_code)
+            self.assertTrue(result.content.startswith(b"\xef\xbb\xbf"))
+            self.assertEqual('#,Subject,"\t＠Build",Estimated time,% Done\n'
+                             '1,"\t \u200b＝SUM(1,2) 日本語 café","a,""b""\nc",2.50,0\n',
+                             result.content.decode("utf-8-sig"))
+            legacy = await client.get(path + "&field_separator=;&encoding=ISO-8859-1", headers=oauth)
+            self.assertIn(b'1;"\t ??SUM(1,2) ??? caf\xe9";', legacy.content)
+            fallback = await client.get(path + "&field_separator=%3D", headers=oauth)
+            self.assertEqual(result.content, fallback.content)
+            for query in ("query_name=a%00b", "encoding=utf-7", "encoding=UTF-8&encoding=utf-8", "query_id=1", "c[]=cf_172"):
+                self.assertEqual(400, (await client.get(path + "&" + query, headers=oauth)).status_code)
+            empty = await client.get("/issues.csv?q=absent&c[]=subject", headers=key)
+            self.assertEqual("#,Subject\n", empty.content.decode("utf-8-sig"))
+
+    async def test_issue_list_exports_use_saved_query_permissions(self):
+        oauth, key, _ = self._creation_credentials()
+        self.db.executescript("""
+            UPDATE queries SET name='Weekly report', column_names='---\n- :priority\n- :subject\n' WHERE id=1;
+            UPDATE issues SET subject='Confidential',is_private=1,author_id=23,assigned_to_id=NULL WHERE id=2;
+            UPDATE roles SET issues_visibility='default' WHERE id=9;
+        """)
+        path = "/projects/1/issues"
+        async with self._new_issue_client(query_mode="oauth+api-key") as client:
+            csv = await client.get(path + ".csv?query_id=1", headers=oauth)
+            self.assertEqual("#,Priority,Subject\n1,Normal,Lunch & dinner\n", csv.content.decode("utf-8-sig"))
+            self.assertIn("weekly_report.csv", csv.headers["content-disposition"])
+            pdf = await client.get(path + ".pdf?query_id=1", headers=key)
+            self.assertEqual(200, pdf.status_code)
+            self.assertTrue(pdf.content.startswith(b"%PDF-"))
+            self.assertIn("weekly_report.pdf", pdf.headers["content-disposition"])
+            self.assertEqual("application/pdf", pdf.headers["content-type"])
+            self.assertEqual(400, (await client.get(path + ".pdf?encoding=UTF-8", headers=key)).status_code)
+            self.db.executescript("UPDATE queries SET visibility=0 WHERE id=1;")
+            for suffix in (".csv", ".pdf"):
+                denied = await client.get(path + suffix + "?query_id=1", headers=key)
+                self.assertEqual(403, denied.status_code)
+                self.assertNotIn("content-disposition", denied.headers)
+
     async def test_issue_list_authentication_methods_and_action_links(self):
         oauth, key, _ = self._creation_credentials()
         path = "/projects/cookbook/issues"
@@ -3156,6 +3242,9 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn('id="issue-3"', listing.text)
             self.assertIn("Visible here", listing.text)
             self.assertNotIn("Hidden elsewhere", listing.text)
+            csv = await client.get("/issues.csv?c[]=cf_172", headers=oauth)
+            self.assertIn("Visible here", csv.text)
+            self.assertNotIn("Hidden elsewhere", csv.text)
             scoped = await client.get("/projects/2/issues", headers=oauth)
             self.assertEqual(200, scoped.status_code)
             self.assertNotIn("cf_172", scoped.text)
@@ -3175,6 +3264,9 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             for headers in (oauth, key):
                 page = await client.get(path, headers=headers)
                 self.assertIn('data-label="Spent hours">1.25', page.text)
+                export = await client.get(path.replace("issues?", "issues.csv?"), headers=headers)
+                self.assertIn("1,1.25,2.50", export.text)
+                self.assertNotIn("13.25", export.text)
                 self.assertIn('data-label="Estimated hours">2.50', page.text)
                 self.assertNotIn("13.25", page.text)
 
