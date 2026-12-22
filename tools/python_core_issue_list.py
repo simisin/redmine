@@ -79,8 +79,9 @@ def _select(name, label, choices, selected):
     return f'<label>{label}<select name="{name}">{options}</select></label>'
 
 
-def _column_picker(available, selected):
-    parts = ['<details class="picker"><summary>Columns</summary><input type="hidden" name="c[]" value="id">'
+def _column_picker(available, selected, *, include_id=True):
+    hidden = '<input type="hidden" name="c[]" value="id">' if include_id else ""
+    parts = [f'<details class="picker"><summary>Columns</summary>{hidden}'
              '<div id="columns">']
     for name, label in (selected | available).items():
         checked = " checked" if name in selected else ""
@@ -212,7 +213,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     return WikiDocument(content, "html", None, policy)
 
 
-def _parameters(query, *, form=False, fmt=None):
+def _parameters(query, *, form=False, fmt=None, extra=()):
     # Rails sends one c[] per column. Other parameters remain single-valued.
     if len(query) > (32768 if form else 8192):
         raise InvalidProjectQuery
@@ -231,6 +232,7 @@ def _parameters(query, *, form=False, fmt=None):
         allowed = FILTERS | {"sort", "group_by", "default_columns", "query[name]", "query[description]",
                              "query[visibility]", "revision", "_method", "keep_definition"}
         repeated.add("query[role_ids][]")
+    allowed.update(extra)
     params = {}
     for name, value in pairs:
         if name in repeated:

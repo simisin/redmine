@@ -9530,6 +9530,176 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
     def _time_revision(page):
         return page.text.split('name="revision" value="')[1].split('"')[0]
 
+    def _time_query_credentials(self):
+        oauth, key = self._time_write_credentials()
+        self.db.executescript("""
+            ALTER TABLE queries ADD COLUMN description TEXT;
+            ALTER TABLE queries ADD COLUMN options TEXT;
+            ALTER TABLE projects ADD COLUMN default_issue_query_id INTEGER;
+            UPDATE projects SET default_issue_query_id=1 WHERE id=1;
+            UPDATE roles SET permissions=permissions || '- :save_queries\n- :manage_public_queries\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='view_time_entries save_queries';
+        """)
+        return tuple({**cred, "Origin": "https://redmine.example"} for cred in (oauth, key))
+
+    def _time_query_client(self, mode="oauth+api-key"):
+        return self._account_client(time_entry_mode="oauth+api-key", query_mode="oauth+api-key", query_write_mode=mode)
+
+    async def test_time_export_defaults_visibility_and_all_pages(self):
+        oauth, key = self._time_query_credentials()
+        url = "/projects/cookbook/time_entries.csv"
+        self.db.executescript("""
+            UPDATE time_entries SET comments='=Formula' WHERE id=1;
+            UPDATE issues SET subject='Invisible title' WHERE id=2;
+            UPDATE custom_fields SET name='=Code' WHERE id=30;
+            UPDATE settings SET value='en' WHERE name='default_language';
+        """)
+        async with self._time_query_client() as client:
+            self.assertEqual(401, (await client.get(url)).status_code)
+            self.assertEqual(405, (await client.post(url, headers=key)).status_code)
+            csv = await client.get(url + "?limit=1&offset=1&to=2025-01-02", headers=oauth)
+            self.assertEqual(200, csv.status_code)
+            self.assertEqual("private, no-store", csv.headers["cache-control"])
+            self.assertEqual("text/csv; header=present", csv.headers["content-type"])
+            self.assertIn("timelog.csv", csv.headers["content-disposition"])
+            self.assertTrue(csv.content.startswith(b"Date,User,Activity,Issue,Comment,Hours\n"))
+            self.assertIn('Project override,#1,"\t=Formula",1.13', csv.text)
+            self.assertIn("#2,Follow up,0.25", csv.text)
+            self.assertNotIn("Invisible title", csv.text)
+            self.assertEqual(b"", (await client.head(url, headers=key)).content)
+            wide = await client.get("/time_entries.csv?encoding=UTF-8&query_name=My+Query", headers=key)
+            self.assertTrue(wide.content.startswith(b"\xef\xbb\xbfProject,Date,User"))
+            self.assertIn("my_query.csv", wide.headers["content-disposition"])
+            narrow = await client.get(url + "?c[]=issue&c[]=issue.status&c[]=cf_30&field_separator=%3B", headers=key)
+            self.assertIn('Issue;Status;"\t=Code"', narrow.text)
+            self.assertIn("Lunch & dinner;Open & <new>;Task & test", narrow.text)
+            self.db.executescript("UPDATE roles SET time_entries_visibility='own' WHERE id=9;")
+            self.assertNotIn("Follow up", (await client.get(url, headers=key)).text)
+            for bad in ("c[]=issue&c[]=issue", "c[]=unknown", "encoding=invalid", "query_id=6&c[]=hours",
+                        "query_name=bad%0Aname", "type=IssueQuery", "limit=1&per_page=1"):
+                self.assertEqual(400, (await client.get(url + "?" + bad, headers=key)).status_code, bad)
+
+    async def test_time_export_custom_columns_and_locale(self):
+        oauth, key = self._time_query_credentials()
+        self.db.executescript("""
+            UPDATE users SET language='fr' WHERE id=21;
+            INSERT INTO settings VALUES('time_entry_list_defaults','---\ncolumn_names:\n- hours\n- spent_on\ntotalable_names:\n- hours\n');
+            INSERT INTO custom_fields(id,position,type,name,field_format,visible,multiple,is_for_all)
+                VALUES(61,1,'IssueCustomField','Phase','list',1,1,1);
+            INSERT INTO custom_fields_trackers VALUES(61,1);
+            INSERT INTO custom_values VALUES(NULL,'Issue',1,61,'Beta'),(NULL,'Issue',1,61,'Alpha');
+            INSERT INTO settings VALUES('date_format','%Y-%m-%d');
+        """)
+        url = "/projects/1/time_entries.csv?issue_id=1"
+        async with self._time_query_client() as client:
+            result = await client.get(url, headers=key)
+            self.assertIn("1,13;2025-01-02", result.text)
+            extra = "&c[]=issue.cf_61&c[]=project.cf_14&c[]=hours"
+            scoped = await client.get(url + extra, headers=key)
+            self.assertIn("Alpha, Beta;For group only;1,13", scoped.text)
+            denied = await client.get(url + extra, headers=oauth)
+            self.assertNotIn("Alpha", denied.text)
+            self.db.executescript("DELETE FROM custom_fields_roles WHERE custom_field_id=14")
+            self.assertEqual(400, (await client.get(url + extra, headers=key)).status_code)
+
+    async def test_time_query_groups_cover_all_matching_pages(self):
+        oauth, key = self._time_query_credentials()
+        self.db.executescript("""
+            UPDATE time_entries SET activity_id=2 WHERE id=2;
+            UPDATE queries SET filters='--- {}\n', group_by='activity', column_names='---\n- :hours\n' WHERE id=6;
+        """)
+        root = "/projects/1/time_entries"
+        async with self._time_query_client() as client:
+            for query in ("group_by=activity&c[]=hours", "query_id=6"):
+                for offset in (0, 1):
+                    result = await client.get(f"{root}?{query}&limit=1&offset={offset}", headers=key)
+                    self.assertEqual(200, result.status_code)
+                    self.assertIn('class="name">Project override</span> · 2 entries · 1:23', result.text)
+                    self.assertEqual(1, result.text.count('class="time-entry"'))
+                    self.assertNotIn('data-label="Activity"', result.text)
+            self.db.executescript("UPDATE roles SET time_entries_visibility='own' WHERE id=9;")
+            own = await client.get(root + "?query_id=6", headers=oauth)
+            self.assertIn("1:08</th>", own.text)
+            self.assertNotIn("1:23", own.text)
+            for bad in ("group_by=unknown", "query_id=6&group_by=user"):
+                self.assertEqual(400, (await client.get(root + "?" + bad, headers=key)).status_code)
+            csv = await client.get(root + ".csv?query_id=6", headers=key)
+            self.assertNotIn("entries", csv.text)
+            self.assertNotIn("Project override", csv.text)
+
+    async def test_time_query_round_trip_revision_and_type_isolation(self):
+        oauth, key = self._time_query_credentials()
+        path = "/projects/cookbook/queries"
+        data = {"query[name]": "My review", "type": "TimeEntryQuery", "user_id": "me",
+                "from": "2025-01-01", "to": "2025-01-02", "comments": "~verify", "sort": "hours:desc",
+                "group_by": "activity", "c[]": ["hours", "comments"]}
+        async with self._time_query_client() as client:
+            new = await client.get(path + "/new?type=TimeEntryQuery&issue_id=1", headers=oauth)
+            self.assertEqual(200, new.status_code)
+            self.assertIn('name="issue_id" maxlength="256" value="1"', new.text)
+            self.assertEqual(404, (await client.get("/queries/1/edit", headers=key)).status_code)
+            self.assertEqual(403, (await client.post(path, headers={**oauth, "Origin": "https://other.example"},
+                                                    data=data)).status_code)
+            result = await client.post(path, headers=oauth, data=data)
+            self.assertEqual(302, result.status_code)
+            url = result.headers["location"]
+            self.assertTrue(url.startswith("/projects/1/time_entries?query_id="))
+            qid = int(url.split("=")[-1])
+            member = f"/queries/{qid}"
+            page = await client.get(url, headers=oauth)
+            self.assertIn("My review", page.text)
+            self.assertIn('class="group"', page.text)
+            self.assertIn("Test &amp; verify", page.text)
+            self.assertNotIn("Follow up", page.text)
+            self.assertIn("Total time 1:08", page.text)
+            csv = await client.get(url.replace("?", ".csv?"), headers=oauth)
+            self.assertIn("my_review.csv", csv.headers["content-disposition"])
+            self.assertEqual("Hours,Comment\n1.13,Test & verify\n", csv.text)
+            revision = await self._query_revision(client, member, oauth)
+            data.update({"revision": revision, "query[name]": "Revised"})
+            self.assertEqual(400, (await client.post(member, headers=key, data={**data, "type": "IssueQuery"})).status_code)
+            self.assertEqual(302, (await client.post(member, headers=oauth, data=data)).status_code)
+            self.assertEqual(409, (await client.post(member, headers=oauth, data=data)).status_code)
+            revision = await self._query_revision(client, member, oauth)
+            deleted = await client.post(member, headers=oauth, data={"_method": "delete", "revision": revision,
+                                                                    "type": "TimeEntryQuery"})
+            self.assertEqual(302, deleted.status_code)
+            self.assertEqual("/projects/1/time_entries", deleted.headers["location"])
+            self.assertEqual(404, (await client.get(url, headers=oauth)).status_code)
+            self.assertEqual((1,), self.db.execute("SELECT default_issue_query_id FROM projects WHERE id=1").fetchone())
+
+    async def test_time_query_grants_advanced_metadata_and_invalid_filters(self):
+        oauth, key = self._time_query_credentials()
+        path = "/projects/1/queries"
+        data = {"query[name]": "Team", "type": "TimeEntryQuery", "query[visibility]": "1"}
+        async with self._time_query_client("off") as client:
+            listing = await client.get("/projects/1/time_entries", headers=key)
+            self.assertNotIn("Save query", listing.text)
+            self.assertIn("Saved time queries", listing.text)
+            self.assertEqual(404, (await client.post(path, headers=key, data=data)).status_code)
+        async with self._time_query_client() as client:
+            self.assertEqual(403, (await client.post(path, headers=oauth, data=data)).status_code)
+            self.assertEqual(422, (await client.post(path, headers=key, data=data)).status_code)
+            data["query[role_ids][]"] = ["9"]
+            for extra in ({"user_id": "0"}, {"type": "Other"}, {"q": "test"}, {"sort": "missing"},
+                          {"hours": "NaN"}, {"from": "2021-02-30"}, {"status_id": "*"}, {"group_by": "missing"},
+                          {"spent_on": "*", "to": "2022-01-01"}, {"query[role_ids][]": ["9", "9"]}):
+                self.assertEqual(400, (await client.post(path, headers=key, data={**data, **extra})).status_code, extra)
+            result = await client.post(path, headers=key, data=data)
+            url = result.headers["location"]
+            qid = int(url.split("=")[1])
+            self.assertEqual(200, (await client.get(url, headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get(f"/queries/{qid}/edit", headers=oauth)).status_code)
+            self.db.executescript(f"DELETE FROM queries_roles WHERE query_id={qid};")
+            self.assertEqual(403, (await client.get(url, headers=oauth)).status_code)
+            self.db.executescript("UPDATE queries SET filters='---\nissue.status_id:\n  :operator: o\n  :values: []\n' WHERE id=6;")
+            member = "/queries/6"
+            revision = await self._query_revision(client, member, key)
+            data = {"revision": revision, "query[name]": "Preserved", "keep_definition": "1"}
+            self.assertEqual(409, (await client.post(member, headers=key, data={**data, "sort": "hours"})).status_code)
+            self.assertEqual(302, (await client.post(member, headers=key, data=data)).status_code)
+            self.assertIn("issue.status_id", self.db.execute("SELECT filters FROM queries WHERE id=6").fetchone()[0])
+
     async def test_time_creation_permissions_defaults_and_continue(self):
         oauth, key = self._time_write_credentials()
         actor = {**oauth, "Origin": "https://redmine.example"}

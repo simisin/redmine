@@ -6,20 +6,29 @@ from html import escape
 from urllib.parse import urlencode
 
 from python_core_issue_bulk_form import STYLE, page
+from python_core_issue_list import SCRIPT, _column_picker, _select as dropdown
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE, choice_buttons
+from python_core_queries import query_page
+from python_core_query_writes import rights
 from python_core_time_form import log_projects
+from python_core_time_queries import GROUP_MENU
 from python_core_time_writes import _loggable
 from python_core_wiki_editor import FORM_POLICY
 from python_core_wiki_export import WikiDocument
 from python_core_wiki_render import MAX_OUTPUT, _start
 
 TIME_STYLE = STYLE + MENU_STYLE + """
-main{max-width:72rem}h1{margin-block:.5rem}form.batch{display:block}
+main{max-width:72rem}.picker{width:100%}summary{cursor:pointer;font-weight:600;color:#135e58}
+#columns{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(16rem,100%),1fr));gap:.5rem}
+#columns div,#columns label{display:flex;align-items:center;gap:.35rem}#columns label{flex:1}
+#columns button{background:#e8f0f7;color:#224f73;padding:.25rem .65rem}
+.saved a{display:inline-block;margin:.6rem 1.2rem 0 0}.saved{overflow-wrap:anywhere}
+h1{margin-block:.5rem}form.batch{display:block}
 .filters,footer,nav{display:flex;flex-wrap:wrap;align-items:end;gap:.8rem;margin:1rem 0}
 .filters label{display:grid;gap:.3rem}.filters input{max-width:11rem}nav{justify-content:space-between}
 .time-table{overflow:auto}th,td{text-align:left;border:0;border-bottom:1px solid #dce4ed;padding:.7rem}
 td:last-child{overflow-wrap:anywhere;min-width:9rem}th:first-child,td:first-child{white-space:nowrap}
-tr:hover,thead{background:#f1f6fb}.hours{font-variant-numeric:tabular-nums}
+tr:hover,thead{background:#f1f6fb}.group th{background:#e6f2f3;white-space:normal;overflow-wrap:anywhere}.hours{font-variant-numeric:tabular-nums}
 [role=alert]{overflow-wrap:anywhere}button.danger{color:white;background:#a32a23}
 :focus-visible{outline:3px solid #216ba6;outline-offset:2px}
 @media(max-width:42rem){
@@ -41,7 +50,12 @@ def _home(title):
     return [_start(title, TIME_STYLE), '<a href="/time_entries">Spent time</a>', f"<h1>{escape(title)}</h1>"]
 
 
-def listing(db, access, pid, items, params, metadata, *, writable):
+def _count(size):
+    return "1 entry" if size == 1 else f"{size} entries"
+
+
+def listing(db, access, pid, items, params, metadata, available, selected, saved, headings, *,
+            writable, queries, query_writes):
     base = f"/projects/{pid}/time_entries" if pid else "/time_entries"
     parts = [_start("Spent time", TIME_STYLE)]
     if pid:
@@ -52,52 +66,76 @@ def listing(db, access, pid, items, params, metadata, *, writable):
         parts.append("<h1>Spent time</h1>")
     params = {k: v for k, v in params.items() if k not in ("project_id", "page", "offset")}
     filters = {k: v for k, v in params.items() if k != "limit"}
-    report = base + "/report" + ("?" + urlencode(filters) if filters else "")
+    report_filters = {k: v for k, v in filters.items() if k not in ("c[]", "group_by")}
+    report = base + "/report" + ("?" + urlencode(report_filters) if report_filters else "")
+    download = base + ".csv?" + urlencode(dict(filters, encoding="UTF-8"), doseq=True)
+    if saved:
+        parts.append(f'<h2>{escape(saved["name"])}</h2>')
     parts.append(f'<nav aria-label="Spent time"><a href="{escape(report)}">Report</a>')
+    parts.append(f'<a href="{escape(download)}">CSV</a>')
+    if saved and query_writes and rights(db, access, saved["project_id"], saved, time=True)[0]:
+        parts.append(f'<a href="/queries/{saved["id"]}/edit">Edit query</a>')
     if writable and (_loggable(db, access, pid) if pid else log_projects(db, access)):
         parts.append(f'<a href="{base}/new">Log time</a>')
     parts.append("</nav>")
-    if "query_id" not in params:
+    if queries:
+        menu, _ = query_page(db, {"type": "TimeEntryQuery", "limit": "100"}, {pid} if pid else set(), True, access.caller)
+        if menu:
+            parts.append('<details class="saved"><summary>Saved time queries</summary>')
+            for item in menu:
+                parts.append(f'<a href="{base}?query_id={item["id"]}">{escape(item["name"])}</a>')
+            parts.append("</details>")
+    if saved:
+        parts.append(f'<a href="{base}">Clear query</a>')
+    else:
         parts.append(f'<form class="filters" action="{base}" method="get">')
         filters = {"issue_id": "Issue ID", "from": "From", "to": "To"}
         for name, label in filters.items():
             kind = "text" if name == "issue_id" else "date"
             parts.append(f'<label>{label}<input type="{kind}" name="{name}" '
                          f'value="{escape(params.get(name, ""))}"></label>')
-        parts.extend(_hidden(k, v) for k, v in params.items() if k not in filters)
+        parts.append(dropdown("group_by", "Group by", GROUP_MENU, params.get("group_by", "")))
+        parts.extend(_hidden(k, v) for k, v in params.items() if k not in filters and k not in ("c[]", "group_by"))
+        parts.append(_column_picker(available, selected, include_id=False))
         parts.append('<button type="submit">Apply</button>')
+        if query_writes and rights(db, access, pid, time=True)[0]:
+            action = f"/projects/{pid}/queries/new" if pid else "/queries/new"
+            parts.append(f'<button type="submit" formaction="{action}" name="type" value="TimeEntryQuery">Save query</button>')
         parts.append(f'<a href="{base}">Reset</a></form>')
     count, offset, limit = (metadata[k] for k in ("total_count", "offset", "limit"))
-    parts.append(f'<nav aria-label="Time entry pages"><span>{count} entries</span>')
+    parts.append(f'<nav aria-label="Time entry pages"><span>{_count(count)} · Total time {metadata["hours"]}</span>')
     for delta, rel, label in ((-limit, "prev", "Previous"), (limit, "next", "Next")):
         if (delta < 0 and offset) or (delta > 0 and offset + limit < count):
-            query = urlencode(dict(params, offset=max(0, offset + delta)))
+            query = urlencode(dict(params, offset=max(0, offset + delta)), doseq=True)
             parts.append(f'<a rel="{rel}" href="{base}?{escape(query)}">{label}</a>')
     parts.append("</nav>")
     if not items:
         return page(parts + ["<p>No time entries on this page.</p>"])
-    labels = ("Date", "Project", "Issue", "User", "Activity", "Hours", "Comment")
+    labels = [escape(title) for title in selected.values()]
     parts.append('<form class="batch" method="get" action="/time_entries/context_menu">'
                  '<div class="time-table" tabindex="0" role="region" aria-label="Time entries">'
                  '<table data-time-entries><thead><tr><th scope="col">Entry</th>')
     parts.extend(f'<th scope="col">{label}</th>' for label in labels)
     parts.append("</tr></thead><tbody>")
-    for tid, item in items.items():
+    for tid, values in items.items():
+        if tid in headings:
+            name, size, hours = headings[tid]
+            parts.append(f'<tr class="group"><th scope="rowgroup" colspan="{len(labels)+1}">'
+                         f'<span class="name">{escape(name)}</span> · {_count(size)} · {hours}</th></tr>')
         parts.append(f'<tr class="time-entry" id="time-entry-{tid}"><td>'
                      f'<input type="checkbox" data-actions="menu" name="ids[]" value="{tid}" aria-label="Select entry #{tid}">'
                      f'<a class="open-menu" href="/time_entries/context_menu?ids%5B%5D={tid}" '
                      f'aria-label="Actions for entry #{tid}">#{tid} ⋯</a></td>')
-        issue = f'#{item["issue"]["id"]}' if "issue" in item else "—"
-        values = (item["spent_on"], item["project"]["name"], issue, item["user"]["name"],
-                  item.get("activity", {}).get("name", "—"), item["hours"], item["comments"] or "")
         for label, value in zip(labels, values):
             parts.append(f'<td data-label="{label}">{escape(str(value))}</td>')
         parts.append("</tr>")
     nonce = secrets.token_urlsafe(24)
     parts.append('</tbody></table></div><footer>'
                  '<button type="submit" data-action="menu">Actions</button><output aria-live="polite"></output>'
-                 f'</footer></form><script nonce="{nonce}">{MENU_SCRIPT.read_text(encoding="utf-8")}</script>'
-                 '</main></body></html>')
+                 f'</footer></form><script nonce="{nonce}">{MENU_SCRIPT.read_text(encoding="utf-8")}</script>')
+    if not saved:
+        parts.append(f'<script nonce="{nonce}">{SCRIPT.read_text(encoding="utf-8")}</script>')
+    parts.append('</main></body></html>')
     content = "".join(parts).encode()
     if len(content) > MAX_OUTPUT:
         raise ValueError("Excessive time list output")

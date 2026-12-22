@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Authenticated saved issue query forms and actions for the Python core."""
+"""Authenticated saved issue and time entry query forms and actions for the Python core."""
 
 import re
 import secrets
 from html import escape
 
+import python_core_time_queries as time_queries
 from python_catalog import WriteOperation
 from python_core_auth import authenticated_snapshot
 from python_core_issue_columns import _selection, choices
 from python_core_issue_includes import _rows
 from python_core_issue_list import FILTERS, SCRIPT, SORT, STYLE, _column_picker, _parameters, _select, filter_controls
 from python_core_issues import GROUPS, project_access, project_scope
-from python_core_projects import InvalidProjectQuery, ProjectUnavailable
+from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
 from python_core_queries import saved_query
 from python_core_query_writes import current, definition, read_definition, remove, rights, save
 from python_core_wiki_editor import FORM_POLICY
@@ -29,6 +30,7 @@ EDITOR_STYLE = """
 body{max-width:58rem}h1{margin-bottom:1rem}form{align-items:end}
 .wide,fieldset,.picker{flex-basis:100%;min-width:0}fieldset{border:1px solid #d6e0ea;border-radius:.6rem}
 legend{font-weight:650}fieldset label{display:inline-flex;align-items:center;margin:.35rem 1rem .35rem 0}
+.watch input[type=checkbox]{flex:none;width:1rem;height:1rem}.watch{flex-basis:100%}
 .picker{padding:.6rem}form p{margin:0;flex-basis:100%}.danger{color:#932c22}
 .danger button{background:#932c22}.danger form{padding:0;border:0}form:has([role=alert]){border-color:#932c22}
 """
@@ -67,23 +69,27 @@ def _options(db, access, pid, params):
     return controls + _column_picker(available, selected), fields
 
 
-def _draft(db, access, pid, row):
-    params = read_definition(row)
+def _draft(db, access, pid, row, time):
+    params = time_queries.read_definition(row) if time else read_definition(row)
     if params is not None:
         try:
-            return params, _options(db, access, pid, params)
+            options = time_queries.options if time else _options
+            return params, options(db, access, pid, params)
         except InvalidProjectQuery:
             pass
     return None, (None, None)
 
 
-def _form(base, row, revision, params, roles, controls, error):
+def _form(base, row, revision, params, roles, controls, error, time):
     title = "Edit query" if row else "New query"
     action = f'/queries/{row["id"]}' if row else base + "/queries"
     name = escape(params.get("query[name]", ""))
     description = escape(params.get("query[description]", ""))
     lock = f'<input type="hidden" name="revision" value="{revision}">' if row else ""
-    parts = [_start(title, STYLE + EDITOR_STYLE), f'<a href="{base}/issues">Issues</a><h1>{title}</h1>',
+    target, caption = ("time_entries", "Spent time") if time else ("issues", "Issues")
+    if time:
+        lock += '<input type="hidden" name="type" value="TimeEntryQuery">'
+    parts = [_start(title, STYLE + EDITOR_STYLE), f'<a href="{base}/{target}">{caption}</a><h1>{title}</h1>',
              f'<form method="post" action="{action}" id="query-form">{lock}']
     if error:
         parts.append(f'<p class="danger" role="alert">{escape(error)}</p>')
@@ -104,7 +110,7 @@ def _form(base, row, revision, params, roles, controls, error):
                      '<p>This query uses advanced settings. Its filters, order and columns will stay unchanged.</p>')
     else:
         parts.append(controls)
-    parts.append(f'<button type="submit">Save</button><a href="{base}/issues">Cancel</a></form>')
+    parts.append(f'<button type="submit">Save</button><a href="{base}/{target}">Cancel</a></form>')
     if row:
         parts.append(f'<details class="danger"><summary>Delete query</summary><form method="post" action="{action}">'
                      f'{lock}<input type="hidden" name="_method" value="delete">'
@@ -122,14 +128,15 @@ def _form(base, row, revision, params, roles, controls, error):
     return WikiDocument(content, "html", None, policy, status=422 if error else 200)
 
 
-def query_editor(path, route, method, credential, query, headers, body, *, host):
+def query_editor(path, route, method, credential, query, headers, body, *, host, issues, times):
     writing = method not in ("GET", "HEAD")
     if query and (writing or route["id"]):
         raise InvalidProjectQuery
     if writing:
         check_form_request(headers, host)
-    params = _parameters(body if writing else query, form=writing)
-    if not writing and params.keys() - (FILTERS | {"sort", "c[]", "per_page", "limit", "page"}):
+    params = _parameters(body if writing else query, form=writing, extra=time_queries.DIRECT | {"type", "group_by"})
+    requested = params.pop("type", None)
+    if requested not in (None, "IssueQuery", "TimeEntryQuery"):
         raise InvalidProjectQuery
     override = params.pop("_method", None)
     if override is not None and (method != "POST" or override != "delete"):
@@ -146,21 +153,35 @@ def query_editor(path, route, method, credential, query, headers, body, *, host)
         access = project_access(db, caller=caller)
         row = revision = None
         if route["id"]:
-            row, role_ids, revision, share = current(db, access, route["id"])
+            row, role_ids, revision, share = current(db, access, route["id"], issues=issues, times=times)
+            kind = row["type"]
+            if requested and requested != kind:
+                raise InvalidProjectQuery
             pid = row["project_id"]
             if writing and params.pop("revision", None) != revision:
                 return WriteResponse(409)
         else:
-            pid = project_scope(db, route["key"], access)
-            allowed, share = rights(db, access, pid)
+            kind = requested or "IssueQuery"
+            if not (times if kind == "TimeEntryQuery" else issues):
+                raise ProjectNotFound
+            pid = project_scope(db, route["key"], access, time_entries=kind == "TimeEntryQuery")
+            allowed, share = rights(db, access, pid, time=kind == "TimeEntryQuery")
             if not allowed:
                 raise ProjectUnavailable
             if "revision" in params:
                 raise InvalidProjectQuery
         base = f"/projects/{pid}" if pid else ""
-        target = base + "/issues"
+        time = kind == "TimeEntryQuery"
+        filters = time_queries.DIRECT if time else FILTERS
+        if time:
+            filters = filters | {"group_by"}
+        if not writing and params.keys() - (filters | {"sort", "c[]", "per_page", "limit", "page"}):
+            raise InvalidProjectQuery
+        if writing and params.keys() & (FILTERS if time else time_queries.DIRECT):
+            raise InvalidProjectQuery
+        target = base + ("/time_entries" if time else "/issues")
         if deleting:
-            remove(db, row["id"])
+            remove(db, row)
             return WriteResponse(302, location=target.encode())
 
         roles = None
@@ -168,25 +189,27 @@ def query_editor(path, route, method, credential, query, headers, body, *, host)
             roles = {str(_id(r["id"])): _text(r["name"], required=True) for r in
                      _rows(db, "SELECT id,name FROM roles WHERE builtin=0 ORDER BY position,id", ())}
         if row:
-            original, (controls, fields) = _draft(db, access, pid, row)
+            original, (controls, fields) = _draft(db, access, pid, row, time)
             if not writing:
                 params = dict(original or {})
                 params.update({"query[name]": row["name"], ROLE_FIELD: role_ids})
             params.setdefault("query[description]", row["description"] or "")
             params.setdefault("query[visibility]", str(row["visibility"]))
             if not writing:
-                return _form(base, row, revision, params, roles, controls, None)
+                return _form(base, row, revision, params, roles, controls, None, time)
 
         if row and original is None:
             metadata = {"query[name]", "query[description]", "query[visibility]", ROLE_FIELD, "keep_definition"}
             if params.get("keep_definition") != "1" or params.keys() - metadata:
                 return WriteResponse(409)
         else:
-            if "keep_definition" in params or (row and not {"status_id", "sort"} <= params.keys()):
+            required = {"sort"} if time else {"status_id", "sort"}
+            if "keep_definition" in params or (row and not required <= params.keys()):
                 raise InvalidProjectQuery
-            controls, fields = _options(db, access, pid, params)
+            options = time_queries.options if time else _options
+            controls, fields = options(db, access, pid, params)
         if not writing:
-            return _form(base, row, revision, params, roles, controls, None)
+            return _form(base, row, revision, params, roles, controls, None, time)
 
         name = params.get("query[name]", "").strip()
         description = params.get("query[description]", "")
@@ -206,12 +229,12 @@ def query_editor(path, route, method, credential, query, headers, body, *, host)
         elif visibility == "1" and not chosen:
             error = "Select at least one role."
         if error:
-            return _form(base, row, revision, params, roles, controls, error)
-        qid = save(db, access, pid, row, name, description, int(visibility), chosen, fields)
+            return _form(base, row, revision, params, roles, controls, error, time)
+        qid = save(db, access, pid, row, name, description, int(visibility), chosen, fields, kind)
         if fields is None:
             return WriteResponse(302, location=target.encode())
         try:
-            saved_query(db, "IssueQuery", str(qid), pid, caller, access.roles)
+            saved_query(db, kind, str(qid), pid, caller, access.roles)
         except ProjectUnavailable:
             return WriteResponse(302, location=target.encode())
         return WriteResponse(302, location=f"{target}?query_id={qid}".encode())

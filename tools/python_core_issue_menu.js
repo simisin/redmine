@@ -83,7 +83,7 @@
     message.textContent = "Loading actions…";
     dialog.replaceChildren(close, message);
     dialog.showModal();
-    const picker = document.querySelector(".picker");
+    const picker = time ? null : document.querySelector(".picker");
     for (const input of picker?.querySelectorAll('input[name="c[]"]') || []) {
       if (input.checked || input.type === "hidden") url.searchParams.append("c[]", input.value);
     }

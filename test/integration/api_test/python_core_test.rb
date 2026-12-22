@@ -4108,6 +4108,77 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native time export matches Rails CSV across scopes, columns and saved queries' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    query = TimeEntryQuery.new(:project_id => 1, :name => 'Design work', :user_id => 2)
+    query.column_names = %w(issue comments hours activity author)
+    query.save!
+    paths = [
+      '/time_entries.csv?limit=1&offset=2',
+      '/projects/ecookbook/time_entries.csv?sort=hours:desc&query_name=Ordered+entries',
+      '/time_entries.csv?issue_id=1&c[]=author&c[]=user&c[]=activity&c[]=tweek&c[]=created_on&c[]=hours',
+      '/projects/1/time_entries.csv?c[]=issue.tracker&c[]=issue.status&c[]=issue.category&c[]=issue.fixed_version',
+      '/time_entries.csv?c[]=project&c[]=cf_10&c[]=comments&c[]=hours',
+      "/projects/1/time_entries.csv?query_id=#{query.id}&field_separator=%3B"
+    ].map {|path| "#{path}&encoding=UTF-8"}
+    results = native_responses(paths, :auth_headers => headers)
+    paths.zip(results).each do |path, result|
+      assert_equal 200, result['status'], path
+      get path
+      assert_response :success
+      assert_equal response.headers['Content-Disposition'].split(';').second,
+                   result['headers']['content-disposition'].split(';').second
+      assert_operator response.body.lines.size, :>, 1
+      assert_equal response.body.b, Base64.strict_decode64(result.fetch('time_csv')), path
+    end
+  ensure
+    query&.destroy!
+    token&.destroy!
+  end
+
+  test 'native time query writes Rails filters, sort, columns and role assignments' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    path = '/projects/ecookbook/queries'
+    name = 'Hours by activity'
+    columns = %w(issue hours comments)
+    fields = %w(type project_id user_id name description visibility filters column_names sort_criteria group_by)
+    data = {'type' => 'TimeEntryQuery', 'query[name]' => name, 'query[description]' => 'Weekly',
+            'query[visibility]' => '1', 'query[role_ids][]' => %w(1 2), 'issue_id' => '1',
+            'from' => '2007-03-01', 'to' => '2007-03-31', 'sort' => 'hours:desc',
+            'group_by' => 'activity', 'c[]' => columns}
+    state = ["SELECT #{fields.join(',')} FROM queries WHERE name='Hours by activity'",
+             "SELECT role_id FROM queries_roles WHERE query_id=(SELECT id FROM queries WHERE name='Hours by activity') ORDER BY role_id"]
+    result = native_responses([path], :auth_headers => headers, :writes => [['POST', data]], :stored_state => state).first
+    assert_equal 302, result['status']
+    stored, assignments = result['stored_state']
+    assert_equal 1, stored.size
+    native = TimeEntryQuery.instantiate(fields.zip(stored.first).to_h)
+    native.association(:roles).target = Role.where(:id => assignments.flatten).to_a
+    assert native.valid?, native.errors.full_messages.join(', ')
+    post path, :params => {
+      :type => 'TimeEntryQuery', :issue_id => '1', :from => '2007-03-01', :to => '2007-03-31',
+      :query => {:name => name, :description => 'Weekly', :visibility => '1', :role_ids => %w(1 2)},
+      :sort => 'hours:desc', :group_by => 'activity', :c => columns
+    }
+    assert_response :redirect
+    saved = TimeEntryQuery.find_by!(:name => name)
+    assert_equal saved.role_ids.sort, assignments.flatten
+    assert_equal saved.attributes.slice(*fields), native.attributes.slice(*fields)
+    assert_not_empty saved.results_scope
+    assert_equal saved.results_scope.ids, native.results_scope.ids
+    page = native_responses(["/projects/1/time_entries?query_id=#{saved.id}"], :auth_headers => headers).first
+    assert_equal 200, page['status']
+    rows = Nokogiri::HTML(page['time_html']).css('tr.time-entry').pluck('id')
+    assert_equal saved.results_scope.map {|entry| "time-entry-#{entry.id}"}, rows
+  ensure
+    saved&.destroy!
+    token&.destroy!
+  end
+
   test 'native time creation matches Rails defaults and stored values' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -6959,7 +7030,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   result["digest"] = hashlib.sha256(response).hexdigest()
                   if path in ("/issues/1", "/issues/1/edit") or path.endswith(("/issues", "/issues/new", "/copy", "/bulk_edit", "/bulk_update", "/context_menu")):
                       result["issue_html"] = response.decode()
-                  if path.endswith("/time_entries/report.csv"):
+                  if path.endswith(("/time_entries/report.csv", "/time_entries.csv")):
                       result["time_csv"] = base64.b64encode(response).decode()
                   elif "/time_entries" in path and not path.endswith((".xml", ".json")):
                       result["time_html"] = response.decode()

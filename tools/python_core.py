@@ -256,7 +256,8 @@ class PythonCore:
         if self.wiki_mode != "off" and self.wiki_write_mode != "off":
             editor = WIKI_EDITOR_PATH.fullmatch(path)
         query_form = None
-        if "off" not in (self.issue_mode, self.query_mode, self.query_write_mode):
+        if ("off" not in (self.query_mode, self.query_write_mode)
+                and (self.issue_mode != "off" or self.time_entry_mode != "off")):
             query_form = QUERY_FORM_PATH.fullmatch(path)
         delete_form = ("off" not in (self.issue_mode, self.issue_delete_mode)
                        and (path == "/issues/bulk_delete" or path == "/issues" and method == "DELETE"))
@@ -463,7 +464,7 @@ class PythonCore:
                 if query_form:
                     if not (_accepts(self.query_write_mode, header) and _accepts(self.query_mode, header)):
                         return await respond(403)
-                    mode = self.issue_mode
+                    mode = self.issue_mode if _accepts(self.issue_mode, header) else self.time_entry_mode
                 elif menu:
                     if menu_watch and not _accepts(self.watcher_mode, header):
                         return await respond(403)
@@ -545,7 +546,9 @@ class PythonCore:
                     if query_form or bulk or delete_form or menu or time_page:
                         if time_page:
                             handler = partial(time_form, self.database, time_page, language=language,
-                                              writable=_accepts(self.time_entry_write_mode, header))
+                                              writable=_accepts(self.time_entry_write_mode, header),
+                                              queries=_accepts(self.query_mode, header),
+                                              query_writes=_accepts(self.query_write_mode, header))
                         elif menu:
                             handler = partial(context_menu, self.database, watching=menu_watch,
                                               can_edit=_accepts(self.issue_update_mode, header),
@@ -560,7 +563,9 @@ class PythonCore:
                             handler = partial(bulk_editor, self.database, bulk, language=language,
                                               allow_copy=allow_copy, allow_edit=allow_edit)
                         else:
-                            handler = partial(query_editor, self.database, query_form)
+                            handler = partial(query_editor, self.database, query_form,
+                                              issues=_accepts(self.issue_mode, header),
+                                              times=_accepts(self.time_entry_mode, header))
                         result = await asyncio.to_thread(
                             handler, method, credential, raw_query, headers, bytes(payload), host=self.host,
                         )

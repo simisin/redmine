@@ -7,15 +7,12 @@ from functools import partial
 from html import escape
 from urllib.parse import parse_qsl, urlencode
 
-from python_catalog import MAX_VALUES
-from python_core_issue_export import _csv_field
-from python_core_issue_includes import _rows
 from python_core_locale import anonymous_locale, caller_language, label
-from python_core_projects import ISSUE_FIELD_SCOPE, InvalidProjectQuery
-from python_core_time_entries import BASE, read_time_entries
+from python_core_projects import InvalidProjectQuery
+from python_core_time_columns import ENCODINGS, csv_document, custom_fields, detail_rows, field_values
+from python_core_time_entries import read_time_entries
 from python_core_time_html import _hidden, _home, _select, page
 from python_core_time_policy import _format, local_day
-from python_core_wiki_export import WikiDocument
 from python_core_wiki_render import MAX_OUTPUT
 from python_core_writes import unique_fields
 
@@ -24,13 +21,7 @@ CRITERIA = {
     "category": "field_category", "user": "label_user", "tracker": "label_tracker",
     "activity": "field_activity", "issue": "label_issue",
 }
-OWNERS = {
-    "IssueCustomField": ("Issue", "issue"), "TimeEntryCustomField": ("TimeEntry", "id"),
-    "ProjectCustomField": ("Project", "project"), "TimeEntryActivityCustomField": ("Enumeration", "activity_id"),
-}
 PERIODS = {"year": "Year", "month": "Month", "week": "Week", "day": "Day"}
-ENCODINGS = {"utf-8", "cp932", "cp949", "gb18030", "big5", "windows-874",
-             "iso-8859-1", "iso-8859-2", "iso-8859-8", "iso-8859-9", "iso-8859-13", "iso-8859-15"}
 
 
 def time_report(path, route, query, language, credential):
@@ -78,57 +69,6 @@ def _periods(start, end, columns):
     return results
 
 
-def _custom_fields(db, access, pid):
-    projects = {pid} if pid else access.show_hours
-    roles = {r["id"] for project in projects for r in access.roles[project]}
-    grants = defaultdict(set)
-    for fid, role in _rows(db, "SELECT custom_field_id,role_id FROM custom_fields_roles", (), MAX_VALUES):
-        grants[fid].add(role)
-    fields = {}
-    for field in _rows(db, """
-        SELECT id,name,type,field_format,visible FROM custom_fields f
-        WHERE field_format IN ('list','bool') AND multiple=0
-          AND (type!='IssueCustomField' OR is_for_all=1 OR EXISTS (
-              SELECT 1 FROM custom_fields_projects cp WHERE cp.custom_field_id=f.id AND cp.project_id=?))
-        ORDER BY position,id
-    """, (pid,)):
-        fid = field["id"]
-        allowed = None if field["visible"] or access.admin else grants[fid]
-        if field["type"] in OWNERS and (allowed is None or roles & allowed):
-            fields[f"cf_{fid}"] = (field, allowed)
-    return fields
-
-
-def _values(db, access, rows, field, allowed):
-    model, key = OWNERS[field["type"]]
-    targets = {}
-    for row in rows:
-        if not row[key] or model == "Issue" and not row["visible"]:
-            continue
-        if allowed is not None and not any(r["id"] in allowed for r in access.roles[row["project"]]):
-            continue
-        targets[row["id"]] = row[key]
-    if not targets:
-        return {}
-    ids = set(targets.values())
-    marks = ",".join("?" for _ in ids)
-    if model == "Issue":
-        scoped = "SELECT i.id " + ISSUE_FIELD_SCOPE + f" AND f.id=? AND i.id IN ({marks})"
-        ids = {row[0] for row in db.execute(scoped, (field["id"], *ids))}
-        if not ids:
-            return {}
-        marks = ",".join("?" for _ in ids)
-    values = {}
-    for owner, value in _rows(db, f"""
-        SELECT customized_id,value FROM custom_values
-        WHERE customized_type=? AND custom_field_id=? AND customized_id IN ({marks})
-    """, (model, field["id"], *ids), MAX_VALUES):
-        if owner in values:
-            raise ValueError("Ambiguous time report field")
-        values[owner] = value
-    return {tid: values.get(owner) for tid, owner in targets.items()}
-
-
 def _group(row, name, people, custom, locale):
     if name in custom:
         kind, values = custom[name]
@@ -152,22 +92,11 @@ def _group(row, name, people, custom, locale):
 
 
 def _aggregate(db, access, settings, language, locale, where, args, criteria, fields, columns):
-    visible, scope = access.visible()
-    rows = _rows(db, f"""
-        SELECT t.id,t.spent_on,t.hours,t.user_id AS user,t.project_id AS project,p.name AS project_name,
-               t.activity_id,coalesce(a.parent_id,a.id) AS activity,coalesce(parent.name,a.name) AS activity_name,
-               i.id AS issue,i.subject,i.tracker_id AS tracker,tr.name AS tracker_name,
-               i.status_id AS status,s.name AS status_name,i.category_id AS category,c.name AS category_name,
-               i.fixed_version_id AS version,v.name AS version_name,({visible}) AS visible
-    """ + BASE + """
-        LEFT JOIN enumerations parent ON parent.id=a.parent_id AND parent.type='TimeEntryActivity'
-        LEFT JOIN trackers tr ON tr.id=i.tracker_id LEFT JOIN issue_statuses s ON s.id=i.status_id
-        LEFT JOIN issue_categories c ON c.id=i.category_id LEFT JOIN versions v ON v.id=i.fixed_version_id
-    """ + where + " ORDER BY t.id", (*scope, *args), MAX_VALUES)
+    rows = detail_rows(db, access, where, args, "t.id")
     people = {}
     if "user" in criteria:
         people = access.resolve_names(db, settings, language)({row["user"] for row in rows})
-    custom = {key: (fields[key][0]["field_format"], _values(db, access, rows, *fields[key]))
+    custom = {key: (fields[key][0]["field_format"], field_values(db, access, rows, *fields[key]))
               for key in criteria if key in fields}
     totals = defaultdict(lambda: defaultdict(float))
     days = []
@@ -194,31 +123,9 @@ def _lines(totals, periods, levels, total, none, number):
         yield ("total" if not keys else "last-level" if len(keys) == levels else "subtotal"), cells
 
 
-def _csv(header, lines, locale, encoding):
-    encoding = encoding or label(locale, "general_csv_encoding").lower()
-    if encoding not in ENCODINGS:
-        raise InvalidProjectQuery
-    codec = {"utf-8": "utf-8-sig", "windows-874": "cp874"}.get(encoding, encoding)
-    separator = label(locale, "general_csv_separator")
-    if separator not in (",", ";", "."):
-        separator = ","
-    decimal = label(locale, "general_csv_decimal_separator")
-
-    def line(cells):
-        return separator.join(_csv_field(cell, separator) for cell in cells) + "\n"
-
-    output = bytearray(line(header).encode(codec, errors="replace"))
-    row_codec = "utf-8" if codec == "utf-8-sig" else codec
-    for _, cells in lines(lambda n: f"{n:.2f}".replace(".", decimal)):
-        output.extend(line(cells).encode(row_codec, errors="replace"))
-        if len(output) > MAX_OUTPUT:
-            raise ValueError("Excessive time report output")
-    return WikiDocument(bytes(output), "csv", "timelog.csv")
-
-
 def _report(db, access, pid, params, settings, where, args, *, requested, columns, csv, encoding, language):
     locale = anonymous_locale(caller_language(db, access.uid, settings), language)
-    fields = _custom_fields(db, access, pid)
+    fields = custom_fields(db, access, pid, report=True)
     choices = {k: label(locale, key) for k, key in CRITERIA.items()}
     choices.update({k: field["name"] for k, (field, _) in fields.items()})
     criteria = [name for name in requested if name in choices][:3]
@@ -245,7 +152,9 @@ def _report(db, access, pid, params, settings, where, args, *, requested, column
     header = [choices[key] for key in criteria] + periods + [total]
     lines = partial(_lines, totals, periods, len(criteria), total, "[" + label(locale, "label_none") + "]")
     if csv:
-        return _csv(header, lines, locale, encoding)
+        decimal = label(locale, "general_csv_decimal_separator")
+        rows = lines(lambda n: f"{n:.2f}".replace(".", decimal))
+        return csv_document(header, (cells for _, cells in rows), locale, encoding)
     if not totals:
         return page(parts + [f'<p class="nodata">{escape(label(locale, "label_no_data"))}</p>'])
     if truncated:
