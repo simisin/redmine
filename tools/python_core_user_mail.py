@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Queue user import notices without storing credentials in email or delivery jobs."""
+"""Queue user account notices without storing credentials in email or delivery jobs."""
 
 import argparse
 import sqlite3
@@ -34,16 +34,20 @@ def initialize(path):
         db.commit()
 
 
-def enqueue(db, actor, uid, login, notify, elevated):
-    if not notify and not elevated:
+def enqueue(db, actor, uid, login, notify, admin_changed, *, removed=False):
+    if not notify and not admin_changed:
         return
     recipients = db.execute("""
         SELECT 'account',user_id,id,address FROM email_addresses WHERE ? AND user_id=? AND is_default=1
         UNION ALL
-        SELECT 'admin',u.id,e.id,e.address FROM users u JOIN email_addresses e ON e.user_id=u.id
+        SELECT ?,u.id,e.id,e.address FROM users u JOIN email_addresses e ON e.user_id=u.id
         WHERE ? AND u.type='User' AND u.status=1 AND u.admin=1 AND (e.is_default=1 OR e.notify=1)
         LIMIT ?
-    """, (notify, uid, elevated, MAX_ROWS + 1)).fetchall()
+    """, (notify, uid, "removed" if removed else "admin", admin_changed, MAX_ROWS + 1)).fetchall()
+    _store(db, actor, login, recipients)
+
+
+def _store(db, actor, login, recipients):
     if len(recipients) > MAX_ROWS:
         raise ValueError("Too many user notification recipients")
     db.executemany("""
@@ -53,17 +57,42 @@ def enqueue(db, actor, uid, login, notify, elevated):
           for kind, user, aid, address in recipients])
 
 
+def enqueue_changes(db, actor, uid, old, values, address, email, password, notify):
+    login = values["login"]
+    active = values["status"] == 1
+    activation = old["status"] == 2 and active
+    elevated = active and values["admin"]
+    was_admin = old["status"] == 1 and old["admin"]
+    enqueue(db, actor, uid, login, active and notify and not activation, elevated != was_admin, removed=was_admin)
+    if activation or password:
+        recipients = db.execute("""
+            SELECT 'activated',user_id,id,address FROM email_addresses WHERE ? AND user_id=? AND is_default=1
+            UNION ALL
+            SELECT 'password',user_id,id,address FROM email_addresses
+            WHERE ? AND user_id=? AND (is_default=1 OR notify=1) AND address<>'admin@dummy.invalid'
+            LIMIT ?
+        """, (activation, uid, password, uid, MAX_ROWS + 1)).fetchall()
+        _store(db, actor, login, recipients)
+    if address and address["address"] != email and address["address"] != "admin@dummy.invalid":
+        _store(db, actor, login, [("email", uid, address["id"], address["address"])])
+
+
 def _message(db, row):
-    account = row["kind"] == "account"
+    kind = row["kind"]
+    account = kind == "account"
     user = db.execute("""
         SELECT u.auth_source_id,s.name FROM users u
-        JOIN email_addresses e ON e.id=? AND e.user_id=u.id AND e.address=?
+        JOIN email_addresses e ON e.id=:address_id AND e.user_id=u.id
         LEFT JOIN auth_sources s ON s.id=u.auth_source_id
-        WHERE u.id=? AND u.type='User' AND (
-            (?='account' AND u.login=? AND e.is_default=1 AND u.status IN (1,2))
-            OR (?='admin' AND u.status=1 AND u.admin=1 AND (e.is_default=1 OR e.notify=1)))
-    """, (row["address_id"], row["address"], row["user_id"], row["kind"], row["subject_login"],
-          row["kind"])).fetchone()
+        WHERE u.id=:user_id AND u.type='User' AND (
+            (:kind='email' AND e.is_default=1 AND NOT EXISTS (
+                SELECT 1 FROM email_addresses WHERE address=:address COLLATE NOCASE))
+            OR (e.address=:address AND (
+                (:kind='account' AND u.login=:subject_login AND e.is_default=1 AND u.status IN (1,2))
+                OR (:kind='activated' AND e.is_default=1 AND u.status=1)
+                OR (:kind='password' AND (e.is_default=1 OR e.notify=1))
+                OR (:kind IN ('admin','removed') AND u.status=1 AND u.admin=1 AND (e.is_default=1 OR e.notify=1)))))
+    """, dict(row)).fetchone()
     if not user:
         return None
     settings, origin = mail_settings(db)
@@ -81,14 +110,26 @@ def _message(db, row):
         elif not db.execute("SELECT 1 FROM settings WHERE name='lost_password' AND value='0'").fetchone():
             lines.append(f"{translate('label_password_lost')}: {origin}/account/lost_password")
         lines.append(f"{translate('label_login')}: {url}")
+    elif kind == "activated":
+        url = origin + "/login"
+        subject = translate("mail_subject_register").replace("%{value}", title)
+        lines = [translate("notice_account_activated"), url]
+    elif kind in ("email", "password"):
+        url = origin + "/my/account"
+        subject = f"[{title}] {translate('mail_subject_security_notification')}"
+        # A former mailbox must not learn the replacement address.
+        notice = (translate("mail_body_security_notification_change").replace("%{field}", translate("field_mail"))
+                  if kind == "email" else translate("mail_body_password_updated"))
+        lines = [notice, url]
     else:
         url = origin + "/users"
         subject = f"[{title}] {translate('mail_subject_security_notification')}"
-        notice = translate("mail_body_security_notification_add").replace("%{field}", translate("field_admin"))
+        key = "mail_body_security_notification_remove" if kind == "removed" else "mail_body_security_notification_add"
+        notice = translate(key).replace("%{field}", translate("field_admin"))
         lines = [notice.replace("%{value}", login), f"{translate('field_user')}: {row['actor_login']}", url]
     stamp = datetime.fromisoformat(row["created_on"]).replace(tzinfo=UTC)
     message = envelope(settings, row, url, stamp, subject, row["actor_login"])
-    if account:
+    if kind not in ("admin", "removed"):
         del message["X-Redmine-Sender"]
     body = "\n\n".join(filter(None, (settings.get("emails_header"), "\n".join(lines), settings.get("emails_footer"))))
     message.set_content(body)

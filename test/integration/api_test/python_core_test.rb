@@ -4136,6 +4136,45 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native user writes match Rails creation, group roles, notifications and lock effects' do
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    sessions = %w[session recovery autologin].map {|action| Token.create!(:user => User.find(2), :action => action)}
+    sql = [
+      'SELECT u.login,u.firstname,u.lastname,e.address,u.language,u.admin,u.auth_source_id,u.must_change_passwd,' \
+      'u.status,u.mail_notification,p.hide_mail,p.time_zone,length(u.hashed_password)>0 ' \
+      'FROM users u JOIN email_addresses e ON e.user_id=u.id AND e.is_default=1 ' \
+      "LEFT JOIN user_preferences p ON p.user_id=u.id WHERE u.login='nativeuser' OR u.id=2 ORDER BY u.id",
+      'SELECT group_id FROM groups_users WHERE user_id=2 ORDER BY group_id',
+      'SELECT m.project_id,m.mail_notification,r.role_id,r.inherited_from FROM members m ' \
+      'JOIN member_roles r ON r.member_id=m.id WHERE m.user_id=2 ORDER BY 1,2,3,4',
+      'SELECT action FROM tokens WHERE user_id=2 ORDER BY action'
+    ]
+    create = {:user => {:login => 'nativeuser', :firstname => 'New', :lastname => 'User',
+                        :mail => 'native@example.net', :generate_password => true, :language => 'ja'},
+              :pref => {:hide_mail => false, :time_zone => 'Tokyo'}}
+    update = {:user => {:lastname => 'Changed', :group_ids => [10, 11], :mail_notification => 'selected',
+                        :notified_project_ids => [2]}}
+    lock = {:user => {:status => 3, :group_ids => []}}
+    actions = [['POST', '/users.json', create], ['PUT', '/users/2.xml', update], ['PATCH', '/users/2.json', lock],
+               ['POST', '/users.json', create], ['PUT', '/users/2.xml', {:user => {:firstname => ''}}]]
+    native = native_responses(actions.map(&:second), :auth_headers => headers,
+                              :writes => actions.map {|method, _, params| [method, params]}, :stored_state => sql)
+    assert_equal [201, 204, 204, 422, 422], native.pluck('status')
+    User.transaction do
+      actions.zip(native).each do |(method, path, params), result|
+        public_send(method.downcase, path, :params => params, :headers => headers, :as => :json)
+        assert_equal response.status, result['status'], path
+        assert_equal sql.map {|statement| User.connection.select_rows(statement)}, result['stored_state'], path
+      end
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    sessions&.each(&:destroy!)
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native user import matches Rails account attributes and local password verification' do
     User.current = User.find(1)
     fields = %w[login firstname lastname mail language admin auth_source password must_change_passwd status cf_4]
@@ -6975,6 +7014,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       import python_core_project_mail
       import python_core_time_writes
       import python_core_user_query
+      import python_core_user_mail
+      import python_core_user_writes
       import python_core_version_writes
       import python_core_wiki_writes
       import python_core_wiki_mail
@@ -6997,6 +7038,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       python_core_attachment_writes.datetime = QueryClock
       python_core_relation_writes.datetime = QueryClock
       python_core_user_query.datetime = QueryClock
+      python_core_user_writes.datetime = QueryClock
       python_core_time_writes.datetime = QueryClock
       python_core_version_writes.datetime = QueryClock
       python_core_wiki_writes.datetime = QueryClock
@@ -7011,6 +7053,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       source.backup(target)
                       target.execute("PRAGMA journal_mode=DELETE")
               database = snapshot
+              if writes and any(path.startswith(("/users.", "/users/")) for path in sys.argv[7:]):
+                  python_core_user_mail.initialize(database)
               if project_queue:
                   python_core_project_jobs.initialize(database)
           mode = "oauth+api-key" if credentials else "off"
@@ -7057,6 +7101,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            time_entry_mode=mode, time_entry_write_mode=mode, query_mode=mode, query_write_mode=mode,
                            membership_mode=mode,
                            membership_write_mode=mode, role_mode=mode, group_mode=mode, group_write_mode=mode,
+                           user_write_mode=mode,
                            relation_mode=mode, relation_write_mode=mode, category_mode=mode, category_write_mode=mode,
                            version_mode=mode, version_write_mode=mode, project_write_mode=mode,
                            issue_write_mode=mode, issue_update_mode=mode, issue_delete_mode=mode,

@@ -9641,6 +9641,142 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.import_key.chmod(0o600)
         return tuple({**h, "Origin": "https://redmine.example"} for h in (oauth, key))
 
+    def _user_write_credentials(self):
+        credentials = self._user_import_credentials()
+        self._membership_write_schema()
+        self.db.executescript("""
+            ALTER TABLE user_preferences ADD COLUMN time_zone TEXT;
+            INSERT INTO users(id,type,status,admin,lastname) VALUES(40,'Group',1,0,'Reviewers');
+            INSERT INTO members(id,user_id,project_id) VALUES(10,40,1);
+            INSERT INTO member_roles(id,member_id,role_id) VALUES(40,10,9);
+            UPDATE projects SET inherit_members=1 WHERE id=6;
+        """)
+        return credentials
+
+    async def test_user_write_gates_and_errors(self):
+        oauth, key = self._user_write_credentials()
+        path = "/users.json"
+        attrs = dict(login="sample", firstname="New", lastname="User", mail="sample@example.test")
+        async with self._account_client() as client:
+            self.assertEqual(405, (await client.post(path, headers=key, json={"user": attrs})).status_code)
+        async with self._account_client(user_write_mode="oauth") as client:
+            self.assertEqual(401, (await client.post(path, json={"user": attrs})).status_code)
+            self.assertEqual(403, (await client.post(path, headers=key, json={"user": attrs})).status_code)
+            self.assertEqual(405, (await client.delete("/users/21.xml", headers=oauth)).status_code)
+            self.assertEqual(404, (await client.put("/users/40.xml", headers=oauth, json={"user": attrs})).status_code)
+            denied = await client.put("/users/current.json", headers=oauth, json={"user": {"group_ids": [40]}})
+            self.assertEqual(403, denied.status_code)
+            for changes in (dict(login="OTHER"), dict(mail="OTHER@example.test"), dict(status=4),
+                            dict(mail="no_domain"), dict(password="tiny"), dict(auth_source_id=99),
+                            dict(password="sample@example.test"), dict(password="Unmatched", password_confirmation="")):
+                result = await client.post(path, headers=oauth, json={"user": {**attrs, **changes}})
+                self.assertEqual(422, result.status_code)
+                self.assertTrue(result.json()["errors"])
+            for changes in (dict(admin="yes"), dict(login=[]), dict(hashed_password="invalid"), dict(twofa_scheme=None)):
+                result = await client.post(path, headers=oauth, json={"user": {**attrs, **changes}})
+                self.assertEqual(400, result.status_code)
+            result = await client.post("/users.xml", headers=oauth, json={"user": {"login": "a"}})
+            self.assertEqual(422, result.status_code)
+            self.assertIn("First name cannot be blank", result.text)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+            self.assertEqual(403, (await client.post(path, headers=oauth, json={"user": attrs})).status_code)
+        self.db.executescript("UPDATE users SET admin=0 WHERE id=23;")
+        async with self._account_client(user_write_mode="oauth+api-key") as client:
+            self.assertEqual(403, (await client.post(path, headers=key, json={"user": attrs})).status_code)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM users WHERE id>40").fetchone())
+
+    async def test_user_write_current_keeps_unsubmitted_values_and_checks_aliases(self):
+        oauth, key = self._user_write_credentials()
+        self.db.executescript("""
+            UPDATE users SET firstname=' Other ',mail_notification='',language='legacy' WHERE id=23;
+            INSERT INTO email_addresses(user_id,address,is_default,notify) VALUES(23,'secondary@example.test',0,1);
+            INSERT INTO user_preferences(user_id,hide_mail,time_zone,others) VALUES(23,1,'UTC','---\n:custom: true\n');
+        """)
+        async with self._account_client(user_write_mode="oauth+api-key", group_write_mode="oauth") as client:
+            path = "/users/current.json"
+            for changes in ({"password": "Secondary@example.test"}, {"status": 0, "group_ids": [40]}):
+                self.assertEqual(422, (await client.patch(path, headers=oauth, json={"user": changes})).status_code)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM groups_users WHERE user_id=23").fetchone())
+            data = {"user": {"lastname": "Revised"}, "pref": {"hide_mail": False}, "send_information": True}
+            self.assertEqual(204, (await client.patch(path, headers=key, json=data)).status_code)
+            self.assertIsNone(user_mail.queue.claim(self.path))
+            self.assertEqual((" Other ", "Revised", "", "legacy", 0, "UTC", "---\n:custom: true\n"), self.db.execute("""
+                SELECT firstname,lastname,mail_notification,language,hide_mail,time_zone,others
+                FROM users JOIN user_preferences ON user_id=id WHERE id=23
+            """).fetchone())
+
+    async def test_user_write_xml_activation_and_auth_source(self):
+        oauth, key = self._user_write_credentials()
+        headers = {**key, "Content-Type": "application/xml"}
+        body = (b'<user><login>native</login><firstname>New</firstname><lastname>User</lastname>'
+                b'<mail>native@example.test</mail><status>2</status><auth_source_id>1</auth_source_id>'
+                b'<pref><hide_mail type="boolean">false</hide_mail><time_zone>Tokyo</time_zone></pref></user>')
+        async with self._account_client(user_write_mode="oauth+api-key") as client:
+            created = await client.post("/users.xml?include=auth_source", headers=headers, content=body)
+            self.assertEqual(201, created.status_code)
+            self.assertIn("Directory", created.text)
+            uid = int(ElementTree.fromstring(created.content).findtext("id"))
+            url = created.headers["location"] + ".json"
+            self.assertEqual((0, "Tokyo"), self.db.execute(
+                "SELECT hide_mail,time_zone FROM user_preferences WHERE user_id=?", (uid,)).fetchone())
+            update = {"auth_source_id": "", "status": 1, "admin": True}
+            self.assertEqual(422, (await client.patch(url, headers=oauth, json={"user": update})).status_code)
+            update["generate_password"] = True
+            result = await client.patch(url, headers=oauth, json={"user": update, "send_information": True})
+            self.assertEqual(204, result.status_code)
+            self.assertEqual((None, 1, 1), self.db.execute(
+                "SELECT auth_source_id,status,length(hashed_password)>0 FROM users WHERE id=?", (uid,)).fetchone())
+            messages = [user_mail.queue.claim(self.path)[1] for _ in range(4)]
+            self.assertTrue(all(messages))
+            self.assertIn("activated", messages[2].get_body(("plain",)).get_content())
+            self.assertIn("password", messages[3].get_body(("plain",)).get_content())
+            result = await client.put(url, headers=key, data={"user[auth_source_id]": "1", "user[status]": "3"})
+            self.assertEqual(204, result.status_code)
+            self.assertEqual((1, "", None), self.db.execute(
+                "SELECT auth_source_id,hashed_password,salt FROM users WHERE id=?", (uid,)).fetchone())
+            message = user_mail.queue.claim(self.path)[1]
+            self.assertEqual("owner@example.test", message["To"])
+            self.assertIn("removed", message.get_body(("plain",)).get_content())
+            self.assertIsNone(user_mail.queue.claim(self.path))
+
+    async def test_user_write_atomic_grants_tokens_and_email(self):
+        oauth, key = self._user_write_credentials()
+        secret = secrets.token_urlsafe(24)
+        attrs = dict(login="native", firstname="New", lastname="User", mail="native@example.test", password=secret,
+                     custom_fields=[{"id": 41, "value": ["Red", "Blue"]}])
+        async with self._account_client(user_write_mode="oauth+api-key", group_write_mode="oauth") as client:
+            result = await client.post("/users.json", headers=key, json={"user": attrs})
+            self.assertEqual(201, result.status_code)
+            self.assertNotIn(secret, result.text)
+            self.assertNotIn("api_key", result.text)
+            user = result.json()["user"]
+            self.assertEqual(["Red", "Blue"], user["custom_fields"][0]["value"])
+            uid = user["id"]
+            url = f"/users/{uid}.json"
+            self.assertEqual(f"https://redmine.example/users/{uid}", result.headers["location"])
+            with self.db:
+                self.db.executemany("INSERT INTO tokens(action,user_id) VALUES(?,?)",
+                                    [(k, uid) for k in ("api", "feeds", "session", "autologin", "recovery")])
+            update = dict(mail="changed@example.test", group_ids=[40], notified_project_ids=[1], mail_notification="selected")
+            with patch("python_core_user_writes._change_users", side_effect=ValueError("Failure")):
+                self.assertEqual(503, (await client.patch(url, headers=oauth, json={"user": update})).status_code)
+            self.assertEqual(5, self.db.execute("SELECT count(*) FROM tokens WHERE user_id=?", (uid,)).fetchone()[0])
+            self.assertIsNone(user_mail.queue.claim(self.path))
+            self.assertEqual(204, (await client.patch(url, headers=oauth, json={"user": update})).status_code)
+            self.assertEqual([("api",), ("feeds",)], self.db.execute(
+                "SELECT action FROM tokens WHERE user_id=? ORDER BY action", (uid,)).fetchall())
+            self.assertEqual([(1, 1), (6, 0)], self.db.execute(
+                "SELECT project_id,mail_notification FROM members WHERE user_id=? ORDER BY 1", (uid,)).fetchall())
+            email = user_mail.queue.claim(self.path)[1]
+            self.assertEqual("native@example.test", email["To"])
+            self.assertNotIn("changed@example.test", email.get_body(("plain",)).get_content())
+            result = await client.put(url, headers=oauth, json={"user": {"group_ids": [], "password": secret}})
+            self.assertEqual(204, result.status_code)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM members WHERE user_id=?", (uid,)).fetchone())
+            self.db.executescript("UPDATE email_addresses SET address='third@example.test' WHERE address='changed@example.test';")
+            self.assertIsNone(user_mail.queue.claim(self.path)[1])
+        self.assertNotIn(secret.encode(), self.path.read_bytes())
+
     def _user_import_client(self, mode="oauth+api-key", index="oauth+api-key"):
         return self._account_client(user_import_mode=mode, user_index_mode=index, user_import_key=self.import_key)
 

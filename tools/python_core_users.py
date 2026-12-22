@@ -101,7 +101,11 @@ def _mail_policy(db: sqlite3.Connection, user_id: int | None) -> tuple[bool, str
 
 def profile_includes(query: bytes) -> set[str]:
     params = query_parameters(query, {"include"})
-    includes = {value.strip() for value in params.get("include", "").split(",") if value.strip()}
+    return parse_includes(params.get("include", ""))
+
+
+def parse_includes(raw: str) -> set[str]:
+    includes = {value.strip() for value in raw.split(",") if value.strip()}
     if includes - {"memberships", "groups", "auth_source"}:
         raise InvalidProjectQuery
     return includes

@@ -538,6 +538,26 @@ class WriteOperation(Enum):
     DELETE_MEMBERSHIP = frozenset(_REMOVE_GRANTS)
     ADD_GROUP_USERS = frozenset(_ADD_GROUP_USERS)
     REMOVE_GROUP_USERS = frozenset(_REMOVE_GROUP_USERS)
+    CREATE_USER = frozenset((sqlite3.SQLITE_INSERT, table, None) for table in (
+        "users", "user_preferences", "email_addresses", "custom_values", "python_user_notifications"))
+    UPDATE_USER = frozenset(_ADD_GROUP_USERS | _REMOVE_GROUP_USERS | {
+        (sqlite3.SQLITE_UPDATE, "users", column) for column in (
+            "login", "firstname", "lastname", "language", "status", "admin", "auth_source_id", "mail_notification",
+            "must_change_passwd", "salt", "hashed_password", "passwd_changed_on", "updated_on")
+    } | {
+        (sqlite3.SQLITE_UPDATE, "members", "mail_notification"),
+        (sqlite3.SQLITE_INSERT, "user_preferences", None),
+        (sqlite3.SQLITE_UPDATE, "user_preferences", "hide_mail"),
+        (sqlite3.SQLITE_UPDATE, "user_preferences", "time_zone"),
+        (sqlite3.SQLITE_INSERT, "email_addresses", None),
+        (sqlite3.SQLITE_UPDATE, "email_addresses", "address"),
+        (sqlite3.SQLITE_UPDATE, "email_addresses", "updated_on"),
+        (sqlite3.SQLITE_INSERT, "custom_values", None),
+        (sqlite3.SQLITE_UPDATE, "custom_values", "value"),
+        (sqlite3.SQLITE_DELETE, "custom_values", None),
+        (sqlite3.SQLITE_DELETE, "tokens", None),
+        (sqlite3.SQLITE_INSERT, "python_user_notifications", None),
+    })
     CREATE_GROUP = frozenset({
         (sqlite3.SQLITE_INSERT, "users", None),
         (sqlite3.SQLITE_INSERT, "groups_users", None),
