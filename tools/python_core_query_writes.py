@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Permissions, literal Rails serialization and transactional issue query changes."""
+"""Permissions, literal Rails serialization and transactional issue and time query changes."""
 
 import hashlib
 import json
@@ -13,18 +13,18 @@ from python_core_writes import identifier
 from python_tracker_xml_route import _text
 
 
-def rights(db, access, pid, row=None):
+def rights(db, access, pid, row=None, *, time=False):
     """Return edit and sharing rights for the query's own scope."""
     caller = access.caller
     if pid is not None:
-        if pid not in access.trackers or not db.execute(
+        if pid not in (access.show_hours if time else access.trackers) or not db.execute(
             "SELECT 1 FROM projects WHERE id=? AND status=1", (pid,)
         ).fetchone():
             return False, False
         manage = permitted(db, caller, pid, "manage_public_queries")
         save = access.permits(pid, "save_queries") or manage
     else:
-        if not global_permission(db, caller, "view_issues"):
+        if not global_permission(db, caller, "view_time_entries" if time else "view_issues"):
             return False, False
         manage = caller.admin
         save = global_permission(db, caller, "save_queries") or global_permission(db, caller, "manage_public_queries")
@@ -35,11 +35,13 @@ def rights(db, access, pid, row=None):
     return manage, manage
 
 
-def current(db, access, raw_id):
-    row = db.execute("SELECT * FROM queries WHERE type='IssueQuery' AND id=?", (identifier(raw_id),)).fetchone()
+def current(db, access, raw_id, *, issues, times):
+    row = db.execute("SELECT * FROM queries WHERE id=?", (identifier(raw_id),)).fetchone()
+    if row and not {"IssueQuery": issues, "TimeEntryQuery": times}.get(row["type"]):
+        raise ProjectNotFound
     if not row:
         raise ProjectNotFound
-    allowed, share = rights(db, access, row["project_id"], row)
+    allowed, share = rights(db, access, row["project_id"], row, time=row["type"] == "TimeEntryQuery")
     if not allowed:
         raise ProjectUnavailable
     roles = [str(role[0]) for role in _rows(
@@ -110,18 +112,20 @@ def _detach(db, qid):
     db.execute("UPDATE projects SET default_issue_query_id=NULL WHERE default_issue_query_id=?", (qid,))
 
 
-def remove(db, qid):
-    _detach(db, qid)
+def remove(db, row):
+    qid = row["id"]
+    if row["type"] == "IssueQuery":
+        _detach(db, qid)
     db.execute("DELETE FROM queries_roles WHERE query_id=?", (qid,))
-    db.execute("DELETE FROM queries WHERE id=? AND type='IssueQuery'", (qid,))
+    db.execute("DELETE FROM queries WHERE id=? AND type=?", (qid, row["type"]))
 
 
-def save(db, access, pid, row, name, description, visibility, role_ids, fields):
+def save(db, access, pid, row, name, description, visibility, role_ids, fields, kind):
     if row is None:
         qid = db.execute("""
             INSERT INTO queries(type,project_id,user_id,name,description,visibility,filters,sort_criteria,column_names,group_by)
-            VALUES('IssueQuery',?,?,?,?,?,?,?,?,?)
-        """, (pid, access.uid, name, description, visibility, *fields)).lastrowid
+            VALUES(?,?,?,?,?,?,?,?,?,?)
+        """, (kind, pid, access.uid, name, description, visibility, *fields)).lastrowid
     else:
         qid = row["id"]
         db.execute("UPDATE queries SET name=?,description=?,visibility=? WHERE id=?",
@@ -130,7 +134,7 @@ def save(db, access, pid, row, name, description, visibility, role_ids, fields):
             db.execute("UPDATE queries SET filters=?,sort_criteria=?,column_names=?,group_by=? WHERE id=?",
                        (*fields, qid))
         db.execute("DELETE FROM queries_roles WHERE query_id=?", (qid,))
-        if visibility != 2:
+        if visibility != 2 and kind == "IssueQuery":
             _detach(db, qid)
     if visibility == 1:
         db.executemany("INSERT INTO queries_roles(query_id,role_id) VALUES(?,?)",

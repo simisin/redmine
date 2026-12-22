@@ -4,7 +4,6 @@
 import re
 from collections import defaultdict
 from datetime import UTC, datetime
-from functools import partial
 from hashlib import sha256
 from urllib.parse import parse_qsl
 
@@ -16,7 +15,7 @@ from python_core_issue_includes import _rows
 from python_core_issues import project_access
 from python_core_locale import language_settings
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
-from python_core_time_entries import read_time_entries
+from python_core_time_list import time_list
 from python_core_time_form import CUSTOM, SCALAR, activity_options, form_attributes, log_projects, time_fields
 from python_core_time_new import new_time
 from python_core_time_policy import rounded_minutes
@@ -31,7 +30,7 @@ from python_trackers_route import _id
 
 TIME_FORM = re.compile(
     r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100})|/issues/(?P<issue>[1-9][0-9]{0,18}))?"
-    r"/time_entries(?P<suffix>\.html|/new|/report(?:\.csv|\.html)?)?"
+    r"/time_entries(?P<suffix>\.html|\.csv|/new|/report(?:\.csv|\.html)?)?"
     r"|/time_entries/(?:(?P<id>[1-9][0-9]{0,18})/edit|(?P<action>context_menu|bulk_edit|bulk_update|destroy))"
 )
 
@@ -135,7 +134,7 @@ def _save(db, access, rows, attrs, language, *, deleting=False):
     return WriteResponse(302, location=(base + "/time_entries").encode())
 
 
-def time_form(path, route, method, credential, query, headers, body, *, host, language, writable):
+def time_form(path, route, method, credential, query, headers, body, *, host, language, writable, queries, query_writes):
     action = route["action"]
     if not action and not route["id"]:
         if route["suffix"] == "/new" or method == "POST":
@@ -146,8 +145,8 @@ def time_form(path, route, method, credential, query, headers, body, *, host, la
             raise ProjectNotFound
         if (route["suffix"] or "").startswith("/report"):
             return time_report(path, route, query, language, credential)
-        return read_time_entries(path, route, query, False, language, credential,
-                                 render_list=partial(html.listing, writable=writable))
+        return time_list(path, route, query, language, credential, writable=writable,
+                         queries=queries, query_writes=queries and query_writes)
     submit = method in ("POST", "DELETE")
     if submit:
         check_form_request(headers, host)

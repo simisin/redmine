@@ -31,10 +31,11 @@ FILTERS = {"user_id", "author_id", "user.group", "user.role", "activity_id", "is
 DIRECT = FILTERS | {"subproject_id", "from", "to"}
 PARAMS = DIRECT | {"project_id", "sort", "page", "offset", "limit", "nometa", "query_id"}
 DEFAULT_SORT = "spent_on:desc"
-GROUPS = {"project", "activity", "spent_on", "user"}
+GROUPS = {"project": "t.project_id", "activity": "t.activity_id", "spent_on": "t.spent_on",
+          "user": "t.user_id", "issue": "t.issue_id"}
 SORTS = {
     "project": ("p.name",), "spent_on": ("t.spent_on", "t.created_on"), "created_on": ("t.created_on",),
-    "hours": ("t.hours",), "activity": ("a.position",),
+    "hours": ("t.hours",), "issue": ("i.id",), "tweek": ("t.tyear", "t.tweek"), "activity": ("a.position",),
 }
 BASE = """
     FROM time_entries t JOIN projects p ON p.id=t.project_id
@@ -171,7 +172,7 @@ def _apply_list_query(db, project_id, params, settings, clauses, args, access: A
         if "sort" in params:
             order = _order(params["sort"], group, settings)
     else:
-        order = _order(params.get("sort", DEFAULT_SORT), None, settings)
+        order = _order(params.get("sort", DEFAULT_SORT), params.get("group_by"), settings)
         try:
             filters = {field: _expression(field, params[field]) for field in params.keys() & FILTERS}
             if "from" in params or "to" in params:
@@ -227,7 +228,10 @@ def time_items(db, rows, access: Access, settings: dict, language: bytes) -> dic
 def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bool, language: bytes,
                       credential: tuple[bytes, bytes] | None = None, *, render_list=None, report=None):
     detail = route["id"]
-    params = query_parameters(query, set() if detail else PARAMS, max_fields=20 if render_list or report else 8)
+    allowed = PARAMS | {"group_by"} if render_list else PARAMS
+    params = query_parameters(query, set() if detail else allowed, max_fields=20 if render_list or report else 8)
+    if "group_by" in params and (params["group_by"] not in GROUPS or "query_id" in params):
+        raise InvalidProjectQuery
     if render_list or report:
         if not credential:
             raise LoginRequired
@@ -250,7 +254,7 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
         settings = dict(policy)
         if len(settings) != len(policy):
             raise ValueError("Ambiguous time entry settings")
-        access = project_access(db, time_only=report is None, caller=caller)
+        access = project_access(db, time_only=not (render_list or report), caller=caller)
         scope, args = access.time_scope()
         clauses = [scope]
         if detail:
@@ -268,15 +272,17 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
             return report(db, access, project_id, params, settings, predicate, args)
         where = BASE + predicate
         if not (detail or nometa or params.get("nometa", "").strip()):
-            count = db.execute("SELECT count(*)" + where, args).fetchone()[0]
-            metadata = {"total_count": count, "offset": offset, "limit": limit}
+            columns = "count(*), total(t.hours)" if render_list else "count(*)"
+            totals = db.execute("SELECT " + columns + where, args).fetchone()
+            metadata = {"total_count": totals[0], "offset": offset, "limit": limit}
+            if render_list:
+                return render_list(db, access, project_id, params, settings, predicate, args, order,
+                                   dict(metadata, hours=totals[1]))
         rows = db.execute(COLUMNS + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
                           (*args, limit, offset)).fetchall()
         if detail and not rows:
             raise ProjectUnavailable if caller else LoginRequired
         items = time_items(db, rows, access, settings, language)
-        if render_list:
-            return render_list(db, access, project_id, items, params, metadata)
         if detail:
             return document("time_entry", items[int(detail)], route["format"])
         return document("time_entries", list(items.values()), route["format"], **metadata)
