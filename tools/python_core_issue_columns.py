@@ -158,31 +158,43 @@ def _extras(db, access, rows, selected, resolve, custom):
     return people, extras
 
 
-def _cell(name, row, settings, people, extra):
+def value_for(name, row, settings, people, extra):
+    """Resolve one authorized plain value before HTML or export formatting."""
     if name == "subject":
-        text = escape(_text(row["subject"], required=True))
-        return f'<a class="subject" href="/issues/{_id(row["id"])}">{text}</a>'
-    if name == "status":
-        return f'<span class="state">{escape(_text(row["status_name"], required=True))}</span>'
+        return _text(row["subject"], required=True)
     if name in ("assigned_to", "author"):
-        fallback = "Unassigned" if name == "assigned_to" else ""
-        return escape(people.get(row[name + "_id"], {}).get("name", fallback))
+        return people.get(row[name + "_id"], {}).get("name")
     if name in ("created_on", "updated_on", "closed_on"):
-        date = timestamp(row[name])
-        return f'<time datetime="{date}">{date[:10]}</time>' if date else ""
+        return timestamp(row[name])
     if name in ("start_date", "due_date"):
-        return _date(row[name]) or ""
+        return _date(row[name])
     if name == "estimated_hours":
         hours = _hours(row[name])
-        return f"{hours:.2f}" if hours is not None else ""
+        return f"{hours:.2f}" if hours is not None else None
     if name == "done_ratio":
         ratio = done_ratio(row, settings)
         if type(ratio) is not int or not 0 <= ratio <= 100:
             raise ValueError("Invalid issue progress")
-        return f'<span><progress aria-label="Progress" value="{ratio}" max="100"></progress> {ratio}%</span>'
+        return str(ratio)
     if name.startswith("cf_") or name == "spent_hours":
-        return escape(extra.get(name) or "")
-    return escape(_text(row[name + "_name"]) or "")
+        return extra.get(name)
+    return _text(row[name + "_name"], required=name == "status")
+
+
+def _cell(name, row, settings, people, extra):
+    value = value_for(name, row, settings, people, extra)
+    text = escape(value or "")
+    if name == "subject":
+        return f'<a class="subject" href="/issues/{_id(row["id"])}">{text}</a>'
+    if name == "status":
+        return f'<span class="state">{text}</span>'
+    if name == "assigned_to" and value is None:
+        return "Unassigned"
+    if name in ("created_on", "updated_on", "closed_on") and value:
+        return f'<time datetime="{value}">{value[:10]}</time>'
+    if name == "done_ratio":
+        return f'<span><progress aria-label="Progress" value="{value}" max="100"></progress> {value}%</span>'
+    return text
 
 
 def table(db, access, rows, settings, resolve, selected, custom):
