@@ -67,12 +67,16 @@ def _api_access(db: sqlite3.Connection, *, anonymous: bool) -> None:
         raise ApiDisabled
     if policy["login_required"] != "0":
         raise LoginRequired
+    anonymous_id(db)
+
+
+def anonymous_id(db: sqlite3.Connection) -> int:
     users = db.execute(
         "SELECT id, status, admin FROM users WHERE type = 'AnonymousUser' LIMIT 2"
     ).fetchall()
     if len(users) != 1 or users[0]["status"] != 0 or users[0]["admin"] != 0:
         raise ValueError("Missing or unsupported anonymous user")
-    _id(users[0]["id"])
+    return _id(users[0]["id"])
 
 
 def _boolean(value: object) -> bool:
@@ -392,6 +396,24 @@ _WIKI_CONTENT_UPDATES = {(sqlite3.SQLITE_UPDATE, "wiki_contents", column) for co
                          ("author_id", "text", "comments", "version", "updated_on")}
 
 
+USER_HISTORY = (
+    ("attachments", "author_id"), ("comments", "author_id"), ("issues", "author_id"),
+    ("journals", "user_id"), ("journals", "updated_by_id"), ("messages", "author_id"),
+    ("news", "author_id"), ("queries", "user_id"), ("time_entries", "user_id"),
+    ("wiki_contents", "author_id"), ("wiki_content_versions", "author_id"),
+)
+USER_DEPENDENTS = (
+    "email_addresses", "reactions", "tokens", "user_preferences", "watchers", "webhooks",
+)
+_LOCK_USER = {
+    (sqlite3.SQLITE_INSERT, "custom_values", None),
+    (sqlite3.SQLITE_UPDATE, "users", "status"),
+    (sqlite3.SQLITE_UPDATE, "users", "updated_on"),
+    (sqlite3.SQLITE_DELETE, "tokens", None),
+    (sqlite3.SQLITE_INSERT, "python_user_notifications", None),
+}
+
+
 class WriteOperation(Enum):
     """Each authenticated mutation grants only its direct SQLite operations."""
 
@@ -538,6 +560,23 @@ class WriteOperation(Enum):
     DELETE_MEMBERSHIP = frozenset(_REMOVE_GRANTS)
     ADD_GROUP_USERS = frozenset(_ADD_GROUP_USERS)
     REMOVE_GROUP_USERS = frozenset(_REMOVE_GROUP_USERS)
+    LOCK_USER = frozenset(_LOCK_USER)
+    DELETE_USER = frozenset(_REMOVE_GROUP_USERS | _REMOVE_FILES | {
+        (sqlite3.SQLITE_DELETE, table, None) for table in (*USER_DEPENDENTS, "users", "custom_values",
+            "oauth_access_grants", "oauth_access_tokens", "projects_webhooks", "queries")
+    } | {
+        (sqlite3.SQLITE_UPDATE, table, column) for table, column in USER_HISTORY
+    } | {
+        (sqlite3.SQLITE_UPDATE, "changesets", "user_id"),
+        (sqlite3.SQLITE_UPDATE, "issues", "assigned_to_id"),
+        (sqlite3.SQLITE_UPDATE, "journal_details", "old_value"),
+        (sqlite3.SQLITE_UPDATE, "journal_details", "value"),
+        (sqlite3.SQLITE_UPDATE, "project_sprint_events", "actor_id"),
+        (sqlite3.SQLITE_UPDATE, "imports", "settings"),
+        (sqlite3.SQLITE_UPDATE, "imports", "finished"),
+        (sqlite3.SQLITE_UPDATE, "imports", "updated_at"),
+        (sqlite3.SQLITE_INSERT, "python_user_notifications", None),
+    })
     CREATE_USER = frozenset((sqlite3.SQLITE_INSERT, table, None) for table in (
         "users", "user_preferences", "email_addresses", "custom_values", "python_user_notifications"))
     UPDATE_USER = frozenset(_ADD_GROUP_USERS | _REMOVE_GROUP_USERS | {

@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from python_catalog import WriteOperation
-from python_core_auth import authenticated_snapshot
+from python_core_auth import authenticated_snapshot, revoke_login_tokens
 from python_core_custom_fields import _list_values
 from python_core_group_writes import _change_users, _ids, _required
 from python_core_locale import LOCALES
@@ -213,7 +213,7 @@ def _update(db, uid, old, values, password, address, email, now):
     elif email != address["address"]:
         db.execute("UPDATE email_addresses SET address=?,updated_on=? WHERE id=?", (email, stamp, address["id"]))
     if password or source_changed or locked or not address or email != address["address"]:
-        db.execute("DELETE FROM tokens WHERE user_id=? AND action IN ('session','autologin','recovery')", (uid,))
+        revoke_login_tokens(db, uid)
 
 
 def change_user(path, route, method, credential, query, headers, body, language, *, host, avatar_server, allow_groups):

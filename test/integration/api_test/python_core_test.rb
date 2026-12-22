@@ -4136,6 +4136,52 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native user deletion matches Rails ownership, access, group and lock effects' do
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    sessions = %w[session recovery autologin].map {|action| Token.create!(:user => User.find(8), :action => action)}
+    sql = [
+      'SELECT id,status FROM users ORDER BY id',
+      'SELECT id,author_id,assigned_to_id,lock_version FROM issues ORDER BY id',
+      'SELECT id,user_id,updated_by_id FROM journals ORDER BY id',
+      "SELECT id,old_value,value FROM journal_details WHERE property='attr' AND prop_key='assigned_to_id' ORDER BY id",
+      'SELECT id,user_id,author_id FROM time_entries ORDER BY id',
+      'SELECT id,default_assigned_to_id FROM projects ORDER BY id',
+      'SELECT id,assigned_to_id FROM issue_categories ORDER BY id',
+      'SELECT id,member_id,inherited_from FROM member_roles ORDER BY id',
+      'SELECT group_id,user_id FROM groups_users ORDER BY 1,2',
+      'SELECT query_id,role_id FROM queries_roles ORDER BY 1,2',
+      'SELECT project_id,webhook_id FROM projects_webhooks ORDER BY 1,2',
+      'SELECT id,customized_type,customized_id,custom_field_id FROM custom_values ORDER BY id',
+      'SELECT id,resource_owner_id FROM oauth_access_grants ORDER BY id',
+      'SELECT id,resource_owner_id FROM oauth_access_tokens ORDER BY id',
+      'SELECT id,actor_id FROM project_sprint_events ORDER BY id'
+    ]
+    %w[attachments comments messages news wiki_contents wiki_content_versions].each do |table|
+      sql << "SELECT id,author_id FROM #{table} ORDER BY id"
+    end
+    %w[changesets email_addresses members queries reactions tokens user_preferences watchers webhooks].each do |table|
+      sql << "SELECT id,user_id FROM #{table} ORDER BY id"
+    end
+    paths = %w[/users/8.xml?lock=1 /users/2.json /users/8.xml /users/2.xml /users/10.json]
+    native = native_responses(paths, :auth_headers => headers, :writes => paths.map {['DELETE', nil]}, :stored_state => sql)
+    assert_equal [204, 204, 204, 404, 404], native.pluck('status')
+    User.transaction do
+      paths.zip(native).each do |path, result|
+        delete path, :headers => headers
+        assert_equal response.status, result['status'], path
+        sql.zip(result['stored_state']).each do |statement, rows|
+          assert_equal User.connection.select_rows(statement), rows, "#{path} #{statement}"
+        end
+      end
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    sessions&.each(&:destroy!)
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native user writes match Rails creation, group roles, notifications and lock effects' do
     token = Token.create!(:user => User.find(1), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -7101,7 +7147,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            time_entry_mode=mode, time_entry_write_mode=mode, query_mode=mode, query_write_mode=mode,
                            membership_mode=mode,
                            membership_write_mode=mode, role_mode=mode, group_mode=mode, group_write_mode=mode,
-                           user_write_mode=mode,
+                           user_write_mode=mode, user_delete_mode=mode,
                            relation_mode=mode, relation_write_mode=mode, category_mode=mode, category_write_mode=mode,
                            version_mode=mode, version_write_mode=mode, project_write_mode=mode,
                            issue_write_mode=mode, issue_update_mode=mode, issue_delete_mode=mode,
