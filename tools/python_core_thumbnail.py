@@ -12,6 +12,14 @@ MAX_PNG = 4 * 1024 * 1024
 RASTERS = ("AVIF", "BMP", "GIF", "JPEG", "PNG", "WEBP")
 
 
+def restrict_image_math():
+    """Keep the unused ImageMath API and native backend out of isolated renderers."""
+    for name in ("PIL.ImageMath", "PIL._imagingmath"):
+        if name in sys.modules and sys.modules[name] is not None:
+            raise RuntimeError("Unexpected ImageMath import")
+        sys.modules[name] = None
+
+
 def thumbnail_size(requested, default=100):
     if requested > 0:
         return min(MAX_SIZE, (requested + 49) // 50 * 50)
@@ -68,6 +76,8 @@ def render_thumbnail(data, size, kind):
 
 if __name__ == "__main__":
     import resource
+
+    restrict_image_math()
 
     resource.setrlimit(resource.RLIMIT_CPU, (8, 8))
     resource.setrlimit(resource.RLIMIT_AS, (1536 << 20, 1536 << 20))

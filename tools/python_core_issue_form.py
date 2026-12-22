@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Issue form permissions shared by draft reads and transactional submissions."""
 
-from python_catalog import MAX_ROWS
+from python_catalog import MAX_ROWS, MAX_VALUES
 from python_core_issue_includes import _allowed_statuses, _rows, workflow_roles
 from python_core_issue_moves import allowed, editable
 from python_core_issue_policy import CORE_FIELDS, _rules
-from python_core_issue_tree import protect_derived_fields
+from python_core_issue_tree import _valid_project, _visible, protect_derived_fields
+from python_core_issues import access_for_projects
 from python_core_projects import (
     VERSION_SHARING, InvalidProjectQuery, ProjectUnavailable, assignees, project_visibility, tracker_ids,
 )
@@ -18,6 +19,49 @@ from python_trackers_route import _id
 
 def can_edit(access, issue):
     return editable(access, issue) or allowed(access, issue, "add_issue_notes")
+
+
+def parent_value(db, caller, issue, source):
+    if not issue["parent_id"]:
+        return ""
+    parent = db.execute("SELECT id,project_id FROM issues WHERE id=?", (issue["parent_id"],)).fetchone()
+    if not parent or not _visible(db, caller, parent):
+        return ""
+    if source["project_id"] != issue["project_id"]:
+        setting = db.execute("SELECT value FROM settings WHERE name='cross_project_subtasks'").fetchone()
+        if not _valid_project(db, issue["project_id"], parent["project_id"], setting[0] if setting else "tree"):
+            return ""
+    return str(_id(parent["id"]))
+
+
+def transfer_choices(db, access, source, target, fields, rules):
+    if not editable(access, source) or not (access.admin or access.caller.permits_scope("add_issues")):
+        return
+    pid = source["project_id"]
+    origin = _rules(db, workflow_roles(db, access, pid), source["tracker_id"], source["status_id"])
+    projects, trackers = {}, {}
+    visible, args = project_visibility("p", access.caller, None)
+    rows = _rows(db, f"""
+        SELECT p.id,p.name,t.id,t.name FROM projects p JOIN projects_trackers pt ON pt.project_id=p.id
+        JOIN trackers t ON t.id=pt.tracker_id WHERE p.status=1 AND {visible}
+        AND EXISTS (SELECT 1 FROM enabled_modules m WHERE m.project_id=p.id AND m.name='issue_tracking')
+        ORDER BY p.lft,p.id,t.position,t.id
+    """, args, MAX_VALUES)
+    ids = {row[0] for row in rows}
+    if target["project_id"] not in ids:
+        return
+    available = access_for_projects(db, sorted(ids), access.caller, issue_projects=ids, time_projects=set())
+    for project, name, tid, tracker in rows:
+        candidate = {"project_id": project, "tracker_id": tid}
+        add = allowed(available, candidate, "add_issues")
+        if project == pid or add:
+            projects[_id(project)] = _text(name, required=True)
+        if project == target["project_id"] and (tid == target["tracker_id"] or add):
+            trackers[_id(tid)] = _text(tracker, required=True)
+    if origin.get("project_id") != "readonly" and len(projects) > 1:
+        fields["project_id"] = projects
+    if editable(available, target) and rules.get("tracker_id") != "readonly" and trackers:
+        fields["tracker_id"] = trackers
 
 
 def _assignees(db, access, issue, groups):
@@ -48,7 +92,7 @@ def _choices(db, access, issue, fields, settings):
     pid = issue["project_id"]
     if "status_id" in fields:
         item = {"id": issue["id"], "project": {"id": pid}}
-        _allowed_statuses(db, access, item)
+        _allowed_statuses(db, access, item, tracker=issue["tracker_id"], initial=issue["status_id"])
         fields["status_id"] = {s["id"]: s["name"] for s in item["allowed_statuses"]}
     if "priority_id" in fields:
         fields["priority_id"] = _options(_rows(db, """
@@ -69,19 +113,22 @@ def _choices(db, access, issue, fields, settings):
         fields["assigned_to_id"] = _assignees(db, access, issue, settings.get("issue_group_assignment") == "1")
 
 
-def controls(db, access, issue, files, allow_time, *, requested=None):
+def controls(db, access, issue, files, allow_time, *, requested=None, rules=None):
     """A value of None denotes a scalar field. Mappings contain admissible choices."""
     pid = issue["project_id"]
     fields = {}
     if editable(access, issue):
-        rules = _rules(db, workflow_roles(db, access, pid), issue["tracker_id"], issue["status_id"])
+        if rules is None:
+            rules = _rules(db, workflow_roles(db, access, pid), issue["tracker_id"], issue["status_id"])
         settings = dict(db.execute("""
             SELECT name,value FROM settings WHERE name IN
                 ('issue_group_assignment','issue_done_ratio','parent_issue_dates','parent_issue_priority',
                  'parent_issue_done_ratio')
         """))
         fields = {name: None for bit, name in enumerate(CORE_FIELDS)
-                  if name != "parent_issue_id" and not (issue["previous_bits"] & (1 << bit))}
+                  if not (issue["previous_bits"] & (1 << bit))}
+        if not access.permits(pid, "manage_subtasks"):
+            fields.pop("parent_issue_id", None)
         fields.update(subject=None, status_id=None)
         if access.permits(pid, "set_issues_private") or (
                 issue["author_id"] == access.uid and access.permits(pid, "set_own_issues_private")):
@@ -116,12 +163,12 @@ def controls(db, access, issue, files, allow_time, *, requested=None):
     return fields
 
 
-def check_submission(db, access, issue, attrs, time, files, allow_time):
+def check_submission(db, access, issue, attrs, time, files, allow_time, rules):
     """An editor must never report success after dropping an unauthorized change."""
-    fields = controls(db, access, issue, files, allow_time and bool(time), requested=attrs)
+    fields = controls(db, access, issue, files, allow_time and bool(time), requested=attrs, rules=rules)
     attachment_count = 0
     for key, value in attrs.items():
-        if key == "lock_version":
+        if key in ("lock_version", "custom_field_values"):
             continue
         if key == "time_entry" or key not in fields:
             raise ProjectUnavailable
@@ -141,7 +188,7 @@ def check_submission(db, access, issue, attrs, time, files, allow_time):
         elif key in ("is_private", "private_notes"):
             if type(value) is not bool and value not in ("0", "1"):
                 raise InvalidProjectQuery
-        elif key == "done_ratio" and type(value) is int:
+        elif key in ("done_ratio", "parent_issue_id") and type(value) is int:
             continue
         elif key == "estimated_hours" and type(value) in (int, float):
             continue

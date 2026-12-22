@@ -1,21 +1,25 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 (() => {
   "use strict";
-  const form = document.getElementById("issue-form");
-  const issue = "/issues/" + form.dataset.issue;
-  const message = form.querySelector("#message");
-  const files = form.querySelector("#files");
-  const buttons = Array.from(form.querySelectorAll("[data-preview]"));
-  const controls = Array.from(form.elements).filter(control => control.tagName !== "FIELDSET");
+  let form, controls, initial, files, message;
   const staged = new WeakMap();
-  const value = control => control.type === "checkbox" ? control.checked : control.value;
-  const initial = new Map(controls.map(control => [control, value(control)]));
+  const issue = "/issues/" + document.getElementById("issue-form").dataset.issue;
+  const selectors = ["project_id", "tracker_id", "status_id"];
   let busy = false;
+
+  function value(control) {
+    if (control.type === "checkbox") return control.checked;
+    if (control.type === "select-multiple") return Array.from(control.selectedOptions, option => option.value);
+    return control.value;
+  }
+
+  const changed = control => JSON.stringify(initial.get(control)) !== JSON.stringify(value(control));
+  const elements = node => Array.from(node.elements).filter(control => control.tagName !== "FIELDSET");
 
   async function send(path, body, type = "application/json") {
     const response = await fetch(path, {
-      method: "POST", mode: "same-origin", credentials: "same-origin", redirect: "error",
-      headers: {"Content-Type": type}, body
+      mode: "same-origin", credentials: "same-origin", redirect: "error",
+      ...(body === undefined ? {} : {method: "POST", headers: {"Content-Type": type}, body})
     });
     if (response.ok) return response;
     if (response.status === 422) {
@@ -34,11 +38,15 @@
   }
 
   function changes() {
-    const attrs = {lock_version: form.elements["issue[lock_version]"].value};
+    const attrs = {...JSON.parse(form.dataset.selection), lock_version: form.elements["issue[lock_version]"].value};
     for (const control of controls) {
+      if (!changed(control)) continue;
       const key = /^issue\[([a-z_]+)\]$/.exec(control.name);
-      if (!key || value(control) === initial.get(control)) continue;
-      attrs[key[1]] = value(control);
+      if (key) attrs[key[1]] = value(control);
+      if (control.dataset.customId) {
+        attrs.custom_field_values ??= {};
+        attrs.custom_field_values[control.dataset.customId] = value(control);
+      }
     }
     const payload = {issue: attrs};
     const time = {};
@@ -113,19 +121,101 @@
     }
   }
 
-  updateSizes();
-  form.addEventListener("input", () => {
-    message.textContent = "";
-    clearPreviews();
+  function restoreDraft(next, nextControls) {
+    const key = node => node.type === "checkbox" ? node.name + ":" + node.value : node.name;
+    const fields = new Map(nextControls.map(node => [key(node), node]));
+    const conflict = new Error("An edited field is unavailable there. Your original draft is still here.");
+    for (const old of controls) {
+      if (!old.name || selectors.some(name => old.id === "issue_" + name) || !changed(old)) continue;
+      const node = fields.get(key(old));
+      if (!node || node.type !== old.type) throw conflict;
+      if (node.type === "checkbox") node.checked = old.checked;
+      else if (node.type === "select-multiple") {
+        const selected = new Set(value(old));
+        for (const option of node.options) option.selected = selected.has(option.value);
+        if (node.selectedOptions.length !== selected.size) throw conflict;
+      } else {
+        node.value = old.value;
+        if (node.value !== old.value) throw conflict;
+      }
+    }
+    if (files?.files.length) {
+      const replacement = next.querySelector("#files");
+      if (!replacement) throw conflict;
+      replacement.replaceWith(files);
+    }
+  }
+
+  async function refresh(control) {
+    if (busy) return;
+    busy = true;
+    const query = new URLSearchParams({lock_version: form.elements["issue[lock_version]"].value});
+    if (control) {
+      const selection = JSON.parse(form.dataset.selection);
+      for (const name of selectors) {
+        if (control.id === "issue_" + name) {
+          query.set(name, control.value);
+          break;
+        }
+        if (selection[name]) query.set(name, selection[name]);
+      }
+    }
+    message.classList.remove("error");
+    message.textContent = "Updating fields…";
+    controls.forEach(node => { node.disabled = true; });
+    try {
+      const response = await send(issue + "/edit?" + query);
+      const page = new DOMParser().parseFromString(await response.text(), "text/html");
+      const next = page.getElementById("issue-form");
+      if (!next || next.dataset.issue !== form.dataset.issue ||
+          next.elements["issue[lock_version]"].value !== query.get("lock_version")) {
+        throw new Error("Unable to refresh fields. Your draft is still here.");
+      }
+      const nextControls = elements(next);
+      const baseline = new Map(nextControls.map(node => [node, value(node)]));
+      restoreDraft(next, nextControls);
+      document.querySelector("header a").textContent = page.querySelector("header a").textContent;
+      form.replaceWith(next);
+      bind(next, baseline);
+      message.textContent = "Fields updated. Changes are unsaved.";
+    } catch (error) {
+      if (control) control.value = initial.get(control);
+      message.classList.add("error");
+      message.textContent = error.message;
+    } finally {
+      controls.forEach(node => { node.disabled = false; });
+      busy = false;
+      if (control) document.getElementById(control.id)?.focus({preventScroll: true});
+    }
+  }
+
+  function bind(node, baseline) {
+    form = node;
+    controls = elements(form);
+    initial = baseline || new Map(controls.map(control => [control, value(control)]));
+    message = form.querySelector("#message");
+    files = form.querySelector("#files");
     updateSizes();
-  });
-  form.addEventListener("submit", event => {
-    event.preventDefault();
-    submit(null);
-  });
-  buttons.forEach(button => {
-    button.addEventListener("click", () => submit(button.dataset.preview));
-    button.disabled = false;
-  });
-  form.querySelector("button[type=submit]").disabled = false;
+    form.addEventListener("input", () => {
+      message.textContent = "";
+      clearPreviews();
+      updateSizes();
+    });
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      submit(null);
+    });
+    for (const name of selectors) {
+      const control = form.elements["issue[" + name + "]"];
+      control?.addEventListener("change", () => refresh(control));
+    }
+    form.querySelector("[data-reset]")?.addEventListener("click", () => refresh(null));
+    form.querySelectorAll("[data-preview]").forEach(button => {
+      button.addEventListener("click", () => submit(button.dataset.preview));
+      button.disabled = false;
+    });
+    form.querySelector("button[type=submit]").disabled = false;
+  }
+
+  bind(document.getElementById("issue-form"));
 })();

@@ -20,7 +20,7 @@ if __name__ == "__main__":
     # Isolated mode excludes the script directory. Import only from this installed tool directory.
     sys.path.append(str(Path(__file__).resolve().parent))
 
-from python_core_thumbnail import MAX_PIXELS, RASTERS, thumbnail_png, thumbnail_size
+from python_core_thumbnail import MAX_PIXELS, RASTERS, restrict_image_math, thumbnail_png, thumbnail_size
 from python_core_wiki_names import (
     ISSUE_REFERENCE, MAX_INCLUDE_DEPTH, SEGMENT_SAFE, WIKI_LINK, WIKI_MACRO, child_options, collapse_labels,
     include_target, issue_options, link_name, thumbnail_options, title_key,
@@ -725,12 +725,13 @@ def issue_fragments(blocks, formatting, links, images, attachments, includes, is
     reserved = ["history", *blocks]
     if "preview" in blocks:
         reserved.extend(("issue-form", "files", "message", "log_time", "preview_description", "preview_notes",
+                         "issue_project_id", "issue_tracker_id", "issue_parent_issue_id",
                          "issue_lock_version", "issue_subject", "issue_description", "issue_is_private",
                          "issue_status_id", "issue_priority_id", "issue_assigned_to_id", "issue_fixed_version_id",
                          "issue_category_id", "issue_start_date", "issue_due_date", "issue_done_ratio",
                          "issue_estimated_hours", "issue_notes", "issue_private_notes", "time_entry_hours",
                          "time_entry_activity_id", "time_entry_comments"))
-    targets = HeadingTargets(reserved, reserved_pattern=re.compile(r"(?:note|change)-[0-9]+"))
+    targets = HeadingTargets(reserved, reserved_pattern=re.compile(r"(?:(?:note|change)-|issue_custom_field_values_)[0-9]+"))
     expansions = Expansions(includes, issues=issues, attachments=attachments)
     remaining = MAX_OUTPUT
     result = {}
@@ -855,6 +856,8 @@ def render(pages, project, base, formatting, pdf, multiple, inline, export, edit
 
 if __name__ == "__main__":
     import resource
+
+    restrict_image_math()
     resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
     resource.setrlimit(resource.RLIMIT_AS, (1536 << 20, 1536 << 20))
     payload = json.load(sys.stdin)

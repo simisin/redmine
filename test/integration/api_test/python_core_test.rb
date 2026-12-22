@@ -4032,33 +4032,41 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     path = '/issues/1/edit'
     preview = '/issues/preview?issue_id=1&project_id=ecookbook'
     draft = {:text => 'See [[Another page|Guide]] and #2'}
-    attrs = {:subject => 'Updated by editor', :notes => 'Reviewed', :lock_version => Issue.find(1).lock_version}
+    attrs = {:subject => 'Updated by editor', :notes => 'Reviewed', :lock_version => Issue.find(1).lock_version,
+             :custom_field_values => {'1' => 'Oracle', '2' => 'Updated field'}}
     log_user('jsmith', 'jsmith')
     with_settings(:text_formatting => 'none') do
       results = native_responses(
         [path, preview, path, path], :auth_headers => headers,
         :writes => [['GET', nil], ['POST', draft], ['POST', {:issue => attrs}], ['POST', {:issue => attrs}]],
         :stored_state => ['SELECT subject,lock_version FROM issues WHERE id=1',
-                          "SELECT notes FROM journals WHERE journalized_type='Issue' AND journalized_id=1 ORDER BY id"]
+                          "SELECT notes FROM journals WHERE journalized_type='Issue' AND journalized_id=1 ORDER BY id",
+                          "SELECT custom_field_id,value FROM custom_values WHERE customized_type='Issue' " \
+                            'AND customized_id=1 ORDER BY custom_field_id']
       )
       assert_equal [200, 200, 204, 409], results.pluck('status')
       get path
       assert_response :success
       form = Nokogiri::HTML(results.first['issue_html']).at_css('#issue-form')
-      ['#issue_subject', '#issue_lock_version'].each do |selector|
-        assert_equal css_select(selector).first['value'], form.at_css(selector)['value']
+      ['#issue_subject', '#issue_lock_version', '#issue_custom_field_values_2', '#issue_parent_issue_id'].each do |selector|
+        assert_equal css_select(selector).first['value'].to_s, form.at_css(selector)['value'].to_s
       end
       ['#issue_description', '#issue_notes'].each do |selector|
         assert_equal css_select(selector).first.text.strip, form.at_css(selector).text.strip
       end
-      assert_equal css_select('#issue_status_id option').pluck('value'), form.css('#issue_status_id option').pluck('value')
+      ['#issue_status_id', '#issue_tracker_id', '#issue_project_id', '#issue_custom_field_values_1'].each do |selector|
+        expected = css_select("#{selector} option").pluck('value').compact_blank.sort
+        assert_not_empty expected
+        assert_equal expected, form.css("#{selector} option").pluck('value').compact_blank.sort
+      end
       post preview, :params => draft
       assert_response :success
       assert_equal css_select('a').pluck('href'), Nokogiri::HTML.fragment(results.second['preview']).css('a').pluck('href')
       put '/issues/1', :params => {:issue => attrs}
       assert_response :redirect
       issue = Issue.find(1)
-      assert_equal [[[issue.subject, issue.lock_version]], issue.journals.order(:id).pluck(:notes).zip],
+      assert_equal [[[issue.subject, issue.lock_version]], issue.journals.order(:id).pluck(:notes).zip,
+                    issue.custom_values.order(:custom_field_id).pluck(:custom_field_id, :value)],
                    results.third['stored_state']
       assert_equal results.third['stored_state'], results.last['stored_state']
     end

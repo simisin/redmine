@@ -296,6 +296,12 @@ Drain update mail separately from creation mail using the local relay. Keep the 
 python3 tools/python_core_issue_mail.py deliver-update-next "$DATABASE" --smtp-port "$SMTP_PORT"
 ```
 
+#### Temporary Pillow restriction
+
+The isolated thumbnail and Wiki workers block imports of both `PIL.ImageMath` and `PIL._imagingmath`. The application uses neither module. Pillow 13.0.0 still contains [CVE-2026-137940](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9). Keep unrelated image processing outside this environment.
+
+CI reports the advisory and allows only this finding on Pillow 13.0.0 while no fix is listed, until January 15, 2027 UTC. It checks both worker entry points and repeats the strict audit for all other findings. When a fixed release is available, update the pin, remove the temporary audit exception and rerun thumbnail, PDF and Wiki tests.
+
 #### Issue editor and preview
 
 Enable both the authenticated issue reader and issue updates for the same HTTPS credential on a plugin-free SQLite copy. Use a trusted same-origin gateway that supplies the credential on the form, preview, upload and save requests. The page never embeds API keys or bearer tokens. Install `requirements-python-wiki.txt` for rich previews.
@@ -305,7 +311,9 @@ Enable both the authenticated issue reader and issue updates for the same HTTPS 
 - POST changes to `/issues/{id}/edit` with the current `issue[lock_version]`. The editor accepts requests up to 128 KiB, including JSON escaping and attachment metadata. Changed descriptions and notes use the existing 8 KiB write limit per field. The JSON and XML readers still reject prose above 4 KiB. Internal notification snapshots support longer descriptions within their existing payload budgets. Existing API body limits remain unchanged. The browser retains the draft after a conflict (409), a rejected field (403) or failed validation (422). Copy the draft before reloading. A successful save returns 204 and the browser opens the issue again.
 - The attachment write switch enables uploads and, for attribute editors, removal of issue files. The time entry write switch and project permission enable a combined time entry. A stale lock, a revoked private-note grant or a full WIP column prevents the whole submission.
 
-Project and tracker moves, parent changes and custom field controls are still pending in this form. Default traffic and plugin-enabled editing stay on Rails.
+Changing the project, tracker or status refreshes the form with the original lock version. The browser retains compatible changes and selected files. If the new workflow would discard a change, the editor keeps the original draft. Review the destination fields before saving. Previews still resolve Wiki links in the saved project. Users with `manage_subtasks` can enter a parent issue number or clear it to detach the issue.
+
+Editable custom fields include text, links, dates, numeric fields, progress, booleans, lists, enumerations, users and versions. Multiple selections use arrays. Clearing all selections sends an empty array. Fields with Ruby regular expressions, attachment fields and plugin-specific formats require Rails. Default traffic and plugin-enabled editing stay on Rails.
 
 #### Log time with an issue update
 
@@ -888,7 +896,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, extend the issue editor to custom fields, parent changes and project and tracker moves. Compare field visibility, required values, transfers and callbacks with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, add authenticated issue creation and copy forms. Compare defaults, project and tracker changes, watchers and copied values with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 
