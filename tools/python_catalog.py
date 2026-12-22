@@ -555,6 +555,22 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "python_project_notifications", "state"),
         (sqlite3.SQLITE_UPDATE, "python_project_notifications", "sent_on"),
     })
+    CREATE_ROLE = frozenset({
+        (sqlite3.SQLITE_INSERT, table, None) for table in ("roles", "roles_managed_roles", "workflows")
+    } | {(sqlite3.SQLITE_UPDATE, "roles", "position")})
+    UPDATE_ROLE = frozenset({
+        (sqlite3.SQLITE_UPDATE, "roles", column) for column in (
+            "name", "position", "assignable", "permissions", "settings", "issues_visibility", "users_visibility",
+            "time_entries_visibility", "all_roles_managed", "default_time_entry_activity_id")
+    } | {
+        (sqlite3.SQLITE_INSERT, "roles_managed_roles", None),
+        (sqlite3.SQLITE_DELETE, "roles_managed_roles", None),
+    })
+    UPDATE_PERMISSIONS = frozenset({(sqlite3.SQLITE_UPDATE, "roles", "permissions")})
+    DELETE_ROLE = frozenset({
+        (sqlite3.SQLITE_DELETE, table, None) for table in (
+            "roles", "roles_managed_roles", "workflows", "custom_fields_roles", "queries_roles")
+    } | {(sqlite3.SQLITE_UPDATE, "roles", "position")})
     CREATE_MEMBERSHIP = frozenset(_ADD_GRANTS)
     UPDATE_MEMBERSHIP = frozenset(_ADD_GRANTS | _REMOVE_GRANTS)
     DELETE_MEMBERSHIP = frozenset(_REMOVE_GRANTS)

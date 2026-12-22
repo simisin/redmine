@@ -786,6 +786,16 @@ Each successful save queues a snapshot for each eligible subscriber in the desti
 
 The worker skips superseded creation and update snapshots. Deleted time entries retain visible field definitions with empty values. Before delivering deleted data, the worker checks the subscription, project, time visibility for the original worker, disclosed field IDs and absence of the deleted ID. Protect queued content even after removing the source records.
 
+### Project settings and role administration
+
+Keep the standalone service behind a trusted HTTPS gateway on a disposable, plugin-free SQLite copy. Each mode below accepts `oauth` or `oauth+api-key` and defaults to `off`. Use matching credentials for reads and writes. The forms require the current revision and a same-origin submission. Reload on a 409 response.
+
+- Enable `REDMINE_PYTHON_CORE_PROJECT_MODE` for project information at `/projects/{key}/settings/info`. Enable `REDMINE_PYTHON_CORE_PROJECT_WRITE_MODE` to edit an active project with `edit_project`. Separate permissions control public visibility, module selection, parent changes and member inheritance. The Issues tab at `/projects/{key}/settings/issues` requires issue tracking. It covers trackers, optional issue custom fields, the default version, public issue queries and the default assignee. Keep unsupported custom field formats and other tabs on Rails.
+- Enable `REDMINE_PYTHON_CORE_ROLE_MODE` for administrator HTML at `/roles` and the report at `/roles/permissions`. OAuth administrators need the `admin` scope. Use `/roles/permissions.csv` with optional repeated `ids[]` and `encoding` parameters. The interactive matrix compares up to 32 roles at once.
+- Add `REDMINE_PYTHON_CORE_ROLE_WRITE_MODE` for creation, copy, order, visibility, delegated management, tracker restrictions, confirmed removal and matrix updates. Select the workflow source separately on creation. Existing member grants and built-in roles prevent deletion. The matrix updates only submitted roles. Check the effect on existing members before granting access.
+
+Run `bundle exec rails test test/integration/api_test/python_core_test.rb -i /native_role_admin/` after changing access control definitions. Compare built-in eligibility, order, translations and CSV bytes against Rails. Keep permission changes on Rails in installations with plugin-defined grants.
+
 ### Member administration and CSV
 
 Enable `REDMINE_PYTHON_CORE_MEMBERSHIP_MODE` behind a trusted HTTPS gateway with a configured credential. Project managers can open `/projects/{key}/settings/members` or `/projects/{key}/settings?tab=members` on active projects. For CSV, use `/projects/{key}/memberships.csv` with `view_members` and an optional `encoding`. The export includes one row per role with localized labels and the project's identifier in the filename. Membership lists and exports are bounded to 2,048 members and 2,048 grants. Larger projects should stay on Rails.
@@ -1073,7 +1083,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, compare project settings and role management with Rails, including permission changes for existing members. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, compare standalone workflow transitions and field permissions with Rails across roles, trackers, authors and assignees. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 
