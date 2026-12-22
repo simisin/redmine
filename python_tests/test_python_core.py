@@ -5709,6 +5709,209 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return credentials
 
+    def _group_admin_client(self, **options):
+        modes = dict.fromkeys(("group_mode", "group_write_mode", "membership_mode", "membership_write_mode"),
+                              "oauth+api-key")
+        return self._account_client("off", **(modes | options))
+
+    async def _group_revision(self, client, key, url):
+        response = await client.get(url, headers=key)
+        self.assertEqual(200, response.status_code, url)
+        return response.text.split('name="revision" value="')[1].split('"')[0]
+
+    async def test_group_admin_modes_profile_and_directory(self):
+        oauth, key = self._group_write_credentials()
+        self.db.executescript("""
+            UPDATE users SET language='en' WHERE id=23;
+            INSERT INTO groups_users VALUES(22,21),(22,23);
+            INSERT INTO custom_values VALUES(90,'Principal',22,43,'<Code>'),(91,'Principal',22,44,'Private text');
+        """)
+        async with self._account_client() as client:
+            self.assertEqual(404, (await client.get("/groups", headers=key)).status_code)
+        async with self._group_admin_client(group_mode="oauth") as client:
+            self.assertEqual(401, (await client.get("/groups")).status_code)
+            self.assertEqual(403, (await client.get("/groups", headers=key)).status_code)
+            self.assertEqual(403, (await client.get("/groups", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET resource_owner_id=23,scopes='view_members';")
+            self.assertEqual(403, (await client.get("/groups/new", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='admin';")
+            directory = await client.get("/groups", headers=oauth)
+            self.assertEqual(200, directory.status_code)
+            self.assertIn("no-store", directory.headers["cache-control"])
+            self.assertIn("QA &amp; Ops", directory.text)
+            self.assertIn("2 users", directory.text)
+            self.assertIn("Non member users", directory.text)
+            self.assertIn("offset=1", (await client.get("/groups?limit=1", headers=oauth)).text)
+            self.assertEqual("", (await client.head("/groups", headers=oauth)).text)
+            results = await client.get("/groups?name=ops+qa", headers=oauth)
+            self.assertIn('id="group-22"', results.text)
+            self.assertNotIn('id="group-14"', results.text)
+            self.assertNotIn('id="group-22"', (await client.get("/groups?name=%25", headers=oauth)).text)
+            profile = await client.get("/groups/22")
+            self.assertEqual(200, profile.status_code)
+            self.assertIn("&lt;Code&gt;", profile.text)
+            self.assertNotIn("Private text", profile.text)
+            self.assertNotIn("Edit group", profile.text)
+            self.assertIn("Test User", profile.text)
+            self.db.executescript("UPDATE roles SET users_visibility='members_of_visible_projects' WHERE builtin=2;")
+            profile = await client.get("/groups/22")
+            self.assertIn("Test User", profile.text)
+            self.assertNotIn("Other User", profile.text)
+            self.db.executescript("UPDATE projects SET is_public=0 WHERE id=1;")
+            self.assertEqual(404, (await client.get("/groups/22")).status_code)
+            self.assertIn("Private text", (await client.get("/groups/22/edit", headers=oauth)).text)
+
+    async def test_group_admin_general_fields_stale_and_deletion(self):
+        _, key = self._group_write_credentials()
+        actor = {**key, "Origin": "https://redmine.example"}
+        self.db.executescript("UPDATE users SET language='en' WHERE id=23;")
+        async with self._group_admin_client(group_write_mode="oauth") as client:
+            self.assertNotIn("New group", (await client.get("/groups", headers=key)).text)
+            self.assertEqual(403, (await client.get("/groups/new", headers=key)).status_code)
+            self.assertEqual(403, (await client.post("/groups", data={"x": "1"}, headers=actor)).status_code)
+        async with self._group_admin_client() as client:
+            revision = await self._group_revision(client, key, "/groups/new")
+            data = {"revision": revision, "group[name]": "QA & Ops", "group[twofa_required]": "1",
+                    "group[custom_field_values][43]": "One", "group[custom_field_values][44]": "Internal"}
+            self.assertEqual(403, (await client.post("/groups", data=data, headers=key)).status_code)
+            self.assertEqual(422, (await client.post("/groups", data=data, headers=actor)).status_code)
+            data.update({"group[name]": "<New>", "continue": "1"})
+            created = await client.post("/groups", data=data, headers=actor)
+            self.assertEqual(302, created.status_code)
+            self.assertEqual("/groups/new", created.headers["location"])
+            url = "/groups/24"
+            self.assertEqual(("<New>", 1), self.db.execute("SELECT lastname,twofa_required FROM users WHERE id=24").fetchone())
+            self.assertIn("&lt;New&gt;", (await client.get(url, headers=key)).text)
+            self.assertNotIn("Internal", (await client.get(url, headers=key)).text)
+            revision = await self._group_revision(client, key, url + "/edit")
+            update = {"_method": "put", "revision": revision, "group[name]": "Updated"}
+            for field in ("group[admin]", "group[user_ids][]", "confirm"):
+                result = await client.post(url, headers=actor, data={**update, field: "1"})
+                self.assertEqual(400, result.status_code)
+            self.assertEqual(302, (await client.post(url, data=update, headers=actor)).status_code)
+            self.assertEqual(409, (await client.post(url, data=update, headers=actor)).status_code)
+            self.db.executescript("INSERT INTO settings(name,value) VALUES('twofa','2');")
+            revision = await self._group_revision(client, key, url + "/edit")
+            result = await client.patch(url, headers=actor, data={"revision": revision, "group[twofa_required]": "0"})
+            self.assertEqual(403, result.status_code)
+            for path in ("/groups/14/delete", "/groups/14/edit?tab=users", "/groups/14/users/new"):
+                self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            self.assertEqual(403, (await client.post("/groups/14", data=update, headers=actor)).status_code)
+            delete = {"revision": await self._group_revision(client, key, url + "/delete"), "_method": "delete"}
+            self.assertEqual(422, (await client.post(url, data=delete, headers=actor)).status_code)
+            self.assertEqual(302, (await client.post(url, data=dict(delete, confirm="Yes"), headers=actor)).status_code)
+            self.assertEqual(404, (await client.get(url, headers=key)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM custom_values WHERE customized_id=24").fetchall())
+
+    async def test_group_admin_multiple_values_review_and_order(self):
+        _, key = self._group_write_credentials()
+        actor = {**key, "Origin": "https://redmine.example"}
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,position,type,name,visible,multiple,field_format,possible_values)
+              VALUES(45,3,'GroupCustomField','Sites',1,1,'list','---\n- West\n- East\n');
+            INSERT INTO settings(name,value) VALUES('user_format','lastname_firstname');
+            UPDATE users SET lastname='Alpha' WHERE id=21;
+            INSERT INTO groups_users VALUES(22,21),(22,23);
+        """)
+        async with self._group_admin_client(user_index_mode="oauth+api-key") as client:
+            self.assertIn('href="/groups"', (await client.get("/users", headers=key)).text)
+            users = await client.get("/groups/22/edit?tab=users&limit=1", headers=key)
+            self.assertIn("Alpha Test", users.text)
+            self.assertNotIn("User Other", users.text)
+            url = "/groups/22"
+            data = {"revision": await self._group_revision(client, key, url + "/edit"),
+                    "group[custom_field_values][45][]": ["", "East", "West"]}
+            self.assertEqual(302, (await client.patch(url, data=data, headers=actor)).status_code)
+            self.assertIn("East, West", (await client.get(url, headers=key)).text)
+            revision = await self._group_revision(client, key, url + "/edit")
+            delete = {"revision": revision, "confirm": "Yes", "_method": "delete"}
+            self.assertEqual(409, (await client.post(url, headers=actor, data=delete)).status_code)
+            self.assertEqual(200, (await client.get(url, headers=key)).status_code)
+
+    async def test_group_admin_member_search_confirmation_and_grants(self):
+        _, key = self._group_write_credentials()
+        actor = {**key, "Origin": "https://redmine.example"}
+        self.db.executescript("""
+            DELETE FROM member_roles WHERE inherited_from IS NOT NULL;
+            UPDATE users SET language='en' WHERE id=23;
+            INSERT INTO users(id,type,login,status) VALUES(31,'User','locked',3);
+        """)
+        async with self._group_admin_client() as client:
+            path = "/groups/22/users"
+            candidates = await client.get(path + "/new?q=other%40example.test", headers=key)
+            self.assertIn("Test User", candidates.text)
+            self.assertNotIn("Other User", candidates.text)
+            add = {"revision": await self._group_revision(client, key, path + "/new"), "user_ids[]": ["21", "31"]}
+            self.assertEqual(404, (await client.post(path, headers=actor, data=add)).status_code)
+            add["user_ids[]"] = ["21", "23"]
+            with patch("python_core_membership_writes.MAX_VALUES", 1):
+                self.assertEqual(503, (await client.post(path, headers=actor, data=add)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM groups_users").fetchall())
+            self.assertEqual(302, (await client.post(path, headers=actor, data=add)).status_code)
+            self.assertEqual(409, (await client.post(path, headers=actor, data=add)).status_code)
+            self.assertEqual(2, self.db.execute("SELECT count(*) FROM member_roles WHERE inherited_from=1").fetchone()[0])
+            revision = await self._group_revision(client, key, "/groups/22/edit?tab=users")
+            data = {"revision": revision, "_method": "delete", "user_ids[]": "21"}
+            review = await client.post(path, headers=actor, data=data)
+            self.assertEqual(200, review.status_code)
+            data["review"] = review.text.split('name="review" value="')[1].split('"')[0]
+            data["confirm"] = "Yes"
+            forged = await client.post(path, headers=actor, data={**data, "user_ids[]": "23"})
+            self.assertEqual(409, forged.status_code)
+            self.assertEqual(302, (await client.post(path, headers=actor, data=data)).status_code)
+            self.assertEqual([(22, 23)], self.db.execute("SELECT * FROM groups_users").fetchall())
+            self.assertTrue(self.db.execute("SELECT 1 FROM member_roles WHERE member_id=1 AND inherited_from IS NULL").fetchone())
+
+    async def test_group_admin_project_creation_update_and_inheritance(self):
+        _, key = self._group_write_credentials()
+        actor = {**key, "Origin": "https://redmine.example"}
+        self.db.executescript("""
+            UPDATE projects SET inherit_members=1 WHERE id=3;
+            DELETE FROM member_roles WHERE inherited_from IS NOT NULL;
+            INSERT INTO groups_users VALUES(22,23);
+        """)
+        base = "/groups/22/memberships"
+        async with self._group_admin_client(membership_write_mode="oauth") as client:
+            self.assertEqual(403, (await client.get(base + "/new", headers=key)).status_code)
+        async with self._group_admin_client(membership_mode="off") as client:
+            self.assertEqual(403, (await client.get("/groups/22/edit?tab=memberships", headers=key)).status_code)
+        async with self._group_admin_client() as client:
+            create = {"revision": await self._group_revision(client, key, base + "/new"),
+                      "membership[project_ids][]": "2", "membership[role_ids][]": ["8", "9"]}
+            response = await client.post(base, data=create, headers=actor)
+            self.assertEqual(302, response.status_code)
+            self.assertIn("(inherited)", (await client.get(response.headers["location"], headers=key)).text)
+            self.assertEqual(404, (await client.get(base + "/1/edit", headers=key)).status_code)
+            ids = dict(self.db.execute("SELECT project_id,id FROM members WHERE user_id=22"))
+            parent, child = [base + "/" + str(ids[pid]) for pid in (2, 3)]
+            delete = {"_method": "delete", "confirm": "1", "revision": await self._group_revision(client, key, child + "/edit")}
+            self.assertEqual(422, (await client.post(child, data=delete, headers=actor)).status_code)
+            update = {"revision": await self._group_revision(client, key, parent + "/edit"), "membership[role_ids][]": "9"}
+            self.assertEqual(302, (await client.put(parent, data=update, headers=actor)).status_code)
+            self.assertEqual(409, (await client.post(parent, data=delete, headers=actor)).status_code)
+            delete["revision"] = await self._group_revision(client, key, parent + "/edit")
+            self.assertEqual(302, (await client.post(parent, data=delete, headers=actor)).status_code)
+            self.assertEqual([(1,)], self.db.execute("SELECT project_id FROM members WHERE user_id=22").fetchall())
+            self.assertFalse(self.db.execute("SELECT 1 FROM member_roles WHERE inherited_from IS NOT NULL").fetchall())
+
+    async def test_group_admin_add_roles_to_existing_and_inherited_memberships(self):
+        _, key = self._group_write_credentials()
+        actor = {**key, "Origin": "https://redmine.example"}
+        self.db.executescript("UPDATE projects SET inherit_members=1 WHERE id=3;")
+        async with self._group_admin_client() as client:
+            for gid in (22, 14):
+                base = f"/groups/{gid}/memberships"
+                for roles in (["8"], ["8", "9"]):
+                    data = {"revision": await self._group_revision(client, key, base + "/new"),
+                            "membership[project_ids][]": ["2", "3"], "membership[role_ids][]": roles}
+                    self.assertEqual(302, (await client.post(base, data=data, headers=actor)).status_code)
+                    rows = self.db.execute("""
+                        SELECT m.project_id,r.role_id,r.inherited_from IS NOT NULL FROM members m
+                        JOIN member_roles r ON m.id=r.member_id WHERE m.user_id=? AND m.project_id IN (2,3)
+                        ORDER BY 1,2
+                    """, (gid,)).fetchall()
+                    self.assertEqual([(pid, int(role), pid == 3) for pid in (2, 3) for role in roles], rows)
+
     async def test_group_write_modes_and_admin_scope(self):
         oauth, key = self._group_write_credentials()
         data = {"group": {"name": "New group"}}

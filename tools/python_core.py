@@ -28,6 +28,7 @@ from python_core_documents import DOCUMENT_PATH, read_documents
 from python_core_downloads import (
     DOWNLOAD_PATH, PREVIEW_PATH, Download, encoded_download_path, prepare_download, prepare_preview,
 )
+from python_core_group_admin import GROUP_ADMIN, group_admin, group_methods, profile_request
 from python_core_groups import GROUP_PATH, read_groups
 from python_core_group_writes import GROUP_USERS_PATH, change_group
 from python_core_project_writes import PROJECT_ACTION_PATH, change_project
@@ -257,7 +258,8 @@ class PythonCore:
         group = GROUP_PATH.fullmatch(path)
         group_users = GROUP_USERS_PATH.fullmatch(path) if self.group_write_mode != "off" else None
         user = USER_PATH.fullmatch(path)
-        admin_page = USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None
+        group_page = GROUP_ADMIN.fullmatch(path) if self.group_mode != "off" else None
+        admin_page = group_page or (USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None)
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
         watcher = WATCHER_PATH.fullmatch(path) if self.watcher_mode != "off" else None
@@ -367,7 +369,9 @@ class PythonCore:
             write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
-        if admin_page:
+        if group_page:
+            allowed = group_methods(group_page, self.group_write_mode != "off")
+        elif admin_page:
             allowed = admin_methods(admin_page, self.user_write_mode != "off")
         elif wizard:
             allowed = import_methods(wizard)
@@ -481,7 +485,8 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
-            if (watcher or resource_write or download or wiki_view or issue_view or editing) and not credentials:
+            if (watcher or resource_write or download or wiki_view or issue_view or editing) and not credentials and not (
+                    group_page and profile_request(group_page, method)):
                 return await respond(401)
             allow_other = False
             if credentials:
@@ -489,7 +494,9 @@ class PythonCore:
                     return await respond(403)
                 header = credentials[0][0]
                 mode = "off"
-                if admin_page:
+                if group_page:
+                    mode = self.group_mode
+                elif admin_page:
                     mode = self.user_index_mode
                     bulk_enabled = _accepts(self.user_bulk_mode, header)
                     can_change_status = bulk_enabled and _accepts(self.user_write_mode, header)
@@ -584,10 +591,17 @@ class PythonCore:
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
                     if query_form or bulk or delete_form or menu or time_page or wizard or admin_page:
-                        if admin_page:
+                        if group_page:
+                            header = credential[0] if credential else b""
+                            handler = partial(group_admin, self.database, group_page, language=language,
+                                              writable=_accepts(self.group_write_mode, header),
+                                              projects=_accepts(self.membership_mode, header),
+                                              grants=_accepts(self.membership_write_mode, header))
+                        elif admin_page:
                             handler = partial(user_admin, self.database, admin_page, language=language,
                                               status=can_change_status, remove=can_remove_users,
                                               writable=_accepts(self.user_write_mode, header),
+                                              directory=_accepts(self.group_mode, header),
                                               groups=_accepts(self.group_write_mode, header),
                                               imports=_accepts(self.user_import_mode, header),
                                               files=self.files if _accepts(self.attachment_write_mode, header) else None)

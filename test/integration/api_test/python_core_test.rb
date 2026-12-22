@@ -1762,6 +1762,55 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native group administration matches Rails directory, updates, user links and role grants' do
+    log_user('admin', 'admin')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    group = Group.generate!(:name => 'Testing team')
+    project = Project.generate!
+    base = "/groups/#{group.id}"
+    sql = [
+      "SELECT lastname,twofa_required FROM users WHERE id=#{group.id}",
+      "SELECT user_id FROM groups_users WHERE group_id=#{group.id} ORDER BY user_id",
+      "SELECT m.user_id,r.role_id,r.inherited_from IS NULL FROM members m JOIN member_roles r ON r.member_id=m.id " \
+      "WHERE m.project_id=#{project.id} ORDER BY 1,2,3"
+    ]
+    paths = ['/groups', '/groups?name=team', "#{base}/edit", base, "#{base}/users/new",
+             "#{base}/users", "#{base}/memberships/new", "#{base}/memberships",
+             "#{base}/memberships/new", "#{base}/memberships", "#{base}/edit?tab=memberships"]
+    writes = [
+      ['GET', nil], ['GET', nil], ['GET', nil], ['PUT', {'group[name]' => 'QA team'}],
+      ['GET', nil], ['POST', {'user_ids[]' => %w[2 3]}], ['GET', nil],
+      ['POST', {'membership[project_ids][]' => [project.id], 'membership[role_ids][]' => ['2']}], ['GET', nil],
+      ['POST', {'membership[project_ids][]' => [project.id], 'membership[role_ids][]' => ['3']}], ['GET', nil]
+    ]
+    results = native_responses(paths, :auth_headers => headers, :writes => writes, :stored_state => sql)
+    assert_equal [200, 200, 200, 302, 200, 302, 200, 302, 200, 302, 200], results.pluck('status')
+    Group.transaction do
+      paths.zip(writes, results).each do |path, (method, params), result|
+        process method.downcase.to_sym, path, :params => params && Rack::Utils.parse_nested_query(URI.encode_www_form(params))
+        assert_equal response.status, result['status'], path
+        if path.start_with?('/groups?') || path == '/groups'
+          expected = response.parsed_body.css('tr[id^="group-"]').pluck('id')
+          actual = Nokogiri::HTML(result.fetch('group_html')).css('[id^="group-"]').pluck('id')
+          assert_not_empty expected
+          assert_equal expected, actual
+        end
+        next unless params
+
+        sql.zip(result['stored_state']).each do |statement, rows|
+          assert_equal Group.connection.select_rows(statement), rows, statement
+        end
+      end
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    project&.destroy!
+    group&.destroy!
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'group writes match Rails for custom values, user replacement, builtins and deletion' do
     https!
     admin = User.generate!(:admin => true, :language => 'en')
@@ -7306,6 +7355,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           body = urlencode(dict(params, revision=revision, next="1")).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
+                      elif path == "/groups" or path.startswith("/groups/") and not path.endswith((".json", ".xml")):
+                          body = urlencode(dict(params, revision=output[-1]["group_revision"]), doseq=True).encode()
+                          media = b"application/x-www-form-urlencoded"
+                          request_headers.append((b"origin", b"https://www.example.com"))
                       elif path == "/users" or path.startswith("/users/") and path[7:].isdigit():
                           body = urlencode(dict(params, revision=output[-1]["user_revision"]), doseq=True).encode()
                           media = b"application/x-www-form-urlencoded"
@@ -7337,6 +7390,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               assert not parts[-1].get("more_body")
               response = b"".join(part["body"] for part in parts)
               result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
+              if path.startswith("/groups") and not path.endswith((".json", ".xml")) and result["status"] == 200:
+                  result["group_html"] = response.decode()
+                  if 'name="revision" value="' in result["group_html"]:
+                      result["group_revision"] = result["group_html"].split('name="revision" value="')[1].split('"')[0]
               if (path in ("/users/bulk_destroy", "/users/new") or path.startswith("/users/") and path.endswith("/edit")) and result["status"] == 200:
                   result["user_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
               if binary:
