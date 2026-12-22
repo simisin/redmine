@@ -56,6 +56,7 @@ from python_core_time_entries import TIME_PATH, read_time_entries
 from python_core_imports import IMPORT_PATH, import_methods, import_page
 from python_core_time_menu import TIME_FORM, time_form, time_methods
 from python_core_time_writes import TIME_ISSUE_PATH, change_time_entry
+from python_core_user_admin import USER_ADMIN, user_admin
 from python_core_user_deletion import delete_user
 from python_core_user_import import load_cipher
 from python_core_user_writes import change_user
@@ -107,7 +108,7 @@ class PythonCore:
                  news_mode: str = "off", document_mode: str = "off",
                  file_mode: str = "off", attachment_mode: str = "off", search_mode: str = "off",
                  catalog_mode: str = "off", user_index_mode: str = "off", custom_field_mode: str = "off",
-                 user_write_mode: str = "off", user_delete_mode: str = "off",
+                 user_write_mode: str = "off", user_delete_mode: str = "off", user_bulk_mode: str = "off",
                  user_import_mode: str = "off", user_import_key: Path | None = None,
                  profile_mode: str = "off", watcher_mode: str = "off", category_write_mode: str = "off",
                  version_write_mode: str = "off", relation_write_mode: str = "off",
@@ -130,8 +131,8 @@ class PythonCore:
                  time_entry_mode, query_mode, query_write_mode,
                  membership_mode, role_mode, group_mode, relation_mode, category_mode, version_mode,
                  wiki_mode, wiki_write_mode, wiki_action_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
-                 catalog_mode, user_index_mode, user_write_mode, user_delete_mode, user_import_mode, custom_field_mode,
-                 profile_mode, watcher_mode,
+                 catalog_mode, user_index_mode, user_write_mode, user_delete_mode, user_bulk_mode, user_import_mode,
+                 custom_field_mode, profile_mode, watcher_mode,
                  category_write_mode, version_write_mode, relation_write_mode, time_entry_write_mode, membership_write_mode,
                  group_write_mode, project_write_mode, news_write_mode, document_write_mode, attachment_write_mode, download_mode,
                  file_write_mode, document_attachment_mode, news_comment_mode)
@@ -178,6 +179,7 @@ class PythonCore:
         self.user_index_mode = user_index_mode
         self.user_write_mode = user_write_mode
         self.user_delete_mode = user_delete_mode
+        self.user_bulk_mode = user_bulk_mode
         self.user_import_mode = user_import_mode
         self.user_import_cipher = load_cipher(user_import_key) if user_import_mode != "off" else None
         self.custom_field_mode = custom_field_mode
@@ -255,6 +257,7 @@ class PythonCore:
         group = GROUP_PATH.fullmatch(path)
         group_users = GROUP_USERS_PATH.fullmatch(path) if self.group_write_mode != "off" else None
         user = USER_PATH.fullmatch(path)
+        admin_page = USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
         watcher = WATCHER_PATH.fullmatch(path) if self.watcher_mode != "off" else None
@@ -311,7 +314,7 @@ class PythonCore:
         dynamic = (project or action or resource or queries or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or fields or watcher or binary or download
                    or document_upload or comment or wiki_action or editor or issue_form or query_form
-                   or bulk or delete_form or menu or time_page or wizard)
+                   or bulk or delete_form or menu or time_page or wizard or admin_page)
         expected = encoded_download_path(download) if download and download.re is DOWNLOAD_PATH else path.encode()
         raw = scope.get("raw_path", expected)
         wiki_view = linked and reader in (read_wiki_history, read_wiki_view)
@@ -364,7 +367,9 @@ class PythonCore:
             write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
-        if wizard:
+        if admin_page and admin_page["action"]:
+            allowed = ("POST", "DELETE") if admin_page["action"] == "destroy" else ("POST",)
+        elif wizard:
             allowed = import_methods(wizard)
         elif time_page:
             allowed = time_methods(time_page)
@@ -427,14 +432,15 @@ class PythonCore:
             return await respond(405, extra=((b"allow", ", ".join(allowed).encode()),))
         length = 0
         lengths = [v for k, v in headers if k == b"content-length"]
-        optional_body = action or wiki_action or (method == "DELETE" and not (query_form or delete_form or time_page))
-        editing = editor or issue_form or query_form or bulk or delete_form or menu or time_page or wizard
+        optional_body = action or wiki_action or (method == "DELETE" and not (query_form or delete_form or time_page or admin_page))
+        editing = editor or issue_form or query_form or bulk or delete_form or menu or time_page or wizard or admin_page
         if (not optional_body and method in ("POST", "PUT", "PATCH", "DELETE")) or resource_write and lengths:
             digits = 9 if binary else 6 if editing else 4
             if len(lengths) != 1 or not 1 <= len(lengths[0]) <= digits or not lengths[0].isdigit():
                 return await respond(400)
             length = int(lengths[0])
-            if not binary and (length > (EDIT_LIMIT if editing else WRITE_LIMIT) or not length and not optional_body):
+            if not binary and (length > (EDIT_LIMIT if editing else WRITE_LIMIT)
+                               or not length and not (optional_body or admin_page)):
                 return await respond(400)
         if (scope.get("query_string") and (not dynamic or fields or watcher or download)) or any(
             key == b"transfer-encoding" or key == b"content-length" and value != str(length).encode()
@@ -483,7 +489,12 @@ class PythonCore:
                     return await respond(403)
                 header = credentials[0][0]
                 mode = "off"
-                if wizard:
+                if admin_page:
+                    mode = self.user_index_mode
+                    bulk_enabled = _accepts(self.user_bulk_mode, header)
+                    can_change_status = bulk_enabled and _accepts(self.user_write_mode, header)
+                    can_remove_users = bulk_enabled and _accepts(self.user_delete_mode, header)
+                elif wizard:
                     allow_issues = _accepts(self.issue_mode, header) and _accepts(self.issue_write_mode, header)
                     allow_time_import = _accepts(self.time_entry_mode, header) and _accepts(self.time_entry_write_mode, header)
                     allow_users = _accepts(self.user_index_mode, header) and _accepts(self.user_import_mode, header)
@@ -572,8 +583,13 @@ class PythonCore:
                     nometa = any(k == b"x-redmine-nometa" for k, _ in headers)
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
-                    if query_form or bulk or delete_form or menu or time_page or wizard:
-                        if wizard:
+                    if query_form or bulk or delete_form or menu or time_page or wizard or admin_page:
+                        if admin_page:
+                            handler = partial(user_admin, self.database, admin_page, language=language,
+                                              status=can_change_status, remove=can_remove_users,
+                                              imports=_accepts(self.user_import_mode, header),
+                                              files=self.files if _accepts(self.attachment_write_mode, header) else None)
+                        elif wizard:
                             handler = partial(import_page, self.database, wizard, language=language,
                                               issues=allow_issues, time=allow_time_import, users=allow_users,
                                               cipher=self.user_import_cipher,
@@ -881,6 +897,7 @@ def create_app() -> PythonCore:
         search_mode=os.environ.get("REDMINE_PYTHON_CORE_SEARCH_MODE", "off"),
         catalog_mode=os.environ.get("REDMINE_PYTHON_CORE_CATALOG_MODE", "off"),
         user_delete_mode=os.environ.get("REDMINE_PYTHON_CORE_USER_DELETE_MODE", "off"),
+        user_bulk_mode=os.environ.get("REDMINE_PYTHON_CORE_USER_BULK_MODE", "off"),
         user_write_mode=os.environ.get("REDMINE_PYTHON_CORE_USER_WRITE_MODE", "off"),
         user_import_mode=os.environ.get("REDMINE_PYTHON_CORE_USER_IMPORT_MODE", "off"),
         user_import_key=Path(key) if key else None,

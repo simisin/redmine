@@ -1,0 +1,244 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Administrator user selection, status changes and reviewed removal."""
+
+import re
+import secrets
+from dataclasses import replace
+from datetime import UTC, datetime
+from hashlib import sha256
+from html import escape
+from urllib.parse import parse_qsl, urlencode
+
+from python_catalog import WriteOperation
+from python_core_auth import authenticated_snapshot
+from python_core_issue_bulk_form import page
+from python_core_issue_list import _select
+from python_core_locale import anonymous_locale, caller_language, label, language_settings
+from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, pagination, query_parameters
+from python_core_storage import FileChanges
+from python_core_time_html import TIME_STYLE, _hidden
+from python_core_user_deletion import change_status, remove_account
+from python_core_user_query import INDEX_PARAMETERS, user_query
+from python_core_wiki_render import _start
+from python_core_writes import WriteResponse, check_form_request, identifier, unique_fields
+
+USER_ADMIN = re.compile(r"/users(?:/bulk_(?P<action>lock|unlock|destroy))?")
+STATES = {"1": "Active", "2": "Registered", "3": "Locked", "*": "All statuses"}
+SORTS = {"login": "Login", "lastname,firstname": "Last name", "created_on:desc": "Newest",
+         "last_login_on:desc": "Last sign-in", "status,login": "Status"}
+COLUMNS = """
+    SELECT u.id,u.login,u.firstname,u.lastname,u.status,u.admin,u.created_on,u.updated_on,u.last_login_on,
+           (SELECT address FROM email_addresses WHERE user_id=u.id AND is_default=1) AS address
+"""
+STYLE = TIME_STYLE + """
+header,.toolbar,.pages{display:flex;align-items:center;justify-content:space-between;gap:.8rem;flex-wrap:wrap}
+header p{margin:0;font-size:.85rem;color:#3e5b70;font-weight:600}
+.filters{padding:1rem;background:#f1f6fb;border-radius:.6rem;align-items:end}
+.filters label:first-child{flex:1 1 14rem}.filters input{max-width:none}
+table{width:100%;border-collapse:collapse}td,th{overflow-wrap:anywhere}
+td label{display:flex;align-items:center;gap:.6rem;cursor:pointer;white-space:normal}
+input[type=checkbox]{accent-color:#15685e;width:1.15rem;height:1.15rem;flex:none;margin:0}
+tbody tr:has(:checked){background:#e6f6f4}
+.state{background:#e9eff5;color:#3b5268;font-size:.85rem;padding:.2rem .6rem;border-radius:1rem;font-weight:600}
+.s1{background:#d9f3e8;color:#155842}.s2{background:#fff0ce;color:#764800}
+.toolbar{padding:.7rem 0}.toolbar [hidden]{display:none}.toolbar label{display:flex;gap:.5rem;align-items:center}
+button.danger{background:#97291f;border-color:#97291f}button:disabled{cursor:default}
+.pages{margin:1rem 0}.warning{border-left:.3rem solid #ae4429;padding:.6rem 1rem;background:#fff4ea}
+#review{max-height:none}#review li{padding:.35rem 0}#confirm{max-width:18rem;display:block;margin-top:.4rem}
+@media(max-width:42rem){td:last-child{min-width:0}td:first-child{white-space:normal}
+.filters label{flex:1 1 100%}.toolbar{align-items:start}.actions button{flex:1 0 auto}}
+"""
+SCRIPT = """
+const form = document.getElementById('selection');
+const boxes = [...form.querySelectorAll('input[name="ids[]"]')];
+const all = document.getElementById('all');
+const refresh = () => {
+  const count = boxes.filter(box => box.checked).length;
+  all.checked = count === boxes.length;
+  all.indeterminate = count > 0 && count < boxes.length;
+  document.getElementById('count').textContent = count + ' selected';
+  form.querySelectorAll('button').forEach(button => button.disabled = !count);
+};
+all.parentElement.hidden = false;
+all.addEventListener('change', () => boxes.forEach(box => box.checked = all.checked));
+form.addEventListener('change', refresh);
+window.addEventListener('pageshow', refresh);
+refresh();
+"""
+
+
+def _account(row):
+    return escape(" ".join(filter(None, (row["firstname"], row["lastname"]))))
+
+
+def _row(row, uid, selectable):
+    login = escape(row["login"])
+    if row["id"] == uid:
+        login += " <small>(you)</small>"
+    elif selectable:
+        login = (f'<label><input type="checkbox" name="ids[]" value="{row["id"]}" '
+                 f'aria-label="Select {login}">{login}</label>')
+    state = str(row["status"])
+    if state not in ("1", "2", "3"):
+        raise ValueError("Invalid account status")
+    return (f'<tr id="user-{row["id"]}"><td>{login}</td><td data-label="Name">{_account(row)}</td>'
+            f'<td data-label="Email">{escape(row["address"] or "")}</td>'
+            f'<td data-label="Access">{"Administrator" if row["admin"] else "User"}</td>'
+            f'<td data-label="Status"><span class="state s{state}">{STATES[state]}</span></td>'
+            f'<td data-label="Last sign-in">{escape((row["last_login_on"] or "—")[:10])}</td></tr>')
+
+
+def _filters(params):
+    parts = ['<form class="filters" action="/users" method="get">',
+             f'<label>Name, login or email<input type="search" name="name" value="{escape(params.get("name", ""))}"></label>']
+    if "query_id" not in params:
+        state = params.get("status", "1")
+        parts.append(_select("status", "Status", {**STATES, **({state: state} if state not in STATES else {})}, state))
+    sort = params.get("sort", "" if "query_id" in params else "login")
+    options = dict(SORTS)
+    options.setdefault(sort, sort or "Saved order")
+    parts.append(_select("sort", "Order by", options, sort))
+    parts.extend(_hidden(key, value) for key, value in params.items()
+                 if key not in ("name", "sort", "status", "offset", "page"))
+    parts.append('<button type="submit">Apply</button><a href="/users">Reset</a></form>')
+    return "".join(parts)
+
+
+def _listing(db, caller, params, language, status, remove, imports):
+    if not params.get("sort"):
+        params.pop("sort", None)
+    where, args, order = user_query(db, caller, params, language)
+    offset, limit = pagination(params)
+    total = db.execute("SELECT count(*)" + where, args).fetchone()[0]
+    rows = db.execute(COLUMNS + where + f" ORDER BY {order},u.id LIMIT ? OFFSET ?", (*args, limit, offset)).fetchall()
+    parts = [_start("Users", STYLE), '<header><div><p>Administration</p><h1>Users</h1></div>']
+    if imports:
+        parts.append('<a href="/users/imports/new">Import CSV</a>')
+    parts.extend(["</header>", _filters(params)])
+    selectable = (status or remove) and any(row["id"] != caller.uid for row in rows)
+    if selectable:
+        parts.append('<form action="/users" method="post" id="selection"><div class="toolbar">'
+                     '<label hidden><input type="checkbox" id="all">Select this page</label>'
+                     '<output id="count" aria-live="polite"></output><div class="actions">')
+        if status:
+            parts.append('<button type="submit" formaction="/users/bulk_lock">Lock</button>'
+                         '<button formaction="/users/bulk_unlock">Unlock or activate</button>')
+        if remove:
+            parts.append('<button class="danger" formaction="/users/bulk_destroy" name="_method" value="delete">'
+                         'Review deletion</button>')
+        parts.append('</div></div>')
+    if rows:
+        parts.append('<table aria-label="Users"><thead><tr><th>Login</th><th>Name</th><th>Email</th>'
+                     '<th>Access</th><th>Status</th><th>Last sign-in</th></tr></thead><tbody>')
+        parts.extend(_row(row, caller.uid, selectable) for row in rows)
+        parts.append("</tbody></table>")
+    else:
+        parts.append('<p role="status">No users on this page.</p>')
+    if selectable:
+        parts.append("</form>")
+    parts.append('<nav class="pages" aria-label="User pages">')
+    parts.append(f'<span>{offset + 1}–{offset + len(rows)} of {total}</span>' if rows else f'<span>{total} total</span>')
+    filters = {k: v for k, v in params.items() if k not in ("page", "offset")}
+    for title, start in (("Previous", max(0, offset - limit)), ("Next", offset + limit)):
+        if start != offset and (start < offset or start < total):
+            url = "/users?" + urlencode(dict(filters, offset=start))
+            parts.append(f'<a href="{escape(url)}">{title}</a>')
+    parts.append("</nav>")
+    if not selectable:
+        return page(parts)
+    nonce = secrets.token_urlsafe(24)
+    parts.append(f'<script nonce="{nonce}">{SCRIPT}</script>')
+    result = page(parts)
+    return replace(result, policy=result.policy + f"; script-src 'nonce-{nonce}'".encode())
+
+
+def _selection(query, body, action, method):
+    if len(query) > 8192:
+        raise InvalidProjectQuery
+    try:
+        sources = [parse_qsl(raw.decode("ascii"), keep_blank_values=True, strict_parsing=True,
+                             max_num_fields=104, errors="strict") for raw in (query, body)]
+    except ValueError as exc:
+        raise InvalidProjectQuery from exc
+    if all(any(key == "ids[]" for key, _ in pairs) for pairs in sources):
+        raise InvalidProjectQuery
+    fields = [*sources[0], *sources[1]]
+    ids = [identifier(value) for key, value in fields if key == "ids[]"]
+    params = unique_fields([(key, value) for key, value in fields if key != "ids[]"])
+    if len(ids) > 100 or any(key != "ids[]" for key, _ in sources[0]):
+        raise InvalidProjectQuery
+    if action == "destroy":
+        if method == "POST" and params.pop("_method", None) != "delete":
+            raise InvalidProjectQuery
+        if params.keys() - {"confirm", "revision"}:
+            raise InvalidProjectQuery
+    elif params:
+        raise InvalidProjectQuery
+    return sorted(set(ids)), params
+
+
+def _review(rows, revision, yes, status, error):
+    hidden = "".join(_hidden("ids[]", row["id"]) for row in rows)
+    parts = [_start("Review user deletion", STYLE), '<a href="/users">Users</a><h1>Review user deletion</h1>',
+             '<p class="warning">Deletion is permanent. Shared activity will be attributed to the anonymous user. '
+             'Private queries and access will be removed.</p><ul id="review">']
+    for row in rows:
+        role = " · Administrator" if row["admin"] else ""
+        parts.append(f'<li><strong>{escape(row["login"])}</strong> · {_account(row)}{role} · '
+                     f'{escape(row["address"] or "")}</li>')
+    parts.append('</ul>')
+    if error:
+        parts.append('<p role="alert">The confirmation did not match. No users were deleted.</p>')
+    parts.extend(['<form action="/users/bulk_destroy" method="post">', hidden, _hidden("_method", "delete"),
+                  _hidden("revision", revision), f'<label>Type <strong>{escape(yes)}</strong> to confirm'
+                  '<input id="confirm" name="confirm" required autocomplete="off"></label>',
+                  '<div class="actions"><button class="danger" type="submit">Delete permanently</button>'
+                  '<a href="/users">Cancel</a></div></form>'])
+    if status:
+        parts.extend(['<form action="/users/bulk_lock" method="post">', hidden,
+                      '<button>Lock instead</button></form>'])
+    return page(parts)
+
+
+def user_admin(path, route, method, credential, query, headers, body, *, host, language, status, remove, imports, files):
+    action = route["action"]
+    operation = None
+    if action:
+        if not (remove if action == "destroy" else status):
+            raise ProjectUnavailable
+        check_form_request(headers, host)
+        ids, params = _selection(query, body, action, method)
+        operation = WriteOperation.DELETE_USER if action == "destroy" else WriteOperation.LOCK_USER
+    with (FileChanges(path, files) as storage,
+          authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
+        if not caller.admin:
+            raise ProjectUnavailable
+        if not action:
+            params = query_parameters(query, INDEX_PARAMETERS - {"include", "nometa"}, max_fields=len(INDEX_PARAMETERS))
+            return _listing(db, caller, params, language, status, remove, imports)
+        if not ids:
+            return page([_start("Users", STYLE), '<p role="alert">Select at least one user.</p>'
+                         '<a href="/users">Back to users</a>'], 422)
+        marks = ",".join("?" for _ in ids)
+        rows = db.execute(COLUMNS + f"""
+            FROM users u WHERE u.type='User' AND u.status<>0 AND u.id<>? AND u.id IN ({marks}) ORDER BY u.id
+        """, (caller.uid, *ids)).fetchall()
+        if not rows:
+            raise ProjectNotFound
+        if action == "destroy":
+            locale = anonymous_locale(caller_language(db, caller.uid, language_settings(db)), language)
+            yes = label(locale, "general_text_Yes")
+            # The revision checks freshness. Authentication and privileges are checked on every submission.
+            revision = sha256(repr((caller.uid, [tuple(row) for row in rows])).encode()).hexdigest()
+            if "revision" in params and params["revision"] != revision:
+                return page([_start("Review changed", STYLE), '<p role="alert">Accounts changed. Nothing was deleted.</p>'
+                             '<a href="/users">Review users again</a>'], 409)
+            if "revision" not in params or params.get("confirm") != yes:
+                return _review(rows, revision, yes, status, "confirm" in params)
+        now = datetime.now(UTC)
+        for row in rows:
+            if action == "destroy":
+                remove_account(db, caller.user["login"], row, storage, now)
+            else:
+                change_status(db, caller.user["login"], row, 3 if action == "lock" else 1, now)
+        return WriteResponse(302, location=b"/users")

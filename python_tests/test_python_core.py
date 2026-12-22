@@ -9686,6 +9686,137 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         user_mail.initialize(self.path)
         return credentials
 
+    def _user_bulk_client(self, **options):
+        modes = dict.fromkeys(("user_index_mode", "user_bulk_mode", "user_write_mode", "user_delete_mode"), "oauth+api-key")
+        return self._account_client(**(modes | options))
+
+    async def test_user_bulk_listing_and_modes(self):
+        oauth, key = self._user_delete_credentials()
+        self.db.executescript("UPDATE users SET firstname='<Alice & Bob>' WHERE id=21;")
+        async with self._account_client() as client:
+            self.assertEqual(404, (await client.get("/users", headers=key)).status_code)
+        async with self._account_client(user_index_mode="oauth+api-key") as client:
+            page = await client.get("/users", headers=key)
+            self.assertEqual(200, page.status_code)
+            self.assertNotIn('name="ids[]"', page.text)
+            self.assertNotIn("Import CSV", page.text)
+        async with self._user_bulk_client(scheme="http") as client:
+            self.assertEqual(403, (await client.get("/users", headers=key)).status_code)
+        async with self._user_bulk_client(user_bulk_mode="oauth") as client:
+            self.assertEqual(401, (await client.get("/users")).status_code)
+            self.assertEqual(405, (await client.get("/users/bulk_lock", headers=key)).status_code)
+            self.assertNotIn('name="ids[]"', (await client.get("/users", headers=key)).text)
+            denied = await client.post("/users/bulk_lock", headers={**key, "Origin": "https://redmine.example"},
+                                       data={"ids[]": "21"})
+            self.assertEqual(403, denied.status_code)
+            self.assertEqual(b"", (await client.head("/users", headers=oauth)).content)
+            page = await client.get("/users?status=*&sort=mail", headers=oauth)
+            self.assertEqual(200, page.status_code)
+            self.assertIn("no-store", page.headers["cache-control"])
+            self.assertIn("script-src 'nonce-", page.headers["content-security-policy"])
+            self.assertIn("&lt;Alice &amp; Bob&gt;", page.text)
+            self.assertIn('name="ids[]" value="21"', page.text)
+            self.assertNotIn('name="ids[]" value="23"', page.text)
+            by_mail = await client.get("/users?name=Test%40example.test", headers=oauth)
+            self.assertIn('id="user-21"', by_mail.text)
+            self.assertNotIn('id="user-23"', by_mail.text)
+            self.assertIn('offset=1', (await client.get("/users?limit=1", headers=oauth)).text)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+            self.assertEqual(403, (await client.get("/users", headers=oauth)).status_code)
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=23;")
+            self.assertEqual(403, (await client.get("/users", headers=key)).status_code)
+
+    async def test_user_bulk_selection_and_status(self):
+        oauth, key = self._user_delete_credentials()
+        headers = {**oauth, "Origin": "https://redmine.example"}
+        lock = "/users/bulk_lock"
+        data = {"ids[]": ["6", "21", "22", "23", "999", "21"]}
+        self.db.executescript("""
+            UPDATE users SET admin=1 WHERE id=21;
+            INSERT INTO users(id,type,status,admin,login) VALUES(24,'User',0,0,'anonymous');
+        """)
+        async with self._user_bulk_client(user_delete_mode="off") as client:
+            self.assertNotIn("Review deletion", (await client.get("/users", headers=oauth)).text)
+            self.assertEqual(403, (await client.post("/users/bulk_destroy", headers=headers, data=data)).status_code)
+            self.assertEqual(403, (await client.post(lock, headers=oauth, data=data)).status_code)
+            self.assertEqual(400, (await client.post(lock + "?ids[]=21", headers=headers, data=data)).status_code)
+            for ids in (["0"], ["21", "bad"], ["21"] * 101):
+                self.assertEqual(400, (await client.post(lock, headers=headers, data={"ids[]": ids})).status_code)
+            empty = await client.post(lock, headers={**headers, "Content-Type": "application/x-www-form-urlencoded"},
+                                      content=b"")
+            self.assertEqual(422, empty.status_code)
+            self.assertIn("Select at least one user", empty.text)
+            invalid = await client.post(lock, headers=headers, data={"ids[]": ["6", "22", "23", "24", "999"]})
+            self.assertEqual(404, invalid.status_code)
+            for _ in range(2):
+                locked = await client.post(lock, headers=headers, data=data)
+                self.assertEqual(302, locked.status_code)
+                self.assertEqual("/users", locked.headers["location"])
+            self.assertEqual([(3,), (1,)], self.db.execute("SELECT status FROM users WHERE id IN (21,23) ORDER BY id").fetchall())
+            self.assertEqual([("api",)], self.db.execute("SELECT action FROM tokens WHERE user_id=21").fetchall())
+            self.assertEqual("owner@example.test", user_mail.queue.claim(self.path)[1]["To"])
+            self.assertIsNone(user_mail.queue.claim(self.path))
+            unlocked = await client.post("/users/bulk_unlock", headers={**key, "Origin": headers["Origin"]}, data=data)
+            self.assertEqual(302, unlocked.status_code)
+            self.assertEqual((1,), self.db.execute("SELECT status FROM users WHERE id=21").fetchone())
+            recipients = [user_mail.queue.claim(self.path)[1]["To"] for _ in range(2)]
+            self.assertCountEqual(["Test@example.test", "owner@example.test"], recipients)
+            self.assertIsNone(user_mail.queue.claim(self.path))
+
+    async def test_user_bulk_localized_review_and_fresh_authorization(self):
+        _, key = self._user_delete_credentials()
+        headers = {**key, "Origin": "https://redmine.example"}
+        path = "/users/bulk_destroy"
+        data = {"ids[]": ["21", "23"], "_method": "delete"}
+        self.db.executescript("UPDATE users SET language='ja' WHERE id=23;")
+        async with self._user_bulk_client(user_write_mode="off") as client:
+            empty = await client.post(path, headers=headers, data={"_method": "delete"})
+            self.assertEqual(422, empty.status_code)
+            self.assertEqual(403, (await client.post("/users/bulk_lock", headers=headers, data={"ids[]": "21"})).status_code)
+            review = await client.post(path, headers=headers, data={**data, "confirm": "はい"})
+            self.assertEqual(200, review.status_code)
+            self.assertNotIn("Lock instead", review.text)
+            self.assertIn("<strong>はい</strong>", review.text)
+            self.assertNotIn('name="ids[]" value="23"', review.text)
+            data["revision"] = review.text.split('name="revision" value="')[1].split('"')[0]
+            wrong = await client.post(path, headers=headers, data={**data, "confirm": "Yes"})
+            self.assertEqual(200, wrong.status_code)
+            self.assertIn("did not match", wrong.text)
+            data["confirm"] = "はい"
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=23;")
+            self.assertEqual(403, (await client.post(path, headers=headers, data=data)).status_code)
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=23; UPDATE users SET login='changed' WHERE id=21;")
+            self.assertEqual(409, (await client.post(path, headers=headers, data=data)).status_code)
+            self.assertIsNotNone(self.db.execute("SELECT 1 FROM users WHERE id=21").fetchone())
+
+    async def test_user_bulk_removal_atomicity(self):
+        oauth, key = self._user_delete_credentials()
+        project_jobs.initialize(self.path)
+        self.db.executescript("""
+            INSERT INTO users(id,type,status,admin,firstname,lastname,login,language)
+                VALUES(24,'User',2,0,'Other','Name','pending','en');
+            INSERT INTO python_project_deletions(project_id,user_id,as_admin,tree_json,created_on)
+                VALUES(1,24,0,'[]',datetime('now'));
+        """)
+        headers = {**oauth, "Origin": "https://redmine.example"}
+        path = "/users/bulk_destroy"
+        data = {"ids[]": ["23", "24", "21"]}
+        async with self._user_bulk_client() as client:
+            self.assertEqual(400, (await client.post(path, headers=headers, data=data)).status_code)
+            review = await client.request("DELETE", path, headers=headers, data=data)
+            self.assertEqual(200, review.status_code)
+            self.assertIn("Lock instead", review.text)
+            data["revision"] = review.text.split('name="revision" value="')[1].split('"')[0]
+            data["confirm"] = "Yes"
+            self.assertEqual(503, (await client.request("DELETE", path, headers=headers, data=data)).status_code)
+            self.assertEqual((3,), self.db.execute("SELECT count(*) FROM users WHERE id IN (21,23,24)").fetchone())
+            self.assertIsNotNone(self.db.execute("SELECT 1 FROM tokens WHERE user_id=21").fetchone())
+            self.db.executescript("DELETE FROM python_project_deletions")
+            result = await client.post(path, headers={**key, "Origin": headers["Origin"]}, data={**data, "_method": "delete"})
+            self.assertEqual(302, result.status_code)
+            self.assertEqual([(23,)], self.db.execute("SELECT id FROM users WHERE id IN (21,23,24)").fetchall())
+            self.assertEqual(404, (await client.request("DELETE", path, headers=headers, data=data)).status_code)
+
     async def test_user_delete_modes_targets_and_ambiguous_lock(self):
         oauth, key = self._user_delete_credentials()
         path = "/users/21.json"
