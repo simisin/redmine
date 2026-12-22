@@ -47,6 +47,7 @@ from python_core_issue_menu import context_menu
 from python_core_issue_list import ISSUE_LIST_PATH, read_issue_list
 from python_core_issue_view import ISSUE_VIEW_PATH, read_issue_view
 from python_core_issues import ISSUE_PATH, RELATION_PATH, read_issues, read_queries, read_relations
+from python_core_member_admin import MEMBER_ADMIN, member_admin, member_methods
 from python_core_memberships import MEMBERSHIP_PATH, ROLE_PATH, read_memberships, read_roles
 from python_core_membership_writes import change_membership
 from python_core_news import NEWS_PATH, read_news
@@ -259,7 +260,8 @@ class PythonCore:
         group_users = GROUP_USERS_PATH.fullmatch(path) if self.group_write_mode != "off" else None
         user = USER_PATH.fullmatch(path)
         group_page = GROUP_ADMIN.fullmatch(path) if self.group_mode != "off" else None
-        admin_page = group_page or (USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None)
+        member_page = MEMBER_ADMIN.fullmatch(path) if self.membership_mode != "off" else None
+        admin_page = member_page or group_page or (USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None)
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
         watcher = WATCHER_PATH.fullmatch(path) if self.watcher_mode != "off" else None
@@ -369,7 +371,9 @@ class PythonCore:
             write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
-        if group_page:
+        if member_page:
+            allowed = member_methods(member_page)
+        elif group_page:
             allowed = group_methods(group_page, self.group_write_mode != "off")
         elif admin_page:
             allowed = admin_methods(admin_page, self.user_write_mode != "off")
@@ -494,7 +498,9 @@ class PythonCore:
                     return await respond(403)
                 header = credentials[0][0]
                 mode = "off"
-                if group_page:
+                if member_page:
+                    mode = self.membership_mode
+                elif group_page:
                     mode = self.group_mode
                 elif admin_page:
                     mode = self.user_index_mode
@@ -591,7 +597,10 @@ class PythonCore:
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
                     if query_form or bulk or delete_form or menu or time_page or wizard or admin_page:
-                        if group_page:
+                        if member_page:
+                            handler = partial(member_admin, self.database, member_page, language=language,
+                                              writable=_accepts(self.membership_write_mode, header))
+                        elif group_page:
                             header = credential[0] if credential else b""
                             handler = partial(group_admin, self.database, group_page, language=language,
                                               writable=_accepts(self.group_write_mode, header),
@@ -602,6 +611,8 @@ class PythonCore:
                                               status=can_change_status, remove=can_remove_users,
                                               writable=_accepts(self.user_write_mode, header),
                                               directory=_accepts(self.group_mode, header),
+                                              projects=_accepts(self.membership_mode, header),
+                                              grants=_accepts(self.membership_write_mode, header),
                                               groups=_accepts(self.group_write_mode, header),
                                               imports=_accepts(self.user_import_mode, header),
                                               files=self.files if _accepts(self.attachment_write_mode, header) else None)

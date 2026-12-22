@@ -1762,6 +1762,80 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native member admin matches Rails user projects and project role changes' do
+    log_user('admin', 'admin')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    project = Project.generate!
+    child = Project.generate!(:parent => project, :inherit_members => true)
+    User.add_to_project(User.find(2), project, Role.find(2))
+    member = project.members.find_by!(:user_id => 2)
+    member.update_column(:mail_notification, true)
+    sql = [
+      "SELECT m.project_id,m.user_id,m.mail_notification,r.role_id,r.inherited_from IS NULL " \
+      "FROM members m JOIN member_roles r ON r.member_id=m.id " \
+      "WHERE m.project_id IN (#{project.id},#{child.id}) ORDER BY 1,2,4,5"
+    ]
+    base = "/projects/#{project.id}/memberships"
+    user = "/users/2/memberships/#{member.id}"
+    url = "/memberships/#{member.id}"
+    paths = [
+      '/users/2/edit?tab=memberships', "#{user}/edit", user, "#{base}/new", base,
+      '/users/4/memberships/new', '/users/4/memberships', "#{url}/edit", url, "#{url}/edit", url
+    ]
+    writes = [
+      ['GET', nil], ['GET', nil], ['PUT', {'membership[role_ids][]' => ['3']}],
+      ['GET', nil], ['POST', {'membership[user_ids][]' => %w[7 8], 'membership[role_ids][]' => ['2']}],
+      ['GET', nil], ['POST', {'membership[project_ids][]' => [project.id], 'membership[role_ids][]' => ['3']}],
+      ['GET', nil], ['PUT', {'membership[role_ids][]' => %w[2 3]}],
+      ['GET', nil], ['DELETE', {'confirm' => '1'}]
+    ]
+    results = native_responses(paths, :auth_headers => headers, :writes => writes, :stored_state => sql)
+    assert_equal [200, 200, 302, 200, 302, 200, 302, 200, 302, 200, 302], results.pluck('status')
+    Member.transaction do
+      paths.zip(writes, results).each do |path, (method, params), result|
+        process method.downcase.to_sym, path, :params => params && Rack::Utils.parse_nested_query(URI.encode_www_form(params))
+        assert_equal response.status, result['status'], path
+        next unless params
+
+        assert_equal Member.connection.select_rows(sql.first), result['stored_state'].first, path
+      end
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    child&.destroy!
+    project&.destroy!
+    token&.destroy!
+    User.current = nil
+  end
+
+  test 'native member admin exports match Rails for multiple roles and locales' do
+    admin = User.find(1)
+    language = admin.language
+    token = Token.create!(:user => admin, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('admin', 'admin')
+    overlap = MemberRole.create!(:member_id => 5, :role_id => 1, :inherited_from => 6)
+    paths = ['/projects/5/memberships.csv', '/projects/ecookbook/memberships.csv?encoding=UTF-8']
+    %w(en fr ja).each do |locale|
+      admin.update_column(:language, locale)
+      results = native_responses(paths, :auth_headers => headers)
+      paths.zip(results).each do |path, result|
+        assert_equal 200, result['status'], "#{locale} #{path}"
+        get path
+        assert_response :success
+        assert_equal response.headers['Content-Disposition'].split(';').second,
+                     result['headers']['content-disposition'].split(';').second
+        assert_equal response.body.b, Base64.strict_decode64(result.fetch('member_csv')), "#{locale} #{path}"
+      end
+    end
+  ensure
+    overlap&.destroy!
+    admin&.update_column(:language, language)
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native group administration matches Rails directory, updates, user links and role grants' do
     log_user('admin', 'admin')
     token = Token.create!(:user => User.find(1), :action => 'api')
@@ -7359,6 +7433,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           body = urlencode(dict(params, revision=output[-1]["group_revision"]), doseq=True).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
+                      elif "/memberships" in path and not path.endswith((".json", ".xml")):
+                          body = urlencode(dict(params, revision=output[-1]["member_revision"]), doseq=True).encode()
+                          media = b"application/x-www-form-urlencoded"
+                          request_headers.append((b"origin", b"https://www.example.com"))
                       elif path == "/users" or path.startswith("/users/") and path[7:].isdigit():
                           body = urlencode(dict(params, revision=output[-1]["user_revision"]), doseq=True).encode()
                           media = b"application/x-www-form-urlencoded"
@@ -7395,7 +7473,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   if 'name="revision" value="' in result["group_html"]:
                       result["group_revision"] = result["group_html"].split('name="revision" value="')[1].split('"')[0]
               if (path in ("/users/bulk_destroy", "/users/new") or path.startswith("/users/") and path.endswith("/edit")) and result["status"] == 200:
-                  result["user_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
+                  if 'name="revision" value="' in response.decode():
+                      result["user_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
+              if "/memberships" in path and path.endswith(("/new", "/edit")) and result["status"] == 200:
+                  result["member_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
               if binary:
                   result["disk_digests"] = sorted(hashlib.sha256(p.read_bytes()).hexdigest()
                                                   for p in files.rglob("*")
@@ -7518,6 +7599,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   result["digest"] = hashlib.sha256(response).hexdigest()
                   if path in ("/issues/1", "/issues/1/edit") or path.endswith(("/issues", "/issues/new", "/copy", "/bulk_edit", "/bulk_update", "/context_menu")):
                       result["issue_html"] = response.decode()
+                  if path.endswith("/memberships.csv"):
+                      result["member_csv"] = base64.b64encode(response).decode()
                   if path == "/users.csv":
                       result["user_csv"] = base64.b64encode(response).decode()
                   if path.endswith(("/time_entries/report.csv", "/time_entries.csv")):

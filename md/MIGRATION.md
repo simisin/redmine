@@ -786,6 +786,14 @@ Each successful save queues a snapshot for each eligible subscriber in the desti
 
 The worker skips superseded creation and update snapshots. Deleted time entries retain visible field definitions with empty values. Before delivering deleted data, the worker checks the subscription, project, time visibility for the original worker, disclosed field IDs and absence of the deleted ID. Protect queued content even after removing the source records.
 
+### Member administration and CSV
+
+Enable `REDMINE_PYTHON_CORE_MEMBERSHIP_MODE` behind a trusted HTTPS gateway with a configured credential. Project managers can open `/projects/{key}/settings/members` or `/projects/{key}/settings?tab=members` on active projects. For CSV, use `/projects/{key}/memberships.csv` with `view_members` and an optional `encoding`. The export includes one row per role with localized labels and the project's identifier in the filename. Membership lists and exports are bounded to 2,048 members and 2,048 grants. Larger projects should stay on Rails.
+
+Enable the membership write mode below to add visible users and groups, edit manageable roles and confirm removals. Search and pagination work without JavaScript. The autocomplete URL returns standalone HTML. Inherited and restricted roles are protected. Submissions require a same-origin form and the current revision. Reload after a 409 response.
+
+For individual accounts, also enable `REDMINE_PYTHON_CORE_USER_INDEX_MODE` and open `/users/{id}/edit?tab=memberships` as an administrator. Closed projects are read-only. Selected notification flags remain on the account and survive role updates. The user write mode and membership write mode are both required to change assignments. Compare grants and CSV bytes with `bundle exec rails test test/integration/api_test/python_core_test.rb -i /native_member_admin/`.
+
 ### Project membership writes
 
 Set `REDMINE_PYTHON_CORE_MEMBERSHIP_WRITE_MODE` to `oauth` or `oauth+api-key` on a disposable, plugin-free SQLite database. The default is `off`, independent of membership reads. Follow the [watcher transport and SQLite requirements](#issue-watcher-writes). Send UTF-8 JSON, XML rooted at `membership` or URL-encoded fields. Supply Content-Length, stay within 8 KiB and omit query strings.
@@ -1065,7 +1073,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, compare administrator project memberships on individual user pages with Rails, including inherited roles and project visibility. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, compare project settings and role management with Rails, including permission changes for existing members. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

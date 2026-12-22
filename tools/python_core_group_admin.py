@@ -8,7 +8,7 @@ from html import escape
 from urllib.parse import urlencode
 
 from python_core_auth import authenticated_snapshot
-from python_core_group_projects import project_form, project_options, project_tab, save_projects
+from python_core_principal_projects import project_form, project_options, project_tab, save_projects
 from python_core_group_writes import OPERATIONS, USER_OPERATIONS, _change_users, _delete, _form_users, save_group
 from python_core_groups import BUILTINS, GROUP_TYPES, group_items
 from python_core_issue_bulk_form import page
