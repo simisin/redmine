@@ -33,12 +33,12 @@ def unique_fields(pairs) -> dict:
     return fields
 
 
-def check_form_request(headers, host):
+def check_form_request(headers, host, *, content_type=b"application/x-www-form-urlencoded"):
     origins = [v.lower() for k, v in headers if k == b"origin"]
     if origins != [b"https://" + host] or any(k == b"sec-fetch-site" and v != b"same-origin" for k, v in headers):
         raise ProjectUnavailable
     media = [v.lower() for k, v in headers if k == b"content-type"]
-    if len(media) != 1 or media[0].split(b";")[0].strip() != b"application/x-www-form-urlencoded":
+    if len(media) != 1 or media[0].split(b";")[0].strip() != content_type:
         raise InvalidProjectQuery
 
 

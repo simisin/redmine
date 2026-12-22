@@ -9545,6 +9545,236 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
     def _time_query_client(self, mode="oauth+api-key"):
         return self._account_client(time_entry_mode="oauth+api-key", query_mode="oauth+api-key", query_write_mode=mode)
 
+    async def test_time_atom_authorization_links_and_limits(self):
+        oauth, key = self._time_write_credentials()
+        self.db.executescript("""
+            UPDATE time_entries SET created_on='2025-01-05 00:00:00',comments='<script>alert(1)</script>' WHERE id=1;
+            UPDATE issues SET subject='Never include this subject',author_id=23 WHERE id=2;
+            DELETE FROM member_roles WHERE member_id=5;
+            INSERT INTO settings VALUES('feeds_limit','2'),('app_title','Outdoor & Co');
+            INSERT INTO user_preferences(user_id,hide_mail) VALUES(21,1);
+        """)
+        path = "/projects/cookbook/time_entries.atom"
+        async with self._time_menu_client() as client:
+            self.assertEqual(401, (await client.get(path)).status_code)
+            self.assertEqual(400, (await client.get(path + "?key=private", headers=key)).status_code)
+            self.assertEqual(405, (await client.post(path, headers=key)).status_code)
+            self.assertEqual(403, (await client.get("/projects/2/time_entries.atom", headers=key)).status_code)
+            url = path + "?limit=1&from=2025-01-02&to=2025-01-02"
+            response = await client.get(url, headers=oauth)
+            self.assertEqual(200, response.status_code)
+            self.assertTrue(response.headers["content-type"].startswith("application/atom+xml"))
+            self.assertEqual("private, no-store", response.headers["cache-control"])
+            self.assertEqual(b"", (await client.head(url, headers=oauth)).content)
+            xml = ElementTree.fromstring(response.content)
+            self.assertEqual("Outdoor & Co", xml.findtext("{*}author/{*}name"))
+            self.assertEqual("https://redmine.example" + url, xml.find("{*}link").get("href"))
+            entries = xml.findall("{*}entry")
+            self.assertEqual(2, len(entries))
+            self.assertEqual("2025-01-05T00:00:00Z", entries[0].findtext("{*}updated"))
+            self.assertIn("issue_id=1", entries[0].findtext("{*}id"))
+            self.assertNotIn("<script>", entries[0].findtext("{*}content"))
+            self.assertNotIn("Never include", response.text)
+            self.assertNotIn("Test@example.test", response.text)
+            self.db.executescript("""
+                UPDATE user_preferences SET hide_mail=0 WHERE user_id=21;
+                UPDATE settings SET value='1' WHERE name='feeds_limit';
+            """)
+            response = await client.get("/time_entries.atom?user_id=me", headers=key)
+            self.assertIn("Test@example.test", response.text)
+            self.assertEqual(1, len(ElementTree.fromstring(response.content).findall("{*}entry")))
+            empty = await client.get(path + "?from=2030-01-01", headers=key)
+            self.assertEqual([], ElementTree.fromstring(empty.content).findall("{*}entry"))
+
+    async def test_time_atom_language_markup_and_saved_visibility(self):
+        oauth, key = self._time_query_credentials()
+        self.db.executescript("""
+            UPDATE users SET language='ja' WHERE id=21;
+            UPDATE time_entries SET comments='**Checked**' WHERE id=1;
+            UPDATE queries SET filters='---\nuser_id:\n  :operator: "="\n  :values:\n  - me\n' WHERE id=6;
+            UPDATE roles SET time_entries_visibility='own' WHERE id=9;
+        """)
+        async with self._time_query_client() as client:
+            path = "/projects/cookbook/time_entries.atom?user_id=me"
+            response = await client.get(path, headers=oauth)
+            self.assertEqual(200, response.status_code)
+            self.assertIn("作業時間", response.text)
+            self.assertNotIn("Follow up", response.text)
+            self.assertIn("<strong>Checked</strong>", ElementTree.fromstring(response.content).findtext("{*}entry/{*}content"))
+            saved = await client.get("/projects/1/time_entries.atom?query_id=6", headers=key)
+            self.assertEqual(200, saved.status_code)
+            self.assertIn("Checked", saved.text)
+            self.assertNotIn("Follow up", saved.text)
+
+    def _import_schema(self):
+        self.db.executescript("""
+            CREATE TABLE imports(id INTEGER PRIMARY KEY,user_id INTEGER,type TEXT,filename TEXT,settings TEXT,
+                                 created_at TEXT,updated_at TEXT,total_items INTEGER,finished INTEGER);
+            CREATE TABLE import_items(id INTEGER PRIMARY KEY,import_id INTEGER,position INTEGER,obj_id INTEGER,message TEXT);
+            UPDATE roles SET permissions=permissions || '- :import_time_entries\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes=scopes || ' import_time_entries';
+        """)
+
+    async def _upload_time(self, client, actor, data):
+        result = await client.post("/imports", headers=actor, data={"project_id": "1", "type": "TimeEntryImport"},
+                                   files={"file": ("time.csv", data, "text/csv")})
+        self.assertEqual(302, result.status_code)
+        return result.headers["location"].removesuffix("/settings")
+
+    async def _import_step(self, client, actor, path, values=None, *, action="next", status=302):
+        page = await client.get(path, headers=actor)
+        self.assertEqual(200, page.status_code)
+        params = {"revision": self._time_revision(page), action: "1", **(values or {})}
+        response = await client.post(path, data=params, headers=actor)
+        self.assertEqual(status, response.status_code, response.text[:200])
+        return response, params
+
+    async def _prepare_time_batch(self, client, actor, data, *, codec="UTF-8", fields=None):
+        base = await self._upload_time(client, actor, data)
+        options = {"encoding": codec, "wrapper": '"', "separator": ";", "date_format": "%d/%m/%Y"}
+        response, _ = await self._import_step(client, actor, base + "/settings",
+                                               {f"import_settings[{k}]": v for k, v in options.items()})
+        self.assertEqual(base + "/mapping", response.headers["location"])
+        mapping = dict(hours="1", spent_on="0", activity="value:2", comments="2")
+        mapping.update(fields or {})
+        response, _ = await self._import_step(client, actor, base + "/mapping",
+                                               {f"import_settings[mapping][{k}]": v for k, v in mapping.items()})
+        self.assertEqual(base + "/run", response.headers["location"])
+        return base
+
+    async def test_time_import_batches_partial_errors_revision_and_owner(self):
+        oauth, key = self._time_write_credentials()
+        self._import_schema()
+        actor = {**oauth, "Origin": "https://redmine.example"}
+        self.db.executescript("""
+            UPDATE custom_fields SET visible=1 WHERE id=30;
+            UPDATE issues SET author_id=23 WHERE id=2;
+        """)
+        csv = ('Date;Hours;Comment;Issue;Work code\n01/01/2021;1:30;"書類;確認";1;ABC\n02/01/2021;bad;Missing;;\n'
+               '03/01/2021;25m;Other;2;\n04/01/2021;0,25;OK;;\n05/01/2021;1;Check;;\n06/01/2021;2;Finish;;\n')
+        async with self._time_menu_client() as client:
+            base = await self._prepare_time_batch(client, actor, csv.encode("cp932"), codec="CP932",
+                                                  fields={"cf_30": "4", "issue_id": "3"})
+            self.db.executescript("UPDATE imports SET user_id=24;")
+            self.assertEqual(404, (await client.get(base, headers=key)).status_code)
+            self.db.executescript("UPDATE imports SET user_id=21;")
+            path = base + "/run"
+            result, old = await self._import_step(client, actor, path)
+            self.assertEqual(path, result.headers["location"])
+            self.assertEqual(409, (await client.post(path, data=old, headers=actor)).status_code)
+            self.assertEqual(5, self.db.execute("SELECT count(*) FROM import_items").fetchone()[0])
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_time_entries log_time';")
+            self.assertEqual(403, (await client.get(path, headers=actor)).status_code)
+            actor = {**key, "Origin": "https://redmine.example"}
+            response, last = await self._import_step(client, actor, path)
+            self.assertEqual(base, response.headers["location"])
+            self.assertEqual(base, (await client.post(path, headers=actor, data=last)).headers["location"])
+            self.assertIn("4 saved, 2 failed", (await client.get(base, headers=key)).text)
+            self.assertEqual((1.5, "2021-01-01", 53, "書類;確認", "ABC"), self.db.execute("""
+                SELECT t.hours,t.spent_on,t.tweek,t.comments,c.value FROM time_entries t JOIN custom_values c
+                ON c.customized_id=t.id AND c.customized_type='TimeEntry' WHERE t.comments='書類;確認'
+            """).fetchone())
+            settings, total, finished = self.db.execute("SELECT settings,total_items,finished FROM imports").fetchone()
+            self.assertNotIn("data", json.loads(settings))
+            self.assertEqual((6, 1), (total, finished))
+
+    async def test_time_import_permission_upload_preview_and_cancellation(self):
+        oauth, key = self._time_write_credentials()
+        path = "/time_entries/imports/new"
+        actor = {**key, "Origin": "https://redmine.example"}
+        async with self._time_menu_client() as client:
+            self.assertEqual(401, (await client.get(path)).status_code)
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            self._import_schema()
+            self.assertEqual(200, (await client.get(path, headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get(path + "?project_id=2", headers=key)).status_code)
+            files = {"file": ("x.csv", b"date;hours\n01/01/2021;1\n")}
+            data = {"type": "TimeEntryImport"}
+            self.assertEqual(403, (await client.post("/imports", headers=key, data=data, files=files)).status_code)
+            self.assertEqual(400, (await client.post("/imports", headers=actor, data=data)).status_code)
+            self.assertEqual(400, (await client.post("/imports", headers=actor, data={"type": "IssueImport"},
+                                                     files=files)).status_code)
+            self.assertEqual(400, (await client.post("/imports", headers=actor, data=data,
+                                                     files={"file": ("test", b"x" * 37000)})).status_code)
+            url = await self._upload_time(client, actor, b'date;hours\n"bad;1\n')
+            params = {"import_settings[encoding]": "UTF-8", "import_settings[separator]": ";",
+                      "import_settings[wrapper]": '"', "import_settings[date_format]": "%Y-%m-%d"}
+            await self._import_step(client, actor, url + "/settings", params, status=422)
+            base = await self._upload_time(client, actor, b'\xef\xbb\xbfDate;Hours;Comment\n2021-01-01;1;<img>\n')
+            self.assertIn("cancelled", (await client.get(url, headers=key)).text)
+            await self._import_step(client, actor, base + "/settings", params)
+            preview = await client.get(base + "/mapping", headers=key)
+            self.assertIn("&lt;img&gt;", preview.text)
+            self.assertIn('value="0" selected>1. Date', preview.text)
+            await self._import_step(client, actor, base + "/mapping", status=422)
+            await self._import_step(client, actor, base + "/mapping", action="previous")
+            await self._import_step(client, actor, base + "/settings", action="cancel")
+            self.assertIn("cancelled", (await client.get(base, headers=key)).text)
+            self.assertEqual(0, self.db.execute("SELECT count(*) FROM imports WHERE settings LIKE '%\"data\"%'").fetchone()[0])
+        async with self._account_client(time_entry_mode="oauth+api-key") as client:
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+
+    async def test_time_import_worker_grant_loss_and_progress_integrity(self):
+        _, key = self._time_write_credentials()
+        self._import_schema()
+        actor = {**key, "Origin": "https://redmine.example"}
+        self.db.executescript("""
+            INSERT INTO members VALUES(11,23,1);
+            INSERT INTO member_roles VALUES(11,9,11,NULL);
+            UPDATE roles SET permissions=permissions || '- :log_time_for_other_users\n' WHERE id=9;
+            UPDATE custom_fields SET visible=1,field_format='bool' WHERE id=30;
+        """)
+        data = b"Date;Hours;Comment;User;Work code\n01/01/2021;15m;Delegated;other;1\n"
+        async with self._time_menu_client() as client:
+            base = await self._prepare_time_batch(client, actor, data, fields={"user": "3", "cf_30": "4"})
+            self.db.executescript("UPDATE roles SET permissions=replace(permissions,':log_time_for_other_users','') WHERE id=9;")
+            await self._import_step(client, actor, base + "/run", status=403)
+            self.assertEqual(0, self.db.execute("SELECT count(*) FROM import_items").fetchone()[0])
+            self.db.executescript("""
+                UPDATE roles SET permissions=permissions || '- :log_time_for_other_users\n' WHERE id=9;
+                INSERT INTO import_items(import_id,position) VALUES(1,1);
+            """)
+            await self._import_step(client, actor, base + "/run", status=409)
+            self.db.executescript("DELETE FROM import_items;")
+            await self._import_step(client, actor, base + "/run")
+            self.assertEqual((21, 23, "1"), self.db.execute("""
+                SELECT t.author_id,t.user_id,c.value FROM time_entries t JOIN custom_values c ON c.customized_id=t.id
+                WHERE c.customized_type='TimeEntry' AND t.comments='Delegated'
+            """).fetchone())
+
+    async def test_time_import_follows_authorized_issue_and_preserves_unrelated_imports(self):
+        _, key = self._time_write_credentials()
+        self._import_schema()
+        actor = {**key, "Origin": "https://redmine.example"}
+        self.db.executescript("""
+            UPDATE member_roles SET role_id=9 WHERE member_id=5;
+            INSERT INTO enumerations VALUES(15,3,'TimeEntryActivity',NULL,'Support',0,1,NULL);
+            INSERT INTO imports(user_id,type,filename,settings,finished)
+            VALUES(21,'TimeEntryImport',lower(hex(randomblob(20))),'{"pythonXtimeXimport":1,"other":1}',0);
+        """)
+        data = b"Date;Hours;Comment;Issue;Activity\n01/01/2021;15m;Move;3;Support\n"
+        async with self._time_menu_client() as client:
+            base = await self._prepare_time_batch(client, actor, data, fields={"issue_id": "3", "activity": "4"})
+            await self._import_step(client, actor, base + "/run")
+            self.assertEqual((2, 3, 15), self.db.execute(
+                "SELECT project_id,issue_id,activity_id FROM time_entries WHERE comments='Move'").fetchone())
+            self.assertEqual((0,), self.db.execute("SELECT finished FROM imports WHERE id=1").fetchone())
+
+    async def test_time_import_rolls_back_whole_batch_on_callback_failure(self):
+        oauth, _ = self._time_webhook_credentials()
+        self._import_schema()
+        actor = {**oauth, "Origin": "https://redmine.example"}
+        data = b"Date;Hours;Comment\n01/01/2021;15m;One\n02/01/2021;25m;Two\n"
+        async with self._time_menu_client() as client:
+            base = await self._prepare_time_batch(client, actor, data)
+            url = base + "/run"
+            with patch("python_core_time_writes.enqueue_time_entry", side_effect=[None, ValueError("Failed")]):
+                await self._import_step(client, actor, url, status=503)
+            self.assertEqual(0, self.db.execute("SELECT count(*) FROM import_items").fetchone()[0])
+            self.assertEqual(0, self.db.execute("SELECT count(*) FROM time_entries WHERE comments IN ('One','Two')").fetchone()[0])
+            await self._import_step(client, actor, url)
+            self.assertEqual(2, self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone()[0])
+
     async def test_time_export_defaults_visibility_and_all_pages(self):
         oauth, key = self._time_query_credentials()
         url = "/projects/cookbook/time_entries.csv"

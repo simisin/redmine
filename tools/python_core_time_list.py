@@ -10,6 +10,7 @@ from python_catalog import MAX_VALUES
 from python_core_issue_list import _parameters
 from python_core_locale import anonymous_locale, caller_language, format_date, label
 from python_core_projects import InvalidProjectQuery, timestamp
+from python_core_time_atom import feed
 from python_core_time_columns import choices, csv_document, detail_rows, field_values
 from python_core_time_entries import DIRECT, PARAMS, read_time_entries, rounded_minutes
 from python_core_time_html import listing
@@ -21,7 +22,7 @@ from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
 
-def time_list(path, route, query, language, credential, **modes):
+def time_list(path, route, query, language, credential, *, host, **modes):
     csv = route["suffix"] == ".csv"
     params = _parameters(query, fmt="csv" if csv else None, extra=DIRECT | {"offset", "group_by"})
     filename = params.pop("query_name", "").strip()
@@ -39,6 +40,11 @@ def time_list(path, route, query, language, credential, **modes):
         raise InvalidProjectQuery
     if "query_id" in params and columns:
         raise InvalidProjectQuery
+    if route["suffix"] == ".atom":
+        target = f"/projects/{route['key']}/time_entries" if route["key"] else "/time_entries"
+        origin = "https://" + host.decode("ascii")
+        return read_time_entries(path, route, urlencode(params).encode(), False, language, credential,
+                                 report=partial(feed, origin, target, language))
     render = partial(_table, language=language, csv=csv, options=options, filename=filename,
                      columns=columns, modes=modes)
     return read_time_entries(path, route, urlencode(params).encode(), False, language, credential, render_list=render)

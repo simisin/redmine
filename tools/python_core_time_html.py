@@ -8,6 +8,7 @@ from urllib.parse import urlencode
 from python_core_issue_bulk_form import STYLE, page
 from python_core_issue_list import SCRIPT, _column_picker, _select as dropdown
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE, choice_buttons
+from python_core_projects import global_permission
 from python_core_queries import query_page
 from python_core_query_writes import rights
 from python_core_time_form import log_projects
@@ -36,7 +37,8 @@ thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidde
 tr,tbody,table{display:block}tr{border:1px solid #dce4ed;margin:.65rem 0;border-radius:.5rem}
 td{display:grid;grid-template-columns:6rem minmax(0,1fr);overflow-wrap:anywhere;border:none;padding:.32rem .6rem}
 td::before{content:attr(data-label);font-weight:600;color:#42566e}td:first-child{display:block;background:#edf3fa}
-#time-report td:first-child{display:grid;white-space:normal}
+#time-report td:first-child,[aria-label="CSV preview"] td:first-child{display:grid;white-space:normal}
+[aria-label="CSV preview"] th{display:none}[aria-label="CSV preview"] caption{display:block;text-align:left}
 #time-report td{column-gap:.5rem}#time-report .total{font-weight:700;background:#edf3fa}
 }
 """
@@ -67,16 +69,21 @@ def listing(db, access, pid, items, params, metadata, available, selected, saved
     params = {k: v for k, v in params.items() if k not in ("project_id", "page", "offset")}
     filters = {k: v for k, v in params.items() if k != "limit"}
     report_filters = {k: v for k, v in filters.items() if k not in ("c[]", "group_by")}
-    report = base + "/report" + ("?" + urlencode(report_filters) if report_filters else "")
+    tail = "?" + urlencode(report_filters) if report_filters else ""
+    report = base + "/report" + tail
     download = base + ".csv?" + urlencode(dict(filters, encoding="UTF-8"), doseq=True)
     if saved:
         parts.append(f'<h2>{escape(saved["name"])}</h2>')
     parts.append(f'<nav aria-label="Spent time"><a href="{escape(report)}">Report</a>')
     parts.append(f'<a href="{escape(download)}">CSV</a>')
+    parts.append(f'<a href="{escape(base + ".atom" + tail)}" type="application/atom+xml">Atom</a>')
     if saved and query_writes and rights(db, access, saved["project_id"], saved, time=True)[0]:
         parts.append(f'<a href="/queries/{saved["id"]}/edit">Edit query</a>')
     if writable and (_loggable(db, access, pid) if pid else log_projects(db, access)):
         parts.append(f'<a href="{base}/new">Log time</a>')
+        if global_permission(db, access.caller, "import_time_entries"):
+            suffix = f"?project_id={pid}" if pid else ""
+            parts.append(f'<a href="/time_entries/imports/new{suffix}">Import CSV</a>')
     parts.append("</nav>")
     if queries:
         menu, _ = query_page(db, {"type": "TimeEntryQuery", "limit": "100"}, {pid} if pid else set(), True, access.caller)
