@@ -296,6 +296,12 @@ Drain update mail separately from creation mail using the local relay. Keep the 
 python3 tools/python_core_issue_mail.py deliver-update-next "$DATABASE" --smtp-port "$SMTP_PORT"
 ```
 
+#### Temporary Pillow restriction
+
+The isolated thumbnail and Wiki workers block imports of both `PIL.ImageMath` and `PIL._imagingmath`. The application uses neither module. Pillow 13.0.0 still contains [CVE-2026-137940](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9). Keep unrelated image processing outside this environment.
+
+CI reports the advisory and allows only this finding on Pillow 13.0.0 while no fix is listed, until January 15, 2027 UTC. It checks both worker entry points and repeats the strict audit for all other findings. When a fixed release is available, update the pin, remove the temporary audit exception and rerun thumbnail, PDF and Wiki tests.
+
 #### Issue editor and preview
 
 Enable both the authenticated issue reader and issue updates for the same HTTPS credential on a plugin-free SQLite copy. Use a trusted same-origin gateway that supplies the credential on the form, preview, upload and save requests. The page never embeds API keys or bearer tokens. Install `requirements-python-wiki.txt` for rich previews.

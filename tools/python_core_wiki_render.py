@@ -20,7 +20,7 @@ if __name__ == "__main__":
     # Isolated mode excludes the script directory. Import only from this installed tool directory.
     sys.path.append(str(Path(__file__).resolve().parent))
 
-from python_core_thumbnail import MAX_PIXELS, RASTERS, thumbnail_png, thumbnail_size
+from python_core_thumbnail import MAX_PIXELS, RASTERS, restrict_image_math, thumbnail_png, thumbnail_size
 from python_core_wiki_names import (
     ISSUE_REFERENCE, MAX_INCLUDE_DEPTH, SEGMENT_SAFE, WIKI_LINK, WIKI_MACRO, child_options, collapse_labels,
     include_target, issue_options, link_name, thumbnail_options, title_key,
@@ -856,6 +856,8 @@ def render(pages, project, base, formatting, pdf, multiple, inline, export, edit
 
 if __name__ == "__main__":
     import resource
+
+    restrict_image_math()
     resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
     resource.setrlimit(resource.RLIMIT_AS, (1536 << 20, 1536 << 20))
     payload = json.load(sys.stdin)
