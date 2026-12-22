@@ -1786,6 +1786,137 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(403, (await client.get(path, headers=key)).status_code)
             self.assertNotIn('href="/issues/1/edit"', (await client.get("/issues/1", headers=key)).text)
 
+    async def test_issue_editor_transfer_draft_and_transaction(self):
+        oauth, key, _ = self._move_credentials()
+        path = "/issues/1/edit"
+        async with self._issue_editor_client() as client:
+            page = await client.get(path, headers=key)
+            for part in ('id="issue_project_id"', 'id="issue_tracker_id"', 'id="issue_custom_field_values_171"',
+                         'value="before"', '>Task</option>'):
+                self.assertIn(part, page.text)
+            self.assertNotIn('id="issue_custom_field_values_172"', page.text)
+            self.assertNotIn('id="issue_parent_issue_id"', page.text)
+            self.assertEqual(400, (await client.get(path + "?project_id=2", headers=key)).status_code)
+            for query in ("project_id=99", "tracker_id=99", "status_id=99", "project_id=2&tracker_id=1"):
+                response = await client.get(path + "?lock_version=0&" + query, headers=oauth)
+                self.assertEqual(403, response.status_code, query)
+            draft = path + "?lock_version=0&project_id=2"
+            for headers in (oauth, key):
+                page = await client.get(draft, headers=headers)
+                self.assertEqual(200, page.status_code)
+                self.assertIn('id="issue_custom_field_values_173"', page.text)
+                self.assertIn('value="web"', page.text)
+                self.assertIn('value="3" selected>Feature', page.text)
+                self.assertNotIn('value="before"', page.text)
+                self.assertNotIn('value="keep"', page.text)
+            for denied in ({"project_id": 99}, {"tracker_id": 99}, {"parent_issue_id": 3},
+                           {"custom_field_values": {"172": "blocked"}}, {"status_id": 99},
+                           {"project_id": 2, "category_id": 1}, {"project_id": 2, "custom_field_values": {"171": "old"}}):
+                payload = {"issue": {"lock_version": 0, "notes": "Never saved", **denied}}
+                self.assertEqual(403, (await client.post(path, headers=key, json=payload)).status_code, denied)
+            self.assertEqual((1, 1, 0), self.db.execute(
+                "SELECT project_id,tracker_id,lock_version FROM issues WHERE id=1").fetchone())
+            self.assertIsNone(self.db.execute("SELECT id FROM journals WHERE notes='Never saved'").fetchone())
+            self.assertIsNone(self.db.execute("SELECT id FROM python_webhook_deliveries").fetchone())
+            payload = {"issue": {"lock_version": 0, "project_id": 2, "tracker_id": 2,
+                                 "custom_field_values": {"173": "server"}, "notes": "Transferred"}}
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues edit_issues add_issue_notes';")
+            self.assertEqual(403, (await client.post(path, headers=oauth, json=payload)).status_code)
+            self.assertEqual(204, (await client.post(path, headers=key, json=payload)).status_code)
+            self.assertEqual(409, (await client.get(draft, headers=key)).status_code)
+            self.assertEqual((2, 2, 3, 1), self.db.execute(
+                "SELECT project_id,tracker_id,category_id,lock_version FROM issues WHERE id=1").fetchone())
+            self.assertEqual([(172, "keep"), (173, "server")], self.db.execute(
+                "SELECT custom_field_id,value FROM custom_values WHERE customized_type='Issue' AND customized_id=1 "
+                "ORDER BY custom_field_id").fetchall())
+            self.assertEqual([(2, 4)], self.db.execute("SELECT * FROM issue_sprint_assignments").fetchall())
+
+    async def test_issue_editor_scoped_destination_and_role_change(self):
+        oauth, _, _ = self._move_credentials()
+        path = "/issues/1/edit"
+        self.db.executescript("""
+            INSERT INTO projects_trackers VALUES(2,1);
+            UPDATE roles SET settings='---\npermissions_all_trackers:\n  add_issues: ''0''\npermissions_tracker_ids:\n  add_issues:\n  - 2\n' WHERE id=9;
+            DELETE FROM member_roles WHERE member_id=1 AND role_id=8;
+            INSERT INTO custom_fields_roles VALUES(172,8);
+        """)
+        async with self._issue_editor_client() as client:
+            draft = await client.get(path + "?lock_version=0&project_id=2", headers=oauth)
+            self.assertEqual(200, draft.status_code)
+            self.assertIn('id="issue_tracker_id"', draft.text)
+            self.assertIn('value="2" selected>Task', draft.text)
+            self.assertNotIn('id="issue_custom_field_values_172"', draft.text)
+            self.assertNotIn('value="keep"', draft.text)
+            attrs = {"lock_version": 0, "project_id": 2, "tracker_id": 1}
+            self.assertEqual(403, (await client.post(path, headers=oauth, json={"issue": attrs})).status_code)
+            attrs.update(tracker_id=2, custom_field_values={"172": "change"})
+            self.assertEqual(403, (await client.post(path, headers=oauth, json={"issue": attrs})).status_code)
+            attrs.pop("custom_field_values")
+            self.assertEqual(204, (await client.post(path, headers=oauth, json={"issue": attrs})).status_code)
+            self.assertEqual((2, 2, 1), self.db.execute(
+                "SELECT project_id,tracker_id,lock_version FROM issues WHERE id=1").fetchone())
+
+    async def test_issue_editor_custom_choices_required_and_workflow(self):
+        oauth, key, _ = self._update_credentials()
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,type,position,name,field_format,is_for_all,visible,multiple) VALUES
+                (180,'IssueCustomField',4,'Platforms','list',1,1,1),
+                (181,'IssueCustomField',5,'Ready','bool',1,1,0),
+                (182,'IssueCustomField',6,'Stage','enumeration',1,1,0),
+                (183,'IssueCustomField',7,'Reviewer','user',1,1,0),
+                (184,'IssueCustomField',8,'Build version','version',1,1,0);
+            INSERT INTO custom_fields_trackers VALUES(180,1),(181,1),(182,1),(183,1),(184,1);
+            INSERT INTO custom_field_enumerations VALUES(7,182,1,1,'Live'),(8,182,2,0,'Obsolete');
+            UPDATE custom_fields SET possible_values='---\n- Linux\n- Windows\n' WHERE id=180;
+            UPDATE custom_fields SET name='Build <tag>',field_format='text' WHERE id=171;
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value)
+                VALUES('Issue',1,171,'</textarea><b>'),('Issue',1,180,'Linux');
+            INSERT INTO workflows VALUES('WorkflowPermission',9,1,1,0,0,0,'171','readonly');
+            INSERT INTO workflows VALUES('WorkflowPermission',9,1,1,0,0,0,'181','required');
+        """)
+        path = "/issues/1/edit"
+        async with self._issue_editor_client() as client:
+            page = await client.get(path, headers=key)
+            self.assertIn("Build &lt;tag&gt;", page.text)
+            self.assertIn("&lt;/textarea&gt;&lt;b&gt;", page.text)
+            self.assertIn('name="issue[custom_field_values][180][]" multiple', page.text)
+            self.assertIn('value="Linux" selected', page.text)
+            self.assertNotIn('>Obsolete</option>', page.text)
+            draft = await client.get(path + "?lock_version=0&status_id=1", headers=oauth)
+            self.assertNotIn('id="issue_custom_field_values_171"', draft.text)
+            self.assertIn('name="issue[custom_field_values][181]" required', draft.text)
+            for fid, value in (("171", "new"), ("182", "8"), ("184", "11"), ("183", "23")):
+                payload = {"issue": {"lock_version": 0, "status_id": 1, "custom_field_values": {fid: value}}}
+                self.assertEqual(403, (await client.post(path, headers=oauth, json=payload)).status_code, fid)
+            attrs = {"lock_version": 0, "status_id": 1, "custom_field_values": {"180": []}}
+            self.assertEqual(422, (await client.post(path, headers=key, json={"issue": attrs})).status_code)
+            data = {"issue[lock_version]": "0", "issue[custom_field_values][180][]": ["Windows", "Linux"]}
+            self.assertEqual(204, (await client.post(path, headers=key, data=data)).status_code)
+            query = "SELECT value FROM custom_values WHERE customized_id=1 AND custom_field_id=180 ORDER BY value"
+            self.assertEqual([("Linux",), ("Windows",)], self.db.execute(query).fetchall())
+            attrs.update(lock_version=1)
+            attrs["custom_field_values"].update({"181": "0", "182": "7", "184": "9"})
+            self.assertEqual(204, (await client.post(path, headers=oauth, json={"issue": attrs})).status_code)
+            self.assertEqual([("",)], self.db.execute(query).fetchall())
+
+    async def test_issue_editor_parent_changes(self):
+        oauth, key, _ = self._tree_credentials()
+        path = "/issues/1/edit"
+        self.db.executescript("UPDATE issues SET is_private=1 WHERE id=2;")
+        async with self._issue_editor_client() as client:
+            self.assertIn('id="issue_parent_issue_id"', (await client.get(path, headers=oauth)).text)
+            for parent in (1, 2, 3):
+                payload = {"issue": {"parent_issue_id": parent, "lock_version": 0}}
+                self.assertEqual(422, (await client.post(path, headers=key, json=payload)).status_code)
+            self.db.executescript("UPDATE settings SET value='system' WHERE name='cross_project_subtasks';")
+            data = {"issue[lock_version]": "0", "issue[parent_issue_id]": "#3"}
+            self.assertEqual(204, (await client.post(path, headers=key, data=data)).status_code)
+            self.assertIn('name="issue[parent_issue_id]" value="3"', (await client.get(path, headers=key)).text)
+            data.update({"issue[lock_version]": "1", "issue[parent_issue_id]": ""})
+            self.assertEqual(204, (await client.post(path, headers=key, data=data)).status_code)
+            self.assertEqual((None, 1, 1, 2), self.db.execute(
+                "SELECT parent_id,root_id,lft,rgt FROM issues WHERE id=1").fetchone())
+
     async def test_issue_editor_notes_only_lock_and_revoked_privacy(self):
         oauth, key, _ = self._update_credentials()
         path = "/issues/1/edit"

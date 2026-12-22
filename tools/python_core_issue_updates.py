@@ -7,6 +7,7 @@ import re
 from python_catalog import WriteOperation
 from python_core_auth import authenticated_snapshot
 from python_core_content_writes import _bind, _content_settings, _text_field, _uploads
+from python_core_issue_fields import check_custom, custom_controls
 from python_core_issue_form import can_edit, check_submission
 from python_core_issue_includes import _allowed_statuses, _rows, workflow_roles
 from python_core_duplicates import close_duplicates, duplicate_closures
@@ -68,6 +69,25 @@ def _transition(db, access, issue, attrs):
     if not status:
         raise ValueError("Missing issue status")
     return status, rules
+
+
+def editor_context(db, project, access, issue, attrs):
+    """Resolve the same draft on refresh and save, rejecting ignored API attributes."""
+    requested = {k: identifier(attrs[k]) for k in ("project_id", "tracker_id", "status_id") if k in attrs}
+    if requested and not editable(access, issue):
+        raise ProjectUnavailable
+    # Keep every non-context input for strict destination validation, including the original category.
+    selection = {k: attrs.pop(k) for k in ("project_id", "tracker_id") if k in attrs}
+    project, access, target, tracker = destination(db, project, access, issue, selection, editor=True)
+    if any(target[k] != v for k, v in requested.items() if k != "status_id"):
+        raise ProjectUnavailable
+    target["previous_bits"] = tracker["fields_bits"] or 0
+    status, rules = _transition(db, access, target, attrs)
+    if "status_id" in requested:
+        if not editable(access, target) or requested["status_id"] != status["id"]:
+            raise ProjectUnavailable
+        attrs.pop("status_id")
+    return project, access, target, tracker, status, rules
 
 
 def _check_reopening(db, issue, values, status, errors):
@@ -228,6 +248,7 @@ def update_issue(path, route, method, credential, query, headers, body, language
             time = None
         if time and not allow_time:
             raise InvalidProjectQuery
+        move_lock = attrs.get("lock_version", issue["lock_version"])
         if editor:
             if not can_edit(access, issue):
                 raise ProjectUnavailable
@@ -236,18 +257,18 @@ def update_issue(path, route, method, credential, query, headers, body, language
                 raise InvalidProjectQuery
             if int(lock) != issue["lock_version"]:
                 return WriteResponse(409)
-            check_submission(db, access, issue, attrs, time, files is not None, allow_time)
+            source_access = access
+            project, access, target, tracker, status, rules = editor_context(db, project, access, issue, attrs)
+            if "custom_field_values" in attrs:
+                check_custom(custom_controls(db, access, target, source_access, issue, rules), attrs)
+            check_submission(db, access, target, attrs, time, files is not None, allow_time, rules)
         else:
             attrs = {key: "" if value == "none" else value for key, value in attrs.items()}
-        # Preserve a supplied lock across moves even when the destination only permits creation.
-        move_lock = attrs.get("lock_version", issue["lock_version"])
-        project, access, target, tracker = destination(db, project, access, issue, attrs)
+            project, access, target, tracker = destination(db, project, access, issue, attrs)
+            attrs = _attributes(access, target, attrs)
+            status, rules = _transition(db, access, target, attrs)
         pid, tid = target["project_id"], target["tracker_id"]
         original = (issue["project_id"], issue["tracker_id"])
-        attrs = _attributes(access, target, attrs)
-        status, rules = _transition(db, access, target, attrs)
-        if editor and any(rules.get(key) == "readonly" for key in attrs if key != "status_id"):
-            raise ProjectUnavailable
         if (pid, status["id"]) != (issue["project_id"], issue["status_id"]):
             if board_slots(db, pid, status["id"]) < 1:
                 return validation_errors(db, access.uid, language,

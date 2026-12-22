@@ -83,7 +83,7 @@ def _destination(db, access, key):
     return None
 
 
-def destination(db, project, access, issue, attrs):
+def destination(db, project, access, issue, attrs, *, editor=False):
     target = dict(issue)
     tracker = db.execute("SELECT * FROM trackers WHERE id=?", (issue["tracker_id"],)).fetchone()
     if not tracker:
@@ -103,6 +103,10 @@ def destination(db, project, access, issue, attrs):
         target["project_id"] = project["id"]
         access = project_access(db, caller=access.caller, project_id=project["id"])
         _remap(db, target, attrs)
+        if editor:
+            trackers = [t for t in trackers if allowed(access, dict(target, tracker_id=t["id"]), "add_issues")]
+            if not trackers:
+                raise ProjectUnavailable
         if not any(t["id"] == tracker["id"] for t in trackers):
             tracker = trackers[0]
             target["tracker_id"] = tracker["id"]

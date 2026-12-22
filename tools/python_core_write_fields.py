@@ -104,6 +104,7 @@ def _array(node, tags):
 def _form(pairs, name):
     fields, custom, arrays = [], [], defaultdict(list)
     uploads = defaultdict(list)
+    multi = defaultdict(list)
     source = None
     for key, value in pairs:
         if name in ATTACHABLE:
@@ -115,18 +116,21 @@ def _form(pairs, name):
                 uploads[upload[2]].append((upload[3], value))
                 continue
         scalar = re.fullmatch(rf"{name}\[([a-z_]+)\]", key)
-        field = re.fullmatch(rf"{name}\[custom_field_values\]\[([0-9]+)\]", key)
+        field = re.fullmatch(rf"{name}\[custom_field_values\]\[([0-9]+)\](\[\])?", key)
         array = re.fullmatch(rf"{name}\[([a-z_]+)\]\[\]", key)
         if array and array[1] in ARRAYS.get(name, {}):
             arrays[array[1]].append(value)
         elif scalar:
             fields.append((scalar[1], value))
-        elif field:
+        elif field and field[2] and name == "issue":
+            multi[field[1]].append(value)
+        elif field and not field[2]:
             custom.append((field[1], value))
         else:
             raise InvalidProjectQuery
     if uploads:
         fields.append(("uploads", {key: unique_fields(parts) for key, parts in uploads.items()}))
+    custom.extend(multi.items())
     if custom:
         fields.append(("custom_field_values", unique_fields(custom)))
     fields.extend(arrays.items())
@@ -369,6 +373,20 @@ def _validate(db, pid, field, values, previous):
     return list(dict.fromkeys(errors))
 
 
+ISSUE_CUSTOM_SCOPE = """
+    AND (is_for_all=1 OR id IN (SELECT custom_field_id FROM custom_fields_projects WHERE project_id=?))
+    AND id IN (SELECT custom_field_id FROM custom_fields_trackers WHERE tracker_id=?)
+"""
+
+
+def field_default(field, today):
+    default = field["default_value"]
+    if default and field["field_format"] == "date":
+        if _settings(field["format_store"]).get("default_value_mode") == "date_offset":
+            return (today + timedelta(days=int(default))).isoformat()
+    return default
+
+
 def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_id: int | None, attrs: dict,
                    roles: list, admin: bool, today: date, errors: list[FieldError], *,
                    tracker=None, rules=None, moved_from=None, copied=None) -> dict:
@@ -378,10 +396,7 @@ def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_i
     scope = ""
     bindings = [model + "CustomField"]
     if model == "Issue":
-        scope = """
-            AND (is_for_all=1 OR id IN (SELECT custom_field_id FROM custom_fields_projects WHERE project_id=?))
-            AND id IN (SELECT custom_field_id FROM custom_fields_trackers WHERE tracker_id=?)
-        """
+        scope = ISSUE_CUSTOM_SCOPE
         bindings.extend((pid, tracker))
     fields = db.execute(f"""
         SELECT id,name,visible,multiple,field_format,default_value,format_store,possible_values,
@@ -439,11 +454,7 @@ def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_i
         elif copied and fid in copied:
             values = copied[fid]
         elif record_id is None or (moved_from is not None and fid not in source and not old):
-            default = field["default_value"]
-            if default and field["field_format"] == "date":
-                if _settings(field["format_store"]).get("default_value_mode") == "date_offset":
-                    default = (today + timedelta(days=int(default))).isoformat()
-            values = [default]
+            values = [field_default(field, today)]
         else:
             # Rails materializes fields added after creation without applying their defaults.
             values = previous or [None]

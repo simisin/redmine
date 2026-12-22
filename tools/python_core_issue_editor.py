@@ -11,16 +11,17 @@ from python_catalog import MAX_ROWS
 from python_core_attachments import thumbnail_kind
 from python_core_auth import authenticated_snapshot
 from python_core_content_writes import _content_settings, _uploads
-from python_core_issue_form import can_edit, controls
+from python_core_issue_fields import custom_controls, custom_html
+from python_core_issue_form import can_edit, controls, parent_value, transfer_choices
 from python_core_issue_includes import _rows, issue_prose
-from python_core_issue_updates import issue_source, update_issue
+from python_core_issue_updates import editor_context, issue_source, update_issue
 from python_core_issue_view import issue_markup
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable, query_parameters
 from python_core_time_policy import default_activity
 from python_core_wiki_editor import EDITOR_STYLE, FORM_POLICY
 from python_core_wiki_export import WikiDocument, _render, wiki_format
-from python_core_wiki_render import _start
-from python_core_writes import decode_body, identifier, unique_fields
+from python_core_wiki_render import MAX_OUTPUT, _start
+from python_core_writes import WriteResponse, decode_body, identifier, unique_fields
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
@@ -108,8 +109,6 @@ def issue_editor(path, route, method, credential, query, headers, body, language
         params = query_parameters(query, {"issue_id", "project_id"})
         iid = identifier(params.get("issue_id"))
     else:
-        if query:
-            raise InvalidProjectQuery
         iid = identifier(route["id"])
         if method == "POST":
             return update_issue(path, {"id": iid, "format": "json"}, "PATCH", credential, query, headers,
@@ -124,9 +123,27 @@ def issue_editor(path, route, method, credential, query, headers, body, language
             payload = _preview(db, caller, access, issue, headers, body, language, files, downloads,
                                thumbnails, wiki_enabled)
         else:
-            fields = controls(db, access, issue, files is not None, allow_time)
-            activity = default_activity(db, project["id"], access.uid) if "time_entry" in fields else None
-            return _form(project, issue, fields, wiki_format(db), activity)
+            params = query_parameters(query, {"project_id", "tracker_id", "status_id", "lock_version"})
+            if params:
+                lock = params.pop("lock_version", "")
+                if not re.fullmatch("[0-9]{1,19}", lock):
+                    raise InvalidProjectQuery
+                if int(lock) != issue["lock_version"]:
+                    return WriteResponse(409)
+            target_project, dest, target, _, status, rules = editor_context(db, project, access, issue, params.copy())
+            fields = controls(db, dest, target, files is not None, allow_time, rules=rules)
+            transfer_choices(db, access, issue, target, fields, rules)
+            if "parent_issue_id" in fields:
+                target["parent_issue_id"] = parent_value(db, caller, target, issue)
+            custom = custom_controls(db, dest, target, access, issue, rules)
+            activity = default_activity(db, target_project["id"], dest.uid) if "time_entry" in fields else None
+            target["status_id"] = status["id"]
+            selection = {k: target[k] for k in ("project_id", "tracker_id") if target[k] != issue[k]}
+            if "project_id" in selection:
+                selection["tracker_id"] = target["tracker_id"]
+            if "status_id" in params and (selection or status["id"] != issue["status_id"]):
+                selection["status_id"] = status["id"]
+            return _form(target_project, target, fields, wiki_format(db), activity, custom, selection)
     fragment = json.loads(_render(payload))["preview"] if payload else ""
     content = fragment.encode() or b'<p class="empty-preview">Nothing to preview</p>'
     return WikiDocument(content, "html", None, FORM_POLICY + b"; img-src 'self'")
@@ -154,7 +171,7 @@ def _textarea(field, label, text, rows):
 <section id="preview_{field}" class="preview wiki" aria-label="{label} preview" hidden></section></div>"""
 
 
-def _form(project, issue, fields, formatting, activity):
+def _form(project, issue, fields, formatting, activity, custom, selection):
     iid = _id(issue["id"])
     version = issue["lock_version"]
     if type(version) is not int or version < 0:
@@ -165,9 +182,17 @@ def _form(project, issue, fields, formatting, activity):
     parts = [_start(f"Edit issue #{iid}", EDITOR_STYLE + STYLE), f"""
 <header><a href="/issues/{iid}">{escape(_text(project["name"], required=True))} / #{iid}</a>
 <h1>Edit issue</h1><p>{title}</p></header>
-<form id="issue-form" action="/issues/{iid}/edit" method="post" data-issue="{iid}">
+<form id="issue-form" action="/issues/{iid}/edit" method="post" data-issue="{iid}" data-selection="{escape(json.dumps(selection))}">
 <input type="hidden" id="issue_lock_version" name="issue[lock_version]" value="{version}">
 <noscript>Enable JavaScript to preview and save changes.</noscript>"""]
+    context = []
+    for key, label in (("project_id", "Project"), ("tracker_id", "Tracker"), ("status_id", "Status")):
+        if key in fields:
+            context.append(_select(key, label, fields[key], issue[key], optional=False))
+    if context:
+        parts.append('<div class="grid">' + "".join(context) + '</div>')
+    if selection:
+        parts.append('<button type="button" data-reset>Restore original project, tracker and status</button>')
     if "subject" in fields:
         parts.append(f'<label>Subject<input name="issue[subject]" id="issue_subject" value="{title}" '
                      'maxlength="255" required></label>')
@@ -178,11 +203,12 @@ def _form(project, issue, fields, formatting, activity):
     if "description" in fields:
         parts.append(_textarea("description", "Description", issue_prose(issue["description"], True) or "", 10))
     properties = []
-    for key, label in (("status_id", "Status"), ("priority_id", "Priority"), ("assigned_to_id", "Assignee"),
+    for key, label in (("priority_id", "Priority"), ("assigned_to_id", "Assignee"),
                        ("category_id", "Category"), ("fixed_version_id", "Target version")):
         if key in fields and (fields[key] or issue[key]):
-            properties.append(_select(key, label, fields[key], issue[key], optional=key not in ("status_id", "priority_id")))
-    for key, label, attrs in (("start_date", "Start date", 'type="date"'), ("due_date", "Due date", 'type="date"'),
+            properties.append(_select(key, label, fields[key], issue[key], optional=key != "priority_id"))
+    for key, label, attrs in (("parent_issue_id", "Parent issue", 'type="text" placeholder="#123"'),
+                              ("start_date", "Start date", 'type="date"'), ("due_date", "Due date", 'type="date"'),
                               ("estimated_hours", "Estimated hours", 'type="text"'),
                               ("done_ratio", "Progress (%)", 'type="number" min="0" max="100"')):
         if key in fields:
@@ -190,6 +216,8 @@ def _form(project, issue, fields, formatting, activity):
             properties.append(f'<label>{label}<input {attrs} id="issue_{key}" name="issue[{key}]" value="{value}"></label>')
     if properties:
         parts.append('<fieldset><legend>Properties</legend><div class="grid">' + "".join(properties) + '</div></fieldset>')
+    if custom:
+        parts.append('<fieldset><legend>Custom fields</legend><div class="grid">' + custom_html(custom) + '</div></fieldset>')
     if "time_entry" in fields:
         parts.append('<fieldset id="log_time"><legend>Log time</legend><div class="grid">'
                      '<label>Hours<input id="time_entry_hours" name="time_entry[hours]" placeholder="1h 30m"></label>')
@@ -210,4 +238,7 @@ def _form(project, issue, fields, formatting, activity):
 <div class="actions footer"><button type="submit" disabled>Save changes</button>
 <a href="/issues/{iid}">Cancel</a><small>{escape(formatting)} · Version {version}</small></div>
 </form><script nonce="{nonce}">{SCRIPT.read_text(encoding="utf-8")}</script></main></body></html>""")
-    return WikiDocument("".join(parts).encode(), "html", None, policy)
+    content = "".join(parts).encode()
+    if len(content) > MAX_OUTPUT:
+        raise ValueError("Issue form too large")
+    return WikiDocument(content, "html", None, policy)
