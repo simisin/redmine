@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Review a bounded issue deletion before accepting a same-origin confirmation."""
+
+from hashlib import sha256
+from html import escape
+from urllib.parse import parse_qsl, urlencode
+
+from python_catalog import MAX_VALUES, WriteOperation
+from python_core_auth import authenticated_snapshot
+from python_core_issue_bulk_form import STYLE, page
+from python_core_issue_deletion import (
+    apply_deletion, issue_required, prepare_deletion, selected_ids, selection, time_options,
+)
+from python_core_issue_includes import _rows
+from python_core_projects import InvalidProjectQuery
+from python_core_storage import FileChanges
+from python_core_wiki_render import _start
+from python_core_writes import WriteResponse, check_form_request
+from python_tracker_xml_route import _text
+
+DELETE_STYLE = STYLE + """
+.warning{border-left:.3rem solid #a32a23;padding:.8rem;background:#fff3ef;color:#752520}
+.actions button{background:#a32a23;color:white}fieldset label{display:block;margin:.7rem 0}
+input[type=radio]{width:auto;margin-right:.4rem}li{overflow-wrap:anywhere}
+"""
+
+
+def _revision(db, batch, uid):
+    # This token detects stale reviews. Permissions are always checked again under the write lock.
+    digest = sha256(repr((uid, [row["id"] for row in batch.selected])).encode())
+    for _, branch in batch.branches:
+        for row in branch:
+            digest.update(repr(tuple(row)).encode())
+    for entry in db.execute(f"""
+        SELECT id,issue_id,project_id,hours,updated_on FROM time_entries
+        WHERE issue_id IN ({batch.marks}) ORDER BY id
+    """, batch.ids):
+        digest.update(repr(tuple(entry)).encode())
+    attachments = _rows(db, f"""
+        SELECT id,container_id,digest FROM attachments WHERE container_type='Issue'
+        AND container_id IN ({batch.marks}) ORDER BY id
+    """, batch.ids, MAX_VALUES)
+    for attachment in attachments:
+        digest.update(repr(tuple(attachment)).encode())
+    return digest.hexdigest(), len(attachments)
+
+
+def _review(db, batch, revision, attachments, *, error=False):
+    parts = [_start("Delete issues", DELETE_STYLE), '<a href="/issues">Issues</a><h1>Delete issues</h1>']
+    if error:
+        parts.append('<p role="alert">Choose an available time option. A replacement issue must be in this '
+                     'project and outside the deletion.</p>')
+    parts.append(f'<p class="warning">Issues to delete permanently · {len(batch.ids)}<br>'
+                 f'Attachments to remove · {attachments}<br>All subtasks are included, even in other projects.</p>'
+                 '<form action="/issues/bulk_delete" method="post">'
+                 f'<input type="hidden" name="revision" value="{revision}">'
+                 f'<h2>Selected issues ({len(batch.selected)})</h2><ul>')
+    for issue in batch.selected:
+        iid = issue["id"]
+        subject = escape(_text(issue["subject"], required=True))
+        parts.append(f'<li><input type="hidden" name="ids[]" value="{iid}">'
+                     f'<a href="/issues/{iid}">#{iid}</a> {subject}</li>')
+    parts.append('</ul>')
+    if batch.hours > 0:
+        parts.append(f'<fieldset><legend>Logged time ({batch.hours:g} hours)</legend>'
+                     '<label><input type="radio" name="todo" value="destroy" required>Delete time entries</label>')
+        if not issue_required(db):
+            parts.append('<label><input type="radio" name="todo" value="nullify">Keep time on each project</label>')
+        if batch.pid:
+            parts.append('<label><input type="radio" name="todo" value="reassign">Move time to another issue</label>'
+                         '<label>Replacement issue number<input name="reassign_to_id" inputmode="numeric"></label>')
+        parts.append('</fieldset>')
+    else:
+        parts.append(f'<p>Time entries to delete · {batch.entries}</p><input type="hidden" name="todo" value="destroy">')
+    parts.append('<div class="actions"><a href="/issues">Cancel</a>'
+                 '<button type="submit" name="confirm" value="1">Permanently delete issues</button></div></form>')
+    return page(parts, 422 if error else 200)
+
+
+def bulk_delete(path, method, credential, query, headers, body, *, host, files):
+    saving = method in ("POST", "DELETE")
+    if saving:
+        check_form_request(headers, host)
+    if (saving and query) or len(query) > 8192:
+        raise InvalidProjectQuery
+    try:
+        pairs = parse_qsl((body if saving else query).decode("ascii"), keep_blank_values=True,
+                          strict_parsing=True, max_num_fields=104, errors="strict")
+    except ValueError as error:
+        raise InvalidProjectQuery from error
+    params = selection(pairs)
+    ids = selected_ids(params)
+    if saving:
+        if params.pop("confirm", None) != "1" or "todo" not in params:
+            raise InvalidProjectQuery
+        submitted = params.pop("revision", None)
+        if params.get("reassign_to_id") == "":
+            del params["reassign_to_id"]
+        action, target = time_options(params)
+    elif params:
+        raise InvalidProjectQuery
+    operation = WriteOperation.DELETE_ISSUE if saving else None
+    with (FileChanges(path, files) as storage,
+          authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
+        batch = prepare_deletion(db, caller, ids)
+        revision, attachments = _revision(db, batch, caller.user["id"])
+        if not saving:
+            return _review(db, batch, revision, attachments)
+        if submitted != revision:
+            query = urlencode({"ids[]": ids}, doseq=True)
+            return page([_start("Review changes", DELETE_STYLE), '<h1>Review changes</h1>',
+                         '<p role="alert">The issues or their records have changed. Nothing was deleted.</p>',
+                         f'<a href="/issues/bulk_delete?{escape(query)}">Review selection again</a>'], 409)
+        if (batch.hours <= 0 and action != "destroy") or not apply_deletion(db, storage, batch, action, target):
+            return _review(db, batch, revision, attachments, error=True)
+        destination = f"/projects/{batch.pid}/issues" if batch.pid else "/issues"
+        return WriteResponse(302, location=destination.encode())

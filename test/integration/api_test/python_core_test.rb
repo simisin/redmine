@@ -176,6 +176,36 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'issue deletion in bulk handles selected descendants, siblings and shared logged time' do
+    https!
+    user = User.generate!(:language => 'en', :admin => true)
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    token = Token.create!(:user => user, :action => 'api')
+    with_settings(:notified_events => [], :webhooks_enabled => '0', :timelog_required_fields => []) do
+      attrs = {:project => project, :tracker_id => 1, :author => user, :status_id => 1}
+      parent = Issue.generate!(attrs.dup)
+      first, last, keep = Array.new(3) {Issue.generate!(attrs.merge(:parent_issue_id => parent.id))}
+      nested = Issue.generate!(attrs.merge(:parent_issue_id => first.id))
+      extra = Issue.generate!(attrs.dup)
+      entries = [first, nested, last, extra].map {|issue| TimeEntry.generate!(:issue => issue, :hours => 2)}
+      Issue.where(:project => project).update_all(:updated_on => 1.hour.ago)
+      selection = [last, nested, first].map {|issue| "ids[]=#{issue.id}"}.join('&')
+      steps = [
+        [:delete, "/issues.json?#{selection}&todo=reassign&reassign_to_id=#{nested.id}", nil, 406],
+        [:delete, "/issues.json?#{selection}&todo=reassign&reassign_to_id=#{keep.id}", nil, 204],
+        [:delete, "/issues.xml?ids[]=#{extra.id}&ids[]=#{keep.id}&todo=nullify", nil, 204]
+      ]
+      assert_issue_changes(steps, {'X-Redmine-API-Key' => token.value})
+      assert_empty parent.reload.children
+      assert_equal [nil] * 4, entries.map {|entry| entry.reload.issue_id}
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    project&.reload&.destroy!
+    user&.destroy!
+  end
+
   test 'issue deletion compares parent mail and subscriber events with Rails' do
     https!
     user = User.generate!(:language => 'en', :admin => true)
@@ -215,6 +245,18 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           messages = ActionMailer::Base.deliveries.drop(before)
           assert_equal messages.map {|mail| [mail.to.first, mail.subject]}, result.fetch('notification_mail')
           assert_equal [reader.mail], messages.flat_map(&:to)
+        end
+        first, second = Array.new(2) {Issue.generate!(attrs.dup)}
+        child = Issue.generate!(attrs.merge(:parent_issue_id => first.id))
+        TimeEntry.generate!(:issue => second, :user => user, :project => project, :hours => 1, :activity_id => 9)
+        clear_enqueued_jobs
+        selection = [first, child, second].map {|issue| "ids[]=#{issue.id}"}.join('&')
+        steps = [[:delete, "/issues.json?#{selection}", nil, 204]]
+        assert_resource_writes(steps, {'X-Redmine-API-Key' => token.value}, :issue, []) do |path, result|
+          jobs = enqueued_jobs.select {|job| job[:job] == WebhookJob}
+          assert_equal jobs.pluck(:args), result.fetch('hooks'), path
+          assert_equal 3, jobs.count {|job| JSON.parse(job[:args].last)['type'] == 'issue.deleted'}
+          assert_equal 1, jobs.count {|job| JSON.parse(job[:args].last)['type'] == 'time_entry.deleted'}
         end
       end
     end
@@ -6565,7 +6607,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           creation = writes and any(method == "POST" and path.split("?")[0].endswith(("/issues.json", "/issues.xml", "/issues"))
                                     for (method, _), path in zip(writes, sys.argv[7:]))
           updating = seed or version_callbacks or writes and any(
-              "/relations" in path or path.startswith("/issues/") and (method in ("PUT", "PATCH", "DELETE") or path.endswith(("/edit", "/bulk_update")))
+              "/relations" in path or path.startswith(("/issues/", "/issues.")) and (method in ("PUT", "PATCH", "DELETE") or path.endswith(("/edit", "/bulk_update")))
               for (method, _), path in zip(writes, sys.argv[7:])
           )
           wiki = writes and any("/wiki/" in path for path in sys.argv[7:])

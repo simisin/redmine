@@ -42,7 +42,7 @@ def check_form_request(headers, host):
         raise InvalidProjectQuery
 
 
-def decode_body(headers: list, body: bytes, *, json_fields, xml_fields, form_fields):
+def decode_body(headers: list, body: bytes, *, json_fields, xml_fields, form_fields, max_form_fields=100):
     types = [v.lower() for k, v in headers if k == b"content-type"]
     if len(types) != 1:
         raise InvalidProjectQuery
@@ -60,7 +60,7 @@ def decode_body(headers: list, body: bytes, *, json_fields, xml_fields, form_fie
             return xml_fields(ElementTree.fromstring(text))
         if media == b"application/x-www-form-urlencoded":
             return form_fields(parse_qsl(text, keep_blank_values=True, strict_parsing=True,
-                                         max_num_fields=100, errors="strict"))
+                                         max_num_fields=max_form_fields, errors="strict"))
     except (ValueError, RecursionError, ElementTree.ParseError) as exc:
         raise InvalidProjectQuery from exc
     raise InvalidProjectQuery

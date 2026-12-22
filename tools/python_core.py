@@ -37,6 +37,7 @@ from python_core_projects import (
 from python_core_resources import RESOURCE_PATH, read_resource
 from python_core_issue_deletion import delete_issue
 from python_core_issue_bulk import BULK_PATH, bulk_editor
+from python_core_issue_bulk_delete import bulk_delete
 from python_core_issue_editor import ISSUE_EDITOR_PATH, ISSUE_NEW_PATH, issue_editor, new_preview
 from python_core_issue_updates import update_issue
 from python_core_issue_writes import create_issue
@@ -254,6 +255,8 @@ class PythonCore:
         query_form = None
         if "off" not in (self.issue_mode, self.query_mode, self.query_write_mode):
             query_form = QUERY_FORM_PATH.fullmatch(path)
+        delete_form = ("off" not in (self.issue_mode, self.issue_delete_mode)
+                       and (path == "/issues/bulk_delete" or path == "/issues" and method == "DELETE"))
         issue_form = bulk = None
         creating = False
         if self.issue_mode != "off":
@@ -261,7 +264,7 @@ class PythonCore:
                 issue_form = ISSUE_EDITOR_PATH.fullmatch(path)
             if self.issue_update_mode != "off" or self.issue_write_mode != "off":
                 bulk = BULK_PATH.fullmatch(path)
-            if self.issue_write_mode != "off" and (not issue_form or issue_form["preview"]):
+            if not delete_form and self.issue_write_mode != "off" and (not issue_form or issue_form["preview"]):
                 candidate = ISSUE_NEW_PATH.fullmatch(path)
                 if candidate and (not candidate["preview"] or
                                   not candidate["key"] and new_preview(scope.get("query_string", b""))):
@@ -288,7 +291,7 @@ class PythonCore:
             creating = False
         dynamic = (project or action or resource or queries or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or fields or watcher or binary or download
-                   or document_upload or comment or wiki_action or editor or issue_form or query_form or bulk)
+                   or document_upload or comment or wiki_action or editor or issue_form or query_form or bulk or delete_form)
         expected = encoded_download_path(download) if download and download.re is DOWNLOAD_PATH else path.encode()
         raw = scope.get("raw_path", expected)
         wiki_view = linked and reader in (read_wiki_history, read_wiki_view)
@@ -325,7 +328,7 @@ class PythonCore:
         elif linked and reader is read_news:
             write_mode = self.news_write_mode
         elif linked and reader is read_issues:
-            if linked["id"]:
+            if linked["id"] or method == "DELETE" and not linked["key"]:
                 write_mode = self.issue_delete_mode if method == "DELETE" else self.issue_update_mode
             else:
                 write_mode = self.issue_write_mode
@@ -339,7 +342,9 @@ class PythonCore:
             write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
-        if bulk:
+        if delete_form:
+            allowed = ("DELETE",) if path == "/issues" else ("GET", "HEAD", "POST")
+        elif bulk:
             allowed = ("POST", "PATCH") if bulk["save"] else ("GET", "HEAD", "POST")
         elif query_form:
             if not (query_form["new"] or query_form["edit"]):
@@ -375,8 +380,8 @@ class PythonCore:
             else:
                 if self.issue_update_mode != "off":
                     allowed += ("PUT", "PATCH")
-                if self.issue_delete_mode != "off":
-                    allowed += ("DELETE",)
+            if self.issue_delete_mode != "off" and not linked["key"]:
+                allowed += ("DELETE",)
         elif resource_write and linked and reader is read_wiki:
             allowed += ("PUT", "PATCH", "DELETE")
         elif resource_write and (time_entry or membership or group or linked):
@@ -389,8 +394,8 @@ class PythonCore:
             return await respond(405, extra=((b"allow", ", ".join(allowed).encode()),))
         length = 0
         lengths = [v for k, v in headers if k == b"content-length"]
-        optional_body = action or wiki_action or (method == "DELETE" and not query_form)
-        editing = editor or issue_form or query_form or bulk
+        optional_body = action or wiki_action or (method == "DELETE" and not query_form and not delete_form)
+        editing = editor or issue_form or query_form or bulk or delete_form
         if (not optional_body and method in ("POST", "PUT", "PATCH", "DELETE")) or resource_write and lengths:
             digits = 9 if binary else 6 if editing else 4
             if len(lengths) != 1 or not 1 <= len(lengths[0]) <= digits or not lengths[0].isdigit():
@@ -447,6 +452,10 @@ class PythonCore:
                 mode = "off"
                 if query_form:
                     if not (_accepts(self.query_write_mode, header) and _accepts(self.query_mode, header)):
+                        return await respond(403)
+                    mode = self.issue_mode
+                elif delete_form:
+                    if not _accepts(self.issue_delete_mode, header):
                         return await respond(403)
                     mode = self.issue_mode
                 elif bulk:
@@ -519,12 +528,17 @@ class PythonCore:
                     nometa = any(k == b"x-redmine-nometa" for k, _ in headers)
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
-                    if query_form or bulk:
+                    if query_form or bulk or delete_form:
+                        if delete_form:
+                            files = self.files if _accepts(self.attachment_write_mode, header) else None
+                            handler = partial(bulk_delete, self.database, files=files)
+                        elif bulk:
+                            handler = partial(bulk_editor, self.database, bulk, language=language,
+                                              allow_copy=allow_copy, allow_edit=allow_edit)
+                        else:
+                            handler = partial(query_editor, self.database, query_form)
                         result = await asyncio.to_thread(
-                            partial(bulk_editor, language=language, allow_copy=allow_copy,
-                                    allow_edit=allow_edit) if bulk else query_editor,
-                            self.database, bulk or query_form,
-                            method, credential, raw_query, headers, bytes(payload), host=self.host,
+                            handler, method, credential, raw_query, headers, bytes(payload), host=self.host,
                         )
                         if isinstance(result, WikiDocument):
                             return await respond(result.status, result.content, result.headers())
@@ -674,6 +688,7 @@ class PythonCore:
                             if reader is read_issue_list:
                                 reader = partial(reader, queries_enabled=_accepts(self.query_mode, header),
                                                  bulk_enabled=_accepts(self.issue_update_mode, header),
+                                                 delete_enabled=_accepts(self.issue_delete_mode, header),
                                                  query_writes=_accepts(self.query_write_mode, header),
                                                  creation_enabled=_accepts(self.issue_write_mode, header))
                             elif issue_view:

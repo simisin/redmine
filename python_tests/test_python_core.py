@@ -2986,6 +2986,169 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return credentials
 
+    async def test_issue_bulk_delete_confirmation_checks_scope_and_stale_inventory(self):
+        oauth, key, _ = self._deletion_credentials()
+        self.db.executescript("""
+            ALTER TABLE time_entries ADD COLUMN updated_on TEXT;
+            UPDATE issues SET subject='Hidden child' WHERE id=5;
+            UPDATE issues SET subject='Check <review>' WHERE id=1;
+        """)
+        path = "/issues/bulk_delete"
+        url = path + "?ids[]=1&ids[]=2"
+        headers = {**oauth, "Origin": "https://redmine.example"}
+        async with self._issue_editor_client() as client:
+            self.assertEqual(404, (await client.get(url, headers=oauth)).status_code)
+            self.assertNotIn("Delete selected issues", (await client.get("/issues", headers=oauth)).text)
+            self.assertEqual(405, (await client.delete("/issues.json?ids[]=1", headers=oauth)).status_code)
+        async with self._account_client(issue_mode="oauth+api-key", issue_delete_mode="oauth") as client:
+            self.assertEqual(401, (await client.get(url)).status_code)
+            self.assertEqual(403, (await client.get(url, headers=key)).status_code)
+            self.assertEqual(200, (await client.head(url, headers=oauth)).status_code)
+            listing = await client.get("/issues", headers=oauth)
+            self.assertIn('formaction="/issues/bulk_delete"', listing.text)
+            self.assertNotIn("Edit selected issues", listing.text)
+            page = await client.get(url, headers=oauth)
+            self.assertEqual(200, page.status_code)
+            self.assertIn("Check &lt;review&gt;", page.text)
+            self.assertNotIn("Hidden child", page.text)
+            self.assertIn("Issues to delete permanently · 3", page.text)
+            self.assertIn("21.5 hours", page.text)
+            revision = page.text.split('name="revision" value="')[1].split('"')[0]
+            data = {"ids[]": ["1", "2"], "todo": "nullify", "revision": revision, "confirm": "1"}
+            self.assertEqual(403, (await client.post(path, headers=oauth, data=data)).status_code)
+            for extra in ({"confirm": "0"}, {"todo": ["nullify", "destroy"]}, {"other": "1"}):
+                self.assertEqual(400, (await client.post(path, headers=headers, data={**data, **extra})).status_code)
+            for change in ("UPDATE issues SET lock_version=1 WHERE id=5",
+                           "UPDATE time_entries SET hours=3 WHERE id=2",
+                           "INSERT INTO attachments(container_type,container_id) VALUES('Issue',5)"):
+                self.db.execute(change)
+                self.db.commit()
+                before = list(self.db.iterdump())
+                conflict = await client.post(path, headers=headers, data=data)
+                self.assertEqual(409, conflict.status_code)
+                self.assertIn("Nothing was deleted.", conflict.text)
+                self.assertIn("/issues/bulk_delete?ids%5B%5D=1&amp;ids%5B%5D=2", conflict.text)
+                self.assertEqual(before, list(self.db.iterdump()))
+                page = await client.get(url, headers=oauth)
+                data["revision"] = page.text.split('name="revision" value="')[1].split('"')[0]
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+            self.assertEqual(403, (await client.post(path, headers=headers, data=data)).status_code)
+        self.assertEqual((5,), self.db.execute("SELECT count(*) FROM issues").fetchone())
+
+    async def test_issue_bulk_delete_reassign_and_repeat(self):
+        oauth, _, _ = self._deletion_credentials()
+        self.db.executescript("""
+            ALTER TABLE time_entries ADD COLUMN updated_on TEXT;
+            UPDATE issues SET project_id=1 WHERE id IN (3,4);
+            INSERT INTO settings VALUES('timelog_required_fields','---\n- issue_id\n');
+        """)
+        headers = {**oauth, "Origin": "https://redmine.example"}
+        async with self._account_client(issue_mode="oauth", issue_delete_mode="oauth") as client:
+            page = await client.get("/issues/bulk_delete?ids[]=1&ids[]=3", headers=oauth)
+            self.assertEqual(200, page.status_code)
+            self.assertNotIn('value="nullify"', page.text)
+            revision = page.text.split('name="revision" value="')[1].split('"')[0]
+            data = {"ids[]": ["1", "3"], "revision": revision, "confirm": "1"}
+            before = list(self.db.iterdump())
+            for extra in ({"todo": "nullify"}, {"todo": "reassign", "reassign_to_id": "5"},
+                          {"todo": "reassign", "reassign_to_id": "3"}):
+                invalid = await client.post("/issues/bulk_delete", headers=headers, data={**data, **extra})
+                self.assertEqual(422, invalid.status_code)
+                self.assertEqual(before, list(self.db.iterdump()))
+            data.update(todo="reassign", reassign_to_id="4")
+            result = await client.request("DELETE", "/issues", headers=headers, data=data)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("/projects/1/issues", result.headers["location"])
+            self.assertEqual(404, (await client.post("/issues/bulk_delete", headers=headers, data=data)).status_code)
+        self.assertEqual([(4,)], self.db.execute("SELECT id FROM issues").fetchall())
+        self.assertEqual([(4, 1)] * 3, self.db.execute("SELECT issue_id,project_id FROM time_entries").fetchall())
+
+    async def test_issue_bulk_delete_api_selection_and_permission_on_covered_child(self):
+        oauth, key, _ = self._deletion_credentials()
+        self.db.executescript("""
+            UPDATE roles SET settings='---\npermissions_all_trackers:\n  delete_issues: ''0''\npermissions_tracker_ids:\n  delete_issues:\n  - 1\n' WHERE id=9;
+            UPDATE issues SET project_id=1 WHERE id=3;
+        """)
+        async with self._account_client(issue_delete_mode="oauth+api-key") as client:
+            for url, status in (("/issues.json", 400), ("/issues.xml?ids[]=1&ids[]=1", 400),
+                                ("/issues.json?ids[]=1&ids[]=5", 403), ("/issues.json?ids[]=1&ids[]=99", 404),
+                                ("/issues/1.json?ids[]=3", 400), ("/projects/1/issues.xml?ids[]=1", 405)):
+                self.assertEqual(status, (await client.delete(url, headers=oauth)).status_code, url)
+            for ids in ([], [1, True], [1, "1"], 1, list(range(1, 102))):
+                response = await client.request("DELETE", "/issues.json", headers=oauth, json={"ids": ids})
+                self.assertEqual(400, response.status_code)
+            self.assertEqual((5,), self.db.execute("SELECT count(*) FROM issues").fetchone())
+            response = await client.request("DELETE", "/issues.xml", headers=key,
+                                            json={"ids": [3, 2, 1], "todo": "nullify"})
+            self.assertEqual(204, response.status_code)
+        self.assertEqual([(4,)], self.db.execute("SELECT id FROM issues").fetchall())
+        self.assertEqual([(None,)] * 3, self.db.execute("SELECT issue_id FROM time_entries").fetchall())
+        self.assertEqual([1, 2, 5, 3], [json.loads(row[0])["data"]["issue"]["id"] for row in self.db.execute(
+            "SELECT payload FROM python_webhook_deliveries ORDER BY id")])
+
+    async def test_issue_bulk_delete_full_page_with_time_options(self):
+        oauth, _, _ = self._deletion_credentials()
+        self.db.executescript("""
+            UPDATE settings SET value='0' WHERE name='webhooks_enabled';
+            UPDATE issues SET project_id=1 WHERE id=4;
+        """)
+        self.db.executemany("INSERT INTO issues(id,project_id,is_private,root_id) VALUES(?,1,0,?)",
+                            [(iid, iid) for iid in range(10, 109)])
+        self.db.commit()
+        data = {"ids[]": [1, *range(10, 109)], "todo": "reassign", "reassign_to_id": "4"}
+        async with self._account_client(issue_delete_mode="oauth") as client:
+            response = await client.request("DELETE", "/issues.json", headers=oauth, data=data)
+            self.assertEqual(204, response.status_code)
+        self.assertEqual([(3,), (4,)], self.db.execute("SELECT id FROM issues ORDER BY id").fetchall())
+        self.assertEqual([(4,)] * 3, self.db.execute("SELECT issue_id FROM time_entries").fetchall())
+
+    async def test_issue_bulk_delete_mixed_projects_global_hours_and_atomic_limits(self):
+        oauth, _, _ = self._deletion_credentials()
+        self.db.executescript("""
+            UPDATE issues SET project_id=1 WHERE id=4;
+            UPDATE time_entries SET hours=0 WHERE issue_id IN (1,2,5);
+            INSERT INTO time_entries(id,issue_id,project_id,hours) VALUES(4,3,2,2);
+        """)
+        async with self._account_client(issue_delete_mode="oauth") as client:
+            url = "/issues.json?ids[]=3&ids[]=1"
+            before = list(self.db.iterdump())
+            self.assertEqual(406, (await client.delete(url + "&todo=reassign&reassign_to_id=4",
+                                                       headers=oauth)).status_code)
+            with patch("python_core_issue_deletion.MAX_ROWS", 3):
+                self.assertEqual(503, (await client.delete(url, headers=oauth)).status_code)
+            with patch("python_core_webhooks.MAX_ROWS", 2):
+                self.assertEqual(503, (await client.delete(url, headers=oauth)).status_code)
+            self.assertEqual(before, list(self.db.iterdump()))
+            self.assertEqual(204, (await client.delete(url + "&todo=nullify", headers=oauth)).status_code)
+        self.assertEqual([(None,)] * 4, self.db.execute("SELECT issue_id FROM time_entries").fetchall())
+
+    async def test_issue_bulk_delete_attachment_rollback_and_concurrent_confirmation(self):
+        oauth, key, root = self._deletion_credentials()
+        self.db.executescript("""
+            ALTER TABLE time_entries ADD COLUMN updated_on TEXT;
+            UPDATE issues SET project_id=1 WHERE id=3;
+        """)
+        async with self._account_client(issue_mode="oauth", issue_delete_mode="oauth", files=root,
+                                        attachment_write_mode="oauth+api-key") as client:
+            upload = await self._binary(client, key, b"batch file")
+            filename = self._disk_file(root, upload["id"])
+            self.db.execute("UPDATE attachments SET container_type='Issue',container_id=3 WHERE id=?", (upload["id"],))
+            self.db.commit()
+            url = "/issues/bulk_delete"
+            page = await client.get(url + "?ids[]=1&ids[]=3", headers=oauth)
+            self.assertIn("Attachments to remove · 1", page.text)
+            revision = page.text.split('name="revision" value="')[1].split('"')[0]
+            headers = {**oauth, "Origin": "https://redmine.example"}
+            data = {"ids[]": ["1", "3"], "revision": revision, "confirm": "1", "todo": "destroy"}
+            before = list(self.db.iterdump())
+            with patch("python_core_webhooks.MAX_ROWS", 3):
+                self.assertEqual(503, (await client.post(url, headers=headers, data=data)).status_code)
+            self.assertEqual(before, list(self.db.iterdump()))
+            self.assertEqual(b"batch file", filename.read_bytes())
+            responses = await asyncio.gather(*(client.post(url, headers=headers, data=data) for _ in range(2)))
+            self.assertEqual([302, 404], sorted(r.status_code for r in responses))
+            self.assertFalse(filename.exists())
+
     async def test_issue_delete_modes_scopes_and_invalid_time_choices(self):
         oauth, key, _ = self._deletion_credentials()
         path = "/issues/1.json"
