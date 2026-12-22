@@ -10,22 +10,30 @@ from pathlib import Path
 from python_catalog import MAX_ROWS
 from python_core_attachments import thumbnail_kind
 from python_core_auth import authenticated_snapshot
-from python_core_content_writes import _content_settings, _uploads
+from python_core_content_writes import _authorize, _content_settings, _uploads
 from python_core_issue_fields import custom_controls, custom_html
 from python_core_issue_form import can_edit, controls, parent_value, transfer_choices
 from python_core_issue_includes import _rows, issue_prose
+from python_core_issue_new import CONTEXT, draft
 from python_core_issue_updates import editor_context, issue_source, update_issue
 from python_core_issue_view import issue_markup
+from python_core_issue_writes import create_issue
+from python_core_issues import project_access
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable, query_parameters
 from python_core_time_policy import default_activity
 from python_core_wiki_editor import EDITOR_STYLE, FORM_POLICY
 from python_core_wiki_export import WikiDocument, _render, wiki_format
 from python_core_wiki_render import MAX_OUTPUT, _start
+from python_core_write_fields import decode_creation
 from python_core_writes import WriteResponse, decode_body, identifier, unique_fields
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
 ISSUE_EDITOR_PATH = re.compile(r"/issues/(?:(?P<id>[1-9][0-9]{0,18})/edit|(?P<preview>preview))")
+ISSUE_NEW_PATH = re.compile(
+    r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100}))?/issues"
+    r"(?:/(?P<new>new)|/(?P<copy>[1-9][0-9]{0,18})/copy|/(?P<preview>preview))?"
+)
 SCRIPT = Path(__file__).with_suffix(".js")
 STYLE = """
 main{box-shadow:0 2px 12px #162f4712}header{border-bottom:1px solid #dbe4ec;margin-bottom:1.5rem}
@@ -50,6 +58,8 @@ def _preview_files(db, access, issue, data, files, downloads, thumbnails):
     if (removed or uploads) and files is None:
         raise ProjectUnavailable
     excluded = {identifier(aid) for aid in removed}
+    if excluded and issue["id"] is None:
+        raise ProjectUnavailable
     if excluded:
         available = controls(db, access, issue, True, False, requested=data).get("deleted_attachment_ids", {})
         if not excluded.issubset(available):
@@ -100,23 +110,71 @@ def _preview(db, caller, access, issue, headers, body, language, files, download
     return issue_markup(db, caller, issue["project_id"], blocks, items, language, wiki_enabled, downloads, thumbnails)
 
 
+def new_preview(query):
+    try:
+        params = query_parameters(query, {"issue_id", "project_id"})
+    except InvalidProjectQuery:
+        return False
+    return "issue_id" not in params and "project_id" in params
+
+
+def _new_form(path, route, credential, query, method, headers, body, files):
+    params = query_parameters(query, {*CONTEXT, "copy_from", "lock_version", "issue[tracker_id]", "issue[status_id]"})
+    for name in ("tracker_id", "status_id"):
+        nested = f"issue[{name}]"
+        if nested in params:
+            if name in params:
+                raise InvalidProjectQuery
+            params[name] = params.pop(nested)
+    if route["copy"]:
+        if "copy_from" in params:
+            raise InvalidProjectQuery
+        params["copy_from"] = route["copy"]
+    if method == "POST":
+        selected = decode_creation(headers, body, params, {"copy_from"})
+        if selected.keys() - {*CONTEXT, "lock_version"} or selected.keys() & params.keys():
+            raise InvalidProjectQuery
+        params.update(selected)
+    key = params.pop("project_id", route["key"])
+    if key is not None and (type(key) not in (int, str) or not re.fullmatch("[a-zA-Z0-9_-]{1,100}", str(key))):
+        raise InvalidProjectQuery
+    if route["key"] and route["key"] != str(key):
+        raise InvalidProjectQuery
+    with authenticated_snapshot(path, credential) as (db, caller):
+        result = draft(db, caller, str(key) if key is not None else None, params, files is not None)
+        if result is None:
+            return WriteResponse(409)
+        project, issue, fields, custom, selection = result
+        return _form(project, issue, fields, wiki_format(db), None, custom, selection)
+
+
 def issue_editor(path, route, method, credential, query, headers, body, language, *,
-                 host, files, downloads, thumbnails, allow_time, wiki_enabled):
+                 host, files, downloads, thumbnails, allow_time, wiki_enabled, creating=False):
     origins = [value.lower() for name, value in headers if name == b"origin"]
     if origins and origins != [b"https://" + host]:
         raise ProjectUnavailable
+    if creating and not route["preview"]:
+        if route["new"] or route["copy"]:
+            return _new_form(path, route, credential, query, method, headers, body, files)
+        return create_issue(path, {"key": route["key"], "format": "json"}, method, credential, query, headers,
+                            body, language, files=files, host=host, thumbnails=thumbnails, editor=True)
     if route["preview"]:
         params = query_parameters(query, {"issue_id", "project_id"})
-        iid = identifier(params.get("issue_id"))
+        iid = None if creating else identifier(params.get("issue_id"))
     else:
         iid = identifier(route["id"])
         if method == "POST":
             return update_issue(path, {"id": iid, "format": "json"}, "PATCH", credential, query, headers,
                                 body, language, files=files, allow_time=allow_time, editor=True)
     with authenticated_snapshot(path, credential) as (db, caller):
-        project, access, issue = issue_source(db, caller, iid)
-        if not can_edit(access, issue):
-            raise ProjectUnavailable
+        if creating:
+            project, _ = _authorize(db, caller, params["project_id"], "issue_tracking", "add_issues")
+            access = project_access(db, caller=caller, project_id=project["id"])
+            issue = {"project_id": project["id"], "id": None}
+        else:
+            project, access, issue = issue_source(db, caller, iid)
+            if not can_edit(access, issue):
+                raise ProjectUnavailable
         if route["preview"]:
             if params.get("project_id") not in (None, project["identifier"], str(project["id"])):
                 raise InvalidProjectQuery
@@ -172,26 +230,45 @@ def _textarea(field, label, text, rows):
 
 
 def _form(project, issue, fields, formatting, activity, custom, selection):
-    iid = _id(issue["id"])
+    creating = issue["id"] is None
+    iid = "" if creating else _id(issue["id"])
+    source = fields.get("copy_from")
     version = issue["lock_version"]
-    if type(version) is not int or version < 0:
+    if (source or not creating) and (type(version) is not int or version < 0):
         raise ValueError("Invalid lock version")
     nonce = secrets.token_urlsafe(24)
     policy = FORM_POLICY + f"; script-src 'nonce-{nonce}'; connect-src 'self'; img-src 'self'".encode()
-    title = escape(_text(issue["subject"], required=True))
-    parts = [_start(f"Edit issue #{iid}", EDITOR_STYLE + STYLE), f"""
-<header><a href="/issues/{iid}">{escape(_text(project["name"], required=True))} / #{iid}</a>
-<h1>Edit issue</h1><p>{title}</p></header>
-<form id="issue-form" action="/issues/{iid}/edit" method="post" data-issue="{iid}" data-selection="{escape(json.dumps(selection))}">
-<input type="hidden" id="issue_lock_version" name="issue[lock_version]" value="{version}">
-<noscript>Enable JavaScript to preview and save changes.</noscript>"""]
+    title = escape(_text(issue["subject"] or "", required=not creating))
+    name = escape(_text(project["name"], required=True))
+    if creating:
+        heading = f"Copy issue #{source}" if source else "New issue"
+        action = f'/projects/{_id(project["id"])}/issues'
+        back = f"/issues/{source}" if source else action + "/new"
+        cancel = "Cancel" if source else "Start over"
+        caption = name
+        save = "Create issue"
+    else:
+        heading = "Edit issue"
+        action = f"/issues/{iid}/edit"
+        back = f"/issues/{iid}"
+        cancel = "Cancel"
+        caption = f"{name} / #{iid}"
+        save = "Save changes"
+    parts = [_start(heading, EDITOR_STYLE + STYLE), f"""
+<header><a href="{back}">{caption}</a>
+<h1>{heading}</h1><p>{title}</p></header>
+<form id="issue-form" action="{action}" method="post" data-issue="{iid}" data-copy-from="{source or ''}"
+      data-selection="{escape(json.dumps(selection))}">"""]
+    if version is not None:
+        parts.append(f'<input type="hidden" id="issue_lock_version" name="issue[lock_version]" value="{version}">')
+    parts.append("<noscript>Enable JavaScript to preview and save changes.</noscript>")
     context = []
     for key, label in (("project_id", "Project"), ("tracker_id", "Tracker"), ("status_id", "Status")):
         if key in fields:
             context.append(_select(key, label, fields[key], issue[key], optional=False))
     if context:
         parts.append('<div class="grid">' + "".join(context) + '</div>')
-    if selection:
+    if selection and not creating:
         parts.append('<button type="button" data-reset>Restore original project, tracker and status</button>')
     if "subject" in fields:
         parts.append(f'<label>Subject<input name="issue[subject]" id="issue_subject" value="{title}" '
@@ -228,15 +305,30 @@ def _form(project, issue, fields, formatting, activity, custom, selection):
         if "private_notes" in fields:
             parts.append('<label class="check"><input type="checkbox" id="issue_private_notes" '
                          'name="issue[private_notes]" value="1">Private notes</label>')
+    if fields.get("copy_options"):
+        parts.append('<fieldset><legend>Copy options</legend>')
+        for key, label in fields["copy_options"].items():
+            parts.append(f'<label class="check"><input type="checkbox" name="{key}" id="{key}" '
+                         f'data-copy-option value="1" checked>{label}</label>')
+        parts.append("</fieldset>")
+    if fields.get("watchers"):
+        parts.append('<fieldset><legend>Watchers</legend><div class="grid">')
+        for uid, label in fields["watchers"].items():
+            checked = " checked" if uid in fields["selected_watchers"] else ""
+            parts.append(f'<label class="check"><input type="checkbox" name="issue[watcher_user_ids][]" '
+                         f'value="{_id(uid)}"{checked}>{escape(label)}</label>')
+        parts.append("</div></fieldset>")
     if "uploads" in fields:
         parts.append('<fieldset><legend>Attachments</legend><label>Upload files<input type="file" multiple id="files"></label>')
         for aid, filename in fields.get("deleted_attachment_ids", {}).items():
             parts.append(f'<label class="check"><input type="checkbox" name="issue[deleted_attachment_ids][]" '
                          f'value="{aid}">Remove {escape(filename)}</label>')
         parts.append("</fieldset>")
+    info = escape(formatting) + (f" · Version {version}" if version is not None else "")
+    more = '<button type="submit" data-continue disabled>Create and continue</button>' if creating else ""
     parts.append(f"""<p role="status" id="message" aria-live="polite"></p>
-<div class="actions footer"><button type="submit" disabled>Save changes</button>
-<a href="/issues/{iid}">Cancel</a><small>{escape(formatting)} · Version {version}</small></div>
+<div class="actions footer"><button type="submit" disabled>{save}</button>{more}
+<a href="{back}">{cancel}</a><small>{info}</small></div>
 </form><script nonce="{nonce}">{SCRIPT.read_text(encoding="utf-8")}</script></main></body></html>""")
     content = "".join(parts).encode()
     if len(content) > MAX_OUTPUT:

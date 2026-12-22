@@ -10,8 +10,10 @@ from python_catalog import MAX_BODY
 from python_core_attachments import encoded_filename
 from python_core_downloads import CSP
 from python_core_issue_form import can_edit
+from python_core_issue_includes import _rows
+from python_core_issue_moves import allowed
 from python_core_issue_updates import issue_source
-from python_core_issues import read_issues
+from python_core_issues import project_access, read_issues
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row
 from python_core_resources import project_wiki, resource_permissions
 from python_core_wiki_attachments import image_index, prepare_images
@@ -24,6 +26,7 @@ from python_tracker_xml_route import _text
 
 ISSUE_VIEW_PATH = re.compile(r"/issues/(?P<id>[0-9]{1,19})(?:\.(?P<format>html))?")
 STYLE = """
+nav{display:flex;gap:1rem;flex-wrap:wrap;margin-bottom:.75rem;font-weight:600}
 header{border-bottom:1px solid #cedbe7;padding-bottom:1rem}
 header p{margin:.35rem 0;color:#425b70;font-weight:600}h1{margin:.5rem 0 1rem}
 dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(12rem,100%),1fr));gap:1rem;
@@ -132,7 +135,7 @@ def _wiki_context(db, caller, pid, texts, downloads, thumbnails):
     return links, includes, resolve_recent(db, caller, project, sources)
 
 
-def _prepare(db, caller, issue, language, *, wiki_enabled, downloads, thumbnails, editor_enabled):
+def _prepare(db, caller, issue, language, *, wiki_enabled, downloads, thumbnails, editor_enabled, creation_enabled):
     if editor_enabled:
         try:
             _, access, row = issue_source(db, caller, issue["id"])
@@ -152,7 +155,19 @@ def _prepare(db, caller, issue, language, *, wiki_enabled, downloads, thumbnails
             blocks[f'journal-{entry["id"]}-notes'] = entry["notes"]
     payload = issue_markup(db, caller, issue["project"]["id"], blocks, issue.get("attachments", []),
                            language, wiki_enabled, downloads, thumbnails, history_size)
-    return issue, statuses, payload, editor_enabled
+    actions = []
+    iid = issue["id"]
+    pid = issue["project"]["id"]
+    if editor_enabled:
+        actions.append((f"/issues/{iid}/edit", "Edit"))
+    if creation_enabled and db.execute("SELECT 1 FROM projects WHERE id=? AND status=1", (pid,)).fetchone():
+        access = project_access(db, caller=caller, project_id=pid)
+        trackers = _rows(db, "SELECT tracker_id FROM projects_trackers WHERE project_id=?", (pid,))
+        if any(allowed(access, {"project_id": pid, "tracker_id": tid}, "add_issues") for tid, in trackers):
+            actions.append((f"/projects/{pid}/issues/new", "New issue"))
+            if access.permits(pid, "copy_issues"):
+                actions.append((f"/projects/{pid}/issues/{iid}/copy", "Copy"))
+    return issue, statuses, payload, actions
 
 
 def issue_markup(db, caller, pid, blocks, files, language, wiki_enabled, downloads, thumbnails, history_size=0):
@@ -180,17 +195,18 @@ def issue_markup(db, caller, pid, blocks, files, language, wiki_enabled, downloa
                 issues=resolve_issues(db, caller, texts, language, formatting))
 
 
-def _summary(issue, statuses, fragments, downloads, editor_enabled):
+def _summary(issue, statuses, fragments, downloads, actions):
     reference = f'{issue["tracker"]["name"]} #{issue["id"]}'
     subject = escape(issue["subject"])
     badge = " · Private" if issue["is_private"] else ""
     ratio = issue["done_ratio"]
     if type(ratio) is not int or not 0 <= ratio <= 100:
         raise ValueError("Invalid issue progress")
-    edit = f'<a class="journal-link" href="/issues/{issue["id"]}/edit">Edit</a>' if editor_enabled else ""
+    links = "".join(f'<a href="{url}">{label}</a>' for url, label in actions)
+    nav = f'<nav aria-label="Issue actions">{links}</nav>' if links else ""
     parts = [
         _start(f'{reference} · {issue["subject"]}', STYLE),
-        f'<header>{edit}<p>{escape(issue["project"]["name"])} · {escape(reference)}{badge}</p><h1>{subject}</h1>',
+        f'<header>{nav}<p>{escape(issue["project"]["name"])} · {escape(reference)}{badge}</p><h1>{subject}</h1>',
         f'<progress aria-label="Progress" max="100" value="{ratio}"></progress>{ratio}% complete</header><dl>',
     ]
     for label, value in _fields(issue):
@@ -219,15 +235,15 @@ def _summary(issue, statuses, fragments, downloads, editor_enabled):
 
 
 def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
-                    credential, downloads, wiki_enabled=False, editor_enabled=False):
+                    credential, downloads, wiki_enabled=False, editor_enabled=False, creation_enabled=False):
     if query:
         raise InvalidProjectQuery
     includes = b"include=children,journals" + (b",attachments" if downloads else b"")
     prepare = partial(_prepare, wiki_enabled=wiki_enabled, downloads=downloads, thumbnails=thumbnails,
-                      editor_enabled=editor_enabled)
-    issue, statuses, payload, editor_enabled = read_issues(
+                      editor_enabled=editor_enabled, creation_enabled=creation_enabled)
+    issue, statuses, payload, actions = read_issues(
         path, route, includes, nometa, origin, thumbnails, language, credential=credential, render_detail=prepare,
     )
     # Release the snapshot before starting the isolated formatter.
     fragments = json.loads(_render(payload)) if payload else {}
-    return _summary(issue, statuses, fragments, downloads, editor_enabled)
+    return _summary(issue, statuses, fragments, downloads, actions)

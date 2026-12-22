@@ -57,16 +57,16 @@ def _definitions(db, pid, tid):
     """, (pid, tid))
 
 
-def custom_controls(db, access, issue, source_access, source, rules):
-    if not editable(access, issue):
+def custom_controls(db, access, issue, source_access, source, rules, *, creating=False):
+    if not creating and not editable(access, issue):
         return {}
     pid, tid = issue["project_id"], issue["tracker_id"]
-    original = source["project_id"], source["tracker_id"]
+    original = (source["project_id"], source["tracker_id"]) if source else None
     fields = _definitions(db, pid, tid)
-    prior = fields if original == (pid, tid) else _definitions(db, *original)
+    prior = fields if original == (pid, tid) else _definitions(db, *original) if source else []
     retained = {field["id"] for field in prior}
     roles = {r["id"] for r in access.roles[pid]}
-    previous_roles = {r["id"] for r in source_access.roles[original[0]]}
+    previous_roles = {r["id"] for r in source_access.roles[original[0]]} if source else set()
     grants = defaultdict(set)
     for fid, role in _rows(db, """
         SELECT r.custom_field_id,r.role_id FROM custom_fields_roles r JOIN custom_fields f ON f.id=r.custom_field_id
@@ -76,7 +76,7 @@ def custom_controls(db, access, issue, source_access, source, rules):
     stored = defaultdict(list)
     for fid, value in _rows(db, """
         SELECT custom_field_id,value FROM custom_values WHERE customized_type='Issue' AND customized_id=? ORDER BY id
-    """, (issue["id"],), MAX_VALUES):
+    """, (source["id"] if source else None,), MAX_VALUES):
         stored[fid].append(value)
     today = local_day(db, access.uid, datetime.now(UTC))
     result = {}

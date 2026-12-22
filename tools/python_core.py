@@ -36,7 +36,7 @@ from python_core_projects import (
 )
 from python_core_resources import RESOURCE_PATH, read_resource
 from python_core_issue_deletion import delete_issue
-from python_core_issue_editor import ISSUE_EDITOR_PATH, issue_editor
+from python_core_issue_editor import ISSUE_EDITOR_PATH, ISSUE_NEW_PATH, issue_editor, new_preview
 from python_core_issue_updates import update_issue
 from python_core_issue_writes import create_issue
 from python_core_issue_view import ISSUE_VIEW_PATH, read_issue_view
@@ -248,8 +248,16 @@ class PythonCore:
         if self.wiki_mode != "off" and self.wiki_write_mode != "off":
             editor = WIKI_EDITOR_PATH.fullmatch(path)
         issue_form = None
-        if self.issue_mode != "off" and self.issue_update_mode != "off":
-            issue_form = ISSUE_EDITOR_PATH.fullmatch(path)
+        creating = False
+        if self.issue_mode != "off":
+            if self.issue_update_mode != "off":
+                issue_form = ISSUE_EDITOR_PATH.fullmatch(path)
+            if self.issue_write_mode != "off" and (not issue_form or issue_form["preview"]):
+                candidate = ISSUE_NEW_PATH.fullmatch(path)
+                if candidate and (not candidate["preview"] or
+                                  not candidate["key"] and new_preview(scope.get("query_string", b""))):
+                    issue_form = candidate
+                    creating = True
         wiki_action = None
         if self.wiki_action_mode != "off" and method not in ("GET", "HEAD"):
             wiki_action = WIKI_ACTION_PATH.fullmatch(path)
@@ -317,7 +325,11 @@ class PythonCore:
             write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
-        if editor or issue_form:
+        if creating and not (issue_form["preview"] or issue_form["new"] or issue_form["copy"]):
+            allowed = ("POST",)
+        elif creating and issue_form["copy"]:
+            allowed = ("GET", "HEAD")
+        elif editor or issue_form:
             allowed = ("POST", "PUT", "PATCH") if (editor or issue_form)["preview"] else ("GET", "HEAD", "POST")
         elif wiki_action:
             if linked:
@@ -414,7 +426,7 @@ class PythonCore:
                 header = credentials[0][0]
                 mode = "off"
                 if issue_form:
-                    if not _accepts(self.issue_update_mode, header):
+                    if not _accepts(self.issue_write_mode if creating else self.issue_update_mode, header):
                         return await respond(403)
                     mode = self.issue_mode
                 elif editor:
@@ -483,7 +495,7 @@ class PythonCore:
                             bytes(payload), language, host=self.host, thumbnails=self.thumbnails,
                             files=self.files if _accepts(self.attachment_write_mode, header) else None,
                             downloads=self.files is not None and _accepts(self.download_mode, header),
-                            allow_time=_accepts(self.time_entry_write_mode, header),
+                            allow_time=_accepts(self.time_entry_write_mode, header), creating=creating,
                             wiki_enabled=_accepts(self.wiki_mode, header),
                         )
                         if isinstance(result, WikiDocument):
@@ -622,6 +634,7 @@ class PythonCore:
                             if issue_view:
                                 reader = partial(reader, wiki_enabled=_accepts(self.wiki_mode, header),
                                                  editor_enabled=_accepts(self.issue_update_mode, header),
+                                                 creation_enabled=_accepts(self.issue_write_mode, header),
                                                  downloads=self.files is not None
                                                  and _accepts(self.download_mode, header))
                             elif reader is read_wiki_view:

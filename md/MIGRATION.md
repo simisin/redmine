@@ -302,6 +302,12 @@ The isolated thumbnail and Wiki workers block imports of both `PIL.ImageMath` an
 
 CI reports the advisory and allows only this finding on Pillow 13.0.0 while no fix is listed, until January 15, 2027 UTC. It checks both worker entry points and repeats the strict audit for all other findings. When a fixed release is available, update the pin, remove the temporary audit exception and rerun thumbnail, PDF and Wiki tests.
 
+#### New and copied issues
+
+Enable the issue reader and issue creation for the same HTTPS credential. Open `/issues/new`, `/projects/{key}/issues/new` or `/projects/{key}/issues/{source}/copy`. The global form chooses the first permitted project by default. The project, tracker and status selectors refresh the draft. The browser retains compatible edits and files. Project previews use `POST /issues/preview?project_id={id}`. Staging files also requires the attachment write switch.
+
+Submit to `POST /issues` or `POST /projects/{key}/issues`. A successful form write returns 201 and the new issue URL in `Location`. The browser opens the issue or starts another draft in the same project. Existing JSON and XML endpoints retain their response bodies. Copy forms require the original issue's lock version and copy permission. A stale source returns 409. Available options follow project permissions and the settings for links, attachments and subtasks. Cross-project copies omit custom values hidden on the source. Small project member lists and visible inherited watchers appear as checkboxes. Watcher search for larger teams remains pending.
+
 #### Issue editor and preview
 
 Enable both the authenticated issue reader and issue updates for the same HTTPS credential on a plugin-free SQLite copy. Use a trusted same-origin gateway that supplies the credential on the form, preview, upload and save requests. The page never embeds API keys or bearer tokens. Install `requirements-python-wiki.txt` for rich previews.
@@ -896,7 +902,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, add authenticated issue creation and copy forms. Compare defaults, project and tracker changes, watchers and copied values with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, add an authenticated HTML issue list with filtering, sorting, pagination and links to new issues and saved queries. Compare visible results and navigation with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

@@ -76,11 +76,7 @@ def _rules(db, roles, tracker, status):
             for field, grants in rules.items() if grants.keys() == roles}
 
 
-def workflow(db, access, pid, attrs, errors, *, source=None, child=False):
-    tracker = _tracker(db, access, pid, attrs.get("tracker_id"), source and source["tracker_id"], errors)
-    if not tracker:
-        return None, None, {}
-    role_ids = workflow_roles(db, access, pid)
+def initial_statuses(db, tracker, role_ids, *, child=False):
     # The reporter is the author. Assignment happens after the initial transition.
     choices = [] if child else _rows(db, f"""
         SELECT DISTINCT s.* FROM issue_statuses s JOIN workflows w ON w.new_status_id=s.id
@@ -90,11 +86,21 @@ def workflow(db, access, pid, attrs, errors, *, source=None, child=False):
     default = tracker["default_status_id"]
     if not choices:
         choices = _rows(db, "SELECT * FROM issue_statuses WHERE id=?", (default,))
+    return choices
+
+
+def workflow(db, access, pid, attrs, errors, *, source=None, child=False):
+    tracker = _tracker(db, access, pid, attrs.get("tracker_id"), source and source["tracker_id"], errors)
+    if not tracker:
+        return None, None, {}, []
+    role_ids = workflow_roles(db, access, pid)
+    choices = initial_statuses(db, tracker, role_ids, child=child)
     if not choices:
-        return tracker, None, {}
+        return tracker, None, {}, []
+    default = tracker["default_status_id"]
     allowed = {s["id"]: s for s in choices}
     status = allowed.get(_optional(attrs.get("status_id")), allowed.get(default, choices[0]))
-    return tracker, status, _rules(db, role_ids, tracker["id"], status["id"])
+    return tracker, status, _rules(db, role_ids, tracker["id"], status["id"]), choices
 
 
 def _assignable(db, pid, tracker, user, author, groups):
