@@ -110,6 +110,10 @@ class Caller:
     scopes: frozenset[str] | None
 
     @property
+    def uid(self) -> int:
+        return self.user["id"]
+
+    @property
     def admin(self) -> bool:
         return _boolean(self.user["admin"]) and (self.scopes is None or "admin" in self.scopes)
 

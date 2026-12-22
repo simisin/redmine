@@ -695,6 +695,31 @@ With subtask permission, use `#123` for an existing parent or a one-based data r
 
 Enable relation writes and grant `manage_issue_relations` to map relation columns. Separate references with commas and optionally append a delay such as `3 -2d` for precedes or follows. The limit is 2,048 declarations. Links are checked when both endpoints are available. Invalid or invisible links are skipped. Cancelling between batches leaves successful rows in place without links to unprocessed rows. Verify the resulting issue tree and links before resuming normal work.
 
+### User CSV imports
+
+Only active administrators can use `/users/imports/new`. For OAuth, grant the `admin` scope. Enable both `REDMINE_PYTHON_CORE_USER_INDEX_MODE` and `REDMINE_PYTHON_CORE_USER_IMPORT_MODE` for the same credential (`oauth` or `oauth+api-key`). User imports default to off. Install the Python front controller requirements and initialize the notification table on the private standalone SQLite copy.
+
+```sh
+python3 tools/python_core_user_mail.py init "$REDMINE_PYTHON_CORE_SQLITE_DB"
+```
+
+Set `REDMINE_PYTHON_CORE_USER_IMPORT_KEY_FILE` to an absolute path outside the repository, database and served directories. Supply 32 random binary bytes in an owner-only regular file owned by the service account. Generate it once with exclusive creation, for example under a private service directory.
+
+```sh
+umask 077
+python3 -c 'import os, secrets; open(os.environ["REDMINE_PYTHON_CORE_USER_IMPORT_KEY_FILE"], "xb").write(secrets.token_bytes(32))'
+```
+
+All workers must use the same key. Keep it separate from database backups. The staged user CSV is encrypted with AES-GCM and bound to the administrator and import. Finish or cancel active imports before changing the key or switching back to Rails. The wizard shows column numbers and hides data rows. Check the original file against the mapping before confirming each batch. As with time entry imports, each file needs a header and each confirmation processes at most five rows.
+
+Map login, first name, last name and primary email. Optional fields include language, status (`active`, `registered` or `locked`), authentication source, password, required password change and supported user custom fields. A blank status means active. Administrator grants require an explicit column selection and confirmation. Invalid flags, unknown authentication sources, unsupported statuses, duplicate logins or addresses and policy violations fail the affected row. Use a separate password column and include all columns on every row, even when trailing values are empty. External accounts use their configured source. Local passwords retain the existing Redmine storage format for Rails compatibility. A blank local password leaves the account without a usable password until one is set.
+
+Select email instructions to notify active or registered accounts. This implementation omits plaintext passwords from mail and provides the login and available recovery links. Distribute any initial credentials separately. Creating an active administrator always queues security notices for active administrators. Run the following command once per pending message against a trusted loopback SMTP relay. Verify delivery before retrying an uncertain send.
+
+```sh
+python3 tools/python_core_user_mail.py deliver-next "$REDMINE_PYTHON_CORE_SQLITE_DB" --smtp-port 2525
+```
+
 ### Time entry forms and reports
 
 With both time entry modes enabled for the credential, select **Log time** from a spent time list. Start at `/time_entries/new` to choose a project, or open `/projects/{key}/time_entries/new` or `/issues/{id}/time_entries/new` directly. Authorized issue detail pages also link to the issue form. Project selection determines the available activities, workers and supported custom fields. Submit a same-origin URL-encoded POST to the corresponding collection. **Create and continue** retains the project, issue, date and activity. A validation error returns 422 and the form with the submitted values. The entry, custom values and any webhook deliveries share one transaction.
@@ -994,7 +1019,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, compare user CSV imports with Rails. Check administrator authorization, account activation, unique logins, required fields and credential delivery before enabling writes. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, extend standalone administration to user creation and updates through the JSON and XML APIs. Reuse account policy, notification, credential and custom field checks from user imports. Compare role changes, locking, token invalidation and external authentication against Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

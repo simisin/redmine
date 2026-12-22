@@ -4136,6 +4136,80 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native user import matches Rails account attributes and local password verification' do
+    User.current = User.find(1)
+    fields = %w[login firstname lastname mail language admin auth_source password must_change_passwd status cf_4]
+    mapping = fields.each_with_index.to_h {|key, index| [key, (index + 1).to_s]}
+    options = {'separator' => ';', 'wrapper' => '"', 'encoding' => 'UTF-8', 'date_format' => '%Y-%m-%d'}
+    sql = <<~SQL
+      SELECT t.position,t.message,u.login,u.firstname,u.lastname,e.address,e.is_default,e.notify,u.language,
+             u.admin,u.auth_source_id,u.must_change_passwd,u.status,u.mail_notification,v.value
+      FROM import_items t LEFT JOIN users u ON u.id=t.obj_id
+      LEFT JOIN email_addresses e ON e.user_id=u.id
+      LEFT JOIN custom_values v ON v.customized_type='Principal' AND v.customized_id=u.id AND v.custom_field_id=4
+      WHERE t.import_id=(SELECT max(id) FROM imports) ORDER BY t.position
+    SQL
+    native = native_user_import(options.merge('mapping' => mapping.merge('allow_admin' => '1')), sql)
+    User.transaction do
+      import = UserImport.new(:user => User.current)
+      import.file = uploaded_test_file('import_users.csv', 'text/csv')
+      import.settings = options.merge('mapping' => mapping)
+      import.save!
+      import.run
+      assert_equal 3, import.saved_objects.size
+      assert_equal User.connection.select_rows(sql), native
+      import.destroy!
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    User.current = nil
+  end
+
+  def native_user_import(options, sql)
+    script = <<~PYTHON
+      import json, sqlite3, sys
+      from datetime import UTC, datetime
+      from pathlib import Path
+      sys.path.insert(0, sys.argv[1])
+      from python_core_auth import Caller
+      from python_core_import_csv import parse
+      from python_core_user_import import import_users
+      from python_core_user_mail import initialize
+      settings, sql = json.load(sys.stdin)
+      settings["processed"] = 0
+      rows = parse(settings, raw=Path(sys.argv[4]).read_bytes())
+      db = sqlite3.connect(sys.argv[3])
+      sqlite3.connect(Path(sys.argv[2]).as_uri() + "?mode=ro", uri=True).backup(db)
+      db.execute("PRAGMA journal_mode=DELETE")
+      initialize(Path(sys.argv[3]))
+      db.row_factory = sqlite3.Row
+      actor = Caller(db.execute("SELECT * FROM users WHERE id=1").fetchone(), None)
+      iid = db.execute("INSERT INTO imports(user_id,type,created_at,updated_at) VALUES(1,'UserImport',datetime('now'),datetime('now'))").lastrowid
+      assert import_users(db, actor, {"id": iid}, settings, rows, datetime.now(UTC), b"en")
+      db.commit()
+      print(json.dumps([list(row) for row in db.execute(sql)]))
+    PYTHON
+    Dir.mktmpdir do |dir|
+      database = Rails.root.join(ActiveRecord::Base.connection_db_config.database)
+      copy = File.realpath(dir) + '/users.sqlite3'
+      output, error, status = Open3.capture3(
+        'python3', '-I', '-S', '-B', '-c', script, Rails.root.join('tools').to_s, database.to_s, copy,
+        Rails.root.join('test/fixtures/files/import_users.csv').to_s, :stdin_data => JSON.generate([options, sql])
+      )
+      assert status.success?, error
+      SQLite3::Database.open(copy) do |snapshot|
+        rows = snapshot.execute("SELECT salt,hashed_password FROM users WHERE login IN ('user1','user2')")
+        assert_equal 2, rows.size
+        rows.each do |salt, digest|
+          account = User.new(:salt => salt, :hashed_password => digest)
+          assert account.check_password?('password')
+          assert_not account.check_password?('different')
+        end
+      end
+      JSON.parse(output)
+    end
+  end
+
   test 'native issue import matches Rails for forward and backward parent references' do
     compare_issue_import('import_subtasks.csv', {'tracker' => '1', 'subject' => '2', 'parent_issue_id' => '3'}, 4)
   end

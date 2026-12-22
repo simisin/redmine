@@ -11,9 +11,9 @@ from python_core_writes import identifier
 BATCH = 5
 
 
-def mapping_form(db, access, language, header, choices, previous):
+def mapping_form(db, access, language, header, choices, previous, *, private=False):
     locale = anonymous_locale(caller_language(db, access.uid, language_settings(db)), language)
-    columns = {str(i): f"{i + 1}. {name[:80]}" for i, name in enumerate(header)}
+    columns = {str(i): f"Column {i + 1}" if private else f"{i + 1}. {name[:80]}" for i, name in enumerate(header)}
     parts = []
     for key, constants in choices.constants().items():
         if key in choices.flags:
@@ -34,7 +34,7 @@ def mapping_form(db, access, language, header, choices, previous):
         aliases = {value.casefold() for value in names}
         found = [str(i) for i, title in enumerate(header) if title.strip().casefold() in aliases]
         selected = found[0] if len(found) == 1 else f"value:{access.uid}" if key == "user" else ""
-        selected = previous.get(key, selected)
+        selected = previous.get(key, "" if key == "admin" else selected)
         options = {**columns, **{f"value:{k}": f"Use {v}" for k, v in constants.items()}}
         required = key in choices.required
         parts.append(_select(f"import_settings[mapping][{key}]", name, options, selected,
@@ -43,7 +43,7 @@ def mapping_form(db, access, language, header, choices, previous):
 
 
 def validate_mapping(pairs, choices, header, pid):
-    mapping = {"project_id": str(pid)}
+    mapping = {"project_id": str(pid)} if pid is not None else {}
     for key, constants in choices.constants().items():
         selection = pairs.pop(f"import_settings[mapping][{key}]", "")
         if key in choices.flags and selection:

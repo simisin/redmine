@@ -184,6 +184,7 @@ class NotificationQueue:
         self.build = build
         self.table = {
             WriteOperation.DELIVER_ISSUE_UPDATES: "python_issue_updates",
+            WriteOperation.DELIVER_USERS: "python_user_notifications",
             WriteOperation.DELIVER_ISSUES: "python_issue_notifications",
             WriteOperation.DELIVER_WIKI: "python_wiki_notifications",
             WriteOperation.DELIVER_FILES: "python_file_notifications",

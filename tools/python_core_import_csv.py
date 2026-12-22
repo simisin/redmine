@@ -51,11 +51,11 @@ def upload(headers, body):
         values[name] = raw[:-2]
     data = values.get(b"file", b"")
     pid = values.get(b"project_id", b"")
-    if values.get(b"type") not in (b"TimeEntryImport", b"IssueImport") or not 0 < len(data) <= MAX_FILE:
+    if values.get(b"type") not in (b"TimeEntryImport", b"IssueImport", b"UserImport") or not 0 < len(data) <= MAX_FILE:
         raise InvalidProjectQuery
-    if pid and not pid.isdigit():
+    if pid and (not pid.isdigit() or values[b"type"] == b"UserImport"):
         raise InvalidProjectQuery
-    return data, pid.decode(), values[b"type"] == b"IssueImport"
+    return data, pid.decode(), values[b"type"].decode("ascii")
 
 
 def guess(data):
@@ -90,9 +90,10 @@ class InvalidCSV(Exception):
     pass
 
 
-def parse(settings):
+def parse(settings, *, raw=None):
     try:
-        raw = base64.b64decode(settings["data"], validate=True)
+        if raw is None:
+            raw = base64.b64decode(settings["data"], validate=True)
         stream = io.StringIO(raw.decode(CODECS[settings["encoding"]]), newline="")
         rows = []
         for row in csv.reader(stream, delimiter=settings["separator"], quotechar=settings["wrapper"], strict=True):
