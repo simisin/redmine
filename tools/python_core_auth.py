@@ -72,6 +72,11 @@ def _api_token(db: sqlite3.Connection, key: bytes) -> sqlite3.Row:
     return rows[0]
 
 
+def revoke_login_tokens(db: sqlite3.Connection, uid: int) -> None:
+    """Keep API keys, feed tokens and OAuth grants when invalidating interactive logins."""
+    db.execute("DELETE FROM tokens WHERE user_id=? AND action IN ('session','autologin','recovery')", (uid,))
+
+
 def _record_usage(db: sqlite3.Connection, token: sqlite3.Row, now: datetime) -> None:
     if token["updated_on"] is not None and _utc(token["updated_on"]) > now - timedelta(minutes=1):
         return
@@ -143,6 +148,7 @@ def authenticated_snapshot(path: Path, credential: tuple[bytes, bytes], *,
             if key_auth:
                 raise UnknownApiKey from None
             raise
-        yield db, Caller(user, scopes)
+        # Self-deletion removes the key. Record usage first in the same transaction.
         if key_auth and record_usage:
             _record_usage(db, token, now)
+        yield db, Caller(user, scopes)

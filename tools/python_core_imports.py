@@ -33,6 +33,7 @@ IMPORT_PATH = re.compile(
 
 
 KINDS = {40: "TimeEntryImport", 48: "IssueImport", 56: "UserImport"}
+MARKERS = {"UserImport": "python_user_import", "IssueImport": "python_issue_import", "TimeEntryImport": "python_time_import"}
 NEW = {"/time_entries/imports/new": "TimeEntryImport", "/issues/imports/new": "IssueImport",
        "/users/imports/new": "UserImport"}
 OPERATIONS = {"IssueImport": WriteOperation.RUN_ISSUE_IMPORT, "TimeEntryImport": WriteOperation.RUN_TIME_IMPORT,
@@ -68,9 +69,7 @@ class Wizard:
 
     @property
     def marker(self):
-        if self.users:
-            return "python_user_import"
-        return "python_issue_import" if self.issues else "python_time_import"
+        return MARKERS[self.kind]
 
     @property
     def title(self):
@@ -130,6 +129,19 @@ def _encode(settings):
     return text
 
 
+def cancel_staged(db, uid, now, *, kind=None):
+    """Retire only standalone uploads. Rails stores files under 32-character names."""
+    for length, model in KINDS.items():
+        if kind is not None and kind != model:
+            continue
+        marker = MARKERS[model]
+        db.execute("""
+            UPDATE imports SET settings=?,finished=1,updated_at=?
+            WHERE user_id=? AND type=? AND finished=0 AND length(filename)=?
+              AND instr(settings, ?)=1 AND filename NOT GLOB '*[^0-9a-f]*'
+        """, (_encode({marker: 1, "cancelled": True}), now, uid, model, length, _prefix(marker)))
+
+
 def _create(wizard, db, uid, pid, data, now):
     length = next(size for size, kind in KINDS.items() if kind == wizard.kind)
     token = secrets.token_hex(length // 2)
@@ -139,12 +151,7 @@ def _create(wizard, db, uid, pid, data, now):
     settings = dict({wizard.marker: 1}, data=base64.b64encode(data).decode(), processed=0,
                     stage="settings", revision=secrets.token_hex(16), mapping={} if wizard.users else {"project_id": str(pid)},
                     **options)
-    # Rails creates 32-character filenames. Only retire uploads created by this wizard.
-    db.execute("""
-        UPDATE imports SET settings=?,finished=1,updated_at=?
-        WHERE user_id=? AND type=? AND finished=0 AND length(filename)=?
-          AND instr(settings, ?)=1 AND filename NOT GLOB '*[^0-9a-f]*'
-    """, (_encode({wizard.marker: 1, "cancelled": True}), now, uid, wizard.kind, len(token), _prefix(wizard)))
+    cancel_staged(db, uid, now, kind=wizard.kind)
     db.execute("""
         INSERT INTO imports(user_id,type,filename,settings,created_at,updated_at,finished)
         VALUES(?,?,?,?,?,?,0)
@@ -152,8 +159,8 @@ def _create(wizard, db, uid, pid, data, now):
     return _redirect(token, "settings")
 
 
-def _prefix(wizard):
-    return '{"' + wizard.marker + '":1,'
+def _prefix(marker):
+    return '{"' + marker + '":1,'
 
 
 def _results(wizard, db, record, settings):
@@ -378,7 +385,7 @@ def import_page(path, route, method, credential, query, headers, body, *, host, 
             WHERE user_id=? AND filename=? AND type=? LIMIT 2
         """, (access.uid, token, wizard.kind)).fetchall()
         if (len(records) != 1 or not records[0]["settings"]
-                or not records[0]["settings"].startswith(_prefix(wizard))):
+                or not records[0]["settings"].startswith(_prefix(wizard.marker))):
             raise ProjectNotFound
         record = records[0]
         settings = json.loads(record["settings"])

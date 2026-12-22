@@ -56,6 +56,7 @@ from python_core_time_entries import TIME_PATH, read_time_entries
 from python_core_imports import IMPORT_PATH, import_methods, import_page
 from python_core_time_menu import TIME_FORM, time_form, time_methods
 from python_core_time_writes import TIME_ISSUE_PATH, change_time_entry
+from python_core_user_deletion import delete_user
 from python_core_user_import import load_cipher
 from python_core_user_writes import change_user
 from python_core_users import DEFAULT_AVATAR_SERVER, USER_PATH, read_user, read_user_index
@@ -106,7 +107,8 @@ class PythonCore:
                  news_mode: str = "off", document_mode: str = "off",
                  file_mode: str = "off", attachment_mode: str = "off", search_mode: str = "off",
                  catalog_mode: str = "off", user_index_mode: str = "off", custom_field_mode: str = "off",
-                 user_write_mode: str = "off", user_import_mode: str = "off", user_import_key: Path | None = None,
+                 user_write_mode: str = "off", user_delete_mode: str = "off",
+                 user_import_mode: str = "off", user_import_key: Path | None = None,
                  profile_mode: str = "off", watcher_mode: str = "off", category_write_mode: str = "off",
                  version_write_mode: str = "off", relation_write_mode: str = "off",
                  time_entry_write_mode: str = "off", membership_write_mode: str = "off", group_write_mode: str = "off",
@@ -128,7 +130,8 @@ class PythonCore:
                  time_entry_mode, query_mode, query_write_mode,
                  membership_mode, role_mode, group_mode, relation_mode, category_mode, version_mode,
                  wiki_mode, wiki_write_mode, wiki_action_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
-                 catalog_mode, user_index_mode, user_write_mode, user_import_mode, custom_field_mode, profile_mode, watcher_mode,
+                 catalog_mode, user_index_mode, user_write_mode, user_delete_mode, user_import_mode, custom_field_mode,
+                 profile_mode, watcher_mode,
                  category_write_mode, version_write_mode, relation_write_mode, time_entry_write_mode, membership_write_mode,
                  group_write_mode, project_write_mode, news_write_mode, document_write_mode, attachment_write_mode, download_mode,
                  file_write_mode, document_attachment_mode, news_comment_mode)
@@ -174,6 +177,7 @@ class PythonCore:
         self.catalog_mode = catalog_mode
         self.user_index_mode = user_index_mode
         self.user_write_mode = user_write_mode
+        self.user_delete_mode = user_delete_mode
         self.user_import_mode = user_import_mode
         self.user_import_cipher = load_cipher(user_import_key) if user_import_mode != "off" else None
         self.custom_field_mode = custom_field_mode
@@ -336,7 +340,7 @@ class PythonCore:
         elif membership:
             write_mode = self.membership_write_mode
         elif user:
-            write_mode = self.user_write_mode
+            write_mode = self.user_delete_mode if method == "DELETE" else self.user_write_mode
         elif group or group_users:
             write_mode = self.group_write_mode
         elif project or action:
@@ -395,8 +399,11 @@ class PythonCore:
             allowed = ("DELETE",) if group_users["user"] else ("POST", "DELETE")
         elif action:
             allowed = ("POST", "PUT")
-        elif resource_write and user:
-            allowed += ("PUT", "PATCH") if user["id"] else ("POST",)
+        elif user:
+            if self.user_write_mode != "off":
+                allowed += ("PUT", "PATCH") if user["id"] else ("POST",)
+            if user["id"] and self.user_delete_mode != "off":
+                allowed += ("DELETE",)
         elif resource_write and project:
             allowed += ("PUT", "PATCH", "DELETE") if project["key"] else ("POST",)
         elif linked and reader is read_issues:
@@ -676,6 +683,8 @@ class PythonCore:
                                              thumbnails=self.thumbnails)
                         elif project or action:
                             writer = partial(change_project, host=self.host, peer=scope.get("client"), files=storage)
+                        elif user and method == "DELETE":
+                            writer = partial(delete_user, files=storage)
                         elif user:
                             writer = partial(change_user, host=self.host, avatar_server=self.avatar_server,
                                              allow_groups=_accepts(self.group_write_mode, credential[0]))
@@ -871,6 +880,7 @@ def create_app() -> PythonCore:
         attachment_mode=os.environ.get("REDMINE_PYTHON_CORE_ATTACHMENT_MODE", "off"),
         search_mode=os.environ.get("REDMINE_PYTHON_CORE_SEARCH_MODE", "off"),
         catalog_mode=os.environ.get("REDMINE_PYTHON_CORE_CATALOG_MODE", "off"),
+        user_delete_mode=os.environ.get("REDMINE_PYTHON_CORE_USER_DELETE_MODE", "off"),
         user_write_mode=os.environ.get("REDMINE_PYTHON_CORE_USER_WRITE_MODE", "off"),
         user_import_mode=os.environ.get("REDMINE_PYTHON_CORE_USER_IMPORT_MODE", "off"),
         user_import_key=Path(key) if key else None,

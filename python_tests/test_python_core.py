@@ -9641,6 +9641,199 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.import_key.chmod(0o600)
         return tuple({**h, "Origin": "https://redmine.example"} for h in (oauth, key))
 
+    def _user_delete_credentials(self):
+        credentials = self._project_write_credentials()
+        self._import_schema()
+        self.db.executescript("""
+            UPDATE users SET language='en' WHERE id IN (21,23);
+            UPDATE email_addresses SET id=rowid WHERE id IS NULL;
+            UPDATE oauth_access_tokens SET resource_owner_id=23,scopes='admin';
+            INSERT INTO oauth_access_tokens(application_id,resource_owner_id) VALUES(1,21);
+            CREATE TABLE oauth_access_grants(resource_owner_id INTEGER);
+            INSERT INTO oauth_access_grants VALUES(21),(23);
+            INSERT INTO tokens(action,user_id) VALUES('session',21),('autologin',21),('recovery',21),('api',21);
+            ALTER TABLE reactions ADD COLUMN user_id INTEGER;
+            INSERT INTO reactions VALUES('Issue',1,21);
+            ALTER TABLE news ADD COLUMN author_id INTEGER;
+            ALTER TABLE comments ADD COLUMN author_id INTEGER;
+            ALTER TABLE messages ADD COLUMN author_id INTEGER;
+            ALTER TABLE time_entries ADD COLUMN author_id INTEGER DEFAULT 21;
+            ALTER TABLE time_entries ADD COLUMN user_id INTEGER DEFAULT 21;
+            ALTER TABLE wiki_contents ADD COLUMN author_id INTEGER DEFAULT 21;
+            ALTER TABLE wiki_content_versions ADD COLUMN author_id INTEGER;
+            ALTER TABLE attachments ADD COLUMN digest TEXT;
+            ALTER TABLE project_sprint_events ADD COLUMN actor_id INTEGER;
+            INSERT INTO project_sprint_events VALUES(1,21);
+            ALTER TABLE projects_webhooks ADD COLUMN webhook_id INTEGER;
+            CREATE TABLE webhooks(id INTEGER PRIMARY KEY,user_id INTEGER);
+            INSERT INTO webhooks VALUES(1,21),(2,23);
+            INSERT INTO projects_webhooks VALUES(1,1),(1,2);
+            INSERT INTO changesets(id,user_id) VALUES(1,21);
+            UPDATE projects SET default_assigned_to_id=21 WHERE id=1;
+            UPDATE issues SET assigned_to_id=21 WHERE id=1;
+            INSERT INTO journal_details VALUES(8,1,'attr','assigned_to_id','21','23'),(9,1,'attr','assigned_to_id','23','21'),
+                (10,1,'attr','status_id','21','23');
+            INSERT INTO groups_users VALUES(22,21);
+            INSERT INTO user_preferences(user_id,hide_mail) VALUES(21,1);
+            UPDATE queries SET user_id=21 WHERE id IN (1,2,5);
+            INSERT INTO custom_fields(id,type,field_format) VALUES(71,'IssueCustomField','user'),(72,'UserCustomField','attachment');
+            INSERT INTO custom_values VALUES(91,'Issue',1,71,'21'),(92,'Issue',1,71,'23'),(93,'Issue',1,51,'21');
+            INSERT INTO imports(user_id,type,filename,finished,settings)
+                VALUES(21,'UserImport',lower(hex(zeroblob(28))),0,'{"python_user_import":1,"data":"staged"}'),
+                      (21,'UserImport',lower(hex(zeroblob(16))),0,'Rails'),
+                      (23,'UserImport',lower(hex(zeroblob(28))),0,'{"python_user_import":1,"data":"other"}');
+        """)
+        user_mail.initialize(self.path)
+        return credentials
+
+    async def test_user_delete_modes_targets_and_ambiguous_lock(self):
+        oauth, key = self._user_delete_credentials()
+        path = "/users/21.json"
+        async with self._account_client(user_write_mode="oauth+api-key") as client:
+            self.assertEqual(405, (await client.delete(path, headers=key)).status_code)
+        async with self._account_client(user_delete_mode="oauth", scheme="http") as client:
+            self.assertEqual(403, (await client.delete(path, headers=oauth)).status_code)
+        async with self._account_client(user_delete_mode="oauth") as client:
+            self.assertEqual(405, (await client.delete("/users.json", headers=oauth)).status_code)
+            self.assertEqual(405, (await client.post(path, headers=oauth, json={})).status_code)
+            self.assertEqual(401, (await client.delete(path)).status_code)
+            self.assertEqual(403, (await client.delete(path, headers=key)).status_code)
+            for uid in (6, 22, 999):
+                self.assertEqual(404, (await client.delete(f"/users/{uid}.xml", headers=oauth)).status_code)
+            for query in ("?lock=0", "?lock=false", "?lock=", "?lock=1&lock=1", "?other=1"):
+                self.assertEqual(400, (await client.delete(path + query, headers=oauth)).status_code)
+            for body in ({}, {"lock": False}, {"lock": 1.0}, {"lock": True, "user": {}}):
+                self.assertEqual(400, (await client.request("DELETE", path, headers=oauth, json=body)).status_code)
+            result = await client.request("DELETE", path + "?lock=1", headers=oauth, json={"lock": True})
+            self.assertEqual(400, result.status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+            self.assertEqual(403, (await client.delete(path, headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='admin'; UPDATE users SET admin=0 WHERE id=23;")
+            self.assertEqual(403, (await client.delete(path, headers=oauth)).status_code)
+        self.assertEqual((1,), self.db.execute("SELECT status FROM users WHERE id=21").fetchone())
+
+    async def test_user_delete_self_requires_unsubscribe_and_another_active_admin(self):
+        oauth, key = self._user_delete_credentials()
+        path = "/users/current.json"
+        async with self._account_client(user_delete_mode="oauth+api-key") as client:
+            self.assertEqual(422, (await client.delete(path, headers=oauth)).status_code)
+            self.db.executescript("UPDATE users SET admin=1,status=3 WHERE id=21;")
+            self.assertEqual(422, (await client.delete("/users/23.xml?lock=1", headers=key)).status_code)
+            self.db.executescript("UPDATE users SET status=1 WHERE id=21; INSERT INTO settings VALUES('unsubscribe','0');")
+            self.assertEqual(422, (await client.delete(path, headers=key)).status_code)
+            self.db.executescript("UPDATE settings SET value='1' WHERE name='unsubscribe'; UPDATE tokens SET updated_on=NULL;")
+            with patch("python_core_user_deletion.enqueue", side_effect=ValueError("Interrupted")):
+                self.assertEqual(503, (await client.delete(path, headers=key)).status_code)
+            self.assertEqual((None,), self.db.execute("SELECT updated_on FROM tokens WHERE user_id=23").fetchone())
+            self.assertEqual(204, (await client.delete(path, headers=key)).status_code)
+            for credential in (oauth, key):
+                self.assertEqual(401, (await client.delete(path, headers=credential)).status_code)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM users WHERE id=23").fetchone())
+        self.assertIsNone(self.db.execute("SELECT 1 FROM tokens WHERE user_id=23").fetchone())
+        message = user_mail.queue.claim(self.path)[1]
+        self.assertEqual("Test@example.test", message["To"])
+        self.assertIn("removed", message.get_body(("plain",)).get_content())
+        self.assertIsNone(user_mail.queue.claim(self.path))
+
+    async def test_user_delete_lock_only_and_repeat(self):
+        oauth, key = self._user_delete_credentials()
+        self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
+        async with self._account_client(user_delete_mode="oauth+api-key") as client:
+            path = "/users/21.xml"
+            result = await client.request("DELETE", path, headers={**key, "Content-Type": "application/xml"},
+                                          content=b'<lock type="boolean">true</lock>')
+            self.assertEqual(204, result.status_code)
+            for options in ({"json": {"lock": True}}, {"data": {"lock": "1"}}, {"params": {"lock": "on"}}):
+                repeated = await client.request("DELETE", path, headers=oauth, **options)
+                self.assertEqual(204, repeated.status_code)
+            self.assertEqual((3,), self.db.execute("SELECT status FROM users WHERE id=21").fetchone())
+            self.assertEqual([(41, "A"), (41, "B"), (42, "hidden item"), (72, None)], self.db.execute(
+                "SELECT custom_field_id,value FROM custom_values WHERE customized_type='Principal' "
+                "AND customized_id=21 ORDER BY id").fetchall())
+            self.assertEqual([("api",)], self.db.execute("SELECT action FROM tokens WHERE user_id=21").fetchall())
+            self.assertIsNotNone(self.db.execute("SELECT 1 FROM oauth_access_tokens WHERE resource_owner_id=21").fetchone())
+            self.assertIsNotNone(self.db.execute("SELECT 1 FROM members WHERE user_id=21").fetchone())
+            self.assertEqual("owner@example.test", user_mail.queue.claim(self.path)[1]["To"])
+            self.assertEqual(204, (await client.delete(path, headers=oauth)).status_code)
+            self.assertIsNone(user_mail.queue.claim(self.path))
+
+    async def test_user_delete_history_grants_and_retained_references(self):
+        oauth, key = self._user_delete_credentials()
+        async with self._account_client(user_delete_mode="oauth+api-key") as client:
+            results = await asyncio.gather(*(client.delete("/users/21.json", headers=h) for h in (oauth, key)))
+            self.assertEqual([204, 404], sorted(r.status_code for r in results))
+        for table in ("members", "groups_users", "watchers", "tokens", "email_addresses", "user_preferences",
+                      "reactions", "webhooks"):
+            self.assertIsNone(self.db.execute(f"SELECT 1 FROM {table} WHERE user_id=21").fetchone(), table)
+        for table in ("oauth_access_grants", "oauth_access_tokens"):
+            self.assertEqual([(23,)], self.db.execute(f"SELECT resource_owner_id FROM {table}").fetchall())
+        self.assertIsNone(self.db.execute("SELECT 1 FROM member_roles WHERE member_id IN (1,5,6,7)").fetchone())
+        self.assertEqual([(1, 2)], self.db.execute("SELECT * FROM projects_webhooks").fetchall())
+        self.assertEqual((6, None), self.db.execute("SELECT author_id,assigned_to_id FROM issues WHERE id=1").fetchone())
+        self.assertEqual((6, 21), self.db.execute("SELECT user_id,author_id FROM time_entries LIMIT 1").fetchone())
+        self.assertEqual((6, 6), self.db.execute("SELECT user_id,updated_by_id FROM journals WHERE id=1").fetchone())
+        self.assertEqual([("6", "23"), ("23", "6"), ("21", "23")], self.db.execute(
+            "SELECT old_value,value FROM journal_details WHERE id>=8 ORDER BY id").fetchall())
+        self.assertEqual([(1, 6), (5, 6)], self.db.execute(
+            "SELECT id,user_id FROM queries WHERE id IN (1,2,5) ORDER BY id").fetchall())
+        self.assertEqual([(92,), (93,)], self.db.execute("SELECT id FROM custom_values WHERE id>=91 ORDER BY id").fetchall())
+        self.assertIsNone(self.db.execute("SELECT id FROM custom_values WHERE customized_type='Principal'").fetchone())
+        self.assertEqual((None,), self.db.execute("SELECT actor_id FROM project_sprint_events").fetchone())
+        self.assertEqual((None,), self.db.execute("SELECT user_id FROM changesets").fetchone())
+        self.assertEqual([(1, '{"python_user_import":1,"cancelled":true}'), (0, "Rails"),
+                          (0, '{"python_user_import":1,"data":"other"}')], self.db.execute(
+            "SELECT finished,settings FROM imports ORDER BY id").fetchall())
+
+    async def test_user_delete_refuses_ambiguous_history_and_pending_project_jobs(self):
+        oauth, _ = self._user_delete_credentials()
+        project_jobs.initialize(self.path)
+        async with self._account_client(user_delete_mode="oauth") as client:
+            for change, restore in (
+                    ("UPDATE users SET status=1 WHERE id=6", "UPDATE users SET status=0 WHERE id=6"),
+                    ("UPDATE member_roles SET inherited_from=2 WHERE id=1", "UPDATE member_roles SET inherited_from=NULL WHERE id=1"),
+                    ("INSERT INTO active_storage_attachments VALUES('User',21)", "DELETE FROM active_storage_attachments"),
+                    ("INSERT INTO python_project_deletions(project_id,user_id,as_admin,tree_json,created_on) "
+                     "VALUES(1,21,0,'[]',datetime('now'))", "DELETE FROM python_project_deletions")):
+                self.db.executescript(change)
+                self.assertEqual(503, (await client.delete("/users/21.json", headers=oauth)).status_code)
+                self.assertIsNotNone(self.db.execute("SELECT 1 FROM members WHERE user_id=21").fetchone())
+                self.assertIsNotNone(self.db.execute("SELECT 1 FROM users WHERE id=21").fetchone())
+                self.db.executescript(restore)
+
+    async def test_user_delete_attachment_cleanup_after_commit_and_rollback(self):
+        oauth, key = self._user_delete_credentials()
+        root = self._file_storage()
+        self.db.executescript("""
+            UPDATE users SET admin=1 WHERE id=21;
+            INSERT INTO custom_values VALUES(94,'Principal',21,72,'4');
+        """)
+        names = ["241205010101_resume.txt", "241205010102_shared.txt"]
+        with self.db:
+            for aid, name in enumerate(names, 4):
+                (root / name).write_bytes(b"example")
+                self.db.execute("""
+                    INSERT INTO attachments(id,author_id,container_type,container_id,disk_filename,digest,filesize)
+                    VALUES(?,21,'CustomValue',94,?,?,7)
+                """, (aid, name, hashlib.sha256(b"example").hexdigest()))
+            self.db.execute("UPDATE attachments SET disk_filename=? WHERE id=1", (names[1],))
+        async with self._account_client(user_delete_mode="oauth+api-key", files=root, attachment_write_mode="oauth") as client:
+            path = "/users/21.xml"
+            self.db.executescript("UPDATE custom_values SET custom_field_id=999 WHERE id=94;")
+            self.assertEqual(503, (await client.delete(path, headers=oauth)).status_code)
+            self.db.executescript("UPDATE custom_values SET custom_field_id=72 WHERE id=94;")
+            self.assertEqual(503, (await client.delete(path, headers=key)).status_code)
+            with patch("python_core_user_deletion.enqueue", side_effect=ValueError("Interrupted")):
+                self.assertEqual(503, (await client.delete(path, headers=oauth)).status_code)
+            self.assertIsNotNone(self.db.execute("SELECT 1 FROM users WHERE id=21").fetchone())
+            self.assertEqual(5, self.db.execute("SELECT count(*) FROM attachments").fetchone()[0])
+            self.assertEqual(0, self.db.execute("SELECT count(*) FROM python_attachment_removals").fetchone()[0])
+            self.assertTrue(all((root / name).is_file() for name in names))
+            self.assertEqual(204, (await client.delete(path, headers=oauth)).status_code)
+        self.assertFalse((root / names[0]).exists())
+        self.assertTrue((root / names[1]).is_file())
+        self.assertEqual([(1, 6), (2, 6), (3, 6)], self.db.execute(
+            "SELECT id,author_id FROM attachments ORDER BY id").fetchall())
+
     def _user_write_credentials(self):
         credentials = self._user_import_credentials()
         self._membership_write_schema()
