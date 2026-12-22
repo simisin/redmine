@@ -17,6 +17,7 @@ from python_tracker_xml_route import _text
 
 
 ARRAYS = {
+    "user": {"group_ids": ("group_id", "id"), "notified_project_ids": ("project_id", "id")},
     "wiki_page": {"deleted_attachment_ids": ("deleted_attachment_id", "attachment_id", "id")},
     "issue": {"watcher_user_ids": ("watcher_user_id", "user_id", "id"),
               "deleted_attachment_ids": ("deleted_attachment_id", "attachment_id", "id")},
@@ -24,7 +25,8 @@ ARRAYS = {
     "project": {"tracker_ids": ("tracker_id", "id"), "issue_custom_field_ids": ("issue_custom_field_id", "id"),
                 "enabled_module_names": ("enabled_module_name", "name")},
 }
-BOOLEANS = {"issue": {"is_private", "private_notes"}, "group": {"twofa_required"}, "project": {"is_public", "inherit_members"}}
+BOOLEANS = {"user": {"admin", "generate_password", "must_change_passwd", "send_information"}, "pref": {"hide_mail"},
+            "issue": {"is_private", "private_notes"}, "group": {"twofa_required"}, "project": {"is_public", "inherit_members"}}
 ATTACHABLE = {"wiki_page", "issue", "news", "document"}
 
 
