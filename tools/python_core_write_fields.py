@@ -103,7 +103,7 @@ def _array(node, tags):
     return [_scalar(child) for child in node]
 
 
-def _form(pairs, name):
+def _form(pairs, name, *, multiple_custom=False):
     fields, custom, arrays = [], [], defaultdict(list)
     uploads = defaultdict(list)
     multi = defaultdict(list)
@@ -124,7 +124,7 @@ def _form(pairs, name):
             arrays[array[1]].append(value)
         elif scalar:
             fields.append((scalar[1], value))
-        elif field and field[2] and name in ("issue", "user"):
+        elif field and field[2] and (multiple_custom or name in ("issue", "user")):
             multi[field[1]].append(value)
         elif field and not field[2]:
             custom.append((field[1], value))

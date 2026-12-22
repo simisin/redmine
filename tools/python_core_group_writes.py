@@ -165,7 +165,7 @@ def _required(value):
     raise InvalidProjectQuery
 
 
-def _save(db, caller, group, attrs, language, fmt, host):
+def save_group(db, caller, group, attrs):
     gid = group["id"] if group else None
     name = attrs.get("name", group["lastname"] if group else None)
     try:
@@ -175,7 +175,7 @@ def _save(db, caller, group, attrs, language, fmt, host):
     required = _required(attrs.get("twofa_required", group["twofa_required"] if group else False))
     users = _ids(attrs["user_ids"]) if "user_ids" in attrs else None
     if users and set(users) != _requested_users(db, gid, users).keys():
-        return WriteResponse(404)
+        raise ProjectNotFound
     errors = []
     if not name or not name.strip():
         errors.append(FieldError("name", "blank"))
@@ -190,7 +190,7 @@ def _save(db, caller, group, attrs, language, fmt, host):
     today = local_day(db, uid, datetime.now(UTC))
     fields = prepare_fields(db, "Group", None, gid, attrs, [], True, today, errors)
     if errors:
-        return validation_errors(db, uid, language, errors, fmt)
+        return gid, errors
     if group:
         if (name, required) != (group["lastname"], group["twofa_required"]):
             db.execute("""
@@ -205,6 +205,16 @@ def _save(db, caller, group, attrs, language, fmt, host):
     if users is not None:
         current = {r[0] for r in bounded_rows(db, "SELECT user_id FROM groups_users WHERE group_id=?", (gid,))}
         _change_users(db, gid, [user for user in users if user not in current], current.difference(users))
+    return gid, []
+
+
+def _save(db, caller, group, attrs, language, fmt, host):
+    try:
+        gid, errors = save_group(db, caller, group, attrs)
+    except ProjectNotFound:
+        return WriteResponse(404)
+    if errors:
+        return validation_errors(db, caller.uid, language, errors, fmt)
     if group:
         return WriteResponse(204)
     item, = group_items(db, gid, False, caller)

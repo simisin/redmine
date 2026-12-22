@@ -146,7 +146,7 @@ def _export_form(db, params, total):
     return "".join(parts)
 
 
-def _listing(db, caller, params, language, status, remove, imports, writable):
+def _listing(db, caller, params, language, status, remove, imports, writable, directory):
     if not params.get("sort"):
         params.pop("sort", None)
     where, args, order = user_query(db, caller, params, language)
@@ -154,6 +154,8 @@ def _listing(db, caller, params, language, status, remove, imports, writable):
     total = db.execute("SELECT count(*)" + where, args).fetchone()[0]
     rows = db.execute(COLUMNS + where + f" ORDER BY {order},u.id LIMIT ? OFFSET ?", (*args, limit, offset)).fetchall()
     parts = [_start("Users", STYLE), '<header><div><p>Administration</p><h1>Users</h1></div>']
+    if directory:
+        parts.append('<a href="/groups">Groups</a>')
     if writable:
         parts.append('<a href="/users/new">New user</a>')
     if imports:
@@ -245,7 +247,7 @@ def _review(rows, revision, yes, status, error):
 
 
 def user_admin(path, route, method, credential, query, headers, body, *, host, language, status, remove, imports,
-               files, writable, groups):
+               files, writable, groups, directory):
     action = route["action"]
     if route["new"] or route["id"] or not action and method == "POST":
         if not writable:
@@ -270,7 +272,7 @@ def user_admin(path, route, method, credential, query, headers, body, *, host, l
                              'Narrow the filters or select fewer columns.</p><a href="/users">Back to users</a>'], 422)
         if not action:
             params = query_parameters(query, INDEX_PARAMETERS - {"include", "nometa"}, max_fields=len(INDEX_PARAMETERS))
-            return _listing(db, caller, params, language, status, remove, imports, writable)
+            return _listing(db, caller, params, language, status, remove, imports, writable, directory)
         if not ids:
             return page([_start("Users", STYLE), '<p role="alert">Select at least one user.</p>'
                          '<a href="/users">Back to users</a>'], 422)

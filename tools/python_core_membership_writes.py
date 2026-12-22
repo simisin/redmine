@@ -247,24 +247,33 @@ def change_membership(path: Path, route: re.Match, method: str, credential: tupl
             location = b"https://" + host + f"/memberships/{mid}".encode()
             return WriteResponse(201, document("membership", item, route["format"]), location)
 
-        rows = bounded_rows(db, GRANTS + " WHERE mr.member_id=?", (mid,))
-        if member["type"] not in PRINCIPALS:
-            raise ValueError("Missing membership principal")
-        existing = {r["role_id"] for r in rows}
-        protected = (existing - editable) | {r["role_id"] for r in rows if r["inherited_from"] is not None}
-        if method == "DELETE":
-            if protected:
+        if not apply_roles(db, grants, mid, member, pid, editable, roles, method):
+            if method == "DELETE":
                 return WriteResponse(422)
-            if rows:
-                grants.remove(rows)
-            else:
-                grants.remove_member(mid, pid, member["user_id"])
-        else:
-            keep = protected | set(roles)
-            if not keep:
-                return validation_errors(db, caller.user["id"], language, [FieldError("role", "empty")], route["format"])
-            for role in roles:
-                if role not in existing:
-                    grants.add(pid, member["user_id"], role)
-            grants.remove(r for r in rows if r["role_id"] not in keep)
+            return validation_errors(db, caller.uid, language, [FieldError("role", "empty")], route["format"])
         return WriteResponse(204)
+
+
+def apply_roles(db, grants, mid, member, pid, editable, roles, method):
+    """Keep inherited and unmanaged roles when editing an existing membership."""
+    rows = bounded_rows(db, GRANTS + " WHERE mr.member_id=?", (mid,))
+    if member["type"] not in PRINCIPALS:
+        raise ValueError("Missing membership principal")
+    existing = {r["role_id"] for r in rows}
+    protected = (existing - editable) | {r["role_id"] for r in rows if r["inherited_from"] is not None}
+    if method == "DELETE":
+        if protected:
+            return False
+        if rows:
+            grants.remove(rows)
+        else:
+            grants.remove_member(mid, pid, member["user_id"])
+    else:
+        keep = protected | set(roles)
+        if not keep:
+            return False
+        for role in roles:
+            if role not in existing:
+                grants.add(pid, member["user_id"], role)
+        grants.remove(r for r in rows if r["role_id"] not in keep)
+    return True

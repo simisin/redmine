@@ -44,7 +44,7 @@ NOTICES = {"all": "All events", "selected": "Selected projects", "only_my_events
 YES_NO = {"0": "No", "1": "Yes"}
 
 
-def _controls(db, uid, today):
+def principal_controls(db, uid, today, model):
     values = defaultdict(list)
     for fid, value in bounded_rows(db, """
         SELECT custom_field_id,value FROM custom_values
@@ -54,8 +54,8 @@ def _controls(db, uid, today):
             values[fid].append(value)
     fields = bounded_rows(db, """
         SELECT id,name,field_format,multiple,is_required,default_value,regexp,format_store,possible_values
-        FROM custom_fields WHERE type='UserCustomField' ORDER BY position,id
-    """, (), MAX_ROWS)
+        FROM custom_fields WHERE type=? ORDER BY position,id
+    """, (model + "CustomField",), MAX_ROWS)
     controls = {}
     count = 0
     for field in fields:
@@ -98,7 +98,7 @@ def _editor(db, caller, uid, old, address, groups):
     pref = dict(row) if row else {"time_zone": policy.get("default_users_time_zone", ""),
                                  "hide_mail": policy.get("default_users_hide_mail", "1")}
     options = read_options(row, policy)
-    controls = _controls(db, uid, local_day(db, caller.uid, datetime.now(UTC)))
+    controls = principal_controls(db, uid, local_day(db, caller.uid, datetime.now(UTC)), "User")
     sources = {str(_id(k)): v for k, v in bounded_rows(db, "SELECT id,name FROM auth_sources ORDER BY name,id", ())}
     user = dict(old, mail=address["address"] if address else "")
     if not uid:

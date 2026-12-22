@@ -26,8 +26,16 @@ DEFAULT_AVATAR_SERVER = "https://www.gravatar.com"
 
 def principal_visible(db: sqlite3.Connection, identifier: int, caller: Caller | None) -> bool:
     """Check Principal.visible for active users and groups."""
-    if caller and (caller.admin or caller.user["id"] == identifier):
+    if caller and (caller.admin or caller.uid == identifier):
         return True
+    clause, args = principal_scope(db, caller)
+    return db.execute(f"SELECT 1 FROM users u WHERE u.id=? AND ({clause})", (identifier, *args)).fetchone() is not None
+
+
+def principal_scope(db, caller):
+    """Restrict a query on users u to visible principals. The caller applies status filters."""
+    if caller and caller.admin:
+        return "1", ()
     # Principal.visible consults personal memberships before the built-in role.
     uid = caller.user["id"] if caller else None
     direct = db.execute("""
@@ -40,18 +48,18 @@ def principal_visible(db: sqlite3.Connection, identifier: int, caller: Caller | 
     """, (uid,)).fetchone()
     if direct[0]:
         if direct[1] == 1:
-            return True
+            return "1", ()
     else:
         roles = db.execute("SELECT users_visibility FROM roles WHERE builtin=? LIMIT 2", (1 if caller else 2,)).fetchall()
         if len(roles) != 1 or roles[0][0] not in ("all", "members_of_visible_projects"):
             raise ValueError("Invalid principal visibility")
         if roles[0][0] == "all":
-            return True
+            return "1", ()
     visible, args = project_visibility("p", caller)
-    return db.execute(f"""
+    return f"""u.id=? OR EXISTS (
         SELECT 1 FROM members m JOIN projects p ON p.id=m.project_id
-        WHERE m.user_id=? AND p.status IN (1,5) AND {visible} LIMIT 1
-    """, (identifier, *args)).fetchone() is not None
+        WHERE m.user_id=u.id AND p.status IN (1,5) AND {visible})
+    """, (uid, *args)
 
 
 def memberships(db: sqlite3.Connection, user_id: int, caller: Caller | None = None) -> list[dict]:
