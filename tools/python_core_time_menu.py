@@ -4,21 +4,23 @@
 import re
 from collections import defaultdict
 from datetime import UTC, datetime
+from functools import partial
 from hashlib import sha256
 from urllib.parse import parse_qsl
 
 import python_core_time_html as html
 from python_catalog import MAX_VALUES, WriteOperation
 from python_core_auth import authenticated_snapshot
-from python_core_custom_fields import FORMATS
 from python_core_issue_deletion import selected_ids
-from python_core_issue_fields import field_choices
 from python_core_issue_includes import _rows
 from python_core_issues import project_access
 from python_core_locale import language_settings
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
 from python_core_time_entries import read_time_entries
-from python_core_time_policy import activities, rounded_minutes
+from python_core_time_form import CUSTOM, SCALAR, activity_options, form_attributes, log_projects, time_fields
+from python_core_time_new import new_time
+from python_core_time_policy import rounded_minutes
+from python_core_time_report import time_report
 from python_core_time_writes import (
     editable_time, issue_destination, persist_time, remove_time, time_attributes, time_settings,
 )
@@ -28,14 +30,17 @@ from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
 TIME_FORM = re.compile(
-    r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100}))?/time_entries(?:\.html)?"
+    r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100})|/issues/(?P<issue>[1-9][0-9]{0,18}))?"
+    r"/time_entries(?P<suffix>\.html|/new|/report(?:\.csv|\.html)?)?"
     r"|/time_entries/(?:(?P<id>[1-9][0-9]{0,18})/edit|(?P<action>context_menu|bulk_edit|bulk_update|destroy))"
 )
-CUSTOM = re.compile(r"time_entry\[custom_field_values\]\[([1-9][0-9]{0,18})\](\[\])?")
-SCALAR = re.compile(r"time_entry\[(project_id|issue_id|spent_on|hours|activity_id|comments|user_id)\]")
 
 
 def time_methods(route):
+    if route["suffix"] == "/new":
+        return ("GET", "HEAD", "POST")
+    if not any(route[name] for name in ("id", "action", "suffix")):
+        return ("POST",) if route["issue"] else ("GET", "HEAD", "POST")
     if route["action"] == "bulk_update":
         return ("POST",)
     if route["action"] == "destroy":
@@ -93,120 +98,6 @@ def _load(db, access, ids, purpose):
     return [dict(row) for row in rows], stored, digest.hexdigest()
 
 
-def _activities(db, projects):
-    common = None
-    for pid in projects:
-        available = activities(db, pid)
-        common = available.keys() if common is None else common & available.keys()
-        if not common:
-            return {}
-    marks = ",".join("?" for _ in common)
-    return {_id(tid): _text(name, required=True) for tid, name in db.execute(
-        f"SELECT id,name FROM enumerations WHERE id IN ({marks}) ORDER BY position,id", tuple(common))}
-
-
-def _fields(db, access, projects, stored):
-    grants = defaultdict(set)
-    for fid, role in _rows(db, """
-        SELECT cr.custom_field_id, cr.role_id FROM custom_fields_roles cr JOIN custom_fields f ON f.id=cr.custom_field_id
-        WHERE f.type='TimeEntryCustomField'
-    """, (), MAX_VALUES):
-        grants[fid].add(role)
-    roles = [{r["id"] for r in access.roles[pid]} for pid in projects]
-    fields = {}
-    count = 0
-    for field in _rows(db, """
-        SELECT id,name,field_format,visible,multiple,regexp,is_required,format_store,possible_values
-        FROM custom_fields WHERE type='TimeEntryCustomField' ORDER BY position,id
-    """, ()):
-        fid = _id(field["id"])
-        kind = field["field_format"]
-        if kind not in FORMATS or kind == "attachment" or field["regexp"]:
-            continue
-        if not (access.admin or field["visible"] or all(role & grants[fid] for role in roles)):
-            continue
-        choices = None
-        for pid in projects:
-            options = field_choices(db, access, pid, field)
-            if options is None:
-                break
-            if choices is None:
-                choices = {k: v for k, v in options.items() if k and k != "__none__"}
-            else:
-                choices = {k: v for k, v in choices.items() if k in options}
-            if kind not in ("user", "version") or not choices:
-                break
-        if choices is None and field["multiple"]:
-            continue
-        count += len(choices or {})
-        if count > MAX_VALUES:
-            raise ValueError("Too many time field choices")
-        fields[fid] = (field, choices, stored[fid])
-    return fields
-
-
-def _attributes(pairs, single, fields, available, assign):
-    attrs, custom, clear = {}, {}, set()
-    for key, value in pairs:
-        if key == "clear[]":
-            if value in clear or single:
-                raise InvalidProjectQuery
-            clear.add(value)
-        elif match := SCALAR.fullmatch(key):
-            name = match[1]
-            if name in attrs or name == "user_id" and not assign:
-                raise InvalidProjectQuery
-            attrs[name] = value
-        else:
-            match = CUSTOM.fullmatch(key)
-            fid = identifier(match[1])
-            if fid not in fields:
-                raise ProjectUnavailable
-            field, choices, _ = fields[fid]
-            if bool(match[2]) != bool(field["multiple"]) or fid in custom and not match[2]:
-                raise InvalidProjectQuery
-            if choices is not None and value not in ("", "__none__") and value not in choices:
-                raise ProjectUnavailable
-            if match[2]:
-                custom.setdefault(fid, []).append(value)
-            else:
-                custom[fid] = value
-    cleared = set()
-    for key in clear:
-        if key in ("comments", "issue_id") and attrs.get(key) == "":
-            cleared.add(key)
-        elif key.isdigit() and custom.get(identifier(key)) == "":
-            cleared.add(int(key))
-        else:
-            raise InvalidProjectQuery
-    for key, value in list(attrs.items()):
-        if key in cleared:
-            attrs[key] = ""
-        elif not value.strip() and (not single or key in ("activity_id", "project_id")):
-            del attrs[key]
-        elif key == "issue_id" and value == "none":
-            attrs[key] = ""
-    if "activity_id" in attrs and identifier(attrs["activity_id"]) not in available:
-        raise ProjectUnavailable
-    for fid, value in list(custom.items()):
-        if isinstance(value, list):
-            if len(set(value)) != len(value) or "" in value or "__none__" in value and len(value) > 1:
-                raise InvalidProjectQuery
-            if value == ["__none__"]:
-                custom[fid] = []
-        elif fid in cleared:
-            custom[fid] = ""
-        elif not value and (not single or fields[fid][1] is not None):
-            del custom[fid]
-        elif value == "__none__" and fields[fid][1] is not None:
-            custom[fid] = ""
-    if custom:
-        attrs["custom_field_values"] = {str(fid): value for fid, value in custom.items()}
-    if not attrs:
-        raise InvalidProjectQuery
-    return attrs
-
-
 def _describe(db, access, rows, language):
     people = access.resolve_names(db, language_settings(db), language)({row["user_id"] for row in rows})
     projects = {row["project_id"] for row in rows}
@@ -215,14 +106,6 @@ def _describe(db, access, rows, language):
     for row in rows:
         rounded_minutes(row["hours"])
         yield dict(row, person=people[row["user_id"]]["name"], project_name=names[row["project_id"]])
-
-
-def _projects(db, access):
-    return {_id(pid): _text(name, required=True) for pid, name in _rows(db, """
-        SELECT p.id,p.name FROM projects p WHERE p.status=1 AND EXISTS
-            (SELECT 1 FROM enabled_modules m WHERE m.project_id=p.id AND m.name='time_tracking')
-        ORDER BY p.lft,p.id
-    """, (), MAX_VALUES) if pid in access.roles and access.permits(pid, "log_time")}
 
 
 def _save(db, access, rows, attrs, language, *, deleting=False):
@@ -255,7 +138,16 @@ def _save(db, access, rows, attrs, language, *, deleting=False):
 def time_form(path, route, method, credential, query, headers, body, *, host, language, writable):
     action = route["action"]
     if not action and not route["id"]:
-        return read_time_entries(path, route, query, False, language, credential, render_list=html.listing)
+        if route["suffix"] == "/new" or method == "POST":
+            if not writable:
+                raise ProjectUnavailable
+            return new_time(path, route, method, credential, query, headers, body, host, language)
+        if route["issue"]:
+            raise ProjectNotFound
+        if (route["suffix"] or "").startswith("/report"):
+            return time_report(path, route, query, language, credential)
+        return read_time_entries(path, route, query, False, language, credential,
+                                 render_list=partial(html.listing, writable=writable))
     submit = method in ("POST", "DELETE")
     if submit:
         check_form_request(headers, host)
@@ -300,17 +192,17 @@ def time_form(path, route, method, credential, query, headers, body, *, host, la
                 iid = identifier(issue)
                 if any(row["issue_id"] != iid for row in rows):
                     target = issue_destination(db, access, iid)
-        destinations = _projects(db, access) if target or not saving and action != "context_menu" else {}
+        destinations = log_projects(db, access) if target or not saving and action != "context_menu" else {}
         if target and identifier(target) not in destinations:
             raise ProjectUnavailable
         selected = {int(target)} if target else projects
-        available = _activities(db, selected)
-        fields = _fields(db, access, projects | selected, stored)
+        available = activity_options(db, selected)
+        fields = time_fields(db, access, projects | selected, stored)
         if action == "context_menu":
             return html.menu(ids, revision, True, available, fields, rows[0])
         assign = len(ids) == 1 and all(access.permits(pid, "log_time_for_other_users") for pid in selected)
         if saving:
-            attrs = _attributes(pairs, len(ids) == 1, fields, available, assign)
+            attrs = form_attributes(pairs, len(ids) == 1, fields, available, assign)
             return _save(db, access, rows, attrs, language)
         return html.editor(list(_describe(db, access, rows, language)), ids, revision, destinations,
                            target, available, fields, assign)

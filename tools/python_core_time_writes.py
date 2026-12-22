@@ -48,7 +48,7 @@ def _loggable(db, access, pid):
     return pid in access.roles and access.permits(pid, "log_time") and _active(db, pid)
 
 
-def _member_grant(access, pid, permission):
+def member_grant(access, pid, permission):
     return access.admin or (
         access.caller.permits_scope(permission) and any(
             r["builtin"] == 0 and permission in permissions_for([r]) for r in access.roles.get(pid, ())
@@ -61,7 +61,7 @@ def editable_time(db, access, entry):
     own = entry["user_id"] == access.uid
     if not _active(db, pid) or pid not in access.show_hours or not own and pid not in access.time_projects:
         return False
-    return own and access.permits(pid, "edit_own_time_entries") or _member_grant(access, pid, "edit_time_entries")
+    return own and access.permits(pid, "edit_own_time_entries") or member_grant(access, pid, "edit_time_entries")
 
 
 def _can_assign(db, access, pid, uid, old):
@@ -69,7 +69,7 @@ def _can_assign(db, access, pid, uid, old):
         return True
     if uid == access.uid and old.get("user_id", uid) == uid:
         return True
-    return _member_grant(access, pid, "log_time_for_other_users") and (
+    return member_grant(access, pid, "log_time_for_other_users") and (
         uid == access.uid or assignable(db, pid, uid)
     )
 
@@ -94,7 +94,7 @@ def issue_destination(db, access, iid):
     return issue["project_id"] if _can_follow(db, access, issue) else None
 
 
-def _initial(db, route, access):
+def initial_time(db, route, access):
     """Resolve the route first. Rails selects a default activity before assigning body fields."""
     params = route.groupdict()
     if params.get("id"):
@@ -275,7 +275,7 @@ def change_time_entry(path: Path, route: re.Match, method: str, credential: tupl
     attrs = decode_record("time_entry", headers, body)
     with authenticated_snapshot(path, credential, operation=OPERATIONS[method]) as (db, caller):
         access = project_access(db, caller=caller)
-        initial = _initial(db, route, access)
+        initial = initial_time(db, route, access)
         if isinstance(initial, WriteResponse):
             return initial
         settings = time_settings(db)

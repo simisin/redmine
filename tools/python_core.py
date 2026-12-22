@@ -718,6 +718,7 @@ class PythonCore:
                             elif issue_view:
                                 reader = partial(reader, wiki_enabled=_accepts(self.wiki_mode, header),
                                                  time_enabled=_accepts(self.time_entry_mode, header),
+                                                 time_writable=_accepts(self.time_entry_write_mode, header),
                                                  editor_enabled=_accepts(self.issue_update_mode, header),
                                                  creation_enabled=_accepts(self.issue_write_mode, header),
                                                  downloads=self.files is not None

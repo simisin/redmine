@@ -7,6 +7,8 @@ from urllib.parse import urlencode
 
 from python_core_issue_bulk_form import STYLE, page
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE, choice_buttons
+from python_core_time_form import log_projects
+from python_core_time_writes import _loggable
 from python_core_wiki_editor import FORM_POLICY
 from python_core_wiki_export import WikiDocument
 from python_core_wiki_render import MAX_OUTPUT, _start
@@ -14,7 +16,7 @@ from python_core_wiki_render import MAX_OUTPUT, _start
 TIME_STYLE = STYLE + MENU_STYLE + """
 main{max-width:72rem}h1{margin-block:.5rem}form.batch{display:block}
 .filters,footer,nav{display:flex;flex-wrap:wrap;align-items:end;gap:.8rem;margin:1rem 0}
-.filters input{max-width:11rem}nav{justify-content:space-between}
+.filters label{display:grid;gap:.3rem}.filters input{max-width:11rem}nav{justify-content:space-between}
 .time-table{overflow:auto}th,td{text-align:left;border:0;border-bottom:1px solid #dce4ed;padding:.7rem}
 td:last-child{overflow-wrap:anywhere;min-width:9rem}th:first-child,td:first-child{white-space:nowrap}
 tr:hover,thead{background:#f1f6fb}.hours{font-variant-numeric:tabular-nums}
@@ -25,6 +27,8 @@ thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidde
 tr,tbody,table{display:block}tr{border:1px solid #dce4ed;margin:.65rem 0;border-radius:.5rem}
 td{display:grid;grid-template-columns:6rem minmax(0,1fr);overflow-wrap:anywhere;border:none;padding:.32rem .6rem}
 td::before{content:attr(data-label);font-weight:600;color:#42566e}td:first-child{display:block;background:#edf3fa}
+#time-report td:first-child{display:grid;white-space:normal}
+#time-report td{column-gap:.5rem}#time-report .total{font-weight:700;background:#edf3fa}
 }
 """
 
@@ -37,7 +41,7 @@ def _home(title):
     return [_start(title, TIME_STYLE), '<a href="/time_entries">Spent time</a>', f"<h1>{escape(title)}</h1>"]
 
 
-def listing(db, access, pid, items, params, metadata):
+def listing(db, access, pid, items, params, metadata, *, writable):
     base = f"/projects/{pid}/time_entries" if pid else "/time_entries"
     parts = [_start("Spent time", TIME_STYLE)]
     if pid:
@@ -47,6 +51,12 @@ def listing(db, access, pid, items, params, metadata):
     else:
         parts.append("<h1>Spent time</h1>")
     params = {k: v for k, v in params.items() if k not in ("project_id", "page", "offset")}
+    filters = {k: v for k, v in params.items() if k != "limit"}
+    report = base + "/report" + ("?" + urlencode(filters) if filters else "")
+    parts.append(f'<nav aria-label="Spent time"><a href="{escape(report)}">Report</a>')
+    if writable and (_loggable(db, access, pid) if pid else log_projects(db, access)):
+        parts.append(f'<a href="{base}/new">Log time</a>')
+    parts.append("</nav>")
     if "query_id" not in params:
         parts.append(f'<form class="filters" action="{base}" method="get">')
         filters = {"issue_id": "Issue ID", "from": "From", "to": "To"}
@@ -126,14 +136,15 @@ def menu(ids, revision, editable, activities, fields, current):
     return page(parts + ["</form></section>"])
 
 
-def _select(name, title, options, selected=None, *, multiple=False, clear=False):
+def _select(name, title, options, selected=None, *, multiple=False, clear=False, blank="No change"):
     parts = [f'<label>{escape(title)}<select name="{name}"{" multiple" if multiple else ""}>']
     if not multiple:
-        parts.append('<option value="">No change</option>')
+        parts.append(f'<option value="">{escape(blank)}</option>')
     if clear:
         parts.append('<option value="__none__">Clear</option>')
     for key, label in options.items():
-        mark = " selected" if str(key) == selected else ""
+        active = str(key) in selected if isinstance(selected, list) else str(key) == selected
+        mark = " selected" if active else ""
         parts.append(f'<option value="{escape(str(key))}"{mark}>{escape(label)}</option>')
     return "".join(parts) + "</select></label>"
 
@@ -154,6 +165,31 @@ def review(rows, ids, revision):
                   '<div class="actions"><button type="submit" name="confirm" value="1" class="danger">'
                   'Permanently delete</button><a href="/time_entries">Cancel</a></div></form>'])
     return page(parts)
+
+
+def custom_inputs(parts, fields, single, *, creating=False):
+    for fid, (field, choices, values) in fields.items():
+        name = f"time_entry[custom_field_values][{fid}]"
+        label = field["name"]
+        if choices is not None:
+            multiple = bool(field["multiple"])
+            selected = values[0] if values and single and not multiple else None
+            if creating and multiple:
+                parts.append(_hidden(name + "[]", ""))
+                selected = values
+            parts.append(_select(name + ("[]" if multiple else ""), label, choices, selected,
+                                 clear=not creating and not field["is_required"], multiple=multiple,
+                                 blank="" if creating else "No change"))
+        else:
+            value = escape(values[0]) if values and single else ""
+            kind = "date" if field["field_format"] == "date" else "text"
+            if field["field_format"] == "text":
+                parts.append(f'<div><label>{escape(label)}<textarea name="{name}" rows="3">\n{value}</textarea></label>')
+            else:
+                parts.append(f'<div><label>{escape(label)}<input type="{kind}" name="{name}" value="{value}"></label>')
+            if not single and not field["is_required"]:
+                parts.append(f'<label><input type="checkbox" name="clear[]" value="{fid}"> Clear {escape(label)}</label>')
+            parts.append("</div>")
 
 
 def editor(rows, ids, revision, projects, target, activities, fields, assign):
@@ -188,24 +224,7 @@ def editor(rows, ids, revision, projects, target, activities, fields, assign):
         parts.append("</div>")
     if activities:
         parts.append(_select("time_entry[activity_id]", "Activity", activities, str(current.get("activity_id"))))
-    for fid, (field, choices, values) in fields.items():
-        name = f"time_entry[custom_field_values][{fid}]"
-        label = field["name"]
-        if choices is not None:
-            multiple = bool(field["multiple"])
-            selected = values[0] if values and single and not multiple else None
-            parts.append(_select(name + ("[]" if multiple else ""), label, choices, selected,
-                                 clear=not field["is_required"], multiple=multiple))
-        else:
-            value = escape(values[0]) if values and single else ""
-            kind = "date" if field["field_format"] == "date" else "text"
-            if field["field_format"] == "text":
-                parts.append(f'<div><label>{escape(label)}<textarea name="{name}" rows="3">\n{value}</textarea></label>')
-            else:
-                parts.append(f'<div><label>{escape(label)}<input type="{kind}" name="{name}" value="{value}"></label>')
-            if not single and not field["is_required"]:
-                parts.append(f'<label><input type="checkbox" name="clear[]" value="{fid}"> Clear {escape(label)}</label>')
-            parts.append("</div>")
+    custom_inputs(parts, fields, single)
     parts.append('</div><div class="actions"><button type="submit">Save changes</button>'
                  '<a href="/time_entries">Cancel</a></div></form>')
     return page(parts)

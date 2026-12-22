@@ -16,6 +16,7 @@ from python_core_issue_updates import issue_source
 from python_core_issues import project_access, read_issues
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row
 from python_core_resources import project_wiki, resource_permissions
+from python_core_time_writes import _loggable
 from python_core_wiki_attachments import image_index, prepare_images
 from python_core_wiki_export import WikiDocument, _render, wiki_format
 from python_core_wiki_issues import resolve_issues
@@ -135,7 +136,8 @@ def _wiki_context(db, caller, pid, texts, downloads, thumbnails):
     return links, includes, resolve_recent(db, caller, project, sources)
 
 
-def _prepare(db, caller, issue, language, *, wiki_enabled, downloads, thumbnails, editor_enabled, creation_enabled, time_enabled):
+def _prepare(db, caller, issue, language, *, wiki_enabled, downloads, thumbnails, editor_enabled, creation_enabled,
+             time_enabled, time_writable):
     if editor_enabled:
         try:
             _, access, row = issue_source(db, caller, issue["id"])
@@ -158,8 +160,12 @@ def _prepare(db, caller, issue, language, *, wiki_enabled, downloads, thumbnails
     iid = issue["id"]
     pid = issue["project"]["id"]
     actions = [(f"/projects/{pid}/issues", "Issues")]
-    if time_enabled and pid in project_access(db, caller=caller, project_id=pid).show_hours:
-        actions.append((f"/projects/{pid}/time_entries?issue_id={iid}", "Spent time"))
+    if time_enabled:
+        access = project_access(db, caller=caller, project_id=pid)
+        if pid in access.show_hours:
+            actions.append((f"/projects/{pid}/time_entries?issue_id={iid}", "Spent time"))
+        if time_writable and _loggable(db, access, pid):
+            actions.append((f"/issues/{iid}/time_entries/new", "Log time"))
     if editor_enabled:
         actions.append((f"/issues/{iid}/edit", "Edit"))
     if creation_enabled and db.execute("SELECT 1 FROM projects WHERE id=? AND status=1", (pid,)).fetchone():
@@ -237,12 +243,14 @@ def _summary(issue, statuses, fragments, downloads, actions):
 
 
 def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
-                    credential, downloads, wiki_enabled=False, editor_enabled=False, creation_enabled=False, time_enabled=False):
+                    credential, downloads, wiki_enabled=False, editor_enabled=False, creation_enabled=False,
+                    time_enabled=False, time_writable=False):
     if query:
         raise InvalidProjectQuery
     includes = b"include=children,journals" + (b",attachments" if downloads else b"")
     prepare = partial(_prepare, wiki_enabled=wiki_enabled, downloads=downloads, thumbnails=thumbnails,
-                      editor_enabled=editor_enabled, creation_enabled=creation_enabled, time_enabled=time_enabled)
+                      editor_enabled=editor_enabled, creation_enabled=creation_enabled,
+                      time_enabled=time_enabled, time_writable=time_writable)
     issue, statuses, payload, actions = read_issues(
         path, route, includes, nometa, origin, thumbnails, language, credential=credential, render_detail=prepare,
     )

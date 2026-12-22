@@ -4108,6 +4108,66 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native time creation matches Rails defaults and stored values' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    paths = ['/projects/ecookbook/time_entries/new', '/issues/1/time_entries/new']
+    pages = native_responses(paths, :auth_headers => headers)
+    paths.zip(pages).each do |path, page|
+      assert_equal 200, page['status'], path
+      native = Nokogiri::HTML(page.fetch('time_html'))
+      get path
+      assert_response :success
+      %w[issue_id spent_on].each do |key|
+        selector = "input[name='time_entry[#{key}]']"
+        assert_equal css_select(selector).first['value'].to_s, native.at_css(selector)['value'].to_s, path
+      end
+      options = "select[name='time_entry[activity_id]'] option"
+      assert_equal css_select(options).pluck('value').compact_blank.sort, native.css(options).pluck('value').compact_blank.sort
+    end
+    data = {'time_entry[activity_id]' => '9', 'time_entry[hours]' => '1:30', 'time_entry[comments]' => 'Planning',
+            'time_entry[spent_on]' => '2021-01-01', 'continue' => '1'}
+    result = native_responses(['/issues/1/time_entries'], :auth_headers => headers, :writes => [['POST', data]]).first
+    assert_equal 302, result['status']
+    post '/issues/1/time_entries', :params => {:time_entry => {:activity_id => '9', :hours => '1:30',
+                                                             :comments => 'Planning', :spent_on => '2021-01-01'},
+                                             :continue => '1'}
+    assert_response :redirect
+    entry = TimeEntry.find_by!(:comments => 'Planning')
+    assert_equal [entry.project_id, entry.issue_id, entry.user_id, entry.author_id, entry.activity_id, entry.hours,
+                  entry.comments, entry.spent_on.to_s, entry.tyear, entry.tmonth, entry.tweek],
+                 result.fetch('entries').last.drop(1)
+  ensure
+    entry&.destroy!
+    token&.destroy!
+  end
+
+  test 'native time report matches Rails grouped CSV rows across periods' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    paths = [
+      '/projects/ecookbook/time_entries/report.csv?columns=month&criteria[]=project&criteria[]=user&criteria[]=cf_10',
+      '/time_entries/report.csv?columns=week&criteria[]=issue&criteria[]=activity',
+      '/projects/ecookbook/time_entries/report.csv?columns=day&criteria[]=tracker&criteria[]=status',
+      '/time_entries/report.csv?columns=year&criteria[]=activity&criteria[]=project'
+    ]
+    results = native_responses(paths, :auth_headers => headers)
+    paths.zip(results).each do |path, result|
+      assert_equal 200, result['status'], path
+      get path
+      assert_response :success
+      actual = Base64.strict_decode64(result.fetch('time_csv')).lines
+      expected = response.body.b.lines
+      assert_equal expected.first, actual.first, path
+      assert_equal expected.last, actual.last, path
+      assert_equal expected.sort, actual.sort, path
+    end
+  ensure
+    token&.destroy!
+  end
+
   test 'native time menu matches Rails activity shortcuts, editable fields and saved rows' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -6755,7 +6815,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   if method in ("GET", "HEAD") and params:
                       request_headers.extend((k.lower().encode(), v.encode()) for k, v in params.items())
                   elif params is not None:
-                      if path.endswith(("/queries", "/bulk_update")) or path == "/time_entries/destroy":
+                      if path.endswith(("/queries", "/bulk_update", "/time_entries", "/time_entries/new", "/time_entries/destroy")):
                           body, media = urlencode(params, doseq=True).encode(), b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
                       elif path.startswith("/uploads."):
@@ -6899,7 +6959,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   result["digest"] = hashlib.sha256(response).hexdigest()
                   if path in ("/issues/1", "/issues/1/edit") or path.endswith(("/issues", "/issues/new", "/copy", "/bulk_edit", "/bulk_update", "/context_menu")):
                       result["issue_html"] = response.decode()
-                  if "/time_entries" in path and not path.endswith((".xml", ".json")):
+                  if path.endswith("/time_entries/report.csv"):
+                      result["time_csv"] = base64.b64encode(response).decode()
+                  elif "/time_entries" in path and not path.endswith((".xml", ".json")):
                       result["time_html"] = response.decode()
                   if path.endswith("/issues.csv"):
                       result["issue_csv"] = base64.b64encode(response).decode()

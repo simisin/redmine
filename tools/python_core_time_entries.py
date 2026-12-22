@@ -225,10 +225,10 @@ def time_items(db, rows, access: Access, settings: dict, language: bytes) -> dic
 
 
 def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bool, language: bytes,
-                      credential: tuple[bytes, bytes] | None = None, *, render_list=None):
+                      credential: tuple[bytes, bytes] | None = None, *, render_list=None, report=None):
     detail = route["id"]
-    params = query_parameters(query, set() if detail else PARAMS, max_fields=20 if render_list else 8)
-    if render_list:
+    params = query_parameters(query, set() if detail else PARAMS, max_fields=20 if render_list or report else 8)
+    if render_list or report:
         if not credential:
             raise LoginRequired
         if "nometa" in params:
@@ -250,7 +250,7 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
         settings = dict(policy)
         if len(settings) != len(policy):
             raise ValueError("Ambiguous time entry settings")
-        access = project_access(db, time_only=True, caller=caller)
+        access = project_access(db, time_only=report is None, caller=caller)
         scope, args = access.time_scope()
         clauses = [scope]
         if detail:
@@ -263,7 +263,10 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
             key = route["key"] or params.get("project_id")
             project_id = project_scope(db, key, access, time_entries=True)
             order = _apply_list_query(db, project_id, params, settings, clauses, args, access)
-        where = BASE + " WHERE " + " AND ".join(clauses)
+        predicate = " WHERE " + " AND ".join(clauses)
+        if report:
+            return report(db, access, project_id, params, settings, predicate, args)
+        where = BASE + predicate
         if not (detail or nometa or params.get("nometa", "").strip()):
             count = db.execute("SELECT count(*)" + where, args).fetchone()[0]
             metadata = {"total_count": count, "offset": offset, "limit": limit}
