@@ -1756,6 +1756,134 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return tuple({**header, "Origin": "https://redmine.example"} for header in (oauth, key))
 
+    async def test_issue_bulk_copy_modes_selection_and_locking(self):
+        oauth, key, _ = self._copy_credentials()
+        oauth = {**oauth, "Origin": "https://redmine.example"}
+        path = "/issues/bulk_edit?ids[]=2&ids[]=1"
+        post = "/issues/bulk_update"
+        data = {"copy": "1", "ids[]": ["2", "1"], "lock_versions[1]": "3", "lock_versions[2]": "0"}
+        async with self._account_client(issue_mode="oauth+api-key", issue_write_mode="oauth",
+                                        issue_update_mode="oauth+api-key") as client:
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get(path + "&copy=1", headers=key)).status_code)
+            listing = await client.get("/issues", headers=oauth)
+            self.assertIn("Copy selected issues", listing.text)
+            self.assertNotIn("Edit selected issues", listing.text)
+            draft = await client.get(path + "&copy=1", headers=oauth)
+            self.assertEqual(200, draft.status_code)
+            for name in ("copy", "copy_watchers", "link_copy", "copy_subtasks", "copy_attachments", "follow"):
+                self.assertIn(f'name="{name}"', draft.text)
+            self.assertNotIn('name="issue[status_id]"', draft.text)
+            self.assertNotIn("branch", draft.text)
+            self.assertEqual(403, (await client.post(post, headers={**oauth, "Origin": ""}, data=data)).status_code)
+            for extra in ({"copy": "0"}, {"follow": "yes"}, {"copy": ["1", "1"]}, {"issue[status_id]": "1"},
+                          {"issue[private_notes]": "1", "notes": "Hidden"}, {"ids[]": "1"}):
+                self.assertEqual(400, (await client.post(post, headers=oauth, data={**data, **extra})).status_code)
+            stale = {**data, "lock_versions[2]": "1", "copy_subtasks": "1"}
+            self.assertEqual(409, (await client.post(post, headers=oauth, data=stale)).status_code)
+            for scopes in ("view_issues copy_issues", "view_issues add_issues"):
+                self.db.execute("UPDATE oauth_access_tokens SET scopes=?", (scopes,))
+                self.db.commit()
+                self.assertEqual(403, (await client.post(post, headers=oauth, data=data)).status_code)
+        self.assertEqual((5,), self.db.execute("SELECT count(*) FROM issues").fetchone())
+
+    async def test_issue_bulk_copy_parent_and_child_once_with_options(self):
+        oauth, _, _ = self._copy_credentials()
+        oauth = {**oauth, "Origin": "https://redmine.example"}
+        data = {"copy": "1", "ids[]": ["2", "1"], "lock_versions[1]": "3", "lock_versions[2]": "0",
+                "copy_attachments": "1", "copy_watchers": "1", "link_copy": "1", "copy_subtasks": "1",
+                "follow": "1", "notes": "Release copy", "issue[custom_field_values][171]": "release"}
+        async with self._new_issue_client() as client:
+            result = await client.patch("/issues/bulk_update", headers=oauth, data=data)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("/issues/6", result.headers["location"])
+        self.assertEqual([(6, None), (7, 6)], self.db.execute(
+            "SELECT id,parent_id FROM issues WHERE id>=6 ORDER BY id").fetchall())
+        self.assertEqual([(1, 6), (2, 7)], self.db.execute(
+            "SELECT issue_from_id,issue_to_id FROM issue_relations ORDER BY id").fetchall())
+        self.assertEqual([(6, "copied_from")], self.db.execute(
+            "SELECT journalized_id,prop_key FROM journals JOIN journal_details ON journal_id=journals.id "
+            "WHERE notes='Release copy'").fetchall())
+        self.assertEqual([(6, 0)], self.db.execute(
+            "SELECT container_id,downloads FROM attachments WHERE container_id=6 AND disk_filename='manual.png'").fetchall())
+        self.assertIn((23,), self.db.execute("SELECT user_id FROM watchers WHERE watchable_id=6").fetchall())
+        self.assertEqual([("release",)], self.db.execute(
+            "SELECT value FROM custom_values WHERE customized_id=6 AND custom_field_id=171").fetchall())
+        self.assertEqual([6, 7], [json.loads(row[0])["data"]["issue"]["id"] for row in self.db.execute(
+            "SELECT payload FROM python_webhook_deliveries ORDER BY id")])
+
+    async def test_issue_bulk_copy_cross_project_preview_permissions_and_defaults(self):
+        _, key, _ = self._copy_credentials()
+        key = {**key, "Origin": "https://redmine.example"}
+        self.db.executescript("""
+            INSERT INTO projects_trackers VALUES(2,1);
+            INSERT INTO member_roles VALUES(5,9,11,NULL);
+            INSERT INTO settings VALUES('copy_attachments_on_issue_copy','no');
+        """)
+        data = {"copy": "1", "ids[]": "1", "lock_versions[1]": "3", "issue[project_id]": "2"}
+        async with self._new_issue_client() as client:
+            draft = await client.post("/issues/bulk_edit", headers=key, data=data)
+            self.assertEqual(200, draft.status_code)
+            self.assertIn('name="issue[project_id]" value="2"', draft.text)
+            self.assertNotIn('name="link_copy"', draft.text)
+            self.assertNotIn('name="copy_attachments"', draft.text)
+            post = "/issues/bulk_update"
+            for option in ("link_copy", "copy_attachments"):
+                self.assertEqual(400, (await client.post(post, headers=key, data={**data, option: "1"})).status_code)
+            result = await client.post(post, headers=key, data=data)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("/projects/1/issues", result.headers["location"])
+            self.db.executescript("DELETE FROM member_roles WHERE member_id=5 AND role_id=9;")
+            self.assertEqual(403, (await client.post(post, headers=key, data=data)).status_code)
+        self.assertEqual([(2,)], self.db.execute("SELECT project_id FROM issues WHERE id>=6").fetchall())
+        self.assertNotIn((23,), self.db.execute("SELECT user_id FROM watchers WHERE watchable_id=6").fetchall())
+
+    async def test_issue_bulk_copy_requires_explicit_destination_when_source_is_unavailable(self):
+        _, key, _ = self._copy_credentials()
+        key = {**key, "Origin": "https://redmine.example"}
+        self.db.executescript("""
+            INSERT INTO projects_trackers VALUES(2,1),(2,2);
+            UPDATE trackers SET default_status_id=2 WHERE id=2;
+            INSERT INTO member_roles VALUES(5,9,11,NULL);
+            UPDATE roles SET permissions=permissions || '- :copy_issues\n' WHERE id=8;
+            DELETE FROM member_roles WHERE member_id=1 AND role_id=9;
+            UPDATE roles SET settings='---\npermissions_all_trackers:\n  add_issues: ''0''\npermissions_tracker_ids:\n  add_issues:\n  - 2\n' WHERE id=9;
+        """)
+        data = {"copy": "1", "ids[]": "1", "lock_versions[1]": "3"}
+        async with self._new_issue_client() as client:
+            for field, value in (("project_id", "2"), ("tracker_id", "2")):
+                page = await client.post("/issues/bulk_edit", headers=key, data=data)
+                self.assertEqual(200, page.status_code)
+                self.assertIn(f'name="issue[{field}]"', page.text)
+                self.assertNotIn("/issues/bulk_update", page.text)
+                self.assertEqual(403, (await client.post("/issues/bulk_update", headers=key, data=data)).status_code)
+                data[f"issue[{field}]"] = value
+            page = await client.post("/issues/bulk_edit", headers=key, data=data)
+            self.assertIn("/issues/bulk_update", page.text)
+            self.assertEqual(302, (await client.post("/issues/bulk_update", headers=key, data=data)).status_code)
+        self.assertEqual([(2, 2)], self.db.execute("SELECT project_id,tracker_id FROM issues WHERE id>=6").fetchall())
+
+    async def test_issue_bulk_copy_partial_retry_and_callback_rollback(self):
+        oauth, _, _ = self._copy_credentials()
+        oauth = {**oauth, "Origin": "https://redmine.example"}
+        self.db.executescript("""
+            UPDATE issues SET start_date='2026-01-01',due_date=NULL WHERE id=1;
+            UPDATE issues SET start_date='2026-03-01',due_date=NULL WHERE id=2;
+        """)
+        post = "/issues/bulk_update"
+        data = {"copy": "1", "ids[]": ["2", "1"], "lock_versions[1]": "3", "lock_versions[2]": "0"}
+        async with self._new_issue_client() as client:
+            result = await client.post(post, headers=oauth, data={**data, "issue[due_date]": "2026-02-01"})
+            self.assertEqual(422, result.status_code)
+            self.assertIn("Saved 1 of 2", result.text)
+            self.assertIn("ids%5B%5D=2&amp;copy=1", result.text)
+            self.assertEqual((6,), self.db.execute("SELECT count(*) FROM issues").fetchone())
+            self.assertEqual((1,), self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone())
+            self.db.executescript("DROP TABLE python_webhook_deliveries;")
+            before = list(self.db.iterdump())
+            self.assertEqual(503, (await client.post(post, headers=oauth, data={**data, "link_copy": "1"})).status_code)
+            self.assertEqual(before, list(self.db.iterdump()))
+
     async def test_issue_bulk_edit_scope_and_shared_fields(self):
         oauth, key = self._bulk_credentials()
         path = "/issues/bulk_edit?ids[]=2&ids[]=1"
@@ -1767,7 +1895,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(403, (await client.get(path, headers=key)).status_code)
             self.assertEqual(405, (await client.get("/issues/bulk_update", headers=oauth)).status_code)
             self.assertEqual(400, (await client.get(path + "&ids[]=1", headers=oauth)).status_code)
-            self.assertEqual(400, (await client.get(path + "&copy=1", headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get(path + "&copy=1", headers=oauth)).status_code)
             self.assertEqual(404, (await client.get(path + "&ids[]=99", headers=oauth)).status_code)
             self.assertEqual(200, (await client.head(path, headers=oauth)).status_code)
             listing = await client.get("/issues", headers=oauth)

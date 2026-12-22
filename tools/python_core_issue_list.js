@@ -31,10 +31,13 @@ if (batch) {
   toggle.type = "button";
   batch.querySelector("footer").prepend(toggle);
   function refreshSelection() {
-    const count = boxes.filter(box => box.checked).length;
+    const selection = boxes.filter(box => box.checked);
+    const count = selection.length;
     toggle.textContent = count === boxes.length ? "Clear selection" : "Select all on page";
     batch.querySelector("output").textContent = count + " selected";
-    batch.querySelector('[type="submit"]').disabled = !count;
+    for (const button of batch.querySelectorAll("[data-action]")) {
+      button.disabled = !count || selection.some(box => !box.dataset.actions.split(" ").includes(button.dataset.action));
+    }
   }
   toggle.addEventListener("click", () => {
     const checked = !boxes.every(box => box.checked);

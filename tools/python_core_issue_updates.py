@@ -28,12 +28,13 @@ from python_core_write_fields import decode_issue_update, prepare_fields, save_f
 from python_core_writes import FieldError, WriteResponse, identifier, validation_errors
 
 
-def _authorize_source(db, access, issue):
+def _authorize_source(db, access, issue, *, copying=False):
     pid = issue["project_id"]
     visible, args = access.visible()
     if not db.execute(f"SELECT 1 FROM issues i WHERE i.id=? AND {visible}", (issue["id"], *args)).fetchone():
         raise ProjectUnavailable
-    if not any(access.permits(pid, p) for p in ("edit_issues", "edit_own_issues", "add_issue_notes")):
+    permissions = ("copy_issues",) if copying else ("edit_issues", "edit_own_issues", "add_issue_notes")
+    if not any(access.permits(pid, p) for p in permissions):
         raise ProjectUnavailable
 
 
@@ -217,7 +218,7 @@ def _logs_time(attrs):
     return False
 
 
-def issue_source(db, caller, iid):
+def issue_source(db, caller, iid, *, copying=False):
     issue = db.execute("""
         SELECT i.*,s.is_closed AS was_closed,s.default_done_ratio AS previous_ratio,
                coalesce(t.fields_bits,0) AS previous_bits
@@ -230,7 +231,7 @@ def issue_source(db, caller, iid):
     if project["status"] != 1:
         raise ProjectUnavailable
     access = project_access(db, caller=caller, project_id=pid)
-    _authorize_source(db, access, issue)
+    _authorize_source(db, access, issue, copying=copying)
     return project, access, issue
 
 

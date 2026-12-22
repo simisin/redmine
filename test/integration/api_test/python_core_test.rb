@@ -4066,6 +4066,62 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native issue bulk copy matches Rails fields, attachments, watchers and linked journals' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    last = Issue.maximum(:id)
+    ids = [2, 1]
+    path = '/issues/bulk_update'
+    options = {:copy => '1', :link_copy => '1', :copy_attachments => '1', :copy_watchers => '1', :notes => 'Batch copy'}
+    attrs = {:priority_id => '7', :fixed_version_id => '3'}
+    data = options.merge('ids[]' => ids, 'issue[priority_id]' => '7', 'issue[fixed_version_id]' => '3')
+    Issue.find(1).add_watcher(User.find(3))
+    Issue.where(:id => ids).each {|issue| data["lock_versions[#{issue.id}]"] = issue.lock_version}
+    state = ['SELECT id,subject,author_id,project_id,tracker_id,status_id,priority_id,fixed_version_id ' \
+               "FROM issues WHERE id>#{last} ORDER BY id",
+             "SELECT container_id,disk_filename,downloads FROM attachments WHERE container_type='Issue' " \
+               "AND container_id>#{last} ORDER BY container_id,disk_filename",
+             "SELECT watchable_id,user_id FROM watchers WHERE watchable_type='Issue' AND watchable_id>#{last} " \
+               'ORDER BY watchable_id,user_id',
+             "SELECT issue_from_id,issue_to_id,relation_type FROM issue_relations WHERE issue_to_id>#{last} ORDER BY issue_to_id",
+             'SELECT j.journalized_id,j.user_id,j.notes,d.prop_key,d.value FROM journals j ' \
+               "LEFT JOIN journal_details d ON d.journal_id=j.id WHERE j.journalized_type='Issue' " \
+               "AND j.journalized_id>#{last} ORDER BY j.id,d.id"]
+    with_settings(:link_copied_issue => 'ask', :copy_attachments_on_issue_copy => 'ask') do
+      result = native_responses([path], :auth_headers => headers, :stored_state => state, :writes => [['POST', data]]).first
+      assert_equal 302, result['status'], Nokogiri::HTML(result['issue_html']).css('li').text
+      post path, :params => options.merge(:ids => ids, :issue => attrs)
+      assert_response :redirect
+      assert_equal 2, result['stored_state'].first.size
+      assert_not_empty result['stored_state'].second
+      assert_not_empty result['stored_state'].third
+      assert_equal state.map {|sql| ActiveRecord::Base.connection.select_rows(sql)}, result['stored_state']
+    end
+  ensure
+    token&.destroy!
+  end
+
+  test 'native issue bulk copy retains successful copies when a target version is locked' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    path = '/issues/bulk_update'
+    ids = [1, 2]
+    data = {'ids[]' => ids, 'copy' => '1'}
+    Issue.where(:id => ids).each {|issue| data["lock_versions[#{issue.id}]"] = issue.lock_version}
+    state = ["SELECT subject FROM issues WHERE id>#{Issue.maximum(:id)} ORDER BY id"]
+    result = native_responses([path], :auth_headers => headers, :stored_state => state, :writes => [['POST', data]]).first
+    post path, :params => {:ids => ids, :copy => '1', :issue => {:project_id => ''}}
+    assert_response :success
+    assert_equal 422, result['status']
+    assert_includes result['issue_html'], 'ids%5B%5D=2&amp;copy=1'
+    assert_equal [[Issue.find(1).subject]], result['stored_state'].first
+    assert_equal ActiveRecord::Base.connection.select_rows(state.first), result['stored_state'].first
+  ensure
+    token&.destroy!
+  end
+
   test 'native issue bulk edit compares shared controls, saved fields and journals with Rails' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -6453,6 +6509,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       import python_core_issue_deletion
       import python_core_issue_updates
       import python_core_issue_writes
+      import python_core_issue_bulk_copy
       import python_core_issue_mail
       import python_core_content_writes
       import python_core_content_mail
@@ -6481,6 +6538,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       python_core_issue_deletion.datetime = QueryClock
       python_core_issue_updates.datetime = QueryClock
       python_core_issue_writes.datetime = QueryClock
+      python_core_issue_bulk_copy.datetime = QueryClock
       python_core_attachment_writes.datetime = QueryClock
       python_core_relation_writes.datetime = QueryClock
       python_core_user_query.datetime = QueryClock
@@ -6709,7 +6767,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           ).fetchall()
               if credentials:
                   result["digest"] = hashlib.sha256(response).hexdigest()
-                  if path in ("/issues/1", "/issues/1/edit") or path.endswith(("/issues", "/issues/new", "/copy", "/bulk_edit")):
+                  if path in ("/issues/1", "/issues/1/edit") or path.endswith(("/issues", "/issues/new", "/copy", "/bulk_edit", "/bulk_update")):
                       result["issue_html"] = response.decode()
                   if path.endswith("/issues.csv"):
                       result["issue_csv"] = base64.b64encode(response).decode()

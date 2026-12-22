@@ -39,13 +39,17 @@ def page(parts, status=200):
     return WikiDocument(content, "html", None, FORM_POLICY, status=status)
 
 
-def failures(count, errors):
+def failures(count, errors, *, copying=False):
     query = urlencode({"ids[]": list(errors)}, doseq=True)
-    parts = [_start("Bulk edit results", STYLE), '<h1>Bulk edit results</h1>',
+    if copying:
+        query += "&copy=1"
+    title = "Bulk copy results" if copying else "Bulk edit results"
+    parts = [_start(title, STYLE), f'<h1>{title}</h1>',
              f'<p role="alert">Saved {count - len(errors)} of {count} issues. Review the remaining issues.</p><ul>']
     for iid, messages in errors.items():
         parts.append(f'<li>#{iid} · {escape(" ".join(messages))}</li>')
-    parts.append(f'</ul><div class="actions"><a href="/issues/bulk_edit?{escape(query)}">Edit failed issues</a>'
+    action = "Copy" if copying else "Edit"
+    parts.append(f'</ul><div class="actions"><a href="/issues/bulk_edit?{escape(query)}">{action} failed issues</a>'
                  '<a href="/issues">Back to issues</a></div>')
     return page(parts, 422)
 
@@ -56,19 +60,23 @@ def _intersection(left, right):
     return {key: label for key, label in left.items() if key in right}
 
 
-def shared_fields(db, sources, context):
-    fields = custom = None
+def _edit_controls(db, sources, context):
     for project, access, issue in sources:
         _, dest, target, _, _, rules = editor_context(db, project, access, issue, context.copy())
         if not editable(dest, target):
             raise ProjectUnavailable
         current = controls(db, dest, target, False, False, requested=LABELS, rules=rules)
         transfer_choices(db, access, issue, target, current, rules)
+        yield current, custom_controls(db, dest, target, access, issue, rules)
+
+
+def shared_fields(items):
+    fields = custom = None
+    for current, definitions in items:
         if fields is None:
             fields = current
         else:
             fields = {key: _intersection(fields[key], current[key]) for key in fields if key in current}
-        definitions = custom_controls(db, dest, target, access, issue, rules)
         common = {}
         for fid, (field, choices, _, _) in definitions.items():
             if custom is None or fid in custom:
@@ -97,10 +105,12 @@ def _widget(name, label, choices, *, selected=None, clear=None, kind="text", mul
     return f"<div>{html}</div>"
 
 
-def form(db, sources, context, *, empty=False):
-    fields, custom = shared_fields(db, sources, context)
-    parts = [_start("Bulk edit issues", STYLE), '<a href="/issues">Issues</a>',
-             f'<h1>Bulk edit issues ({len(sources)})</h1>', '<ul>']
+def form(db, sources, context, *, empty=False, copy_fields=None, options=None, review_only=False):
+    copying = copy_fields is not None
+    fields, custom = shared_fields(copy_fields if copying else _edit_controls(db, sources, context))
+    title = "Bulk copy issues" if copying else "Bulk edit issues"
+    parts = [_start(title, STYLE), '<a href="/issues">Issues</a>',
+             f'<h1>{title} ({len(sources)})</h1>', '<ul>']
     if empty:
         parts.insert(-1, '<p role="alert">Choose at least one change or enter a note.</p>')
     ids = []
@@ -114,14 +124,22 @@ def form(db, sources, context, *, empty=False):
                    f'<input type="hidden" name="lock_versions[{iid}]" value="{row["lock_version"]}">')
     parts.append("</ul>")
     hidden = "".join(ids)
+    if copying:
+        hidden += '<input type="hidden" name="copy" value="1">'
     if any(fields.get(name) for name in TARGET):
+        warning = ("Copies start with the destination workflow's initial status." if copying else
+                   "Moving issues may clear fields and move subtasks.")
+        if review_only:
+            warning = "Choose an available project or tracker to continue. The current selection cannot be copied as is."
         parts.append(f'<form action="/issues/bulk_edit" method="post">{hidden}<fieldset><legend>Destination</legend>'
-                     '<p>Review the destination before filling in changes below. Moving issues may clear fields '
-                     'and move subtasks.</p><div class="grid">')
+                     f'<p>Review the destination before filling in changes below. {warning}</p><div class="grid">')
         for name, label in TARGET.items():
             if fields.get(name):
                 parts.append(_widget(f"issue[{name}]", label, fields[name], selected=context.get(name)))
         parts.append('</div><button type="submit">Review destination</button></fieldset></form>')
+    if review_only:
+        parts.append('<a href="/issues">Cancel</a>')
+        return page(parts)
     parts.append(f'<form id="bulk_edit_form" action="/issues/bulk_update" method="post">{hidden}')
     for key, value in context.items():
         label = fields.get(key, {}).get(int(value))
@@ -148,10 +166,20 @@ def form(db, sources, context, *, empty=False):
             parts.append(_widget(name, _text(field["name"], required=True), choices,
                                  multiple=multiple, clear="__none__", kind=kind))
         parts.append("</div></fieldset>")
+    if options:
+        parts.append('<fieldset><legend>Copy options</legend>')
+        for key, label in options.items():
+            parts.append(f'<label><input type="checkbox" name="{key}" value="1" checked> {label}</label>')
+        parts.append('</fieldset>')
     if "notes" in fields:
         parts.append('<label>Notes<textarea name="notes" rows="4"></textarea></label>')
         if "private_notes" in fields:
             parts.append('<label><input type="checkbox" name="issue[private_notes]" value="1"> Private notes</label>')
-    parts.append('<div class="actions"><button type="submit">Save changes</button>'
-                 '<a href="/issues">Cancel</a></div></form>')
+    parts.append('<div class="actions">')
+    if copying:
+        parts.append('<button type="submit">Copy issues</button>'
+                     '<button type="submit" name="follow" value="1">Copy and follow</button>')
+    else:
+        parts.append('<button type="submit">Save changes</button>')
+    parts.append('<a href="/issues">Cancel</a></div></form>')
     return page(parts, 422 if empty else 200)
