@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from python_core_auth import Caller
 from python_core_locale import anonymous_locale, caller_language, label, language_settings
 from python_core_projects import InvalidProjectQuery
-from python_core_queries import saved_filters, saved_query, saved_sort
+from python_core_queries import CUSTOM_FIELD, custom_condition, saved_filters, saved_query, saved_sort
 from python_core_ranges import range_condition, short_filter
 from python_core_text import text_expression, text_match
 
@@ -133,19 +133,25 @@ def _short(field: str, value: str) -> tuple[str, list[str]]:
     return short_filter("date_past" if field in DATES else "list", value)
 
 
-def user_query(db: sqlite3.Connection, caller: Caller, params: dict, language: bytes) -> tuple[str, list, str]:
+def user_query(db: sqlite3.Connection, caller: Caller, params: dict, language: bytes,
+               *, explicit: dict | None = None) -> tuple[str, list, str]:
     """Apply saved or short filters, followed by UsersController's legacy overrides."""
     sort = "login"
+    custom = {key: value for key, value in params.items() if CUSTOM_FIELD.fullmatch(key)}
+    if (explicit is not None or "query_id" in params) and (custom or FILTERS & params.keys()):
+        raise InvalidProjectQuery
     if "query_id" in params:
-        if FILTERS & params.keys():
+        if explicit is not None:
             raise InvalidProjectQuery
         row = saved_query(db, "UserQuery", params["query_id"], None, caller, {})
         if row["group_by"]:
             raise InvalidProjectQuery
         filters = saved_filters(row["filters"]) if row["filters"] is not None else {"status": ("=", ["1"])}
         sort = saved_sort(row["sort_criteria"], sort, user_query=True)
+    elif explicit is not None:
+        filters = explicit.copy()
     else:
-        filters = {"status": ("=", ["1"])}
+        filters = {"status": ("=", ["1"]), **custom}
         try:
             filters.update({k: _short(k, v) for k, v in params.items() if k in FILTERS})
         except ValueError as error:
@@ -163,7 +169,22 @@ def user_query(db: sqlite3.Connection, caller: Caller, params: dict, language: b
     clauses = ["u.type='User'", "u.status<>0"]
     args = []
     try:
-        for field, (op, values) in filters.items():
+        if sum(key.startswith("cf_") for key in filters) > 16:
+            raise InvalidProjectQuery
+        for field, expression in filters.items():
+            if match := CUSTOM_FIELD.fullmatch(field):
+                definition = db.execute("""
+                    SELECT id,is_filter,field_format FROM custom_fields WHERE type='UserCustomField' AND id=?
+                """, (match[1],)).fetchone()
+                if not definition:
+                    raise InvalidProjectQuery
+                prefix, condition = custom_condition(definition, expression, args, datetime.now(UTC).date())
+                clauses.append(f"""{prefix}EXISTS (
+                    SELECT 1 FROM custom_fields f LEFT JOIN custom_values v ON v.custom_field_id=f.id
+                      AND v.customized_type='Principal' AND v.customized_id=u.id
+                    WHERE f.id=? AND ({condition}))""")
+                continue
+            op, values = expression
             if field in STRINGS or field == "name":
                 clauses.append(_string_filter(field, op, values, args))
             elif field in LISTS:

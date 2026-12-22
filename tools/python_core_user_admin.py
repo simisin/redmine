@@ -16,14 +16,16 @@ from python_core_issue_list import _select
 from python_core_locale import anonymous_locale, caller_language, label, language_settings
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, pagination, query_parameters
 from python_core_storage import FileChanges
-from python_core_time_html import TIME_STYLE, _hidden
+from python_core_time_columns import CSVTooLarge, ENCODINGS
+from python_core_time_html import TIME_STYLE, _hidden, _select as multi_select
 from python_core_user_deletion import change_status, remove_account
 from python_core_user_editor import edit_user
+from python_core_user_export import BASE, MAX_COLUMNS, user_export
 from python_core_user_query import INDEX_PARAMETERS, user_query
 from python_core_wiki_render import _start
 from python_core_writes import WriteResponse, check_form_request, identifier, unique_fields
 
-USER_ADMIN = re.compile(r"/users(?:/bulk_(?P<action>lock|unlock|destroy)|/(?P<new>new)|/(?P<id>[1-9][0-9]{0,18})(?P<edit>/edit)?)?")
+USER_ADMIN = re.compile(r"/users(?:(?P<csv>\.csv)|/bulk_(?P<action>lock|unlock|destroy)|/(?P<new>new)|/(?P<id>[1-9][0-9]{0,18})(?P<edit>/edit)?)?")
 STATES = {"1": "Active", "2": "Registered", "3": "Locked", "*": "All statuses"}
 SORTS = {"login": "Login", "lastname,firstname": "Last name", "created_on:desc": "Newest",
          "last_login_on:desc": "Last sign-in", "status,login": "Status"}
@@ -35,6 +37,8 @@ STYLE = TIME_STYLE + """
 header,.toolbar,.pages{display:flex;align-items:center;justify-content:space-between;gap:.8rem;flex-wrap:wrap}
 header p{margin:0;font-size:.85rem;color:#3e5b70;font-weight:600}
 .filters{padding:1rem;background:#f1f6fb;border-radius:.6rem;align-items:end}
+.export{margin:1rem 0}.export summary{width:fit-content}.export p{font-size:.9rem}
+.export select[multiple]{height:8rem}.export label{min-width:0}.export select{max-width:100%}
 .filters label:first-child{flex:1 1 14rem}.filters input{max-width:none}
 table{width:100%;border-collapse:collapse}td,th{overflow-wrap:anywhere}
 td label{display:flex;align-items:center;gap:.6rem;cursor:pointer;white-space:normal}
@@ -71,7 +75,7 @@ refresh();
 def admin_methods(route, writable):
     if route["action"]:
         return ("POST", "DELETE") if route["action"] == "destroy" else ("POST",)
-    if route["new"] or route["edit"]:
+    if route["csv"] or route["new"] or route["edit"]:
         return ("GET", "HEAD")
     if route["id"]:
         return ("POST", "PUT", "PATCH")
@@ -117,6 +121,31 @@ def _filters(params):
     return "".join(parts)
 
 
+def _export_form(db, params, total):
+    parts = ['<details class="export"><summary>Export CSV</summary>',
+             f'<p>Download all matching users ({total}), including other pages.</p>',
+             '<form class="filters" method="get" action="/users.csv">']
+    parts.extend(_hidden(key, value) for key, value in params.items() if key not in ("limit", "offset", "page"))
+    if "query_id" not in params:
+        options = {"all_inline": "All inline columns"}
+        options.update({key: label("en", "field_" + key.split(".")[0]) for key in BASE})
+        setting = db.execute("SELECT value FROM settings WHERE name='twofa'").fetchone()
+        if not setting or setting[0] in ("1", "2", "3"):
+            options["twofa_scheme"] = label("en", "field_twofa_scheme")
+        options.update({f"cf_{fid}": name for fid, name in db.execute("""
+            SELECT id,name FROM custom_fields WHERE type='UserCustomField' ORDER BY position,id LIMIT ?
+        """, (MAX_COLUMNS + 1 - len(options),)) if name})
+        parts.append(multi_select("c[]", "Columns (leave blank for defaults)", options, multiple=True))
+    else:
+        parts.append("<p>Uses the saved query’s columns.</p>")
+    parts.append(_select("encoding", "Encoding", {key: key.upper() for key in sorted(ENCODINGS)}, "utf-8"))
+    parts.append(_select("field_separator", "Separator", {
+        "": "Language default", ",": "Comma", ";": "Semicolon", ".": "Period",
+    }, ""))
+    parts.append('<button type="submit">Download CSV</button></form></details>')
+    return "".join(parts)
+
+
 def _listing(db, caller, params, language, status, remove, imports, writable):
     if not params.get("sort"):
         params.pop("sort", None)
@@ -129,7 +158,7 @@ def _listing(db, caller, params, language, status, remove, imports, writable):
         parts.append('<a href="/users/new">New user</a>')
     if imports:
         parts.append('<a href="/users/imports/new">Import CSV</a>')
-    parts.extend(["</header>", _filters(params)])
+    parts.extend(["</header>", _filters(params), _export_form(db, params, total)])
     selectable = (status or remove) and any(row["id"] != caller.uid for row in rows)
     if selectable:
         parts.append('<form action="/users" method="post" id="selection"><div class="toolbar">'
@@ -233,6 +262,12 @@ def user_admin(path, route, method, credential, query, headers, body, *, host, l
           authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
         if not caller.admin:
             raise ProjectUnavailable
+        if route["csv"]:
+            try:
+                return user_export(db, caller, query, language)
+            except CSVTooLarge:
+                return page([_start("Users", STYLE), '<p role="alert">The export is too large. '
+                             'Narrow the filters or select fewer columns.</p><a href="/users">Back to users</a>'], 422)
         if not action:
             params = query_parameters(query, INDEX_PARAMETERS - {"include", "nometa"}, max_fields=len(INDEX_PARAMETERS))
             return _listing(db, caller, params, language, status, remove, imports, writable)

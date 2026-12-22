@@ -3,14 +3,17 @@
 
 import re
 from collections import defaultdict
+from datetime import datetime
+from functools import lru_cache
 
 from python_catalog import MAX_VALUES
 from python_core_issue_columns import _preferences
 from python_core_issue_export import _csv_field
 from python_core_issue_includes import _rows
-from python_core_locale import label
-from python_core_projects import ISSUE_FIELD_SCOPE, InvalidProjectQuery
+from python_core_locale import format_date, label
+from python_core_projects import ISSUE_FIELD_SCOPE, InvalidProjectQuery, timestamp
 from python_core_time_entries import BASE, GROUPS
+from python_core_wiki import user_zone
 from python_core_wiki_export import WikiDocument
 from python_core_wiki_render import MAX_OUTPUT
 from python_tracker_xml_route import _text
@@ -105,6 +108,31 @@ def detail_rows(db, access, where, args, order, page=None, group=None):
     return db.execute(statement + " LIMIT ? OFFSET ?", (*scope, *args, page["limit"], page["offset"])).fetchall()
 
 
+def date_cells(db, uid, settings, locale):
+    """Share cached local dates and lazily resolve the clock for timestamp columns."""
+    @lru_cache(maxsize=MAX_VALUES)
+    def day(raw):
+        return format_date(db, locale, raw)
+
+    @lru_cache(maxsize=1)
+    def options():
+        clock = settings.get("time_format") or label(locale, "time", indent=6)
+        if not re.fullmatch(r"(?:%[HIMSp]|[ .:]){1,24}", clock):
+            raise ValueError("Unsupported time format")
+        return user_zone(db, uid), clock
+
+    def moment(raw):
+        zone, clock = options()
+        local = datetime.fromisoformat(timestamp(raw)).astimezone(zone)
+        return day(local.date().isoformat()) + " " + local.strftime(clock)
+
+    return day, moment
+
+
+class CSVTooLarge(ValueError):
+    """The complete export would exceed the response budget."""
+
+
 def csv_document(header, rows, locale, encoding, *, filename="timelog.csv", separator=None):
     encoding = encoding or label(locale, "general_csv_encoding").lower()
     if encoding not in ENCODINGS:
@@ -115,14 +143,16 @@ def csv_document(header, rows, locale, encoding, *, filename="timelog.csv", sepa
         separator = ","
 
     def line(cells):
-        return separator.join(_csv_field(cell, separator) for cell in cells) + "\n"
+        return separator.join("" if cell is None else _csv_field(cell, separator) for cell in cells) + "\n"
 
     output = bytearray(line(header).encode(codec, errors="replace"))
+    if len(output) > MAX_OUTPUT:
+        raise CSVTooLarge
     row_codec = "utf-8" if codec == "utf-8-sig" else codec
     for cells in rows:
         output.extend(line(cells).encode(row_codec, errors="replace"))
         if len(output) > MAX_OUTPUT:
-            raise ValueError("Excessive time report output")
+            raise CSVTooLarge
     return WikiDocument(bytes(output), "csv", filename)
 
 

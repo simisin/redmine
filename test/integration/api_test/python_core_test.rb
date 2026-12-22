@@ -4468,6 +4468,42 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     User.current = nil
   end
 
+  test 'native user export matches Rails CSV for user queries and localized columns' do
+    admin = User.find(1)
+    language = admin.language
+    token = Token.create!(:user => admin, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('admin', 'admin')
+    query = UserQuery.new(:name => 'Active users', :user_id => 1)
+    query.column_names = %w(login mail status cf_4)
+    query.save!
+    paths = [
+      '/users.csv',
+      '/users.csv?status=*&c[]=all_inline&encoding=UTF-8&limit=1&offset=2',
+      '/users.csv?name=smith&c[]=lastname&c[]=firstname&c[]=mail&query_name=Name+search',
+      '/users.csv?group_id=10&sort=login:desc&c[]=login&c[]=admin&encoding=UTF-8',
+      '/users.csv?f[]=status&op[status]=%3D&v[status][]=1&v[status][]=3&c[]=login&c[]=status',
+      "/users.csv?query_id=#{query.id}&field_separator=%3B"
+    ]
+    %w(en fr ja).each do |locale|
+      admin.update_column(:language, locale)
+      results = native_responses(paths, :auth_headers => headers)
+      paths.zip(results).each do |path, result|
+        assert_equal 200, result['status'], "#{locale} #{path}"
+        get path
+        assert_response :success
+        assert_equal response.headers['Content-Disposition'].split(';').second,
+                     result['headers']['content-disposition'].split(';').second
+        assert_equal response.body.b, Base64.strict_decode64(result.fetch('user_csv')), "#{locale} #{path}"
+      end
+    end
+  ensure
+    admin&.update_column(:language, language)
+    query&.destroy!
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native time export matches Rails CSV across scopes, columns and saved queries' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -7425,6 +7461,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   result["digest"] = hashlib.sha256(response).hexdigest()
                   if path in ("/issues/1", "/issues/1/edit") or path.endswith(("/issues", "/issues/new", "/copy", "/bulk_edit", "/bulk_update", "/context_menu")):
                       result["issue_html"] = response.decode()
+                  if path == "/users.csv":
+                      result["user_csv"] = base64.b64encode(response).decode()
                   if path.endswith(("/time_entries/report.csv", "/time_entries.csv")):
                       result["time_csv"] = base64.b64encode(response).decode()
                   elif "/time_entries" in path and not path.endswith((".xml", ".json")):
