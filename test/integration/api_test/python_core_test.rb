@@ -4026,6 +4026,33 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native issue list matches visible Rails rows across projects, filters and pages' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    cases = [
+      ['/issues', 'sort=id:desc'],
+      ['/projects/ecookbook/issues', 'sort=id&status_id=*'],
+      ['/issues', 'sort=id&assigned_to_id=me&status_id=*'],
+      ['/issues', 'sort=id&status_id=*&per_page=10&page=2']
+    ]
+    with_settings(:per_page_options => '10,25,50') do
+      results = native_responses(cases.map {|path, query| "#{path}?#{query}"}, :auth_headers => headers)
+      cases.each_with_index do |(path, query), index|
+        get "#{path}?set_filter=1&#{query}"
+        assert_response :success
+        expected = css_select('tr.issue').pluck('id')
+        assert_not_empty expected
+        assert_equal 200, results[index]['status']
+        page = Nokogiri::HTML(results[index]['issue_html'])
+        assert_equal expected, page.css('li.ticket').pluck('id'), query
+        assert_equal expected.map {|id| id.sub('issue-', '/issues/')}, page.css('a.subject').pluck('href')
+      end
+    end
+  ensure
+    token&.destroy!
+  end
+
   test 'native issue editor compares creation and copy forms and persisted values with Rails' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -6521,7 +6548,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           ).fetchall()
               if credentials:
                   result["digest"] = hashlib.sha256(response).hexdigest()
-                  if path in ("/issues/1", "/issues/1/edit") or path.endswith(("/issues/new", "/copy")):
+                  if path in ("/issues/1", "/issues/1/edit") or path.endswith(("/issues", "/issues/new", "/copy")):
                       result["issue_html"] = response.decode()
                   if path.endswith("/wiki/Another_page"):
                       result["wiki_html"] = response.decode()

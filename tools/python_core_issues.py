@@ -42,6 +42,11 @@ SORTS = {
 }
 GROUPS = {"project", "tracker", "status", "priority", "category", "start_date", "due_date", "done_ratio"}
 BASE = " FROM issues i JOIN issue_statuses s ON s.id=i.status_id JOIN projects p ON p.id=i.project_id "
+LIST_COLUMNS = """
+    SELECT i.id, i.is_private, p.name AS project_name, tr.name AS tracker_name, s.name AS status_name,
+           s.is_closed, s.default_done_ratio, pr.name AS priority_name, i.assigned_to_id, i.subject,
+           i.done_ratio, i.updated_on
+"""
 COLUMNS = """
     SELECT i.id, i.is_private, i.project_id, p.name AS project_name, i.tracker_id, tr.name AS tracker_name,
            i.status_id, s.name AS status_name, s.is_closed, s.default_done_ratio,
@@ -510,13 +515,23 @@ def read_queries(path: Path, extension: str, query: bytes, nometa: bool,
         return document("queries", items, extension, **metadata)
 
 
+def _list_sizes(db):
+    row = db.execute("SELECT value FROM settings WHERE name='per_page_options'").fetchone()
+    raw = _text(row[0]) if row else "25,50,100"
+    sizes = {min(int(n), 100) for n in re.split(r"[\s,]+", raw or "") if re.fullmatch("[0-9]{1,9}", n)}
+    return sorted(sizes - {0}) or [25]
+
+
 def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 origin: str, thumbnails: str, language: bytes = b"",
-                *, credential: tuple[bytes, bytes] | None = None, render_detail=None):
+                *, credential: tuple[bytes, bytes] | None = None, render_detail=None, render_list=None):
     detail = route["id"]
     allowed = {"include"} if detail else PARAMS | {"include"} | CONDITIONS
     params = query_parameters(query, allowed, extra=None if detail else CUSTOM_FIELD)
     direct = {k: v for k, v in params.items() if k in CONDITIONS or CUSTOM_FIELD.fullmatch(k)}
+    if render_list and "subject" in direct:
+        # The search box accepts one literal operand, including pipes and leading operators.
+        direct["subject"] = ("~", [params["subject"]])
     requested = issue_includes(params.pop("include", ""), bool(detail))
     if (not detail and route["key"] and "project_id" in params) or params.get("project_id") == "":
         raise InvalidProjectQuery
@@ -526,8 +541,12 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
     metadata = {}
     group = group_field = None
     with resource_snapshot(path, credential) as (db, caller):
-        if render_detail and caller is None:
+        if (render_detail or render_list) and caller is None:
             raise LoginRequired
+        if render_list:
+            sizes = _list_sizes(db)
+            if "limit" not in params:
+                offset, limit = pagination(dict(params, limit=str(sizes[0])))
         policy = db.execute(
             "SELECT name, value FROM settings WHERE name IN ('display_subprojects_issues','issue_done_ratio',"
             "'default_language','force_default_language_for_anonymous') LIMIT 5"
@@ -564,11 +583,14 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         if not (detail or nometa or params.get("nometa", "").strip()):
             total = db.execute("SELECT count(*)" + BASE + where, args).fetchone()[0]
             metadata = {"total_count": total, "offset": offset, "limit": limit}
-        rows = db.execute(COLUMNS + BASE + LINKS + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
+        columns = LIST_COLUMNS if render_list else COLUMNS
+        rows = db.execute(columns + BASE + LINKS + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
                           (*args, *order_args, limit, offset)).fetchall()
         if detail and not rows:
             raise ProjectUnavailable if caller else LoginRequired
         resolve = access.resolve_names(db, settings, language)
+        if render_list:
+            return render_list(db, access, project_id, rows, settings, resolve, metadata, group, sizes)
         items = _items(db, rows, access, settings, resolve, extended_prose=render_detail is not None)
         if items and requested:
             add_includes(db, access, items, requested, bool(detail), origin, thumbnails, resolve,

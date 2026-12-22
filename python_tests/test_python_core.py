@@ -2841,6 +2841,99 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
     def _new_issue_client(self, **options):
         return self._account_client(issue_mode="oauth+api-key", issue_write_mode="oauth+api-key", **options)
 
+    async def test_issue_list_authentication_methods_and_action_links(self):
+        oauth, key, _ = self._creation_credentials()
+        path = "/projects/cookbook/issues"
+        async with self._account_client(issue_write_mode="oauth") as client:
+            self.assertEqual(404, (await client.get(path, headers=oauth)).status_code)
+        async with self._account_client(issue_mode="oauth") as client:
+            self.assertEqual(401, (await client.get(path)).status_code)
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            self.assertEqual(405, (await client.post(path, headers=oauth)).status_code)
+            self.assertNotIn("New issue", (await client.get(path, headers=oauth)).text)
+        async with self._account_client(issue_mode="oauth+api-key", issue_write_mode="oauth") as client:
+            for url in (path, path + ".html", "/issues", "/issues.html", "/issues?project_id=1"):
+                for auth in (oauth, key):
+                    page = await client.get(url, headers=auth)
+                    self.assertEqual(200, page.status_code)
+                    self.assertEqual("private, no-store", page.headers["cache-control"])
+                    self.assertIn("form-action 'self'", page.headers["content-security-policy"])
+                    self.assertEqual(auth == oauth, "New issue" in page.text)
+                    self.assertNotIn("Saved queries", page.text)
+                    head = await client.head(url, headers=auth)
+                    self.assertEqual((200, b""), (head.status_code, head.content))
+            self.assertEqual("GET, HEAD, POST", (await client.delete(path, headers=oauth)).headers["allow"])
+            self.assertEqual(405, (await client.post(path + ".html", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+            self.assertNotIn("New issue", (await client.get(path, headers=oauth)).text)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='add_issues';")
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+
+    async def test_issue_list_filters_navigation_and_escaping(self):
+        oauth, key, _ = self._creation_credentials()
+        self.db.executescript("""
+            UPDATE issues SET subject='Lunch <script>&', assigned_to_id=21 WHERE id=1;
+            UPDATE issues SET subject='Secret project' WHERE id=3;
+            UPDATE roles SET issues_visibility='all' WHERE id=9;
+            INSERT INTO watchers(watchable_type,watchable_id,user_id) VALUES('Issue',1,21);
+        """)
+        with self.db:
+            self.db.execute("UPDATE issues SET description=? WHERE id=1", ("x" * 5000,))
+        path = "/projects/1/issues"
+        async with self._new_issue_client() as client:
+            page = await client.get(path + "?q=Lunch&per_page=1&sort=id", headers=oauth)
+            self.assertEqual(200, page.status_code)
+            self.assertIn('href="/issues/1">Lunch &lt;script&gt;&amp;', page.text)
+            self.assertNotIn("Secret project", page.text)
+            self.assertIn('rel="next" href="/projects/1/issues?q=Lunch&amp;sort=id&amp;limit=1&amp;page=2"', page.text)
+            second = await client.get(path + "?q=Lunch&sort=id&limit=1&page=2", headers=oauth)
+            self.assertIn('id="issue-2"', second.text)
+            self.assertIn('rel="prev"', second.text)
+            self.assertNotIn('id="issue-1"', second.text)
+            for condition in ("watcher_id=me", "assigned_to_id=me", "q=%3Cscript%3E"):
+                page = await client.get(path + "?" + condition, headers=key)
+                self.assertIn('id="issue-1"', page.text)
+                self.assertNotIn('id="issue-2"', page.text)
+                self.assertNotIn("<script>", page.text)
+            closed = await client.get(path + "?status_id=closed", headers=key)
+            self.assertIn('id="issue-5"', closed.text)
+            self.assertNotIn('id="issue-1"', closed.text)
+            self.db.executescript("UPDATE issues SET subject='Code|Review', updated_on=NULL WHERE id=1;")
+            literal = await client.get(path + "?q=Code%7CReview", headers=oauth)
+            self.assertIn('href="/issues/1">Code|Review</a>', literal.text)
+            self.assertNotIn("<time", literal.text)
+            empty = await client.get(path + "?q=%22%3E%3Cscript%3E", headers=key)
+            self.assertIn("No issues on this page", empty.text)
+            self.assertIn('value="&quot;&gt;&lt;script&gt;"', empty.text)
+            for query in ("limit=1&per_page=2", "sort=id&sort=status", "q=" + "a" * 129, "project_id=2",
+                          "watcher_id=23", "include=attachments", "key=token", "nometa=1", "query_id=1&status_id=*"):
+                self.assertEqual(400, (await client.get(path + "?" + query, headers=key)).status_code, query)
+
+    async def test_issue_list_saved_queries_revalidate_visibility(self):
+        oauth, key = self._issue_credentials()
+        self.db.executescript("""
+            CREATE TABLE queries_roles(query_id INTEGER,role_id INTEGER);
+            INSERT INTO queries_roles VALUES(5,9);
+            UPDATE queries SET filters='---\nauthor_id:\n  :operator: "="\n  :values:\n  - me\n' WHERE id=5;
+        """)
+        path = "/projects/1/issues"
+        async with self._account_client(issue_mode="oauth+api-key", query_mode="oauth") as client:
+            page = await client.get(path, headers=oauth)
+            self.assertIn("Project &amp; public", page.text)
+            self.assertIn("Role only", page.text)
+            self.assertNotIn("Private query", page.text)
+            self.assertNotIn("Private project", page.text)
+            self.assertNotIn("Saved queries", (await client.get(path, headers=key)).text)
+            self.assertNotIn("Role only", (await client.get("/issues", headers=oauth)).text)
+            self.assertEqual(403, (await client.get(path + "?query_id=2", headers=oauth)).status_code)
+            selected = await client.get(path + "?query_id=5", headers=oauth)
+            self.assertIn('id="issue-1"', selected.text)
+            self.assertNotIn("author_id", selected.text)
+            self.assertIn('name="query_id" value="5"', selected.text)
+            self.db.executescript("DELETE FROM queries_roles;")
+            self.assertEqual(403, (await client.get(path + "?query_id=5", headers=oauth)).status_code)
+            self.assertNotIn("Role only", (await client.get(path, headers=oauth)).text)
+
     async def test_issue_create_form_gates_defaults_and_refresh(self):
         oauth, key, root = self._creation_credentials()
         path = "/projects/cookbook/issues/new"
@@ -6441,7 +6534,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             denied = await client.get("/issues/1", headers=oauth)
             self.assertEqual(200, denied.status_code)
             self.assertNotIn("Expanded ", denied.text)
-            self.assertNotIn('href="/projects/', denied.text)
+            self.assertIn('href="/projects/1/issues">Issues</a>', denied.text)
+            self.assertEqual(1, denied.text.count('href="/projects/'))
             self.db.executescript("DELETE FROM enabled_modules WHERE name='wiki';")
             self.assertNotIn("Expanded ", (await client.get("/issues/1", headers=key)).text)
 
@@ -8180,6 +8274,12 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             later = (await client.get(path + "&offset=1", headers=key)).json()
             self.assertEqual([5], [i["id"] for i in later["issues"]])
             self.assertTrue(later["issues"][0]["is_private"])
+            listing = await client.get("/issues?status_id=*&sort=id", headers=oauth)
+            self.assertIn("1–2 of 2 issues", listing.text)
+            self.assertIn('id="issue-1"', listing.text)
+            self.assertIn('id="issue-5"', listing.text)
+            self.assertNotIn('id="issue-2"', listing.text)
+            self.assertNotIn('id="issue-3"', listing.text)
             self.assertEqual(403, (await client.get("/issues/2.json", headers=key)).status_code)
             self.assertEqual(403, (await client.get("/issues/3.xml", headers=oauth)).status_code)
             self.db.executescript("UPDATE issues SET assigned_to_id=22 WHERE id IN (2,3);")
