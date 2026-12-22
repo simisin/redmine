@@ -9530,6 +9530,190 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
     def _time_revision(page):
         return page.text.split('name="revision" value="')[1].split('"')[0]
 
+    async def test_time_creation_permissions_defaults_and_continue(self):
+        oauth, key = self._time_write_credentials()
+        actor = {**oauth, "Origin": "https://redmine.example"}
+        url = "/issues/1/time_entries"
+        async with self._account_client(time_entry_mode="oauth+api-key", time_entry_write_mode="oauth") as client:
+            self.assertEqual(401, (await client.get(url + "/new")).status_code)
+            self.assertEqual(403, (await client.get(url + "/new", headers=key)).status_code)
+            self.assertEqual(405, (await client.get(url, headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get("/projects/6/time_entries/new", headers=oauth)).status_code)
+            page = await client.get("/time_entries/new", headers=oauth)
+            self.assertIn("Choose a project", page.text)
+            page = await client.get(url + "/new", headers=oauth)
+            self.assertEqual(200, page.status_code)
+            self.assertIn('name="time_entry[issue_id]" value="1" readonly', page.text)
+            self.assertIn('value="2" selected>Project override', page.text)
+            self.assertNotIn('name="time_entry[user_id]"', page.text)
+            data = {"time_entry[hours]": "1:30", "time_entry[spent_on]": "2021-01-01",
+                    "time_entry[comments]": "<work>", "continue": "1"}
+            self.assertEqual(403, (await client.post(url, data=data, headers=oauth)).status_code)
+            for field, value, code in (("user_id", "6", 400), ("issue_id", "2", 400),
+                                       ("project_id", "2", 403), ("activity_id", "1", 403),
+                                       ("comments", ["a", "b"], 400)):
+                rejected = await client.post(url, headers=actor, data={**data, f"time_entry[{field}]": value})
+                self.assertEqual(code, rejected.status_code, field)
+            failed = await client.post(url, headers=actor, data={**data, "time_entry[hours]": ""})
+            self.assertEqual(422, failed.status_code)
+            self.assertIn('&lt;work&gt;', failed.text)
+            self.assertIn('role="alert"', failed.text)
+            saved = await client.post(url, headers=actor, data=data)
+            self.assertEqual(302, saved.status_code)
+            location = saved.headers["location"]
+            self.assertTrue(location.startswith(url + "/new?"))
+            self.assertNotIn("comments", location)
+            self.assertNotIn("hours", location)
+            fresh = await client.get(location, headers=oauth)
+            self.assertIn('value="2021-01-01"', fresh.text)
+            self.assertNotIn('&lt;work&gt;', fresh.text)
+            self.assertEqual([(1, 1, 21, 21, 2, 1.5, 2021, 1, 53)], self.db.execute(
+                "SELECT project_id,issue_id,user_id,author_id,activity_id,hours,tyear,tmonth,tweek "
+                "FROM time_entries WHERE id>6").fetchall())
+
+    async def test_time_creation_global_worker_fields_and_project_binding(self):
+        _, key = self._time_write_credentials()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :log_time_for_other_users\n' WHERE id=9;
+            UPDATE member_roles SET role_id=9 WHERE member_id=5;
+            INSERT INTO members VALUES(11,23,1);
+            INSERT INTO member_roles VALUES(11,9,11,NULL);
+            UPDATE custom_fields SET visible=1,default_value='Review' WHERE id=30;
+        """)
+        actor = {**key, "Origin": "https://redmine.example"}
+        data = {"time_entry[project_id]": "1", "time_entry[hours]": "30m", "time_entry[user_id]": "23",
+                "time_entry[custom_field_values][30]": "Plan"}
+        async with self._time_menu_client() as client:
+            page = await client.post("/time_entries/new", headers=actor, data={"time_entry[project_id]": "1"})
+            self.assertIn('value="Review"', page.text)
+            self.assertIn('name="time_entry[user_id]"', page.text)
+            self.assertEqual(403, (await client.post("/time_entries", headers=actor,
+                             data={**data, "time_entry[user_id]": "6"})).status_code)
+            bad = await client.post("/projects/1/time_entries", headers=actor,
+                                    data={**data, "time_entry[issue_id]": "3"})
+            self.assertEqual(422, bad.status_code)
+            result = await client.post("/time_entries", headers=actor, data=data)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("/projects/1/time_entries", result.headers["location"])
+            self.assertEqual([(23, 21, "Plan")], self.db.execute("""
+                SELECT user_id,author_id,value FROM time_entries t JOIN custom_values v ON v.customized_id=t.id
+                WHERE t.id>6 AND v.customized_type='TimeEntry' AND v.custom_field_id=30
+            """).fetchall())
+
+    async def test_time_creation_webhook_atomicity(self):
+        oauth, _ = self._time_webhook_credentials()
+        actor = {**oauth, "Origin": "https://redmine.example"}
+        data = {"time_entry[spent_on]": "2025-01-02", "time_entry[hours]": "1"}
+        async with self._time_menu_client(issue_mode="oauth+api-key") as client:
+            page = await client.get("/issues/1", headers=oauth)
+            self.assertIn('href="/issues/1/time_entries/new"', page.text)
+            path = "/issues/1/time_entries"
+            self.assertEqual(422, (await client.post(path, headers=actor, data=data)).status_code)
+            self.assertEqual(0, self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone()[0])
+            data["time_entry[hours]"] = "15m"
+            self.assertEqual(302, (await client.post(path, headers=actor, data=data)).status_code)
+            self.assertEqual(1, self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone()[0])
+
+    async def test_time_report_criteria_periods_filters_and_visibility(self):
+        oauth, key = self._time_write_credentials()
+        path = "/projects/cookbook/time_entries/report"
+        self.db.executescript("""
+            UPDATE issues SET subject='Hidden work' WHERE id=2;
+            UPDATE roles SET issues_visibility='default' WHERE id=9;
+            UPDATE issues SET author_id=6 WHERE id=2;
+            UPDATE time_entries SET spent_on='2021-01-01',tyear=2021,tweek=53 WHERE id=1;
+            UPDATE time_entries SET spent_on='2021-01-11',tyear=2021,tweek=2 WHERE id=2;
+        """)
+        params = "?criteria[]=activity&criteria[]=issue&criteria[]=status&criteria[]=project&columns=week&limit=1&to=2021-12-31"
+        async with self._time_menu_client() as client:
+            self.assertEqual(401, (await client.get(path)).status_code)
+            self.assertEqual(400, (await client.get(path + ".csv", headers=key)).status_code)
+            self.assertEqual(405, (await client.post(path, headers=key)).status_code)
+            for invalid in ("columns=week&columns=day", "user_id=1&user_id=6", "encoding=bogus", "fake=1"):
+                self.assertEqual(400, (await client.get(path + "?" + invalid, headers=key)).status_code)
+            self.assertNotIn('id="time-report"', (await client.get(path, headers=key)).text)
+            html = await client.get(path + params, headers=oauth)
+            self.assertEqual(200, html.status_code)
+            self.assertIn("Lunch &amp; dinner", html.text)
+            self.assertNotIn("Hidden work", html.text)
+            self.assertIn('class="subtotal"', html.text)
+            self.assertIn(">1:23</td>", html.text)
+            csv = await client.get(path + ".csv" + params, headers=oauth)
+            self.assertEqual("text/csv; header=present", csv.headers["content-type"])
+            self.assertEqual("private, no-store", csv.headers["cache-control"])
+            self.assertEqual(b"", (await client.head(path + ".csv" + params, headers=oauth)).content)
+            self.assertIn("Activity,Issue,Status,2020-53,2021-1,2021-2,Total time", csv.text)
+            self.assertIn('Development,"","",1.12,"",0.25,1.38', csv.text)
+            self.assertIn('Total time,"","",1.12,"",0.25,1.38', csv.text)
+            self.assertIn("#2", csv.text)
+            self.assertNotIn("Hidden work", csv.text)
+            self.db.executescript("UPDATE roles SET time_entries_visibility='own' WHERE id=9;")
+            filtered = await client.get(path + ".csv" + params, headers=oauth)
+            self.assertNotIn("#2", filtered.text)
+            self.assertNotIn("2021-2", filtered.text)
+
+    async def test_time_report_custom_grants_and_csv(self):
+        _, key = self._time_write_credentials()
+        path = "/projects/1/time_entries/report.csv?issue_id=1&criteria[]=cf_30&columns=day"
+        self.db.executescript("""
+            DELETE FROM custom_fields_roles WHERE custom_field_id=30;
+            UPDATE custom_fields SET field_format='list',name='=Title' WHERE id=30;
+            UPDATE custom_values SET value=' +SUM(1)' WHERE custom_field_id=30;
+        """)
+        async with self._time_menu_client() as client:
+            self.assertEqual(400, (await client.get(path, headers=key)).status_code)
+            self.db.executescript("INSERT INTO custom_fields_roles VALUES(30,9);")
+            csv = await client.get(path + "&encoding=UTF-8", headers=key)
+            self.assertTrue(csv.content.startswith(b'\xef\xbb\xbf"\t=Title",2025-01-02,Total time'))
+            self.assertIn('"\t +SUM(1)",1.12,1.12', csv.text)
+            self.db.executescript("UPDATE users SET language='fr' WHERE id=21;")
+            french = await client.get(path, headers=key)
+            self.assertIn("2025-01-02;Temps total", french.text)
+            self.assertIn(";1,12;1,12", french.text)
+
+    async def test_time_report_issue_field_scope_and_period_cap(self):
+        oauth, _ = self._time_write_credentials()
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,position,type,name,field_format,visible,multiple,is_for_all)
+                VALUES(61,1,'IssueCustomField','Phase','list',1,0,1);
+            INSERT INTO custom_values VALUES(NULL,'Issue',1,61,'Retired');
+            UPDATE time_entries SET spent_on='2023-12-30' WHERE id=1;
+        """)
+        async with self._time_menu_client() as client:
+            path = "/projects/1/time_entries/report?criteria[]=cf_61&columns=day"
+            html = await client.get(path, headers=oauth)
+            self.assertEqual(200, html.status_code)
+            self.assertNotIn("Retired", html.text)
+            self.assertIn("first 100 periods", html.text)
+            self.assertIn("2024-02-29", html.text)
+            self.assertNotIn("2025-01-02", html.text)
+            self.db.executescript("INSERT INTO custom_fields_trackers VALUES(61,1)")
+            self.assertIn("Retired", (await client.get(path, headers=oauth)).text)
+            self.db.executescript("UPDATE custom_fields SET is_for_all=0 WHERE id=61")
+            self.assertNotIn("Retired", (await client.get(path, headers=oauth)).text)
+
+    async def test_time_creation_clears_default_multiple_values(self):
+        oauth, _ = self._time_write_credentials()
+        self.db.executescript("""
+            UPDATE custom_fields SET field_format='list',multiple=1,visible=1,default_value='Build',
+                possible_values='---\n- Plan\n- Build\n' WHERE id=30;
+        """)
+        actor = {**oauth, "Origin": "https://redmine.example"}
+        async with self._time_menu_client() as client:
+            path = "/projects/1/time_entries"
+            page = await client.get(path + "/new", headers=oauth)
+            self.assertIn('value="Build" selected', page.text)
+            field = "time_entry[custom_field_values][30][]"
+            self.assertIn(f'type="hidden" name="{field}" value=""', page.text)
+            for selection in ([""], ["", "Plan", "Build"]):
+                response = await client.post(path, headers=actor, data={"time_entry[hours]": "1", field: selection})
+                self.assertEqual(302, response.status_code)
+                values = self.db.execute("""
+                    SELECT value FROM custom_values WHERE customized_type='TimeEntry' AND custom_field_id=30
+                    AND customized_id=(SELECT max(id) FROM time_entries) ORDER BY id
+                """).fetchall()
+                self.assertEqual(selection[1:], [v for v, in values if v])
+
     async def test_time_menu_list_permissions_and_selection(self):
         oauth, key = self._time_write_credentials()
         path = "/time_entries/context_menu"
