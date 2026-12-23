@@ -1762,6 +1762,73 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native dashboard matches Rails overview activity and feed on shared fixtures' do
+    log_user('admin', 'admin')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    paths = {
+      '/projects/ecookbook' => ['eCookbook', 'Issue tracking', '100,000 downloads for eCookbook', 'Members'],
+      '/projects/1/activity?show_issues=1' => ['Cannot print recipes', '/issues/1'],
+      '/activity?from=2006-07-20&show_news=1' => ['100,000 downloads for eCookbook', '/news/2'],
+      '/projects/ecookbook/activity.atom?show_news=1' => ['100,000 downloads for eCookbook', '/news/2'],
+      '/activity?user_id=99999' => []
+    }
+    with_settings(:text_formatting => 'none', :activity_days_default => '10', :timespan_format => 'minutes') do
+      results = native_responses(paths.keys, :auth_headers => {'X-Redmine-API-Key' => token.value})
+      paths.keys.zip(results).each do |path, result|
+        get path
+        assert_equal response.status, result['status'], path
+        paths[path].each do |label|
+          assert_includes response.body, label
+          assert_includes result['dashboard_html'], label
+        end
+        next unless path == '/projects/ecookbook'
+
+        project = Project.find(1)
+        cond = project.project_condition(Setting.display_subprojects_issues?)
+        hours = TimeEntry.visible.where(cond).sum(:hours)
+        label = Object.new.extend(Redmine::I18n).l_hours(hours)
+        assert_includes response.body, label
+        assert_includes result['dashboard_html'], label
+      end
+    end
+  ensure
+    token&.destroy!
+    User.current = nil
+  end
+
+  test 'native dashboard bookmarks and activity filters round trip through Rails preferences' do
+    log_user('admin', 'admin')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    paths = %w[/projects/1 /projects/1/bookmark /activity /activity /projects/1 /projects/1/bookmark]
+    writes = [['GET', nil], ['POST', {}], ['GET', nil], ['POST', {'show_news' => '1'}], ['GET', nil], ['DELETE', {}]]
+    sql = ['SELECT others FROM user_preferences WHERE user_id=1']
+    with_settings(:text_formatting => 'none') do
+      results = native_responses(paths, :auth_headers => {'X-Redmine-API-Key' => token.value},
+                                 :writes => writes, :stored_state => sql)
+      assert_equal [200, 302] * 3, results.pluck('status')
+      UserPreference.transaction do
+        post '/projects/1/bookmark'
+        assert_response :redirect
+        get '/activity', :params => {:show_news => '1', :submit => 'Apply'}
+        assert_response :success
+        raw = results[3]['stored_state'].first.first.first
+        preference = UserPreference.type_for_attribute('others').deserialize(raw)
+        assert_equal User.find(1).pref[:bookmarked_project_ids], preference[:bookmarked_project_ids]
+        assert_equal User.find(1).pref.activity_scope, preference[:activity_scope]
+        delete '/projects/1/bookmark'
+        assert_response :redirect
+        raw = results.last['stored_state'].first.first.first
+        preference = UserPreference.type_for_attribute('others').deserialize(raw)
+        assert_equal User.find(1).pref[:bookmarked_project_ids], preference[:bookmarked_project_ids]
+        assert_equal User.find(1).pref.activity_scope, preference[:activity_scope]
+        raise ActiveRecord::Rollback
+      end
+    end
+  ensure
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native forum pages match Rails board topics replies and attachments' do
     log_user('admin', 'admin')
     token = Token.create!(:user => User.find(1), :action => 'api')
@@ -7814,6 +7881,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            issue_write_mode=mode, issue_update_mode=mode, issue_delete_mode=mode,
                            news_write_mode=mode, news_comment_mode=mode, document_write_mode=mode,
                            wiki_mode=mode, wiki_write_mode=mode, wiki_action_mode=mode,
+                           overview_mode=mode, activity_mode=mode, preference_write_mode=mode,
                            forum_mode=mode, forum_write_mode=mode,
                            news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
                            file_write_mode=mode, document_attachment_mode=mode,
@@ -7853,6 +7921,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           request_headers.append((b"origin", b"https://www.example.com"))
                       elif (path.startswith(("/roles", "/workflows", "/trackers", "/issue_statuses", "/custom_fields", "/enumerations", "/versions/", "/issue_categories/")) or path.startswith("/projects/") and (path.count("/") == 2 or path.endswith(("/enumerations", "/versions", "/versions/close_completed", "/issue_categories")))) and not path.endswith((".json", ".xml")):
                           body = urlencode(dict(params, revision=output[-1]["settings_revision"]), doseq=True).encode()
+                          media = b"application/x-www-form-urlencoded"
+                          request_headers.append((b"origin", b"https://www.example.com"))
+                      elif output and "dashboard_revision" in output[-1] and path.endswith(("/bookmark", "/activity")):
+                          body = urlencode(dict(params, revision=output[-1]["dashboard_revision"])).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
                       elif output and "forum_revision" in output[-1]:
@@ -7906,6 +7978,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   result["content_html"] = response.decode()
                   if 'name="revision" value="' in result["content_html"]:
                       result["content_revision"] = result["content_html"].split('name="revision" value="')[1].split('"')[0]
+              if (path == "/projects/1" or path.endswith("/activity")) and b'name="revision" value="' in response:
+                  result["dashboard_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
               if "/boards" in path and b"<!doctype html>" in response:
                   result["forum_html"] = response.decode()
                   if 'name="revision" value="' in result["forum_html"]:
@@ -8043,6 +8117,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           ).fetchall()
               if credentials:
                   result["digest"] = hashlib.sha256(response).hexdigest()
+                  if path == "/projects/ecookbook" or path.endswith(("/activity", "/activity.atom")):
+                      result["dashboard_html"] = response.decode()
                   if path in ("/issues/1", "/issues/1/edit") or path.endswith(("/issues", "/issues/new", "/copy", "/bulk_edit", "/bulk_update", "/context_menu")):
                       result["issue_html"] = response.decode()
                   if path.endswith(("/roadmap", "/files")) or path.startswith("/versions/") and path[10:].isdigit():

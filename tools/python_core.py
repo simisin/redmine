@@ -31,6 +31,7 @@ from python_core_downloads import (
 from python_core_group_admin import GROUP_ADMIN, group_admin, group_methods, profile_request
 from python_core_groups import GROUP_PATH, read_groups
 from python_core_group_writes import GROUP_USERS_PATH, change_group
+from python_core_project_pages import ACTIVITY, OVERVIEW, dashboard
 from python_core_project_settings import PROJECT_SETTINGS, project_settings
 from python_core_field_admin import FIELD_ADMIN, field_admin, field_methods
 from python_core_workflow_admin import WORKFLOW_ADMIN, WORKFLOW_LIMIT, workflow_admin, workflow_methods
@@ -119,6 +120,7 @@ class PythonCore:
                  workflow_mode: str = "off", workflow_write_mode: str = "off", group_mode: str = "off",
                  relation_mode: str = "off", category_mode: str = "off", version_mode: str = "off",
                  wiki_mode: str = "off", wiki_write_mode: str = "off", wiki_action_mode: str = "off",
+                 overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
                  forum_mode: str = "off", forum_write_mode: str = "off",
                  news_mode: str = "off", document_mode: str = "off",
                  file_mode: str = "off", attachment_mode: str = "off", search_mode: str = "off",
@@ -147,6 +149,7 @@ class PythonCore:
                  roadmap_mode, roadmap_write_mode, field_admin_mode, field_admin_write_mode,
                  membership_mode, role_mode, role_write_mode, workflow_mode, workflow_write_mode,
                  group_mode, relation_mode, category_mode, version_mode,
+                 overview_mode, activity_mode, preference_write_mode,
                  wiki_mode, wiki_write_mode, wiki_action_mode, forum_mode, forum_write_mode,
                  news_mode, document_mode, file_mode, attachment_mode, search_mode,
                  catalog_mode, user_index_mode, user_write_mode, user_delete_mode, user_bulk_mode, user_import_mode,
@@ -194,6 +197,9 @@ class PythonCore:
         self.wiki_mode = wiki_mode
         self.wiki_write_mode = wiki_write_mode
         self.wiki_action_mode = wiki_action_mode
+        self.overview_mode = overview_mode
+        self.activity_mode = activity_mode
+        self.preference_write_mode = preference_write_mode
         self.forum_mode = forum_mode
         self.forum_write_mode = forum_write_mode
         self.news_mode = news_mode
@@ -308,7 +314,11 @@ class PythonCore:
                 settings = None
         if settings and not settings["view"] and method in ("GET", "HEAD"):
             settings = None
-        admin_page = (settings or forum or content or file_page or roadmap or field_page or workflow_page or role_page or member_page or group_page
+        overview = OVERVIEW.fullmatch(path) if self.overview_mode != "off" else None
+        if overview and not overview["bookmark"] and method not in ("GET", "HEAD"):
+            overview = None
+        activity = ACTIVITY.fullmatch(path) if self.activity_mode != "off" else None
+        admin_page = (settings or overview or activity or forum or content or file_page or roadmap or field_page or workflow_page or role_page or member_page or group_page
                       or (USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None))
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
@@ -423,6 +433,10 @@ class PythonCore:
         allowed = ("GET", "HEAD")
         if settings:
             allowed = ("GET", "HEAD") if settings["view"] else ("POST", "PATCH", "PUT")
+        elif overview:
+            allowed = ("POST", "DELETE") if overview["bookmark"] else ("GET", "HEAD")
+        elif activity:
+            allowed = ("GET", "HEAD") if activity["atom"] else ("GET", "HEAD", "POST")
         elif forum:
             allowed = forum_methods(forum)
         elif content:
@@ -569,6 +583,8 @@ class PythonCore:
                 mode = "off"
                 if settings:
                     mode = self.project_mode
+                elif overview or activity:
+                    mode = self.overview_mode if overview else self.activity_mode
                 elif forum:
                     mode = self.forum_mode
                 elif content:
@@ -684,7 +700,20 @@ class PythonCore:
                     if file_page or roadmap:
                         file_writes = (self.files is not None and _accepts(self.file_write_mode, header)
                                        and _accepts(self.attachment_write_mode, header))
-                    if forum:
+                    if overview or activity:
+                        features = {
+                            "overview": self.overview_mode, "activity": self.activity_mode,
+                            "preferences": self.preference_write_mode, "settings": self.project_mode,
+                            "issues": self.issue_mode, "wiki": self.wiki_mode, "time_entries": self.time_entry_mode,
+                            "news": self.news_mode, "documents": self.document_mode, "messages": self.forum_mode,
+                            "files": self.file_mode, "roadmap": self.roadmap_mode,
+                        }
+                        enabled = {name for name, mode in features.items() if _accepts(mode, header)}
+                        result = await asyncio.to_thread(
+                            dashboard, self.database, credential, overview or activity, method, raw_query, language,
+                            headers, self.host, bytes(payload), enabled,
+                        )
+                    elif forum:
                         options = ForumOptions(
                             _accepts(self.forum_write_mode, header),
                             self.files if _accepts(self.attachment_write_mode, header) else None,
@@ -716,7 +745,7 @@ class PythonCore:
                             self.files is not None and _accepts(self.download_mode, header),
                             _accepts(self.roadmap_mode, header), receive, length, self.uploads, bytes(payload),
                         )
-                    if forum or content or file_page:
+                    if overview or activity or forum or content or file_page:
                         if result is None:
                             return
                         if isinstance(result, WikiDocument):
@@ -1072,6 +1101,9 @@ def create_app() -> PythonCore:
         wiki_write_mode=os.environ.get("REDMINE_PYTHON_CORE_WIKI_WRITE_MODE", "off"),
         wiki_action_mode=os.environ.get("REDMINE_PYTHON_CORE_WIKI_ACTION_MODE", "off"),
         wiki_mode=os.environ.get("REDMINE_PYTHON_CORE_WIKI_MODE", "off"),
+        overview_mode=os.environ.get("REDMINE_PYTHON_CORE_OVERVIEW_MODE", "off"),
+        activity_mode=os.environ.get("REDMINE_PYTHON_CORE_ACTIVITY_MODE", "off"),
+        preference_write_mode=os.environ.get("REDMINE_PYTHON_CORE_PREFERENCE_WRITE_MODE", "off"),
         forum_mode=os.environ.get("REDMINE_PYTHON_CORE_FORUM_MODE", "off"),
         forum_write_mode=os.environ.get("REDMINE_PYTHON_CORE_FORUM_WRITE_MODE", "off"),
         news_mode=os.environ.get("REDMINE_PYTHON_CORE_NEWS_MODE", "off"),

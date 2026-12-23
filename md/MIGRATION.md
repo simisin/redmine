@@ -794,6 +794,14 @@ Compare `/projects/:key/roadmap` and `/projects/:key/versions` with and without 
 
 Use project settings to manage versions and categories. Test same-origin forms, stale edits, category replacement, default versions and supported custom fields. Closing completed versions checks every linked issue, including hidden issues, and uses the caller's local date. It only updates local open or locked versions with a past due date. Version deletion is blocked while files remain attached. Check that disabling issue tracking hides the tabs and retains unrelated modules.
 
+### Project overview and activity
+
+The standalone SQLite service accepts authenticated HTTPS requests with `REDMINE_PYTHON_CORE_OVERVIEW_MODE` for `/projects/:id` and `REDMINE_PYTHON_CORE_ACTIVITY_MODE` for `/activity` and `/projects/:id/activity`. Each switch defaults to `off`. Choose `oauth` or `oauth+api-key` for the intended credentials. OAuth requires `view_project` and the relevant module scopes. Module links also depend on their own page switches. Overview panels include role-visible fields, members, subprojects, news, issue counts and time totals. Time totals require permission to view everyone's entries.
+
+Activity supports the eight built-in event types, including issue notes, status changes and file uploads. Use `from=YYYY-MM-DD` for the last day of a window, `with_subprojects=0` to exclude descendants, `user_id` for an active visible author and `show_news=1` or other type filters. The SQLite window uses stored dates and the page groups events in the user's time zone. HTML lists the latest 256 matching events. Append `.atom` for the latest events across dates up to the configured feed limit. Send credentials in headers only. Timeline links use Redmine paths, some of which still require Rails.
+
+Enable `REDMINE_PYTHON_CORE_PREFERENCE_WRITE_MODE` separately to bookmark projects or save the current event types. Apply filters first. GET requests never change these preferences. The forms require the same HTTPS origin and a current revision of the caller's preferences. A conflicting update returns 409. Keep session login, anonymous views, URL feed keys and plugin event providers on Rails.
+
 ### Project forums in HTML
 
 On a plugin-free SQLite copy, set `REDMINE_PYTHON_CORE_FORUM_MODE` to the required HTTPS authentication mode. Use `/projects/{project}/boards` for the forum tree, `/projects/{project}/boards/{id}` for topics and `/boards/{board}/topics/{id}` for messages. A single forum opens directly. Topic pages accept `page` or a reply ID in `r`. Board sorting supports `created_on`, `updated_on` and `replies`, with pinned topics first.
@@ -1137,7 +1145,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, compare standalone activity timelines and project overview pages with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, compare standalone project directory and project creation forms with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

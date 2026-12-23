@@ -2,6 +2,7 @@
 """Edit the supported symbol keys of a Rails UserPreference without loading Ruby objects."""
 
 import re
+import sqlite3
 
 from python_core_custom_fields import _list_values
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
@@ -115,8 +116,10 @@ def save_options(db, uid, changes):
     sections.setdefault("my_page_layout", ":my_page_layout:\n  left:\n  - issuesassignedtome\n  right:\n  - issuesreportedbyme\n")
     sections.setdefault("my_page_settings", ":my_page_settings: {}\n")
     for key, value in changes.items():
-        if key == "auto_watch_on":
+        if key in ("auto_watch_on", "activity_scope"):
             body = "".join(f"\n- {item}" for item in value) or " []"
+        elif key in ("bookmarked_project_ids", "recently_used_project_ids"):
+            body = " '" + ",".join(str(i) for i in value) + "'"
         elif key == "recently_used_projects":
             body = " " + value
         else:
@@ -124,5 +127,13 @@ def save_options(db, uid, changes):
             body = " '" + value + "'" if value in ("1", "0", "") else " " + value
         sections[key] = f":{key}:{body}\n"
     raw = "---\n" + "".join(s if s.endswith("\n") else s + "\n" for s in sections.values())
+    if len(raw) > 131072:
+        raise InvalidProjectQuery
     if raw != row[0]:
-        db.execute("UPDATE user_preferences SET others=? WHERE user_id=?", (raw, uid))
+        try:
+            db.execute("UPDATE user_preferences SET others=? WHERE user_id=?", (raw, uid))
+        except sqlite3.DataError as exc:
+            # The encoded row, including other preference columns, can exceed the SQLite limit.
+            if exc.sqlite_errorcode != sqlite3.SQLITE_TOOBIG:
+                raise
+            raise InvalidProjectQuery from exc

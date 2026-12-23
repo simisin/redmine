@@ -13654,6 +13654,168 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             for kind in ("GroupAnonymous", "GroupNonMember"):
                 self.assertTrue(principal_label({"default_language": language}, b"", kind), language)
 
+    def _dashboard_credentials(self):
+        credentials = self._search_credentials()
+        self.db.executescript(TIME_ENTRIES + """
+            ALTER TABLE user_preferences ADD COLUMN time_zone TEXT;
+            ALTER TABLE messages ADD COLUMN author_id INTEGER DEFAULT 21;
+            UPDATE roles SET permissions=permissions || '- :view_wiki_edits\n- :view_time_entries\n- :view_files\n' WHERE id=9;
+            UPDATE users SET language='en' WHERE id=21;
+            UPDATE oauth_access_tokens SET scopes='view_project view_news';
+            INSERT INTO settings VALUES('text_formatting','common_mark'),('activity_days_default','180');
+            UPDATE projects SET description='**Cookbook** <script>bad()</script>',homepage='javascript:bad()' WHERE id=1;
+            UPDATE journals SET user_id=23 WHERE id=2;
+            UPDATE issues SET subject='Sensitive issue' WHERE id=2;
+            INSERT INTO attachments(id,container_type,container_id,filename,filesize,author_id,created_on)
+                VALUES(14,'Version',9,'release.zip',11,21,'2025-03-05'),(15,'Document',1,'report.txt',5,21,'2025-03-02');
+        """)
+        return credentials
+
+    def _dashboard_client(self, write="oauth+api-key"):
+        return self._account_client(overview_mode="oauth+api-key", activity_mode="oauth+api-key",
+                                    preference_write_mode=write, project_mode="oauth+api-key",
+                                    news_mode="oauth+api-key", issue_mode="oauth+api-key")
+
+    async def test_dashboard_overview_access_and_navigation(self):
+        oauth, key = self._dashboard_credentials()
+        target = "/projects/cookbook"
+        async with self._account_client() as client:
+            self.assertEqual(404, (await client.get(target, headers=key)).status_code)
+        async with self._dashboard_client("off") as client:
+            self.assertEqual(401, (await client.get(target)).status_code)
+            self.assertEqual(403, (await client.get("/projects/archive", headers=key)).status_code)
+            self.assertEqual(403, (await client.post(target + "/bookmark", headers=key, data={"revision": "x"})).status_code)
+            response = await client.get(target, headers=key)
+            self.assertEqual(200, response.status_code)
+            for label in ("<strong>Cookbook</strong>", "For group only", "Reviewer &amp; editor", "QA &amp; Ops",
+                          "Child", "Release &amp; notes", "9:00 hours", "1:23 hour", "Issue tracking"):
+                self.assertIn(label, response.text)
+            for label in ("<script>", "javascript:", "Bookmark", "Internal"):
+                self.assertNotIn(label, response.text)
+            jump = await client.get(target + "?jump=activity", headers=key)
+            self.assertEqual(target + "/activity", jump.headers["location"])
+            self.assertEqual(200, (await client.get(target + "?jump=//invalid.test", headers=key)).status_code)
+            restricted = (await client.get(target, headers=oauth)).text
+            self.assertIn("Latest news", restricted)
+            for label in ("Issue tracking", "Time tracking", "Members"):
+                self.assertNotIn(label, restricted)
+            self.db.executescript("UPDATE roles SET time_entries_visibility='own';")
+            self.assertNotIn("Estimated time", (await client.get(target, headers=key)).text)
+
+    async def test_dashboard_activity_providers_dates_privacy_and_atom(self):
+        oauth, key = self._dashboard_credentials()
+        target = "/projects/1/activity"
+        params = "?from=2025-06-01&show_issues=0&show_news=1&show_documents=1&show_changesets=1&show_files=1"
+        params += "&show_messages=1&show_wiki_edits=1&show_time_entries=1"
+        async with self._dashboard_client() as client:
+            response = await client.get(target + params, headers=key)
+            self.assertEqual(200, response.status_code)
+            self.assertEqual("private, no-store", response.headers["cache-control"])
+            for label in ("/issues/1#change-1", "Child · ", "Test &amp; verify", "Follow up", "Release &amp; notes",
+                          "report.txt", "release.zip", "Notes &amp; samples", "First line", "Wiki edit: abc", "Forum: Reply"):
+                self.assertIn(label, response.text)
+            for label in ("Private note", "Sensitive issue", "issue_id=2", "Internal", "Restricted change"):
+                self.assertNotIn(label, response.text)
+            self.assertNotIn("Child · ", (await client.get(target + params + "&with_subprojects=0", headers=key)).text)
+            self.assertIn("Internal · ", (await client.get("/activity" + params, headers=key)).text)
+            self.db.executescript("DELETE FROM member_roles WHERE member_id=5; UPDATE roles SET time_entries_visibility='own';")
+            limited = (await client.get("/activity" + params, headers=key)).text
+            self.assertNotIn("Internal · ", limited)
+            self.assertNotIn("Follow up", limited)
+            self.assertEqual(404, (await client.get(target + "?user_id=99", headers=key)).status_code)
+            author = (await client.get(target + "?from=2025-06-01&user_id=21", headers=key)).text
+            self.assertIn("report.txt", author)
+            self.assertNotIn("Notes &amp; samples", author)
+            self.assertNotIn("Schedule", author)
+            self.db.executescript("""
+                UPDATE user_preferences SET time_zone='Tokyo';
+                UPDATE news SET created_on='2025-01-04 23:10:00' WHERE id=2;
+                INSERT INTO settings VALUES('feeds_limit','1');
+            """)
+            local = (await client.get(target + "?from=2025-01-04&show_news=1", headers=oauth)).text
+            self.assertIn('class="activity-day">2025-01-05', local)
+            self.assertIn("08:10", local)
+            self.assertNotIn("Schedule", (await client.get(target + "?from=2025-01-03", headers=key)).text)
+            feed = await client.get(target + ".atom" + params, headers=oauth)
+            self.assertEqual(200, feed.status_code)
+            self.assertIn("application/atom+xml", feed.headers["content-type"])
+            entries = ElementTree.fromstring(feed.content).findall("{*}entry")
+            self.assertEqual(["Schedule"], [e.findtext("{*}title") for e in entries])
+            self.assertNotIn("Authorization", feed.text)
+            self.assertNotIn("Sensitive issue", feed.text)
+            self.assertEqual(400, (await client.get(target + ".atom?key=bad", headers=key)).status_code)
+            self.assertEqual(405, (await client.post(target + ".atom", headers=key)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+            self.assertEqual(403, (await client.get("/activity", headers=oauth)).status_code)
+
+    async def test_dashboard_busy_activity_and_decimal_time(self):
+        _, key = self._dashboard_credentials()
+        self.db.executescript("""
+            INSERT INTO settings VALUES('timespan_format','decimal');
+            WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<300)
+            INSERT INTO news SELECT x+100,1,21,'Update ' || x,NULL,'','2025-05-31' FROM n;
+        """)
+        async with self._dashboard_client() as client:
+            overview = await client.get("/projects/1", headers=key)
+            self.assertIn("1.38 hour", overview.text)
+            result = await client.get("/activity?from=2025-06-01", headers=key)
+            self.assertEqual(256, result.text.count("<article "))
+            self.assertIn("Showing the latest 256", result.text)
+            self.assertIn("First line", result.text)
+            self.assertIn("Update 300", result.text)
+            self.assertNotIn("Update 45<", result.text)
+            feed = await client.get("/activity.atom", headers=key)
+            entries = ElementTree.fromstring(feed.content).findall("{*}entry")
+            self.assertEqual(15, len(entries))
+            self.assertIn("First line", entries[0].findtext("{*}title"))
+            self.assertEqual("Update 300", entries[1].findtext("{*}title"))
+
+    async def test_dashboard_bookmarks_preferences_and_stale_forms(self):
+        _, key = self._dashboard_credentials()
+        actor = {**key, "Origin": "https://redmine.example"}
+        target = "/projects/1"
+        self.db.executescript("UPDATE user_preferences SET others=others || ':recently_used_project_ids: 1,2\n';")
+
+        def prefs():
+            return self.db.execute("SELECT others FROM user_preferences WHERE user_id=21").fetchone()[0]
+
+        async with self._dashboard_client() as client:
+            old = prefs()
+            stale = await self._group_revision(client, key, "/activity")
+            await client.get("/activity?show_news=1&submit=Save", headers=key)
+            data = {"revision": await self._group_revision(client, key, target)}
+            self.assertEqual(403, (await client.post(target + "/bookmark", headers=key, data=data)).status_code)
+            self.assertEqual(old, prefs())
+            self.assertEqual(302, (await client.post(target + "/bookmark", headers=actor, data=data)).status_code)
+            self.assertIn(":bookmarked_project_ids: '2,5,6,1'", prefs())
+            self.assertIn(":recently_used_project_ids: '2'", prefs())
+            data = {"revision": stale, "show_news": "1"}
+            self.assertEqual(409, (await client.post("/activity", headers=actor, data=data)).status_code)
+            data["revision"] = await self._group_revision(client, key, "/activity")
+            self.assertEqual(302, (await client.post("/activity", headers=actor, data=data)).status_code)
+            self.assertIn(":activity_scope:\n- news\n", prefs())
+            saved = (await client.get("/activity?from=2025-01-08", headers=key)).text
+            self.assertIn("Schedule", saved)
+            self.assertNotIn("Lunch", saved)
+            data = {"revision": await self._group_revision(client, key, target), "_method": "delete"}
+            self.assertEqual(302, (await client.post(target + "/bookmark", headers=actor, data=data)).status_code)
+            self.assertIn(":bookmarked_project_ids: '2,5,6'", prefs())
+            self.assertIn(":activity_scope:\n- news\n", prefs())
+            self.db.executescript("DELETE FROM user_preferences;")
+            data = {"revision": await self._group_revision(client, key, target)}
+            self.assertEqual(302, (await client.post(target + "/bookmark", headers=actor, data=data)).status_code)
+            self.assertIn(":bookmarked_project_ids: '1'", prefs())
+            self.assertIn(":auto_watch_on:", prefs())
+            data = {"revision": await self._group_revision(client, key, target)}
+            self.assertEqual(302, (await client.request("DELETE", target + "/bookmark", headers=actor, data=data)).status_code)
+            self.assertIn(":bookmarked_project_ids: ''", prefs())
+            large = "---\n:unrelated: " + "x" * 65430 + "\n"
+            with self.db:
+                self.db.execute("UPDATE user_preferences SET others=?", (large,))
+            data = {"revision": await self._group_revision(client, key, target)}
+            self.assertEqual(400, (await client.post(target + "/bookmark", headers=actor, data=data)).status_code)
+            self.assertEqual(large, prefs())
+
     def _search_credentials(self):
         oauth, key = self._account_credentials()
         self.db.executescript(SEARCH + """
