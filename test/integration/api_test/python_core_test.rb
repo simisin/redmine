@@ -1762,6 +1762,43 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native roadmap embeds release Wiki content and preserves attached versions' do
+    set_tmp_attachments_directory
+    user = User.find(1)
+    token = Token.create!(:user => user, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    version = Version.create!(:project_id => 1, :name => 'Release summary', :wiki_page_title => 'CookBook documentation')
+    content = SecureRandom.hex(16)
+    upload = mock_file_with_options(:original_filename => 'summary.txt', :content_type => 'text/plain',
+                                    :content => content, :size => content.bytesize)
+    attachment = Attachment.create!(:container => version, :author => user, :file => upload)
+    path = "/versions/#{version.id}"
+    with_settings(:text_formatting => 'none') do
+      paths = [path, '/projects/1/roadmap', '/projects/1/files?sort=filename:desc']
+      results = native_responses(paths, :auth_headers => headers)
+      log_user('admin', 'admin')
+      paths.zip(results).each do |url, result|
+        get url
+        assert_response :success
+        assert_equal 200, result['status'], url
+        expected = url.include?('/files') ? 'summary.txt' : 'CookBook documentation'
+        assert_includes response.body, expected
+        assert_includes result['release_html'], expected
+        assert_includes result['release_html'], 'summary.txt'
+      end
+    end
+    steps = [[:delete, "#{path}.json", nil, 422], [:delete, "#{path}.xml", nil, 422]]
+    assert_resource_writes(steps, headers, :version, [], :seed => [attachment.id, content]) do
+      assert_equal content, File.binread(attachment.reload.diskfile)
+    end
+  ensure
+    attachment&.destroy!
+    version&.reload&.destroy!
+    token&.destroy!
+    set_fixtures_attachments_directory
+    User.current = nil
+  end
+
   test 'native roadmap matches Rails version and category forms and project modules' do
     log_user('admin', 'admin')
     token = Token.create!(:user => User.find(1), :action => 'api')
@@ -7851,6 +7888,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   result["digest"] = hashlib.sha256(response).hexdigest()
                   if path in ("/issues/1", "/issues/1/edit") or path.endswith(("/issues", "/issues/new", "/copy", "/bulk_edit", "/bulk_update", "/context_menu")):
                       result["issue_html"] = response.decode()
+                  if path.endswith(("/roadmap", "/files")) or path.startswith("/versions/") and path[10:].isdigit():
+                      result["release_html"] = response.decode()
                   if path.endswith("/memberships.csv"):
                       result["member_csv"] = base64.b64encode(response).decode()
                   if path == "/users.csv":

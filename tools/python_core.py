@@ -67,6 +67,8 @@ from python_core_user_deletion import delete_user
 from python_core_user_import import load_cipher
 from python_core_user_writes import change_user
 from python_core_users import DEFAULT_AVATAR_SERVER, USER_PATH, read_user, read_user_index
+from python_core_project_files import PROJECT_FILES, project_files
+from python_core_release_content import ReleaseOptions
 from python_core_roadmap import roadmap_admin, roadmap_methods, roadmap_route
 from python_core_version_writes import change_version
 from python_core_watchers import WATCHER_PATH, change_watchers
@@ -278,6 +280,8 @@ class PythonCore:
         user = USER_PATH.fullmatch(path)
         group_page = GROUP_ADMIN.fullmatch(path) if self.group_mode != "off" else None
         member_page = MEMBER_ADMIN.fullmatch(path) if self.membership_mode != "off" else None
+        file_page = PROJECT_FILES.fullmatch(path) if self.file_mode != "off" else None
+        streaming = binary or (file_page and method == "POST" and not file_page["id"])
         field_page = FIELD_ADMIN.fullmatch(path) if self.field_admin_mode != "off" else None
         if field_page and field_page["settings"] == "settings":
             raw_tab = scope.get("query_string", b"")
@@ -295,7 +299,7 @@ class PythonCore:
                 settings = None
         if settings and not settings["view"] and method in ("GET", "HEAD"):
             settings = None
-        admin_page = (settings or roadmap or field_page or workflow_page or role_page or member_page or group_page
+        admin_page = (settings or file_page or roadmap or field_page or workflow_page or role_page or member_page or group_page
                       or (USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None))
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
@@ -408,6 +412,10 @@ class PythonCore:
         allowed = ("GET", "HEAD")
         if settings:
             allowed = ("GET", "HEAD") if settings["view"] else ("POST", "PATCH", "PUT")
+        elif file_page:
+            allowed = ("POST",) if file_page["id"] else ("GET", "HEAD")
+            if not file_page["new"] and not file_page["id"]:
+                allowed += ("POST",)
         elif roadmap:
             allowed = roadmap_methods(roadmap)
         elif field_page:
@@ -488,12 +496,12 @@ class PythonCore:
         optional_body = action or wiki_action or (method == "DELETE" and not (query_form or delete_form or time_page or admin_page))
         editing = editor or issue_form or query_form or bulk or delete_form or menu or time_page or wizard or admin_page
         if (not optional_body and method in ("POST", "PUT", "PATCH", "DELETE")) or resource_write and lengths:
-            digits = 9 if binary else 6 if editing else 4
+            digits = 9 if streaming else 6 if editing else 4
             if len(lengths) != 1 or not 1 <= len(lengths[0]) <= digits or not lengths[0].isdigit():
                 return await respond(400)
             length = int(lengths[0])
             limit = WORKFLOW_LIMIT if workflow_page or field_page else EDIT_LIMIT if editing else WRITE_LIMIT
-            if not binary and (length > limit
+            if not streaming and (length > limit
                                or not length and not (optional_body or admin_page)):
                 return await respond(400)
         if (scope.get("query_string") and (not dynamic or fields or watcher or download)) or any(
@@ -503,7 +511,7 @@ class PythonCore:
             return await respond(400)
         # Complete the bounded request before acquiring a database lock.
         payload = bytearray()
-        if not binary:
+        if not streaming:
             try:
                 async with asyncio.timeout(5):
                     for _ in range(16):
@@ -546,6 +554,8 @@ class PythonCore:
                 mode = "off"
                 if settings:
                     mode = self.project_mode
+                elif file_page:
+                    mode = self.file_mode
                 elif roadmap:
                     mode = self.roadmap_mode
                 elif field_page:
@@ -652,6 +662,21 @@ class PythonCore:
                     nometa = any(k == b"x-redmine-nometa" for k, _ in headers)
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
+                    if file_page or roadmap:
+                        file_writes = (self.files is not None and _accepts(self.file_write_mode, header)
+                                       and _accepts(self.attachment_write_mode, header))
+                    if file_page:
+                        result = await project_files(
+                            self.database, credential, file_page, method, raw_query, language, headers, self.host,
+                            self.files if file_writes else None,
+                            self.files is not None and _accepts(self.download_mode, header),
+                            _accepts(self.roadmap_mode, header), receive, length, self.uploads, bytes(payload),
+                        )
+                        if result is None:
+                            return
+                        if isinstance(result, WikiDocument):
+                            return await respond(result.status, result.content, result.headers())
+                        return await respond(result.status, result.body, result.response_headers("html"))
                     if query_form or bulk or delete_form or menu or time_page or wizard or admin_page:
                         if settings:
                             handler = partial(project_settings, self.database, settings, language=language,
@@ -660,9 +685,13 @@ class PythonCore:
                                               activities=_accepts(self.field_admin_mode, header),
                                               members=_accepts(self.membership_mode, header))
                         elif roadmap:
+                            content = ReleaseOptions(
+                                wiki=_accepts(self.wiki_mode, header), issues=_accepts(self.issue_mode, header),
+                                files=_accepts(self.file_mode, header), upload=file_writes, thumbnails=self.thumbnails,
+                                downloads=self.files is not None and _accepts(self.download_mode, header),
+                            )
                             handler = partial(roadmap_admin, self.database, roadmap, language=language,
-                                              writable=_accepts(self.roadmap_write_mode, header),
-                                              files=self.files if _accepts(self.attachment_write_mode, header) else None)
+                                              writable=_accepts(self.roadmap_write_mode, header), content=content)
                         elif field_page:
                             handler = partial(field_admin, self.database, field_page, language=language,
                                               writable=_accepts(self.field_admin_write_mode, header))
@@ -817,7 +846,7 @@ class PythonCore:
                         elif relation:
                             writer = partial(change_relation, host=self.host)
                         elif version:
-                            writer = partial(change_version, host=self.host, files=storage)
+                            writer = partial(change_version, host=self.host)
                         else:
                             writer = change_category
                         if not binary:

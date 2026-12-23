@@ -241,10 +241,15 @@ def create_files(path, route, method, credential, query, headers, body, language
         if errors:
             raise InvalidProjectQuery
         FileChanges(path, files).inventory(db, uploads)
-        _bind(db, uid, "Version" if version else "Project", version or pid, uploads)
-        if "file_added" in _list_values(settings.get("notified_events")):
-            enqueue_files(db, project, version, uid, uploads)
+        bind_files(db, project, version, uid, uploads, settings)
         return WriteResponse(204)
+
+
+def bind_files(db, project, version, uid, uploads, settings):
+    pid = project["id"]
+    _bind(db, uid, "Version" if version else "Project", version or pid, uploads)
+    if "file_added" in _list_values(settings.get("notified_events")):
+        enqueue_files(db, project, version, uid, uploads)
 
 
 def add_document_attachments(path, route, method, credential, query, headers, body, language, *, files, host):
