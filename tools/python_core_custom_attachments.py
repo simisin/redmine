@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Select files removed by Redmine's acts_as_customizable destroy callbacks."""
+"""Check attachment ownership for custom value removal and reassignment."""
 
 
 def custom_file_filter(db, values, args, *, model=None):
@@ -45,3 +45,44 @@ def custom_file_filter(db, values, args, *, model=None):
     """, args).fetchone():
         raise ValueError("Attachment referenced by another custom value")
     return linked
+
+
+def check_issue_move_files(db, original, destination, existing):
+    """Verify file ownership before Rails-style reassignment drops custom values."""
+    source_ids = {field["id"] for field in original}
+    target_ids = {field["id"] for field in destination}
+    files = {field["id"]: field for field in (*original, *destination) if field["field_format"] == "attachment"}
+    owners = set()
+    detached = []
+    for fid in files.keys() & existing.keys():
+        rows = existing[fid]
+        if fid not in source_ids or files[fid]["multiple"] or len(rows) != 1:
+            raise ValueError("Ambiguous file field on issue move")
+        owner, value = rows[0]["id"], rows[0]["value"]
+        if owner <= 0:
+            raise ValueError("Invalid file owner")
+        owners.add(owner)
+        if fid not in target_ids and value:
+            detached.append(owner)
+    if not owners:
+        return
+    marks = ",".join("?" for _ in owners)
+    linked = custom_file_filter(db, f"id IN ({marks})", tuple(owners), model="Issue")
+    if db.execute(f"""
+        SELECT 1 FROM attachments WHERE {linked} AND NOT EXISTS (
+            SELECT 1 FROM custom_values v WHERE v.id=attachments.container_id
+            AND v.value=CAST(attachments.id AS TEXT)
+        ) LIMIT 1
+    """, tuple(owners)).fetchone():
+        raise ValueError("Unexpected file on custom value")
+    if detached:
+        # Rails deletes only the CustomValue on a move. Its former ID must stay retired
+        # because the attachment keeps that container_id even after moving back.
+        sequence = db.execute("""
+            SELECT seq FROM sqlite_sequence WHERE name='custom_values' AND EXISTS (
+                SELECT 1 FROM sqlite_master WHERE type='table' AND name='custom_values'
+                AND sql LIKE '%AUTOINCREMENT%'
+            ) LIMIT 2
+        """).fetchall()
+        if len(sequence) != 1 or type(sequence[0][0]) is not int or sequence[0][0] < max(detached):
+            raise ValueError("Unsafe custom value sequence")

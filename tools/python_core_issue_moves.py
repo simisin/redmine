@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Resolve issue destinations and apply project changes to the affected subtree."""
 
+from contextlib import closing
 from dataclasses import dataclass
 import re
 
@@ -170,42 +171,44 @@ def prepare_subtasks(db, project, access, issue, status, today, settings, langua
     descendants = db.execute("""
         SELECT * FROM issues WHERE root_id=? AND lft>? AND rgt<? ORDER BY lft LIMIT ?
     """, (issue["root_id"], issue["lft"], issue["rgt"], MAX_VALUES + 1))
-    for index, child in enumerate(descendants):
-        if index >= MAX_VALUES:
-            raise ValueError("Too many descendants")
-        if child["project_id"] != issue["project_id"] or child["parent_id"] not in paths:
-            # Rails stops at a child in another project, even if its children belong to the source.
-            continue
-        iid, tid, sid = child["id"], child["tracker_id"], child["status_id"]
-        paths[iid] = paths[child["parent_id"]] + (iid,)
-        tracker = db.execute("SELECT * FROM trackers WHERE id=?", (tid,)).fetchone()
-        state = db.execute("SELECT * FROM issue_statuses WHERE id=?", (sid,)).fetchone()
-        if not tracker or not state:
-            raise ValueError("Missing child tracker or status")
-        target = dict(child, project_id=pid)
-        _remap(db, target, {})
-        rules = _rules(db, roles, tid, sid)
-        failures = []
-        values = values_for(db, project, access, {}, tracker, state, rules, today, settings, failures,
-                            current=target)
-        if not db.execute("SELECT 1 FROM projects_trackers WHERE project_id=? AND tracker_id=?",
-                          (pid, tid)).fetchone():
-            failures.append(FieldError("tracker", "inclusion"))
-        fields = prepare_fields(db, "Issue", pid, iid, {}, access.roles[pid], access.admin, today, failures,
-                                tracker=tid, rules=rules, moved_from=(child["project_id"], tid))
-        if failures:
-            errors.append(_child_error(db, access.uid, language, paths[iid], failures))
-            return []
-        # Model validation runs before Issue#create_or_update checks the board.
-        if sid not in slots:
-            slots[sid] = board_slots(db, pid, sid)
-        if slots[sid] < 1:
-            full = FieldError("status", "error_kanban_wip_limit_reached")
-            errors.append(_child_error(db, access.uid, language, paths[iid], [full]))
-            return []
-        slots[sid] -= 1
-        moves.append(SubtaskMove(iid, child["parent_id"], child["project_id"], sid, child["lock_version"],
-                                 values["category_id"], values["fixed_version_id"], values["done_ratio"], fields))
+    # Release the streaming query even if validation raises before the last row.
+    with closing(descendants):
+        for index, child in enumerate(descendants):
+            if index >= MAX_VALUES:
+                raise ValueError("Too many descendants")
+            if child["project_id"] != issue["project_id"] or child["parent_id"] not in paths:
+                # Rails stops at a child in another project, even if its children belong to the source.
+                continue
+            iid, tid, sid = child["id"], child["tracker_id"], child["status_id"]
+            paths[iid] = paths[child["parent_id"]] + (iid,)
+            tracker = db.execute("SELECT * FROM trackers WHERE id=?", (tid,)).fetchone()
+            state = db.execute("SELECT * FROM issue_statuses WHERE id=?", (sid,)).fetchone()
+            if not tracker or not state:
+                raise ValueError("Missing child tracker or status")
+            target = dict(child, project_id=pid)
+            _remap(db, target, {})
+            rules = _rules(db, roles, tid, sid)
+            failures = []
+            values = values_for(db, project, access, {}, tracker, state, rules, today, settings, failures,
+                                current=target)
+            if not db.execute("SELECT 1 FROM projects_trackers WHERE project_id=? AND tracker_id=?",
+                              (pid, tid)).fetchone():
+                failures.append(FieldError("tracker", "inclusion"))
+            fields = prepare_fields(db, "Issue", pid, iid, {}, access.roles[pid], access.admin, today, failures,
+                                    tracker=tid, rules=rules, moved_from=(child["project_id"], tid))
+            if failures:
+                errors.append(_child_error(db, access.uid, language, paths[iid], failures))
+                return []
+            # Model validation runs before Issue#create_or_update checks the board.
+            if sid not in slots:
+                slots[sid] = board_slots(db, pid, sid)
+            if slots[sid] < 1:
+                full = FieldError("status", "error_kanban_wip_limit_reached")
+                errors.append(_child_error(db, access.uid, language, paths[iid], [full]))
+                return []
+            slots[sid] -= 1
+            moves.append(SubtaskMove(iid, child["parent_id"], child["project_id"], sid, child["lock_version"],
+                                     values["category_id"], values["fixed_version_id"], values["done_ratio"], fields))
     return moves
 
 
