@@ -207,6 +207,7 @@ class FileChanges:
         self.path = path
         self.root = root
         self.jobs = []
+        self.removal_count = 0
         self.created = None
 
     def __enter__(self):
@@ -322,7 +323,8 @@ class FileChanges:
     def remove(self, db, ids):
         if not ids:
             return
-        if len(ids) > MAX_VALUES:
+        self.removal_count += len(ids)
+        if self.removal_count > MAX_VALUES:
             raise ValueError("Too many attachment removals")
         expected = self.check(db)
         for aid in ids:

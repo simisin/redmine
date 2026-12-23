@@ -200,8 +200,9 @@ def _delete(db, news, model, rid, storage):
         db.execute("DELETE FROM comments WHERE commented_type='News' AND commented_id=?", (rid,))
         db.execute("DELETE FROM news WHERE id=?", (rid,))
     else:
-        delete_fields(db, "Document", rid)
-        db.execute("DELETE FROM documents WHERE id=?", (rid,))
+        delete_fields(db, "Document", rid, storage)
+        if db.execute("DELETE FROM documents WHERE id=?", (rid,)).rowcount != 1:
+            raise ValueError("Incomplete owner deletion")
 
 
 def _save(db, news, rid, pid, uid, values, now):

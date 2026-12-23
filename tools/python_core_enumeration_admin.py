@@ -84,7 +84,7 @@ def _priorities(db):
         db.execute("UPDATE enumerations SET position_name=? WHERE id=?", (name, row["id"]))
 
 
-def _remove(db, kind, key, items, children, target):
+def _remove(db, kind, key, items, children, target, storage):
     if target:
         if kind == PRIORITY:
             db.execute("UPDATE issues SET priority_id=?,lock_version=lock_version+1 WHERE priority_id=?", (target, key))
@@ -98,8 +98,9 @@ def _remove(db, kind, key, items, children, target):
     for item in [*children, key]:
         if kind == ACTIVITY:
             db.execute("UPDATE roles SET default_time_entry_activity_id=? WHERE default_time_entry_activity_id=?", (target, item))
-        delete_fields(db, kind, item)
-        db.execute("DELETE FROM enumerations WHERE id=?", (item,))
+        delete_fields(db, kind, item, storage)
+        if db.execute("DELETE FROM enumerations WHERE id=?", (item,)).rowcount != 1:
+            raise ValueError("Incomplete owner deletion")
     ordered(db, ORDER, items, key, deleting=True)
 
 
@@ -153,7 +154,7 @@ def _save(db, kind, key, items, controls, attrs, today):
     save_fields(db, kind, key, changes)
 
 
-def enumerations(db, actor, key, method, query, meta, pairs, writable, token, new):
+def enumerations(db, actor, key, method, query, meta, pairs, writable, token, new, storage):
     rows = _rows(db)
     if not key and not new and token is None:
         if query:
@@ -214,7 +215,7 @@ def enumerations(db, actor, key, method, query, meta, pairs, writable, token, ne
         if attrs:
             raise InvalidProjectQuery
         target = replacement(meta, items, key, used[0])
-        _remove(db, kind, key, items, children, target)
+        _remove(db, kind, key, items, children, target, storage)
     else:
         _save(db, kind, key, items, controls, attrs, today)
     if kind == PRIORITY:
@@ -286,7 +287,7 @@ def _overrides(db, pid, items, selected, controls, pairs, today, delegated):
             save_fields(db, ACTIVITY, item, changes)
 
 
-def activities(db, caller, project_key, method, meta, pairs, writable, token):
+def activities(db, caller, project_key, method, meta, pairs, writable, token, storage):
     project = project_row(db, project_key, caller)
     pid = project["id"]
     if (project["status"] != 1 or not permitted(db, caller, pid, "manage_project_activities")
@@ -346,8 +347,9 @@ def activities(db, caller, project_key, method, meta, pairs, writable, token):
             db.execute("UPDATE time_entries SET activity_id=? WHERE project_id=? AND activity_id=?", (parent, pid, child))
             if db.execute("SELECT 1 FROM roles WHERE default_time_entry_activity_id=? LIMIT 1", (child,)).fetchone():
                 raise InvalidField("Change the role default before resetting this activity.")
-            delete_fields(db, ACTIVITY, child)
-            db.execute("DELETE FROM enumerations WHERE id=? AND project_id=?", (child, pid))
+            delete_fields(db, ACTIVITY, child, storage)
+            if db.execute("DELETE FROM enumerations WHERE id=? AND project_id=?", (child, pid)).rowcount != 1:
+                raise ValueError("Incomplete owner deletion")
     else:
         if meta:
             raise InvalidProjectQuery

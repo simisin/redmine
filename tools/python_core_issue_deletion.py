@@ -7,6 +7,7 @@ from urllib.parse import parse_qsl
 
 from python_catalog import MAX_ROWS, MAX_VALUES, WriteOperation
 from python_core_auth import authenticated_snapshot
+from python_core_custom_attachments import custom_file_filter
 from python_core_custom_fields import _list_values
 from python_core_issue_includes import _rows
 from python_core_issue_moves import allowed
@@ -115,22 +116,26 @@ def _time_choice(db, batch, action, target):
     return batch.entries
 
 
+def dependent_values(marks):
+    return (f"(customized_type='Issue' AND customized_id IN ({marks})) OR "
+            f"(customized_type='TimeEntry' AND customized_id IN "
+            f"(SELECT id FROM time_entries WHERE issue_id IN ({marks})))")
+
+
 def _remove_dependents(db, storage, ids, marks, retained):
     # Numbered placeholders refer to the same subtree in each nested selection.
     entries = f"issue_id IN ({marks})"
     journals = f"journalized_type='Issue' AND journalized_id IN ({marks})"
     journal_ids = f"SELECT id FROM journals WHERE {journals}"
-    values = (f"(customized_type='Issue' AND customized_id IN ({marks})) OR "
-              f"(customized_type='TimeEntry' AND customized_id IN (SELECT id FROM time_entries WHERE {entries}))")
+    values = dependent_values(marks)
+    custom = custom_file_filter(db, values, ids)
     if db.execute(f"""
-        SELECT 1 FROM custom_values WHERE ({values}) AND value IS NOT NULL AND value<>''
-        AND custom_field_id IN (SELECT id FROM custom_fields WHERE field_format='attachment') LIMIT 1
-    """, ids).fetchone() or db.execute(f"""
         SELECT 1 FROM active_storage_attachments WHERE record_type='Issue' AND record_id IN ({marks}) LIMIT 1
     """, ids).fetchone():
         raise ValueError("Unsupported issue attachment storage")
     attachments = _rows(db, f"""
-        SELECT id FROM attachments WHERE container_type='Issue' AND container_id IN ({marks}) ORDER BY id
+        SELECT id FROM attachments WHERE (container_type='Issue' AND container_id IN ({marks}))
+            OR ({custom}) ORDER BY id
     """, ids, MAX_VALUES)
     storage.remove(db, [row[0] for row in attachments])
     selectors = {
