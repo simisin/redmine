@@ -9,6 +9,7 @@ from html import escape
 from python_catalog import MAX_BODY
 from python_core_attachments import encoded_filename
 from python_core_downloads import CSP
+from python_core_issue_file_display import IssueFile, display_fields
 from python_core_issue_form import can_edit
 from python_core_issue_includes import _rows
 from python_core_issue_moves import allowed
@@ -32,7 +33,7 @@ header{border-bottom:1px solid #cedbe7;padding-bottom:1rem}
 header p{margin:.35rem 0;color:#425b70;font-weight:600}h1{margin:.5rem 0 1rem}
 dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(12rem,100%),1fr));gap:1rem;
 padding:1rem 1.25rem;background:#f1f6fa;border-radius:.6rem}
-dt{font-size:.875rem;color:#425b70}dd{margin:0;font-weight:600}
+dt{font-size:.875rem;color:#425b70}dd{margin:0;font-weight:600;overflow-wrap:anywhere}
 progress{vertical-align:middle;max-width:55%;margin-right:.6rem;accent-color:#12675c}
 .wiki{display:flow-root;overflow-x:auto}.wiki h1{font-size:1.4rem}.wiki h2{font-size:1.2rem}
 section{margin-top:2rem}article{margin:0;padding:1rem}
@@ -53,18 +54,17 @@ def _fields(issue):
                        ("spent_hours", "Spent hours"), ("updated_on", "Updated")):
         if issue.get(key) is not None:
             yield label, str(issue[key])
-    for field in issue.get("custom_fields", []):
-        value = field.get("value")
-        if value:
-            yield field["name"], ", ".join(map(str, value)) if isinstance(value, list) else str(value)
 
 
-def _changes(details, fields, statuses):
+def _changes(details, fields, statuses, file_labels):
     parts = ['<ul class="changes">']
     for change in details:
         key, kind = change["name"], change["property"]
         old, new = change["old_value"], change["new_value"]
         if kind == "cf":
+            if key in file_labels:
+                parts.append(f'<li><b>{escape(file_labels[key])}</b> updated</li>')
+                continue
             name = fields.get(key, "Custom field #" + key)
         elif kind == "relation":
             name = "Relation · " + key
@@ -96,7 +96,7 @@ def _status_names(db, journals):
     return statuses
 
 
-def _history(issue, statuses, fragments):
+def _history(issue, statuses, fragments, file_labels):
     journals = issue["journals"]
     if not journals:
         return ""
@@ -114,7 +114,7 @@ def _history(issue, statuses, fragments):
             parts.append(' <span class="private">Private</span>')
         parts.append(f'<time datetime="{stamp}">{date}</time>')
         if entry["details"]:
-            parts.append(_changes(entry["details"], fields, statuses))
+            parts.append(_changes(entry["details"], fields, statuses, file_labels))
         name = f'journal-{entry["id"]}-notes'
         if name in fragments:
             parts.append(f'<div id="{name}" class="wiki journal-note">{fragments[name]}</div>')
@@ -175,7 +175,8 @@ def _prepare(db, caller, issue, language, *, wiki_enabled, downloads, thumbnails
             actions.append((f"/projects/{pid}/issues/new", "New issue"))
             if access.permits(pid, "copy_issues"):
                 actions.append((f"/projects/{pid}/issues/{iid}/copy", "Copy"))
-    return issue, statuses, payload, actions
+    keys = (d["name"] for entry in issue["journals"] for d in entry["details"] if d["property"] == "cf")
+    return issue, statuses, payload, actions, display_fields(db, issue, keys)
 
 
 def issue_markup(db, caller, pid, blocks, files, language, wiki_enabled, downloads, thumbnails, history_size=0,
@@ -208,7 +209,7 @@ def markup_files(files, thumbnails):
     return dict(images=image_index(files, thumbnails), attachments=attachments)
 
 
-def _summary(issue, statuses, fragments, downloads, actions):
+def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails):
     reference = f'{issue["tracker"]["name"]} #{issue["id"]}'
     subject = escape(issue["subject"])
     badge = " · Private" if issue["is_private"] else ""
@@ -222,8 +223,10 @@ def _summary(issue, statuses, fragments, downloads, actions):
         f'<header>{nav}<p>{escape(issue["project"]["name"])} · {escape(reference)}{badge}</p><h1>{subject}</h1>',
         f'<progress aria-label="Progress" max="100" value="{ratio}"></progress>{ratio}% complete</header><dl>',
     ]
-    for label, value in _fields(issue):
-        parts.append(f"<div><dt>{escape(label)}</dt><dd>{escape(value)}</dd></div>")
+    attrs, file_labels = custom
+    for label, value in (*_fields(issue), *attrs):
+        content = value.html(thumbnails if downloads else None) if isinstance(value, IssueFile) else escape(value)
+        parts.append(f"<div><dt>{escape(label)}</dt><dd>{content}</dd></div>")
     parts.append("</dl>")
     if "issue_description_wiki" in fragments:
         parts.append('<section><h2>Description</h2><div id="issue_description_wiki" class="wiki">'
@@ -238,7 +241,7 @@ def _summary(issue, statuses, fragments, downloads, actions):
         for file in issue["attachments"]:
             parts.append(f'<li><a href="{escape(file["content_url"])}">{escape(file["filename"])}</a></li>')
         parts.append("</ul></section>")
-    parts.append(_history(issue, statuses, fragments))
+    parts.append(_history(issue, statuses, fragments, file_labels))
     parts.append("</main></body></html>")
     content = "".join(parts).encode()
     if len(content) > MAX_OUTPUT:
@@ -256,9 +259,9 @@ def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
     prepare = partial(_prepare, wiki_enabled=wiki_enabled, downloads=downloads, thumbnails=thumbnails,
                       editor_enabled=editor_enabled, creation_enabled=creation_enabled,
                       time_enabled=time_enabled, time_writable=time_writable)
-    issue, statuses, payload, actions = read_issues(
+    issue, statuses, payload, actions, custom = read_issues(
         path, route, includes, nometa, origin, thumbnails, language, credential=credential, render_detail=prepare,
     )
     # Release the snapshot before starting the isolated formatter.
     fragments = json.loads(_render(payload)) if payload else {}
-    return _summary(issue, statuses, fragments, downloads, actions)
+    return _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails)

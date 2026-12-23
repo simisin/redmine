@@ -6,6 +6,7 @@ from collections import defaultdict
 from html import escape
 
 from python_catalog import MAX_VALUES, custom_field
+from python_core_issue_file_display import IssueFile, file_values
 from python_core_issue_includes import _rows
 from python_core_issue_moves import allowed, editable
 from python_core_issue_policy import CORE_FIELDS
@@ -21,7 +22,7 @@ LABELS = {
     "subject": "Subject", "author": "Author", "assigned_to": "Assignee", "updated_on": "Updated",
     "category": "Category", "fixed_version": "Target version", "start_date": "Start date",
     "due_date": "Due date", "estimated_hours": "Estimated hours", "done_ratio": "Progress",
-    "created_on": "Created", "closed_on": "Closed",
+    "created_on": "Created", "closed_on": "Closed", "attachments": "Files",
 }
 
 
@@ -95,8 +96,9 @@ def _assignments(db, sql, ids):
 def _custom_columns(db, access, pairs):
     # Read each association once. Joining all three multiplies the result by every role and project.
     fields = _rows(db, """
-        SELECT id,name,visible,is_for_all,multiple FROM custom_fields
-        WHERE type='IssueCustomField' AND field_format IN ('string','list','int','float','date','bool')
+        SELECT id,name,visible,is_for_all,multiple,field_format FROM custom_fields
+        WHERE type='IssueCustomField' AND (field_format IN ('string','list','int','float','date','bool')
+          OR (field_format='attachment' AND multiple=0))
         ORDER BY position,id
     """, ())
     if not fields or not pairs:
@@ -133,6 +135,12 @@ def _extras(db, access, rows, selected, resolve, custom):
     people = resolve({_id(r[key + "_id"]) for r in rows for key in ("assigned_to", "author")
                       if key in selected and r[key + "_id"]})
     extras = {r["id"]: {} for r in rows}
+    if "attachments" in selected:
+        for iid, aid, name in _rows(db, f"""
+            SELECT container_id,id,filename FROM attachments WHERE container_type='Issue'
+            AND container_id IN ({_marks(extras)}) ORDER BY created_on,id
+        """, tuple(extras), MAX_VALUES):
+            extras[iid].setdefault("attachments", []).append(IssueFile(aid, name))
     if "spent_hours" in selected:
         scope, args = access.time_scope()
         times = dict(db.execute(f"""
@@ -153,9 +161,17 @@ def _extras(db, access, rows, selected, resolve, custom):
             name = ids[fid]
             if pairs[iid] in custom[name][1]:
                 values[iid, name].append(_text(value))
+        requested = {}
         for (iid, name), entries in values.items():
-            value = custom_field(custom[name][0], entries)["value"]
-            extras[iid][name] = ", ".join(value) if isinstance(value, list) else value
+            field = custom[name][0]
+            value = custom_field(field, entries)["value"]
+            if field["field_format"] == "attachment":
+                if value:
+                    requested[iid, field["id"]] = value
+            else:
+                extras[iid][name] = ", ".join(value) if isinstance(value, list) else value
+        for (iid, fid), file in file_values(db, requested).items():
+            extras[iid][ids[fid]] = [file]
     return people, extras
 
 
@@ -177,12 +193,16 @@ def value_for(name, row, settings, people, extra):
         if type(ratio) is not int or not 0 <= ratio <= 100:
             raise ValueError("Invalid issue progress")
         return str(ratio)
-    if name.startswith("cf_") or name == "spent_hours":
-        return extra.get(name)
+    if name.startswith("cf_") or name in ("spent_hours", "attachments"):
+        value = extra.get(name)
+        return "\n".join(file.name for file in value) if isinstance(value, list) else value
     return _text(row[name + "_name"], required=name == "status")
 
 
-def _cell(name, row, settings, people, extra):
+def _cell(name, row, settings, people, extra, thumbnails):
+    if isinstance(extra.get(name), list):
+        files = "<br>".join(file.html(thumbnails) for file in extra[name])
+        return f'<span class="files">{files}</span>'
     value = value_for(name, row, settings, people, extra)
     text = escape(value or "")
     if name == "subject":
@@ -199,7 +219,7 @@ def _cell(name, row, settings, people, extra):
 
 
 def table(db, access, rows, settings, resolve, selected, custom, *, base, bulk_enabled=False, copy_enabled=False,
-          delete_enabled=False):
+          delete_enabled=False, thumbnails=None):
     people, extras = _extras(db, access, rows, selected, resolve, custom)
     parts = ['<div class="results" tabindex="0" role="region" aria-label="Issues">'
              '<table><thead><tr><th scope="col" data-column="id">#</th>']
@@ -228,7 +248,7 @@ def table(db, access, rows, settings, resolve, selected, custom, *, base, bulk_e
                      f'<a class="open-menu" aria-label="Actions for issue #{iid}" '
                      f'href="/issues/context_menu?ids%5B%5D={iid}&amp;back_url={base}">⋯</a></th>')
         for name, label in selected.items():
-            content = _cell(name, row, settings, people, extras[iid])
+            content = _cell(name, row, settings, people, extras[iid], thumbnails)
             parts.append(f'<td data-column="{name}" data-label="{escape(label)}">{content}</td>')
         parts.append("</tr>")
     parts.append("</tbody></table></div>")

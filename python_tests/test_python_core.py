@@ -3086,6 +3086,108 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return credentials
 
+    async def test_issue_field_file_readers_and_notification_visibility(self):
+        oauth, key, root = self._issue_file_credentials()
+        async with self._issue_editor_client(files=root, attachment_write_mode="oauth", download_mode="oauth",
+                                             thumbnails="images") as client:
+            upload = await self._binary(client, oauth, b"evidence", "proof & #.txt")
+            aid = str(upload["id"])
+            update = {"issue": {"custom_field_values": {"180": {"token": upload["token"]}}}}
+            self.assertEqual(204, (await client.put("/issues/1.json", headers=oauth, json=update)).status_code)
+            api = (await client.get("/issues/1.json?include=journals", headers=key)).json()["issue"]
+            self.assertEqual(aid, next(f["value"] for f in api["custom_fields"] if f["id"] == 180))
+            self.assertIn(aid, [d["new_value"] for j in api["journals"] for d in j["details"] if d["name"] == "180"])
+            xml = await client.get("/issues/1.xml", headers=key)
+            self.assertIn(f"<value>{aid}</value>", xml.text)
+            url = f"/attachments/download/{aid}/proof%20&%20%23.txt"
+            listing = "/issues?c[]=attachments&c[]=cf_180"
+            for path in ("/issues/1", listing):
+                page = await client.get(path, headers=oauth)
+                self.assertIn('href="' + url.replace("&", "&amp;") + '">proof &amp; #.txt</a>', page.text)
+                plain = await client.get(path, headers=key)
+                self.assertIn("proof &amp; #.txt", plain.text)
+                self.assertNotIn("/attachments/", plain.text)
+            self.assertIn('href="/attachments/1" aria-label="Preview ', page.text)
+            self.assertEqual(200, (await client.head(url, headers=oauth)).status_code)
+            self.assertEqual(b"evidence", (await client.get(url, headers=oauth)).content)
+            self.assertEqual(403, (await client.get(url, headers=key)).status_code)
+            _, message = issue_mail.updates.claim(self.path)
+            body = message.get_body(("plain",)).get_content()
+            self.assertIn("Evidence updated", body)
+            self.assertIn("Evidence: proof & #.txt", body)
+            self.assertNotIn("Evidence:  →", body)
+            replacement = await self._binary(client, oauth, b"replacement", "new.txt")
+            update["issue"]["custom_field_values"]["180"] = {"token": replacement["token"]}
+            update["issue"]["notes"] = "Review"
+            self.assertEqual(204, (await client.put("/issues/1.json", headers=oauth, json=update)).status_code)
+            self.db.executescript("""
+                UPDATE custom_fields SET visible=0 WHERE id=180;
+                INSERT INTO custom_fields_roles VALUES(180,9);
+            """)
+            _, message = issue_mail.updates.claim(self.path)
+            body = message.get_body(("plain",)).get_content()
+            self.assertIn("Review", body)
+            self.assertNotIn("new.txt", body)
+            self.assertNotIn("Evidence", body)
+            page = await client.get("/issues/1", headers=oauth)
+            self.assertIn("new.txt", page.text)
+            self.assertNotIn("proof &amp;", page.text)
+            self.assertEqual(2, page.text.count("<b>Evidence</b> updated"))
+            self.db.executescript("DELETE FROM custom_fields_trackers WHERE custom_field_id=180;")
+            page = await client.get("/issues/1", headers=oauth)
+            self.assertNotIn("new.txt", page.text)
+            self.assertEqual(2, page.text.count("<b>Evidence</b> updated"))
+
+    async def test_issue_field_file_saved_columns_and_owner_checks(self):
+        oauth, _, root = self._issue_file_credentials()
+        self._field_file(root, "Issue", 1, 500)
+        self._field_file(root, "Issue", 3, 501)
+        self.db.executescript("""
+            UPDATE custom_fields SET visible=0,is_for_all=1 WHERE id=500;
+            INSERT INTO custom_fields_trackers VALUES(500,1);
+            INSERT INTO custom_fields_roles VALUES(500,9);
+            INSERT INTO projects_trackers VALUES(2,1);
+            UPDATE issues SET is_private=0 WHERE id=3;
+            UPDATE attachments SET filename='=proof.txt' WHERE id=500;
+            UPDATE attachments SET filename='elsewhere.txt' WHERE id=501;
+            UPDATE custom_values SET custom_field_id=500 WHERE id=1501;
+            UPDATE queries SET column_names='---\n- :attachments\n- :cf_500\n' WHERE id=1;
+        """)
+        saved = "/projects/1/issues?query_id=1"
+        csv = "/projects/1/issues.csv?query_id=1"
+        url = "/attachments/download/500/=proof.txt"
+        async with self._issue_editor_client(files=root, download_mode="oauth") as client:
+            page = await client.get(saved, headers=oauth)
+            self.assertIn(f'href="{url}"', page.text)
+            self.assertNotIn("Preview ", page.text)
+            listing = await client.get("/issues?c[]=cf_500", headers=oauth)
+            self.assertIn('id="issue-3"', listing.text)
+            self.assertIn("=proof.txt", listing.text)
+            self.assertNotIn("elsewhere.txt", listing.text)
+            report = await client.get(csv, headers=oauth)
+            self.assertIn('#,Files,File 500\n', report.text)
+            self.assertIn('1,"info.pdf\na b#日.png","\t=proof.txt"', report.text)
+            self.assertEqual(b"value 500", (await client.get(url, headers=oauth)).content)
+            for invalid in ("501", "0500", "1"):
+                with self.db:
+                    self.db.execute("UPDATE custom_values SET value=? WHERE id=1500", (invalid,))
+                for path in ("/issues/1", saved, csv):
+                    page = await client.get(path, headers=oauth)
+                    self.assertEqual(200, page.status_code)
+                    self.assertNotIn("elsewhere.txt", page.text)
+                    self.assertNotIn("=proof.txt", page.text)
+                    self.assertNotIn("File 500</dt>", page.text)
+            self.db.executescript("""
+                UPDATE custom_values SET value='500' WHERE id=1500;
+                DELETE FROM custom_fields_roles WHERE custom_field_id=500;
+            """)
+            for path in ("/issues/1", saved, csv):
+                page = await client.get(path, headers=oauth)
+                self.assertEqual(200, page.status_code)
+                self.assertNotIn("File 500", page.text)
+                self.assertNotIn("=proof.txt", page.text)
+            self.assertEqual(403, (await client.get(url, headers=oauth)).status_code)
+
     async def test_issue_field_file_create_and_edit(self):
         oauth, _, root = self._issue_file_credentials()
         self.db.executescript("UPDATE oauth_access_tokens SET scopes=scopes || ' add_issues';")
