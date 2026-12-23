@@ -1015,6 +1015,8 @@ class PythonCore:
                         if credential:
                             if reader is read_issue_list:
                                 reader = partial(reader, queries_enabled=_accepts(self.query_mode, header),
+                                                 downloads=self.files is not None
+                                                 and _accepts(self.download_mode, header),
                                                  bulk_enabled=_accepts(self.issue_update_mode, header),
                                                  delete_enabled=_accepts(self.issue_delete_mode, header),
                                                  query_writes=_accepts(self.query_write_mode, header),

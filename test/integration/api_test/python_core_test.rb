@@ -5887,6 +5887,58 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native issue file fields match Rails links, journal labels and CSV' do
+    set_tmp_attachments_directory
+    user = User.find(2)
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues, :edit_issues])
+    User.add_to_project(user, project, role)
+    token = Token.create!(:user => user, :action => 'api')
+    field = IssueCustomField.generate!(:project_ids => [project.id], :tracker_ids => [1], :field_format => 'attachment')
+    issue = Issue.generate!(:project => project, :author => user, :tracker_id => 1)
+    files = %w[proof.txt first.txt second.txt].map do |name|
+      content = SecureRandom.hex(16)
+      upload = mock_file_with_options(:original_filename => name, :content_type => 'text/plain',
+                                      :content => content, :size => content.bytesize)
+      Attachment.create!(:author => user, :file => upload)
+    end
+    issue.init_journal(user)
+    issue.custom_field_values = {field.id.to_s => {:token => files.first.token}}
+    issue.save!
+    issue.attachments << files.drop(1)
+    log_user('jsmith', 'jsmith')
+    detail = "/issues/#{issue.id}"
+    list = "/projects/#{project.identifier}/issues"
+    columns = "c[]=subject&c[]=attachments&c[]=cf_#{field.id}"
+    csv = "#{list}.csv?#{columns}&encoding=UTF-8"
+    results = native_responses([detail, "#{list}?#{columns}", csv], :auth_headers => {'X-Redmine-API-Key' => token.value})
+    assert_equal [200, 200, 200], results.pluck('status')
+    get detail
+    assert_response :success
+    update = "#{field.name} updated"
+    assert_includes css_select('#history').text, update
+    assert_includes Nokogiri::HTML(results.first['issue_html']).at_css('#history').text, update
+    [detail, "#{list}?set_filter=1&#{columns}"].each_with_index do |path, index|
+      get path
+      assert_response :success
+      link = css_select('.attachment-filename a.icon-download').find {|a| a['href'].end_with?('/proof.txt')}
+      assert_not_nil link
+      page = Nokogiri::HTML(results[index]['issue_html'])
+      assert_equal 'proof.txt', page.at_css("a[href='#{link['href']}']").text
+    end
+    get csv
+    assert_response :success
+    assert_includes response.body, "first.txt\nsecond.txt"
+    assert_includes response.body, 'proof.txt'
+    assert_equal response.body.b, Base64.strict_decode64(results.last['issue_csv'])
+  ensure
+    token&.destroy!
+    project&.reload&.destroy!
+    field&.destroy!
+    Attachment.where(:id => files.map(&:id)).destroy_all if files
+    role&.destroy!
+  end
+
   test 'native issue list exports match Rails CSV cells for filtered and saved queries' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -8602,7 +8654,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       result["directory_body"] = response.decode()
                   if path == "/projects/ecookbook" or path.endswith(("/activity", "/activity.atom")):
                       result["dashboard_html"] = response.decode()
-                  if path in ("/issues/1", "/issues/1/edit") or path.endswith(("/issues", "/issues/new", "/copy", "/bulk_edit", "/bulk_update", "/context_menu")):
+                  if (path.startswith("/issues/") and path[8:].isdigit() or path == "/issues/1/edit" or
+                          path.endswith(("/issues", "/issues/new", "/copy", "/bulk_edit", "/bulk_update", "/context_menu"))):
                       result["issue_html"] = response.decode()
                   if path.endswith(("/roadmap", "/files")) or path.startswith("/versions/") and path[10:].isdigit():
                       result["release_html"] = response.decode()

@@ -12,6 +12,7 @@ import sqlite3
 from python_catalog import ApiDisabled, MAX_ROWS, WriteOperation
 from python_core_auth import Caller
 from python_core_custom_fields import _list_values
+from python_core_issue_file_display import IssueFile, display_fields
 from python_core_issue_includes import _rows, visible_journal
 from python_core_issues import _marks, issue_item, project_access
 from python_core_notifications import NotificationQueue, _suppress_self, render, translator
@@ -218,6 +219,8 @@ def _message(db, row):
     if event and not entry:
         return None
     item = issue_item(db, issue["id"], access)
+    keys = [d["prop_key"] for d in entry["details"] if d["property"] == "cf"] if entry else []
+    custom, file_labels = display_fields(db, item, keys)
     translate = translator(db, user["id"])
     url = origin + "/issues/" + str(issue["id"])
     number = "#" + str(issue["id"])
@@ -235,6 +238,9 @@ def _message(db, row):
         for detail in entry["details"]:
             key = detail["prop_key"]
             if detail["property"] == "cf":
+                if key in file_labels:
+                    intro += "\n* " + translate("text_journal_changed_no_detail").replace("%{label}", file_labels[key])
+                    continue
                 key = next((f["name"] for f in item.get("custom_fields", []) if str(f["id"]) == key), key)
             intro += f"\n* {key}: {detail['old_value'] or ''} → {detail['value'] or ''}"
         if entry["notes"]:
@@ -246,10 +252,8 @@ def _message(db, row):
         value = item.get(key)
         if value:
             attrs.append(translate("field_" + key) + ": " + (value["name"] if isinstance(value, dict) else value))
-    for field in item.get("custom_fields", []):
-        value = field.get("value")
-        if value:
-            attrs.append(field["name"] + ": " + (", ".join(map(str, value)) if isinstance(value, list) else str(value)))
+    for name, value in custom:
+        attrs.append(name + ": " + (value.name if isinstance(value, IssueFile) else value))
     heading = title + ": " + item["subject"]
     text = intro + "\n\n" + "-" * 40 + "\n" + heading + "\n" + url + "\n\n"
     text += "\n".join("* " + a for a in attrs) + "\n" + "-" * 40 + "\n" + (item["description"] or "")

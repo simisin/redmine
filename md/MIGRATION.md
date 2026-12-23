@@ -224,7 +224,7 @@ The list uses the same visibility and saved query checks as the issue API. Enabl
 
 Open **Columns**, select the fields to display, adjust their order and press **Apply**. Repeated `c[]` parameters preserve the column order through pagination. The ID remains first. Without an explicit selection the list reads the authorized saved query's columns, then the site defaults. Global defaults include the project. Column changes affect the URL until you save a query. Use **Reset** to return to the unfiltered list. A browser without JavaScript can select fields and apply filters.
 
-The list supports standard summary fields, estimates, progress, direct spent hours and scalar custom values (string, list, integer, float, date and boolean). Custom values use stored text. The picker omits unavailable fields, and row values respect each owning project's role, tracker and time visibility. The tracker filter uses permitted trackers from the project tree. Priority choices include inactive priorities for historical issues. Other field formats, totals, relation and attachment columns, and block columns remain on Rails.
+The list supports standard summary fields, estimates, progress, direct spent hours and scalar custom values (string, list, integer, float, date and boolean). Custom values use stored text. The picker omits unavailable fields, and row values respect each owning project's role, tracker and time visibility. The tracker filter uses permitted trackers from the project tree. Priority choices include inactive priorities for historical issues. The **Files** column lists ordinary attachments in upload order. Single attachment fields have separate columns. Both export file names, one per line. Other field formats, totals, relation columns and block columns remain on Rails.
 
 Choose **CSV** or **PDF** to export the current filters, sort order and checked columns across all pages. The global and project lists support authenticated GET and HEAD with an `.csv` or `.pdf` suffix. Saved queries use the same visibility checks as the list. The site setting `issues_export_limit` defaults to 500 rows. The form warns when more rows match. Use Rails for site limits above 5,000. The standalone exporter allows up to 100,000 cells including headings and 8 MiB of output.
 
@@ -362,6 +362,8 @@ Changing the project, tracker or status refreshes the form with the original loc
 Editable custom fields include text, links, dates, numeric fields, progress, booleans, lists, enumerations, users and versions. Multiple selections use arrays. Clearing all selections sends an empty array. Fields with Ruby regular expressions and plugin-specific formats require Rails. Default traffic and plugin-enabled editing stay on Rails.
 
 #### Issue attachment fields
+
+Issue details, lists, saved queries and notification messages show the current file name for visible attachment fields. A field update in the history or notification identifies the changed field without displaying attachment IDs. JSON and XML retain the stored IDs. HTML offers named downloads when file storage and download mode are enabled for the current credential. Configured image and PDF previews have a separate link. The service checks access again when opening a link.
 
 Enable the issue writer and `REDMINE_PYTHON_CORE_ATTACHMENT_WRITE_MODE` for the same credential and initialize [private file storage](#physical-cleanup). Choose a file in the new issue or edit form. Changing another field keeps the current file. Select **Remove** to clear an optional file. The form stages field files on save.
 
