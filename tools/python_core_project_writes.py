@@ -65,6 +65,19 @@ def _transition(db, tree, pid, action, caller, language, fmt, stamp):
         """, bounds * 2).fetchone():
             return validation_errors(db, caller.user["id"], language,
                                      [FieldError("base", "error_can_not_archive_project")], fmt)
+        # Project#archive! saves each descendant before its parent. The save
+        # callback materializes missing custom values even on existing records.
+        missing = bounded_rows(db, """
+            SELECT p.id,f.id FROM projects p CROSS JOIN custom_fields f
+            WHERE p.lft BETWEEN ? AND ? AND f.type='ProjectCustomField'
+              AND NOT EXISTS (SELECT 1 FROM custom_values v WHERE v.customized_type='Project'
+                              AND v.customized_id=p.id AND v.custom_field_id=f.id)
+            ORDER BY p.rgt,f.position,f.id
+        """, bounds)
+        db.executemany("""
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value)
+            VALUES('Project',?,?,NULL)
+        """, missing)
         db.execute("UPDATE projects SET status=9,updated_on=? WHERE lft BETWEEN ? AND ? AND status<>9",
                    (stamp, *bounds))
     elif action == "unarchive":

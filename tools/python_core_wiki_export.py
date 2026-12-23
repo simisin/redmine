@@ -43,6 +43,7 @@ WIKI_VIEW_PATH = re.compile(
     + WIKI_TITLE + r"(?:/" + WIKI_VERSION + r")?))?(?:\.(?P<format>html|pdf|zip|txt))?"
 )
 MEDIA = {
+    "js": b"text/javascript; charset=utf-8",
     "json": b"application/json; charset=utf-8",
     "html": b"text/html; charset=utf-8", "txt": b"text/plain; charset=utf-8",
     "atom": b"application/atom+xml; charset=utf-8",

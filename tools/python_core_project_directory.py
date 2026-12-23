@@ -15,6 +15,7 @@ from python_core_issue_bulk_form import page
 from python_core_issue_export import document, options
 from python_core_issue_list import _column_picker, _select
 from python_core_overview import STYLE
+from python_core_project_jump import autocomplete
 from python_core_project_new import can_create, new_project
 from python_core_project_pages import atom_feed
 from python_core_project_query import directory, parameters
@@ -28,7 +29,7 @@ from python_core_wiki_render import MAX_OUTPUT, _start
 from python_core_writes import WriteResponse
 from python_news_detail_xml_route import _text as bounded_text
 
-DIRECTORY = re.compile(r"/projects(?:(?P<new>/new)|\.(?P<format>csv|atom))?")
+DIRECTORY = re.compile(r"/projects(?:(?P<new>/new)|(?P<jump>/autocomplete(?:\.js)?)|\.(?P<format>csv|atom))?")
 CSS = STYLE + """
 .filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr));gap:.75rem}
 .filters label,.filters input,.filters select{min-width:0;max-width:100%;box-sizing:border-box}
@@ -44,11 +45,12 @@ CSS = STYLE + """
 .saved{display:flex;flex-wrap:wrap;gap:.8rem;margin:1rem 0}
 """
 STATUS = {"1": "Active", "5": "Closed", "1|5": "Active and closed"}
+ADMIN_STATUS = {**STATUS, "9": "Archived", "10": "Scheduled for deletion"}
 SCOPES = {"": "All projects", "mine": "My projects", "bookmarks": "My bookmarks"}
 
 
 def methods(route):
-    return ("GET", "HEAD") if route["new"] or route["format"] else ("GET", "HEAD", "POST")
+    return ("GET", "HEAD") if route["new"] or route["jump"] or route["format"] else ("GET", "HEAD", "POST")
 
 
 def _jump(db, caller, target, enabled):
@@ -74,12 +76,17 @@ def _short(row):
 
 
 def _link(path, params, **changes):
-    query = urlencode({**params, **changes}, doseq=True)
+    values = {**params, **changes}
+    if values.get("f[]") == []:
+        values["f[]"] = ""
+    query = urlencode(values, doseq=True)
     return path + ("?" + escape(query) if query else "")
 
 
-def _filters(result, params):
-    parts = ['<form class="filters" action="/projects" method="get">', _hidden("set_filter", 1)]
+def _filters(result, params, *, admin=False):
+    path = "/admin/projects" if admin else "/projects"
+    statuses = ADMIN_STATUS if admin else STATUS
+    parts = [f'<form class="filters" action="{path}" method="get">', _hidden("set_filter", 1)]
     for key, value in params.items():
         if key in ("page", "set_filter", "without_default", "c[]", "display_type", "sort", "group_by",
                    "status", "id", "is_public", "name", "name_match", "per_page"):
@@ -87,13 +94,18 @@ def _filters(result, params):
         for item in value if isinstance(value, list) else [value]:
             parts.append(_hidden(key, item))
     fields = set(params.get("f[]", []))
+    if admin and not fields:
+        parts.append(_hidden("f[]", ""))
     if "name" not in fields:
         value = escape(params.get("name", ""))
         parts.append(f'<label>Project name<input name="name" value="{value}" placeholder="Search by name"></label>')
         parts.append(_hidden("name_match", params.get("name_match", "exact" if params.get("name") else "contains")))
     default_status = "" if result.saved or "set_filter" in params or params.get("without_default") else "1"
+    if admin and not result.saved:
+        default_status = "" if "f[]" in params else "1"
+    blank = "All statuses" if admin and not result.saved else "Query default"
     for key, label, choices, default in (
-        ("status", "Status", {"": "Query default", **STATUS}, default_status),
+        ("status", "Status", {"": blank, **statuses}, default_status),
         ("id", "Projects", SCOPES, ""),
         ("is_public", "Visibility", {"": "Any visibility", "1": "Public", "0": "Private"}, ""),
         ("display_type", "Display", {"board": "Board", "list": "List"}, result.display),
@@ -101,13 +113,15 @@ def _filters(result, params):
                             "created_on:desc": "Newest", "updated_on:desc": "Recently updated"}, result.sort),
         ("group_by", "Group by", {"": "None", "is_public": "Public"}, result.group),
     ):
+        if admin and key == "display_type":
+            continue
         if key not in fields:
             current = params.get(key, default)
             parts.append(_select(key, label, {current: current, **choices}, current))
     parts += [f'<label>Rows per page<input type="number" min="1" max="{MAX_ROWS}" name="per_page" '
               f'value="{result.per_page}"></label>',
               _column_picker(result.available, result.selected, include_id=False),
-              '<button>Apply</button><a href="/projects?without_default=1">Clear</a></form>']
+              f'<button>Apply</button><a href="{path}?without_default=1">Clear</a></form>']
     return "".join(parts)
 
 
@@ -118,8 +132,8 @@ def _badges(row, result):
         badges.append("My projects")
     if pid in result.bookmarks:
         badges.append("Bookmarked")
-    if row["status"] == 5:
-        badges.append("Closed")
+    if row["status"] != 1:
+        badges.append(ADMIN_STATUS[str(row["status"])])
     if not row["is_public"]:
         badges.append("Private")
     return '<div class="badges">' + "".join(f'<span class="count">{b}</span>' for b in badges) + "</div>" if badges else ""
@@ -127,7 +141,7 @@ def _badges(row, result):
 
 def _name(row, enabled):
     title = escape(row["name"])
-    return f'<a href="{base(row)}">{title}</a>' if "overview" in enabled else title
+    return f'<a href="{base(row)}">{title}</a>' if "overview" in enabled and row["status"] in (1, 5) else title
 
 
 def _board(result, enabled, descriptions):
@@ -174,7 +188,7 @@ def _table(db, caller, result):
         dates = last_activity(db, caller, ids) if "last_activity_date" in result.selected else {}
         for row in rows:
             values = dict(row)
-            values.update(status=STATUS[str(row["status"])], is_public="Yes" if row["is_public"] else "No",
+            values.update(status=ADMIN_STATUS[str(row["status"])], is_public="Yes" if row["is_public"] else "No",
                           short_description=_short(row), parent_id=row["parent_name"], last_activity_date=dates.get(row["id"]))
             for key in ("created_on", "updated_on", "last_activity_date"):
                 if key in result.selected and values[key]:
@@ -191,42 +205,48 @@ def _table(db, caller, result):
     return dict(title="Projects", header=list(result.selected.values()), rows=data, total=result.total)
 
 
-def _list(result, enabled, table, params):
+def _list(result, enabled, table, params, *, path="/projects", actions=None):
     parts = ['<div class="directory" role="region" aria-label="Projects" tabindex="0"><table><thead><tr>']
     for key, label in result.selected.items():
         text = escape(label)
         if key not in ("last_activity_date",) and not key.startswith("cf_"):
             sort = key + ":desc" if result.sort in (key, key + ":asc") else key
-            url = _link("/projects", params, sort=sort)
+            url = _link(path, params, sort=sort)
             text = f'<a href="{url}">{text}</a>'
         parts.append(f'<th scope="col">{text}</th>')
+    if actions is not None:
+        parts.append('<th scope="col">Actions</th>')
     parts.append("</tr></thead><tbody>")
     group = None
     for row, cells in zip(result.rows, table["rows"]):
         if result.group and group != row["is_public"]:
             group = row["is_public"]
             label = "Public" if group else "Private"
-            parts.append(f'<tr><th colspan="{len(cells)}">{label}</th></tr>')
+            parts.append(f'<tr><th colspan="{len(cells) + int(actions is not None)}">{label}</th></tr>')
         parts.append("<tr>")
         for key, value in zip(result.selected, cells):
             text = _name(row, enabled) + _badges(row, result) if key == "name" else escape(value)
             parts.append(f"<td>{text}</td>")
+        if actions is not None:
+            parts.append(f'<td>{actions[row["id"]]}</td>')
         parts.append("</tr>")
     return "".join([*parts, "</tbody></table></div>"])
 
 
-def _navigation(result, params):
+def _navigation(result, params, path="/projects"):
     parts = ['<nav aria-label="Project pages">']
     if result.page > 1:
-        parts.append(f'<a href="{_link("/projects", params, page=result.page - 1)}">Previous</a>')
+        parts.append(f'<a href="{_link(path, params, page=result.page - 1)}">Previous</a>')
     if result.page * result.limit < result.total:
-        parts.append(f'<a href="{_link("/projects", params, page=result.page + 1)}">Next</a>')
+        parts.append(f'<a href="{_link(path, params, page=result.page + 1)}">Next</a>')
     return "".join([*parts, "</nav>"])
 
 
 def _html(result, params, enabled, create, table, payload):
     title = result.saved["name"] if result.saved else "Projects"
     parts = [_start(title, CSS), f'<header><h1>{escape(title)}</h1><span class="count">{result.total} projects</span>']
+    if "management" in enabled:
+        parts.append('<a href="/admin/projects">Manage projects</a>')
     if create:
         parts.append('<a href="/projects/new">New project</a>')
     parts.append("</header>")
@@ -259,12 +279,19 @@ def _html(result, params, enabled, create, table, payload):
 def project_directory(path, credential, route, method, query, language, headers, host, body, enabled):
     if route["new"] or method == "POST":
         return new_project(path, credential, method, query, language, headers, host, body, enabled)
+    if route["jump"]:
+        with authenticated_snapshot(path, credential) as (db, caller):
+            if not caller.permits_scope("view_project"):
+                raise ProjectUnavailable
+            return autocomplete(db, caller, query)
     fmt = route["format"]
     params = parameters(query, fmt == "csv")
     csv = options(params) if fmt == "csv" else None
     with authenticated_snapshot(path, credential) as (db, caller):
         if not caller.permits_scope("view_project"):
             raise ProjectUnavailable
+        if not caller.admin:
+            enabled = enabled - {"management"}
         jump = params.pop("jump", None)
         if jump and not fmt:
             redirect = _jump(db, caller, jump, enabled)

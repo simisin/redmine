@@ -70,6 +70,10 @@ PARAMS = set(SOURCES) | {"q", "id", "scope", "titles_only", "all_words", "open_i
 
 
 def _bookmarks(db: sqlite3.Connection, caller: Caller | None) -> tuple[int, ...]:
+    return jump_ids(db, caller, "bookmarked_project_ids")
+
+
+def jump_ids(db, caller, key):
     if caller is None:
         return ()
     rows = db.execute("SELECT others FROM user_preferences WHERE user_id=? LIMIT 2", (caller.user["id"],)).fetchall()
@@ -77,7 +81,7 @@ def _bookmarks(db: sqlite3.Connection, caller: Caller | None) -> tuple[int, ...]
     if len(rows) > 1 or not isinstance(raw, str):
         raise ValueError("Ambiguous user preferences")
     # ProjectJumpBox writes one top-level comma-separated string in UserPreference.
-    values = re.findall(r"^:bookmarked_project_ids:[ \t]*(.*)$", raw, re.M)
+    values = re.findall(rf"^:{re.escape(key)}:[ \t]*(.*)$", raw, re.M)
     if not values:
         return ()
     value = values[0].strip()
@@ -85,7 +89,7 @@ def _bookmarks(db: sqlite3.Connection, caller: Caller | None) -> tuple[int, ...]
         value = value[1:-1]
     ids = value.split(",", MAX_VALUES) if value else []
     if len(values) != 1 or len(ids) > MAX_VALUES or any(not re.fullmatch("[1-9][0-9]{0,18}", i) for i in ids):
-        raise ValueError("Unsupported project bookmarks")
+        raise ValueError("Unsupported jump menu preferences")
     return tuple(_id(int(identifier)) for identifier in ids)
 
 

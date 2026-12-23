@@ -5703,6 +5703,125 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         return self._account_client(directory_mode="oauth+api-key", project_mode="oauth+api-key",
                                     overview_mode="oauth+api-key", project_write_mode=writes)
 
+    async def test_management_autocomplete_scope_order_and_literal_terms(self):
+        oauth, key = self._directory_credentials()
+        self.db.executescript("""
+            UPDATE user_preferences SET others=others || ':recently_used_projects: 3\n:recently_used_project_ids: 6,1,2,4\n';
+            UPDATE projects SET name='A_% </script> " & \\' WHERE id=3;
+        """)
+        url = "/projects/autocomplete.js"
+        async with self._directory_client() as client:
+            self.assertEqual(401, (await client.get(url)).status_code)
+            response = await client.get(url + "?jump=issues&_=123", headers=oauth)
+            self.assertEqual(200, response.status_code)
+            self.assertIn("text/javascript", response.headers["content-type"])
+            self.assertEqual("private, no-store", response.headers["cache-control"])
+            menu = json.loads(response.text.split(".html(")[1].split(");\n")[0])
+            self.assertIn("/projects/cookbook?jump=issues", menu)
+            self.assertIn("Bookmarks", menu)
+            self.assertNotIn("Internal", menu)
+            recent = menu.split("Recently used")[1].split("All Projects")[0]
+            self.assertLess(recent.index("Child"), recent.index("Cookbook"))
+            self.assertNotIn("Closed", recent)
+            for term in ("private", "archive", "unmatched"):
+                self.assertIn("No data to display", (await client.get(url + "?q=" + term, headers=oauth)).text)
+            self.assertIn("Internal", (await client.get(url + "?q=PRIVATE", headers=key)).text)
+            script = await client.get("/projects/autocomplete?q=_%25", headers=oauth)
+            self.assertIn("&lt;/script&gt;", script.text)
+            self.assertNotIn("<", script.text)
+            self.assertNotIn("Cookbook", script.text)
+            self.assertEqual(200, (await client.head(url, headers=oauth)).status_code)
+            for query in ("q=x&q=y", "jump=//example.org", "q=%00", "key=bad", "q=" + "x" * 2048):
+                self.assertEqual(400, (await client.get(url + "?" + query, headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+            self.assertEqual(403, (await client.get(url, headers=oauth)).status_code)
+
+    def _management_client(self, writes="oauth+api-key"):
+        return self._account_client(directory_mode="oauth+api-key", project_admin_mode="oauth+api-key",
+                                    project_mode="oauth+api-key", overview_mode="oauth+api-key",
+                                    project_write_mode=writes)
+
+    async def test_management_administrative_lists_and_saved_queries_are_isolated(self):
+        oauth, key = self._directory_credentials()
+        self.db.executescript("""
+            INSERT INTO queries(id,type,name,visibility,user_id,filters) VALUES
+                (33,'ProjectAdminQuery','Archive search',2,23,'---\nstatus:\n  :operator: =\n  :values:\n  - 9\n');
+            INSERT INTO settings VALUES('default_project_query','30');
+            UPDATE projects SET status=10 WHERE id=3;
+        """)
+        url = "/admin/projects"
+        async with self._directory_client() as client:
+            self.assertEqual(404, (await client.get(url, headers=key)).status_code)
+        async with self._management_client("off") as client:
+            self.assertEqual(401, (await client.get(url)).status_code)
+            self.assertEqual(403, (await client.get(url, headers=oauth)).status_code)
+            response = await client.get(url, headers=key)
+            self.assertEqual(200, response.status_code)
+            for text in ("Manage projects", "Internal", "Archive search", "/admin/projects?sort=name"):
+                self.assertIn(text, response.text)
+            for text in ("Favorite projects", "revision", "/projects/archive", "=SUM(4)", "Display<select"):
+                self.assertNotIn(text, response.text)
+            self.assertEqual(403, (await client.post("/projects/cookbook/close", headers=key, data={"revision": "x"})).status_code)
+            self.assertEqual(404, (await client.get(url + "?query_id=30", headers=key)).status_code)
+            self.assertEqual(404, (await client.get("/projects?query_id=33", headers=key)).status_code)
+            self.assertEqual(400, (await client.get("/projects?status=9", headers=key)).status_code)
+            self.assertNotIn("Archive search", (await client.get("/projects", headers=key)).text)
+            self.assertNotIn("/admin/projects", (await client.get("/projects", headers=oauth)).text)
+            archive = await client.get(url + "?query_id=33", headers=key)
+            self.assertIn(">Archive<", archive.text)
+            self.assertNotIn("Internal", archive.text)
+            page = await client.get(url + "?set_filter=1&per_page=1", headers=key)
+            self.assertIn("/admin/projects?set_filter=1&amp;per_page=1&amp;page=2", page.text)
+            self.db.executescript("UPDATE oauth_access_tokens SET resource_owner_id=23;")
+            self.assertEqual(403, (await client.get(url, headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='admin';")
+            self.assertEqual(200, (await client.get(url, headers=oauth)).status_code)
+        async with self._management_client() as client:
+            pending = await client.get(url + "?status=10&c[]=name&c[]=status", headers=key)
+            self.assertIn("=SUM(4)", pending.text)
+            self.assertIn(">Scheduled for deletion</td>", pending.text)
+            self.assertNotIn("revision", pending.text)
+            self.assertNotIn("/projects/docs", pending.text)
+
+    async def test_management_status_transactions_and_form_revisions(self):
+        oauth, key = self._directory_credentials()
+        actor = {**key, "Origin": "https://redmine.example"}
+        url = "/admin/projects?set_filter=1&f%5B%5D="
+
+        def statuses():
+            return self.db.execute("SELECT status FROM projects WHERE id IN (1,6) ORDER BY id").fetchall()
+
+        async with self._management_client() as client:
+            close = "/projects/cookbook/close"
+            data = {"revision": await self._group_revision(client, key, url)}
+            self.assertEqual(405, (await client.get(close, headers=key)).status_code)
+            self.assertEqual(403, (await client.post(close, headers=key, data=data)).status_code)
+            self.assertEqual(403, (await client.post(close, headers={**oauth, "Origin": actor["Origin"]}, data=data)).status_code)
+            self.assertEqual(400, (await client.post(close, headers=actor, data=dict(data, id="2"))).status_code)
+            self.assertEqual(409, (await client.post("/projects/cookbook/archive", headers=actor, data=data)).status_code)
+            self.db.executescript("UPDATE projects SET name='New child' WHERE id=6;")
+            self.assertEqual(409, (await client.post(close, headers=actor, data=data)).status_code)
+            self.assertEqual([(1,), (1,)], statuses())
+            for action, expected in (("close", 5), ("reopen", 1), ("archive", 9), ("unarchive", 1)):
+                path = "/projects/cookbook/" + action
+                menu = await client.get(url, headers=key)
+                form = menu.text.split(f'action="{path}"')[1].split("</form>")[0]
+                data = {"revision": form.split('name="revision" value="')[1].split('"')[0]}
+                response = await client.put(path, headers=actor, data=data)
+                if action == "archive":
+                    self.assertEqual(422, response.status_code)
+                    self.assertEqual([(1,), (1,)], statuses())
+                    custom = "SELECT customized_id,value FROM custom_values WHERE custom_field_id=55 ORDER BY 1"
+                    self.assertEqual([(6, "West")], self.db.execute(custom).fetchall())
+                    self.db.executescript("UPDATE issues SET fixed_version_id=NULL;")
+                    response = await client.put(path, headers=actor, data=data)
+                self.assertEqual(302, response.status_code, action)
+                self.assertEqual(url, response.headers["location"])
+                if action == "archive":
+                    self.assertEqual([(1, None), (6, "West")], self.db.execute(custom).fetchall())
+                self.assertEqual([(expected,), (9 if action == "unarchive" else expected,)], statuses())
+                self.assertEqual(409, (await client.post(path, headers=actor, data=data)).status_code)
+
     async def test_directory_board_visibility_saved_queries_and_defaults(self):
         oauth, key = self._directory_credentials()
         async with self._directory_client("off") as client:

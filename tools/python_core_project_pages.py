@@ -25,7 +25,7 @@ from python_core_workflow_forms import form
 from python_core_writes import WriteResponse, check_form_request, decode_body, unique_fields
 from python_tracker_xml_route import _text
 
-OVERVIEW = re.compile(rf"/projects/(?P<key>(?!new$){PROJECT_KEY})(?P<bookmark>/bookmark)?")
+OVERVIEW = re.compile(rf"/projects/(?P<key>(?!(?:new|autocomplete)$){PROJECT_KEY})(?P<bookmark>/bookmark)?")
 ACTIVITY = re.compile(rf"(?:/projects/(?P<key>{PROJECT_KEY}))?/activity(?P<atom>\.atom)?")
 FILTERS = {"show_" + kind for kind in LABELS} | {"with_subprojects", "from", "user_id"}
 TIMELINE_STYLE = STYLE + """

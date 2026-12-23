@@ -570,6 +570,7 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "issues", "lock_version"),
     })
     PROJECT_STATUS = frozenset({
+        (sqlite3.SQLITE_INSERT, "custom_values", None),
         (sqlite3.SQLITE_UPDATE, "projects", "status"),
         (sqlite3.SQLITE_UPDATE, "projects", "updated_on"),
     })
