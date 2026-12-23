@@ -5827,6 +5827,48 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native time attachment controls match Rails for creation and individual edits' do
+    set_tmp_attachments_directory
+    user = User.find(2)
+    token = Token.create!(:user => user, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    field = TimeEntryCustomField.generate!(:field_format => 'attachment')
+    role = Role.generate!
+    hidden = TimeEntryCustomField.generate!(:field_format => 'attachment', :visible => false, :role_ids => [role.id])
+    data = SecureRandom.hex(16)
+    upload = mock_file_with_options(:original_filename => 'receipt.txt', :content_type => 'text/plain',
+                                    :content => data, :size => data.bytesize)
+    file = Attachment.create!(:author => user, :file => upload)
+    entry = TimeEntry.generate!(:issue => Issue.find(1), :user => user, :custom_field_values => {field.id => {:token => file.token}})
+    paths = ['/issues/1/time_entries/new', "/time_entries/#{entry.id}/edit", '/time_entries/bulk_edit?ids[]=1&ids[]=2']
+    pages = native_responses(paths, :auth_headers => headers, :seed => [file.id, data])
+    paths.zip(pages).each do |path, page|
+      assert_equal 200, page['status'], path
+      native = Nokogiri::HTML(page.fetch('time_html'))
+      get path
+      assert_response :success
+      [field, hidden].each do |custom|
+        key = "time_entry[custom_field_values][#{custom.id}]"
+        rails = css_select("input[type=file][name='#{key}[dummy][file]']").size
+        expected = custom == field && !path.include?('bulk_edit') ? 1 : 0
+        assert_equal expected, rails, path
+        assert_equal rails, native.css("input[type=file][name='#{key}']").size, path
+      end
+      if path.end_with?('/edit')
+        assert_includes response.body, 'receipt.txt'
+        assert_includes native.text, 'receipt.txt'
+      end
+    end
+  ensure
+    entry&.destroy!
+    file&.destroy! if file && Attachment.exists?(file.id)
+    field&.destroy!
+    hidden&.destroy!
+    role&.destroy!
+    token&.destroy!
+  end
+
   test 'native time creation matches Rails defaults and stored values' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}

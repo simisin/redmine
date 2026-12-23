@@ -5,6 +5,7 @@ import re
 from collections import defaultdict
 
 from python_catalog import MAX_VALUES
+from python_core_attachment_writes import can_upload
 from python_core_custom_fields import FORMATS
 from python_core_issue_fields import field_choices
 from python_core_issue_includes import _rows
@@ -30,7 +31,7 @@ def activity_options(db, projects):
         f"SELECT id,name FROM enumerations WHERE id IN ({marks}) ORDER BY position,id", tuple(common))}
 
 
-def time_fields(db, access, projects, stored):
+def time_fields(db, access, projects, stored, *, files=False, entry_id=None):
     grants = defaultdict(set)
     for fid, role in _rows(db, """
         SELECT cr.custom_field_id, cr.role_id FROM custom_fields_roles cr JOIN custom_fields f ON f.id=cr.custom_field_id
@@ -40,15 +41,35 @@ def time_fields(db, access, projects, stored):
     roles = [{r["id"] for r in access.roles[pid]} for pid in projects]
     fields = {}
     count = 0
+    upload = None
     for field in _rows(db, """
         SELECT id,name,field_format,visible,multiple,regexp,is_required,default_value,format_store,possible_values
         FROM custom_fields WHERE type='TimeEntryCustomField' ORDER BY position,id
     """, ()):
         fid = _id(field["id"])
         kind = field["field_format"]
-        if kind not in FORMATS or kind == "attachment" or field["regexp"]:
+        if kind not in FORMATS or field["regexp"]:
             continue
         if not (access.admin or field["visible"] or all(role & grants[fid] for role in roles)):
+            continue
+        if kind == "attachment":
+            if not files or field["multiple"]:
+                continue
+            if upload is None:
+                upload = can_upload(db, access.caller)
+            if not upload:
+                continue
+            field = dict(field, filename="")
+            if stored[fid]:
+                current = db.execute("""
+                    SELECT a.filename FROM attachments a JOIN custom_values v ON a.container_id=v.id
+                    WHERE a.container_type='CustomValue' AND v.customized_type='TimeEntry'
+                    AND v.customized_id=? AND v.custom_field_id=? AND CAST(a.id AS TEXT)=v.value LIMIT 2
+                """, (entry_id, fid)).fetchall()
+                if len(current) != 1 or len(stored[fid]) != 1:
+                    raise ValueError("Invalid time entry field file")
+                field["filename"] = _text(current[0][0], required=True)
+            fields[fid] = (field, None, stored[fid])
             continue
         choices = None
         for pid in projects:
@@ -70,7 +91,7 @@ def time_fields(db, access, projects, stored):
     return fields
 
 
-def form_attributes(pairs, single, fields, available, assign, *, creating=False):
+def form_attributes(pairs, single, fields, available, assign, *, creating=False, file_changes=False):
     attrs, custom, clear = {}, {}, set()
     for key, value in pairs:
         if key == "clear[]":
@@ -88,6 +109,8 @@ def form_attributes(pairs, single, fields, available, assign, *, creating=False)
             if fid not in fields:
                 raise ProjectUnavailable
             field, choices, _ = fields[fid]
+            if field["field_format"] == "attachment":
+                raise InvalidProjectQuery
             if bool(match[2]) != bool(field["multiple"]) or fid in custom and not match[2]:
                 raise InvalidProjectQuery
             if choices is not None and value not in ("", "__none__") and value not in choices:
@@ -129,7 +152,7 @@ def form_attributes(pairs, single, fields, available, assign, *, creating=False)
             custom[fid] = ""
     if custom:
         attrs["custom_field_values"] = {str(fid): value for fid, value in custom.items()}
-    if not attrs and not creating:
+    if not attrs and not creating and not file_changes:
         raise InvalidProjectQuery
     return attrs
 

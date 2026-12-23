@@ -6,6 +6,7 @@ from html import escape
 from urllib.parse import urlencode
 
 from python_core_issue_bulk_form import STYLE, page
+from python_core_issue_fields import custom_html
 from python_core_issue_list import SCRIPT, _column_picker, _select as dropdown
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE, choice_buttons
 from python_core_projects import global_permission
@@ -19,6 +20,7 @@ from python_core_wiki_export import WikiDocument
 from python_core_wiki_render import MAX_OUTPUT, _start
 
 TIME_STYLE = STYLE + MENU_STYLE + """
+input[type=file]{max-width:100%}#time-form label{overflow-wrap:anywhere}
 main{max-width:72rem}.picker{width:100%}summary{cursor:pointer;font-weight:600;color:#135e58}
 #columns{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(16rem,100%),1fr));gap:.5rem}
 #columns div,#columns label{display:flex;align-items:center;gap:.35rem}#columns label{flex:1}
@@ -212,11 +214,20 @@ def review(rows, ids, revision):
     return page(parts)
 
 
+def time_editor_form(action, fields):
+    files = any(field["field_format"] == "attachment" for field, _, _ in fields.values())
+    encoding = ' enctype="multipart/form-data"' if files else ""
+    return f'<form id="time-form" action="{escape(action)}" method="post"{encoding}>'
+
+
 def custom_inputs(parts, fields, single, *, creating=False):
     for fid, (field, choices, values) in fields.items():
         name = f"time_entry[custom_field_values][{fid}]"
         label = field["name"]
-        if choices is not None:
+        if field["field_format"] == "attachment":
+            controls = {fid: (field, choices, values, field["is_required"])}
+            parts.append(custom_html(controls, model="time_entry"))
+        elif choices is not None:
             multiple = bool(field["multiple"])
             selected = values[0] if values and single and not multiple else None
             if creating and multiple:
@@ -246,7 +257,7 @@ def editor(rows, ids, revision, projects, target, activities, fields, assign):
         parts.extend(['<form method="post" action="/time_entries/bulk_edit">', hidden,
                       _select("time_entry[project_id]", "Project", projects, target),
                       '<button type="submit">Review destination</button></form>'])
-    parts.extend(['<form id="time-form" method="post" action="/time_entries/bulk_update">', hidden])
+    parts.extend([time_editor_form("/time_entries/bulk_update", fields), hidden])
     if target:
         parts.extend([_hidden("time_entry[project_id]", target), f'<strong>Project · {escape(projects[int(target)])}</strong>'])
     if not single:

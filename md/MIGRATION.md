@@ -777,7 +777,7 @@ python3 tools/python_core_user_mail.py deliver-next "$REDMINE_PYTHON_CORE_SQLITE
 
 ### Time entry forms and reports
 
-With both time entry modes enabled for the credential, select **Log time** from a spent time list. Start at `/time_entries/new` to choose a project, or open `/projects/{key}/time_entries/new` or `/issues/{id}/time_entries/new` directly. Authorized issue detail pages also link to the issue form. Project selection determines the available activities, workers and supported custom fields. Submit a same-origin URL-encoded POST to the corresponding collection. **Create and continue** retains the project, issue, date and activity. A validation error returns 422 and the form with the submitted values. The entry, custom values and any webhook deliveries share one transaction.
+With both time entry modes enabled for the credential, select **Log time** from a spent time list. Start at `/time_entries/new` to choose a project, or open `/projects/{key}/time_entries/new` or `/issues/{id}/time_entries/new` directly. Authorized issue detail pages also link to the issue form. Project selection determines the available activities, workers and supported custom fields. Submit a same-origin POST to the corresponding collection. Forms with file controls use multipart data. Other forms use URL-encoded data. **Create and continue** retains the project, issue, date and activity. A validation error returns 422 and the form with the submitted values. The entry, custom values and any webhook deliveries share one transaction.
 
 **Report** opens `/time_entries/report` or `/projects/{key}/time_entries/report` with the current filters. Choose up to three groups using repeated `criteria[]` and set `columns` to `year`, `month`, `week` or `day`. The report groups matching entries before pagination, including supported single-value list and boolean fields. Append `.csv` for a download. The browser link requests UTF-8. The direct export uses the caller's locale by default. The standalone report is limited to 2,048 matching entries and the first 100 periods. Totals cover displayed periods. Use a narrower date range for larger reports. Plugin hooks and unsupported filters still require Rails.
 
@@ -799,7 +799,11 @@ Enable [attachment writes](#binary-uploads-and-attachment-writes) for the same c
 
 When logging time alongside an issue update, enable both write modes and use a separate upload for each issue attachment, issue field and time field. The server checks all files together. The time entry, file ownership, issue changes and webhook queue share a transaction. Downloads still require access to the entry and field.
 
-Keep production writes, plugins, HTML time entry file controls, Ruby regular expressions and unsupported time zones on Rails.
+The **Log time** form and individual edit page accept files directly without JavaScript when attachment writes and upload permissions are available. Leave a file control empty to retain the current file. Choose a replacement or check **Remove** for an optional field. Multiple selected entries cannot change files. A move shows only fields visible in both projects.
+
+Uploads and the entry are saved together. If validation fails, select the files again before retrying. A stale edit returns 409 and requires reloading the entry. **Create and continue** starts with empty file controls. The per-file settings still apply within the 32-file and 64 MiB aggregate limits.
+
+Keep production writes, plugins, Ruby regular expressions and unsupported time zones on Rails.
 
 #### Time entry webhooks
 
