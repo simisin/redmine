@@ -346,7 +346,9 @@ ISSUE_FIELD_SCOPE = """
 
 
 def field_owner(model: str) -> str:
-    """User and group custom values belong to the Principal base class."""
+    """Rails stores the base class name for polymorphic custom values."""
+    if model in ("IssuePriority", "TimeEntryActivity", "DocumentCategory"):
+        return "Enumeration"
     return "Principal" if model in ("User", "Group") else model
 
 

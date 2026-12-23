@@ -5396,6 +5396,215 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                                "membership_mode", "membership_write_mode"), "oauth+api-key")
         return self._account_client(**(modes | options))
 
+    def _field_admin_credentials(self):
+        credentials = self._workflow_admin_credentials()
+        self.db.executescript("""
+            ALTER TABLE enumerations ADD COLUMN position_name TEXT;
+            UPDATE enumerations SET project_id=2 WHERE id=2;
+            ALTER TABLE documents ADD COLUMN category_id INTEGER;
+            DROP TABLE custom_field_enumerations;
+            CREATE TABLE custom_field_enumerations(id INTEGER PRIMARY KEY,custom_field_id INTEGER,
+                                                   name TEXT,position INTEGER,active INTEGER);
+            INSERT INTO custom_fields(id,type,name,field_format,visible,position,multiple) VALUES
+                (90,'GroupCustomField','Region','enumeration',1,1,0);
+            INSERT INTO custom_field_enumerations VALUES(1,90,'East',1,1),(2,90,'West',2,1);
+            INSERT INTO custom_values VALUES(88,'Principal',22,90,'1');
+            UPDATE custom_fields SET field_format='bool' WHERE id=10;
+            DELETE FROM custom_fields WHERE id=12;
+            DELETE FROM custom_values WHERE custom_field_id=12;
+            UPDATE time_entries SET id=rowid,activity_id=1;
+            UPDATE time_entries SET project_id=2 WHERE id=2;
+            UPDATE custom_fields SET is_filter=0,is_required=0,searchable=0;
+        """)
+        return credentials
+
+    def _field_admin_client(self, **options):
+        modes = dict.fromkeys(("field_admin_mode", "field_admin_write_mode", "custom_field_mode", "catalog_mode"),
+                              "oauth+api-key")
+        return self._workflow_admin_client(**(modes | options))
+
+    async def test_field_admin_authorization_and_methods(self):
+        oauth, key = self._field_admin_credentials()
+        async with self._account_client() as client:
+            self.assertEqual(404, (await client.get("/custom_fields", headers=key)).status_code)
+        async with self._field_admin_client(field_admin_write_mode="off") as client:
+            for path in ("/custom_fields", "/enumerations", "/custom_fields/90/enumerations"):
+                self.assertEqual(401, (await client.get(path)).status_code)
+                self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+                self.assertEqual(200, (await client.head(path, headers=key)).status_code)
+                self.assertNotIn("<button>Save", (await client.get(path, headers=key)).text)
+                self.assertEqual(403, (await client.post(path, headers=key, data={"x": "y"})).status_code)
+            self.assertEqual(403, (await client.get("/enumerations/1/edit", headers=key)).status_code)
+        async with self._field_admin_client() as client:
+            self.db.executescript("UPDATE oauth_access_tokens SET resource_owner_id=23,scopes='view_issues';")
+            self.assertEqual(403, (await client.get("/custom_fields", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='admin';")
+            self.assertEqual(200, (await client.get("/custom_fields", headers=oauth)).status_code)
+            self.assertEqual(404, (await client.get("/enumerations/2/edit", headers=key)).status_code)
+            self.assertEqual(400, (await client.post("/enumerations", headers=key, data={"_method": "delete"})).status_code)
+            self.assertEqual(403, (await client.post("/custom_fields", headers={**key, "Origin": "https://other.invalid"},
+                                                     data={"type": "IssueCustomField"})).status_code)
+
+    async def test_field_admin_list_scope_copy_retention_and_cleanup(self):
+        _, key = self._field_admin_credentials()
+        async with self._field_admin_client() as client:
+            url = "/custom_fields"
+            create = url + "/new?type=IssueCustomField&custom_field[field_format]=list"
+            data = {"revision": await self._group_revision(client, key, create), "type": "IssueCustomField",
+                    "custom_field[name]": "Region <North>", "custom_field[field_format]": "list", "custom_field[visible]": "0",
+                    "custom_field[role_ids][]": "8", "custom_field[tracker_ids][]": "1", "custom_field[project_ids][]": "1",
+                    "custom_field[multiple]": "1", "custom_field[possible_values]": "01\r\nWest\n日本語", "custom_field[default_value]": "01"}
+            for change, status in (({"custom_field[role_ids][]": ""}, 422), ({"custom_field[tracker_ids][]": "96"}, 400),
+                                   ({"custom_field[default_value]": "missing"}, 422), ({"custom_field[visible]": ["1", "1"]}, 400)):
+                self.assertEqual(status, (await client.post(url, headers=key, data=data | change)).status_code)
+            self.assertEqual(302, (await client.post(url, headers=key, data=data)).status_code)
+            self.assertIn("Region &lt;North&gt;", (await client.get(url, headers=key)).text)
+            items = (await client.get("/custom_fields.json", headers=key)).json()["custom_fields"]
+            item = next(r for r in items if r["name"] == "Region <North>")
+            self.assertEqual(["01", "West", "日本語"], [v["value"] for v in item["possible_values"]])
+            fid = item["id"]
+            path = f"{url}/{fid}"
+            for table in ("custom_fields_roles", "custom_fields_trackers", "custom_fields_projects"):
+                self.assertEqual(1, self.db.execute(f"SELECT count(*) FROM {table} WHERE custom_field_id=?", (fid,)).fetchone()[0])
+            data = {"revision": await self._group_revision(client, key, path + "/edit"), "custom_field[multiple]": "0",
+                    "custom_field[visible]": "1", "custom_field[position]": "1"}
+            with self.db:
+                self.db.executemany("INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES('Issue',?,?,?)",
+                                    [(1, fid, "01"), (1, fid, "West"), (2, fid, "01")])
+            self.assertEqual(409, (await client.patch(path, headers=key, data=data)).status_code)
+            data["revision"] = await self._group_revision(client, key, path + "/edit")
+            self.assertEqual(422, (await client.patch(path, headers=key, data=data)).status_code)
+            data["confirm"] = "1"
+            self.assertEqual(302, (await client.patch(path, headers=key, data=data)).status_code)
+            self.assertEqual([("West",), ("01",)], self.db.execute(
+                "SELECT value FROM custom_values WHERE custom_field_id=? ORDER BY customized_id", (fid,)).fetchall())
+            self.assertFalse(self.db.execute("SELECT 1 FROM custom_fields_roles WHERE custom_field_id=?", (fid,)).fetchall())
+            data = {"revision": await self._group_revision(client, key, path + "/edit"), "_method": "delete", "confirm": "1"}
+            self.assertEqual(302, (await client.post(path, headers=key, data=data)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM custom_values WHERE custom_field_id=?", (fid,)).fetchall())
+
+    async def test_field_admin_formats_and_defaults(self):
+        _, key = self._field_admin_credentials()
+        async with self._field_admin_client() as client:
+            url = "/custom_fields/new?type=IssueCustomField"
+            for fmt in ("string", "text", "link", "int", "float", "date", "bool", "user", "version", "progressbar",
+                        "enumeration", "attachment"):
+                data = {"revision": await self._group_revision(client, key, url + "&custom_field[field_format]=" + fmt),
+                        "type": "IssueCustomField", "custom_field[name]": fmt, "custom_field[field_format]": fmt}
+                if fmt == "date":
+                    data.update({"custom_field[default_value_mode]": "date_offset", "custom_field[default_value]": "-2"})
+                elif fmt == "user":
+                    data["custom_field[user_role][]"] = ["8", "9"]
+                elif fmt == "version":
+                    data["custom_field[version_status][]"] = ["open", "locked"]
+                elif fmt == "string":
+                    for attr in ("custom_field[url_pattern]", "custom_field[regexp]"):
+                        self.assertEqual(422, (await client.post("/custom_fields", headers=key, data=data | {attr: "bad:x"})).status_code)
+                self.assertEqual(302, (await client.post("/custom_fields", headers=key, data=data)).status_code, fmt)
+            items = (await client.get("/custom_fields.json", headers=key)).json()["custom_fields"]
+            self.assertEqual("date_offset", next(r for r in items if r["name"] == "date")["default_value_mode"])
+
+    async def test_field_admin_values_reassignment_and_atomicity(self):
+        _, key = self._field_admin_credentials()
+        async with self._field_admin_client() as client:
+            path = "/custom_fields/90/enumerations"
+            data = {"revision": await self._group_revision(client, key, path), "custom_field_enumeration[name]": "South"}
+            self.assertEqual(302, (await client.post(path, headers=key, data=data)).status_code)
+            data = {"revision": await self._group_revision(client, key, path), "custom_field_enumerations[1][name]": "Changed",
+                    "custom_field_enumerations[2][name]": "", "custom_field_enumerations[3][active]": "0"}
+            self.assertEqual(422, (await client.put(path, headers=key, data=data)).status_code)
+            self.assertEqual(("East",), self.db.execute("SELECT name FROM custom_field_enumerations WHERE id=1").fetchone())
+            data["custom_field_enumerations[2][name]"] = "West"
+            self.assertEqual(302, (await client.put(path, headers=key, data=data)).status_code)
+            data = {"revision": await self._group_revision(client, key, path), "confirm": "1", "_method": "delete"}
+            for target, status in (("", 422), ("1", 400), ("40", 400), ("2", 302)):
+                data["reassign_to_id"] = target
+                self.assertEqual(status, (await client.post(path + "/1", headers=key, data=data)).status_code)
+            self.assertEqual(("2",), self.db.execute("SELECT value FROM custom_values WHERE id=88").fetchone())
+            url = "/custom_fields/new?type=GroupCustomField&copy=90"
+            data = {"revision": await self._group_revision(client, key, url), "type": "GroupCustomField",
+                    "copy": "90", "custom_field[name]": "Copy"}
+            self.assertEqual(302, (await client.post("/custom_fields", headers=key, data=data)).status_code)
+            self.assertEqual([("West", 1), ("South", 0)], self.db.execute(
+                "SELECT name,active FROM custom_field_enumerations WHERE custom_field_id<>90 ORDER BY position").fetchall())
+
+    async def test_field_admin_shared_priorities_and_activities(self):
+        _, key = self._field_admin_credentials()
+        async with self._field_admin_client() as client:
+            base = "/enumerations"
+            data = {"revision": await self._group_revision(client, key, base + "/new?type=IssuePriority"),
+                    "enumeration[type]": "IssuePriority", "enumeration[name]": "Urgent", "enumeration[is_default]": "1"}
+            self.assertEqual(302, (await client.post(base, headers=key, data=data)).status_code)
+            self.assertEqual([("Normal", 0, "lowest"), ("Urgent", 1, "default")], self.db.execute(
+                "SELECT name,is_default,position_name FROM enumerations WHERE type='IssuePriority' ORDER BY position").fetchall())
+            data = {"revision": await self._group_revision(client, key, base + "/8/edit"), "confirm": "1", "_method": "delete"}
+            for target, status in (("", 422), ("1", 400), ("9", 302)):
+                data["reassign_to_id"] = target
+                self.assertEqual(status, (await client.post(base + "/8", headers=key, data=data)).status_code)
+            self.assertEqual([(9, 1)], self.db.execute("SELECT DISTINCT priority_id,lock_version FROM issues").fetchall())
+            data = {"revision": await self._group_revision(client, key, base + "/1/edit"), "enumeration[name]": "Build",
+                    "enumeration[custom_field_values][10]": "0"}
+            self.assertEqual(302, (await client.patch(base + "/1", headers=key, data=data)).status_code)
+            self.assertEqual(("0",), self.db.execute("SELECT value FROM custom_values WHERE id=1").fetchone())
+
+    async def test_field_admin_multiselect_clear_and_stale_override_removal(self):
+        _, key = self._field_admin_credentials()
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,position,type,name,visible,multiple,field_format,possible_values)
+                VALUES(92,4,'TimeEntryActivityCustomField','Locations',1,1,'list','---\n- West\n- East\n');
+            INSERT INTO custom_values VALUES(111,'Enumeration',1,92,'West'),(112,'Enumeration',1,92,'East');
+            UPDATE time_entries SET activity_id=2 WHERE project_id=2;
+        """)
+        async with self._field_admin_client() as client:
+            url = "/enumerations/1"
+            html = (await client.get(url + "/edit", headers=key)).text
+            self.assertIn('type="hidden" name="enumeration[custom_field_values][92][]" value=""', html)
+            data = {"revision": await self._group_revision(client, key, url + "/edit"),
+                    "enumeration[custom_field_values][92][]": ""}
+            self.assertEqual(302, (await client.patch(url, headers=key, data=data)).status_code)
+            self.assertFalse(self.db.execute("SELECT value FROM custom_values WHERE custom_field_id=92 AND value<>''").fetchall())
+            data = {"revision": await self._group_revision(client, key, url + "/edit"), "confirm": "1",
+                    "reassign_to_id": "3", "_method": "delete"}
+            self.db.executescript("UPDATE roles SET default_time_entry_activity_id=1 WHERE id=8")
+            self.assertEqual(409, (await client.post(url, headers=key, data=data)).status_code)
+            data["revision"] = await self._group_revision(client, key, url + "/edit")
+            self.assertEqual(302, (await client.post(url, headers=key, data=data)).status_code)
+            self.assertEqual([(3,)], self.db.execute("SELECT DISTINCT activity_id FROM time_entries").fetchall())
+            self.assertEqual((3,), self.db.execute("SELECT default_time_entry_activity_id FROM roles WHERE id=8").fetchone())
+            self.assertFalse(self.db.execute("SELECT id FROM enumerations WHERE id IN (1,2)").fetchall())
+
+    async def test_field_admin_project_activities_permissions_reset_and_isolation(self):
+        oauth, key = self._field_admin_credentials()
+        path = "/projects/cookbook/settings/activities"
+        url = "/projects/cookbook/enumerations"
+        async with self._field_admin_client() as client:
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            self.db.executescript("""
+                UPDATE roles SET permissions=permissions || '- :manage_project_activities\n' WHERE id=9;
+                UPDATE oauth_access_tokens SET scopes='manage_project_activities';
+            """)
+            html = await client.get("/projects/1/settings?tab=activities", headers=oauth)
+            self.assertEqual(200, html.status_code)
+            self.assertNotIn("Hidden value", html.text)
+            self.assertNotIn("[custom_field_values][11]", html.text)
+            self.assertIn("Hidden value", (await client.get(path, headers=key)).text)
+            data = {"revision": await self._group_revision(client, oauth, path), "enumerations[1][parent_id]": "1",
+                    "enumerations[1][active]": "0", "enumerations[1][custom_field_values][10]": "0"}
+            self.assertEqual(409, (await client.put(url, headers=key, data=data)).status_code)
+            invalid = data | {"enumerations[1][custom_field_values][11]": "Changed"}
+            self.assertEqual(403, (await client.put(url, headers=oauth, data=invalid)).status_code)
+            self.assertEqual(400, (await client.put(url, headers=oauth, data=data | {"enumerations[2][active]": "1"})).status_code)
+            self.assertEqual(302, (await client.put(url, headers=oauth, data=data)).status_code)
+            self.assertEqual(("Hidden value",), self.db.execute(
+                "SELECT value FROM custom_values WHERE customized_type='Enumeration' AND customized_id=9 AND custom_field_id=11"
+            ).fetchone())
+            self.assertEqual([(1, 9), (2, 1)], self.db.execute(
+                "SELECT project_id,activity_id FROM time_entries WHERE id IN (1,2) ORDER BY id").fetchall())
+            data = {"revision": await self._group_revision(client, oauth, path), "confirm": "1", "_method": "delete"}
+            self.assertEqual(302, (await client.post(url, headers=oauth, data=data)).status_code)
+            self.assertEqual([(1,)], self.db.execute("SELECT DISTINCT activity_id FROM time_entries").fetchall())
+            self.assertEqual([(2,)], self.db.execute("SELECT id FROM enumerations WHERE parent_id=1").fetchall())
+
     def _workflow_admin_credentials(self):
         credentials = self._role_admin_credentials()
         self.db.executescript("""
