@@ -789,6 +789,10 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "issues", "lock_version"),
         (sqlite3.SQLITE_UPDATE, "issues", "updated_on"),
     } | _ISSUE_UPDATES | _WEBHOOK)
+    CLOSE_VERSIONS = frozenset(_WEBHOOK | {
+        (sqlite3.SQLITE_UPDATE, "versions", "status"),
+        (sqlite3.SQLITE_UPDATE, "versions", "updated_on"),
+    })
     DELETE_VERSION = frozenset(_REMOVE_FILES | _WEBHOOK | {
         (sqlite3.SQLITE_UPDATE, "projects", "default_version_id"),
         (sqlite3.SQLITE_DELETE, "versions", None),

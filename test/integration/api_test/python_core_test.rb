@@ -1762,6 +1762,48 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native roadmap matches Rails version and category forms and project modules' do
+    log_user('admin', 'admin')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    project = '/projects/1'
+    sql = [
+      'SELECT project_id,name,status,sharing,effective_date FROM versions ORDER BY id',
+      'SELECT project_id,name,assigned_to_id FROM issue_categories ORDER BY id',
+      'SELECT id,category_id,lock_version FROM issues ORDER BY id',
+      'SELECT project_id,name FROM enabled_modules ORDER BY 1,2'
+    ]
+    steps = [
+      ["#{project}/versions/new", 'POST', "#{project}/versions",
+       {'version[name]' => 'Target', 'version[effective_date]' => '2000-01-01', 'version[status]' => 'locked'}],
+      ['/versions/2/edit', 'PATCH', '/versions/2', {'version[name]' => 'Revision'}],
+      ["#{project}/settings/versions", 'PUT', "#{project}/versions/close_completed", {'confirm' => '1'}],
+      ["#{project}/issue_categories/new", 'POST', "#{project}/issue_categories", {'issue_category[name]' => 'Operations'}],
+      ['/issue_categories/2/edit', 'PATCH', '/issue_categories/2', {'issue_category[name]' => 'Kitchen'}],
+      ['/issue_categories/1/edit', 'DELETE', '/issue_categories/1', {'todo' => 'reassign', 'reassign_to_id' => '2', 'confirm' => '1'}],
+      ["#{project}/settings/info", 'PATCH', project, {'project[enabled_module_names][]' => %w[issue_tracking wiki time_tracking]}]
+    ]
+    paths = steps.flat_map {|get, _, write, _| [get, write]}
+    writes = steps.flat_map {|_, method, _, params| [['GET', nil], [method, params]]}
+    headers = {'X-Redmine-API-Key' => token.value}
+    results = native_responses(paths, :auth_headers => headers, :writes => writes, :stored_state => sql)
+    assert_equal [200, 302] * steps.size, results.pluck('status')
+    Version.transaction do
+      paths.zip(writes, results).each do |path, (method, params), result|
+        process method.downcase.to_sym, path, :params => params && Rack::Utils.parse_nested_query(URI.encode_www_form(params))
+        assert_equal response.status, result['status'], path
+        next unless params
+
+        sql.zip(result['stored_state']).each do |statement, actual|
+          assert_equal Version.connection.select_rows(statement), actual, "#{path} #{statement}"
+        end
+      end
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native field admin matches Rails field copies choices priorities and project activities' do
     log_user('admin', 'admin')
     token = Token.create!(:user => User.find(1), :action => 'api')
@@ -7586,6 +7628,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            time_entry_mode=mode, time_entry_write_mode=mode, query_mode=mode, query_write_mode=mode,
                            membership_mode=mode,
                            membership_write_mode=mode, role_mode=mode, role_write_mode=mode,
+                           roadmap_mode=mode, roadmap_write_mode=mode,
                            field_admin_mode=mode, field_admin_write_mode=mode,
                            workflow_mode=mode, workflow_write_mode=mode, group_mode=mode, group_write_mode=mode,
                            user_write_mode=mode, user_delete_mode=mode, user_bulk_mode=mode,
@@ -7630,7 +7673,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           body = urlencode(dict(params, revision=revision, next="1")).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
-                      elif (path.startswith(("/roles", "/workflows", "/trackers", "/issue_statuses", "/custom_fields", "/enumerations")) or path.startswith("/projects/") and (path.count("/") == 2 or path.endswith("/enumerations"))) and not path.endswith((".json", ".xml")):
+                      elif (path.startswith(("/roles", "/workflows", "/trackers", "/issue_statuses", "/custom_fields", "/enumerations", "/versions/", "/issue_categories/")) or path.startswith("/projects/") and (path.count("/") == 2 or path.endswith(("/enumerations", "/versions", "/versions/close_completed", "/issue_categories")))) and not path.endswith((".json", ".xml")):
                           body = urlencode(dict(params, revision=output[-1]["settings_revision"]), doseq=True).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
@@ -7675,7 +7718,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
               if path == "/roles/permissions.csv":
                   result["role_csv"] = base64.b64encode(response).decode()
-              elif (path.startswith(("/roles", "/workflows", "/trackers", "/issue_statuses", "/custom_fields", "/enumerations")) or path.startswith("/projects/") and "/settings/" in path) and b'name="revision" value="' in response:
+              elif (path.startswith(("/roles", "/workflows", "/trackers", "/issue_statuses", "/custom_fields", "/enumerations", "/versions/", "/issue_categories/")) or path.startswith("/projects/") and ("/settings/" in path or path.endswith(("/versions/new", "/issue_categories/new")))) and b'name="revision" value="' in response:
                   result["settings_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
               if path.startswith("/groups") and not path.endswith((".json", ".xml")) and result["status"] == 200:
                   result["group_html"] = response.decode()

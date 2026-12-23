@@ -5396,6 +5396,174 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                                "membership_mode", "membership_write_mode"), "oauth+api-key")
         return self._account_client(**(modes | options))
 
+    def _roadmap_credentials(self):
+        credentials = self._field_admin_credentials()
+        self.db.executescript("""
+            ALTER TABLE time_entries ADD COLUMN user_id INTEGER DEFAULT 21;
+            UPDATE issues SET author_id=23,subject='Hidden issue' WHERE id=2;
+            UPDATE issues SET subject='External issue' WHERE id=3;
+            UPDATE issues SET subject='Child issue' WHERE id=4;
+            UPDATE issues SET subject='First <issue>',done_ratio=40 WHERE id=1;
+            UPDATE roles SET permissions=permissions || '- :view_issues\n' WHERE id=10;
+            INSERT INTO enabled_modules(project_id,name) VALUES(6,'issue_tracking');
+        """)
+        return credentials
+
+    def _roadmap_client(self, **options):
+        modes = dict.fromkeys(("roadmap_mode", "roadmap_write_mode", "category_mode", "version_mode"), "oauth+api-key")
+        return self._field_admin_client(**(modes | options))
+
+    async def test_roadmap_gates_visibility_export_and_filters(self):
+        oauth, key = self._roadmap_credentials()
+        base = "/projects/cookbook"
+        async with self._account_client() as client:
+            self.assertEqual(404, (await client.get(base + "/roadmap", headers=key)).status_code)
+        async with self._roadmap_client(roadmap_write_mode="off") as client:
+            self.assertEqual(401, (await client.get("/versions/9")).status_code)
+            self.assertEqual(403, (await client.get("/versions/9/edit", headers=key)).status_code)
+            self.assertEqual(403, (await client.post(base + "/versions", headers=key, data={"x": "1"})).status_code)
+            self.assertEqual(403, (await client.get(base + "/settings/categories", headers=oauth)).status_code)
+            self.assertEqual(200, (await client.get("/versions/10", headers=oauth)).status_code)
+            self.db.executescript("DELETE FROM member_roles WHERE member_id=5;")
+            self.assertEqual(403, (await client.get("/versions/10", headers=oauth)).status_code)
+            self.assertEqual(404, (await client.get("/versions/999", headers=key)).status_code)
+            for url in (base + "/roadmap", base + "/versions", "/versions/9", "/versions/9.txt"):
+                response = await client.get(url, headers=oauth)
+                self.assertEqual(200, response.status_code, url)
+                self.assertNotIn("Hidden issue", response.text)
+                self.assertNotIn("External issue", response.text)
+                self.assertIn("Child issue", response.text)
+                self.assertIn("First <issue>" if url.endswith(".txt") else "First &lt;issue&gt;", response.text)
+                self.assertNotIn("Edit version", response.text)
+                self.assertEqual(b"", (await client.head(url, headers=oauth)).content)
+            self.assertIn("Next.txt", response.headers["content-disposition"])
+            for suffix in ("?tracker_ids=1&with_subprojects=0", "?tracker_ids%5B%5D=&tracker_ids%5B%5D=1&with_subprojects=0"):
+                response = await client.get(base + "/roadmap" + suffix, headers=oauth)
+                self.assertIn("First &lt;issue&gt;", response.text)
+                self.assertNotIn("Child issue", response.text)
+            self.assertEqual(400, (await client.get(base + "/roadmap?tracker_ids=999", headers=key)).status_code)
+            for group in ("author", "assigned_to", "category", "tracker", "priority", "status"):
+                result = await client.post("/versions/9/status_by", headers=oauth, data={"status_by": group})
+                self.assertEqual(200, result.status_code, group)
+                self.assertNotIn("Hidden issue", result.text)
+            self.assertEqual(400, (await client.get("/versions/9?status_by=project", headers=key)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_members';")
+            self.assertEqual(403, (await client.get(base + "/roadmap", headers=oauth)).status_code)
+
+    async def test_roadmap_progress_uses_visible_subtasks_and_status_ratios(self):
+        oauth, key = self._roadmap_credentials()
+        self.db.executescript("""
+            DELETE FROM member_roles WHERE member_id=5;
+            UPDATE issues SET estimated_hours=1,rgt=6 WHERE id=1;
+            UPDATE issues SET root_id=1,lft=2,rgt=3,fixed_version_id=NULL WHERE id=2;
+            UPDATE issues SET estimated_hours=1,status_id=1 WHERE id=4;
+            UPDATE issues SET root_id=1,lft=4,rgt=5,estimated_hours=2 WHERE id=5;
+            UPDATE versions SET effective_date='2000-12-31' WHERE id=9;
+            UPDATE issue_statuses SET default_done_ratio=20 WHERE id=2;
+            INSERT INTO settings(name,value) VALUES('issue_done_ratio','issue_status'),('date_format','%d.%m.%Y');
+        """)
+        async with self._roadmap_client() as client:
+            result = await client.get("/versions/9", headers=oauth)
+            self.assertIn("40% complete", result.text)
+            self.assertIn("31.12.2000", (await client.get("/versions/9.txt", headers=oauth)).text)
+            self.db.executescript("UPDATE versions SET effective_date='0000-invalid' WHERE id=13;")
+            self.assertEqual(503, (await client.get("/projects/nested/settings/versions", headers=key)).status_code)
+
+    async def test_roadmap_version_management_and_stale_closure(self):
+        _, key = self._roadmap_credentials()
+        base = "/projects/cookbook"
+        url = base + "/versions"
+        settings = base + "/settings/versions"
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,type,name,field_format,visible,position,multiple)
+            VALUES(95,'VersionCustomField','Stage','string',1,1,0);
+        """)
+        async with self._roadmap_client() as client:
+            for path in (settings, base + "/settings?tab=versions&version_name=next"):
+                response = await client.get(path, headers=key)
+                self.assertIn("Next", response.text)
+            token = await self._group_revision(client, key, url + "/new")
+            data = {"revision": token, "version[name]": "Next", "version[effective_date]": "2000-01-01",
+                    "version[default_project_version]": "1", "version[custom_field_values][95]": "Beta"}
+            self.assertEqual(422, (await client.post(url, headers=key, data=data)).status_code)
+            data["version[name]"] = "Release"
+            self.assertEqual(403, (await client.post(url, headers=key | {"Origin": "https://invalid.example"}, data=data)).status_code)
+            self.assertEqual(302, (await client.post(url, headers=key, data=data)).status_code)
+            vid = self.db.execute("SELECT default_version_id FROM projects WHERE id=1").fetchone()[0]
+            item = f"/versions/{vid}"
+            self.assertIn("Beta", (await client.get(item, headers=key)).text)
+            edit = {"revision": await self._group_revision(client, key, item + "/edit"), "version[status]": "locked"}
+            self.assertEqual(302, (await client.patch(item, headers=key, data=edit)).status_code)
+            self.assertEqual(409, (await client.patch(item, headers=key, data=edit)).status_code)
+            close = {"revision": await self._group_revision(client, key, settings), "confirm": "1", "_method": "put"}
+            self.db.executescript("UPDATE versions SET effective_date='1999-01-01' WHERE id IN (9,10,13);")
+            self.assertEqual(409, (await client.post(url + "/close_completed", headers=key, data=close)).status_code)
+            close["revision"] = await self._group_revision(client, key, settings)
+            self.assertEqual(302, (await client.post(url + "/close_completed", headers=key, data=close)).status_code)
+            closed = self.db.execute("SELECT id FROM versions WHERE status='closed'").fetchall()
+            self.assertEqual([vid], [r[0] for r in closed])
+            self.assertIn("Release", (await client.get(settings + "?version_status=closed", headers=key)).text)
+            for path, status in (("/versions/9", 422), (item, 302)):
+                data = {"revision": await self._group_revision(client, key, path + "/edit"), "_method": "delete", "confirm": "1"}
+                self.assertEqual(status, (await client.post(path, headers=key, data=data)).status_code)
+            self.assertIsNone(self.db.execute("SELECT default_version_id FROM projects WHERE id=1").fetchone()[0])
+
+    async def test_roadmap_category_reassignment_and_project_tabs(self):
+        oauth, key = self._roadmap_credentials()
+        base = "/projects/cookbook"
+        url = base + "/issue_categories"
+        async with self._roadmap_client() as client:
+            page = (await client.get(base + "/settings/info", headers=key)).text
+            for tab in ("categories", "versions"):
+                self.assertIn(base + "/settings/" + tab, page)
+            self.assertEqual(302, (await client.get(url, headers=key)).status_code)
+            self.assertEqual(403, (await client.get(url + "/new", headers=oauth)).status_code)
+            token = await self._group_revision(client, key, url + "/new")
+            data = {"revision": token, "issue_category[name]": "Planning", "issue_category[assigned_to_id]": "99"}
+            self.assertEqual(403, (await client.post(url, headers=key, data=data)).status_code)
+            data["issue_category[assigned_to_id]"] = "21"
+            self.assertEqual(302, (await client.post(url, headers=key, data=data)).status_code)
+            self.assertIn("Planning", (await client.get(base + "/settings?tab=categories", headers=key)).text)
+            path = "/issue_categories/1"
+            data = {"revision": await self._group_revision(client, key, path + "/edit"), "_method": "delete",
+                    "todo": "reassign", "reassign_to_id": "2", "confirm": "1"}
+            self.assertEqual(422, (await client.post(path, headers=key, data=data)).status_code)
+            data["reassign_to_id"] = "3"
+            self.db.executescript("UPDATE issues SET lock_version=2 WHERE id=5;")
+            self.assertEqual(409, (await client.post(path, headers=key, data=data)).status_code)
+            data["revision"] = await self._group_revision(client, key, path + "/edit")
+            self.assertEqual(302, (await client.post(path, headers=key, data=data)).status_code)
+            self.assertEqual((3, 3), tuple(self.db.execute("SELECT category_id,lock_version FROM issues WHERE id=5").fetchone()))
+
+    async def test_roadmap_module_selection_retains_unlisted_links(self):
+        _, key = self._roadmap_credentials()
+        base = "/projects/cookbook"
+        self.db.executescript("INSERT INTO enabled_modules(project_id,name) VALUES(1,'extension');")
+        async with self._roadmap_client() as client:
+            data = {"revision": await self._group_revision(client, key, base + "/settings/info"),
+                    "project[enabled_module_names][]": ["wiki", "time_tracking"]}
+            self.assertEqual(302, (await client.patch(base, headers=key, data=data)).status_code)
+            self.assertEqual(403, (await client.get(base + "/roadmap", headers=key)).status_code)
+            self.assertEqual(403, (await client.get(base + "/settings/categories", headers=key)).status_code)
+            self.assertNotIn("/settings/versions", (await client.get(base + "/settings/info", headers=key)).text)
+            self.assertTrue(self.db.execute("SELECT 1 FROM enabled_modules WHERE name='extension'").fetchone())
+
+    async def test_roadmap_closure_checks_hidden_issues(self):
+        oauth, _ = self._roadmap_credentials()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :manage_versions\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='view_issues manage_versions';
+            UPDATE versions SET effective_date='2000-01-01' WHERE id=9;
+            UPDATE issues SET status_id=1 WHERE id<>2;
+        """)
+        async with self._roadmap_client() as client:
+            base = "/projects/cookbook"
+            revision = await self._group_revision(client, oauth, base + "/settings/versions")
+            data = {"revision": revision, "confirm": "1"}
+            result = await client.put(base + "/versions/close_completed", headers=oauth, data=data)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("open", self.db.execute("SELECT status FROM versions WHERE id=9").fetchone()[0])
+
     def _field_admin_credentials(self):
         credentials = self._workflow_admin_credentials()
         self.db.executescript("""

@@ -187,36 +187,41 @@ def change_version(path: Path, route: re.Match, method: str, credential: tuple[b
             return WriteResponse(404)
         except ProjectUnavailable:
             return WriteResponse(403)
-        hooks = db.execute("SELECT 1 FROM settings WHERE name='webhooks_enabled' AND value='1'").fetchone()
-        pid = project["id"]
         vid = int(route["version"]) if route["version"] else None
-        now = datetime.now(UTC)
-        if method == "DELETE":
-            return _delete(db, project, vid, storage, hooks, now)
-        stamp = now.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
-        errors = []
-        changes = prepare_fields(db, "Version", pid, vid, attrs, roles, caller.admin, now.date(), errors)
-        current, values = _attributes(db, pid, vid, attrs, caller, errors)
-        if errors:
-            return validation_errors(db, caller.user["id"], language, errors, route["format"])
-        if vid is None:
-            vid = insert_version(db, pid, values, stamp)
-        elif current != values or changes:
-            db.execute("""
-                UPDATE versions SET name=:name,description=:description,status=:status,sharing=:sharing,
-                    wiki_page_title=:wiki_page_title,effective_date=:effective_date,updated_on=:stamp WHERE id=:vid
-            """, dict(values, vid=vid, stamp=stamp))
-        save_fields(db, "Version", vid, changes)
-        if attrs.get("default_project_version") == "1" or attrs.get("default_project_version") is True:
-            db.execute("UPDATE projects SET default_version_id=? WHERE id=?", (vid, pid))
-        if hooks:
-            event = "version.created" if method == "POST" else "version.updated"
-            enqueue_version(db, project, vid, event)
-        if method != "POST":
-            if SHARING.index(current["sharing"]) > SHARING.index(values["sharing"]):
-                check_versions(db, pid, caller, stamp, version_id=vid)
-            return WriteResponse(204)
-        hours = "time_tracking" in modules and (caller.admin or "view_time_entries" in grants)
-        item = read_versions(db, pid, str(vid), caller, roles, hours)[0]
-        location = b"https://" + host + f"/versions/{vid}".encode()
-        return WriteResponse(201, document("version", item, route["format"]), location)
+        return save_version(db, caller, project, roles, modules, grants, vid, attrs, method, storage,
+                            language, route["format"], host)
+
+
+def save_version(db, caller, project, roles, modules, grants, vid, attrs, method, storage, language, format_name, host):
+    hooks = db.execute("SELECT 1 FROM settings WHERE name='webhooks_enabled' AND value='1'").fetchone()
+    pid = project["id"]
+    now = datetime.now(UTC)
+    if method == "DELETE":
+        return _delete(db, project, vid, storage, hooks, now)
+    stamp = now.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
+    errors = []
+    changes = prepare_fields(db, "Version", pid, vid, attrs, roles, caller.admin, now.date(), errors)
+    current, values = _attributes(db, pid, vid, attrs, caller, errors)
+    if errors:
+        return validation_errors(db, caller.user["id"], language, errors, format_name)
+    if vid is None:
+        vid = insert_version(db, pid, values, stamp)
+    elif current != values or changes:
+        db.execute("""
+            UPDATE versions SET name=:name,description=:description,status=:status,sharing=:sharing,
+                wiki_page_title=:wiki_page_title,effective_date=:effective_date,updated_on=:stamp WHERE id=:vid
+        """, dict(values, vid=vid, stamp=stamp))
+    save_fields(db, "Version", vid, changes)
+    if attrs.get("default_project_version") == "1" or attrs.get("default_project_version") is True:
+        db.execute("UPDATE projects SET default_version_id=? WHERE id=?", (vid, pid))
+    if hooks:
+        event = "version.created" if method == "POST" else "version.updated"
+        enqueue_version(db, project, vid, event)
+    if method != "POST":
+        if SHARING.index(current["sharing"]) > SHARING.index(values["sharing"]):
+            check_versions(db, pid, caller, stamp, version_id=vid)
+        return WriteResponse(204)
+    hours = "time_tracking" in modules and (caller.admin or "view_time_entries" in grants)
+    item = read_versions(db, pid, str(vid), caller, roles, hours)[0]
+    location = b"https://" + host + f"/versions/{vid}".encode()
+    return WriteResponse(201, document("version", item, format_name), location)

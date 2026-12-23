@@ -1,0 +1,235 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Project roadmaps and version reports limited to visible issues."""
+
+from collections import defaultdict
+from html import escape
+from urllib.parse import parse_qsl
+
+from python_catalog import MAX_ROWS
+from python_core_group_admin import STYLE
+from python_core_issue_bulk_form import page
+from python_core_issue_list import _select
+from python_core_issues import _marks, descendant_estimates, done_ratio, project_access
+from python_core_locale import anonymous_locale, caller_language, format_date, language_settings
+from python_core_membership_writes import bounded_rows
+from python_core_projects import VERSION_SHARING, InvalidProjectQuery
+from python_core_role_admin import _check
+from python_core_time_html import _hidden
+from python_core_versions import read_versions
+from python_core_wiki_export import WikiDocument
+from python_core_wiki_render import MAX_OUTPUT, _start
+from python_core_writes import unique_fields
+
+GROUPS = {"tracker": "Tracker", "status": "Status", "priority": "Priority",
+          "author": "Author", "assigned_to": "Assignee", "category": "Category"}
+CSS = STYLE + """
+.release{border:1px solid #d6e2ed;border-radius:.8rem;padding:1.1rem;margin:1rem 0;overflow-wrap:anywhere}
+.release h2,.release p{margin:.35rem 0}.release progress{width:100%;height:.9rem;accent-color:#126b61}
+.release li{padding:.45rem 0}.release ul{padding-left:1.3rem}.release del{color:#52647a}
+.release small{font-variant-numeric:tabular-nums}.late{color:#97291f;font-weight:bold}
+.options label.check{display:flex;flex-flow:row;align-items:center;gap:.55rem}.options{display:flex;gap:.6rem 1rem;align-items:center;flex-wrap:wrap}.release .entry div{min-width:0}
+.release .entry span{font-size:.9rem}.release dt{font-weight:bold}.release dd{margin:0 0 .6rem}
+"""
+
+
+def versions(db, pid, owners, descendants=False):
+    # The sharing rule is also used by the API. Do not expose a hidden owning project here.
+    scope = VERSION_SHARING
+    if descendants:
+        scope = " AND ((owner.lft > target.lft AND owner.rgt < target.rgt) OR (1 " + scope + "))"
+    return bounded_rows(db, f"""
+        SELECT v.*,owner.name AS owner_name FROM versions v JOIN projects owner ON owner.id=v.project_id
+        JOIN projects target ON target.id=? WHERE owner.id IN ({_marks(owners)})
+    """ + scope + " ORDER BY v.effective_date IS NULL,v.effective_date,v.name,v.id", (pid, *owners), MAX_ROWS)
+
+
+def _issues(db, access, ids, *, detail=False):
+    condition, args = access.visible()
+    order = "" if detail else "p.lft,"
+    rows = bounded_rows(db, f"""
+        SELECT i.id,i.fixed_version_id,i.project_id,i.tracker_id,i.subject,i.estimated_hours,i.done_ratio,
+               i.lft,i.rgt,s.default_done_ratio,i.author_id,i.assigned_to_id,s.is_closed,s.name AS status,k.name AS tracker,
+               e.name AS priority,c.name AS category,i.status_id,i.priority_id,i.category_id
+        FROM issues i JOIN projects p ON p.id=i.project_id JOIN trackers k ON k.id=i.tracker_id
+        JOIN issue_statuses s ON s.id=i.status_id LEFT JOIN enumerations e ON e.id=i.priority_id
+        LEFT JOIN issue_categories c ON c.id=i.category_id AND c.project_id=i.project_id
+        WHERE i.fixed_version_id IN ({_marks(ids)}) AND {condition}
+        ORDER BY {order}k.position,i.id
+    """, (*ids, *args))
+    settings = dict(db.execute("SELECT name,value FROM settings WHERE name='issue_done_ratio'"))
+    estimates = descendant_estimates(db, rows, access)
+    grouped = defaultdict(list)
+    for row in rows:
+        issue = dict(row, weight=estimates.get(row["id"], row["estimated_hours"]), done_ratio=done_ratio(row, settings))
+        grouped[row["fixed_version_id"]].append(issue)
+    return grouped
+
+
+def _progress(rows):
+    estimates = [r["weight"] for r in rows if (r["weight"] or 0) > 0]
+    average = sum(estimates) / len(estimates) if estimates else 1
+    total = 0
+    for row in rows:
+        hours = row["weight"] or 0
+        ratio = 100 if row["is_closed"] else row["done_ratio"] or 0
+        total += (hours if hours > 0 else average) * ratio
+    return int(total / (average * len(rows)) + .5) if rows else 0
+
+
+def _summary(version, rows, today):
+    percent = _progress(rows)
+    count = sum(not r["is_closed"] for r in rows)
+    due = version["effective_date"]
+    date = f'Due {escape(due[:10])}' if due else "No due date"
+    if due and due[:10] < today and count:
+        date = f'<span class="late">Overdue · {escape(due[:10])}</span>'
+    return (f'<small>{escape(version["status"].capitalize())} · {date}</small>'
+            f'<p>{escape(version["description"] or "")}</p>'
+            f'<progress max="100" value="{percent}" aria-label="Progress"></progress>'
+            f'<small>{percent}% complete · {count} open · {len(rows) - count} closed</small>')
+
+
+def _links(rows):
+    items = []
+    for row in rows:
+        name = f'{escape(row["tracker"])} #{row["id"]}'
+        link = f'<a href="/issues/{row["id"]}">{name}</a> {escape(row["subject"])}'
+        if row["is_closed"]:
+            link = f"<del>{link}</del>"
+        items.append(f'<li>{link} <small>{escape(row["status"])}</small></li>')
+    return "<ul>" + "".join(items) + "</ul>" if items else ""
+
+
+def _filters(db, pid, query):
+    if len(query) > 8192:
+        raise InvalidProjectQuery
+    try:
+        pairs = parse_qsl(query.decode("ascii"), keep_blank_values=True, strict_parsing=True,
+                          errors="strict", max_num_fields=MAX_ROWS + 4)
+    except ValueError as exc:
+        raise InvalidProjectQuery from exc
+    params = unique_fields([(k, v) for k, v in pairs if k != "tracker_ids[]"])
+    ids = [v for k, v in pairs if k == "tracker_ids[]"]
+    if params.keys() - {"tracker_ids", "completed", "with_subprojects"} or (ids and "tracker_ids" in params):
+        raise InvalidProjectQuery
+    trackers = bounded_rows(db, """
+        SELECT t.id,t.name,t.is_in_roadmap FROM trackers t JOIN projects_trackers pt ON pt.tracker_id=t.id
+        WHERE pt.project_id=? ORDER BY t.position,t.id
+    """, (pid,), MAX_ROWS)
+    if "tracker_ids" in params:
+        ids = params["tracker_ids"].split("/")
+    selected = set(ids) if ids else {str(tid) for tid, _, default in trackers if default}
+    if selected - {str(tid) for tid, _, _ in trackers} - {""}:
+        raise InvalidProjectQuery
+    default = db.execute("SELECT value FROM settings WHERE name='display_subprojects_issues'").fetchone()
+    subs = params.get("with_subprojects", default[0] if default else "1")
+    if subs not in ("0", "1"):
+        raise InvalidProjectQuery
+    return trackers, selected, subs, "completed" in params
+
+
+def roadmap(db, caller, project, query, today, manage):
+    pid = project["id"]
+    trackers, selected, subs, completed = _filters(db, pid, query)
+    access = project_access(db, caller=caller)
+    projects = {pid}
+    if subs == "1":
+        projects.update(row[0] for row in bounded_rows(db, f"""
+            SELECT p.id FROM projects p JOIN projects parent ON parent.id=?
+            WHERE p.lft>parent.lft AND p.rgt<parent.rgt AND p.id IN ({_marks(access.trackers)})
+        """, (pid, *access.trackers), MAX_ROWS))
+    entries = versions(db, pid, access.trackers, subs == "1")
+    grouped = _issues(db, access, [v["id"] for v in entries])
+    base = f'/projects/{project["identifier"]}'
+    parts = [_start("Roadmap", CSS), f'<small>{escape(project["name"])}</small><header><h1>Roadmap</h1>']
+    if manage:
+        parts.append(f'<a href="{base}/settings/versions">Manage versions</a>')
+    parts.extend(['</header><form class="filters" method="get"><div class="options">', _hidden("tracker_ids[]", "")])
+    for tid, label, _ in trackers:
+        parts.append(_check("tracker_ids[]", str(tid), label, str(tid) in selected))
+    parts.extend(['</div><div class="options">', _select("with_subprojects", "Projects",
+                  {"0": "This project", "1": "Include subprojects"}, subs),
+                  _check("completed", "1", "Show completed", completed), '<button>Apply</button></div></form>'])
+    past = []
+    shown = 0
+    for version in entries:
+        vid = version["id"]
+        rows = grouped[vid]
+        links = [r for r in rows if r["project_id"] in projects and str(r["tracker_id"]) in selected]
+        if version["project_id"] not in projects and not links:
+            continue
+        prefix = version["owner_name"] + " / " if version["project_id"] != pid else ""
+        title = f'<a href="/versions/{vid}">{escape(prefix + version["name"])}</a>'
+        due = version["effective_date"]
+        if not completed and (version["status"] == "closed" or
+                              (due and due[:10] < today and all(r["is_closed"] for r in rows))):
+            past.append(f'<li>{title}</li>')
+            continue
+        shown += 1
+        parts.extend([f'<section class="release"><h2>{title}</h2>', _summary(version, rows, today),
+                      _links(links), "</section>"])
+    if past:
+        parts.extend(["<details><summary>Completed versions</summary><ul>", *reversed(past), "</ul></details>"])
+    if not shown and not past:
+        parts.append("<p>No versions match these filters.</p>")
+    return page(parts)
+
+
+def _groups(db, rows, access, group, language):
+    counts = defaultdict(list)
+    for row in rows:
+        counts[row[group + "_id"]].append(row)
+    people = group in ("author", "assigned_to")
+    names = access.resolve_names(db, {}, language)({k for k in counts if k}) if people else {}
+    result = []
+    for key, items in counts.items():
+        name = names.get(key, {}).get("name") if people else items[0][group]
+        count = sum(not r["is_closed"] for r in items)
+        result.append(f'<div class="entry"><div>{escape(name or "None")}</div>'
+                      f'<span>{count} open · {len(items)-count} closed · {len(items)} total</span></div>')
+    return "".join(result)
+
+
+def detail(db, caller, project, roles, vid, group, today, language, *, text, manage):
+    if group not in GROUPS:
+        raise InvalidProjectQuery
+    pid = project["id"]
+    access = project_access(db, caller=caller)
+    rows = _issues(db, access, [vid], detail=True)[vid]
+    version = db.execute("SELECT * FROM versions WHERE id=?", (vid,)).fetchone()
+    if text:
+        due = version["effective_date"]
+        if due:
+            locale = anonymous_locale(caller_language(db, caller.uid, language_settings(db)), language)
+            due = format_date(db, locale, due)
+        lines = [f'# {version["name"]}', due, version["description"],
+                 "".join(f'* {r["tracker"]} #{r["id"]}: {r["subject"]}\n' for r in rows)]
+        data = "\n\n".join(s for s in lines if s is not None).encode()
+        if len(data) > MAX_OUTPUT:
+            raise ValueError("Excessive version export")
+        filename = version["name"].replace("/", "_").replace("\\", "_") + ".txt"
+        return WikiDocument(data, "txt", filename)
+    item = read_versions(db, pid, str(vid), caller, roles, False)[0]
+    parts = [_start(item["name"], CSS), f'<nav><a href="/projects/{project["identifier"]}/roadmap">Roadmap</a>',
+             f'<a href="/versions/{vid}.txt">Export text</a>']
+    if manage:
+        parts.append(f'<a href="/versions/{vid}/edit">Edit version</a>')
+    parts.extend([f'</nav><section class="release"><h1>{escape(item["name"])}</h1>',
+                  _summary(version, rows, today), "<dl>"])
+    for field in item.get("custom_fields", []):
+        value = field.get("value")
+        label = ", ".join(map(str, value)) if isinstance(value, list) else str(value or "")
+        parts.append(f'<dt>{escape(field["name"])}</dt><dd>{escape(label)}</dd>')
+    parts.append("</dl>")
+    if pid in access.show_hours:
+        condition, args = access.time_scope()
+        ids = [row["id"] for row in rows]
+        spent = db.execute(f"""
+            SELECT total(t.hours) FROM time_entries t WHERE t.issue_id IN ({_marks(ids)}) AND {condition}
+        """, (*ids, *args)).fetchone()[0]
+        estimate = sum(row["estimated_hours"] or 0 for row in rows)
+        parts.append(f'<p>{estimate:g} h estimated · {spent:g} h spent</p>')
+    parts.extend([f'<form class="options" action="/versions/{vid}" method="get">',
+                  _select("status_by", "Group by", GROUPS, group), '<button>Group</button></form>',
+                  _groups(db, rows, access, group, language), "<h2>Related issues</h2>", _links(rows), "</section>"])
+    return page(parts)
