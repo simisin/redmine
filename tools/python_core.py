@@ -32,6 +32,7 @@ from python_core_group_admin import GROUP_ADMIN, group_admin, group_methods, pro
 from python_core_groups import GROUP_PATH, read_groups
 from python_core_group_writes import GROUP_USERS_PATH, change_group
 from python_core_project_settings import PROJECT_SETTINGS, project_settings
+from python_core_workflow_admin import WORKFLOW_ADMIN, WORKFLOW_LIMIT, workflow_admin, workflow_methods
 from python_core_role_admin import ROLE_ADMIN, role_admin, role_methods
 from python_core_project_writes import PROJECT_ACTION_PATH, change_project
 from python_core_projects import (
@@ -106,7 +107,8 @@ class PythonCore:
                  project_mode: str = "off", issue_mode: str = "off",
                  issue_write_mode: str = "off", issue_update_mode: str = "off", issue_delete_mode: str = "off",
                  time_entry_mode: str = "off", query_mode: str = "off", query_write_mode: str = "off",
-                 membership_mode: str = "off", role_mode: str = "off", role_write_mode: str = "off", group_mode: str = "off",
+                 membership_mode: str = "off", role_mode: str = "off", role_write_mode: str = "off",
+                 workflow_mode: str = "off", workflow_write_mode: str = "off", group_mode: str = "off",
                  relation_mode: str = "off", category_mode: str = "off", version_mode: str = "off",
                  wiki_mode: str = "off", wiki_write_mode: str = "off", wiki_action_mode: str = "off",
                  news_mode: str = "off", document_mode: str = "off",
@@ -133,7 +135,8 @@ class PythonCore:
         self.public_scheme = public_scheme
         modes = (account_mode, project_mode, issue_mode, issue_write_mode, issue_update_mode, issue_delete_mode,
                  time_entry_mode, query_mode, query_write_mode,
-                 membership_mode, role_mode, role_write_mode, group_mode, relation_mode, category_mode, version_mode,
+                 membership_mode, role_mode, role_write_mode, workflow_mode, workflow_write_mode,
+                 group_mode, relation_mode, category_mode, version_mode,
                  wiki_mode, wiki_write_mode, wiki_action_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
                  catalog_mode, user_index_mode, user_write_mode, user_delete_mode, user_bulk_mode, user_import_mode,
                  custom_field_mode, profile_mode, watcher_mode,
@@ -161,6 +164,8 @@ class PythonCore:
         self.membership_write_mode = membership_write_mode
         self.role_mode = role_mode
         self.role_write_mode = role_write_mode
+        self.workflow_mode = workflow_mode
+        self.workflow_write_mode = workflow_write_mode
         self.group_mode = group_mode
         self.group_write_mode = group_write_mode
         self.project_write_mode = project_write_mode
@@ -264,6 +269,7 @@ class PythonCore:
         user = USER_PATH.fullmatch(path)
         group_page = GROUP_ADMIN.fullmatch(path) if self.group_mode != "off" else None
         member_page = MEMBER_ADMIN.fullmatch(path) if self.membership_mode != "off" else None
+        workflow_page = WORKFLOW_ADMIN.fullmatch(path) if self.workflow_mode != "off" else None
         role_page = ROLE_ADMIN.fullmatch(path) if self.role_mode != "off" else None
         settings = PROJECT_SETTINGS.fullmatch(path) if self.project_mode != "off" else None
         if settings and member_page:
@@ -272,7 +278,7 @@ class PythonCore:
                 settings = None
         if settings and not settings["view"] and method in ("GET", "HEAD"):
             settings = None
-        admin_page = (settings or role_page or member_page or group_page
+        admin_page = (settings or workflow_page or role_page or member_page or group_page
                       or (USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None))
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
@@ -385,6 +391,8 @@ class PythonCore:
         allowed = ("GET", "HEAD")
         if settings:
             allowed = ("GET", "HEAD") if settings["view"] else ("POST", "PATCH", "PUT")
+        elif workflow_page:
+            allowed = workflow_methods(workflow_page)
         elif role_page:
             allowed = role_methods(role_page)
         elif member_page:
@@ -463,7 +471,8 @@ class PythonCore:
             if len(lengths) != 1 or not 1 <= len(lengths[0]) <= digits or not lengths[0].isdigit():
                 return await respond(400)
             length = int(lengths[0])
-            if not binary and (length > (EDIT_LIMIT if editing else WRITE_LIMIT)
+            limit = WORKFLOW_LIMIT if workflow_page else EDIT_LIMIT if editing else WRITE_LIMIT
+            if not binary and (length > limit
                                or not length and not (optional_body or admin_page)):
                 return await respond(400)
         if (scope.get("query_string") and (not dynamic or fields or watcher or download)) or any(
@@ -516,6 +525,8 @@ class PythonCore:
                 mode = "off"
                 if settings:
                     mode = self.project_mode
+                elif workflow_page:
+                    mode = self.workflow_mode
                 elif role_page:
                     mode = self.role_mode
                 elif member_page:
@@ -621,9 +632,13 @@ class PythonCore:
                             handler = partial(project_settings, self.database, settings, language=language,
                                               writable=_accepts(self.project_write_mode, header),
                                               members=_accepts(self.membership_mode, header))
+                        elif workflow_page:
+                            handler = partial(workflow_admin, self.database, workflow_page, language=language,
+                                              writable=_accepts(self.workflow_write_mode, header))
                         elif role_page:
                             handler = partial(role_admin, self.database, role_page, language=language,
                                               writable=_accepts(self.role_write_mode, header),
+                                              workflows=_accepts(self.workflow_mode, header),
                                               members=_accepts(self.membership_mode, header))
                         elif member_page:
                             handler = partial(member_admin, self.database, member_page, language=language,
@@ -932,6 +947,8 @@ def create_app() -> PythonCore:
         query_write_mode=os.environ.get("REDMINE_PYTHON_CORE_QUERY_WRITE_MODE", "off"),
         membership_mode=os.environ.get("REDMINE_PYTHON_CORE_MEMBERSHIP_MODE", "off"),
         role_mode=os.environ.get("REDMINE_PYTHON_CORE_ROLE_MODE", "off"),
+        workflow_mode=os.environ.get("REDMINE_PYTHON_CORE_WORKFLOW_MODE", "off"),
+        workflow_write_mode=os.environ.get("REDMINE_PYTHON_CORE_WORKFLOW_WRITE_MODE", "off"),
         role_write_mode=os.environ.get("REDMINE_PYTHON_CORE_ROLE_WRITE_MODE", "off"),
         group_mode=os.environ.get("REDMINE_PYTHON_CORE_GROUP_MODE", "off"),
         relation_mode=os.environ.get("REDMINE_PYTHON_CORE_RELATION_MODE", "off"),

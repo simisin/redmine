@@ -555,6 +555,42 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "python_project_notifications", "state"),
         (sqlite3.SQLITE_UPDATE, "python_project_notifications", "sent_on"),
     })
+    EDIT_WORKFLOWS = frozenset({
+        (sqlite3.SQLITE_INSERT, "workflows", None), (sqlite3.SQLITE_DELETE, "workflows", None),
+    })
+    CREATE_TRACKER = frozenset({
+        (sqlite3.SQLITE_INSERT, table, None) for table in (
+            "trackers", "workflows", "projects_trackers", "custom_fields_trackers")
+    } | {(sqlite3.SQLITE_UPDATE, "trackers", "position")})
+    EDIT_TRACKER_FIELDS = frozenset({
+        (sqlite3.SQLITE_UPDATE, "trackers", "fields_bits"),
+        (sqlite3.SQLITE_INSERT, "custom_fields_trackers", None),
+        (sqlite3.SQLITE_DELETE, "custom_fields_trackers", None),
+    })
+    UPDATE_TRACKER = EDIT_TRACKER_FIELDS | {
+        (sqlite3.SQLITE_UPDATE, "trackers", column) for column in (
+            "position", "name", "description", "default_status_id", "is_in_roadmap", "private_by_default")
+    } | {
+        (sqlite3.SQLITE_INSERT, "projects_trackers", None), (sqlite3.SQLITE_DELETE, "projects_trackers", None),
+    }
+    DELETE_TRACKER = frozenset({
+        (sqlite3.SQLITE_DELETE, table, None) for table in (
+            "trackers", "workflows", "projects_trackers", "custom_fields_trackers")
+    } | {(sqlite3.SQLITE_UPDATE, "trackers", "position")})
+    CREATE_ISSUE_STATUS = frozenset({
+        (sqlite3.SQLITE_INSERT, "issue_statuses", None), (sqlite3.SQLITE_UPDATE, "issue_statuses", "position"),
+    })
+    UPDATE_ISSUE_STATUS = frozenset({
+        (sqlite3.SQLITE_UPDATE, "issue_statuses", column)
+        for column in ("position", "name", "description", "is_closed", "default_done_ratio")
+    } | {(sqlite3.SQLITE_UPDATE, "issues", "closed_on")})
+    DELETE_ISSUE_STATUS = frozenset({
+        (sqlite3.SQLITE_DELETE, "issue_statuses", None), (sqlite3.SQLITE_UPDATE, "issue_statuses", "position"),
+        (sqlite3.SQLITE_DELETE, "workflows", None),
+    })
+    APPLY_DONE_RATIOS = frozenset({
+        (sqlite3.SQLITE_UPDATE, "issues", "done_ratio"), (sqlite3.SQLITE_UPDATE, "issues", "lock_version"),
+    })
     CREATE_ROLE = frozenset({
         (sqlite3.SQLITE_INSERT, table, None) for table in ("roles", "roles_managed_roles", "workflows")
     } | {(sqlite3.SQLITE_UPDATE, "roles", "position")})

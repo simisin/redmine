@@ -5396,6 +5396,158 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                                "membership_mode", "membership_write_mode"), "oauth+api-key")
         return self._account_client(**(modes | options))
 
+    def _workflow_admin_credentials(self):
+        credentials = self._role_admin_credentials()
+        self.db.executescript("""
+            ALTER TABLE trackers ADD COLUMN private_by_default INTEGER DEFAULT 0;
+            ALTER TABLE trackers ADD COLUMN is_in_roadmap INTEGER DEFAULT 1;
+            ALTER TABLE issue_board_limits ADD COLUMN issue_status_id INTEGER;
+            UPDATE roles SET permissions='---\n- :view_issues\n- :edit_issues\n' WHERE id IN (8,9);
+        """)
+        return credentials
+
+    def _workflow_admin_client(self, **options):
+        modes = dict.fromkeys(("workflow_mode", "workflow_write_mode", "issue_mode"), "oauth+api-key")
+        return self._role_admin_client(**(modes | options))
+
+    async def test_workflow_admin_modes_and_scope(self):
+        oauth, key = self._workflow_admin_credentials()
+        async with self._account_client() as client:
+            self.assertEqual(404, (await client.get("/workflows", headers=key)).status_code)
+        async with self._workflow_admin_client(workflow_write_mode="off") as client:
+            for path in ("/workflows", "/trackers", "/issue_statuses", "/trackers/fields"):
+                self.assertEqual(401, (await client.get(path)).status_code)
+                self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+                self.assertEqual(200, (await client.head(path, headers=key)).status_code)
+            self.assertNotIn("Save workflow", (await client.get("/workflows/edit?role_id=8&tracker_id=1", headers=key)).text)
+            self.assertEqual(403, (await client.post("/trackers", headers=key, data={"x": "y"})).status_code)
+            self.assertEqual(403, (await client.get("/workflows/copy", headers=key)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET resource_owner_id=23,scopes='view_issues';")
+            self.assertEqual(403, (await client.get("/workflows", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='admin';")
+            self.assertIn("Reviewer &amp; editor", (await client.get("/workflows", headers=oauth)).text)
+
+    async def test_workflow_admin_transitions_mixed_stale_and_issue_policy(self):
+        _, key = self._workflow_admin_credentials()
+        self.db.executescript("INSERT INTO issue_statuses(id,name,position,is_closed) VALUES(3,'Unused',3,0)")
+        url = "/workflows/edit?tracker_id=1&role_id=8"
+        async with self._workflow_admin_client() as client:
+            direct = await client.get("/workflows/edit?tracker_id=1&role_id=5", headers=key)
+            self.assertIn('<option value="5" selected>', direct.text)
+            self.assertNotIn("Unused", (await client.get(url, headers=key)).text)
+            self.assertIn("Unused", (await client.get(url + "&used_statuses_only=0", headers=key)).text)
+            mixed = await client.get("/workflows/edit?tracker_id=1&role_id=all", headers=key)
+            self.assertIn('value="no_change" selected', mixed.text)
+            data = {"revision": await self._group_revision(client, key, url), "role_id[]": "8", "tracker_id[]": "1",
+                    "transitions[1][2][author]": ["0", "1"], "transitions[2][1][always]": "1", "_method": "patch"}
+            self.assertEqual(403, (await client.post("/workflows", headers={**key, "Origin": "https://other.example"},
+                                                     data=data)).status_code)
+            for change, status in (({"role_id[]": "9"}, 409), ({"transitions[0][2][author]": "1"}, 400),
+                                   ({"transitions[2][1][always]": ["1", "1"]}, 400), ({"_method": "delete"}, 400)):
+                self.assertEqual(status, (await client.post("/workflows/update", headers=key, data=data | change)).status_code)
+            self.assertEqual(302, (await client.post("/workflows", headers=key, data=data)).status_code)
+            self.assertEqual(409, (await client.post("/workflows", headers=key, data=data)).status_code)
+            self.assertEqual([(1, 1)], self.db.execute("SELECT author,assignee FROM workflows WHERE new_status_id=2").fetchall())
+            response = await client.get("/issues/1.json?include=allowed_statuses", headers=key)
+            self.assertEqual([2, 1], [r["id"] for r in response.json()["issue"]["allowed_statuses"]])
+            data = {"revision": await self._group_revision(client, key, url), "role_id": "8", "tracker_id": "1",
+                    "transitions[1][2][author]": "0", "transitions[2][1][always]": "no_change"}
+            self.assertEqual(302, (await client.patch("/workflows/update", headers=key, data=data)).status_code)
+            self.assertEqual([(0, 1)], self.db.execute("SELECT author,assignee FROM workflows WHERE new_status_id=2").fetchall())
+
+    async def test_workflow_admin_fields_visibility_and_copy(self):
+        _, key = self._workflow_admin_credentials()
+        url = "/workflows/permissions?tracker_id=1&role_id=all"
+        async with self._workflow_admin_client() as client:
+            data = {"revision": await self._group_revision(client, key, url), "tracker_id": "1", "role_id": "all",
+                    "permissions[2][due_date]": "required", "permissions[1][subject]": "readonly"}
+            for name in ("51", "assigned_to_id", "priority_id", "unknown"):
+                invalid = data | {f"permissions[2][{name}]": "required"}
+                self.assertEqual(400, (await client.patch("/workflows/update_permissions", headers=key, data=invalid)).status_code)
+            self.assertEqual(302, (await client.patch("/workflows/update_permissions", headers=key, data=data)).status_code)
+            self.assertEqual([(8,), (9,)], self.db.execute(
+                "SELECT role_id FROM workflows WHERE field_name='due_date' ORDER BY 1").fetchall())
+            self.db.executescript("INSERT INTO custom_fields_roles VALUES(51,8)")
+            data.update({"revision": await self._group_revision(client, key, url), "permissions[2][51]": "readonly",
+                         "permissions[1][subject]": ""})
+            self.assertEqual(302, (await client.patch("/workflows/update_permissions", headers=key, data=data)).status_code)
+            data = {"revision": await self._group_revision(client, key, "/workflows/copy"),
+                    "source_tracker_id": "1", "source_role_id": "any",
+                    "target_tracker_ids[]": ["1", "2"], "target_role_ids[]": ["8", "9"]}
+            self.assertEqual(422, (await client.post("/workflows/duplicate", headers=key, data=data)).status_code)
+            data["confirm"] = "1"
+            self.assertEqual(302, (await client.post("/workflows/duplicate", headers=key, data=data)).status_code)
+            sql = "SELECT role_id,type,field_name,rule FROM workflows WHERE tracker_id=? ORDER BY 1,2,3,4"
+            self.assertEqual(self.db.execute(sql, (1,)).fetchall(), self.db.execute(sql, (2,)).fetchall())
+            self.assertEqual(5, len(self.db.execute(sql, (2,)).fetchall()))
+
+    async def test_workflow_admin_large_transition_matrix(self):
+        _, key = self._workflow_admin_credentials()
+        self.db.executemany("INSERT INTO issue_statuses(id,name,position,is_closed) VALUES(?,?,?,0)",
+                            [(sid, f"Status {sid}", sid) for sid in range(3, 41)])
+        self.db.commit()
+        async with self._workflow_admin_client() as client:
+            url = "/workflows/edit?tracker_id=1&role_id=8&used_statuses_only=0"
+            data = {"revision": await self._group_revision(client, key, url), "tracker_id": "1", "role_id": "8",
+                    "used_statuses_only": "0"}
+            data.update({f"transitions[{old}][{new}][{flag}]": "1" for old in range(41) for new in range(1, 41)
+                         if old != new for flag in (("always", "author", "assignee") if old else ("always",))})
+            self.assertEqual(302, (await client.patch("/workflows/update", headers=key, data=data)).status_code)
+            self.assertEqual(3160, self.db.execute("SELECT count(*) FROM workflows WHERE tracker_id=1").fetchone()[0])
+
+    async def test_workflow_admin_trackers_fields_and_deletion(self):
+        _, key = self._workflow_admin_credentials()
+        async with self._workflow_admin_client() as client:
+            data = {"revision": await self._group_revision(client, key, "/trackers/new?copy=1"),
+                    "tracker[name]": "New", "tracker[default_status_id]": "2", "tracker[core_fields][]": ["", "assigned_to_id"],
+                    "tracker[project_ids][]": ["1", "2"], "tracker[custom_field_ids][]": "51", "copy_workflow_from": "1",
+                    "tracker[position]": "1", "tracker[private_by_default]": "1"}
+            self.assertEqual(302, (await client.post("/trackers", headers=key, data=data)).status_code)
+            self.assertEqual((1, 1022, 1), self.db.execute(
+                "SELECT position,fields_bits,private_by_default FROM trackers WHERE id=3").fetchone())
+            self.assertEqual(1, self.db.execute("SELECT count(*) FROM workflows WHERE tracker_id=3").fetchone()[0])
+            url = "/trackers/fields"
+            data = {"revision": await self._group_revision(client, key, url), "trackers[3][core_fields][]": "due_date",
+                    "trackers[3][custom_field_ids][]": ""}
+            invalid = data | {"trackers[3][custom_field_ids][]": "999"}
+            self.assertEqual(400, (await client.post(url, headers=key, data=invalid)).status_code)
+            self.assertEqual(302, (await client.post(url, headers=key, data=data)).status_code)
+            self.assertEqual((991,), self.db.execute("SELECT fields_bits FROM trackers WHERE id=3").fetchone())
+            for tid, status in ((1, 422), (3, 302)):
+                path = f"/trackers/{tid}"
+                data = {"revision": await self._group_revision(client, key, path + "/edit"), "confirm": "1", "_method": "delete"}
+                self.assertEqual(status, (await client.post(path, headers=key, data=data)).status_code)
+            for table in ("projects_trackers", "custom_fields_trackers", "workflows"):
+                self.assertEqual([], self.db.execute(f"SELECT * FROM {table} WHERE tracker_id=3").fetchall())
+
+    async def test_workflow_admin_status_history_ratios_and_deletion(self):
+        _, key = self._workflow_admin_credentials()
+        self.db.executescript("INSERT INTO settings VALUES('issue_done_ratio','issue_status')")
+        async with self._workflow_admin_client() as client:
+            url = "/issue_statuses"
+            data = {"revision": await self._group_revision(client, key, url + "/2/edit"),
+                    "issue_status[is_closed]": "1", "issue_status[default_done_ratio]": "90"}
+            self.assertEqual(302, (await client.patch(url + "/2", headers=key, data=data)).status_code)
+            self.assertEqual([("2025-01-02",), ("2025-01-01",)], self.db.execute(
+                "SELECT closed_on FROM issues WHERE id IN (1,2) ORDER BY id").fetchall())
+            data = {"revision": await self._group_revision(client, key, url), "confirm": "1"}
+            apply = url + "/update_issue_done_ratio"
+            self.db.executescript("UPDATE issues SET lock_version=lock_version+1 WHERE id=3")
+            self.assertEqual(409, (await client.post(apply, headers=key, data=data)).status_code)
+            data["revision"] = await self._group_revision(client, key, url)
+            self.assertEqual(302, (await client.post(apply, headers=key, data=data)).status_code)
+            self.assertEqual(409, (await client.post(apply, headers=key, data=data)).status_code)
+            self.assertEqual([(90, 1), (100, 1)], self.db.execute(
+                "SELECT done_ratio,lock_version FROM issues WHERE id IN (1,5) ORDER BY id").fetchall())
+            data = {"revision": await self._group_revision(client, key, url + "/new"), "issue_status[name]": "Review"}
+            self.assertEqual(302, (await client.post(url, headers=key, data=data)).status_code)
+            self.db.executescript("INSERT INTO issue_board_limits VALUES(1,3)")
+            for sid, status in ((3, 422), (2, 422), (3, 302)):
+                path = f"{url}/{sid}"
+                data = {"revision": await self._group_revision(client, key, path + "/edit"), "confirm": "1"}
+                self.assertEqual(status, (await client.request("DELETE", path, headers=key, data=data)).status_code)
+                self.db.executescript("DELETE FROM issue_board_limits")
+
     async def test_role_admin_modes_and_builtins(self):
         oauth, key = self._role_admin_credentials()
         async with self._account_client() as client:

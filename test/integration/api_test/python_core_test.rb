@@ -1762,6 +1762,60 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native workflow admin matches Rails transitions permissions copy and catalogs' do
+    log_user('admin', 'admin')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    scope = {'tracker_id' => '1', 'role_id' => '2', 'used_statuses_only' => '0'}
+    query = URI.encode_www_form(scope)
+    sql = [
+      "SELECT tracker_id,role_id,old_status_id,new_status_id,author,assignee,type,field_name,rule " \
+      "FROM workflows ORDER BY 1,2,3,4,5,6,7,8,9",
+      "SELECT name,position,description,is_closed,default_done_ratio FROM issue_statuses ORDER BY id",
+      "SELECT name,position,description,fields_bits,default_status_id,is_in_roadmap,private_by_default FROM trackers ORDER BY id",
+      "SELECT tracker_id,custom_field_id FROM custom_fields_trackers ORDER BY 1,2",
+      "SELECT tracker_id,project_id FROM projects_trackers ORDER BY 1,2"
+    ]
+    paths = [
+      "/workflows/edit?#{query}", '/workflows/update', "/workflows/permissions?#{query}", '/workflows/update_permissions',
+      '/workflows/copy', '/workflows/duplicate', '/issue_statuses/new', '/issue_statuses',
+      '/issue_statuses/2/edit', '/issue_statuses/2', '/trackers/new?copy=1', '/trackers',
+      '/trackers/1/edit', '/trackers/1', '/trackers/fields', '/trackers/fields'
+    ]
+    writes = [
+      ['GET', nil], ['PATCH', scope.merge('transitions[1][2][always]' => '0', 'transitions[1][2][author]' => '1',
+                                         'transitions[1][2][assignee]' => '1', 'transitions[0][2][always]' => '1')],
+      ['GET', nil], ['PATCH', scope.merge('permissions[2][due_date]' => 'required', 'permissions[1][subject]' => 'readonly')],
+      ['GET', nil], ['POST', {'source_tracker_id' => '1', 'source_role_id' => 'any', 'confirm' => '1',
+                              'target_role_ids[]' => ['2'], 'target_tracker_ids[]' => ['2']}],
+      ['GET', nil], ['POST', {'issue_status[name]' => 'Audited', 'issue_status[is_closed]' => '1'}],
+      ['GET', nil], ['PATCH', {'issue_status[name]' => 'Accepted', 'issue_status[description]' => 'In review'}],
+      ['GET', nil], ['POST', {'tracker[name]' => 'Dispatch', 'tracker[default_status_id]' => '2',
+                              'tracker[project_ids][]' => %w[1 2], 'tracker[core_fields][]' => %w[description due_date],
+                              'copy_workflow_from' => '1'}],
+      ['GET', nil], ['PATCH', {'tracker[private_by_default]' => '1', 'tracker[is_in_roadmap]' => '0'}],
+      ['GET', nil], ['POST', {'trackers[1][core_fields][]' => %w[due_date start_date],
+                              'trackers[1][custom_field_ids][]' => ['1']}]
+    ]
+    results = native_responses(paths, :auth_headers => headers, :writes => writes, :stored_state => sql)
+    assert_equal [200, 302] * 8, results.pluck('status')
+    WorkflowRule.transaction do
+      paths.zip(writes, results).each do |path, (method, params), result|
+        process method.downcase.to_sym, path, :params => params && Rack::Utils.parse_nested_query(URI.encode_www_form(params))
+        assert_equal response.status, result['status'], path
+        next unless params
+
+        sql.zip(result['stored_state']).each do |statement, rows|
+          assert_equal WorkflowRule.connection.select_rows(statement), rows, "#{path} #{statement}"
+        end
+      end
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native role admin permissions report matches Rails in each locale' do
     admin = User.find(1)
     language = admin.language
@@ -7461,7 +7515,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            account_mode=mode, profile_mode=mode, project_mode=mode, issue_mode=mode, watcher_mode=mode,
                            time_entry_mode=mode, time_entry_write_mode=mode, query_mode=mode, query_write_mode=mode,
                            membership_mode=mode,
-                           membership_write_mode=mode, role_mode=mode, role_write_mode=mode, group_mode=mode, group_write_mode=mode,
+                           membership_write_mode=mode, role_mode=mode, role_write_mode=mode,
+                           workflow_mode=mode, workflow_write_mode=mode, group_mode=mode, group_write_mode=mode,
                            user_write_mode=mode, user_delete_mode=mode, user_bulk_mode=mode,
                            relation_mode=mode, relation_write_mode=mode, category_mode=mode, category_write_mode=mode,
                            version_mode=mode, version_write_mode=mode, project_write_mode=mode,
@@ -7504,7 +7559,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           body = urlencode(dict(params, revision=revision, next="1")).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
-                      elif (path.startswith("/roles") or path.startswith("/projects/") and path.count("/") == 2) and not path.endswith((".json", ".xml")):
+                      elif (path.startswith(("/roles", "/workflows", "/trackers", "/issue_statuses")) or path.startswith("/projects/") and path.count("/") == 2) and not path.endswith((".json", ".xml")):
                           body = urlencode(dict(params, revision=output[-1]["settings_revision"]), doseq=True).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
@@ -7549,7 +7604,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
               if path == "/roles/permissions.csv":
                   result["role_csv"] = base64.b64encode(response).decode()
-              elif (path.startswith("/roles") or path.startswith("/projects/") and "/settings/" in path) and b'name="revision" value="' in response:
+              elif (path.startswith(("/roles", "/workflows", "/trackers", "/issue_statuses")) or path.startswith("/projects/") and "/settings/" in path) and b'name="revision" value="' in response:
                   result["settings_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
               if path.startswith("/groups") and not path.endswith((".json", ".xml")) and result["status"] == 200:
                   result["group_html"] = response.decode()
