@@ -71,8 +71,8 @@ def assignable_members(db, pid):
 
 
 
-def _information(db, caller, project, tree, today):
-    pid = project["id"]
+def parent_choices(db, caller, tree, project=None):
+    pid = project["id"] if project else None
     parents = {}
     if _parent_allowed(db, caller, tree, pid, None):
         parents[""] = "No parent"
@@ -84,8 +84,16 @@ def _information(db, caller, project, tree, today):
         """, (caller.uid,))
         allowed = {r["project_id"] for r in grants if "add_subprojects" in permissions_for([r])}
     for key, row in tree.rows.items():
-        if row["status"] == 1 and not project["lft"] <= row["lft"] <= project["rgt"] and (caller.admin or key in allowed):
+        if project and project["lft"] <= row["lft"] <= project["rgt"]:
+            continue
+        if row["status"] == 1 and (caller.admin or key in allowed):
             parents[str(key)] = row["name"]
+    return parents
+
+
+def _information(db, caller, project, tree, today):
+    pid = project["id"]
+    parents = parent_choices(db, caller, tree, project)
     options = {}
     if parents and str(project["parent_id"] or "") in parents:
         options["parent_id"] = ("Parent project", parents)
@@ -114,25 +122,19 @@ def _issues(db, caller, pid):
     return _defaults(db, caller, pid), {key: item for key, item in lists.items() if item[1]}, {}
 
 
-def _render(project, tab, revision, options, lists, controls, selected, tabs, writable, confirm, errors=(), status=200):
-    path = f'/projects/{project["identifier"]}'
-    title = escape(project["name"])
-    parts = [_start("Project settings", STYLE), f'<h1>{title}</h1><nav class="tabs">']
-    for key, text in tabs.items():
-        current = ' aria-current="page"' if tab == key else ""
-        parts.append(f'<a href="{path}/settings/{key}"{current}>{text}</a>')
-    parts.append("</nav>")
-    parts.extend(f'<p role="alert">{escape(error)}</p>' for error in errors)
-    if writable:
-        parts.extend([f'<form method="post" action="{path}">', _hidden("_method", "patch"),
-                      _hidden("revision", revision), _hidden("tab", tab)])
-    parts.append("<fieldset" + ("" if writable else " disabled") + f"><legend>{tabs[tab]}</legend>")
-    if tab == "info":
+def project_fields(project, tab, options, lists, controls, selected, confirm=False):
+    parts = []
+    if tab in ("info", "new"):
+        title = escape(project["name"])
         parts.extend([f'<label>Name<input name="project[name]" maxlength="255" required value="{title}"></label>',
                       '<label for="project-description">Description</label><textarea id="project-description" name="project[description]" rows="6">'
                       f'\n{escape(project["description"] or "")}</textarea>',
                       '<label>Homepage<input name="project[homepage]" maxlength="255" '
                       f'value="{escape(project["homepage"] or "")}"></label>'])
+    if tab == "new":
+        parts.append('<label>Identifier<input name="project[identifier]" required maxlength="100" '
+                     f'value="{escape(project["identifier"])}" pattern="[a-z0-9_\\-]+"></label>'
+                     '<small>Use lowercase letters, digits, underscores and hyphens. Include a non-digit.</small>')
     for key, (text, choices) in options.items():
         value = project[key]
         current = str(value) if value is not None else ""
@@ -151,6 +153,23 @@ def _render(project, tab, revision, options, lists, controls, selected, tabs, wr
             check = " checked" if value in selected[key] else ""
             parts.append(f'<label><input type="checkbox" name="{name}" value="{value}"{check}>{escape(label)}</label>')
         parts.append("</div></fieldset>")
+    return parts
+
+
+def _render(project, tab, revision, options, lists, controls, selected, tabs, writable, confirm, errors=(), status=200):
+    path = f'/projects/{project["identifier"]}'
+    title = escape(project["name"])
+    parts = [_start("Project settings", STYLE), f'<h1>{title}</h1><nav class="tabs">']
+    for key, text in tabs.items():
+        current = ' aria-current="page"' if tab == key else ""
+        parts.append(f'<a href="{path}/settings/{key}"{current}>{text}</a>')
+    parts.append("</nav>")
+    parts.extend(f'<p role="alert">{escape(error)}</p>' for error in errors)
+    if writable:
+        parts.extend([f'<form method="post" action="{path}">', _hidden("_method", "patch"),
+                      _hidden("revision", revision), _hidden("tab", tab)])
+    parts.append("<fieldset" + ("" if writable else " disabled") + f"><legend>{tabs[tab]}</legend>")
+    parts.extend(project_fields(project, tab, options, lists, controls, selected, confirm))
     if writable:
         parts.append('<button type="submit">Save settings</button></form>')
     return page(parts, status)

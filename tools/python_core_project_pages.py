@@ -68,7 +68,7 @@ def _bookmark(db, caller, policy, project, method, params, raw):
     return WriteResponse(302, location=base(project).encode())
 
 
-def _atom(origin, target, tail, title, items):
+def atom_feed(origin, target, tail, title, items):
     root = Element("feed", xmlns="http://www.w3.org/2005/Atom")
     url = origin + target
     SubElement(root, "title").text = _text(title)
@@ -79,7 +79,7 @@ def _atom(origin, target, tail, title, items):
     SubElement(SubElement(root, "author"), "name").text = "Redmine"
     for item in items:
         entry = SubElement(root, "entry")
-        SubElement(entry, "id").text = f'{origin}/activity#{item["source"]}-{item["key"]}'
+        SubElement(entry, "id").text = origin + item["entry_id"]
         SubElement(entry, "link", rel="alternate", href=origin + item["url"])
         SubElement(entry, "updated").text = item["datetime"]
         SubElement(entry, "title").text = _text(item["title"])
@@ -170,7 +170,7 @@ def _activity(db, caller, policy, project, params, raw, language, enabled, atom,
     title = project["name"] if pid else policy.get("app_title", "Redmine")
     if atom:
         label = name or (LABELS[selected[0]] if len(selected) == 1 else "Activity")
-        return _atom("https://" + host.decode("ascii"), target, tail, f"{title}: {label}", items)
+        return atom_feed("https://" + host.decode("ascii"), target, tail, f"{title}: {label}", items)
     parts = [_start(title + " · Activity", TIMELINE_STYLE), "<nav>"]
     if pid and "overview" in enabled:
         parts.append(f'<a href="{base(project)}">Overview</a>')
