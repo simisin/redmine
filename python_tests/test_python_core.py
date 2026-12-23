@@ -3263,12 +3263,18 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             filename = self._disk_file(root, upload["id"])
             self.db.execute("UPDATE attachments SET container_type='Issue',container_id=3 WHERE id=?", (upload["id"],))
             self.db.commit()
+            issue = self._field_file(root, "Issue", 5, 500)
+            entry = self._field_file(root, "TimeEntry", 1, 501)
             url = "/issues/bulk_delete"
             page = await client.get(url + "?ids[]=1&ids[]=3", headers=oauth)
-            self.assertIn("Attachments to remove · 1", page.text)
+            self.assertIn("Attachments to remove · 2", page.text)
+            self.assertIn("Additional attachments removed with deleted time entries · 1", page.text)
             revision = page.text.split('name="revision" value="')[1].split('"')[0]
             headers = {**oauth, "Origin": "https://redmine.example"}
             data = {"ids[]": ["1", "3"], "revision": revision, "confirm": "1", "todo": "destroy"}
+            self.db.executescript("UPDATE attachments SET filename='updated.txt' WHERE id=501")
+            self.assertEqual(409, (await client.post(url, headers=headers, data=data)).status_code)
+            data["revision"] = self._time_revision(await client.get(url + "?ids[]=1&ids[]=3", headers=oauth))
             before = list(self.db.iterdump())
             with patch("python_core_webhooks.MAX_ROWS", 3):
                 self.assertEqual(503, (await client.post(url, headers=headers, data=data)).status_code)
@@ -3277,6 +3283,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             responses = await asyncio.gather(*(client.post(url, headers=headers, data=data) for _ in range(2)))
             self.assertEqual([302, 404], sorted(r.status_code for r in responses))
             self.assertFalse(filename.exists())
+            self.assertFalse(issue.exists())
+            self.assertFalse(entry.exists())
 
     async def test_issue_delete_modes_scopes_and_invalid_time_choices(self):
         oauth, key, _ = self._deletion_credentials()
@@ -4373,6 +4381,165 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         storage.initialize(self.path, root)
         return root
+
+    def _field_storage(self):
+        if "digest" not in {row[1] for row in self.db.execute("PRAGMA table_info(attachments)")}:
+            self.db.execute("ALTER TABLE attachments ADD COLUMN digest TEXT")
+        return self._file_storage()
+
+    def _field_file(self, root, model, owner, aid, *, shared=None):
+        kind = {"Group": "Principal", "TimeEntryActivity": "Enumeration"}.get(model, model)
+        target = shared or root / f"241205010101_field{aid}.txt"
+        if not shared:
+            target.write_bytes(f"value {aid}".encode())
+            target.chmod(0o600)
+        data = target.read_bytes()
+        with self.db:
+            self.db.execute("""
+                INSERT INTO custom_fields(id,position,type,name,visible,multiple,field_format)
+                VALUES(?,1,?,?,1,0,'attachment')
+            """, (aid, model + "CustomField", f"File {aid}"))
+            self.db.execute("""
+                INSERT INTO custom_values(id,customized_type,customized_id,custom_field_id,value) VALUES(?,?,?,?,?)
+            """, (aid + 1000, kind, owner, aid, str(aid)))
+            self.db.execute("""
+                INSERT INTO attachments(id,container_type,container_id,author_id,filename,disk_directory,disk_filename,
+                                        filesize,digest) VALUES(?,'CustomValue',?,21,'field.txt','',?,?,?)
+            """, (aid, aid + 1000, target.name, len(data), hashlib.sha256(data).hexdigest()))
+        return target
+
+    async def test_custom_attachment_project_job_rechecks_owner_and_files(self):
+        _, key = self._project_write_credentials()
+        project_jobs.initialize(self.path)
+        root = self._field_storage()
+        self.db.executescript("INSERT INTO documents VALUES(7,6);")
+        unique = self._field_file(root, "Project", 6, 500)
+        shared = self._field_file(root, "Document", 7, 501)
+        self._field_file(root, "Project", 2, 502, shared=shared)
+        path = "/projects/6.json"
+        options = dict(project_write_mode="oauth+api-key", files=root)
+        async with self._account_client(**options, attachment_write_mode="oauth") as client:
+            self.assertEqual(503, (await client.delete(path, headers=key)).status_code)
+        async with self._account_client(**options, attachment_write_mode="oauth+api-key") as client:
+            for change, restore in (
+                ("INSERT INTO active_storage_attachments VALUES('CustomValue',1500)", "DELETE FROM active_storage_attachments"),
+                ("UPDATE custom_fields SET type='UserCustomField' WHERE id=500",
+                 "UPDATE custom_fields SET type='ProjectCustomField' WHERE id=500"),
+                ("UPDATE custom_values SET value='999' WHERE id=1500", "UPDATE custom_values SET value='500' WHERE id=1500"),
+                ("UPDATE custom_values SET value='502' WHERE id=1500", "UPDATE custom_values SET value='500' WHERE id=1500"),
+                ("UPDATE custom_values SET value='500' WHERE id=1502", "UPDATE custom_values SET value='502' WHERE id=1502"),
+            ):
+                self.db.executescript(change)
+                self.assertEqual(503, (await client.delete(path, headers=key)).status_code, change)
+                self.db.executescript(restore)
+            self.assertEqual(204, (await client.delete(path, headers=key)).status_code)
+        self.db.executescript("UPDATE attachments SET filename='other.txt' WHERE id=500")
+        with self.assertRaisesRegex(ValueError, "content changed"):
+            project_jobs.run_next(self.path, root)
+        self.db.executescript("UPDATE attachments SET filename='field.txt' WHERE id=500")
+        self.assertEqual(b"value 500", unique.read_bytes())
+        self.assertTrue(project_jobs.run_next(self.path, root))
+        self.assertFalse(unique.exists())
+        self.assertEqual(b"value 501", shared.read_bytes())
+        self.assertEqual([(502,)], self.db.execute("SELECT id FROM attachments WHERE id>=500").fetchall())
+        self.assertEqual([(1502,)], self.db.execute("SELECT id FROM custom_values WHERE id>=1500").fetchall())
+        self.assertFalse(self.db.execute("SELECT 1 FROM python_attachment_removals").fetchone())
+
+    async def test_custom_attachment_issue_delete_retains_detached_time(self):
+        oauth, _, root = self._deletion_credentials()
+        issue = self._field_file(root, "Issue", 2, 500)
+        entry = self._field_file(root, "TimeEntry", 1, 501)
+        async with self._account_client(files=root, issue_delete_mode="oauth", attachment_write_mode="oauth") as client:
+            self.db.executescript("DROP TABLE python_webhook_deliveries")
+            before = list(self.db.iterdump())
+            result = await client.request("DELETE", "/issues/1.xml", headers=oauth, json={"todo": "nullify"})
+            self.assertEqual(503, result.status_code)
+            self.assertEqual(before, list(self.db.iterdump()))
+            self.assertEqual(b"value 500", issue.read_bytes())
+            webhooks.initialize(self.path)
+            result = await client.request("DELETE", "/issues/1.xml", headers=oauth, json={"todo": "nullify"})
+            self.assertEqual(204, result.status_code)
+        self.assertFalse(issue.exists())
+        self.assertEqual(b"value 501", entry.read_bytes())
+        self.assertEqual([(501,)], self.db.execute("SELECT id FROM attachments WHERE id>=500").fetchall())
+
+    async def test_custom_attachment_document_delete(self):
+        _, key = self._content_credentials()
+        self.db.executescript("UPDATE tokens SET user_id=23")
+        root = self._field_storage()
+        target = self._field_file(root, "Document", 2, 500)
+        async with self._account_client(files=root, document_write_mode="oauth+api-key",
+                                        attachment_write_mode="oauth+api-key") as client:
+            self.assertEqual(204, (await client.delete("/documents/2.json", headers=key)).status_code)
+        self.assertFalse(target.exists())
+
+    async def test_custom_attachment_time_bulk_delete_is_atomic(self):
+        _, key = self._time_write_credentials()
+        root = self._field_storage()
+        self.db.executescript("UPDATE time_entries SET user_id=21,project_id=1,issue_id=1 WHERE id IN (1,2)")
+        first = self._field_file(root, "TimeEntry", 1, 500)
+        second = self._field_file(root, "TimeEntry", 2, 501)
+        path = "/time_entries/destroy"
+        auth = {**key, "Origin": "https://redmine.example"}
+        async with self._time_menu_client(files=root, attachment_write_mode="oauth+api-key") as client:
+            review = await client.get(path + "?ids[]=1&ids[]=2", headers=auth)
+            data = {"ids[]": ["1", "2"], "revision": self._time_revision(review), "confirm": "1"}
+            second.write_bytes(b"incorrect")
+            self.assertEqual(503, (await client.post(path, headers=auth, data=data)).status_code)
+            self.assertEqual(b"value 500", first.read_bytes())
+            self.assertEqual((2,), self.db.execute("SELECT count(*) FROM attachments").fetchone())
+            second.write_bytes(b"value 501")
+            self.assertEqual(302, (await client.post(path, headers=auth, data=data)).status_code)
+        self.assertFalse(first.exists())
+        self.assertFalse(second.exists())
+
+    async def test_custom_attachment_group_delete(self):
+        _, key = self._group_write_credentials()
+        root = self._field_storage()
+        target = self._field_file(root, "Group", 22, 500)
+        async with self._group_admin_client(files=root, attachment_write_mode="oauth+api-key") as client:
+            self.assertEqual(503, (await client.delete("/groups/22.json", headers=key)).status_code)
+            self.assertEqual(b"value 500", target.read_bytes())
+            self.db.executescript("DELETE FROM member_roles WHERE inherited_from IS NOT NULL")
+            self.assertEqual(204, (await client.delete("/groups/22.json", headers=key)).status_code)
+        self.assertFalse(target.exists())
+
+    async def test_custom_attachment_activity_reset(self):
+        _, key = self._field_admin_credentials()
+        root = self._field_storage()
+        self.db.executescript("UPDATE enumerations SET project_id=1 WHERE id=2")
+        target = self._field_file(root, "TimeEntryActivity", 2, 500)
+        async with self._field_admin_client(files=root, attachment_write_mode="oauth+api-key") as client:
+            token = await self._group_revision(client, key, "/projects/cookbook/settings/activities")
+            data = {"revision": token, "confirm": "1", "_method": "delete"}
+            result = await client.post("/projects/cookbook/enumerations", headers=key, data=data)
+            self.assertEqual(302, result.status_code)
+        self.assertFalse(target.exists())
+
+    async def test_custom_attachment_time_delete(self):
+        oauth, _ = self._time_write_credentials()
+        root = self._field_storage()
+        target = self._field_file(root, "TimeEntry", 1, 500)
+        async with self._time_menu_client(files=root, attachment_write_mode="oauth") as client:
+            self.assertEqual(204, (await client.delete("/time_entries/1.xml", headers=oauth)).status_code)
+        self.assertFalse(target.exists())
+
+    async def test_custom_attachment_version_delete(self):
+        oauth, _ = self._version_credentials()
+        self.db.executescript("INSERT INTO versions(id,project_id,name,sharing) VALUES(20,1,'Delete','none');")
+        root = self._field_storage()
+        target = self._field_file(root, "Version", 20, 500)
+        async with self._account_client(files=root, version_write_mode="oauth", attachment_write_mode="oauth") as client:
+            for table in ("custom_values", "versions"):
+                self.db.executescript(f"""
+                    CREATE TRIGGER retain_row BEFORE DELETE ON {table} BEGIN SELECT raise(IGNORE); END;
+                """)
+                self.assertEqual(503, (await client.delete("/versions/20.json", headers=oauth)).status_code)
+                self.assertEqual(b"value 500", target.read_bytes())
+                self.assertEqual((1500,), self.db.execute("SELECT container_id FROM attachments WHERE id=500").fetchone())
+                self.db.executescript("DROP TRIGGER retain_row")
+            self.assertEqual(204, (await client.delete("/versions/20.json", headers=oauth)).status_code)
+        self.assertFalse(target.exists())
 
     def _disk_file(self, root, aid):
         directory, name = self.db.execute(
@@ -7661,6 +7828,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self._membership_write_schema()
         self._field_schema()
         self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS attachments(id INTEGER PRIMARY KEY, container_type TEXT, container_id INTEGER,
+                filename TEXT, filesize INTEGER, author_id INTEGER);
             ALTER TABLE users ADD COLUMN twofa_required INTEGER DEFAULT 0;
             ALTER TABLE user_preferences ADD COLUMN time_zone TEXT;
             CREATE TABLE watchers(id INTEGER PRIMARY KEY, watchable_type TEXT, watchable_id INTEGER, user_id INTEGER);
@@ -11516,6 +11685,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
 
     def _time_write_schema(self):
         self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS attachments(id INTEGER PRIMARY KEY, container_type TEXT, container_id INTEGER,
+                filename TEXT, filesize INTEGER, author_id INTEGER);
             ALTER TABLE time_entries ADD COLUMN tyear INTEGER DEFAULT 2025;
             ALTER TABLE time_entries ADD COLUMN tmonth INTEGER DEFAULT 1;
             ALTER TABLE time_entries ADD COLUMN tweek INTEGER DEFAULT 1;

@@ -10,6 +10,7 @@ from collections import defaultdict
 from datetime import date, timedelta
 
 from python_catalog import MAX_ROWS, MAX_VALUES
+from python_core_custom_attachments import custom_file_filter
 from python_core_custom_fields import _list_values, _settings
 from python_core_projects import ISSUE_FIELD_SCOPE, VERSION_SHARING, InvalidProjectQuery, field_owner
 from python_core_writes import FieldError, decode_body, identifier, unique_fields
@@ -507,12 +508,13 @@ def save_fields(db: sqlite3.Connection, model: str, record_id: int, changes: dic
         """, [(field_owner(model), record_id, fid, value) for value in pending])
 
 
-def delete_fields(db: sqlite3.Connection, model: str, record_id: int) -> None:
-    owner = field_owner(model)
-    if db.execute("""
-        SELECT 1 FROM custom_values cv JOIN custom_fields f ON f.id=cv.custom_field_id
-        WHERE cv.customized_type=? AND cv.customized_id=? AND f.field_format='attachment'
-          AND cv.value IS NOT NULL AND cv.value<>''
-    """, (owner, record_id)).fetchone():
-        raise ValueError("Attachment storage requires Rails")
-    db.execute("DELETE FROM custom_values WHERE customized_type=? AND customized_id=?", (owner, record_id))
+def delete_fields(db: sqlite3.Connection, model: str, record_id: int, storage) -> None:
+    values = "customized_type=? AND customized_id=?"
+    args = (field_owner(model), record_id)
+    custom = custom_file_filter(db, values, args, model=model)
+    files = db.execute(f"SELECT id FROM attachments WHERE {custom} ORDER BY id LIMIT ?",
+                       (*args, MAX_VALUES + 1))
+    storage.remove(db, [row[0] for row in files])
+    db.execute(f"DELETE FROM custom_values WHERE {values}", args)
+    if db.execute(f"SELECT 1 FROM custom_values WHERE {values} LIMIT 1", args).fetchone():
+        raise ValueError("Incomplete custom value deletion")

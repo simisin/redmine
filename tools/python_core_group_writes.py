@@ -13,6 +13,7 @@ from python_core_auth import authenticated_snapshot
 from python_core_groups import GROUP_TYPES, group_items
 from python_core_membership_writes import GRANTS, GrantChanges, bounded_rows
 from python_core_projects import InvalidProjectQuery, ProjectNotFound
+from python_core_storage import FileChanges
 from python_core_time_policy import local_day
 from python_core_write_fields import decode_record, delete_fields, prepare_fields, save_fields, user_array
 from python_core_writes import (
@@ -136,7 +137,7 @@ def _change_links(db, gid, method, ids, uid, language, fmt):
     return WriteResponse(204)
 
 
-def _delete(db, gid):
+def _delete(db, gid, storage):
     # Keep group links intact until inherited role checks are complete.
     roots = bounded_rows(db, GRANTS + " WHERE m.user_id=? AND mr.inherited_from IS NULL", (gid,))
     GrantChanges(db).remove(roots)
@@ -149,8 +150,9 @@ def _delete(db, gid):
     db.execute("UPDATE issues SET assigned_to_id=NULL WHERE assigned_to_id=?", (gid,))
     db.execute("DELETE FROM watchers WHERE user_id=?", (gid,))
     db.execute("DELETE FROM groups_users WHERE group_id=?", (gid,))
-    delete_fields(db, "Group", gid)
-    db.execute("DELETE FROM users WHERE id=? AND type='Group'", (gid,))
+    delete_fields(db, "Group", gid, storage)
+    if db.execute("DELETE FROM users WHERE id=? AND type='Group'", (gid,)).rowcount != 1:
+        raise ValueError("Incomplete owner deletion")
 
 
 def _required(value):
@@ -222,7 +224,7 @@ def _save(db, caller, group, attrs, language, fmt, host):
 
 
 def change_group(path: Path, route: re.Match, method: str, credential: tuple[bytes, bytes],
-                 query: bytes, headers: list, body: bytes, language: bytes, *, host: bytes) -> WriteResponse:
+                 query: bytes, headers: list, body: bytes, language: bytes, *, host: bytes, files=None) -> WriteResponse:
     links = route.re is GROUP_USERS_PATH
     if links:
         ids = _user_request(route, method, query, headers, body)
@@ -233,7 +235,8 @@ def change_group(path: Path, route: re.Match, method: str, credential: tuple[byt
         if attrs.keys() - ATTRIBUTES:
             raise InvalidProjectQuery
     operation = (USER_OPERATIONS if links else OPERATIONS)[method]
-    with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
+    with (FileChanges(path, files) as storage,
+          authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
         if not caller.admin:
             return WriteResponse(403)
         group = None
@@ -247,6 +250,6 @@ def change_group(path: Path, route: re.Match, method: str, credential: tuple[byt
         if links:
             return _change_links(db, gid, method, ids, caller.user["id"], language, route["format"])
         if method == "DELETE":
-            _delete(db, gid)
+            _delete(db, gid, storage)
             return WriteResponse(204)
         return _save(db, caller, group, attrs, language, route["format"], host)

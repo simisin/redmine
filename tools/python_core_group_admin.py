@@ -19,6 +19,7 @@ from python_core_membership_writes import OPERATIONS as ROLE_OPERATIONS
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, assignees, pagination, query_parameters, resource_snapshot,
 )
+from python_core_storage import FileChanges
 from python_core_text import like_literal
 from python_core_time_html import _hidden
 from python_core_time_policy import local_day
@@ -312,7 +313,7 @@ def _submission(route, method, headers, host, body):
     return method, operations[method], meta, pairs
 
 
-def group_admin(path, route, method, credential, query, headers, body, *, host, language, writable, projects, grants):
+def group_admin(path, route, method, credential, query, headers, body, *, host, language, writable, projects, grants, files=None):
     gid = identifier(route["id"]) if route["id"] else None
     if profile_request(route, method):
         return _profile(path, gid, query, credential, language)
@@ -328,7 +329,8 @@ def group_admin(path, route, method, credential, query, headers, body, *, host, 
         if query:
             raise InvalidProjectQuery
         method, operation, meta, pairs = _submission(route, method, headers, host, body)
-    with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
+    with (FileChanges(path, files) as storage,
+          authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
         if not caller.admin:
             raise ProjectUnavailable
         settings = caller_language(db, caller.uid, language_settings(db))
@@ -381,7 +383,7 @@ def group_admin(path, route, method, credential, query, headers, body, *, host, 
             if method == "DELETE":
                 if pairs or meta.get("confirm") != yes:
                     return _error("Confirm deletion first.", f"/groups/{gid}/delete")
-                _delete(db, gid)
+                _delete(db, gid, storage)
                 return WriteResponse(302, location=b"/groups")
             attrs = _form(pairs, "group", multiple_custom=True)
             if attrs.keys() - {"name", "twofa_required", "custom_field_values"}:

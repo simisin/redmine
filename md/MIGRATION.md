@@ -435,11 +435,11 @@ Time entries destroyed with an issue also emit [time deletion callbacks](#time-e
 
 For `issue.deleted` compare per-subscriber snapshots and event order with Rails. The [worker](#news-webhooks) checks the active subscription, endpoint, current issue and field permissions and absence of the deleted ID before delivery. Protect queue data because it can include deleted content. An unsuccessful database write rolls back tree changes, time handling, attachment jobs and deliveries together.
 
-Keep larger operations on Rails. Limits include 256 issues per deletion, 2,048 nodes in the original tree, 32 levels below its root, 2,048 ordinary attachments, 32,768 dependent records and 256 deletion deliveries totaling at most 8 MiB. Inconsistent trees, unsupported Active Storage or attachment custom values and missing required queues return 503.
+Keep larger operations on Rails. Limits include 256 issues per deletion, 2,048 nodes in the original tree, 32 levels below its root, 2,048 attachments including files on custom values, 32,768 dependent records and 256 deletion deliveries totaling at most 8 MiB. Inconsistent trees, unsupported Active Storage, inconsistent attachment ownership and missing required queues return 503.
 
 #### Bulk issue deletion
 
-Enable issue reading and deletion for the same credential. Choose **Delete selected issues** from an issue list. Review the total number of issues and attachments, including subtasks in other projects. The review lists only the selected subjects. With positive total hours, choose whether to delete time, retain it on the projects or move it to another issue. Reassignment requires a single source project across the explicit selection and a surviving target in that project. The site setting for required issue links controls whether you can retain project time.
+Enable issue reading and deletion for the same credential. Choose **Delete selected issues** from an issue list. Review the total number of issues and attachments, including subtasks in other projects. The review lists only the selected subjects. It counts issue field attachments with ordinary issue files and shows time entry attachments separately. With positive total hours, choose whether to delete time, retain it on the projects or move it to another issue. Reassignment requires a single source project across the explicit selection and a surviving target in that project. The site setting for required issue links controls whether you can retain project time.
 
 GET or HEAD `/issues/bulk_delete` accepts repeated `ids[]`. The confirmation posts to that path. DELETE `/issues` also accepts the same URL-encoded confirmation. Forward the original HTTPS Origin. Submit the reviewed IDs, `revision`, `confirm=1`, `todo` and any replacement ID. If the selection, subtree locks, time entries or attachment membership change, review again after a 409. Invalid time choices return a 422 form.
 
@@ -655,7 +655,7 @@ Unauthorized sharing choices are ignored. Tree and hierarchy sharing require man
 
 Initialize the [webhook worker](#news-webhooks) and [issue update mail queue](#issue-updates) before enabling version writes. Subscribe to `version.created`, `version.updated` and `version.deleted` on the owner project. Subscribers need `use_webhooks` and `view_issues`. Verify custom field visibility for each subscriber. Version webhooks omit time totals. The worker skips stale create and update snapshots and checks deleted IDs and current field permissions before delivery.
 
-A sharing reduction or project move can also trigger `issue.updated` on the affected issue's project. Check both `issue_updated` and `issue_fixed_version_updated` mail preferences. Compare the exact webhook jobs, journals, locks, recipients and stored project tree with `bundle exec rails test test/integration/api_test/python_core_test.rb -i /version_callbacks/` on SQLite. A queue failure or more than 256 affected issues rolls back the transaction. Keep production writes, attachment-valued fields, Ruby regular expressions and localized decimal input on Rails.
+A sharing reduction or project move can also trigger `issue.updated` on the affected issue's project. Check both `issue_updated` and `issue_fixed_version_updated` mail preferences. Compare the exact webhook jobs, journals, locks, recipients and stored project tree with `bundle exec rails test test/integration/api_test/python_core_test.rb -i /version_callbacks/` on SQLite. A queue failure or more than 256 affected issues rolls back the transaction. Keep production writes, attachment field edits, Ruby regular expressions and localized decimal input on Rails.
 
 ### Time entry list and context menu
 
@@ -776,7 +776,7 @@ Check the active project's time tracking module, `log_time` and visibility of a 
 
 Compare stored hours separately from API values. Redmine keeps the raw float and rounds to the nearest minute before rendering decimal hours. Check calendar year, month and ISO week separately at year boundaries. Test simultaneous requests against the same daily limit. Python applies stricter checks on moves. It rechecks the daily limit when the date or worker changes even at unchanged hours, and verifies the worker and activity in the destination project.
 
-Keep production writes, plugins, attachment fields, Ruby regular expressions and unsupported time zones on Rails.
+Keep production writes, plugins, attachment field edits, Ruby regular expressions and unsupported time zones on Rails.
 
 #### Time entry webhooks
 
@@ -917,7 +917,7 @@ Set `REDMINE_PYTHON_CORE_GROUP_WRITE_MODE` to `oauth` or `oauth+api-key` on disp
 
 Successful changes to existing groups return 204. Built-in groups remain unchanged on edit or deletion and their user routes return 403. Compare group custom fields with values stored under `Principal`. Hidden fields stay out of the API response. Check both direct and inherited group memberships when a user joins after a subproject is created.
 
-Limit submitted arrays to 256 IDs. Use incremental changes for large groups. Replacing more than 2,048 existing links or changing more than 2,048 role grants in one transaction returns 503. Keep production writes, plugin callbacks, attachment-valued fields and Ruby regular expressions on Rails.
+Limit submitted arrays to 256 IDs. Use incremental changes for large groups. Replacing more than 2,048 existing links or changing more than 2,048 role grants in one transaction returns 503. Keep production writes, plugin callbacks, attachment field edits and Ruby regular expressions on Rails.
 
 ### Project writes
 
@@ -927,7 +927,7 @@ Set `REDMINE_PYTHON_CORE_PROJECT_WRITE_MODE` to `oauth` or `oauth+api-key` on a 
 - PUT or PATCH `/projects/{id-or-identifier}.json` with `edit_project` on an active project. The identifier remains fixed. Use `parent_id` to move the subtree. Compare nested positions, inherited roles and journals for issues that lose access to shared versions. Changes to publicity, module selection and member inheritance require their respective permissions and OAuth scopes. Invalid names, identifiers and parent choices return 422.
 - POST or PUT an empty body to `/projects/{id-or-identifier}/close.json` or `reopen.json` with `close_project`. These actions include descendants. Administrators can use `archive.json` and `unarchive.json`. Archiving fails if outside issues reference versions in the subtree. Unarchiving restores archived ancestors and preserves a closed ancestor's restriction.
 
-Successful updates and actions return 204. Keep production traffic, watched module removal, attachment fields and Ruby validation expressions on Rails. The standalone writer accepts at most 2,048 projects in a consistent nested set and 256 entries per submitted association list. Use visible shared versions, assignable members and public issue queries for new defaults. Initialize the [version notification queues](#project-version-writes) before moving projects with shared versions. Verify the new memberships and issue visibility before delivering the queued events.
+Successful updates and actions return 204. Keep production traffic, watched module removal, attachment field edits and Ruby validation expressions on Rails. The standalone writer accepts at most 2,048 projects in a consistent nested set and 256 entries per submitted association list. Use visible shared versions, assignable members and public issue queries for new defaults. Initialize the [version notification queues](#project-version-writes) before moving projects with shared versions. Verify the new memberships and issue visibility before delivering the queued events.
 
 #### Optional deletion queue
 
@@ -949,7 +949,7 @@ To retry a failed removal, use `python3 tools/python_core_project_jobs.py retry-
 
 Rails resolves deletion webhook subscriptions after the project links are gone. The Python worker removes those links and skips pending deliveries for deleted projects in the same transaction. It preserves other projects' subscriptions, completed deliveries and in-flight claims. Reconcile uncertain sends separately.
 
-The worker supports up to 256 projects and 32,768 related rows per job, subject to the SQLite limits above. It handles memberships, issues and journals, time entries, versions, custom values, queries, wiki history, news, documents, forums and local repository metadata. Check surviving shared-version references and unrelated projects when comparing with Rails. For Redmine attachments, follow the [physical cleanup instructions](#physical-cleanup). Keep Active Storage blobs, attachment custom fields, cross-project task trees, Git host records, sprint event history and plugin callbacks on Rails. Unsupported dependencies return 503 before scheduling or block the worker if added later.
+The worker supports up to 256 projects and 32,768 related rows per job, subject to the SQLite limits above. It handles memberships, issues and journals, time entries, versions, custom values, queries, wiki history, news, documents, forums and local repository metadata. Check surviving shared-version references and unrelated projects when comparing with Rails. For Redmine attachments, follow the [physical cleanup instructions](#physical-cleanup). Keep Active Storage blobs, cross-project task trees, Git host records, sprint event history and plugin callbacks on Rails. Unsupported dependencies return 503 before scheduling or block the worker if added later.
 
 #### Project deletion notifications
 
@@ -1059,6 +1059,8 @@ Renaming an issue attachment or changing its description leaves the issue histor
 Run `bundle exec rails test test/integration/api_test/python_core_test.rb -i /issue_attachment/` on SQLite. Compare each response, attachment metadata, issue state, watcher and journal rows, file digests, mail recipients and subjects, and webhook job arguments. Use a private directory for generated files.
 
 #### Physical cleanup
+
+When deleting owners, enable `REDMINE_PYTHON_CORE_ATTACHMENT_WRITE_MODE` for the same credential as the owner writer and initialize private storage if any files are present. This applies to attachment fields on projects, issues, time entries, documents, versions, users, groups and enumerations. Check both the field type and the attachment's `CustomValue` container. Missing or conflicting references block deletion. Time entries detached from an issue or moved to another issue retain their files. A transaction can remove at most 2,048 attachments across all selected owners. Keep attachment field edits and deletion of attachment field definitions on Rails.
 
 Use Redmine disk names with SHA-256 file digests and regular single-link files at the root or in `YYYY/MM` directories. Keep legacy digests and files larger than 64 MiB on Rails. Shared disk names retain the file until the last reference is removed. When deleting news, documents, versions or projects, enable both the parent writer and the attachment writer for the credential. A project job can verify up to 2,048 attachments with 64 MiB of distinct file content, within the SQLite time budget. Run the [project worker](#optional-deletion-queue) with `--files "$REDMINE_PYTHON_CORE_FILES"` for those projects.
 
@@ -1175,7 +1177,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, compare project attachment cleanup and custom field dependencies with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Compare project cleanup with Rails using `bundle exec rails test test/integration/api_test/python_core_test.rb -i /project_deletion/`. Check both shared files and the last reference after the worker runs. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

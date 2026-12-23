@@ -7,11 +7,10 @@ from python_catalog import USER_DEPENDENTS, USER_HISTORY, WriteOperation, anonym
 from python_core_auth import authenticated_snapshot, revoke_login_tokens
 from python_core_group_writes import _required
 from python_core_imports import cancel_staged
-from python_core_membership_writes import bounded_rows
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, query_parameters
 from python_core_storage import FileChanges
 from python_core_user_mail import enqueue
-from python_core_write_fields import prepare_fields, save_fields
+from python_core_write_fields import delete_fields, prepare_fields, save_fields
 from python_core_writes import WriteResponse, decode_body, identifier, unique_fields
 
 
@@ -63,23 +62,10 @@ def _memberships(db, uid):
 
 def _custom_values(db, uid, storage):
     if db.execute("""
-        SELECT 1 FROM active_storage_attachments WHERE
-            (record_type IN ('User','Principal') AND record_id=?) OR
-            (record_type='CustomValue' AND record_id IN (
-                SELECT id FROM custom_values WHERE customized_type='Principal' AND customized_id=?))
-        LIMIT 1
-    """, (uid, uid)).fetchone():
+        SELECT 1 FROM active_storage_attachments WHERE record_type IN ('User','Principal') AND record_id=? LIMIT 1
+    """, (uid,)).fetchone():
         raise ValueError("User has unsupported Active Storage attachments")
-    attachments = bounded_rows(db, """
-        SELECT a.id,cf.type,cf.field_format FROM attachments a JOIN custom_values cv ON cv.id=a.container_id
-        LEFT JOIN custom_fields cf ON cf.id=cv.custom_field_id
-        WHERE a.container_type='CustomValue' AND cv.customized_type='Principal' AND cv.customized_id=?
-        ORDER BY a.id
-    """, (uid,))
-    if any(row["type"] != "UserCustomField" or row["field_format"] != "attachment" for row in attachments):
-        raise ValueError("Ambiguous user custom field attachment")
-    storage.remove(db, [r["id"] for r in attachments])
-    db.execute("DELETE FROM custom_values WHERE customized_type='Principal' AND customized_id=?", (uid,))
+    delete_fields(db, "User", uid, storage)
     db.execute("""
         DELETE FROM custom_values WHERE value=? AND custom_field_id IN (
             SELECT id FROM custom_fields WHERE field_format='user')

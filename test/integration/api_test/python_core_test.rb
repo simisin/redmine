@@ -1651,6 +1651,60 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     admin&.destroy!
   end
 
+  test 'project deletion removes custom value files and preserves shared bytes like Rails' do
+    https!
+    set_tmp_attachments_directory
+    admin = User.generate!(:admin => true, :language => 'en')
+    project = Project.generate!
+    other = Project.generate!
+    issue = Issue.generate!(:project => project)
+    field = ProjectCustomField.generate!(:field_format => 'attachment')
+    issue_field = IssueCustomField.generate!(:field_format => 'attachment', :project_ids => [project.id],
+                                             :tracker_ids => [issue.tracker_id])
+    token = Token.create!(:user => admin, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    seed = [[project, field], [issue, issue_field]].map do |owner, definition|
+      content = SecureRandom.hex(16)
+      upload = mock_file_with_options(:original_filename => 'field.txt', :content_type => 'text/plain',
+                                      :content => content, :size => content.bytesize)
+      attachment = Attachment.create!(:author => admin, :file => upload)
+      value = CustomValue.create!(:customized => owner, :custom_field => definition, :value => attachment.id.to_s)
+      assert_equal value, attachment.reload.container
+      [attachment.id, content]
+    end
+    shared = Attachment.find(seed.last.first).copy(:container => nil)
+    shared.save!
+    CustomValue.create!(:customized => other, :custom_field => field, :value => shared.id.to_s)
+    unique_path = Attachment.find(seed.first.first).diskfile
+    path = "/projects/#{project.id}.json"
+    queries = PROJECT_STATE + ['SELECT id,container_type,container_id FROM attachments ORDER BY id',
+                               'SELECT id,customized_type,customized_id,value FROM custom_values ORDER BY id']
+    with_settings(:notified_events => []) do
+      result = native_responses([path], :auth_headers => headers, :writes => [['DELETE', nil]],
+                                :stored_state => queries, :run_deletion => true, :seed => seed).first
+      assert_equal 204, result.fetch('status')
+      perform_enqueued_jobs :only => [DestroyProjectJob, Mailer::DeliveryJob] do
+        delete path, :headers => headers
+        assert_response :no_content
+      end
+      assert_nil Project.find_by(:id => project.id)
+      assert_not File.exist?(unique_path)
+      assert_equal seed.last.last, File.binread(shared.reload.diskfile)
+      assert_equal [Digest::SHA256.file(shared.diskfile).hexdigest], result.fetch('disk_digests')
+      queries.zip(result.fetch('stored_state')).each do |sql, rows|
+        assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, sql
+      end
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    Project.find_by(:id => project.id)&.destroy! if project
+    other&.reload&.destroy!
+    issue_field&.destroy!
+    field&.destroy!
+    admin&.destroy!
+  end
+
   test 'project deletion matches Rails for populated subtrees and security notices' do
     https!
     admin = User.generate!(:admin => true, :language => 'en')
@@ -8193,11 +8247,12 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               python_core_storage.initialize(database, files)
               if seed:
                   with closing(sqlite3.connect(database)) as db:
-                      row = db.execute("SELECT disk_directory,disk_filename FROM attachments WHERE id=?", (seed[0],)).fetchone()
-                      target = files.joinpath(*row).resolve()
-                      assert target.is_relative_to(files)
-                      target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                      target.write_bytes(seed[1].encode())
+                      for aid, content in seed if isinstance(seed[0], list) else [seed]:
+                          row = db.execute("SELECT disk_directory,disk_filename FROM attachments WHERE id=?", (aid,)).fetchone()
+                          target = files.joinpath(row[0] or "", row[1]).resolve()
+                          assert target.is_relative_to(files)
+                          target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                          target.write_bytes(content.encode())
               if downloads:
                   with closing(sqlite3.connect(database)) as db:
                       for aid in {p.split("/")[3] for p in sys.argv[7:] if p.startswith("/attachments/download/")}:
@@ -8356,10 +8411,6 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       result["user_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
               if "/memberships" in path and path.endswith(("/new", "/edit")) and result["status"] == 200:
                   result["member_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
-              if binary:
-                  result["disk_digests"] = sorted(hashlib.sha256(p.read_bytes()).hexdigest()
-                                                  for p in files.rglob("*")
-                                                  if p.is_file() and p.name != python_core_storage.MARKER)
               if creation or updating or wiki:
                   result["notification_mail"] = []
                   queues = (python_core_wiki_mail.queue,) if wiki else (python_core_issue_mail.updates, python_core_issue_mail.queue)
@@ -8395,7 +8446,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   assert not python_core_project_jobs.run_next(database)
               if run_deletion and start["status"] == 204:
                   try:
-                      assert python_core_project_jobs.run_next(database)
+                      assert python_core_project_jobs.run_next(database, files if binary else None)
                       result["deletion_failed"] = False
                   except python_core_project_jobs.DeletionFailed:
                       result["deletion_failed"] = True
@@ -8403,6 +8454,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   _, email = python_core_project_mail._claim(database)
                   result.update(recipient=str(email["To"]), subject=str(email["Subject"]),
                                 notice=email.get_body(("plain",)).get_content().splitlines()[0])
+              if binary:
+                  result["disk_digests"] = sorted(hashlib.sha256(p.read_bytes()).hexdigest()
+                                                  for p in files.rglob("*")
+                                                  if p.is_file() and p.name != python_core_storage.MARKER)
               if writes:
                   with closing(sqlite3.connect(database)) as db:
                       if hooks:

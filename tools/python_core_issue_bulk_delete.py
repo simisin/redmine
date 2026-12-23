@@ -9,7 +9,7 @@ from python_catalog import MAX_VALUES, WriteOperation
 from python_core_auth import authenticated_snapshot
 from python_core_issue_bulk_form import STYLE, page
 from python_core_issue_deletion import (
-    apply_deletion, issue_required, prepare_deletion, selected_ids, selection, time_options,
+    apply_deletion, dependent_values, issue_required, prepare_deletion, selected_ids, selection, time_options,
 )
 from python_core_issue_includes import _rows
 from python_core_projects import InvalidProjectQuery
@@ -37,12 +37,17 @@ def _revision(db, batch, uid):
     """, batch.ids):
         digest.update(repr(tuple(entry)).encode())
     attachments = _rows(db, f"""
-        SELECT id,container_id,digest FROM attachments WHERE container_type='Issue'
-        AND container_id IN ({batch.marks}) ORDER BY id
+        SELECT a.*,v.customized_type,v.customized_id,v.custom_field_id,v.value
+        FROM attachments a LEFT JOIN custom_values v ON a.container_type='CustomValue' AND a.container_id=v.id
+        WHERE (a.container_type='Issue' AND a.container_id IN ({batch.marks}))
+           OR (a.container_type='CustomValue' AND a.container_id IN (
+               SELECT id FROM custom_values WHERE {dependent_values(batch.marks)}))
+        ORDER BY a.id
     """, batch.ids, MAX_VALUES)
     for attachment in attachments:
         digest.update(repr(tuple(attachment)).encode())
-    return digest.hexdigest(), len(attachments)
+    time_files = sum(row["customized_type"] == "TimeEntry" for row in attachments)
+    return digest.hexdigest(), (len(attachments) - time_files, time_files)
 
 
 def _review(db, batch, revision, attachments, *, error=False):
@@ -50,8 +55,9 @@ def _review(db, batch, revision, attachments, *, error=False):
     if error:
         parts.append('<p role="alert">Choose an available time option. A replacement issue must be in this '
                      'project and outside the deletion.</p>')
+    issue_files, time_files = attachments
     parts.append(f'<p class="warning">Issues to delete permanently · {len(batch.ids)}<br>'
-                 f'Attachments to remove · {attachments}<br>All subtasks are included, even in other projects.</p>'
+                 f'Attachments to remove · {issue_files}<br>All subtasks are included, even in other projects.</p>'
                  '<form action="/issues/bulk_delete" method="post">'
                  f'<input type="hidden" name="revision" value="{revision}">'
                  f'<h2>Selected issues ({len(batch.selected)})</h2><ul>')
@@ -61,6 +67,8 @@ def _review(db, batch, revision, attachments, *, error=False):
         parts.append(f'<li><input type="hidden" name="ids[]" value="{iid}">'
                      f'<a href="/issues/{iid}">#{iid}</a> {subject}</li>')
     parts.append('</ul>')
+    if time_files:
+        parts.append(f'<p>Additional attachments removed with deleted time entries · {time_files}</p>')
     if batch.hours > 0:
         parts.append(f'<fieldset><legend>Logged time ({batch.hours:g} hours)</legend>'
                      '<label><input type="radio" name="todo" value="destroy" required>Delete time entries</label>')

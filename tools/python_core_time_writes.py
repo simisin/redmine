@@ -12,6 +12,7 @@ from python_core_auth import authenticated_snapshot
 from python_core_issues import project_access
 from python_core_locale import language_settings
 from python_core_projects import InvalidProjectQuery, global_permission, permissions_for
+from python_core_storage import FileChanges
 from python_core_time_entries import BASE, COLUMNS, time_items
 from python_core_time_policy import activities, assignable, default_activity, duration, local_day, spent_date, validate_time
 from python_core_webhooks import enqueue_time_entry
@@ -240,11 +241,11 @@ def insert_time_entry(db, values, changes, stamp):
     return tid
 
 
-def remove_time(db, initial, hooks, now, *, limit=None):
+def remove_time(db, initial, hooks, now, storage, *, limit=None):
     tid = initial["id"]
     if hooks:
         enqueue_time_entry(db, {"id": initial["project_id"]}, tid, "time_entry.deleted", now, limit=limit)
-    delete_fields(db, "TimeEntry", tid)
+    delete_fields(db, "TimeEntry", tid, storage)
     if db.execute("DELETE FROM time_entries WHERE id=?", (tid,)).rowcount != 1:
         raise ValueError("Time entry deletion failed")
 
@@ -269,11 +270,12 @@ def persist_time(db, initial, result, hooks, now, *, limit=None):
 
 
 def change_time_entry(path: Path, route: re.Match, method: str, credential: tuple[bytes, bytes],
-                      query: bytes, headers: list, body: bytes, language: bytes, *, host: bytes) -> WriteResponse:
+                      query: bytes, headers: list, body: bytes, language: bytes, *, host: bytes, files=None) -> WriteResponse:
     if query or method == "DELETE" and body:
         raise InvalidProjectQuery
     attrs = decode_record("time_entry", headers, body)
-    with authenticated_snapshot(path, credential, operation=OPERATIONS[method]) as (db, caller):
+    with (FileChanges(path, files) as storage,
+          authenticated_snapshot(path, credential, operation=OPERATIONS[method]) as (db, caller)):
         access = project_access(db, caller=caller)
         initial = initial_time(db, route, access)
         if isinstance(initial, WriteResponse):
@@ -282,7 +284,7 @@ def change_time_entry(path: Path, route: re.Match, method: str, credential: tupl
         hooks = settings.get("webhooks_enabled") == "1"
         now = datetime.now(UTC)
         if method == "DELETE":
-            remove_time(db, initial, hooks, now)
+            remove_time(db, initial, hooks, now, storage)
             return WriteResponse(204)
         errors = []
         result = time_attributes(db, access, initial, attrs, settings, now, errors)

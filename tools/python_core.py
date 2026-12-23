@@ -726,6 +726,7 @@ class PythonCore:
                     nometa = any(k == b"x-redmine-nometa" for k, _ in headers)
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
+                    storage = self.files if credential and _accepts(self.attachment_write_mode, credential[0]) else None
                     if file_page or roadmap:
                         file_writes = (self.files is not None and _accepts(self.file_write_mode, header)
                                        and _accepts(self.attachment_write_mode, header))
@@ -733,7 +734,7 @@ class PythonCore:
                         result = await asyncio.to_thread(
                             project_deletion, self.database, credential, deletion, method, raw_query, headers, self.host,
                             bytes(payload), _accepts(self.project_write_mode, header),
-                            self.files if _accepts(self.attachment_write_mode, header) else None, scope.get("client"),
+                            storage, scope.get("client"),
                         )
                     elif management or directory or overview or activity:
                         features = {
@@ -754,7 +755,7 @@ class PythonCore:
                     elif forum:
                         options = ForumOptions(
                             _accepts(self.forum_write_mode, header),
-                            self.files if _accepts(self.attachment_write_mode, header) else None,
+                            storage,
                             self.files is not None and _accepts(self.download_mode, header),
                             _accepts(self.wiki_mode, header), _accepts(self.issue_mode, header), self.thumbnails,
                         )
@@ -765,7 +766,6 @@ class PythonCore:
                     elif content:
                         news = content["module"] == "news"
                         writable = _accepts(self.news_write_mode if news else self.document_write_mode, header)
-                        storage = self.files if _accepts(self.attachment_write_mode, header) else None
                         options = ContentOptions(
                             writable, _accepts(self.news_comment_mode, header),
                             storage is not None and (writable if news else _accepts(self.document_attachment_mode, header)),
@@ -802,10 +802,10 @@ class PythonCore:
                                 files=_accepts(self.file_mode, header), upload=file_writes, thumbnails=self.thumbnails,
                                 downloads=self.files is not None and _accepts(self.download_mode, header),
                             )
-                            handler = partial(roadmap_admin, self.database, roadmap, language=language,
+                            handler = partial(roadmap_admin, self.database, roadmap, language=language, files=storage,
                                               writable=_accepts(self.roadmap_write_mode, header), content=content)
                         elif field_page:
-                            handler = partial(field_admin, self.database, field_page, language=language,
+                            handler = partial(field_admin, self.database, field_page, language=language, files=storage,
                                               writable=_accepts(self.field_admin_write_mode, header))
                         elif workflow_page:
                             handler = partial(workflow_admin, self.database, workflow_page, language=language,
@@ -820,7 +820,7 @@ class PythonCore:
                                               writable=_accepts(self.membership_write_mode, header))
                         elif group_page:
                             header = credential[0] if credential else b""
-                            handler = partial(group_admin, self.database, group_page, language=language,
+                            handler = partial(group_admin, self.database, group_page, language=language, files=storage,
                                               writable=_accepts(self.group_write_mode, header),
                                               projects=_accepts(self.membership_mode, header),
                                               grants=_accepts(self.membership_write_mode, header))
@@ -833,7 +833,7 @@ class PythonCore:
                                               grants=_accepts(self.membership_write_mode, header),
                                               groups=_accepts(self.group_write_mode, header),
                                               imports=_accepts(self.user_import_mode, header),
-                                              files=self.files if _accepts(self.attachment_write_mode, header) else None)
+                                              files=storage)
                         elif wizard:
                             handler = partial(import_page, self.database, wizard, language=language,
                                               issues=allow_issues, time=allow_time_import, users=allow_users,
@@ -842,7 +842,7 @@ class PythonCore:
                                               versions=_accepts(self.version_write_mode, header),
                                               categories=_accepts(self.category_write_mode, header))
                         elif time_page:
-                            handler = partial(time_form, self.database, time_page, language=language,
+                            handler = partial(time_form, self.database, time_page, language=language, files=storage,
                                               writable=_accepts(self.time_entry_write_mode, header),
                                               queries=_accepts(self.query_mode, header),
                                               query_writes=_accepts(self.query_write_mode, header))
@@ -854,8 +854,7 @@ class PythonCore:
                                               can_watch=_accepts(self.watcher_mode, header),
                                               can_log=_accepts(self.time_entry_write_mode, header))
                         elif delete_form:
-                            files = self.files if _accepts(self.attachment_write_mode, header) else None
-                            handler = partial(bulk_delete, self.database, files=files)
+                            handler = partial(bulk_delete, self.database, files=storage)
                         elif bulk:
                             handler = partial(bulk_editor, self.database, bulk, language=language,
                                               allow_copy=allow_copy, allow_edit=allow_edit)
@@ -873,7 +872,7 @@ class PythonCore:
                         result = await asyncio.to_thread(
                             issue_editor, self.database, issue_form, method, credential, raw_query, headers,
                             bytes(payload), language, host=self.host, thumbnails=self.thumbnails,
-                            files=self.files if _accepts(self.attachment_write_mode, header) else None,
+                            files=storage,
                             downloads=self.files is not None and _accepts(self.download_mode, header),
                             allow_time=_accepts(self.time_entry_write_mode, header), creating=creating,
                             wiki_enabled=_accepts(self.wiki_mode, header),
@@ -882,7 +881,6 @@ class PythonCore:
                             return await respond(result.status, result.content, result.headers())
                         return await respond(result.status, result.body, result.response_headers("json"))
                     if editor:
-                        storage = self.files if _accepts(self.attachment_write_mode, header) else None
                         result = await asyncio.to_thread(
                             wiki_editor, self.database, editor, method, credential, raw_query, headers, bytes(payload),
                             language, host=self.host, files=storage, thumbnails=self.thumbnails,
@@ -910,7 +908,6 @@ class PythonCore:
                     if resource_write:
                         route = (wiki_action or relation or resource or time_entry or time_issue or membership or group
                                  or user or group_users or project or action or linked or binary or document_upload or comment)
-                        storage = self.files if _accepts(self.attachment_write_mode, credential[0]) else None
                         if binary:
                             if self.uploads.locked():
                                 return await respond(503)
@@ -950,15 +947,15 @@ class PythonCore:
                             writer = partial(change_user, host=self.host, avatar_server=self.avatar_server,
                                              allow_groups=_accepts(self.group_write_mode, credential[0]))
                         elif group or group_users:
-                            writer = partial(change_group, host=self.host)
+                            writer = partial(change_group, host=self.host, files=storage)
                         elif membership:
                             writer = partial(change_membership, host=self.host)
                         elif time_entry or time_issue:
-                            writer = partial(change_time_entry, host=self.host)
+                            writer = partial(change_time_entry, host=self.host, files=storage)
                         elif relation:
                             writer = partial(change_relation, host=self.host)
                         elif version:
-                            writer = partial(change_version, host=self.host)
+                            writer = partial(change_version, host=self.host, files=storage)
                         else:
                             writer = change_category
                         if not binary:

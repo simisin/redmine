@@ -15,6 +15,7 @@ from python_core_issue_includes import _rows
 from python_core_issues import project_access
 from python_core_locale import language_settings
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
+from python_core_storage import FileChanges
 from python_core_time_list import time_list
 from python_core_time_form import CUSTOM, SCALAR, activity_options, form_attributes, log_projects, time_fields
 from python_core_time_new import new_time
@@ -107,7 +108,7 @@ def _describe(db, access, rows, language):
         yield dict(row, person=people[row["user_id"]]["name"], project_name=names[row["project_id"]])
 
 
-def _save(db, access, rows, attrs, language, *, deleting=False):
+def _save(db, access, rows, attrs, language, storage, *, deleting=False):
     settings = time_settings(db)
     hooks = settings.get("webhooks_enabled") == "1"
     now = datetime.now(UTC)
@@ -116,7 +117,7 @@ def _save(db, access, rows, attrs, language, *, deleting=False):
     limit = DeliveryLimit()
     for initial in rows:
         if deleting:
-            remove_time(db, initial, hooks, now, limit=limit)
+            remove_time(db, initial, hooks, now, storage, limit=limit)
             destinations.add(initial["project_id"])
             continue
         errors = []
@@ -134,7 +135,7 @@ def _save(db, access, rows, attrs, language, *, deleting=False):
     return WriteResponse(302, location=(base + "/time_entries").encode())
 
 
-def time_form(path, route, method, credential, query, headers, body, *, host, language, writable, queries, query_writes):
+def time_form(path, route, method, credential, query, headers, body, *, host, language, writable, queries, query_writes, files=None):
     action = route["action"]
     if not action and not route["id"]:
         if route["suffix"] == "/new" or method == "POST":
@@ -158,7 +159,8 @@ def time_form(path, route, method, credential, query, headers, body, *, host, la
     operation = None
     if saving:
         operation = WriteOperation.DELETE_TIME_ENTRY if deleting else WriteOperation.UPDATE_TIME_ENTRY
-    with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
+    with (FileChanges(path, files) as storage,
+          authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
         access = project_access(db, caller=caller)
         rows, stored, revision = _load(db, access, ids, "delete" if deleting else "edit")
         editable = writable and all(editable_time(db, access, row) for row in rows)
@@ -177,7 +179,7 @@ def time_form(path, route, method, credential, query, headers, body, *, host, la
             if (saving and params.pop("confirm", None) != "1") or params:
                 raise InvalidProjectQuery
             if saving:
-                return _save(db, access, rows, {}, language, deleting=True)
+                return _save(db, access, rows, {}, language, storage, deleting=True)
             return html.review(list(_describe(db, access, rows, language)), ids, revision)
 
         projects = {row["project_id"] for row in rows}
@@ -202,6 +204,6 @@ def time_form(path, route, method, credential, query, headers, body, *, host, la
         assign = len(ids) == 1 and all(access.permits(pid, "log_time_for_other_users") for pid in selected)
         if saving:
             attrs = form_attributes(pairs, len(ids) == 1, fields, available, assign)
-            return _save(db, access, rows, attrs, language)
+            return _save(db, access, rows, attrs, language, storage)
         return html.editor(list(_describe(db, access, rows, language)), ids, revision, destinations,
                            target, available, fields, assign)

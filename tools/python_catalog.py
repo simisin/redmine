@@ -636,7 +636,7 @@ class WriteOperation(Enum):
     UPDATE_ENUMERATION = frozenset(_ENUM_ORDER | _ENUM_VALUES | {
         (sqlite3.SQLITE_UPDATE, "enumerations", column) for column in ("name", "active")
     })
-    DELETE_ENUMERATION = frozenset(_ENUM_ORDER | {
+    DELETE_ENUMERATION = frozenset(_REMOVE_FILES | _ENUM_ORDER | {
         (sqlite3.SQLITE_DELETE, "enumerations", None), (sqlite3.SQLITE_DELETE, "custom_values", None),
         (sqlite3.SQLITE_UPDATE, "issues", "priority_id"), (sqlite3.SQLITE_UPDATE, "issues", "lock_version"),
         (sqlite3.SQLITE_UPDATE, "documents", "category_id"), (sqlite3.SQLITE_UPDATE, "time_entries", "activity_id"),
@@ -646,7 +646,7 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_INSERT, "enumerations", None), (sqlite3.SQLITE_UPDATE, "enumerations", "active"),
         (sqlite3.SQLITE_UPDATE, "time_entries", "activity_id"),
     })
-    RESET_ACTIVITIES = frozenset({
+    RESET_ACTIVITIES = frozenset(_REMOVE_FILES | {
         (sqlite3.SQLITE_DELETE, "enumerations", None), (sqlite3.SQLITE_DELETE, "custom_values", None),
         (sqlite3.SQLITE_UPDATE, "time_entries", "activity_id"),
     })
@@ -763,7 +763,7 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "custom_values", "value"),
         (sqlite3.SQLITE_DELETE, "custom_values", None),
     })
-    DELETE_GROUP = frozenset(_REMOVE_GROUP_USERS | {
+    DELETE_GROUP = frozenset(_REMOVE_FILES | _REMOVE_GROUP_USERS | {
         (sqlite3.SQLITE_DELETE, "users", None),
         (sqlite3.SQLITE_DELETE, "watchers", None),
         (sqlite3.SQLITE_UPDATE, "issues", "assigned_to_id"),
@@ -815,7 +815,7 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "custom_values", "value"),
         (sqlite3.SQLITE_DELETE, "custom_values", None),
     })
-    DELETE_TIME_ENTRY = frozenset(_WEBHOOK | {
+    DELETE_TIME_ENTRY = frozenset(_REMOVE_FILES | _WEBHOOK | {
         (sqlite3.SQLITE_DELETE, "time_entries", None),
         (sqlite3.SQLITE_DELETE, "custom_values", None),
     })
@@ -840,7 +840,7 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "versions", "status"),
         (sqlite3.SQLITE_UPDATE, "versions", "updated_on"),
     })
-    DELETE_VERSION = frozenset(_WEBHOOK | {
+    DELETE_VERSION = frozenset(_REMOVE_FILES | _WEBHOOK | {
         (sqlite3.SQLITE_UPDATE, "projects", "default_version_id"),
         (sqlite3.SQLITE_DELETE, "versions", None),
         (sqlite3.SQLITE_DELETE, "custom_values", None),

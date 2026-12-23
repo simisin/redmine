@@ -4,6 +4,8 @@
 import hashlib
 import re
 
+from python_core_custom_attachments import custom_file_filter
+
 DIRECT = (
     "issues", "versions", "time_entries", "enumerations", "queries", "documents", "news", "issue_categories",
     "boards", "repositories", "projects_webhooks", "issue_board_limits", "project_sprints",
@@ -78,8 +80,6 @@ def _inventory(ids):
     blockers = {
         "attachments": _typed("container", files),
         "active_storage_attachments": _typed("record", files),
-        "custom_values": f"({_typed('customized', values)}) AND value IS NOT NULL AND value<>'' "
-                         "AND custom_field_id IN (SELECT id FROM custom_fields WHERE field_format='attachment')",
         "watchers": f"(watchable_type='Project' AND watchable_id IN ({projects})) OR "
                     f"(watchable_type='EnabledModule' AND watchable_id IN (SELECT id FROM enabled_modules WHERE {owned}))",
         "project_sprint_events": f"project_sprint_id IN ({sprints})",
@@ -139,6 +139,8 @@ class ProjectContent:
         selectors, blockers, references, repos = _inventory(ids)
         _schema_guard(db, blockers, repos)
         self.storage = storage
+        custom = custom_file_filter(db, selectors["custom_values"], ids)
+        blockers["attachments"] += f" OR ({custom})"
         if storage and storage.root is not None and not legacy:
             selectors["attachments"] = blockers.pop("attachments")
         for table, where in blockers.items():

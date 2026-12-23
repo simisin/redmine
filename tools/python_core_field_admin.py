@@ -13,6 +13,7 @@ from python_core_field_forms import InvalidField, StaleField, heading
 from python_core_issue_bulk_form import page
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
 from python_core_role_admin import READ
+from python_core_storage import FileChanges
 from python_core_writes import check_form_request, decode_body, identifier, unique_fields
 
 FIELD_ADMIN = re.compile(
@@ -65,7 +66,7 @@ def _submission(route, method, headers, host, body):
     return method, meta, [(k, v) for k, v in pairs if k not in META]
 
 
-def field_admin(path, route, method, credential, query, headers, body, *, host, language, writable):
+def field_admin(path, route, method, credential, query, headers, body, *, host, language, writable, files=None):
     writing = method not in READ
     if not writable and (writing or route["new"] or route["edit"]):
         raise ProjectUnavailable
@@ -83,17 +84,18 @@ def field_admin(path, route, method, credential, query, headers, body, *, host, 
         operation = _operation(route, method)
         token = meta.pop("revision", "")
     try:
-        with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
+        with (FileChanges(path, files) as storage,
+              authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
             if route["project"]:
                 if params != ({"tab": "activities"} if route["settings"] == "settings" else {}):
                     raise InvalidProjectQuery
-                return activities(db, caller, route["project"], method, meta, pairs, writable, token)
+                return activities(db, caller, route["project"], method, meta, pairs, writable, token, storage)
             if not caller.admin:
                 raise ProjectUnavailable
             raw = route["id"] or route["field"]
             key = identifier(raw) if raw else None
             if route["kind"] == "enumerations":
-                return enumerations(db, caller.uid, key, method, params, meta, pairs, writable, token, route["new"])
+                return enumerations(db, caller.uid, key, method, params, meta, pairs, writable, token, route["new"], storage)
             option = identifier(route["option"]) if route["option"] else None
             return fields(db, caller.uid, key, method, params, meta, pairs, writable, token,
                           new=bool(route["new"]), nested=bool(route["field"]), option=option)
