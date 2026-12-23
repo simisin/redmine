@@ -16,7 +16,7 @@ from python_core_issue_fields import check_custom, custom_html, field_choices
 from python_core_issue_list import _select
 from python_core_locale import LOCALES
 from python_core_membership_writes import bounded_rows
-from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, query_parameters
+from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, field_owner, query_parameters
 from python_core_time_html import TIME_STYLE, _hidden
 from python_core_time_policy import ZONES, local_day
 from python_core_user_policy import user_policy
@@ -44,22 +44,25 @@ NOTICES = {"all": "All events", "selected": "Selected projects", "only_my_events
 YES_NO = {"0": "No", "1": "Yes"}
 
 
-def principal_controls(db, uid, today, model):
+def principal_controls(db, uid, today, model, *, visible_roles=None):
     values = defaultdict(list)
     for fid, value in bounded_rows(db, """
         SELECT custom_field_id,value FROM custom_values
-        WHERE customized_type='Principal' AND customized_id=? ORDER BY id
-    """, (uid,)):
+        WHERE customized_type=? AND customized_id=? ORDER BY id
+    """, (field_owner(model), uid)):
         if value:
             values[fid].append(value)
     fields = bounded_rows(db, """
-        SELECT id,name,field_format,multiple,is_required,default_value,regexp,format_store,possible_values
+        SELECT id,name,field_format,multiple,is_required,default_value,regexp,format_store,possible_values,visible
         FROM custom_fields WHERE type=? ORDER BY position,id
     """, (model + "CustomField",), MAX_ROWS)
     controls = {}
     count = 0
     for field in fields:
         fid = _id(field["id"])
+        if visible_roles is not None and not field["visible"] and not any(
+                r[0] in visible_roles for r in db.execute("SELECT role_id FROM custom_fields_roles WHERE custom_field_id=?", (fid,))):
+            continue
         kind = field["field_format"]
         if kind not in FORMATS or kind in ("attachment", "user", "version") or field["regexp"]:
             continue

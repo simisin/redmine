@@ -1762,6 +1762,81 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native role admin permissions report matches Rails in each locale' do
+    admin = User.find(1)
+    language = admin.language
+    token = Token.create!(:user => admin, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('admin', 'admin')
+    paths = ['/roles/permissions.csv', '/roles/permissions.csv?ids[]=4&ids[]=3&ids[]=5&encoding=UTF-8']
+    %w(en fr ja).each do |locale|
+      admin.update_column(:language, locale)
+      results = native_responses(paths, :auth_headers => headers)
+      paths.zip(results).each do |path, result|
+        assert_equal 200, result['status'], "#{locale} #{path}"
+        get path
+        assert_response :success
+        assert_equal response.body.b, Base64.strict_decode64(result.fetch('role_csv')), "#{locale} #{path}"
+      end
+    end
+  ensure
+    admin&.update_column(:language, language)
+    token&.destroy!
+    User.current = nil
+  end
+
+  test 'native role admin and project settings match Rails stored grants and defaults' do
+    log_user('admin', 'admin')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    role = Role.generate!(:name => 'Dispatch')
+    url = "/roles/#{role.id}"
+    sql = [
+      "SELECT name,position,assignable,issues_visibility,users_visibility,time_entries_visibility," \
+      "all_roles_managed,permissions,settings FROM roles ORDER BY id",
+      "SELECT role_id,managed_role_id FROM roles_managed_roles ORDER BY 1,2",
+      "SELECT tracker_id,old_status_id,new_status_id,assignee,author,type,field_name,rule FROM workflows " \
+      "WHERE role_id=(SELECT id FROM roles WHERE name='Planning') ORDER BY 1,2,3,4,5,6,7,8",
+      "SELECT name,homepage,description,is_public,default_assigned_to_id FROM projects WHERE id=1",
+      "SELECT tracker_id FROM projects_trackers WHERE project_id=1 ORDER BY 1"
+    ]
+    paths = [
+      '/roles/new?copy=2', '/roles', "#{url}/edit", url, '/roles/permissions', '/roles/permissions',
+      "#{url}/edit", url, '/projects/1/settings/info', '/projects/1', '/projects/1/settings/issues', '/projects/1'
+    ]
+    writes = [
+      ['GET', nil], ['POST', {'role[name]' => 'Planning', 'copy_workflow_from' => '2',
+                              'role[permissions][]' => %w[view_issues edit_issues]}],
+      ['GET', nil], ['PUT', {'role[permissions][]' => %w[view_issues manage_members],
+                             'role[all_roles_managed]' => '0', 'role[managed_role_ids][]' => ['2'],
+                             'role[permissions_all_trackers][view_issues]' => '0',
+                             'role[permissions_tracker_ids][view_issues][]' => %w[1 3],
+                             'role[assignable]' => '0', 'role[position]' => '1'}],
+      ['GET', nil], ['POST', {'permissions[2][]' => %w[view_issues manage_members], 'permissions[5][]' => ['view_issues']}],
+      ['GET', nil], ['DELETE', {'confirm' => '1'}],
+      ['GET', nil], ['PATCH', {'project[homepage]' => 'https://example.org/', 'project[description]' => 'Planning'}],
+      ['GET', nil], ['PATCH', {'tab' => 'issues', 'project[tracker_ids][]' => %w[1 2], 'project[default_assigned_to_id]' => '2'}]
+    ]
+    results = native_responses(paths, :auth_headers => headers, :writes => writes, :stored_state => sql)
+    assert_equal [200, 302] * 6, results.pluck('status')
+    Role.transaction do
+      paths.zip(writes, results).each do |path, (method, params), result|
+        process method.downcase.to_sym, path, :params => params && Rack::Utils.parse_nested_query(URI.encode_www_form(params))
+        assert_equal response.status, result['status'], path
+        next unless params
+
+        sql.zip(result['stored_state']).each do |statement, rows|
+          assert_equal Role.connection.select_rows(statement), rows, "#{path} #{statement}"
+        end
+      end
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    role&.reload&.destroy!
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native member admin matches Rails user projects and project role changes' do
     log_user('admin', 'admin')
     token = Token.create!(:user => User.find(1), :action => 'api')
@@ -7386,7 +7461,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            account_mode=mode, profile_mode=mode, project_mode=mode, issue_mode=mode, watcher_mode=mode,
                            time_entry_mode=mode, time_entry_write_mode=mode, query_mode=mode, query_write_mode=mode,
                            membership_mode=mode,
-                           membership_write_mode=mode, role_mode=mode, group_mode=mode, group_write_mode=mode,
+                           membership_write_mode=mode, role_mode=mode, role_write_mode=mode, group_mode=mode, group_write_mode=mode,
                            user_write_mode=mode, user_delete_mode=mode, user_bulk_mode=mode,
                            relation_mode=mode, relation_write_mode=mode, category_mode=mode, category_write_mode=mode,
                            version_mode=mode, version_write_mode=mode, project_write_mode=mode,
@@ -7429,6 +7504,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           body = urlencode(dict(params, revision=revision, next="1")).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
+                      elif (path.startswith("/roles") or path.startswith("/projects/") and path.count("/") == 2) and not path.endswith((".json", ".xml")):
+                          body = urlencode(dict(params, revision=output[-1]["settings_revision"]), doseq=True).encode()
+                          media = b"application/x-www-form-urlencoded"
+                          request_headers.append((b"origin", b"https://www.example.com"))
                       elif path == "/groups" or path.startswith("/groups/") and not path.endswith((".json", ".xml")):
                           body = urlencode(dict(params, revision=output[-1]["group_revision"]), doseq=True).encode()
                           media = b"application/x-www-form-urlencoded"
@@ -7468,6 +7547,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               assert not parts[-1].get("more_body")
               response = b"".join(part["body"] for part in parts)
               result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
+              if path == "/roles/permissions.csv":
+                  result["role_csv"] = base64.b64encode(response).decode()
+              elif (path.startswith("/roles") or path.startswith("/projects/") and "/settings/" in path) and b'name="revision" value="' in response:
+                  result["settings_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
               if path.startswith("/groups") and not path.endswith((".json", ".xml")) and result["status"] == 200:
                   result["group_html"] = response.decode()
                   if 'name="revision" value="' in result["group_html"]:

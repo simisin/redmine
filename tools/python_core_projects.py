@@ -432,10 +432,10 @@ RELATED = {
 }
 
 
-def tracker_ids(raw: str | None, permission: str = "view_issues") -> set[int] | None:
+def tracker_settings(raw: str | None) -> tuple[dict, dict]:
     """Accept the two tracker maps emitted by Role#set_permission_trackers."""
     if raw in (None, "", "--- {}\n"):
-        return None
+        return {}, {}
     if not isinstance(raw, str) or not raw.startswith("---\n") or len(raw) > 16384:
         raise ValueError("Unsupported role settings")
     flags = {}
@@ -461,6 +461,11 @@ def tracker_ids(raw: str | None, permission: str = "view_issues") -> set[int] | 
             raise ValueError("Unsupported tracker settings")
     if flags.keys() != trackers.keys() or not flags:
         raise ValueError("Incomplete tracker settings")
+    return flags, trackers
+
+
+def tracker_ids(raw: str | None, permission: str = "view_issues") -> set[int] | None:
+    flags, trackers = tracker_settings(raw)
     return trackers[permission] if flags.get(permission) == "0" else None
 
 

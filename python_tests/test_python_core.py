@@ -5380,6 +5380,199 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return credentials
 
+    def _role_admin_credentials(self):
+        oauth, key = self._project_write_credentials()
+        self.db.executescript("""
+            ALTER TABLE workflows ADD COLUMN field_name TEXT;
+            ALTER TABLE workflows ADD COLUMN rule TEXT;
+            INSERT INTO workflows VALUES('WorkflowTransition',8,1,1,2,0,1,NULL,NULL),
+              ('WorkflowPermission',8,2,1,0,0,0,'subject','required');
+            UPDATE users SET language='en' WHERE id=23;
+        """)
+        return tuple({**h, "Origin": "https://redmine.example"} for h in (oauth, key))
+
+    def _role_admin_client(self, **options):
+        modes = dict.fromkeys(("role_mode", "role_write_mode", "project_mode", "project_write_mode",
+                               "membership_mode", "membership_write_mode"), "oauth+api-key")
+        return self._account_client(**(modes | options))
+
+    async def test_role_admin_modes_and_builtins(self):
+        oauth, key = self._role_admin_credentials()
+        async with self._account_client() as client:
+            self.assertEqual(404, (await client.get("/roles", headers=key)).status_code)
+        async with self._role_admin_client(role_write_mode="off") as client:
+            self.assertEqual(401, (await client.get("/roles")).status_code)
+            self.assertEqual(403, (await client.get("/roles", headers=oauth)).status_code)
+            self.assertNotIn("New role", (await client.get("/roles", headers=key)).text)
+            self.assertEqual(403, (await client.get("/roles/8/edit", headers=key)).status_code)
+            self.assertEqual(403, (await client.post("/roles", headers=key, data={"role[name]": "Test"})).status_code)
+            self.assertNotIn("Save permissions", (await client.get("/roles/permissions", headers=key)).text)
+        async with self._role_admin_client() as client:
+            self.db.executescript("UPDATE oauth_access_tokens SET resource_owner_id=23,scopes='view_members';")
+            self.assertEqual(403, (await client.get("/roles/permissions.csv", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='admin';")
+            directory = await client.get("/roles", headers=oauth)
+            self.assertIn("Reviewer &amp; editor", directory.text)
+            self.assertEqual(1, directory.text.count("No workflow defined"))
+            self.assertEqual(404, (await client.get("/roles/66/edit", headers=key)).status_code)
+            anonymous = await client.get("/roles/5/edit", headers=key)
+            self.assertNotIn('name="role[name]"', anonymous.text)
+            self.assertNotIn('value="add_project"', anonymous.text)
+            self.assertNotIn("Delete role", anonymous.text)
+            self.assertIn('value="add_project"', (await client.get("/roles/10/edit", headers=key)).text)
+            revision = await self._group_revision(client, key, "/roles/5/edit")
+            data = {"revision": revision, "role[permissions][]": "manage_members"}
+            self.assertEqual(403, (await client.patch("/roles/5", headers=key, data=data)).status_code)
+            data = {"revision": revision, "_method": "delete", "confirm": "1"}
+            self.assertEqual(403, (await client.post("/roles/5", headers=key, data=data)).status_code)
+            used = await client.get("/roles/8/edit", headers=key)
+            self.assertIn("/projects/1/settings/members", used.text)
+            data["revision"] = await self._group_revision(client, key, "/roles/8/edit")
+            self.assertEqual(422, (await client.post("/roles/8", headers=key, data=data)).status_code)
+
+    async def test_role_admin_copy_tracker_delegation_order_and_delete(self):
+        _, key = self._role_admin_credentials()
+        async with self._role_admin_client() as client:
+            revision = await self._group_revision(client, key, "/roles/new?copy=8")
+            data = {"revision": revision, "role[name]": "Delivery <QA>", "role[managed_role_ids][]": "8",
+                    "role[all_roles_managed]": "0", "role[default_time_entry_activity_id]": "1",
+                    "role[permissions][]": ["view_issues", "manage_members"],
+                    "role[permissions_all_trackers][view_issues]": "0",
+                    "role[permissions_tracker_ids][view_issues][]": ["1", "2"], "copy_workflow_from": "8"}
+            invalid = {**key, "Origin": "https://wrong.example"}
+            self.assertEqual(403, (await client.post("/roles", headers=invalid, data=data)).status_code)
+            for field, value, code in (("role[name]", "Manager", 422), ("role[builtin]", "2", 400),
+                                       ("role[managed_role_ids][]", "10", 403),
+                                       ("role[permissions_tracker_ids][view_issues][]", "3", 403),
+                                       ("role[default_time_entry_activity_id]", "2", 403)):
+                bad = {**data, field: value}
+                self.assertEqual(code, (await client.post("/roles", headers=key, data=bad)).status_code, field)
+            self.assertEqual(302, (await client.post("/roles", headers=key, data=data)).status_code)
+            self.assertEqual(409, (await client.post("/roles", headers=key, data=data)).status_code)
+            row = self.db.execute("SELECT id,position,settings FROM roles WHERE name='Delivery <QA>'").fetchone()
+            rid, position, settings = row
+            self.assertEqual(3, position)
+            self.assertIn("  - '2'", settings)
+            self.assertEqual([(rid, 8)], self.db.execute("SELECT * FROM roles_managed_roles").fetchall())
+            self.assertEqual((2,), self.db.execute("SELECT COUNT(*) FROM workflows WHERE role_id=?", (rid,)).fetchone())
+            url = f"/roles/{rid}"
+            self.assertIn("Delivery &lt;QA&gt;", (await client.get(url + "/edit", headers=key)).text)
+            change = {"role[position]": "1", "revision": await self._group_revision(client, key, url + "/edit")}
+            self.assertEqual(302, (await client.patch(url, headers=key, data=change)).status_code)
+            self.assertEqual((rid,), self.db.execute("SELECT id FROM roles WHERE builtin=0 ORDER BY position").fetchone())
+            delete = {"revision": await self._group_revision(client, key, url + "/edit"), "_method": "delete"}
+            self.assertEqual(422, (await client.post(url, headers=key, data=delete)).status_code)
+            self.assertEqual(302, (await client.post(url, headers=key, data={**delete, "confirm": "1"})).status_code)
+            for table in ("workflows", "roles_managed_roles"):
+                self.assertFalse(self.db.execute(f"SELECT 1 FROM {table} WHERE role_id=?", (rid,)).fetchone())
+            self.assertEqual([(9, 1), (8, 2)], self.db.execute(
+                "SELECT id,position FROM roles WHERE builtin=0 ORDER BY position").fetchall())
+
+    async def test_role_admin_matrix_atomicity_export_and_live_grants(self):
+        oauth, key = self._role_admin_credentials()
+        self.db.executescript("UPDATE oauth_access_tokens SET scopes='manage_members';")
+        async with self._role_admin_client() as client:
+            members = "/projects/1/settings/members"
+            self.assertEqual(200, (await client.get(members, headers=oauth)).status_code)
+            report = "/roles/permissions"
+            revision = await self._group_revision(client, key, report + "?ids[]=9&ids[]=5")
+            csv = await client.get(report + ".csv?ids[]=9&ids[]=5&encoding=UTF-8", headers=key)
+            self.assertEqual(200, csv.status_code)
+            self.assertIn("permissions.csv", csv.headers["content-disposition"])
+            self.assertEqual("Module,Permissions,Manager,Anonymous", csv.content.decode("utf-8-sig").splitlines()[0])
+            self.assertEqual(400, (await client.get(report + ".csv?ids[]=91", headers=key)).status_code)
+            data = {"revision": revision, "permissions[9][]": "view_issues", "permissions[5][]": "manage_members"}
+            self.assertEqual(403, (await client.post(report, headers=key, data=data)).status_code)
+            self.assertEqual(200, (await client.get(members, headers=oauth)).status_code)
+            data["permissions[5][]"] = ""
+            self.assertEqual(302, (await client.post(report, headers=key, data=data)).status_code)
+            self.assertEqual(403, (await client.get(members, headers=oauth)).status_code)
+            self.assertEqual(409, (await client.post(report, headers=key, data=data)).status_code)
+            self.assertEqual([], (await client.get("/roles/5.json", headers=key)).json()["role"]["permissions"])
+
+    async def test_project_settings_permissions_visibility_and_changes(self):
+        oauth, key = self._role_admin_credentials()
+        path = "/projects/cookbook"
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,position,type,name,visible,multiple,field_format) VALUES
+                (80,1,'ProjectCustomField','Internal tag',0,0,'string'),
+                (81,2,'ProjectCustomField','Project tag',1,0,'string');
+            UPDATE roles SET permissions=permissions || '- :edit_project\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='edit_project';
+        """)
+        async with self._role_admin_client(project_write_mode="off") as client:
+            self.assertNotIn("Save settings", (await client.get(path + "/settings", headers=key)).text)
+            self.assertEqual(403, (await client.patch(path, headers=key, data={"tab": "info"})).status_code)
+        async with self._role_admin_client() as client:
+            form = await client.get(path + "/settings?tab=info", headers=oauth)
+            self.assertIn("Project tag", form.text)
+            self.assertNotIn("Internal tag", form.text)
+            self.assertNotIn("Modules", form.text)
+            self.assertNotIn("Members", form.text)
+            self.assertEqual(403, (await client.get("/projects/4/settings", headers=key)).status_code)
+            self.assertIn("Edit roles", (await client.get(path + "/settings?tab=members", headers=key)).text)
+            self.assertIn("Edit roles", (await client.get(path + "/settings?tab=%6Dembers", headers=key)).text)
+            rev = await self._group_revision(client, oauth, path + "/settings")
+            for field in ("project[is_public]", "project[enabled_module_names][]", "project[custom_field_values][80]"):
+                result = await client.patch(path, headers=oauth, data={"revision": rev, field: "0"})
+                self.assertEqual(403, result.status_code)
+            change = {"revision": rev, "project[name]": "New <name>", "project[custom_field_values][81]": "X"}
+            self.assertEqual(302, (await client.patch(path, headers=oauth, data=change)).status_code)
+            self.assertEqual(409, (await client.patch(path, headers=oauth, data=change)).status_code)
+            self.assertIn("New &lt;name&gt;", (await client.get(path + "/settings", headers=key)).text)
+            self.assertEqual(("X",), self.db.execute("SELECT value FROM custom_values WHERE custom_field_id=81").fetchone())
+            revision = await self._group_revision(client, key, path + "/edit")
+            data = {"revision": revision, "_method": "patch", "project[name]": ""}
+            self.assertEqual(422, (await client.post(path, headers=key, data=data)).status_code)
+            data["project[name]"] = "Cookbook"
+            data["project[enabled_module_names][]"] = ["wiki", "time_tracking"]
+            self.assertEqual(302, (await client.post(path, headers=key, data=data)).status_code)
+            self.assertEqual(403, (await client.get(path + "/settings/issues", headers=key)).status_code)
+
+    async def test_project_settings_confirm_inheritance_removal(self):
+        oauth, _ = self._role_admin_credentials()
+        self.db.executescript("""
+            UPDATE projects SET inherit_members=1 WHERE id=6;
+            INSERT INTO members(id,project_id,user_id) VALUES(9,6,21);
+            INSERT INTO member_roles(id,member_id,role_id,inherited_from) VALUES(20,9,9,2);
+            UPDATE roles SET permissions=permissions || '- :edit_project\n- :add_subprojects\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='edit_project manage_members view_project add_subprojects';
+        """)
+        async with self._role_admin_client() as client:
+            path = "/projects/6"
+            revision = await self._group_revision(client, oauth, path + "/settings")
+            data = {"revision": revision, "project[inherit_members]": "0"}
+            self.assertEqual(422, (await client.patch(path, headers=oauth, data=data)).status_code)
+            self.assertTrue(self.db.execute("SELECT 1 FROM members WHERE id=9").fetchone())
+            data["confirm"] = "1"
+            self.assertEqual(302, (await client.patch(path, headers=oauth, data=data)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM members WHERE id=9").fetchone())
+            self.assertEqual(403, (await client.get(path + "/settings", headers=oauth)).status_code)
+
+    async def test_project_settings_issue_defaults_and_tracker_links(self):
+        _, key = self._role_admin_credentials()
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,name,position,type,is_for_all) VALUES
+                (90,'Always present',1,'IssueCustomField',1),(91,'QA',2,'IssueCustomField',0);
+            INSERT INTO custom_fields_projects VALUES(90,1);
+        """)
+        async with self._role_admin_client() as client:
+            path = "/projects/1"
+            revision = await self._group_revision(client, key, path + "/settings/issues")
+            data = {"revision": revision, "tab": "issues", "project[tracker_ids][]": ["2"],
+                    "project[default_assigned_to_id]": "21", "project[default_version_id]": "11",
+                    "project[issue_custom_field_ids][]": "91"}
+            self.assertEqual(403, (await client.put(path, headers=key, data=data)).status_code)
+            data["project[default_version_id]"] = "9"
+            result = await client.put(path, headers=key, data=data)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("/projects/cookbook/settings/issues", result.headers["location"])
+            self.assertEqual([(90,), (91,)], self.db.execute(
+                "SELECT custom_field_id FROM custom_fields_projects WHERE project_id=1 ORDER BY 1").fetchall())
+            self.assertEqual([(2,)], self.db.execute("SELECT tracker_id FROM projects_trackers WHERE project_id=1").fetchall())
+            self.assertEqual((21, 9), self.db.execute(
+                "SELECT default_assigned_to_id,default_version_id FROM projects WHERE id=1").fetchone())
+
     async def test_project_write_permissions_modes_and_creator(self):
         oauth, key = self._project_write_credentials()
         path = "/projects.json"
