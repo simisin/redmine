@@ -359,7 +359,19 @@ Enable both the authenticated issue reader and issue updates for the same HTTPS 
 
 Changing the project, tracker or status refreshes the form with the original lock version. The browser retains compatible changes and selected files. If the new workflow would discard a change, the editor keeps the original draft. Review the destination fields before saving. Previews still resolve Wiki links in the saved project. Users with `manage_subtasks` can enter a parent issue number or clear it to detach the issue.
 
-Editable custom fields include text, links, dates, numeric fields, progress, booleans, lists, enumerations, users and versions. Multiple selections use arrays. Clearing all selections sends an empty array. Fields with Ruby regular expressions, attachment fields and plugin-specific formats require Rails. Default traffic and plugin-enabled editing stay on Rails.
+Editable custom fields include text, links, dates, numeric fields, progress, booleans, lists, enumerations, users and versions. Multiple selections use arrays. Clearing all selections sends an empty array. Fields with Ruby regular expressions and plugin-specific formats require Rails. Default traffic and plugin-enabled editing stay on Rails.
+
+#### Issue attachment fields
+
+Enable the issue writer and `REDMINE_PYTHON_CORE_ATTACHMENT_WRITE_MODE` for the same credential and initialize [private file storage](#physical-cleanup). Choose a file in the new issue or edit form. Changing another field keeps the current file. Select **Remove** to clear an optional file. The form stages field files on save.
+
+For an API write, first upload each file to `/uploads.json` as the same user. Pass the returned token once in the field value, replacing the example field ID and token below.
+
+```json
+{"issue":{"custom_field_values":{"42":{"token":"UPLOAD_TOKEN"}}}}
+```
+
+Use the same shape for replacement. Omit the field to keep it, or send an empty string to clear it. XML accepts a nested `token` in the custom field's `value`. Forms accept `issue[custom_field_values][42][token]`. The stored filename determines extension validation. Check the issue lock, field visibility, workflow rules, custom value link and journal after a write. Replaced files are removed after commit when no other attachment shares their bytes. Keep bulk assignment, copying populated attachment fields and plugin storage on Rails.
 
 #### Log time with an issue update
 
@@ -1060,7 +1072,7 @@ Run `bundle exec rails test test/integration/api_test/python_core_test.rb -i /is
 
 #### Physical cleanup
 
-When deleting owners, enable `REDMINE_PYTHON_CORE_ATTACHMENT_WRITE_MODE` for the same credential as the owner writer and initialize private storage if any files are present. This applies to attachment fields on projects, issues, time entries, documents, versions, users, groups and enumerations. Check both the field type and the attachment's `CustomValue` container. Missing or conflicting references block deletion. Time entries detached from an issue or moved to another issue retain their files. A transaction can remove at most 2,048 attachments across all selected owners. Keep attachment field edits and deletion of attachment field definitions on Rails.
+When deleting owners, enable `REDMINE_PYTHON_CORE_ATTACHMENT_WRITE_MODE` for the same credential as the owner writer and initialize private storage if any files are present. This applies to attachment fields on projects, issues, time entries, documents, versions, users, groups and enumerations. Check both the field type and the attachment's `CustomValue` container. Missing or conflicting references block deletion. Time entries detached from an issue or moved to another issue retain their files. A transaction can remove at most 2,048 attachments across all selected owners. Keep [issue attachment edits](#issue-attachment-fields) within the single-issue workflow. Other attachment field edits and deletion of attachment field definitions require Rails.
 
 Use Redmine disk names with SHA-256 file digests and regular single-link files at the root or in `YYYY/MM` directories. Keep legacy digests and files larger than 64 MiB on Rails. Shared disk names retain the file until the last reference is removed. When deleting news, documents, versions or projects, enable both the parent writer and the attachment writer for the credential. A project job can verify up to 2,048 attachments with 64 MiB of distinct file content, within the SQLite time budget. Run the [project worker](#optional-deletion-queue) with `--files "$REDMINE_PYTHON_CORE_FILES"` for those projects.
 

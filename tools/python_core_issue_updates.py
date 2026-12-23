@@ -7,6 +7,7 @@ import re
 from python_catalog import WriteOperation
 from python_core_auth import authenticated_snapshot
 from python_core_content_writes import _bind, _content_settings, _text_field, _uploads
+from python_core_issue_field_files import IssueFieldFiles
 from python_core_issue_fields import check_custom, custom_controls
 from python_core_issue_form import can_edit, check_submission
 from python_core_issue_includes import _allowed_statuses, _rows, workflow_roles
@@ -153,7 +154,7 @@ def _removals(db, iid, requested):
 
 
 def _save(db, storage, project, access, issue, attrs, values, fields, tracker, status, uploads,
-          settings, tree, subtasks, closures, entry):
+          settings, tree, subtasks, closures, entry, field_files):
     iid = issue["id"]
     if entry:
         tid = insert_time_entry(db, *entry, tree.stamp)
@@ -185,8 +186,6 @@ def _save(db, storage, project, access, issue, attrs, values, fields, tracker, s
     )
     if changes or touched or saved_custom_value:
         changes["updated_on"] = stamp
-    if uploads:
-        storage.inventory(db, uploads)
     if changes:
         # Keys come from the fixed issue policy field set, never from request parameters.
         columns = ",".join(f"{name}=?" for name in changes)
@@ -198,6 +197,7 @@ def _save(db, storage, project, access, issue, attrs, values, fields, tracker, s
     if "project_id" in changes:
         after_project_change(db, iid, issue["project_id"], project["id"], settings, stamp)
     save_fields(db, "Issue", iid, fields)
+    field_files.bind(iid)
     move_subtasks(db, project["id"], subtasks, tree)
     if changes.keys() & {"start_date", "due_date"}:
         tree.schedule.successors(iid, values["start_date"], values["due_date"])
@@ -276,7 +276,8 @@ def apply_update(db, storage, caller, project, access, issue, attrs, language, f
         if bulk and not editable(access, target):
             raise ProjectUnavailable
         if "custom_field_values" in attrs:
-            check_custom(custom_controls(db, access, target, source_access, issue, rules), attrs)
+            controls = custom_controls(db, access, target, source_access, issue, rules, files=files and not bulk)
+            check_custom(controls, attrs)
         check_submission(db, access, target, attrs, time, files, allow_time, rules)
     else:
         attrs = {key: "" if value == "none" else value for key, value in attrs.items()}
@@ -304,8 +305,10 @@ def apply_update(db, storage, caller, project, access, issue, attrs, language, f
     values.update(project_id=pid, tracker_id=tid, status_id=status["id"],
                   parent_id=tree.select(attrs, pid, tracker, status, rules, errors))
     tree.check_start(values["start_date"], errors)
+    field_files = IssueFieldFiles(db, storage, access.uid, settings)
     fields = prepare_fields(db, "Issue", pid, iid, attrs, access.roles[pid], caller.admin, today, errors,
-                            tracker=tid, rules=rules, moved_from=original if original != (pid, tid) else None)
+                            tracker=tid, rules=rules, moved_from=original if original != (pid, tid) else None,
+                            field_files=None if bulk else field_files)
     uploads = _uploads(db, access.uid, attrs.get("uploads", []), settings, errors)
     _check_reopening(db, issue, values, status, errors)
     lock = str(move_lock if original != (pid, tid) else attrs.get("lock_version", issue["lock_version"]))
@@ -314,6 +317,8 @@ def apply_update(db, storage, caller, project, access, issue, attrs, language, f
     entry = None
     if time:
         entry = prepare_issue_time(db, access, issue, values, status, time, now, errors)
+    if int(lock) == issue["lock_version"]:
+        field_files.verify(uploads, errors)
     if errors or int(lock) != issue["lock_version"]:
         return validation_errors(db, access.uid, language, errors, fmt)
     tree.validate(values)
@@ -324,4 +329,4 @@ def apply_update(db, storage, caller, project, access, issue, attrs, language, f
     if errors:
         return validation_errors(db, access.uid, language, errors, fmt)
     return _save(db, storage, project, access, issue, attrs, values, fields, tracker, status, uploads,
-                 settings, tree, subtasks, closures, entry)
+                 settings, tree, subtasks, closures, entry, field_files)

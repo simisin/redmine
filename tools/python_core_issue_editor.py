@@ -203,7 +203,7 @@ def issue_editor(path, route, method, credential, query, headers, body, language
             transfer_choices(db, access, issue, target, fields, rules)
             if "parent_issue_id" in fields:
                 target["parent_issue_id"] = parent_value(db, caller, target, issue)
-            custom = custom_controls(db, dest, target, access, issue, rules)
+            custom = custom_controls(db, dest, target, access, issue, rules, files=files is not None)
             activity = default_activity(db, target_project["id"], dest.uid) if "time_entry" in fields else None
             target["status_id"] = status["id"]
             selection = {k: target[k] for k in ("project_id", "tracker_id") if target[k] != issue[k]}

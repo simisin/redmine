@@ -490,6 +490,62 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'issue attachment fields match Rails on create, replace and clear' do
+    https!
+    set_tmp_attachments_directory
+    user = User.generate!(:language => 'en')
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])
+    role = Role.generate!(:permissions => [:view_issues, :add_issues, :edit_issues])
+    User.add_to_project(user, project, role)
+    token = Token.create!(:user => user, :action => 'api')
+    field = IssueCustomField.generate!(:project_ids => [project.id], :tracker_ids => [1],
+                                       :field_format => 'attachment', :extensions_allowed => '.txt, pdf')
+    issue = Issue.generate!(:project => project, :author => user, :tracker_id => 1)
+    issue.update_column(:updated_on, 1.hour.ago)
+    files = []
+    seed = %w[created.txt initial.pdf rejected.png replacement.txt].map do |filename|
+      content = SecureRandom.hex(16)
+      upload = mock_file_with_options(:original_filename => filename, :content_type => 'text/plain',
+                                      :content => content, :size => content.bytesize)
+      files << Attachment.create!(:author => user, :file => upload)
+      [files.last.id, content]
+    end
+    headers = {'X-Redmine-API-Key' => token.value}
+    path = "/issues/#{issue.id}.json"
+    attrs = files.map {|file| {:custom_field_values => {field.id.to_s => {:token => file.token}}}}
+    steps = [
+      [:post, "/projects/#{project.identifier}/issues.json", attrs.first.merge(:tracker_id => 1, :subject => 'New'), 201],
+      [:patch, path, attrs.second, 204],
+      [:put, path, attrs.third, 422],
+      [:put, path, attrs.last, 204],
+      [:put, path, {:custom_field_values => {field.id.to_s => {:blank => ''}}}, 204]
+    ]
+    state = ISSUE_STATE + [
+      "SELECT id,customized_id,value FROM custom_values WHERE custom_field_id=#{field.id} ORDER BY id",
+      "SELECT id,container_type,container_id,description FROM attachments WHERE id IN (#{files.map(&:id).join(',')}) ORDER BY id"
+    ]
+    with_settings(:notified_events => [], :webhooks_enabled => '0') do
+      assert_resource_writes(steps, headers, :issue, [], :seed => seed, :callback_state => state) do |target, result|
+        state.zip(result.fetch('stored_state')).each do |sql, rows|
+          assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, "#{target} #{sql}"
+        end
+        remaining = files.filter_map {|file| Digest::SHA256.file(file.diskfile).hexdigest if File.exist?(file.diskfile)}
+        assert_equal remaining.sort, result.fetch('disk_digests')
+      end
+    end
+    assert_equal [files.first.id, files.third.id], Attachment.where(:id => files.map(&:id)).order(:id).pluck(:id)
+    assert_nil files.third.reload.container_type
+    assert_equal 'CustomValue', files.first.reload.container_type
+  ensure
+    https!(false)
+    token&.destroy!
+    project&.reload&.destroy!
+    field&.destroy!
+    Attachment.where(:id => files.map(&:id)).destroy_all if files
+    user&.destroy!
+    role&.destroy!
+  end
+
   test 'issue updates match Rails locks, transitions, journal details and private notes' do
     https!
     user = User.generate!(:language => 'en')
