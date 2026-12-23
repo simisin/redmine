@@ -178,7 +178,8 @@ def _prepare(db, caller, issue, language, *, wiki_enabled, downloads, thumbnails
     return issue, statuses, payload, actions
 
 
-def issue_markup(db, caller, pid, blocks, files, language, wiki_enabled, downloads, thumbnails, history_size=0):
+def issue_markup(db, caller, pid, blocks, files, language, wiki_enabled, downloads, thumbnails, history_size=0,
+                 *, issue_links=True):
     texts = list(blocks.values())
     if history_size + sum(len(text.encode()) for text in texts) > MAX_BODY:
         raise ValueError("Excessive issue text")
@@ -200,7 +201,7 @@ def issue_markup(db, caller, pid, blocks, files, language, wiki_enabled, downloa
         attachments[name.casefold()] = dict(name=name, path=path)
     return dict(blocks=blocks, formatting=formatting, links=links, includes=includes, recent=recent,
                 images=image_index(files, thumbnails), attachments=attachments,
-                issues=resolve_issues(db, caller, texts, language, formatting))
+                issues=resolve_issues(db, caller, texts, language, formatting) if issue_links else {})
 
 
 def _summary(issue, statuses, fragments, downloads, actions):

@@ -202,7 +202,6 @@ def _delete(db, news, model, rid, storage):
     else:
         delete_fields(db, "Document", rid)
         db.execute("DELETE FROM documents WHERE id=?", (rid,))
-    return WriteResponse(204)
 
 
 def _save(db, news, rid, pid, uid, values, now):
@@ -261,18 +260,22 @@ def add_document_attachments(path, route, method, credential, query, headers, bo
         if not doc:
             raise ProjectNotFound
         project, _ = _authorize(db, caller, str(_id(doc[0])), "documents", "add_documents", "edit_documents")
-        settings = _content_settings(db)
         _, raw = decode_files(headers, body, {}, attachments_only=True)
-        errors = []
-        uid = caller.user["id"]
-        uploads = _uploads(db, uid, raw, settings, errors)
-        if errors or not uploads:
-            raise InvalidProjectQuery
-        FileChanges(path, files).inventory(db, uploads)
-        _bind(db, uid, "Document", rid, uploads)
-        if "document_added" in _list_values(settings.get("notified_events")):
-            enqueue_notice(db, project, uid, "attachments", rid, uploads)
+        attach_documents(db, caller, project, rid, raw, FileChanges(path, files))
         return WriteResponse(302, location=b"https://" + host + f"/documents/{rid}".encode())
+
+
+def attach_documents(db, caller, project, rid, raw, storage):
+    settings = _content_settings(db)
+    errors = []
+    uid = caller.user["id"]
+    uploads = _uploads(db, uid, raw, settings, errors)
+    if errors or not uploads:
+        raise InvalidProjectQuery
+    storage.inventory(db, uploads)
+    _bind(db, uid, "Document", rid, uploads)
+    if "document_added" in _list_values(settings.get("notified_events")):
+        enqueue_notice(db, project, uid, "attachments", rid, uploads)
 
 
 def change_news_comment(path, route, method, credential, query, headers, body, language, *, host):
@@ -288,30 +291,34 @@ def change_news_comment(path, route, method, credential, query, headers, body, l
         if not news:
             raise ProjectNotFound
         project, _ = _authorize(db, caller, str(_id(news["project_id"])), "news", permission)
-        if deleting:
-            cid = identifier(route["comment_id"])
-            deleted = db.execute("DELETE FROM comments WHERE id=? AND commented_type='News' AND commented_id=?",
-                                 (cid, rid))
-            if not deleted.rowcount:
-                raise ProjectNotFound
-            db.execute("DELETE FROM reactions WHERE reactable_type='Comment' AND reactable_id=?", (cid,))
-            db.execute("UPDATE news SET comments_count=comments_count-1 WHERE id=?", (rid,))
-        else:
-            attrs = decode_record("comment", headers, body)
-            content = _text_field(attrs.get("comments"))
-            if not (content or "").strip():
-                return redirect
-            uid = caller.user["id"]
-            stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
-            cid = db.execute("""
-                INSERT INTO comments(commented_type,commented_id,author_id,content,created_on,updated_on)
-                VALUES('News',?,?,?,?,?)
-            """, (rid, uid, content, stamp, stamp)).lastrowid
-            # Counter changes bypass News update callbacks in Rails.
-            db.execute("UPDATE news SET comments_count=comments_count+1 WHERE id=?", (rid,))
-            if "news_comment_added" in _list_values(_content_settings(db).get("notified_events")):
-                enqueue_comment(db, project, uid, rid, news["created_on"], cid, stamp)
+        cid = identifier(route["comment_id"]) if deleting else None
+        content = None if deleting else decode_record("comment", headers, body).get("comments")
+        save_comment(db, caller, project, rid, news["created_on"], cid, content)
     return redirect
+
+
+def save_comment(db, caller, project, rid, created_on, cid, content):
+    if cid is not None:
+        deleted = db.execute("DELETE FROM comments WHERE id=? AND commented_type='News' AND commented_id=?",
+                             (cid, rid))
+        if not deleted.rowcount:
+            raise ProjectNotFound
+        db.execute("DELETE FROM reactions WHERE reactable_type='Comment' AND reactable_id=?", (cid,))
+        db.execute("UPDATE news SET comments_count=comments_count-1 WHERE id=?", (rid,))
+    else:
+        content = _text_field(content)
+        if not (content or "").strip():
+            return
+        uid = caller.user["id"]
+        stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
+        cid = db.execute("""
+            INSERT INTO comments(commented_type,commented_id,author_id,content,created_on,updated_on)
+            VALUES('News',?,?,?,?,?)
+        """, (rid, uid, content, stamp, stamp)).lastrowid
+        # Counter changes bypass News update callbacks in Rails.
+        db.execute("UPDATE news SET comments_count=comments_count+1 WHERE id=?", (rid,))
+        if "news_comment_added" in _list_values(_content_settings(db).get("notified_events")):
+            enqueue_comment(db, project, uid, rid, created_on, cid, stamp)
 
 
 def change_content(path: Path, route: re.Match, method: str, credential: tuple[bytes, bytes],
@@ -326,7 +333,6 @@ def change_content(path: Path, route: re.Match, method: str, credential: tuple[b
         raise InvalidProjectQuery
     with (FileChanges(path, files) as storage,
           authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
-        uid = caller.user["id"]
         rid = record = None
         key = route["key"] or params.get("project_id")
         if action != "create":
@@ -338,36 +344,47 @@ def change_content(path: Path, route: re.Match, method: str, credential: tuple[b
         if not key or not re.fullmatch("[a-zA-Z0-9_-]{1,100}", key):
             raise InvalidProjectQuery
         project, roles = _authorize(db, caller, key, module, permission)
-        pid = project["id"]
-        settings = _content_settings(db)
-        hooks = news and settings.get("webhooks_enabled") == "1"
-        now = datetime.now(UTC)
-        if action == "delete":
-            if hooks:
-                enqueue_news(db, project, rid, "deleted", now)
-            return _delete(db, news, model, rid, storage)
-        attrs = decode_record(model.lower(), headers, body)
-        errors = []
-        uploads = _uploads(db, uid, attrs.get("uploads", []), settings, errors)
-        values = _attributes(db, news, attrs, record, errors)
-        if not news:
-            fields = prepare_fields(db, model, pid, rid, attrs, roles, caller.admin, local_day(db, uid, now), errors)
-        if errors:
-            return validation_errors(db, uid, language, errors, route["format"])
-        notify = action == "create" and model.lower() + "_added" in _list_values(settings.get("notified_events"))
-        if notify and uploads:
-            storage.inventory(db, uploads)
-        rid = _save(db, news, rid, pid, uid, values, now)
-        if not news:
-            save_fields(db, model, rid, fields)
-        _bind(db, uid, model, rid, uploads)
-        if notify:
-            enqueue_notice(db, project, uid, module, rid)
-        if hooks:
-            enqueue_news(db, project, rid, "created" if action == "create" else "updated", now)
+        attrs = {} if action == "delete" else decode_record(model.lower(), headers, body)
+        rid, error = save_content(db, caller, project, roles, news, action, record, attrs, storage, language, route["format"])
+        if error:
+            return error
         if not news and action == "create":
             origin = "https://" + host.decode("ascii")
             result = document_detail(db, _identity(project), rid, route["format"], "include" in params,
                                      origin, thumbnails, language, caller)
             return WriteResponse(201, result, f"{origin}/documents/{rid}".encode())
         return WriteResponse(204)
+
+
+def save_content(db, caller, project, roles, news, action, record, attrs, storage, language, fmt):
+    module, model = ("news", "News") if news else ("documents", "Document")
+    rid = record["id"] if record else None
+    uid = caller.uid
+    pid = project["id"]
+    settings = _content_settings(db)
+    hooks = news and settings.get("webhooks_enabled") == "1"
+    now = datetime.now(UTC)
+    if action == "delete":
+        if hooks:
+            enqueue_news(db, project, rid, "deleted", now)
+        _delete(db, news, model, rid, storage)
+        return rid, None
+    errors = []
+    uploads = _uploads(db, uid, attrs.get("uploads", []), settings, errors)
+    values = _attributes(db, news, attrs, record, errors)
+    if not news:
+        fields = prepare_fields(db, model, pid, rid, attrs, roles, caller.admin, local_day(db, uid, now), errors)
+    if errors:
+        return rid, validation_errors(db, uid, language, errors, fmt)
+    notify = action == "create" and model.lower() + "_added" in _list_values(settings.get("notified_events"))
+    if notify and uploads:
+        storage.inventory(db, uploads)
+    rid = _save(db, news, rid, pid, uid, values, now)
+    if not news:
+        save_fields(db, model, rid, fields)
+    _bind(db, uid, model, rid, uploads)
+    if notify:
+        enqueue_notice(db, project, uid, module, rid)
+    if hooks:
+        enqueue_news(db, project, rid, "created" if action == "create" else "updated", now)
+    return rid, None

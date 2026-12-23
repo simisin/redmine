@@ -794,6 +794,14 @@ Compare `/projects/:key/roadmap` and `/projects/:key/versions` with and without 
 
 Use project settings to manage versions and categories. Test same-origin forms, stale edits, category replacement, default versions and supported custom fields. Closing completed versions checks every linked issue, including hidden issues, and uses the caller's local date. It only updates local open or locked versions with a past due date. Version deletion is blocked while files remain attached. Check that disabling issue tracking hides the tabs and retains unrelated modules.
 
+### News and documents in HTML
+
+On a standalone SQLite copy, enable `REDMINE_PYTHON_CORE_NEWS_MODE` or `REDMINE_PYTHON_CORE_DOCUMENT_MODE` for the required HTTPS credential type. Open `/news`, `/projects/{project}/news`, `/projects/{project}/documents`, `/news/{id}` or `/documents/{id}`. The news list supports `page` and `limit`. Documents group by category, date, title or the author of the latest attachment. The global news creation link opens a project chooser.
+
+Enable the corresponding `NEWS_WRITE_MODE` or `DOCUMENT_WRITE_MODE` under the same prefix for record forms. The separate `NEWS_COMMENT_MODE` controls comments. Each form requires the same HTTPS origin and a current revision. The comment and attachment forms use `?form=1` to preserve the existing API paths. The standalone editor covers supported document custom fields and uses the API validation limits, including 8 KiB per submitted text value.
+
+Save a record before adding files. Enable `ATTACHMENT_WRITE_MODE` and configure the bound file store. News uploads require news write access, while document uploads use `DOCUMENT_ATTACHMENT_MODE`. Each submission accepts up to 32 files and 64 MiB total, subject to the site limits. Use `DOWNLOAD_MODE` for file links. The attachment API handles individual removals. Check [notifications](#news-and-document-notifications) and [webhooks](#news-webhooks) before enabling writes. Keep Rails for anonymous access, feeds, previews, plugin callbacks and unsupported field formats.
+
 ### Project and version files in HTML
 
 Enable `REDMINE_PYTHON_CORE_FILE_MODE` for authenticated reads at `/projects/:key/files`. Compare project and version groups and the filename, creation date, size and download count sorts with the JSON list. Enable `REDMINE_PYTHON_CORE_DOWNLOAD_MODE` and configure storage for download links. Version pages show files only with the owner's file permissions and project visibility. Wiki page images are resolved separately.
@@ -1114,7 +1122,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, compare standalone news and document HTML pages, comments and attachments with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, compare standalone forum and message pages with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

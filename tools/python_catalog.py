@@ -518,6 +518,8 @@ class WriteOperation(Enum):
     UPDATE_NEWS = frozenset(_BIND_UPLOADS | _WEBHOOK | {
         (sqlite3.SQLITE_UPDATE, "news", column) for column in ("title", "summary", "description")
     })
+    UPLOAD_NEWS = UPDATE_NEWS | UPLOAD
+    UPLOAD_DOCUMENT = ADD_DOCUMENT_ATTACHMENTS | UPLOAD
     DELETE_NEWS = _REMOVE_FILES | _WEBHOOK | {
         (sqlite3.SQLITE_DELETE, table, None) for table in ("news", "watchers", "comments", "reactions")
     }

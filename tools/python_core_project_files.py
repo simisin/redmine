@@ -126,7 +126,7 @@ def _list(db, project, caller, query, language, downloads, writable, roadmap):
     return page(parts)
 
 
-def _multipart(headers, data):
+def multipart_files(headers, data):
     media = next(v for k, v in headers if k == b"content-type")
     match = re.fullmatch(rb'multipart/form-data;\s*boundary=([a-zA-Z0-9_-]{1,70})', media, re.I)
     if not match:
@@ -169,7 +169,7 @@ def _preflight(path, credential, key, root):
 
 
 def _create(path, credential, key, root, identity, headers, data, language):
-    fields, uploads = _multipart(headers, data)
+    fields, uploads = multipart_files(headers, data)
     description = fields.get("description", "").strip()
     if len(description) > 255 or any(ord(c) < 32 for c in description):
         raise InvalidProjectQuery

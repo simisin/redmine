@@ -4429,6 +4429,131 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return oauth, key
 
+    def _page_credentials(self):
+        oauth, key = self._comment_credentials()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :delete_documents\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='view_news view_documents view_project';
+            UPDATE settings SET value='0' WHERE name='webhooks_enabled';
+            INSERT INTO settings VALUES('text_formatting','common_mark'),('attachment_extensions_denied','exe');
+            UPDATE custom_fields SET field_format='list',possible_values='---\n- Planning\n- Design\n' WHERE id=70;
+        """)
+        return oauth, key, self.path.parent / "files"
+
+    def _page_client(self, root):
+        mode = "oauth+api-key"
+        return self._account_client(news_mode=mode, news_write_mode=mode, news_comment_mode=mode, document_mode=mode,
+                                    document_write_mode=mode, document_attachment_mode=mode, files=root,
+                                    download_mode=mode, attachment_write_mode=mode)
+
+    async def test_content_page_visibility_and_modes(self):
+        oauth, key, root = self._page_credentials()
+        async with self._account_client() as client:
+            self.assertEqual(404, (await client.get("/news", headers=key)).status_code)
+        async with self._account_client(news_mode="oauth+api-key") as client:
+            self.assertEqual(401, (await client.get("/news")).status_code)
+            self.assertNotIn("New news", (await client.get("/news", headers=key)).text)
+            self.assertEqual(403, (await client.get("/projects/1/news/new", headers=key)).status_code)
+        async with self._page_client(root) as client:
+            self.assertEqual(200, (await client.get("/news/3", headers=oauth)).status_code)
+            self.db.executescript("DELETE FROM member_roles WHERE member_id=5;")
+            for url in ("/news/3", "/news/4", "/documents/3", "/projects/2/documents", "/news/1/edit"):
+                self.assertEqual(403, (await client.get(url, headers=oauth)).status_code, url)
+            listing = await client.get("/projects/1/news?limit=1", headers=oauth)
+            self.assertIn('href="/news/2"', listing.text)
+            self.assertIn('rel="next"', listing.text)
+            self.assertNotIn("New news", listing.text)
+            self.assertNotIn("New news", (await client.get("/news", headers=oauth)).text)
+            self.assertIn("cookbook/news/new", (await client.get("/news/new", headers=key)).text)
+            self.assertNotIn("Private", (await client.get("/news", headers=key)).text)
+            detail = await client.get("/news/1", headers=oauth)
+            self.assertIn("Release &amp; notes", detail.text)
+            self.assertLess(detail.text.index("First &amp; best"), detail.text.index("Second"))
+            self.assertNotIn("Unrelated", detail.text)
+            self.assertNotIn("<form", detail.text)
+            self.assertFalse((await client.head("/news/1", headers=key)).content)
+            with self.db:
+                self.db.executemany("INSERT INTO news(project_id,author_id,title,description,created_on) VALUES(1,21,?,'','2025-02-02')",
+                                    [(f"Item {i}",) for i in range(11)])
+            self.assertEqual(10, (await client.get("/projects/1/news", headers=key)).text.count("<article>"))
+            self.assertNotIn("Hidden", (await client.get("/documents/1", headers=key)).text)
+            self.assertEqual(403, (await client.post("/news/1/comments?form=1", headers=key,
+                                                     data={"comment[comments]": "Missing origin"})).status_code)
+
+    async def test_content_page_news_and_comments(self):
+        _, key, root = self._page_credentials()
+        actor = {**key, "Origin": "https://redmine.example"}
+        async with self._page_client(root) as client:
+            url = "/projects/cookbook/news"
+            data = {"revision": await self._group_revision(client, key, url + "/new"),
+                    "news[title]": "New <title>", "news[description]": ""}
+            self.assertEqual(422, (await client.post(url, headers=actor, data=data)).status_code)
+            data["news[description]"] = "**Details** <script>bad()</script>"
+            self.assertEqual(url, (await client.post(url, headers=actor, data=data)).headers["location"])
+            url = "/news/8"
+            result = await client.get(url, headers=key)
+            self.assertIn("<strong>Details</strong>", result.text)
+            self.assertNotIn("<script>", result.text)
+            self.assertIn("New &lt;title&gt;", result.text)
+            token = await self._group_revision(client, key, url + "/edit")
+            data = {"revision": token, "comment[comments]": "New comment"}
+            self.assertEqual(302, (await client.post(url + "/comments?form=1", headers=actor, data=data)).status_code)
+            self.assertIn("New comment", (await client.get(url, headers=key)).text)
+            delete = {"revision": token, "_method": "delete", "confirm": "1"}
+            self.assertEqual(409, (await client.post(url, headers=actor, data=delete)).status_code)
+            delete["revision"] = await self._group_revision(client, key, url)
+            self.assertEqual(404, (await client.post(url + "/comments/1?form=1", headers=actor, data=delete)).status_code)
+            self.assertEqual(302, (await client.post(url + "/comments/5?form=1", headers=actor, data=delete)).status_code)
+            self.assertEqual((0,), self.db.execute("SELECT comments_count FROM news WHERE id=8").fetchone())
+            data = {"revision": await self._group_revision(client, key, url), "news[title]": "Edited"}
+            self.assertEqual(302, (await client.patch(url, headers=actor, data=data)).status_code)
+            self.assertEqual(409, (await client.patch(url, headers=actor, data=data)).status_code)
+            self.assertIn("Edited", (await client.get(url + ".xml", headers=key)).text)
+
+    async def test_content_page_documents_and_upload_rollback(self):
+        _, key, root = self._page_credentials()
+        actor = {**key, "Origin": "https://redmine.example"}
+        async with self._page_client(root) as client:
+            base = "/projects/1/documents"
+            attrs = {"revision": await self._group_revision(client, key, base + "/new"), "document[title]": "Guide",
+                     "document[custom_field_values][70][]": ["Design", "Planning"]}
+            self.assertEqual(302, (await client.post(base, headers=actor, data=attrs)).status_code)
+            self.assertIn("Planning", (await client.get("/documents/5", headers=key)).text)
+            for order in ("category", "date", "title"):
+                self.assertIn("Guide", (await client.get(base + "?sort_by=" + order, headers=key)).text)
+            self.assertNotIn("Guide", (await client.get(base + "?sort_by=author", headers=key)).text)
+            self.db.executescript("""
+                INSERT INTO members VALUES(11,23,1,1);
+                INSERT INTO member_roles VALUES(11,9,19,NULL);
+                UPDATE settings SET value='---\n- document_added\n' WHERE name='notified_events';
+            """)
+            for url in ("/documents/5", "/news/2"):
+                data = {"revision": await self._group_revision(client, key, url)}
+                action = url + "/add_attachment?form=1"
+                files = [("files[]", ("notes.txt", b"notes")), ("files[]", ("bad.exe", b"bad"))]
+                before = {p for p in root.rglob("*") if p.is_file()}
+                count = "SELECT count(*) FROM python_content_notifications"
+                queued = self.db.execute(count).fetchone()[0]
+                self.assertEqual(422, (await client.post(action, headers=actor, data=data, files=files)).status_code)
+                self.assertEqual(before, {p for p in root.rglob("*") if p.is_file()})
+                self.assertFalse(self.db.execute("SELECT 1 FROM attachments WHERE filename='notes.txt'").fetchone())
+                self.assertEqual(queued, self.db.execute(count).fetchone()[0])
+                files[1] = ("files[]", ("report.txt", b"report"))
+                self.assertEqual(302, (await client.post(action, headers=actor, data=data, files=files)).status_code)
+                self.assertEqual(409, (await client.post(action, headers=actor, data=data, files=files)).status_code)
+                result = await client.get(url, headers=key)
+                self.assertIn("report.txt", result.text)
+                self.assertIn("notes.txt", result.text)
+                api = await client.get(url + ".json?include=attachments", headers=key)
+                self.assertIn("report.txt", api.text)
+                if url.startswith("/documents"):
+                    self.assertEqual(queued + 1, self.db.execute(count).fetchone()[0])
+                    self.assertIn("Guide", (await client.get(base + "?sort_by=author", headers=key)).text)
+                data = {"revision": await self._group_revision(client, key, url), "_method": "delete", "confirm": "1"}
+                self.assertEqual(302, (await client.post(url, headers=actor, data=data)).status_code)
+                self.assertEqual(404, (await client.get(url, headers=key)).status_code)
+                self.assertEqual(before, {p for p in root.rglob("*") if p.is_file()})
+
     async def test_news_comment_modes_permissions_and_redirects(self):
         oauth, key = self._comment_credentials()
         path = "/news/1/comments"
