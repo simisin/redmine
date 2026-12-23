@@ -9,17 +9,17 @@ import re
 from python_catalog import WriteOperation
 from python_core_activity import base
 from python_core_auth import authenticated_snapshot
-from python_core_field_forms import related, revision
+from python_core_field_forms import related
 from python_core_issue_bulk_form import page
 from python_core_project_copy import copy_project
 from python_core_project_directory import CSS, _filters, _list, _navigation, _table
+from python_core_project_lifecycle import status_form, status_token
 from python_core_project_query import directory, parameters
-from python_core_project_tree import ProjectTree
+from python_core_project_tree import ProjectTree, permitted
 from python_core_project_writes import _transition
-from python_core_projects import InvalidProjectQuery, ProjectUnavailable, project_row
+from python_core_projects import InvalidProjectQuery, ProjectUnavailable, project_row, visible_project
 from python_core_search import PROJECT_KEY
 from python_core_wiki_render import _start
-from python_core_workflow_forms import form
 from python_core_writes import WriteResponse, check_form_request, decode_body, unique_fields
 
 INDEX = "/admin/projects"
@@ -31,23 +31,18 @@ STYLE = CSS + """
 """
 
 
-def _token(caller, pid, action, snapshot):
-    return revision(None, "project status", caller.uid, pid, action, snapshot)
-
-
 def _actions(row, caller, snapshot, enabled):
     parts = []
     if row["status"] in (1, 5) and "settings" in enabled:
         parts.append(f'<a href="{base(row)}/settings">Settings</a>')
     if snapshot and row["status"] != 10:
         parts.append(f'<a href="{base(row)}/copy">Copy</a>')
+        if "deletion" in enabled:
+            parts += [f'<a href="{base(row)}/destroy">Delete</a>',
+                      f'<label><input type="checkbox" name="ids[]" value="{row["id"]}" form="bulk-delete">'
+                      f'Select {escape(row["name"])}</label>']
         for action in ACTIONS[row["status"]]:
-            token = _token(caller, row["id"], action, snapshot)
-            label = action.capitalize()
-            impact = ("Archived parents may also be restored." if action == "unarchive"
-                      else "This may also change the status of subprojects.")
-            parts += [f"<details><summary>{label}</summary>", form(f"{base(row)}/{action}", token),
-                      f'<p>{impact}</p><button>{label} {escape(row["name"])}</button></form></details>']
+            parts.append(status_form(row, caller, action, snapshot))
     return "".join(parts)
 
 
@@ -75,6 +70,10 @@ def _index(db, caller, query, enabled):
     links = {k: v for k, v in params.items() if k != "page"}
     if result.rows:
         snapshot = related(ProjectTree(db).rows.values()) if "creation" in enabled else None
+        if snapshot and "deletion" in enabled:
+            parts.append('<form id="bulk-delete" method="post" action="/projects/bulk_destroy">'
+                         '<input type="hidden" name="_method" value="delete">'
+                         '<button>Review selected projects for deletion</button></form>')
         actions = {r["id"]: _actions(r, caller, snapshot, enabled) for r in result.rows}
         parts.append(_list(result, enabled, _table(db, caller, result), links, path=INDEX, actions=actions))
     else:
@@ -84,10 +83,10 @@ def _index(db, caller, query, enabled):
     return page(parts)
 
 
-def _error(status, messages):
+def _error(status, messages, url):
     parts = [_start("Project status", STYLE), "<h1>Project status</h1>"]
     parts.extend(f'<p role="alert">{escape(message)}</p>' for message in messages)
-    parts.append(f'<a href="{INDEX}?set_filter=1&amp;f%5B%5D=">Review projects</a>')
+    parts.append(f'<a href="{escape(url)}">Review projects</a>')
     return page(parts, status)
 
 
@@ -104,17 +103,26 @@ def project_management(path, credential, route, method, query, language, headers
             raise InvalidProjectQuery
     operation = WriteOperation.PROJECT_STATUS if action else None
     with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
-        if not caller.admin:
-            raise ProjectUnavailable
-        if not action:
-            return _index(db, caller, query, enabled)
-        pid = project_row(db, route["key"], caller)["id"]
+        if caller.admin:
+            if not action:
+                return _index(db, caller, query, enabled)
+            pid = project_row(db, route["key"], caller)["id"]
+            url = INDEX + "?set_filter=1&f%5B%5D="
+        else:
+            if action not in ("close", "reopen") or not caller.permits_scope("view_project"):
+                raise ProjectUnavailable
+            project = visible_project(db, route["key"], caller)
+            pid = project["id"]
+            if not permitted(db, caller, pid, "close_project"):
+                raise ProjectUnavailable
+            url = base(project)
         tree = ProjectTree(db)
-        token = _token(caller, pid, action, related(tree.rows.values()))
+        rows = tree.rows.values() if caller.admin else tree.subtree(pid)
+        token = status_token(caller, pid, action, related(rows))
         if params["revision"] != token or action not in ACTIONS[tree.rows[pid]["status"]]:
-            return _error(409, ["Projects changed. Reload the list and review the action."])
+            return _error(409, ["Projects changed. Reload the list and review the action."], url)
         stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
         result = _transition(db, tree, pid, action, caller, language, "json", stamp)
         if result.status == 422:
-            return _error(422, json.loads(result.body)["errors"])
-        return WriteResponse(302, location=b"/admin/projects?set_filter=1&f%5B%5D=")
+            return _error(422, json.loads(result.body)["errors"], url)
+        return WriteResponse(302, location=url.encode())

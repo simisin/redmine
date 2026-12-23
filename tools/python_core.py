@@ -32,6 +32,7 @@ from python_core_group_admin import GROUP_ADMIN, group_admin, group_methods, pro
 from python_core_groups import GROUP_PATH, read_groups
 from python_core_group_writes import GROUP_USERS_PATH, change_group
 from python_core_project_directory import DIRECTORY, methods as directory_methods, project_directory
+from python_core_project_lifecycle import deletion_route, project_deletion
 from python_core_project_management import MANAGEMENT, project_management
 from python_core_project_pages import ACTIVITY, OVERVIEW, dashboard
 from python_core_project_settings import PROJECT_SETTINGS, project_settings
@@ -122,7 +123,7 @@ class PythonCore:
                  workflow_mode: str = "off", workflow_write_mode: str = "off", group_mode: str = "off",
                  relation_mode: str = "off", category_mode: str = "off", version_mode: str = "off",
                  wiki_mode: str = "off", wiki_write_mode: str = "off", wiki_action_mode: str = "off",
-                 directory_mode: str = "off", project_admin_mode: str = "off",
+                 directory_mode: str = "off", project_admin_mode: str = "off", project_delete_mode: str = "off",
                  overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
                  forum_mode: str = "off", forum_write_mode: str = "off",
                  news_mode: str = "off", document_mode: str = "off",
@@ -152,7 +153,7 @@ class PythonCore:
                  roadmap_mode, roadmap_write_mode, field_admin_mode, field_admin_write_mode,
                  membership_mode, role_mode, role_write_mode, workflow_mode, workflow_write_mode,
                  group_mode, relation_mode, category_mode, version_mode,
-                 directory_mode, project_admin_mode, overview_mode, activity_mode, preference_write_mode,
+                 directory_mode, project_admin_mode, project_delete_mode, overview_mode, activity_mode, preference_write_mode,
                  wiki_mode, wiki_write_mode, wiki_action_mode, forum_mode, forum_write_mode,
                  news_mode, document_mode, file_mode, attachment_mode, search_mode,
                  catalog_mode, user_index_mode, user_write_mode, user_delete_mode, user_bulk_mode, user_import_mode,
@@ -202,6 +203,7 @@ class PythonCore:
         self.wiki_action_mode = wiki_action_mode
         self.directory_mode = directory_mode
         self.project_admin_mode = project_admin_mode
+        self.project_delete_mode = project_delete_mode
         self.overview_mode = overview_mode
         self.activity_mode = activity_mode
         self.preference_write_mode = preference_write_mode
@@ -321,13 +323,14 @@ class PythonCore:
             settings = None
         directory = DIRECTORY.fullmatch(path) if self.directory_mode != "off" else None
         management = MANAGEMENT.fullmatch(path) if self.project_admin_mode != "off" else None
-        if directory or management:
+        deletion = deletion_route(path, method) if self.project_delete_mode != "off" else None
+        if directory or management or deletion:
             settings = None
         overview = OVERVIEW.fullmatch(path) if self.overview_mode != "off" else None
         if overview and not overview["bookmark"] and method not in ("GET", "HEAD"):
             overview = None
         activity = ACTIVITY.fullmatch(path) if self.activity_mode != "off" else None
-        admin_page = (settings or management or directory or overview or activity or forum or content or file_page or roadmap
+        admin_page = (settings or deletion or management or directory or overview or activity or forum or content or file_page or roadmap
                       or field_page or workflow_page or role_page or member_page or group_page
                       or (USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None))
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
@@ -443,6 +446,9 @@ class PythonCore:
         allowed = ("GET", "HEAD")
         if settings:
             allowed = ("GET", "HEAD") if settings["view"] else ("POST", "PATCH", "PUT")
+        elif deletion:
+            allowed = (("POST", "DELETE") if deletion["bulk"] else
+                       ("GET", "HEAD", "POST") if deletion["preview"] else ("DELETE",))
         elif management:
             if management["action"] == "copy":
                 allowed = ("GET", "HEAD", "POST")
@@ -600,6 +606,8 @@ class PythonCore:
                 mode = "off"
                 if settings:
                     mode = self.project_mode
+                elif deletion:
+                    mode = self.project_delete_mode
                 elif management:
                     mode = self.project_admin_mode
                 elif directory:
@@ -721,9 +729,15 @@ class PythonCore:
                     if file_page or roadmap:
                         file_writes = (self.files is not None and _accepts(self.file_write_mode, header)
                                        and _accepts(self.attachment_write_mode, header))
-                    if management or directory or overview or activity:
+                    if deletion:
+                        result = await asyncio.to_thread(
+                            project_deletion, self.database, credential, deletion, method, raw_query, headers, self.host,
+                            bytes(payload), _accepts(self.project_write_mode, header),
+                            self.files if _accepts(self.attachment_write_mode, header) else None, scope.get("client"),
+                        )
+                    elif management or directory or overview or activity:
                         features = {
-                            "management": self.project_admin_mode,
+                            "management": self.project_admin_mode, "deletion": self.project_delete_mode,
                             "directory": self.directory_mode, "creation": self.project_write_mode,
                             "overview": self.overview_mode, "activity": self.activity_mode,
                             "preferences": self.preference_write_mode, "settings": self.project_mode,
@@ -769,7 +783,7 @@ class PythonCore:
                             self.files is not None and _accepts(self.download_mode, header),
                             _accepts(self.roadmap_mode, header), receive, length, self.uploads, bytes(payload),
                         )
-                    if management or directory or overview or activity or forum or content or file_page:
+                    if deletion or management or directory or overview or activity or forum or content or file_page:
                         if result is None:
                             return
                         if isinstance(result, WikiDocument):
@@ -1125,6 +1139,7 @@ def create_app() -> PythonCore:
         wiki_write_mode=os.environ.get("REDMINE_PYTHON_CORE_WIKI_WRITE_MODE", "off"),
         wiki_action_mode=os.environ.get("REDMINE_PYTHON_CORE_WIKI_ACTION_MODE", "off"),
         wiki_mode=os.environ.get("REDMINE_PYTHON_CORE_WIKI_MODE", "off"),
+        project_delete_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_DELETE_MODE", "off"),
         project_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_ADMIN_MODE", "off"),
         directory_mode=os.environ.get("REDMINE_PYTHON_CORE_DIRECTORY_MODE", "off"),
         overview_mode=os.environ.get("REDMINE_PYTHON_CORE_OVERVIEW_MODE", "off"),

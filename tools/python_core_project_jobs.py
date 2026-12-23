@@ -4,6 +4,7 @@
 import argparse
 import ipaddress
 import json
+import secrets
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -31,7 +32,7 @@ def initialize(path):
         """)
 
         columns = {row[1] for row in db.execute("PRAGMA table_info(python_project_deletions)")}
-        for column in ("content_digest", "remote_ip"):
+        for column in ("content_digest", "remote_ip", "batch_id"):
             if column not in columns:
                 db.execute(f"ALTER TABLE python_project_deletions ADD COLUMN {column} TEXT")
         db.execute("""
@@ -43,63 +44,93 @@ def initialize(path):
         db.commit()
 
 
-def _inspect(db, tree, pid, caller, *, queued):
-    rows = tree.subtree(pid)
-    if not caller.admin and (len(rows) != 1 or not permitted(db, caller, pid, "delete_project")
-                             or not queued and rows[0]["status"] not in (1, 5)):
-        raise ProjectUnavailable
-    if len(rows) > MAX_ROWS or any((row["status"] == 10) != queued for row in rows):
-        raise ValueError("Unsupported deletion state")
-    ids = [r["id"] for r in rows]
-    marks = ",".join("?" for _ in ids)
-    fingerprint = json.dumps([[r["id"], r["parent_id"], r["identifier"], r["created_on"], r["name"]]
-                              for r in rows], ensure_ascii=False)
-    return ids, marks, fingerprint
+class Deletion:
+    """One inventory for all selected roots, including their shared references."""
+
+    def __init__(self, db, tree, roots, caller, storage, *, queued=False, legacy=False):
+        if not roots or not set(roots) <= tree.rows.keys():
+            raise ValueError("Missing scheduled project")
+        if not caller.admin and (len(roots) != 1 or not permitted(db, caller, roots[0], "delete_project")):
+            raise ProjectUnavailable
+        self.trees = {}
+        self.ids = []
+        for pid in sorted(roots, key=lambda p: tree.rows[p]["lft"]):
+            if pid in self.ids:
+                continue
+            rows = tree.subtree(pid)
+            if not caller.admin and (len(rows) != 1 or not queued and rows[0]["status"] not in (1, 5)):
+                raise ProjectUnavailable
+            if len(self.ids) + len(rows) > MAX_ROWS or any((row["status"] == 10) != queued for row in rows):
+                raise ValueError("Unsupported deletion state")
+            self.ids.extend(r["id"] for r in rows)
+            self.trees[pid] = json.dumps([
+                [r["id"], r["parent_id"], r["identifier"], r["created_on"], r["name"]] for r in rows
+            ], ensure_ascii=False)
+        self.marks = ",".join("?" for _ in self.ids)
+        self.content = ProjectContent(db, self.ids, legacy=legacy, storage=storage)
+
+    def schedule(self, db, caller, stamp, peer):
+        remote_ip = str(ipaddress.ip_address(peer[0])) if peer and peer[0] else None
+        batch = secrets.token_hex(16) if len(self.trees) > 1 else None
+        # Keep single-project jobs compatible with installations awaiting the batch upgrade.
+        column, value = (",batch_id", ",?") if batch else ("", "")
+        for pid, fingerprint in self.trees.items():
+            values = (pid, caller.uid, caller.admin, fingerprint, stamp, self.content.digest, remote_ip)
+            db.execute(f"""
+                INSERT INTO python_project_deletions(
+                    project_id,user_id,as_admin,tree_json,created_on,content_digest,remote_ip{column})
+                VALUES(?,?,?,?,?,?,?{value})
+            """, values + ((batch,) if batch else ()))
+        db.execute(f"UPDATE projects SET status=10 WHERE id IN ({self.marks})", self.ids)
 
 
 def schedule(db, tree, pid, caller, stamp, peer=None, storage=None):
-    ids, marks, fingerprint = _inspect(db, tree, pid, caller, queued=False)
-    content = ProjectContent(db, ids, storage=storage)
-    remote_ip = str(ipaddress.ip_address(peer[0])) if peer and peer[0] else None
-    db.execute("""
-        INSERT INTO python_project_deletions(project_id,user_id,as_admin,tree_json,created_on,content_digest,remote_ip)
-        VALUES(?,?,?,?,?,?,?)
-    """, (pid, caller.user["id"], caller.admin, fingerprint, stamp, content.digest, remote_ip))
-    db.execute(f"UPDATE projects SET status=10 WHERE id IN ({marks})", ids)
+    Deletion(db, tree, [pid], caller, storage).schedule(db, caller, stamp, peer)
+
+
+def _batch(db, first):
+    if "batch_id" not in first.keys() or first["batch_id"] is None:
+        return [first]
+    jobs = db.execute("SELECT * FROM python_project_deletions WHERE batch_id=? ORDER BY id LIMIT ?",
+                      (first["batch_id"], MAX_ROWS + 1)).fetchall()
+    if (not 2 <= len(jobs) <= MAX_ROWS or first["content_digest"] is None or
+            any(job["completed_on"] is not None or not job["as_admin"] or job["user_id"] != first["user_id"]
+                or job["content_digest"] != first["content_digest"] for job in jobs)):
+        raise ValueError("Invalid scheduled batch")
+    return jobs
 
 
 def run_next(path, files=None):
-    """Leave a blocked job pending and the entire scheduled tree intact."""
+    """Leave a blocked job pending and the entire scheduled batch intact."""
     with (FileChanges(path, files) as storage,
           account_snapshot(path, record_token_use=False, operation=WriteOperation.DELETE_PROJECT) as db):
-        job = db.execute("SELECT * FROM python_project_deletions WHERE completed_on IS NULL ORDER BY id LIMIT 1").fetchone()
-        if not job:
+        first = db.execute("SELECT * FROM python_project_deletions WHERE completed_on IS NULL ORDER BY id LIMIT 1").fetchone()
+        if not first:
             return False
+        jobs = _batch(db, first)
         user = db.execute("SELECT id,admin FROM users WHERE type='User' AND status=1 AND id=?",
-                          (job["user_id"],)).fetchone()
-        if not user:
+                          (first["user_id"],)).fetchone()
+        if not user or first["as_admin"] and not user["admin"]:
             raise ProjectUnavailable
-        caller = Caller(user, None if job["as_admin"] else frozenset({"delete_project"}))
+        caller = Caller(user, None if first["as_admin"] else frozenset({"delete_project"}))
         tree = ProjectTree(db)
-        pid = job["project_id"]
-        if pid not in tree.rows:
-            raise ValueError("Missing scheduled project")
-        ids, marks, fingerprint = _inspect(db, tree, pid, caller, queued=True)
-        if fingerprint != job["tree_json"]:
+        expected = first["content_digest"]
+        plan = Deletion(db, tree, [j["project_id"] for j in jobs], caller, storage,
+                        queued=True, legacy=expected is None)
+        if len(plan.trees) != len(jobs) or any(plan.trees[j["project_id"]] != j["tree_json"] for j in jobs):
             raise ValueError("Scheduled project tree changed")
-        expected = job["content_digest"]
-        content = ProjectContent(db, ids, legacy=expected is None, storage=storage)
-        if expected is not None and expected != content.digest:
+        if expected is not None and expected != plan.content.digest:
             raise ValueError("Scheduled project content changed")
-        content.remove(db)
-        if db.execute(f"DELETE FROM projects WHERE id IN ({marks})", ids).rowcount != len(ids):
+        plan.content.remove(db)
+        if db.execute(f"DELETE FROM projects WHERE id IN ({plan.marks})", plan.ids).rowcount != len(plan.ids):
             raise ValueError("Incomplete subtree deletion")
-        tree.remove(pid)
-        outcome = ("mail_destroy_project_with_subprojects_successful" if len(ids) > 1
-                   else "mail_destroy_project_successful")
-        db.execute("UPDATE python_project_deletions SET completed_on=datetime('now'),outcome=? WHERE id=?",
-                   (outcome, job["id"]))
-        enqueue(db, job)
+        tree.remove(plan.ids)
+        for job in jobs:
+            outcome = ("mail_destroy_project_with_subprojects_successful" if len(json.loads(job["tree_json"])) > 1
+                       else "mail_destroy_project_successful")
+            db.execute("UPDATE python_project_deletions SET completed_on=datetime('now'),outcome=? WHERE id=?",
+                       (outcome, job["id"]))
+            enqueue(db, job)
         return True
 
 

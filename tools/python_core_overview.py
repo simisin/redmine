@@ -15,6 +15,7 @@ from python_core_issue_bulk_form import page
 from python_core_issue_view import issue_markup
 from python_core_issues import _marks
 from python_core_membership_writes import bounded_rows
+from python_core_project_lifecycle import controls
 from python_core_project_tree import permitted
 from python_core_projects import _visible_trackers, add_custom_fields
 from python_core_wiki_export import _render
@@ -144,7 +145,7 @@ def overview(db, caller, project, language, enabled, jump, policy, bookmark):
         token, saved = bookmark
         parts.append(form(url + "/bookmark", token, "delete" if saved else "post")
                      + ("<button>Remove bookmark</button>" if saved else "<button>Bookmark</button>") + "</form>")
-    parts.append('</header><nav aria-label="Project">')
+    parts.extend(["</header>", controls(db, caller, project, enabled), '<nav aria-label="Project">'])
     if "directory" in enabled:
         parts.append('<a href="/projects">Projects</a>')
         if "creation" in enabled and project["status"] == 1 and permitted(db, caller, pid, "add_subprojects"):
