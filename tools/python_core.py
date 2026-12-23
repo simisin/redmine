@@ -67,6 +67,7 @@ from python_core_user_deletion import delete_user
 from python_core_user_import import load_cipher
 from python_core_user_writes import change_user
 from python_core_users import DEFAULT_AVATAR_SERVER, USER_PATH, read_user, read_user_index
+from python_core_content_pages import Options as ContentOptions, content_methods, content_page, content_route
 from python_core_project_files import PROJECT_FILES, project_files
 from python_core_release_content import ReleaseOptions
 from python_core_roadmap import roadmap_admin, roadmap_methods, roadmap_route
@@ -281,7 +282,8 @@ class PythonCore:
         group_page = GROUP_ADMIN.fullmatch(path) if self.group_mode != "off" else None
         member_page = MEMBER_ADMIN.fullmatch(path) if self.membership_mode != "off" else None
         file_page = PROJECT_FILES.fullmatch(path) if self.file_mode != "off" else None
-        streaming = binary or (file_page and method == "POST" and not file_page["id"])
+        content = content_route(path, scope.get("query_string", b""), self.news_mode, self.document_mode)
+        streaming = binary or (content and content["upload"]) or (file_page and method == "POST" and not file_page["id"])
         field_page = FIELD_ADMIN.fullmatch(path) if self.field_admin_mode != "off" else None
         if field_page and field_page["settings"] == "settings":
             raw_tab = scope.get("query_string", b"")
@@ -299,7 +301,7 @@ class PythonCore:
                 settings = None
         if settings and not settings["view"] and method in ("GET", "HEAD"):
             settings = None
-        admin_page = (settings or file_page or roadmap or field_page or workflow_page or role_page or member_page or group_page
+        admin_page = (settings or content or file_page or roadmap or field_page or workflow_page or role_page or member_page or group_page
                       or (USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None))
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
@@ -311,6 +313,8 @@ class PythonCore:
         time_issue = TIME_ISSUE_PATH.fullmatch(path) if self.time_entry_write_mode != "off" else None
         document_upload = DOCUMENT_ATTACHMENT_PATH.fullmatch(path) if self.document_attachment_mode != "off" else None
         comment = NEWS_COMMENT_PATH.fullmatch(path) if self.news_comment_mode != "off" else None
+        if content:
+            document_upload = comment = None
         editor = None
         if self.wiki_mode != "off" and self.wiki_write_mode != "off":
             editor = WIKI_EDITOR_PATH.fullmatch(path)
@@ -412,6 +416,8 @@ class PythonCore:
         allowed = ("GET", "HEAD")
         if settings:
             allowed = ("GET", "HEAD") if settings["view"] else ("POST", "PATCH", "PUT")
+        elif content:
+            allowed = content_methods(content)
         elif file_page:
             allowed = ("POST",) if file_page["id"] else ("GET", "HEAD")
             if not file_page["new"] and not file_page["id"]:
@@ -554,6 +560,8 @@ class PythonCore:
                 mode = "off"
                 if settings:
                     mode = self.project_mode
+                elif content:
+                    mode = self.news_mode if content["module"] == "news" else self.document_mode
                 elif file_page:
                     mode = self.file_mode
                 elif roadmap:
@@ -665,13 +673,28 @@ class PythonCore:
                     if file_page or roadmap:
                         file_writes = (self.files is not None and _accepts(self.file_write_mode, header)
                                        and _accepts(self.attachment_write_mode, header))
-                    if file_page:
+                    if content:
+                        news = content["module"] == "news"
+                        writable = _accepts(self.news_write_mode if news else self.document_write_mode, header)
+                        storage = self.files if _accepts(self.attachment_write_mode, header) else None
+                        options = ContentOptions(
+                            writable, _accepts(self.news_comment_mode, header),
+                            storage is not None and (writable if news else _accepts(self.document_attachment_mode, header)),
+                            storage, self.files is not None and _accepts(self.download_mode, header),
+                            _accepts(self.wiki_mode, header), _accepts(self.issue_mode, header), self.thumbnails,
+                        )
+                        result = await content_page(
+                            self.database, credential, content, method, raw_query, language, headers, self.host,
+                            options, receive, length, self.uploads, bytes(payload),
+                        )
+                    elif file_page:
                         result = await project_files(
                             self.database, credential, file_page, method, raw_query, language, headers, self.host,
                             self.files if file_writes else None,
                             self.files is not None and _accepts(self.download_mode, header),
                             _accepts(self.roadmap_mode, header), receive, length, self.uploads, bytes(payload),
                         )
+                    if content or file_page:
                         if result is None:
                             return
                         if isinstance(result, WikiDocument):

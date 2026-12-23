@@ -1762,6 +1762,76 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native content page forms match Rails news documents comments and stored state' do
+    log_user('admin', 'admin')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    sql = [
+      'SELECT project_id,author_id,title,summary,description,comments_count FROM news ORDER BY id',
+      'SELECT project_id,title,category_id,description FROM documents ORDER BY id',
+      "SELECT commented_id,author_id,content FROM comments WHERE commented_type='News' ORDER BY id",
+      "SELECT watchable_id,user_id FROM watchers WHERE watchable_type='News' ORDER BY 1,2"
+    ]
+    steps = [
+      ['/projects/1/news/new', 'POST', '/projects/1/news',
+       {'news[title]' => 'Release', 'news[summary]' => 'Changes', 'news[description]' => 'Published'}],
+      ['/news/1/edit', 'PATCH', '/news/1', {'news[title]' => 'Revision'}],
+      ['/news/1', 'POST', '/news/1/comments?form=1', {'comment[comments]' => 'Confirmed'}],
+      ['/projects/1/documents/new', 'POST', '/projects/1/documents',
+       {'document[title]' => 'Guide', 'document[category_id]' => '1', 'document[description]' => 'Instructions'}],
+      ['/documents/1/edit', 'PATCH', '/documents/1', {'document[title]' => 'New guide'}]
+    ]
+    paths = steps.flat_map {|get, _, write, _| [get, write]}
+    writes = steps.flat_map {|_, method, _, params| [['GET', nil], [method, params]]}
+    with_settings(:text_formatting => 'none', :notified_events => [], :webhooks_enabled => '0') do
+      results = native_responses(paths, :auth_headers => headers, :writes => writes, :stored_state => sql)
+      assert_equal [200, 302] * steps.size, results.pluck('status')
+      News.transaction do
+        paths.zip(writes, results).each do |path, (method, params), result|
+          process method.downcase.to_sym, path, :params => params && Rack::Utils.parse_nested_query(URI.encode_www_form(params))
+          assert_equal response.status, result['status'], path
+          next unless params
+
+          sql.zip(result['stored_state']).each do |statement, actual|
+            assert_equal News.connection.select_rows(statement), actual, "#{path} #{statement}"
+          end
+        end
+        raise ActiveRecord::Rollback
+      end
+    end
+  ensure
+    token&.destroy!
+    User.current = nil
+  end
+
+  test 'native content page details match Rails attachment lists and comment text' do
+    log_user('admin', 'admin')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    with_settings(:text_formatting => 'none') do
+      paths = ['/news/1', '/documents/1', '/projects/1/news', '/projects/1/documents?sort_by=title']
+      results = native_responses(paths, :auth_headers => headers)
+      paths.zip(results).each do |path, result|
+        get path
+        assert_response :success
+        assert_equal 200, result['status'], path
+        record = path.include?('news') ? News.find(1) : Document.find(1)
+        labels = [record.title]
+        unless path.start_with?('/projects/')
+          labels.concat(record.attachments.pluck(:filename))
+          labels.concat(record.comments.pluck(:content)) if record.is_a?(News)
+        end
+        labels.each do |label|
+          assert_includes response.body, ERB::Util.html_escape(label)
+          assert_includes result['content_html'], ERB::Util.html_escape(label)
+        end
+      end
+    end
+  ensure
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native roadmap embeds release Wiki content and preserves attached versions' do
     set_tmp_attachments_directory
     user = User.find(1)
@@ -7714,6 +7784,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           body = urlencode(dict(params, revision=output[-1]["settings_revision"]), doseq=True).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
+                      elif output and "content_revision" in output[-1]:
+                          body = urlencode(dict(params, revision=output[-1]["content_revision"]), doseq=True).encode()
+                          media = b"application/x-www-form-urlencoded"
+                          request_headers.append((b"origin", b"https://www.example.com"))
                       elif path == "/groups" or path.startswith("/groups/") and not path.endswith((".json", ".xml")):
                           body = urlencode(dict(params, revision=output[-1]["group_revision"]), doseq=True).encode()
                           media = b"application/x-www-form-urlencoded"
@@ -7753,6 +7827,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               assert not parts[-1].get("more_body")
               response = b"".join(part["body"] for part in parts)
               result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
+              if (path.startswith(("/news/", "/documents/")) or path.endswith(("/news", "/documents", "/news/new", "/documents/new"))) and b"<!doctype html>" in response:
+                  result["content_html"] = response.decode()
+                  if 'name="revision" value="' in result["content_html"]:
+                      result["content_revision"] = result["content_html"].split('name="revision" value="')[1].split('"')[0]
               if path == "/roles/permissions.csv":
                   result["role_csv"] = base64.b64encode(response).decode()
               elif (path.startswith(("/roles", "/workflows", "/trackers", "/issue_statuses", "/custom_fields", "/enumerations", "/versions/", "/issue_categories/")) or path.startswith("/projects/") and ("/settings/" in path or path.endswith(("/versions/new", "/issue_categories/new")))) and b'name="revision" value="' in response:
