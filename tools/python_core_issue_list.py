@@ -14,7 +14,7 @@ from python_core_issue_deletion import selected_ids
 from python_core_issue_form import destination_choices
 from python_core_issue_includes import _rows
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE
-from python_core_issues import export_limit, read_issues
+from python_core_issues import export_limit, gantt_allowed, read_issues
 from python_core_projects import InvalidProjectQuery
 from python_core_queries import query_page
 from python_core_query_writes import rights
@@ -172,6 +172,10 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     if pid:
         parts.append('<a href="/issues">All projects</a>')
     parts.append(f'<header><h1>{escape(title)}</h1>')
+    if gantt_allowed(db, access, pid) and ("query_id" not in params or queries_enabled):
+        filters = {k: v for k, v in params.items() if k in FILTERS | {"query_id", "issue_id"}}
+        suffix = "?" + escape(urlencode(filters)) if filters else ""
+        parts.append(f'<a href="{base}/gantt{suffix}">Gantt</a>')
     projects = {}
     if creation_enabled:
         projects, _, creation_access = destination_choices(db, access.caller)
@@ -260,6 +264,21 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
     title = params.pop("query_name", "").strip()
     if len(title) > 255 or any(not char.isprintable() for char in title):
         raise InvalidProjectQuery
+    key, query_bytes, issue_ids = list_query(route, params)
+    if fmt in ("csv", "pdf"):
+        table = read_issues(path, {"id": None, "key": key}, query_bytes, False, origin, thumbnails,
+                            language, credential=credential, exporting=True, issue_ids=issue_ids,
+                            render_list=partial(export.snapshot, params=params, title=title))
+        return export.document(table, fmt, csv_options)
+    # Preserve only user-supplied filters in links, never a saved query's expanded predicates.
+    render = partial(_render, params=params, creation_enabled=creation_enabled, queries_enabled=queries_enabled,
+                     query_writes=query_writes, bulk_enabled=bulk_enabled, delete_enabled=delete_enabled,
+                     thumbnails=thumbnails if downloads else None)
+    return read_issues(path, {"id": None, "key": key}, query_bytes, False, origin, thumbnails,
+                       language, credential=credential, render_list=render, issue_ids=issue_ids)
+
+
+def list_query(route, params):
     if route["key"] and "project_id" in params:
         raise InvalidProjectQuery
     key = params.pop("project_id", route["key"])
@@ -287,14 +306,4 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
     subject = api.pop("q", "").strip()
     if subject:
         api["subject"] = subject
-    if fmt in ("csv", "pdf"):
-        table = read_issues(path, {"id": None, "key": key}, urlencode(api).encode(), False, origin, thumbnails,
-                            language, credential=credential, exporting=True, issue_ids=issue_ids,
-                            render_list=partial(export.snapshot, params=params, title=title))
-        return export.document(table, fmt, csv_options)
-    # Preserve only user-supplied filters in links, never a saved query's expanded predicates.
-    render = partial(_render, params=params, creation_enabled=creation_enabled, queries_enabled=queries_enabled,
-                     query_writes=query_writes, bulk_enabled=bulk_enabled, delete_enabled=delete_enabled,
-                     thumbnails=thumbnails if downloads else None)
-    return read_issues(path, {"id": None, "key": key}, urlencode(api).encode(), False, origin, thumbnails,
-                       language, credential=credential, render_list=render, issue_ids=issue_ids)
+    return key, urlencode(api).encode(), issue_ids

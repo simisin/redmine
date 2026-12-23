@@ -1,0 +1,276 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Read-only Gantt charts for authenticated issue queries."""
+
+import re
+from collections import defaultdict
+from datetime import UTC, date, datetime
+from functools import partial
+from html import escape
+from itertools import groupby
+from urllib.parse import urlencode
+
+from python_catalog import MAX_VALUES
+from python_core_issue_columns import _tracker_choices
+from python_core_issue_includes import _rows
+from python_core_issue_list import _parameters, _select, filter_controls, list_query
+from python_core_issues import _marks, done_ratio, read_issues
+from python_core_projects import InvalidProjectQuery, ProjectUnavailable
+from python_core_time_policy import local_day
+from python_core_wiki_editor import FORM_POLICY
+from python_core_wiki_export import WikiDocument
+from python_core_wiki_render import MAX_OUTPUT, _start
+from python_gantt_geometry_shadow import gantt_coordinates
+from python_gantt_window_shadow import calendar_grid, gantt_window
+from python_tracker_xml_route import _text
+from python_trackers_route import _id
+from python_versions_route import _date
+
+GANTT_PATH = re.compile(r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100}))?/issues/gantt(?:\.(?P<format>html))?")
+OPTIONS = ("year", "month", "months", "zoom")
+STYLE = """
+body{background:#f4f7fb;max-width:90rem;margin-block:1.5rem}
+header,form,.legend{display:flex;flex-wrap:wrap;gap:.75rem;align-items:center}
+header{justify-content:space-between}h1{font-size:1.7rem;margin:.4rem 0}
+form,.chart{background:white;border:1px solid #d3dfeb;border-radius:.75rem}
+form{padding:1rem;align-items:end;margin-top:.75rem}
+label{display:grid;gap:.25rem;font-weight:600;min-width:0;font-size:.875rem}
+label.search{flex:1 1 11rem}label.watch{display:flex;align-items:center;min-height:2.4rem}
+button,input,select{border:1px solid #8299ae;border-radius:.4rem;font:inherit;padding:.45rem;
+min-width:0;max-width:100%;box-sizing:border-box;color:inherit;background:white}
+button{cursor:pointer;background:#135e58;color:white;font-weight:650;padding:.45rem 1.1rem}
+nav{border:0;align-items:center;font-size:.92rem;font-weight:600}
+nav strong{margin-inline-end:auto}.chart{overflow:auto;max-height:68vh;--label:clamp(10rem,30vw,22rem)}
+:focus-visible{outline:3px solid #196aae;outline-offset:2px}
+table{border-collapse:separate;border-spacing:0;table-layout:fixed;width:calc(var(--label) + var(--span))}
+th,td{padding:0;border:0;border-bottom:1px solid #dbe4ec;text-align:left}
+th:first-child{background:white;position:sticky;left:0;z-index:2;box-shadow:1px 0 #cfdbe5}
+th:first-child>div{padding:.5rem .75rem;font-size:.9rem}th small{display:block;font-weight:400}
+thead{position:sticky;top:0;z-index:3}thead th,thead th:first-child{background:#e7f0f8}
+.project th,.project td{background-color:#eef6f6;color:#11544c}
+.version th,.version td{background-color:#f5f8fb;color:#344e64}
+tr:target th,tr:hover th{background:#fff5d9}
+.axis{position:relative;height:1.65rem;overflow:hidden;font-size:.76rem}
+.axis span{position:absolute;text-align:center;border-right:1px solid #bdcddd;overflow:hidden;
+white-space:nowrap;line-height:1.65rem;font-variant-numeric:tabular-nums}
+.days,.weeks{font-size:.66rem;border-top:1px solid #cfdae5}.weekend{background:#d1dfe9}
+td{position:relative;background-image:repeating-linear-gradient(to right,#dbe4ec 0 1px,transparent 1px var(--tick));
+background-position-x:var(--week-start)}
+.today td:after{content:"";position:absolute;left:var(--today);width:2px;inset-block:0;background:#943fa6}
+.bar,.late,.done{position:absolute;display:block;border-radius:.2rem;height:.9rem;background:#8bb5db}
+.bar{top:calc(50% - .45rem);overflow:hidden;box-shadow:inset 0 0 0 1px #527fa8}
+.late{background:#cf6925}.done{background:#117265}
+.legend{font-size:.875rem;margin-top:.8rem}.legend span:before{display:inline-block;content:"";
+border-radius:.2rem;background:var(--color);width:.85rem;height:.85rem;margin-right:.35rem;vertical-align:middle}
+@media(max-width:42rem){body{padding:0 .65rem}label{flex:1 1 7rem}nav strong{flex-basis:100%}
+.chart{--label:44vw}th:first-child>div{font-size:.8rem;padding:.45rem}nav{gap:.7rem}}
+"""
+
+
+def _window(db, uid, options, today):
+    row = db.execute("SELECT others FROM user_preferences WHERE user_id=?", (uid,)).fetchone()
+    prefs = dict(re.findall(r"^:gantt_(months|zoom): ([0-9]{1,2}) *$", row[0] or "", re.M)) if row else {}
+    setting = db.execute("SELECT value FROM settings WHERE name='gantt_months_limit'").fetchone()
+    maximum = min(24, max(1, int(setting[0]))) if setting else 24
+    for key, raw in options.items():
+        if not re.fullmatch(r"[0-9]{1,4}", raw):
+            raise InvalidProjectQuery
+    year = int(options.get("year", 0))
+    month = int(options.get("month", 1)) if year else today.month
+    zoom = int(options.get("zoom", prefs.get("zoom", 2)))
+    months = int(options.get("months", prefs.get("months", 6)))
+    if year and not 1585 <= year <= 9997:
+        raise InvalidProjectQuery
+    values = dict(year=year or today.year, month=month if 1 <= month <= 12 else 1,
+                  months=months if 1 <= months <= maximum else min(6, maximum),
+                  zoom=zoom if 1 <= zoom <= 4 else 2)
+    return values, maximum, gantt_window(**values)
+
+
+def _controls(db, access, pid, base, params, values, maximum, window):
+    def link(target, label, rel=""):
+        if not 1585 <= target["year"] <= 9997:
+            return ""
+        query = escape(urlencode(params | target))
+        return f'<a {rel}href="{base}/gantt?{query}">{label}</a>'
+
+    suffix = "?" + escape(urlencode(params)) if params else ""
+    parts = [f'<a href="{base}{suffix}">Issue list</a></header><form method="get" action="{base}/gantt">']
+    if "query_id" in params:
+        qid = escape(params["query_id"])
+        parts.append(f'<input type="hidden" name="query_id" value="{qid}">Saved query #{qid}')
+    else:
+        if "issue_id" in params:
+            parts.append(f'<input type="hidden" name="issue_id" value="{escape(params["issue_id"])}">Selected issues')
+        trackers, _, _ = _tracker_choices(db, access, pid)
+        parts.append(filter_controls(db, params, trackers))
+    parts.append(f'<label>Year<input name="year" type="number" min="1585" max="9997" required '
+                 f'value="{values["year"]}"></label>')
+    for name, label, count in (("month", "Start month", 12), ("months", "Months", maximum), ("zoom", "Zoom", 4)):
+        parts.append(_select(name, label, {str(i): str(i) for i in range(1, count + 1)}, str(values[name])))
+    parts.append(f'<button type="submit">Apply</button><a href="{base}/gantt">Reset</a></form>')
+    parts.append(f'<nav aria-label="Timeline"><strong>{window["date_from"]} – {window["date_to"]}</strong>')
+    parts.append(link(window["previous"], "Previous", 'rel="prev" '))
+    parts.append(f'<a href="{base}/gantt?{escape(urlencode(params | dict(months=values["months"], zoom=values["zoom"])))}">'
+                 'Today</a>')
+    parts.append(link(window["next"], "Next", 'rel="next" '))
+    for delta, label in ((-1, "Zoom out"), (1, "Zoom in")):
+        zoom = values["zoom"] + delta
+        if 1 <= zoom <= 4:
+            parts.append(link(dict(values, zoom=zoom), label))
+    return "".join(parts) + "</nav>"
+
+
+def _header(window, values, today, scale):
+    first, last = (date.fromisoformat(window[key]) for key in ("date_from", "date_to"))
+    grid = calendar_grid(first=first, last=last, today=today, months=values["months"], scale=scale)
+    width = ((last - first).days + 1) * scale
+    marker = "" if grid["today"] is None else f'class="today" style="--today:{grid["today"]}px"'
+    parts = [f'<div role="region" aria-label="Gantt" tabindex="0" class="chart" '
+             f'style="--week-start:{-first.weekday() * scale}px;--tick:{scale * 7}px;--span:{width}px"><table {marker}>'
+             '<colgroup><col style="width:var(--label)"><col></colgroup>'
+             '<thead><tr><th scope="col"><div>Issue and progress</div></th><th scope="col">']
+    for kind in ("months", "weeks", "days"):
+        if not grid[kind]:
+            continue
+        parts.append(f'<div class="axis {kind}">')
+        for left, size, *data in grid[kind]:
+            css = ""
+            if kind == "months":
+                label = f"{data[0]}-{data[1]:02}"
+            elif kind == "weeks":
+                label = data[0] or ""
+            else:
+                label, size = (size if scale >= 16 else "MTWTFSS"[data[0] - 1]), scale - 1
+                if data[0] > 5:
+                    css = 'class="weekend" '
+            parts.append(f'<span {css}style="left:{left}px;width:{size}px">{label}</span>')
+        parts.append("</div>")
+    return "".join(parts) + "</th></tr></thead><tbody>"
+
+
+def _tree(rows):
+    """Order visible families without following hidden parents or recursing on database depth."""
+    ids = {r["id"] for r in rows}
+    children = defaultdict(list)
+    for row in sorted(rows, key=lambda r: (r["start_date"] or "", r["id"])):
+        parent = row["parent_id"]
+        children[parent if parent in ids else None].append(row)
+    stack = [(row, 0) for row in reversed(children[None])]
+    seen = 0
+    while stack:
+        row, depth = stack.pop()
+        yield row, depth
+        seen += 1
+        stack.extend((child, depth + 1) for child in reversed(children[row["id"]]))
+    if seen != len(rows):
+        raise ValueError("Cyclic Gantt hierarchy")
+
+
+def _lines(access, rows):
+    for _, project in groupby(rows, key=lambda r: r["project_id"]):
+        members = list(project)
+        yield "project", members[0]["project_name"], 0, None
+        versions = defaultdict(list)
+        for row in members:
+            version = ()
+            if row["version_project"] in access.trackers:
+                due = _date(row["effective_date"])
+                version = (due is None, due, row["fixed_version_name"], _id(row["fixed_version_id"]))
+            versions[version].append(row)
+        for version, issues in sorted(versions.items()):
+            if version:
+                yield "version", version[2], 0, version[1]
+            for row, depth in _tree(issues):
+                yield "issue", row, depth, (version[1] if version else None)
+
+
+def _dependencies(db, ids):
+    result = defaultdict(list)
+    if ids:
+        for source, target, kind in _rows(db, f"""
+            SELECT issue_from_id,issue_to_id,relation_type FROM issue_relations
+            WHERE issue_from_id IN ({_marks(ids)}) AND issue_to_id IN ({_marks(ids)})
+            AND relation_type IN ('blocks','precedes') ORDER BY id
+        """, (*ids, *ids), MAX_VALUES):
+            result[source].append(f'<a href="#issue-{_id(target)}">{kind} #{target}</a>')
+    return result
+
+
+def _bar(start, end, ratio, window, today, scale):
+    if not start or not end or start > end:
+        return ""
+    coords = gantt_coordinates(date_from=window["date_from"], date_to=window["date_to"],
+                               start_date=start, end_date=end, progress=ratio, today=today.isoformat(), zoom=scale)
+    if not coords:
+        return ""
+    left = coords["bar_start"]
+    width = coords["bar_end"] - left
+    parts = [f'<span class="bar" style="left:{left}px;width:{width}px">']
+    for name, key in (("late", "bar_late_end"), ("done", "bar_progress_end")):
+        if key in coords:
+            parts.append(f'<span class="{name}" style="left:0;width:{coords[key] - left}px"></span>')
+    return "".join(parts) + "</span>"
+
+
+def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *, params, options):
+    today = local_day(db, access.uid, datetime.now(UTC))
+    values, maximum, window = _window(db, access.uid, options, today)
+    scale = 2 ** values["zoom"]
+    base = f"/projects/{pid}/issues" if pid else "/issues"
+    title = "Gantt"
+    if pid:
+        title += " · " + _text(db.execute("SELECT name FROM projects WHERE id=?", (pid,)).fetchone()[0], required=True)
+    parts = [_start(title, STYLE), f'<header><h1>{escape(title)}</h1>',
+             _controls(db, access, pid, base, params, values, maximum, window)]
+    lines = list(_lines(access, rows))[:metadata["limit"]]
+    ids = [_id(row["id"]) for kind, row, _, _ in lines if kind == "issue"]
+    links = _dependencies(db, ids)
+    if len(ids) < metadata["total_count"]:
+        parts.append(f'<p>Showing {len(ids)} of {metadata["total_count"]} issues. Narrow the filters to see more.</p>')
+    if lines:
+        parts.append(_header(window, values, today, scale))
+        for kind, item, depth, due in lines:
+            if kind != "issue":
+                label = escape(_text(item, required=True))
+                parts.append(f'<tr class="{kind}"><th scope="row"><div>{label} {due or ""}</div></th><td></td></tr>')
+                continue
+            iid = item["id"]
+            start = _date(item["start_date"])
+            end = _date(item["due_date"]) or due
+            ratio = done_ratio(item, settings)
+            if type(ratio) is not int or not 0 <= ratio <= 100:
+                raise ValueError("Invalid issue progress")
+            subject = escape(_text(item["subject"], required=True))
+            status = escape(_text(item["status_name"], required=True))
+            bar = _bar(start, end, ratio, window, today, scale)
+            relations = " · ".join(links[iid])
+            parts.append(f'<tr id="issue-{iid}"><th scope="row"><div style="margin-left:{min(depth, 5) * 6}%">'
+                         f'<a href="/issues/{iid}">#{iid} {subject}</a><small>{status} · {ratio}%</small>'
+                         f'<small>{start or "No start"} – {end or "No due date"}</small>{relations}</div></th>'
+                         f'<td aria-hidden="true">{bar}</td></tr>')
+        parts.append('</tbody></table></div><div class="legend">')
+        for color, label in (("#117265", "Completed"), ("#cf6925", "Late"), ("#8bb5db", "Remaining"),
+                             ("#943fa6", "Today")):
+            parts.append(f'<span style="--color:{color}">{label}</span>')
+        parts.append("</div>")
+    elif not rows and not metadata["total_count"]:
+        parts.append("<p>No matching issues.</p>")
+    content = ("".join(parts) + "</main></body></html>").encode()
+    if len(content) > MAX_OUTPUT:
+        raise ValueError("Excessive Gantt output")
+    return WikiDocument(content, "html", None, FORM_POLICY)
+
+
+def read_gantt(path, route, query, nometa, origin, thumbnails, language, *, credential, queries_enabled):
+    params = _parameters(query, extra=OPTIONS)
+    if params.keys() & {"page", "limit", "per_page", "sort", "c[]"}:
+        raise InvalidProjectQuery
+    if "query_id" in params and not queries_enabled:
+        raise ProjectUnavailable
+    if "set_filter" in params and params.pop("set_filter") != "1":
+        raise InvalidProjectQuery
+    options = {name: params.pop(name) for name in OPTIONS if name in params}
+    key, filters, ids = list_query(route, params)
+    return read_issues(path, {"id": None, "key": key}, filters, False, origin, thumbnails, language,
+                       credential=credential, issue_ids=ids, gantt=True,
+                       render_list=partial(_render, params=params, options=options))

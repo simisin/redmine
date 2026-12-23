@@ -1237,9 +1237,17 @@ Python dependency audit rule: keep `requirements-python-front-controller.txt` re
 
 Gantt query control rule: keep each collapsible Filters and Options legend's native `type="button"` target, its `aria-controls` link to the direct panel, and `aria-expanded` synchronized with the visible panel and icon. When changing this UI or its shared toggle helper, check new and saved query states, Tab/Enter/Space, visible focus, and a narrow viewport in a real browser; preserve the behavior of other legacy fieldsets.
 
+### Standalone Gantt pages
+
+With authenticated issue reads enabled, open `/issues/gantt` or `/projects/:project_id/issues/gantt` via GET or HEAD. Both require issue visibility and `view_gantt`. Scoped pages also require the Gantt module. Global pages follow the global permission and ordinary issue visibility. Use issue list filters or a visible saved query with query reads enabled. Previous, Today, Next and zoom links retain the selection.
+
+The chart reads the user's local day and numeric month and zoom preferences without writing them. Use `year`, `month`, `months` and `zoom` (1–4). Windows cover up to 24 months starting in years 1585–9997. The server applies smaller configured limits. Up to 500 rows include project and version headings. Only displayed issues participate in nesting and dependency links. A visible target version supplies a missing due date. Issues without a usable schedule retain their labels.
+
+This page groups matching issues by project and visible version. Rails still provides ancestor and aggregate bars, graphical dependency arrows, advanced query options, persistent preferences and PDF and PNG exports.
+
 ### Optional Python Gantt calendar and issue bars
 
-Set `REDMINE_GANTT_PYTHON=/usr/bin/python3` to an absolute Python 3 executable path in the Rails environment and restart Rails. Unset it and restart to restore the default Ruby calculation. Rails still owns the Gantt route, permissions, issue selection, HTML, project and version bars, PDF and PNG. If any plugin directory or registered plugin is present, Rails computes all bars and preserves the original render options.
+Set `REDMINE_GANTT_PYTHON=/usr/bin/python3` to an absolute Python 3 executable path in the Rails environment and restart Rails. Unset it and restart to restore the default Ruby calculation. In this Rails mode, Rails owns the Gantt route, permissions, issue selection, HTML, project and version bars, PDF and PNG. If any plugin directory or registered plugin is present, Rails computes all bars and preserves the original render options.
 
 Each eligible HTML render starts at most one isolated standard-library Python process. Charts with more than 1,000 selected issues stay in Ruby. The worker receives only chart dates, month count, user-local date, pixel scale and distinct visible issue date and progress tuples. Reuse a result only for an exact tuple in the same render. Missing dates, unloaded associations and unsupported rows use Ruby. Worker failure, invalid batch output or a two-second communication timeout also falls back to Ruby. Measure process startup costs on the target host before enabling this option.
 

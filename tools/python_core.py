@@ -52,6 +52,7 @@ from python_core_issue_updates import update_issue
 from python_core_issue_writes import create_issue
 from python_core_query_editor import QUERY_FORM_PATH, query_editor
 from python_core_issue_menu import context_menu
+from python_core_gantt import GANTT_PATH, read_gantt
 from python_core_issue_list import ISSUE_LIST_PATH, read_issue_list
 from python_core_issue_view import ISSUE_VIEW_PATH, read_issue_view
 from python_core_issues import ISSUE_PATH, RELATION_PATH, read_issues, read_queries, read_relations
@@ -377,7 +378,7 @@ class PythonCore:
             wiki_action = WIKI_ACTION_PATH.fullmatch(path)
         # Readers that build absolute URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (ISSUE_VIEW_PATH, read_issue_view),
-                                (ISSUE_LIST_PATH, read_issue_list),
+                                (ISSUE_LIST_PATH, read_issue_list), (GANTT_PATH, read_gantt),
                                 (NEWS_PATH, read_news),
                                 (DOCUMENT_PATH, read_documents), (WIKI_PATH, read_wiki),
                                 (WIKI_HISTORY_PATH, read_wiki_history), (WIKI_VIEW_PATH, read_wiki_view),
@@ -398,7 +399,7 @@ class PythonCore:
         expected = encoded_download_path(download) if download and download.re is DOWNLOAD_PATH else path.encode()
         raw = scope.get("raw_path", expected)
         wiki_view = linked and reader in (read_wiki_history, read_wiki_view)
-        issue_view = linked and reader in (read_issue_view, read_issue_list)
+        issue_view = linked and reader in (read_issue_view, read_issue_list, read_gantt)
         if issue_view and self.issue_mode == "off":
             return await respond(404)
         if wiki_view and self.wiki_mode == "off":
@@ -1032,6 +1033,8 @@ class PythonCore:
                                                  delete_enabled=_accepts(self.issue_delete_mode, header),
                                                  query_writes=_accepts(self.query_write_mode, header),
                                                  creation_enabled=_accepts(self.issue_write_mode, header))
+                            elif reader is read_gantt:
+                                reader = partial(reader, queries_enabled=_accepts(self.query_mode, header))
                             elif issue_view:
                                 reader = partial(reader, wiki_enabled=_accepts(self.wiki_mode, header),
                                                  time_enabled=_accepts(self.time_entry_mode, header),

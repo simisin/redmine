@@ -4038,6 +4038,104 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(403, denied.status_code)
                 self.assertNotIn("content-disposition", denied.headers)
 
+    def _gantt_credentials(self):
+        credentials = self._issue_credentials()
+        self._field_schema()
+        self.db.executescript("""
+            ALTER TABLE user_preferences ADD COLUMN time_zone TEXT;
+            UPDATE user_preferences SET others='---\n:gantt_months: 2\n:gantt_zoom: 3\n',time_zone='Tokyo';
+            INSERT INTO enabled_modules(project_id,name) VALUES(1,'gantt');
+            UPDATE roles SET permissions=permissions || '- :view_gantt\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='view_issues view_gantt';
+            UPDATE versions SET name='Release <A>', effective_date='2024-02-29' WHERE id=9;
+            UPDATE issues SET subject='Hidden issue' WHERE id=2;
+            UPDATE issues SET subject='Paint & <test>',start_date='2024-02-02',done_ratio=50 WHERE id=1;
+            UPDATE issues SET parent_id=1,fixed_version_id=9,start_date='2024-01-01',due_date='2024-02-03' WHERE id=5;
+            CREATE TABLE queries_roles(query_id INTEGER,role_id INTEGER);
+        """)
+        return credentials
+
+    async def test_gantt_access_and_saved_queries(self):
+        oauth, key = self._gantt_credentials()
+        path = "/projects/cookbook/issues/gantt"
+        async with self._account_client() as client:
+            self.assertEqual(404, (await client.get(path, headers=key)).status_code)
+        async with self._account_client(issue_mode="oauth+api-key", query_mode="oauth") as client:
+            self.assertEqual(401, (await client.get(path)).status_code)
+            self.assertEqual(405, (await client.post(path, headers=key)).status_code)
+            for url in (path, path + ".html", "/issues/gantt", "/issues/gantt?project_id=1"):
+                response = await client.get(url, headers=key)
+                self.assertEqual(200, response.status_code, url)
+                self.assertEqual("private, no-store", response.headers["cache-control"])
+                self.assertIn("form-action 'self'", response.headers["content-security-policy"])
+                self.assertNotIn("Hidden issue", response.text)
+                self.assertNotIn("blocks #2", response.text)
+                head = await client.head(url, headers=oauth)
+                self.assertEqual((200, b""), (head.status_code, head.content))
+            saved = await client.get(path + "?query_id=1", headers=oauth)
+            self.assertIn('name="query_id" value="1"', saved.text)
+            self.assertNotIn("status_id", saved.text)
+            self.assertEqual(403, (await client.get(path + "?query_id=1", headers=key)).status_code)
+            self.assertEqual(403, (await client.get(path + "?query_id=2", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get("/issues/gantt", headers=oauth)).status_code)
+            self.db.executescript("DELETE FROM enabled_modules WHERE name='gantt';")
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            self.assertNotIn(">Gantt</a>", (await client.get("/projects/1/issues", headers=key)).text)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=9;")
+            self.assertEqual(403, (await client.get("/issues/gantt", headers=key)).status_code)
+
+    async def test_gantt_hides_unavailable_version_and_uses_status_progress(self):
+        oauth, _ = self._gantt_credentials()
+        self.db.executescript("""
+            INSERT INTO settings VALUES('issue_done_ratio','issue_status');
+            UPDATE versions SET project_id=5 WHERE id=9;
+            UPDATE issues SET start_date='2024-02-05',status_id=1 WHERE id=1;
+        """)
+        async with self._account_client(issue_mode="oauth") as client:
+            response = await client.get("/issues/gantt?year=2024&month=2&issue_id=1&status_id=*", headers=oauth)
+            self.assertEqual(200, response.status_code)
+            self.assertIn("Closed · 100%", response.text)
+            self.assertIn("2024-02-05 – No due date", response.text)
+            self.assertNotIn("Release &lt;A&gt;", response.text)
+            self.assertNotIn('class="bar"', response.text)
+
+    async def test_gantt_windows_filters_hierarchy_and_truncation(self):
+        oauth, _ = self._gantt_credentials()
+        base = "/projects/1/issues"
+        path = base + "/gantt?year=2024&month=2&status_id=*"
+        async with self._account_client(issue_mode="oauth", query_mode="oauth") as client:
+            listing = await client.get(base + "?q=Paint&page=1", headers=oauth)
+            self.assertIn('href="/projects/1/issues/gantt?q=Paint"', listing.text)
+            page = (await client.get(path, headers=oauth)).text
+            for fragment in ("2024-02-01 – 2024-03-31", "year=2023&amp;month=12", "year=2024&amp;month=4",
+                             "Release &lt;A&gt;", "Paint &amp; &lt;test&gt;", "2024-02-02 – 2024-02-29",
+                             'class="bar" style="left:8px;width:224px"', 'class="done" style="left:0;width:112px"',
+                             'class="bar" style="left:0px;width:24px"', 'href="#issue-1">precedes #1',
+                             'style="margin-left:6%"'):
+                self.assertIn(fragment, page)
+            self.assertLess(page.index('id="issue-1"'), page.index('id="issue-5"'))
+            filtered = (await client.get(path + "&q=Paint", headers=oauth)).text
+            self.assertNotIn('id="issue-5"', filtered)
+            self.assertIn('href="/projects/1/issues?status_id=%2A&amp;q=Paint"', filtered)
+            self.assertIn("No matching issues", (await client.get(path + "&q=Missing", headers=oauth)).text)
+            self.db.executescript("""
+                INSERT INTO settings VALUES('gantt_months_limit','1'),('gantt_items_limit','3');
+                INSERT INTO issue_relations VALUES(4,1,5,'blocks',NULL);
+            """)
+            limited = (await client.get(path + "&months=25&zoom=5", headers=oauth)).text
+            self.assertIn("2024-02-01 – 2024-02-29", limited)
+            self.assertIn("Showing 1 of 2 issues", limited)
+            self.assertNotIn("blocks #5", limited)
+            self.assertNotIn('id="issue-5"', limited)
+            for bad in ("year=2023", "months=-1", "zoom=x", "sort=id", "page=2", "project_id=1", "query_id=1"):
+                self.assertEqual(400, (await client.get(path + "&" + bad, headers=oauth)).status_code, bad)
+            for year, rel in ((1585, "prev"), (9997, "next")):
+                result = await client.get(base + f"/gantt?year={year}&month={1 if rel == 'prev' else 12}", headers=oauth)
+                self.assertNotIn(f'rel="{rel}"', result.text)
+                self.assertEqual(200, result.status_code)
+
     async def test_issue_list_authentication_methods_and_action_links(self):
         oauth, key, _ = self._creation_credentials()
         path = "/projects/cookbook/issues"
