@@ -47,6 +47,20 @@ def custom_file_filter(db, values, args, *, model=None):
     return linked
 
 
+def check_field_owners(db, owners, model):
+    """Require every attached file to be the current value of its owner."""
+    args = tuple(owners)
+    marks = ",".join("?" for _ in args)
+    linked = custom_file_filter(db, f"id IN ({marks})", args, model=model)
+    if db.execute(f"""
+        SELECT 1 FROM attachments WHERE {linked} AND NOT EXISTS (
+            SELECT 1 FROM custom_values v WHERE v.id=attachments.container_id
+            AND v.value=CAST(attachments.id AS TEXT)
+        ) LIMIT 1
+    """, args).fetchone():
+        raise ValueError("Unexpected file on custom value")
+
+
 def check_issue_move_files(db, original, destination, existing):
     """Verify file ownership before Rails-style reassignment drops custom values."""
     source_ids = {field["id"] for field in original}
@@ -66,15 +80,7 @@ def check_issue_move_files(db, original, destination, existing):
             detached.append(owner)
     if not owners:
         return
-    marks = ",".join("?" for _ in owners)
-    linked = custom_file_filter(db, f"id IN ({marks})", tuple(owners), model="Issue")
-    if db.execute(f"""
-        SELECT 1 FROM attachments WHERE {linked} AND NOT EXISTS (
-            SELECT 1 FROM custom_values v WHERE v.id=attachments.container_id
-            AND v.value=CAST(attachments.id AS TEXT)
-        ) LIMIT 1
-    """, tuple(owners)).fetchone():
-        raise ValueError("Unexpected file on custom value")
+    check_field_owners(db, owners, "Issue")
     if detached:
         # Rails deletes only the CustomValue on a move. Its former ID must stay retired
         # because the attachment keeps that container_id even after moving back.

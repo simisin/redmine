@@ -84,7 +84,7 @@ def _xml(root, name):
             if field.tag != "custom_field" or "id" not in field.attrib or len(field) != 1 or field[0].tag != "value":
                 raise InvalidProjectQuery
             value = field[0]
-            if name == "issue" and len(value) and not value.attrib and not (value.text or "").strip():
+            if name in ("issue", "time_entry") and len(value) and not value.attrib and not (value.text or "").strip():
                 raw = unique_fields([(part.tag, _scalar(part)) for part in value])
             elif value.attrib == {"type": "array"} and all(v.tag == "value" for v in value):
                 raw = [_scalar(v) for v in value]
@@ -122,8 +122,8 @@ def _form(pairs, name, *, multiple_custom=False):
                 source = upload[1]
                 uploads[upload[2]].append((upload[3], value))
                 continue
-        if name == "issue":
-            part = re.fullmatch(r"issue\[custom_field_values\]\[([0-9]+)\](?:\[(p?[0-9]{1,19})\])?\[([a-z_]+)\]", key)
+        if name in ("issue", "time_entry"):
+            part = re.fullmatch(rf"{name}\[custom_field_values\]\[([0-9]+)\](?:\[(p?[0-9]{{1,19}})\])?\[([a-z_]+)\]", key)
             if part:
                 fid, slot, key = part.groups()
                 if key == "blank":

@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Resolve staged issue field uploads before changing any attachment ownership."""
+"""Resolve staged custom field uploads before changing any attachment ownership."""
 
 import re
 from pathlib import PurePath
 
 from python_core_attachments import extension_allowed
 from python_core_content_writes import _upload
-from python_core_custom_attachments import custom_file_filter
+from python_core_custom_attachments import check_field_owners
 from python_core_custom_fields import _settings
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
 from python_core_writes import FieldError
@@ -34,14 +34,16 @@ def _input(raw):
     raise InvalidProjectQuery
 
 
-class IssueFieldFiles:
-    def __init__(self, db, storage, uid, settings):
+class FieldFiles:
+    def __init__(self, db, storage, uid, settings, model, *, uploads=None):
+        self.model = model
         self.db = db
         self.storage = storage
         self.uid = uid
         self.settings = settings
         self.changes = {}
-        self.uploads = set()
+        # An issue and its new time entry reserve uploads from the same request.
+        self.uploads = set() if uploads is None else uploads
 
     def resolve(self, field, rows, raw, errors):
         if field["multiple"] or len(rows) > 1:
@@ -60,7 +62,7 @@ class IssueFieldFiles:
         if self.storage is None or self.storage.root is None:
             raise ProjectUnavailable
         if rows:
-            custom_file_filter(self.db, "id=?", (rows[0]["id"],), model="Issue")
+            check_field_owners(self.db, [rows[0]["id"]], self.model)
         new = None
         if kind == "token":
             staged = _upload(self.db, self.uid, {"token": value}, self.settings) if value else None
@@ -100,12 +102,12 @@ class IssueFieldFiles:
         if ordinary or self.uploads:
             self.storage.inventory(self.db, [*ordinary, *self.uploads])
 
-    def bind(self, issue_id):
+    def bind(self, record_id):
         for fid, (old, new) in self.changes.items():
             rows = self.db.execute("""
                 SELECT id,value FROM custom_values
-                WHERE customized_type='Issue' AND customized_id=? AND custom_field_id=? LIMIT 2
-            """, (issue_id, fid)).fetchall()
+                WHERE customized_type=? AND customized_id=? AND custom_field_id=? LIMIT 2
+            """, (self.model, record_id, fid)).fetchall()
             if len(rows) != 1 or rows[0]["value"] != (str(new) if new else ""):
                 raise ValueError("Attachment field did not persist")
             owner = rows[0]["id"]

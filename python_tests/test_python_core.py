@@ -12218,6 +12218,156 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self._time_write_schema()
         return credentials
 
+    def _time_file_credentials(self):
+        credentials = self._issue_log_credentials()
+        self.db.executescript("""
+            UPDATE member_roles SET role_id=8 WHERE member_id=6;
+            UPDATE roles SET permissions=permissions || '- :edit_own_time_entries\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes=scopes || ' edit_own_time_entries view_time_entries';
+            UPDATE webhooks SET events='---\n- time_entry.created\n- time_entry.updated\n' WHERE id=3;
+            INSERT INTO custom_fields(id,type,position,name,field_format,visible,multiple,format_store) VALUES
+                (180,'TimeEntryCustomField',4,'Receipt','attachment',1,0,'---\n:extensions_allowed: txt\n'),
+                (181,'TimeEntryCustomField',5,'Report','attachment',1,0,NULL),
+                (182,'TimeEntryCustomField',6,'Restricted','attachment',0,0,NULL),
+                (183,'IssueCustomField',7,'Proof','attachment',1,0,NULL);
+            UPDATE custom_fields SET is_for_all=1 WHERE id=183;
+            INSERT INTO custom_fields_trackers VALUES(183,1);
+        """)
+        return credentials
+
+    async def test_time_entry_field_files_create_replace_clear_and_delete(self):
+        oauth, key, root = self._time_file_credentials()
+        async with self._account_client(files=root, attachment_write_mode="oauth", download_mode="oauth",
+                                        time_entry_write_mode="oauth+api-key") as client:
+            first = await self._binary(client, oauth, b"receipt")
+            second = await self._binary(client, oauth, b"revised")
+            attrs = {"hours": "30m", "custom_fields": [{"id": 180, "value": {"token": first["token"]}},
+                                                       {"id": 182, "value": {"token": second["token"]}}]}
+            response = await client.post("/issues/1/time_entries.json", headers=oauth, json={"time_entry": attrs})
+            self.assertEqual(201, response.status_code)
+            item = response.json()["time_entry"]
+            fields = {f["id"]: f["value"] for f in item["custom_fields"]}
+            self.assertEqual(str(first["id"]), fields[180])
+            self.assertNotIn(182, fields)
+            path = f'/time_entries/{item["id"]}'
+            url = f'/attachments/download/{first["id"]}/report.txt'
+            self.assertEqual(b"receipt", (await client.get(url, headers=oauth)).content)
+            disk = self._disk_file(root, first["id"])
+            keep = {"time_entry": {"custom_field_values": {"180": {"id": first["id"]}, "30": "Updated"}}}
+            self.assertEqual(204, (await client.patch(path + ".json", headers=key, json=keep)).status_code)
+            xml = ('<time_entry><custom_fields type="array"><custom_field id="180"><value>'
+                   f'<token>{second["token"]}</token></value></custom_field></custom_fields></time_entry>')
+            headers = {**oauth, "Content-Type": "application/xml"}
+            self.assertEqual(204, (await client.put(path + ".xml", headers=headers, content=xml)).status_code)
+            self.assertFalse(disk.exists())
+            self.assertEqual(404, (await client.get(url, headers=oauth)).status_code)
+            revised = self._disk_file(root, second["id"])
+            self.assertEqual(b"revised", revised.read_bytes())
+            clear = {"time_entry[custom_field_values][180][blank]": ""}
+            self.assertEqual(403, (await client.patch(path + ".json", headers=key, data=clear)).status_code)
+            self.assertEqual(204, (await client.patch(path + ".json", headers=oauth, data=clear)).status_code)
+            self.assertFalse(revised.exists())
+            third = await self._binary(client, oauth, b"third")
+            data = {"time_entry[custom_field_values][180][p1][token]": third["token"]}
+            self.assertEqual(204, (await client.put(path + ".xml", headers=oauth, data=data)).status_code)
+            stored = self._disk_file(root, third["id"])
+            self.assertEqual(204, (await client.delete(path + ".json", headers=oauth)).status_code)
+            self.assertFalse(stored.exists())
+
+    async def test_time_entry_field_files_validation_and_rollback(self):
+        oauth, key, root = self._time_file_credentials()
+        path = "/projects/1/time_entries.json"
+        async with self._account_client(files=root, attachment_write_mode="oauth+api-key",
+                                        time_entry_write_mode="oauth+api-key") as client:
+            first = await self._binary(client, oauth, b"original")
+            other = await self._binary(client, oauth, b"another")
+            wrong = await self._binary(client, oauth, b"other", "wrong.png")
+            token = {"token": first["token"]}
+            self.db.executescript("UPDATE custom_fields SET is_required=1 WHERE id=180")
+            for fields in ({"180": ""}, {"180": first["id"]}, {"180": {"token": wrong["token"]}},
+                           {"180": token, "181": token}, {"180": {"token": "invalid"}}):
+                attrs = {"hours": 1, "custom_field_values": fields}
+                response = await client.post(path, headers=oauth, json={"time_entry": attrs})
+                self.assertEqual(422, response.status_code)
+            payload = {"time_entry": {"hours": 1, "custom_field_values": {"180": token}}}
+            self.db.executescript("UPDATE tokens SET user_id=23; UPDATE users SET admin=1 WHERE id=23;")
+            self.assertEqual(422, (await client.post(path, headers=key, json=payload)).status_code)
+            disk = self._disk_file(root, first["id"])
+            disk.write_bytes(b"tampered")
+            self.assertEqual(503, (await client.post(path, headers=oauth, json=payload)).status_code)
+            disk.write_bytes(b"original")
+            self.assertEqual(201, (await client.post(path, headers=oauth, json=payload)).status_code)
+            self.assertEqual(422, (await client.post(path, headers=oauth, json=payload)).status_code)
+            path = "/time_entries/7.json"
+            form = {"time_entry[custom_field_values][180][token]": other["token"]}
+            with self.db:
+                self.db.execute("""
+                    UPDATE attachments SET container_type='CustomValue',
+                    container_id=(SELECT container_id FROM attachments WHERE id=?) WHERE id=?
+                """, (first["id"], wrong["id"]))
+            before = list(self.db.iterdump())
+            self.assertEqual(503, (await client.put(path, headers=oauth, data=form)).status_code)
+            self.assertEqual(before, list(self.db.iterdump()))
+            with self.db:
+                self.db.execute("UPDATE attachments SET container_type=NULL,container_id=NULL WHERE id=?", (wrong["id"],))
+            self.db.executescript("DROP TABLE python_webhook_deliveries")
+            before = list(self.db.iterdump())
+            self.assertEqual(503, (await client.put(path, headers=oauth, data=form)).status_code)
+            self.assertEqual(before, list(self.db.iterdump()))
+            self.assertEqual(b"original", disk.read_bytes())
+            self.assertEqual(b"another", self._disk_file(root, other["id"]).read_bytes())
+
+    async def test_time_entry_field_files_for_another_worker_require_entry_access(self):
+        _, key, root = self._time_file_credentials()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :log_time_for_other_users\n' WHERE id=9;
+            UPDATE roles SET permissions=permissions || '- :log_time\n' WHERE id=8;
+            UPDATE roles SET time_entries_visibility='own';
+        """)
+        async with self._account_client(files=root, attachment_write_mode="oauth+api-key", download_mode="oauth+api-key",
+                                        time_entry_write_mode="oauth+api-key") as client:
+            staged = await self._binary(client, key, b"receipt")
+            attrs = {"user_id": 23, "project_id": 1, "activity_id": 2, "hours": "20m",
+                     "custom_field_values": {"180": {"token": staged["token"]}}}
+            result = await client.post("/time_entries.json", headers=key, json={"time_entry": attrs})
+            self.assertEqual(201, result.status_code, result.text)
+            self.assertEqual((23, 21, 21), self.db.execute("""
+                SELECT t.user_id,t.author_id,a.author_id FROM time_entries t
+                JOIN custom_values v ON v.customized_type='TimeEntry' AND v.customized_id=t.id
+                JOIN attachments a ON a.container_type='CustomValue' AND a.container_id=v.id AND a.id=v.value
+                WHERE a.id=?
+            """, (staged["id"],)).fetchone())
+            url = f'/attachments/download/{staged["id"]}/report.txt'
+            self.assertEqual(403, (await client.get(url, headers=key)).status_code)
+            self.db.executescript("UPDATE roles SET time_entries_visibility='all' WHERE id=9")
+            self.assertEqual(b"receipt", (await client.get(url, headers=key)).content)
+
+    async def test_issue_update_log_field_files_share_upload_inventory(self):
+        oauth, _, root = self._time_file_credentials()
+        async with self._account_client(files=root, attachment_write_mode="oauth", issue_update_mode="oauth",
+                                        time_entry_write_mode="oauth") as client:
+            a, b = [await self._binary(client, oauth, value) for value in (b"entry", b"issue")]
+            token = {"token": a["token"]}
+            time = {"hours": "15m", "custom_field_values": {"180": token}}
+            path = "/issues/1.json"
+            before = list(self.db.iterdump())
+            for issue in ({"uploads": [token]}, {"custom_field_values": {"183": token}}, {"lock_version": 9}):
+                response = await client.patch(path, headers=oauth, json={"issue": issue, "time_entry": time})
+                self.assertEqual(422, response.status_code)
+                self.assertEqual(before, list(self.db.iterdump()))
+            data = {"issue[custom_field_values][183][token]": b["token"], "time_entry[hours]": "15m",
+                    "time_entry[custom_field_values][180][0][token]": a["token"]}
+            self.assertEqual(204, (await client.patch(path, headers=oauth, data=data)).status_code)
+            self.assertEqual([("Issue", 1, b["id"]), ("TimeEntry", 7, a["id"])], self.db.execute("""
+                SELECT v.customized_type,v.customized_id,a.id FROM custom_values v JOIN attachments a
+                ON a.container_type='CustomValue' AND a.container_id=v.id AND a.id=v.value
+                WHERE v.custom_field_id IN (180,183) ORDER BY 1
+            """).fetchall())
+            event = json.loads(self.db.execute(
+                "SELECT payload FROM python_webhook_deliveries WHERE event='time_entry.created'").fetchone()[0])
+            fields = {f["id"]: f["value"] for f in event["data"]["time_entry"]["custom_fields"]}
+            self.assertEqual(str(a["id"]), fields[180])
+
     async def test_time_entry_write_modes_visibility_and_destination(self):
         oauth, key = self._time_write_credentials()
         path = "/projects/cookbook/time_entries.json"
