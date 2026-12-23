@@ -88,7 +88,7 @@ INSERT INTO custom_fields VALUES
     (11,2,'TimeEntryActivityCustomField','Hidden',0,0),
     (12,3,'TimeEntryActivityCustomField','Multi',1,1);
 CREATE TABLE custom_values(
-    id INTEGER PRIMARY KEY,customized_type TEXT,customized_id INTEGER,custom_field_id INTEGER,value TEXT
+    id INTEGER PRIMARY KEY AUTOINCREMENT,customized_type TEXT,customized_id INTEGER,custom_field_id INTEGER,value TEXT
 );
 INSERT INTO custom_values VALUES
     (1,'Enumeration',1,10,'1'),(2,'Enumeration',1,11,'Hidden value'),
@@ -2646,6 +2646,135 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             DELETE FROM issue_relations;
         """)
         return credentials
+
+    def _move_file_credentials(self, *, subtree=False):
+        oauth, key, root = self._subtree_credentials() if subtree else self._move_credentials()
+        shared = self._field_file(root, "Issue", 1, 500)
+        self._field_file(root, "Issue", 1, 501, shared=shared)
+        self.db.executescript("""
+            UPDATE custom_fields SET is_for_all=1 WHERE id=500;
+            INSERT INTO custom_fields_projects VALUES(501,1);
+            INSERT INTO custom_fields_trackers VALUES(500,1),(500,2),(501,1);
+            UPDATE attachments SET filename='retained.txt' WHERE id=500;
+            UPDATE attachments SET filename='source.txt' WHERE id=501;
+            CREATE TABLE active_storage_attachments(record_type TEXT,record_id INTEGER);
+        """)
+        if subtree:
+            self._field_file(root, "Issue", 2, 502)
+            self._field_file(root, "Issue", 2, 503)
+            self.db.executescript("""
+                UPDATE custom_values SET custom_field_id=500 WHERE id=1502;
+                UPDATE custom_values SET custom_field_id=501 WHERE id=1503;
+                UPDATE custom_fields SET visible=0 WHERE id=501;
+            """)
+        return oauth, key, root
+
+    async def test_issue_update_tracker_move_retires_file_owner_without_deleting_shared_bytes(self):
+        oauth, key, root = self._move_file_credentials()
+        old = "/attachments/download/501/source.txt"
+        keep = "/attachments/download/500/retained.txt"
+        path = "/issues/1/edit"
+        async with self._issue_editor_client(files=root, attachment_mode="oauth", download_mode="oauth") as client:
+            self.assertEqual(b"value 500", (await client.get(old, headers=oauth)).content)
+            draft = await client.get(path + "?tracker_id=2&lock_version=0", headers=key)
+            self.assertEqual(200, draft.status_code)
+            self.assertIn("Files in those fields will no longer be accessible.", draft.text)
+            self.assertNotIn("source.txt", draft.text)
+            data = {"issue": {"tracker_id": 2, "lock_version": 0}}
+            self.assertEqual(204, (await client.post(path, headers=key, json=data)).status_code)
+            self.assertEqual(409, (await client.post(path, headers=key, json=data)).status_code)
+            self.assertEqual([("501", "501", None)], self.db.execute("""
+                SELECT prop_key,old_value,value FROM journal_details WHERE journal_id=5 AND property='cf'
+                AND prop_key IN ('500','501')
+            """).fetchall())
+            self.assertEqual([(500, 1500), (501, 1501)], self.db.execute("""
+                SELECT id,container_id FROM attachments WHERE container_type='CustomValue' ORDER BY id
+            """).fetchall())
+            self.assertFalse(self.db.execute("SELECT 1 FROM custom_values WHERE id=1501").fetchone())
+            self.assertEqual(403, (await client.get(old, headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get("/attachments/501.json", headers=oauth)).status_code)
+            self.assertEqual(b"value 500", (await client.get(keep, headers=oauth)).content)
+            self.assertEqual(204, (await client.put("/issues/1.xml", headers=oauth, json={
+                "issue": {"tracker_id": 1, "lock_version": 1}})).status_code)
+            owner, value = self.db.execute("""
+                SELECT id,value FROM custom_values WHERE customized_type='Issue' AND customized_id=1 AND custom_field_id=501
+            """).fetchone()
+            self.assertGreater(owner, 1501)
+            self.assertIsNone(value)
+            self.assertEqual(403, (await client.get(old, headers=oauth)).status_code)
+            self.assertEqual(b"value 500", (await client.get(keep, headers=oauth)).content)
+
+    async def test_issue_update_move_file_fields_and_destination_upload(self):
+        oauth, _, root = self._move_file_credentials()
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,position,type,name,field_format,is_required,is_for_all,visible,multiple)
+                VALUES(504,4,'IssueCustomField','New evidence','attachment',1,1,1,0);
+            INSERT INTO custom_fields_trackers VALUES(504,2);
+        """)
+        async with self._issue_editor_client(files=root, attachment_write_mode="oauth", download_mode="oauth") as client:
+            upload = await self._binary(client, oauth, b"target", "target.txt")
+            data = {"issue": {"project_id": 2, "lock_version": 0}}
+            before = list(self.db.iterdump())
+            response = await client.patch("/issues/1.json", headers=oauth, json=data)
+            self.assertEqual(422, response.status_code)
+            self.assertIn("New evidence", response.text)
+            self.assertEqual(before, list(self.db.iterdump()))
+            data["issue"]["custom_field_values"] = {"504": {"token": upload["token"]}}
+            self.assertEqual(204, (await client.patch("/issues/1.json", headers=oauth, json=data)).status_code)
+            self.assertEqual([(500, 500), (504, upload["id"])], self.db.execute("""
+                SELECT v.custom_field_id,a.id FROM custom_values v JOIN attachments a
+                ON a.container_type='CustomValue' AND a.container_id=v.id AND a.id=v.value
+                WHERE v.customized_type='Issue' AND v.customized_id=1 ORDER BY 1
+            """).fetchall())
+            url = f'/attachments/download/{upload["id"]}/target.txt'
+            self.assertEqual(b"target", (await client.get(url, headers=oauth)).content)
+            self.assertEqual(403, (await client.get("/attachments/download/501/source.txt", headers=oauth)).status_code)
+
+    async def test_issue_bulk_move_file_fields_including_hidden_child(self):
+        oauth, _, root = self._move_file_credentials(subtree=True)
+        headers = {**oauth, "Origin": "https://redmine.example"}
+        data = {"ids[]": "1", "lock_versions[1]": "0", "issue[project_id]": "2"}
+        async with self._issue_editor_client() as client:
+            response = await client.post("/issues/bulk_update", headers=headers, data=data)
+            self.assertEqual(302, response.status_code)
+            self.assertEqual([(1, 2), (2, 2), (5, 2)], self.db.execute(
+                "SELECT id,project_id FROM issues WHERE root_id=1 ORDER BY lft").fetchall())
+            self.assertEqual([(1, "500"), (2, "502")], self.db.execute("""
+                SELECT customized_id,value FROM custom_values WHERE custom_field_id IN (500,501)
+                AND value IS NOT NULL ORDER BY 1
+            """).fetchall())
+            self.assertEqual([(501,), (503,)], self.db.execute("""
+                SELECT a.id FROM attachments a LEFT JOIN custom_values v ON v.id=a.container_id
+                WHERE a.container_type='CustomValue' AND v.id IS NULL ORDER BY a.id
+            """).fetchall())
+            self.assertEqual(b"value 503", self._disk_file(root, 503).read_bytes())
+            page = await client.get("/issues/1", headers=oauth)
+            self.assertEqual(200, page.status_code)
+            self.assertNotIn("File 501", page.text)
+            self.assertNotIn("source.txt", page.text)
+
+    async def test_issue_update_move_file_fields_fail_closed_and_rollback(self):
+        oauth, _, root = self._move_file_credentials(subtree=True)
+        data = {"issue": {"project_id": 2, "lock_version": 0}}
+        async with self._issue_editor_client() as client:
+            for setup, reset in (
+                ("UPDATE custom_values SET value='500' WHERE id=1503", "UPDATE custom_values SET value='503' WHERE id=1503"),
+                ("INSERT INTO active_storage_attachments VALUES('CustomValue',1503)", "DELETE FROM active_storage_attachments"),
+                ("INSERT INTO custom_values VALUES(1600,'Issue',3,501,'501')", "DELETE FROM custom_values WHERE id=1600"),
+                ("INSERT INTO custom_values VALUES(1601,'Issue',1,501,NULL)", "DELETE FROM custom_values WHERE id=1601"),
+                ("UPDATE attachments SET container_id=1500 WHERE id=501", "UPDATE attachments SET container_id=1501 WHERE id=501"),
+                ("UPDATE sqlite_sequence SET seq=1 WHERE name='custom_values'",
+                 "UPDATE sqlite_sequence SET seq=1601 WHERE name='custom_values'"),
+                ("INSERT INTO projects_webhooks VALUES(2,3); DROP TABLE python_webhook_deliveries", ""),
+            ):
+                self.db.executescript(setup)
+                before = list(self.db.iterdump())
+                response = await client.patch("/issues/1.json", headers=oauth, json=data)
+                self.assertEqual(503, response.status_code, setup)
+                self.assertEqual(before, list(self.db.iterdump()))
+                self.assertEqual(b"value 500", self._disk_file(root, 501).read_bytes())
+                self.assertEqual(b"value 503", self._disk_file(root, 503).read_bytes())
+                self.db.executescript(reset)
 
     async def test_issue_update_subtree_moves_once_including_private_children(self):
         oauth, key, _ = self._subtree_credentials()

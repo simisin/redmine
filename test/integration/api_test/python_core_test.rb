@@ -270,6 +270,76 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'issue attachment fields follow tracker and project scope across moves' do
+    https!
+    set_tmp_attachments_directory
+    user = User.generate!(:language => 'en')
+    role = Role.generate!(:permissions => [:view_issues, :add_issues, :edit_issues])
+    source, target = Array.new(2) {Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1, 2])}
+    [source, target].each {|project| User.add_to_project(user, project, role)}
+    token = Token.create!(:user => user, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    local = IssueCustomField.generate!(:project_ids => [source.id], :tracker_ids => [1],
+                                       :is_for_all => false, :field_format => 'attachment')
+    shared = IssueCustomField.generate!(:project_ids => [source.id, target.id], :tracker_ids => [1, 2],
+                                        :is_for_all => false, :field_format => 'attachment')
+    issue = Issue.generate!(:project => source, :tracker_id => 1, :author => user)
+    child = Issue.generate!(:project => source, :tracker_id => 1, :author => user, :parent_issue_id => issue.id)
+    files = []
+    seed = %w[original.txt retained.txt child.txt].map do |name|
+      data = SecureRandom.hex(16)
+      upload = mock_file_with_options(:original_filename => name, :content_type => 'text/plain',
+                                      :content => data, :size => data.bytesize)
+      files << Attachment.create!(:author => user, :file => upload)
+      [files.last.id, data]
+    end
+    issue.reload.custom_field_values = {local.id => {:token => files.first.token}, shared.id => {:token => files.second.token}}
+    issue.save!
+    child.reload.custom_field_values = {local.id => {:token => files.last.token}}
+    child.save!
+    owners = files.map {|file| file.reload.container_id}
+    assert_equal 3, owners.compact.uniq.size
+    path = "/issues/#{issue.id}"
+    steps = [
+      [:patch, "#{path}.json", {:tracker_id => 2}, 204],
+      [:put, "#{path}.xml", {:project_id => target.id}, 204],
+      [:patch, "#{path}.json", {:project_id => source.id, :tracker_id => 1}, 204]
+    ]
+    state = ISSUE_STATE + [
+      "SELECT id,customized_id,custom_field_id,value FROM custom_values WHERE custom_field_id IN (#{local.id},#{shared.id}) ORDER BY id",
+      "SELECT id,container_type,container_id FROM attachments WHERE id IN (#{files.map(&:id).join(',')}) ORDER BY id"
+    ]
+    with_settings(:notified_events => [], :webhooks_enabled => '0') do
+      assert_resource_writes(steps, headers, :issue, [], :seed => seed, :callback_state => state) do |url, result|
+        state.zip(result.fetch('stored_state')).each do |sql, rows|
+          assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, "#{url} #{sql}"
+        end
+        assert_equal seed.map {|_, data| Digest::SHA256.hexdigest(data)}.sort, result.fetch('disk_digests')
+        assert_equal url.end_with?('.xml') ? target.id : source.id, child.reload.project_id
+      end
+    end
+    assert_equal owners, files.map {|file| file.reload.container_id}
+    assert_nil files.first.container
+    assert_nil files.last.container
+    assert_not files.first.visible?(user)
+    assert_not files.last.visible?(user)
+    assert_equal issue, files.second.container.customized
+    assert_equal files.second.id.to_s, issue.reload.custom_field_value(shared)
+    assert_nil issue.custom_field_value(local)
+    assert_nil child.reload.custom_field_value(local)
+    files.zip(seed).each {|file, (_, data)| assert_equal data, File.binread(file.diskfile)}
+  ensure
+    https!(false)
+    token&.destroy!
+    source&.reload&.destroy!
+    target&.reload&.destroy!
+    local&.destroy!
+    shared&.destroy!
+    Attachment.where(:id => files.map(&:id)).destroy_all if files
+    role&.destroy!
+    user&.destroy!
+  end
+
   test 'issue updates move between projects and remap fields and dependent rows' do
     https!
     user = User.generate!(:language => 'en')

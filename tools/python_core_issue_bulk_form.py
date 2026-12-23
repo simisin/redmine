@@ -133,7 +133,7 @@ def form(db, sources, context, *, empty=False, copy_fields=None, options=None, r
         hidden += '<input type="hidden" name="copy" value="1">'
     if any(fields.get(name) for name in TARGET):
         warning = ("Copies start with the destination workflow's initial status." if copying else
-                   "Moving issues may clear fields and move subtasks.")
+                   "A move can also move subtasks. Fields unavailable at the destination are cleared, including file fields.")
         if review_only:
             warning = "Choose an available project or tracker to continue. The current selection cannot be copied as is."
         parts.append(f'<form action="/issues/bulk_edit" method="post">{hidden}<fieldset><legend>Destination</legend>'

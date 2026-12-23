@@ -278,6 +278,9 @@ def _form(project, issue, fields, formatting, activity, custom, selection):
             context.append(_select(key, label, fields[key], issue[key], optional=False))
     if context:
         parts.append('<div class="grid">' + "".join(context) + '</div>')
+    if not creating and ("project_id" in selection or "tracker_id" in selection):
+        parts.append("<p>Saving clears fields unavailable at the destination. "
+                     "Files in those fields will no longer be accessible.</p>")
     if selection and not creating:
         parts.append('<button type="button" data-reset>Restore original project, tracker and status</button>')
     if "subject" in fields:

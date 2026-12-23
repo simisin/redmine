@@ -10,7 +10,7 @@ from collections import defaultdict
 from datetime import date, timedelta
 
 from python_catalog import MAX_ROWS, MAX_VALUES
-from python_core_custom_attachments import custom_file_filter
+from python_core_custom_attachments import check_issue_move_files, custom_file_filter
 from python_core_custom_fields import _list_values, _settings
 from python_core_projects import ISSUE_FIELD_SCOPE, VERSION_SHARING, InvalidProjectQuery, field_owner
 from python_core_writes import FieldError, decode_body, identifier, unique_fields
@@ -437,16 +437,17 @@ def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_i
     if moved_from is not None:
         # Journal#start snapshots source fields in display order. New fields follow them.
         original = db.execute(f"""
-            SELECT id,field_format FROM custom_fields WHERE type='IssueCustomField' {scope}
+            SELECT id,field_format,multiple FROM custom_fields WHERE type='IssueCustomField' {scope}
             ORDER BY position,id LIMIT ?
         """, (*moved_from, MAX_ROWS + 1)).fetchall()
         if len(original) > MAX_ROWS:
             raise ValueError("Too many source fields")
-        source = {row["id"]: row["field_format"] for row in original}
+        source = dict.fromkeys(row["id"] for row in original)
         destination = {field["id"] for field in fields}
+        check_issue_move_files(db, original, fields, existing)
         for fid, old in existing.items():
             if fid not in destination:
-                if fid not in source or source[fid] == "attachment":
+                if fid not in source:
                     raise ValueError("Unmapped custom values require Rails")
                 # No retained choices. save_fields removes only the old row IDs.
                 changes[fid] = (old, [], True)
@@ -491,7 +492,7 @@ def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_i
             if field_files is None or fid not in field_files.changes:
                 raise ValueError("Attachment storage requires Rails")
         if (validate or rule == "required") and (visible or model == "Version"):
-            if attachment and field_files is not None:
+            if attachment and (field_files is not None or moved_from is not None):
                 if field["is_required"] and not any(values):
                     errors.append(FieldError(field["name"], "blank", custom=True))
             else:
