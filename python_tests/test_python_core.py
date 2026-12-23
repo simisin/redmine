@@ -5675,6 +5675,202 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(unique.exists())
             self.assertEqual([(second["id"],)], self.db.execute("SELECT id FROM attachments").fetchall())
 
+    def _directory_credentials(self):
+        credentials = self._project_write_credentials()
+        self.db.executescript("""
+            ALTER TABLE queries ADD COLUMN description TEXT;
+            ALTER TABLE queries ADD COLUMN options TEXT;
+            INSERT INTO settings VALUES('text_formatting','common_mark'),('feeds_limit','2');
+            UPDATE oauth_access_tokens SET scopes='view_project';
+            DELETE FROM member_roles WHERE member_id=5;
+            UPDATE projects SET description='**Recipe** <script>unsafe()</script>' WHERE id=1;
+            UPDATE projects SET created_on='2026-01-01' WHERE id=6;
+            UPDATE projects SET name='=SUM(4)' WHERE id=3;
+            INSERT INTO user_preferences(user_id,others) VALUES(21,'---\n:bookmarked_project_ids: 2,6\n');
+            INSERT INTO queries(id,type,name,visibility,user_id,filters,options) VALUES
+                (30,'ProjectQuery','Favorite projects',2,23,'---\nid:\n  :values:\n  - bookmarks\n  :operator: =\n',
+                 '---\n:display_type: list\n'),
+                (31,'ProjectQuery','Restricted query',0,23,'--- {}\n',NULL),
+                (32,'ProjectQuery','Team projects',1,23,'---\nid:\n  :operator: =\n  :values:\n  - mine\n',NULL);
+            INSERT INTO queries_roles VALUES(32,9);
+            INSERT INTO custom_fields(id,type,name,visible,multiple,is_filter,field_format,position)
+                VALUES(55,'ProjectCustomField','Region',1,0,1,'string',3);
+            INSERT INTO custom_values VALUES(105,'Project',6,55,'West');
+        """)
+        return credentials
+
+    def _directory_client(self, writes="oauth+api-key"):
+        return self._account_client(directory_mode="oauth+api-key", project_mode="oauth+api-key",
+                                    overview_mode="oauth+api-key", project_write_mode=writes)
+
+    async def test_directory_board_visibility_saved_queries_and_defaults(self):
+        oauth, key = self._directory_credentials()
+        async with self._directory_client("off") as client:
+            self.assertEqual(401, (await client.get("/projects")).status_code)
+            self.assertEqual(403, (await client.get("/projects/new", headers=key)).status_code)
+            response = await client.get("/projects", headers=oauth)
+            self.assertEqual(200, response.status_code)
+            self.assertEqual("private, no-store", response.headers["cache-control"])
+            for text in ("Cookbook", "Child", "↳ ", "<strong>Recipe</strong>", "Bookmarked", "My projects",
+                         "Team projects", "Favorite projects"):
+                self.assertIn(text, response.text)
+            for text in ("Internal", "Archive", "Restricted query", '/projects/closed"', "<script>", "New project"):
+                self.assertNotIn(text, response.text)
+            self.assertEqual(403, (await client.get("/projects?query_id=31", headers=oauth)).status_code)
+            self.assertEqual(404, (await client.get("/projects?query_id=1", headers=oauth)).status_code)
+            saved = await client.get("/projects?query_id=30", headers=oauth)
+            self.assertIn("<table>", saved.text)
+            self.assertIn("Child", saved.text)
+            self.assertNotIn("Internal", saved.text)
+            self.assertNotIn("Cookbook", saved.text)
+            self.db.executescript("""
+                INSERT INTO settings VALUES('default_project_query','30');
+                UPDATE user_preferences SET others=others || ':default_project_query: 32\n';
+            """)
+            personal = await client.get("/projects", headers=oauth)
+            self.assertIn("<h1>Team projects</h1>", personal.text)
+            self.assertIn("Cookbook", personal.text)
+            self.assertNotIn("Child", personal.text)
+            self.db.executescript("DELETE FROM queries_roles;")
+            self.assertIn("<h1>Favorite projects</h1>", (await client.get("/projects", headers=oauth)).text)
+            self.assertIn("Cookbook", (await client.get("/projects?without_default=1", headers=oauth)).text)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+            for suffix in ("", ".csv", ".atom"):
+                self.assertEqual(403, (await client.get("/projects" + suffix, headers=oauth)).status_code)
+
+    async def test_directory_columns_filters_pagination_and_exports(self):
+        oauth, key = self._directory_credentials()
+        async with self._directory_client() as client:
+            path = "/projects?display_type=list&per_page=1&sort=name&group_by=is_public&c[]=name&c[]=parent_id"
+            page = await client.get(path, headers=oauth)
+            self.assertEqual(200, page.status_code)
+            self.assertIn("=SUM(4)", page.text)
+            self.assertNotIn("Internal", page.text)
+            self.assertIn("Next", page.text)
+            self.assertIn("c%5B%5D=parent_id", page.text)
+            following = await client.get(path + "&page=2", headers=oauth)
+            self.assertIn("Child", following.text)
+            self.assertIn("Previous", following.text)
+            self.assertIn(">Cookbook</td>", following.text)
+            self.assertEqual(200, (await client.head("/projects", headers=oauth)).status_code)
+            for filters in ("cf_55=~West", "name=~Chil", "created_on=%3E%3D2025-01-01", "parent_id=1",
+                            "f[]=name&op[name]=~&v[name][]=Child"):
+                response = await client.get("/projects.csv?c[]=name&c[]=cf_55&" + filters, headers=oauth)
+                self.assertEqual("Project,Region\nChild,West\n", response.content.decode("utf-8-sig"), filters)
+                self.assertIn("projects.csv", response.headers["content-disposition"])
+            hidden = await client.get("/projects.csv?c[]=name&c[]=parent_id&status=1|5", headers=oauth)
+            self.assertNotIn("Internal", hidden.text)
+            self.assertIn('"\t=SUM(4)"', hidden.text)
+            self.assertIn("Closed", hidden.text)
+            self.assertNotIn("Archive", hidden.text)
+            self.assertIn("Internal", (await client.get("/projects.csv?is_public=0", headers=key)).text)
+            feed = await client.get("/projects.atom", headers=oauth)
+            self.assertIn("application/atom+xml", feed.headers["content-type"])
+            entries = ElementTree.fromstring(feed.content).findall("{*}entry")
+            self.assertEqual(2, len(entries))
+            self.assertEqual("Child", entries[0].findtext("{*}title"))
+            self.assertEqual("https://redmine.example/projects/nested", entries[0].findtext("{*}id"))
+            self.assertNotIn("Internal", feed.text)
+            for query in ("status=9", "id=1&id=2", "sort=unknown", "c[]=cf_14", "per_page=0", "f[]=bad", "key=test"):
+                self.assertEqual(400, (await client.get("/projects?" + query, headers=oauth)).status_code, query)
+            self.assertEqual(405, (await client.post("/projects.atom", headers=key)).status_code)
+            self.db.executescript("""
+                UPDATE issues SET created_on='2026-02-01',author_id=23 WHERE id=2;
+                UPDATE oauth_access_tokens SET scopes='view_project view_issues';
+            """)
+            date = "/projects.csv?id=1&c[]=last_activity_date"
+            self.assertNotIn("02/01/2026", (await client.get(date, headers=oauth)).text)
+            self.assertIn("02/01/2026", (await client.get(date, headers=key)).text)
+
+    async def test_directory_large_board_navigation_and_menu_targets(self):
+        oauth, key = self._directory_credentials()
+        self.db.executescript("""
+            INSERT INTO settings VALUES('per_page_options','10,50,100');
+            WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<260)
+            INSERT INTO projects(id,identifier,name,is_public,status,lft,rgt)
+                SELECT x+10,'site-'||x,'Site '||x,1,1,2*x+12,2*x+13 FROM n;
+        """)
+        async with self._directory_client() as client:
+            first = await client.get("/projects", headers=oauth)
+            self.assertEqual(200, first.status_code)
+            self.assertEqual(256, first.text.count("<article>"))
+            self.assertIn('name="per_page" value="10"', first.text)
+            self.assertIn('href="/projects?page=2"', first.text)
+            second = await client.get("/projects?page=2", headers=oauth)
+            self.assertIn("Site 260", second.text)
+            self.assertIn("Previous", second.text)
+            self.assertNotIn("Site 260", first.text)
+            partial = await client.get("/projects?name=ookb&name_match=contains", headers=oauth)
+            self.assertIn("Cookbook", partial.text)
+            self.assertNotIn("Site 1", partial.text)
+            self.assertEqual(200, (await client.get("/projects?jump=//other.test", headers=key)).status_code)
+        async with self._account_client(directory_mode="oauth+api-key", activity_mode="oauth+api-key",
+                                        issue_mode="oauth+api-key") as client:
+            self.assertEqual("/activity", (await client.get("/projects?jump=activity", headers=oauth)).headers["location"])
+            self.assertEqual(200, (await client.get("/projects?jump=issues", headers=oauth)).status_code)
+            self.assertEqual("/issues", (await client.get("/projects?jump=issues", headers=key)).headers["location"])
+
+    async def test_directory_create_subproject_validation_inheritance_and_revision(self):
+        _, key = self._directory_credentials()
+        actor = {**key, "Origin": "https://redmine.example"}
+        async with self._directory_client() as client:
+            self.assertIn('href="/projects/new?parent_id=1"', (await client.get("/projects/1", headers=key)).text)
+            self.assertEqual(403, (await client.get("/projects/new?parent_id=5", headers=key)).status_code)
+            url = "/projects/new?parent_id=1"
+            token = await self._group_revision(client, key, url)
+            data = {"revision": token, "project[name]": "Launch & review", "project[identifier]": "new",
+                    "project[description]": "Details", "project[homepage]": "https://example.test",
+                    "project[custom_field_values][55]": "North", "project[parent_id]": "1",
+                    "project[inherit_members]": "1", "project[is_public]": "0",
+                    "project[enabled_module_names][]": ["", "wiki", "issue_tracking"], "continue": "1"}
+            self.assertEqual(403, (await client.post("/projects", headers=key, data=data)).status_code)
+            invalid = await client.post("/projects", headers=actor, data=data)
+            self.assertEqual(422, invalid.status_code)
+            for text in ('role="alert"', 'value="Launch &amp; review"', 'value="North"'):
+                self.assertIn(text, invalid.text)
+            self.assertEqual((6,), self.db.execute("SELECT count(*) FROM projects").fetchone())
+            data["project[identifier]"] = "release"
+            self.db.executescript("UPDATE projects SET name='Renamed' WHERE id=1;")
+            self.assertEqual(409, (await client.post("/projects", headers=actor, data=data)).status_code)
+            data["revision"] = await self._group_revision(client, key, url)
+            created = await client.post("/projects", headers=actor, data=data)
+            self.assertEqual(302, created.status_code)
+            self.assertEqual("/projects/new?parent_id=1", created.headers["location"])
+            self.assertEqual((1, 1, 0), self.db.execute(
+                "SELECT parent_id,inherit_members,is_public FROM projects WHERE identifier='release'").fetchone())
+            self.assertEqual(("Wiki",), self.db.execute("SELECT start_page FROM wikis WHERE project_id=7").fetchone())
+            self.assertEqual(("North",), self.db.execute(
+                "SELECT value FROM custom_values WHERE customized_type='Project' AND customized_id=7 AND custom_field_id=55").fetchone())
+            self.assertTrue(self.db.execute("SELECT 1 FROM members WHERE project_id=7 AND user_id=21").fetchone())
+            self.assertEqual(200, (await client.get("/projects/release.json", headers=key)).status_code)
+
+    async def test_directory_creator_permissions_and_parallel_submission(self):
+        oauth, key = self._directory_credentials()
+        actor = {**oauth, "Origin": "https://redmine.example"}
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :add_subprojects\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='view_project add_subprojects';
+            INSERT INTO settings VALUES('sequential_project_identifiers','1');
+        """)
+        async with self._directory_client() as client:
+            response = await client.get("/projects/new", headers=oauth)
+            self.assertEqual(200, response.status_code)
+            self.assertIn('value="nestee"', response.text)
+            for text in ("Internal", "No parent", "project[is_public]", "project[enabled_module_names]", "Role field"):
+                self.assertNotIn(text, response.text)
+            data = {"revision": await self._group_revision(client, oauth, "/projects/new"), "project[name]": "New site",
+                    "project[identifier]": "new-site", "project[parent_id]": "1"}
+            for name, value in (("parent_id", ""), ("parent_id", "2"), ("is_public", "0"), ("status", "9")):
+                denied = await client.post("/projects", headers=actor, data={**data, f"project[{name}]": value})
+                self.assertEqual(403, denied.status_code)
+            responses = await asyncio.gather(*(client.post("/projects", headers=actor, data=data) for _ in range(2)))
+            self.assertEqual([302, 409], sorted(r.status_code for r in responses))
+            self.assertEqual((1,), self.db.execute("SELECT count(*) FROM projects WHERE identifier='new-site'").fetchone())
+            self.assertEqual((21, 9), self.db.execute("""
+                SELECT m.user_id,r.role_id FROM members m JOIN member_roles r ON m.id=r.member_id WHERE m.project_id=7
+            """).fetchone())
+            self.assertEqual(200, (await client.get("/projects/new", headers=key)).status_code)
+
     def _project_write_credentials(self):
         self.db.executescript(ISSUE_INCLUDES)
         credentials = self._account_credentials()

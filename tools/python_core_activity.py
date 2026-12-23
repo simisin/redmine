@@ -48,6 +48,11 @@ class Scope:
 
 def scope(db, caller, pid, children):
     ids = _projects(db, pid, "subprojects" if children else "", caller)
+    return project_scope(db, caller, ids)
+
+
+def project_scope(db, caller, ids):
+    """Resolve module grants for project IDs already checked for visibility."""
     projects = {p["id"]: p for p in db.execute(
         f"SELECT id,name,identifier,parent_id FROM projects WHERE id IN ({_marks(ids)}) ORDER BY name,id", ids)}
     modules = defaultdict(set)
@@ -132,6 +137,21 @@ def _providers(kind, access, author):
             WHERE {hours}""", args + bindings
 
 
+def last_activity(db, caller, ids):
+    context = project_scope(db, caller, ids)
+    dates = {}
+    for kind in DEFAULT:
+        projects = context.allowed[kind]
+        if projects:
+            for _, sql, args in _providers(kind, context.access, None):
+                query = (f"SELECT project_id,max(event_date) FROM ({sql}) "
+                         f"WHERE project_id IN ({_marks(projects)}) GROUP BY project_id")
+                for pid, stamp in db.execute(query, (*args, *projects)):
+                    if stamp:
+                        dates[pid] = max(dates.get(pid, ""), stamp)
+    return dates
+
+
 def hours_text(hours, policy, locale="en"):
     unit = "label_f_hour" if hours < 2 else "label_f_hour_plural"
     return label(locale, unit).replace("%{value}", _format(hours, policy))
@@ -172,7 +192,7 @@ def _item(kind, row, project, locale, policy):
                 event_type = "time-entry"
         event = dict(title=_text(title, 8192, required=True), url=url, type=event_type,
                      description=_text(row["description"], 48 * 1024), datetime=timestamp(row["event_date"]))
-    return dict(event, project=project, actor=row["actor"], group=group, source=kind, key=key)
+    return dict(event, project=project, actor=row["actor"], group=group, entry_id=f"/activity#{kind}-{key}")
 
 
 def _stream(source, cursor):
