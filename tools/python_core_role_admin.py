@@ -128,11 +128,13 @@ def _report(query, roles, locale, export, writable, revision):
     return page(parts)
 
 
-def _directory(db, roles, locale, writable):
+def _directory(db, roles, locale, writable, workflows):
     configured = {r[0] for r in bounded_rows(db, """
         SELECT id FROM roles WHERE EXISTS (SELECT 1 FROM workflows WHERE role_id=roles.id)
     """, (), MAX_ROWS)}
     parts = [_start("Roles", STYLE), '<h1>Roles</h1><nav><a href="/roles/permissions">Permissions</a>']
+    if workflows:
+        parts.append('<a href="/workflows">Workflows</a>')
     if writable:
         parts.append('<a href="/roles/new">New role</a>')
     parts.append("</nav>")
@@ -263,7 +265,7 @@ def _submission(route, method, headers, host, body):
     return operation, meta, pairs
 
 
-def role_admin(path, route, method, credential, query, headers, body, *, host, language, writable, members):
+def role_admin(path, route, method, credential, query, headers, body, *, host, language, writable, members, workflows=False):
     writing = method not in READ
     if (writing or route["edit"] or route["new"]) and not writable:
         raise ProjectUnavailable
@@ -289,7 +291,7 @@ def role_admin(path, route, method, credential, query, headers, body, *, host, l
         if not route["matrix"]:
             params = query_parameters(query, {"copy"} if route["new"] else set())
             if not writing and not (rid or route["new"]):
-                return _directory(db, roles, locale, writable)
+                return _directory(db, roles, locale, writable, workflows)
             trackers = dict(bounded_rows(db, "SELECT id,name FROM trackers ORDER BY position,id", (), MAX_ROWS))
             activities = dict(bounded_rows(db, """
                 SELECT id,name FROM enumerations WHERE type='TimeEntryActivity' AND active=1

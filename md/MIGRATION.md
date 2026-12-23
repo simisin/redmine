@@ -786,6 +786,14 @@ Each successful save queues a snapshot for each eligible subscriber in the desti
 
 The worker skips superseded creation and update snapshots. Deleted time entries retain visible field definitions with empty values. Before delivering deleted data, the worker checks the subscription, project, time visibility for the original worker, disclosed field IDs and absence of the deleted ID. Protect queued content even after removing the source records.
 
+### Workflow, tracker and issue status administration
+
+On a disposable plugin-free SQLite copy, set `REDMINE_PYTHON_CORE_WORKFLOW_MODE` to `oauth` or `oauth+api-key` behind a trusted HTTPS gateway. Administrators need the OAuth `admin` scope or an enabled administrator API key. Both modes default to `off`. Set `REDMINE_PYTHON_CORE_WORKFLOW_WRITE_MODE` separately to allow same-origin form submissions. Reload after a revision conflict.
+
+- Start at `/workflows` or follow the link from the enabled roles directory. Select roles, trackers and used or all statuses in `/workflows/edit` and `/workflows/permissions`. Mixed cells default to no change. Confirming a copy replaces both rule types on the selected targets.
+- Manage ordering, default status, project links and fields in `/trackers` and `/trackers/fields`. Use `/issue_statuses` for closure and status-based done ratios. Applying percentages changes existing issues and their lock versions. Reload and confirm again if any affected issue changed. Remove board limits before deleting an unused status.
+- Forms accept up to 768 KiB and 18,000 parameters. Matrices are bounded to 8,192 cells and 65,536 expanded cells. The snapshot supports up to 256 roles, trackers, statuses and issue custom fields each, and 65,536 stored workflow rows. Keep larger installations and plugin hooks on Rails.
+
 ### Project settings and role administration
 
 Keep the standalone service behind a trusted HTTPS gateway on a disposable, plugin-free SQLite copy. Each mode below accepts `oauth` or `oauth+api-key` and defaults to `off`. Use matching credentials for reads and writes. The forms require the current revision and a same-origin submission. Reload on a 409 response.
@@ -1083,7 +1091,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, compare standalone workflow transitions and field permissions with Rails across roles, trackers, authors and assignees. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, compare standalone custom field and enumeration administration with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 
