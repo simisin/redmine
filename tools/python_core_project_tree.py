@@ -59,9 +59,9 @@ class ProjectTree:
                     changes.append((left[-edge], pos, -edge))
         self.db.executemany("UPDATE projects SET lft=?,rgt=? WHERE id=?", changes)
 
-    def remove(self, pid):
-        old = self.rows[pid]
-        del self.edges[old["lft"] - 1:old["rgt"]]
+    def remove(self, ids):
+        removed = set(ids)
+        self.edges = [edge for edge in self.edges if abs(edge) not in removed]
         self._save()
 
     def place(self, pid, parent, name):

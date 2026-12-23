@@ -1874,6 +1874,74 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     User.current = nil
   end
 
+  test 'native lifecycle member status changes match Rails' do
+    log_user('jsmith', 'jsmith')
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    changes = %w[/projects/ecookbook/close /projects/ecookbook/reopen]
+    paths = changes.flat_map {|target| ['/projects/ecookbook', target]}
+    writes = changes.flat_map {|_| [['GET', nil], ['POST', {}]]}
+    results = native_responses(paths, :auth_headers => {'X-Redmine-API-Key' => token.value},
+                               :writes => writes, :stored_state => PROJECT_STATE)
+    Project.transaction do
+      changes.zip(results.each_slice(2)).each do |path, (menu, result)|
+        assert_equal 200, menu['status']
+        post path
+        assert_response :redirect
+        assert_equal response.status, result['status']
+        assert_equal URI(response.location).path, result['headers']['location']
+        PROJECT_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
+          assert_equal Project.connection.select_rows(sql), rows, sql
+        end
+      end
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    token&.destroy!
+    User.current = nil
+  end
+
+  test 'project deletion forms and batch worker match Rails' do
+    log_user('admin', 'admin')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    parent = Project.generate!
+    child = Project.generate_with_parent!(parent)
+    other = Project.generate!
+    ids = [parent.id, other.id]
+    with_settings(:webhooks_enabled => '0') do
+      [false, true].each do |bulk|
+        path = bulk ? '/projects/bulk_destroy' : "/projects/#{parent.id}"
+        preview = bulk ? path : "#{path}/destroy"
+        selection = bulk ? {'ids[]' => ids} : {}
+        confirmation = bulk ? 'Yes' : parent.identifier
+        submit = selection.merge('confirm' => confirmation, 'sudo_password' => 'admin')
+        writes = [bulk ? ['DELETE', selection] : ['GET', nil], ['DELETE', submit]]
+        menu, result = native_responses([preview, path], :auth_headers => {'X-Redmine-API-Key' => token.value},
+                                        :writes => writes, :stored_state => PROJECT_STATE, :run_deletion => true)
+        assert_equal 200, menu['status']
+        assert_includes menu.fetch('directory_body'), child.identifier
+        assert_equal 302, result['status']
+        Project.transaction do
+          perform_enqueued_jobs do
+            delete path, :params => {:confirm => confirmation, :ids => ids, :sudo_password => 'admin'}
+            assert_response :redirect
+          end
+          assert_equal URI(response.location).path, result['headers']['location']
+          assert_nil Project.find_by(:id => child.id)
+          assert_equal !bulk, Project.exists?(other.id)
+          PROJECT_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
+            assert_equal Project.connection.select_rows(sql), rows, sql
+          end
+          raise ActiveRecord::Rollback
+        end
+      end
+    end
+  ensure
+    token&.destroy!
+    Project.find_by(:id => parent.id)&.destroy! if parent
+    Project.find_by(:id => other.id)&.destroy! if other
+    User.current = nil
+  end
+
   test 'native management status changes match Rails project hierarchy' do
     log_user('admin', 'admin')
     token = Token.create!(:user => User.find(1), :action => 'api')
@@ -8094,7 +8162,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            issue_write_mode=mode, issue_update_mode=mode, issue_delete_mode=mode,
                            news_write_mode=mode, news_comment_mode=mode, document_write_mode=mode,
                            wiki_mode=mode, wiki_write_mode=mode, wiki_action_mode=mode,
-                           directory_mode=mode, project_admin_mode=mode, overview_mode=mode, activity_mode=mode, preference_write_mode=mode,
+                           directory_mode=mode, project_admin_mode=mode, project_delete_mode=mode,
+                           overview_mode=mode, activity_mode=mode, preference_write_mode=mode,
                            forum_mode=mode, forum_write_mode=mode,
                            news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
                            file_write_mode=mode, document_attachment_mode=mode,
@@ -8132,12 +8201,19 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           body = urlencode(dict(params, revision=revision, next="1")).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
+                      elif run_deletion and not path.endswith((".json", ".xml")):
+                          if output:
+                              params = dict(params, revision=output[-1]["deletion_revision"])
+                          body = urlencode(params, doseq=True).encode()
+                          media = b"application/x-www-form-urlencoded"
+                          request_headers.append((b"origin", b"https://www.example.com"))
                       elif (path.startswith(("/roles", "/workflows", "/trackers", "/issue_statuses", "/custom_fields", "/enumerations", "/versions/", "/issue_categories/")) or path.startswith("/projects/") and (path.count("/") == 2 or path.endswith(("/enumerations", "/versions", "/versions/close_completed", "/issue_categories")))) and not path.endswith((".json", ".xml")):
                           body = urlencode(dict(params, revision=output[-1]["settings_revision"]), doseq=True).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
                       elif output and path.endswith(("/close", "/reopen", "/archive", "/unarchive")) and path.startswith("/projects/"):
-                          form = output[-1]["directory_body"].split(f'action="{path}"')[1].split("</form>")[0]
+                          menu = output[-1].get("dashboard_html") or output[-1]["directory_body"]
+                          form = menu.split(f'action="{path}"')[1].split("</form>")[0]
                           revision = form.split('name="revision" value="')[1].split('"')[0]
                           body = urlencode(dict(params, revision=revision)).encode()
                           media = b"application/x-www-form-urlencoded"
@@ -8253,6 +8329,12 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   result.update(recipient=str(email["To"]), subject=str(email["Subject"]),
                                 notice=[line.strip() for line in notice if line.strip()])
                   assert python_core_file_mail._claim(database) is None
+              if run_deletion and start["status"] == 200:
+                  result["directory_body"] = response.decode()
+                  result["deletion_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
+              if run_deletion and start["status"] == 302:
+                  assert python_core_project_jobs.run_next(database)
+                  assert not python_core_project_jobs.run_next(database)
               if run_deletion and start["status"] == 204:
                   assert python_core_project_jobs.run_next(database)
                   _, email = python_core_project_mail._claim(database)

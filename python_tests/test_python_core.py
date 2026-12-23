@@ -40,6 +40,7 @@ import python_core_wiki_mail as wiki_mail
 from python_core_wiki_export import _render as release_render
 from python_core_wiki_sections import section_hash
 from python_core_locale import LOCALES, format_date
+from python_core_user_policy import password_hash
 from python_core_projects import ProjectUnavailable
 from python_core import CATALOG, PythonCore, create_app
 
@@ -5876,6 +5877,158 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         return self._account_client(directory_mode="oauth+api-key", project_admin_mode="oauth+api-key",
                                     project_mode="oauth+api-key", overview_mode="oauth+api-key",
                                     project_write_mode=writes)
+
+    def _lifecycle_client(self, writes="oauth+api-key"):
+        return self._account_client(directory_mode="oauth+api-key", project_admin_mode="oauth+api-key",
+                                    project_mode="oauth+api-key", overview_mode="oauth+api-key",
+                                    project_write_mode=writes, project_delete_mode="oauth+api-key")
+
+    def _deletion_schema(self, password):
+        project_jobs.initialize(self.path)
+        self.db.executescript("""
+            ALTER TABLE users ADD COLUMN salt TEXT;
+            ALTER TABLE users ADD COLUMN hashed_password TEXT;
+            UPDATE email_addresses SET id=rowid WHERE id IS NULL;
+            UPDATE roles SET permissions='---\n- :delete_project\n- :close_project\n' WHERE id=9;
+            UPDATE member_roles SET role_id=9 WHERE member_id=6;
+            UPDATE oauth_access_tokens SET scopes='view_project delete_project close_project';
+        """)
+        with self.db:
+            self.db.execute("UPDATE users SET salt=?,hashed_password=? WHERE id IN (21,23)", password_hash(password))
+
+    async def test_management_delegated_status_and_scope(self):
+        oauth, _ = self._directory_credentials()
+        self._deletion_schema(secrets.token_urlsafe())
+        actor = {**oauth, "Origin": "https://redmine.example"}
+        url = "/projects/cookbook"
+        async with self._lifecycle_client() as client:
+            overview = await client.get(url, headers=oauth)
+            self.assertIn(url + "/close", overview.text)
+            self.assertNotIn(url + "/destroy", overview.text)
+            data = {"revision": await self._group_revision(client, oauth, url)}
+            self.assertEqual(403, (await client.post(url + "/archive", headers=actor, data=data)).status_code)
+            self.db.executescript("UPDATE projects SET name='Changed' WHERE id=6;")
+            stale = await client.post(url + "/close", headers=actor, data=data)
+            self.assertEqual(409, stale.status_code)
+            self.assertNotIn("/admin/projects", stale.text)
+            self.db.executescript("UPDATE projects SET status=10 WHERE id=6;")
+            self.assertNotIn(url + "/close", (await client.get(url, headers=oauth)).text)
+            self.db.executescript("UPDATE projects SET status=1 WHERE id=6;")
+            for action, status in (("close", 5), ("reopen", 1)):
+                data = {"revision": await self._group_revision(client, oauth, url)}
+                result = await client.post(url + "/" + action, headers=actor, data=data)
+                self.assertEqual(302, result.status_code)
+                self.assertEqual(url, result.headers["location"])
+                self.assertEqual([(status,), (status,)], self.db.execute(
+                    "SELECT status FROM projects WHERE id IN (1,6)").fetchall())
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_project';")
+            self.assertNotIn(url + "/close", (await client.get(url, headers=oauth)).text)
+            self.assertEqual(403, (await client.post(url + "/close", headers=actor, data=data)).status_code)
+
+    async def test_project_deletion_form_rechecks_leaf_password_and_content(self):
+        oauth, key = self._directory_credentials()
+        password = secrets.token_urlsafe()
+        self._deletion_schema(password)
+        actor = {**oauth, "Origin": "https://redmine.example"}
+        url = "/projects/closed/destroy"
+        async with self._management_client() as client:
+            self.assertEqual(404, (await client.get(url, headers=key)).status_code)
+            self.assertNotIn(url, (await client.get("/projects/closed", headers=oauth)).text)
+        async with self._lifecycle_client("off") as client:
+            self.assertEqual(403, (await client.get(url, headers=key)).status_code)
+        async with self._lifecycle_client() as client:
+            self.assertEqual(401, (await client.get(url)).status_code)
+            self.assertEqual(403, (await client.get("/projects/1/destroy", headers=oauth)).status_code)
+            self.assertIn(url, (await client.get("/projects/closed", headers=oauth)).text)
+            data = {"_method": "delete", "revision": await self._group_revision(client, oauth, url),
+                    "sudo_password": password, "confirm": "closed"}
+            self.assertEqual(403, (await client.post(url, headers=oauth, data=data)).status_code)
+            self.assertEqual(400, (await client.post(url + "?x=1", headers=actor, data=data)).status_code)
+            self.assertEqual(400, (await client.post(url, headers=actor, data=dict(data, extra="1"))).status_code)
+            for changes, expected in (({"confirm": "Yes"}, 422), ({"sudo_password": "incorrect"}, 403),
+                                      ({"revision": await self._group_revision(client, key, url)}, 409)):
+                result = await client.post(url, headers=actor, data={**data, **changes})
+                self.assertEqual(expected, result.status_code)
+                self.assertNotIn(password, result.text)
+            self.db.executescript("UPDATE users SET auth_source_id=1 WHERE id=21;")
+            self.assertEqual(403, (await client.get(url, headers=oauth)).status_code)
+            self.assertEqual(403, (await client.post(url, headers=actor, data=data)).status_code)
+            self.db.executescript("""
+                UPDATE users SET auth_source_id=NULL,must_change_passwd=1 WHERE id=21;
+            """)
+            self.assertEqual(403, (await client.get(url, headers=oauth)).status_code)
+            self.db.executescript("""
+                UPDATE users SET must_change_passwd=0,passwd_changed_on='2001-01-01' WHERE id=21;
+                INSERT INTO settings VALUES('password_max_age','30');
+            """)
+            self.assertEqual(403, (await client.get(url, headers=oauth)).status_code)
+            self.db.executescript("DELETE FROM settings WHERE name='password_max_age';")
+            self.db.executescript("UPDATE users SET auth_source_id=NULL WHERE id=21; INSERT INTO news(project_id) VALUES(4);")
+            self.assertEqual(409, (await client.post(url, headers=actor, data=data)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM python_project_deletions").fetchone())
+            data["revision"] = await self._group_revision(client, oauth, url)
+            data.pop("_method")
+            result = await client.request("DELETE", "/projects/4", headers=actor, data=data)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("/projects", result.headers["location"])
+            self.assertTrue(project_jobs.run_next(self.path))
+            self.assertFalse(self.db.execute("SELECT 1 FROM projects WHERE id=4").fetchone())
+
+    async def test_project_deletion_batch_is_atomic_with_overlapping_selection(self):
+        oauth, key = self._directory_credentials()
+        password = secrets.token_urlsafe()
+        self._deletion_schema(password)
+        self.db.executescript("UPDATE projects SET default_version_id=14 WHERE id=2;")
+        actor = {**key, "Origin": "https://redmine.example"}
+        url = "/projects/bulk_destroy"
+        async with self._lifecycle_client() as client:
+            self.assertIn('form="bulk-delete"', (await client.get("/admin/projects", headers=key)).text)
+            data = {"_method": "delete", "ids[]": ["4", "2", "3"]}
+            self.assertEqual(403, (await client.post(url, headers={**oauth, "Origin": actor["Origin"]},
+                                                     data=data)).status_code)
+            self.assertEqual(400, (await client.post(url, headers=actor, data={"ids[]": ["2", "2"],
+                                                                              "_method": "delete"})).status_code)
+            preview = await client.post(url, headers=actor, data=data)
+            self.assertEqual(200, preview.status_code)
+            self.assertEqual(2, preview.text.count('name="ids[]"'))
+            self.assertIn("=SUM(4)", preview.text)
+            revision = preview.text.split('name="revision" value="')[1].split('"')[0]
+            data.update(revision=revision, confirm="Yes", sudo_password=password)
+            data["ids[]"] = ["2"]
+            self.assertEqual(409, (await client.post(url, headers=actor, data=data)).status_code)
+            data["ids[]"] = ["2", "4"]
+            result = await client.post(url, headers=actor, data=data)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("/admin/projects", result.headers["location"])
+        self.db.executescript("UPDATE users SET admin=0 WHERE id=23;")
+        with self.assertRaises(ProjectUnavailable):
+            project_jobs.run_next(self.path)
+        self.db.executescript("UPDATE users SET admin=1 WHERE id=23; INSERT INTO news(project_id) VALUES(4);")
+        with self.assertRaisesRegex(ValueError, "content changed"):
+            project_jobs.run_next(self.path)
+        self.assertEqual(3, self.db.execute("SELECT COUNT(*) FROM projects WHERE status=10").fetchone()[0])
+        self.assertFalse(self.db.execute("SELECT 1 FROM python_project_notifications").fetchone())
+        self.db.executescript("DELETE FROM news; UPDATE python_project_deletions SET completed_on='now' WHERE project_id=4;")
+        with self.assertRaisesRegex(ValueError, "Invalid scheduled batch"):
+            project_jobs.run_next(self.path)
+        self.db.executescript("UPDATE python_project_deletions SET completed_on=NULL;")
+        enqueue = project_jobs.enqueue
+
+        def fail_second_notice(db, job):
+            if job["project_id"] == 4:
+                raise ValueError("Notification failure")
+            enqueue(db, job)
+
+        with patch.object(project_jobs, "enqueue", fail_second_notice), self.assertRaisesRegex(ValueError, "Notification failure"):
+            project_jobs.run_next(self.path)
+        self.assertEqual(3, self.db.execute("SELECT COUNT(*) FROM projects WHERE status=10").fetchone()[0])
+        self.assertFalse(self.db.execute("SELECT 1 FROM python_project_notifications").fetchone())
+        self.assertFalse(self.db.execute("SELECT 1 FROM python_project_deletions WHERE completed_on IS NOT NULL").fetchone())
+        self.assertTrue(project_jobs.run_next(self.path))
+        self.assertFalse(project_jobs.run_next(self.path))
+        self.assertEqual([(1, 1, 4), (6, 2, 3), (5, 5, 6)],
+                         self.db.execute("SELECT id,lft,rgt FROM projects ORDER BY lft").fetchall())
+        self.assertEqual(2, self.db.execute("SELECT COUNT(DISTINCT job_id) FROM python_project_notifications").fetchone()[0])
 
     async def test_management_administrative_lists_and_saved_queries_are_isolated(self):
         oauth, key = self._directory_credentials()

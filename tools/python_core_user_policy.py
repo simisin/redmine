@@ -93,8 +93,12 @@ def credentials(password, identity, policy, external):
 def password_hash(password):
     # User#check_password? expects a Redmine salt and the existing two-stage digest.
     salt = secrets.token_hex(16)
+    return salt, password_digest(password, salt)
+
+
+def password_digest(password, salt):
     inner = hashlib.sha1(password.encode()).hexdigest()
-    return salt, hashlib.sha1((salt + inner).encode()).hexdigest()
+    return hashlib.sha1((salt + inner).encode()).hexdigest()
 
 
 def insert_user(db, now, login, first, last, email, admin, status, language, source, must_change,

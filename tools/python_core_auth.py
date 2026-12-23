@@ -97,16 +97,20 @@ def _user(db: sqlite3.Connection, uid: int, now: datetime) -> sqlite3.Row:
     if row is None:
         raise InvalidCredential
     if _boolean(row["admin"]) and row["login"] == "admin" and row["auth_source_id"] is None:
-        values = db.execute("SELECT value FROM settings WHERE name='password_max_age' LIMIT 2").fetchall()
-        if len(values) > 1:
-            raise ValueError("Ambiguous password policy")
-        days = int(_text(values[0][0], required=True)) if values else 0
-        changed = row["passwd_changed_on"]
-        if _boolean(row["must_change_passwd"]) or (days and (
-            not changed or _utc(changed) < now - timedelta(days=days)
-        )):
-            raise ApiDisabled
+        require_current_password(db, row, now)
     return row
+
+
+def require_current_password(db, row, now):
+    values = db.execute("SELECT value FROM settings WHERE name='password_max_age' LIMIT 2").fetchall()
+    if len(values) > 1:
+        raise ValueError("Ambiguous password policy")
+    days = int(_text(values[0][0], required=True)) if values else 0
+    changed = row["passwd_changed_on"]
+    if _boolean(row["must_change_passwd"]) or (days and (
+        not changed or _utc(changed) < now - timedelta(days=days)
+    )):
+        raise ApiDisabled
 
 
 @dataclass(frozen=True)
