@@ -1661,12 +1661,17 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     other.update_column(:default_version_id, version.id)
     issue = Issue.generate!(:project => other)
     issue.update_column(:fixed_version_id, version.id)
-    token = nil
+    token = hook = nil
     Rails.logger.silence do
       token = Token.create!(:user => admin, :action => 'api')
       headers = {'X-Redmine-API-Key' => token.value}
-      with_settings(:notified_events => [], :webhooks_enabled => '0', :plain_text_mail => '0') do
+      with_settings(:notified_events => [], :webhooks_enabled => '1', :plain_text_mail => '0') do
         populate_project_for_deletion(child, admin)
+        events = %w[issue.deleted issue.updated news.deleted version.deleted time_entry.deleted wiki_page.deleted]
+        hook = Webhook.new(:user => admin, :events => events, :active => true, :url => 'https://receiver.example/projects')
+        hook.save!(:validate => false)
+        hook.projects << [child, other]
+        assert_includes Webhook.hooks_for('news.deleted', child.news.first), hook
         path = "/projects/#{parent.id}.json"
         tables = %w[
           projects members member_roles issue_categories queries queries_roles issues issue_relations time_entries
@@ -1674,13 +1679,18 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           repositories changesets changes changesets_issues wikis wiki_pages wiki_contents wiki_content_versions
         ]
         queries = PROJECT_STATE + tables.map {|table| "SELECT rowid FROM #{table} ORDER BY rowid"}
+        queries << 'SELECT project_id,webhook_id FROM projects_webhooks ORDER BY 1,2'
         result = native_responses([path], :auth_headers => headers, :writes => [['DELETE', nil]],
                                   :stored_state => queries, :run_deletion => true).first
         assert_equal 204, result.fetch('status')
-        perform_enqueued_jobs do
-          delete path, :headers => headers
-          assert_response :no_content
+        assert_empty result.fetch('hooks')
+        assert_no_enqueued_jobs :only => WebhookJob do
+          perform_enqueued_jobs :only => [DestroyProjectJob, Mailer::DeliveryJob] do
+            delete path, :headers => headers
+            assert_response :no_content
+          end
         end
+        assert_equal [other.id], hook.reload.project_ids
         assert_nil Project.find_by(:id => child.id)
         assert_nil issue.reload.fixed_version_id
         assert_nil other.reload.default_version_id
@@ -1695,8 +1705,56 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   ensure
     https!(false)
+    hook&.destroy!
     token&.destroy!
     Project.find_by(:id => parent.id)&.destroy! if parent
+    other&.reload&.destroy!
+    admin&.destroy!
+  end
+
+  test 'project deletion rejection matches Rails rollback and failure notice' do
+    https!
+    admin = User.generate!(:admin => true, :language => 'en')
+    token = Token.create!(:user => admin, :action => 'api')
+    project = Project.generate!
+    other = Project.generate!
+    version = Version.generate!(:project => project, :sharing => 'system')
+    other.update_column(:default_version_id, version.id)
+    # Block nullification on the surviving project in both test databases.
+    connection = Project.connection
+    connection.execute(
+      "CREATE UNIQUE INDEX reject_version_removal ON projects(1) " \
+      "WHERE id=1 OR (id=#{other.id} AND default_version_id IS NULL)"
+    )
+    with_settings(:notified_events => [], :plain_text_mail => '0') do
+      path = "/projects/#{project.id}.json"
+      headers = {'X-Redmine-API-Key' => token.value}
+      result = native_responses([path], :auth_headers => headers, :writes => [['DELETE', nil]],
+                                :stored_state => PROJECT_STATE, :run_deletion => true).first
+      assert_equal 204, result.fetch('status')
+      assert result.fetch('deletion_failed')
+      assert_difference 'ActionMailer::Base.deliveries.size', 1 do
+        perform_enqueued_jobs :only => [DestroyProjectJob, Mailer::DeliveryJob] do
+          delete path, :headers => headers
+          assert_response :no_content
+        end
+      end
+      assert project.reload.scheduled_for_deletion?
+      assert_equal version.id, other.reload.default_version_id
+      PROJECT_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
+        assert_equal connection.select_rows(sql), rows, sql
+      end
+      mail = ActionMailer::Base.deliveries.last
+      assert_equal [result.fetch('recipient')], mail.to
+      assert_equal result.fetch('subject'), mail.subject
+      assert_equal result.fetch('notice'), mail.text_part.decoded.lines.first.strip
+      assert_includes result.fetch('notice'), project.name
+    end
+  ensure
+    connection&.execute('DROP INDEX IF EXISTS reject_version_removal')
+    https!(false)
+    token&.destroy!
+    project&.reload&.destroy!
     other&.reload&.destroy!
     admin&.destroy!
   end
@@ -8336,7 +8394,12 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   assert python_core_project_jobs.run_next(database)
                   assert not python_core_project_jobs.run_next(database)
               if run_deletion and start["status"] == 204:
-                  assert python_core_project_jobs.run_next(database)
+                  try:
+                      assert python_core_project_jobs.run_next(database)
+                      result["deletion_failed"] = False
+                  except python_core_project_jobs.DeletionFailed:
+                      result["deletion_failed"] = True
+                  assert not python_core_project_jobs.run_next(database)
                   _, email = python_core_project_mail._claim(database)
                   result.update(recipient=str(email["To"]), subject=str(email["Subject"]),
                                 notice=email.get_body(("plain",)).get_content().splitlines()[0])
@@ -8470,7 +8533,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       Redmine::Configuration['avatar_server_url'], *paths,
       :stdin_data => JSON.generate([auth_headers, writes, Time.current.to_i, stored_state, run_deletion,
                                     run_deletion || stored_state == PROJECT_STATE,
-                                    [CONTENT_STATE, ISSUE_STATE, TIME_STATE, VERSION_STATE, WIKI_STATE].include?(stored_state), seed,
+                                    run_deletion || [CONTENT_STATE, ISSUE_STATE, TIME_STATE, VERSION_STATE, WIKI_STATE].include?(stored_state),
+                                    seed,
                                     stored_state == VERSION_STATE])
     )
     assert status.success?, error.lines.last

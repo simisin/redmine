@@ -23,9 +23,11 @@ def enqueue(db, job):
     """, (job["user_id"], MAX_ROWS + 1)).fetchall()
     if len(addresses) > MAX_ROWS:
         raise ValueError("Too many notification addresses")
-    db.executemany("""
+    inserted = db.executemany("""
         INSERT INTO python_project_notifications(job_id,address_id,address,message_id) VALUES(?,?,?,?)
     """, [(job["id"], aid, address, make_msgid(domain="redmine.local")) for aid, address in addresses])
+    if addresses and inserted.rowcount != len(addresses):
+        raise ValueError("Incomplete project notification queue")
 
 
 def mail_settings(db):

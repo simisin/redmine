@@ -9,14 +9,21 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from python_catalog import MAX_ROWS, WriteOperation, account_snapshot
+from python_catalog import ApiDisabled, MAX_ROWS, WriteOperation, account_snapshot
 from python_core_auth import Caller
-from python_core_project_content import ProjectContent
+from python_core_project_content import ProjectContent, RemovalRejected
 from python_core_project_mail import deliver_next, enqueue
 from python_core_project_tree import ProjectTree, permitted
 from python_core_projects import ProjectUnavailable
 from python_core_storage import FileChanges
 from python_project_route import _sqlite_file
+
+
+FAILED = "mail_destroy_project_failed"
+
+
+class DeletionFailed(Exception):
+    """The worker rolled back the removal and recorded a failure for each root."""
 
 
 def initialize(path):
@@ -69,19 +76,26 @@ class Deletion:
         self.marks = ",".join("?" for _ in self.ids)
         self.content = ProjectContent(db, self.ids, legacy=legacy, storage=storage)
 
-    def schedule(self, db, caller, stamp, peer):
-        remote_ip = str(ipaddress.ip_address(peer[0])) if peer and peer[0] else None
+    def enqueue_jobs(self, db, caller, stamp, remote_ip):
         batch = secrets.token_hex(16) if len(self.trees) > 1 else None
         # Keep single-project jobs compatible with installations awaiting the batch upgrade.
         column, value = (",batch_id", ",?") if batch else ("", "")
         for pid, fingerprint in self.trees.items():
             values = (pid, caller.uid, caller.admin, fingerprint, stamp, self.content.digest, remote_ip)
-            db.execute(f"""
+            inserted = db.execute(f"""
                 INSERT INTO python_project_deletions(
                     project_id,user_id,as_admin,tree_json,created_on,content_digest,remote_ip{column})
                 VALUES(?,?,?,?,?,?,?{value})
             """, values + ((batch,) if batch else ()))
-        db.execute(f"UPDATE projects SET status=10 WHERE id IN ({self.marks})", self.ids)
+            if inserted.rowcount != 1:
+                raise ValueError("Incomplete job insertion")
+
+    def schedule(self, db, caller, stamp, peer):
+        remote_ip = str(ipaddress.ip_address(peer[0])) if peer and peer[0] else None
+        self.enqueue_jobs(db, caller, stamp, remote_ip)
+        changed = db.execute(f"UPDATE projects SET status=10 WHERE id IN ({self.marks})", self.ids)
+        if changed.rowcount != len(self.ids):
+            raise ValueError("Incomplete deletion scheduling")
 
 
 def schedule(db, tree, pid, caller, stamp, peer=None, storage=None):
@@ -94,53 +108,118 @@ def _batch(db, first):
     jobs = db.execute("SELECT * FROM python_project_deletions WHERE batch_id=? ORDER BY id LIMIT ?",
                       (first["batch_id"], MAX_ROWS + 1)).fetchall()
     if (not 2 <= len(jobs) <= MAX_ROWS or first["content_digest"] is None or
-            any(job["completed_on"] is not None or not job["as_admin"] or job["user_id"] != first["user_id"]
+            any(not job["as_admin"] or job["user_id"] != first["user_id"]
+                or job["remote_ip"] != first["remote_ip"] or job["created_on"] != first["created_on"]
                 or job["content_digest"] != first["content_digest"] for job in jobs)):
         raise ValueError("Invalid scheduled batch")
     return jobs
 
 
+def _validated(db, jobs, storage):
+    first = jobs[0]
+    user = db.execute("SELECT id,admin FROM users WHERE type='User' AND status=1 AND id=?",
+                      (first["user_id"],)).fetchone()
+    if not user or first["as_admin"] and not user["admin"]:
+        raise ProjectUnavailable
+    caller = Caller(user, None if first["as_admin"] else frozenset({"delete_project"}))
+    tree = ProjectTree(db)
+    expected = first["content_digest"]
+    plan = Deletion(db, tree, [j["project_id"] for j in jobs], caller, storage,
+                    queued=True, legacy=expected is None)
+    if len(plan.trees) != len(jobs) or any(plan.trees[j["project_id"]] != j["tree_json"] for j in jobs):
+        raise ValueError("Scheduled project tree changed")
+    if expected is not None and expected != plan.content.digest:
+        raise ValueError("Scheduled project content changed")
+    return plan, tree, caller
+
+
+def retry_failed(path, job_id, files=None):
+    """Requeue a verified failed selection without changing the previous notices."""
+    with (FileChanges(path, files) as storage,
+          account_snapshot(path, record_token_use=False, operation=WriteOperation.SCHEDULE_PROJECT) as db):
+        selected = db.execute("SELECT * FROM python_project_deletions WHERE id=?", (job_id,)).fetchone()
+        if not selected or selected["content_digest"] is None:
+            raise ValueError("Missing job or legacy inventory")
+        jobs = _batch(db, selected)
+        if any(job["completed_on"] is None or job["outcome"] != FAILED for job in jobs):
+            raise ValueError("Only failed deletions can be retried")
+        previous = {job["project_id"]: job["id"] for job in jobs}
+        marks = ",".join("?" for _ in previous)
+        latest = db.execute(f"""
+            SELECT project_id,MAX(id) FROM python_project_deletions
+            WHERE id>=? AND project_id IN ({marks}) GROUP BY project_id
+        """, (jobs[0]["id"], *previous))
+        if dict(latest) != previous:
+            raise ValueError("A newer deletion attempt exists")
+        plan, _, caller = _validated(db, jobs, storage)
+        stamp = db.execute("SELECT CURRENT_TIMESTAMP").fetchone()[0]
+        plan.enqueue_jobs(db, caller, stamp, selected["remote_ip"])
+
+
+def _remove(db, tree, plan, storage):
+    db.execute("SAVEPOINT project_removal")
+    try:
+        plan.content.remove(db)
+        if db.execute(f"DELETE FROM projects WHERE id IN ({plan.marks})", plan.ids).rowcount != len(plan.ids):
+            raise RemovalRejected("Incomplete subtree deletion")
+        tree.remove(plan.ids)
+        try:
+            remaining = ProjectTree(db)
+        except ValueError as error:
+            raise RemovalRejected("Invalid remaining project hierarchy") from error
+        if remaining.edges != tree.edges:
+            raise RemovalRejected("Incomplete project hierarchy update")
+    except (sqlite3.IntegrityError, RemovalRejected):
+        # Keep the writer lock through failure notification. If SQLite already
+        # aborted the transaction, rollback fails and no outcome is recorded.
+        db.execute("ROLLBACK TO project_removal")
+        storage.jobs.clear()
+        removed = False
+    else:
+        removed = True
+    db.execute("RELEASE project_removal")
+    return removed
+
+
 def run_next(path, files=None):
-    """Leave a blocked job pending and the entire scheduled batch intact."""
+    """Leave blocked jobs pending. Report a rejected removal only after commit."""
     with (FileChanges(path, files) as storage,
           account_snapshot(path, record_token_use=False, operation=WriteOperation.DELETE_PROJECT) as db):
         first = db.execute("SELECT * FROM python_project_deletions WHERE completed_on IS NULL ORDER BY id LIMIT 1").fetchone()
         if not first:
             return False
         jobs = _batch(db, first)
-        user = db.execute("SELECT id,admin FROM users WHERE type='User' AND status=1 AND id=?",
-                          (first["user_id"],)).fetchone()
-        if not user or first["as_admin"] and not user["admin"]:
-            raise ProjectUnavailable
-        caller = Caller(user, None if first["as_admin"] else frozenset({"delete_project"}))
-        tree = ProjectTree(db)
-        expected = first["content_digest"]
-        plan = Deletion(db, tree, [j["project_id"] for j in jobs], caller, storage,
-                        queued=True, legacy=expected is None)
-        if len(plan.trees) != len(jobs) or any(plan.trees[j["project_id"]] != j["tree_json"] for j in jobs):
-            raise ValueError("Scheduled project tree changed")
-        if expected is not None and expected != plan.content.digest:
-            raise ValueError("Scheduled project content changed")
-        plan.content.remove(db)
-        if db.execute(f"DELETE FROM projects WHERE id IN ({plan.marks})", plan.ids).rowcount != len(plan.ids):
-            raise ValueError("Incomplete subtree deletion")
-        tree.remove(plan.ids)
+        if any(job["completed_on"] is not None or job["outcome"] is not None for job in jobs):
+            raise ValueError("Invalid scheduled batch")
+        plan, tree, _ = _validated(db, jobs, storage)
+        removed = _remove(db, tree, plan, storage)
         for job in jobs:
-            outcome = ("mail_destroy_project_with_subprojects_successful" if len(json.loads(job["tree_json"])) > 1
-                       else "mail_destroy_project_successful")
-            db.execute("UPDATE python_project_deletions SET completed_on=datetime('now'),outcome=? WHERE id=?",
-                       (outcome, job["id"]))
+            outcome = FAILED
+            if removed:
+                outcome = ("mail_destroy_project_with_subprojects_successful" if len(json.loads(job["tree_json"])) > 1
+                           else "mail_destroy_project_successful")
+            changed = db.execute("""
+                UPDATE python_project_deletions SET completed_on=CURRENT_TIMESTAMP,outcome=?
+                WHERE id=? AND completed_on IS NULL
+            """, (outcome, job["id"]))
+            if changed.rowcount != 1:
+                raise ValueError("Incomplete deletion outcome")
             enqueue(db, job)
-        return True
+    if not removed:
+        raise DeletionFailed(first["id"])
+    return True
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("init", "run-next", "deliver-next"))
+    parser.add_argument("command", choices=("init", "run-next", "retry-failed", "deliver-next"))
     parser.add_argument("database", type=Path)
     parser.add_argument("--smtp-port", type=int, help="Port of the local SMTP relay on 127.0.0.1")
     parser.add_argument("--files", type=Path, help="Initialized private Redmine attachment directory")
+    parser.add_argument("--job-id", type=int, help="ID of a failed root in the deletion queue")
     args = parser.parse_args()
+    if args.command != "retry-failed" and args.job_id is not None:
+        parser.error("--job-id requires retry-failed")
     if args.command == "deliver-next":
         if not args.smtp_port or not 1 <= args.smtp_port <= 65535:
             parser.error("deliver-next requires a valid --smtp-port")
@@ -150,5 +229,16 @@ if __name__ == "__main__":
             parser.exit(1, "Delivery failed. Check the notification state and relay before retrying.\n")
     elif args.command == "init":
         initialize(args.database)
+    elif args.command == "retry-failed":
+        if not args.job_id or not 1 <= args.job_id < 2**63:
+            parser.error("retry-failed requires a positive --job-id")
+        try:
+            retry_failed(args.database, args.job_id, args.files)
+        except (ApiDisabled, OSError, ProjectUnavailable, sqlite3.Error, ValueError):
+            parser.exit(1, "Retry refused. Review the failed job, current permissions and project inventory.\n")
+        print("Queued")
     else:
-        print("Completed" if run_next(args.database, args.files) else "Empty")
+        try:
+            print("Completed" if run_next(args.database, args.files) else "Empty")
+        except DeletionFailed as error:
+            parser.exit(1, f"Deletion failed for job {error}. Removal rolled back and failure recorded.\n")
