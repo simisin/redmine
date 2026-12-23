@@ -20,6 +20,10 @@ PROTECTED = {"git_host_change_request_issue_link_commands", "git_host_change_req
 MAX_RECORDS = 32768
 
 
+class RemovalRejected(ValueError):
+    """A checked mutation did not affect all planned rows."""
+
+
 def _typed(prefix, owners):
     return " OR ".join(f"({prefix}_type='{name}' AND {prefix}_id IN ({ids}))" for name, ids in owners.items())
 
@@ -169,15 +173,30 @@ class ProjectContent:
                 digest.update(repr((table, external, tuple(row))).encode())
                 found.append(row[0])
             (self.references if external else self.removals)[table] = found
-        if any(self.removals[k] for k in ("issues", "versions", "time_entries", "news", "wiki_pages")):
-            if db.execute("SELECT 1 FROM settings WHERE name='webhooks_enabled' AND value='1'").fetchone():
-                raise ValueError("Project deletion webhooks require Rails")
+        # Rails resolves subscriptions after commit, when projects_webhooks links
+        # have gone. Retire outstanding standalone deliveries with the project.
+        # Delivery state may advance independently of the approved content.
+        self.pending_hooks = []
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='python_webhook_deliveries'").fetchone():
+            self.pending_hooks = [row[0] for row in db.execute(f"""
+                SELECT id FROM python_webhook_deliveries
+                WHERE state='pending' AND project_id IN ({marks}) ORDER BY id LIMIT ?
+            """, (*ids, remaining + 1))]
+            if len(self.pending_hooks) > remaining:
+                raise ValueError("Project deletion exceeds the row limit")
         if self.removals.get("attachments"):
             disk = storage.inventory(db, self.removals["attachments"])
             digest.update(repr(disk).encode())
         self.digest = digest.hexdigest()
 
     def remove(self, db):
+        for marks, batch in _batches(self.pending_hooks):
+            changed = db.execute(f"""
+                UPDATE python_webhook_deliveries SET state='skipped',finished_at=CURRENT_TIMESTAMP
+                WHERE state='pending' AND id IN ({marks})
+            """, batch)
+            if changed.rowcount != len(batch):
+                raise RemovalRejected("Incomplete webhook cancellation")
         if "attachments" in self.removals:
             self.storage.remove(db, self.removals.pop("attachments"))
         for table, rows in self.references.items():
@@ -186,8 +205,8 @@ class ProjectContent:
             for marks, batch in _batches(rows):
                 changed = db.execute(f"UPDATE {table} SET {change} WHERE rowid IN ({marks})", batch)
                 if changed.rowcount != len(batch):
-                    raise ValueError("Incomplete version detachment")
+                    raise RemovalRejected("Incomplete version detachment")
         for table, rows in self.removals.items():
             for marks, batch in _batches(rows):
                 if db.execute(f"DELETE FROM {table} WHERE rowid IN ({marks})", batch).rowcount != len(batch):
-                    raise ValueError("Incomplete project deletion")
+                    raise RemovalRejected("Incomplete project deletion")

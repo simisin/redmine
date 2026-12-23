@@ -33,10 +33,12 @@ import python_core_file_mail as file_mail
 import python_core_issue_mail as issue_mail
 import python_core_user_mail as user_mail
 import python_core_project_jobs as project_jobs
+import python_core_project_mail as project_mail
 import python_core_storage as storage
 import python_core_webhook_http as webhook_http
 import python_core_webhooks as webhooks
 import python_core_wiki_mail as wiki_mail
+from python_catalog import WriteOperation, account_snapshot
 from python_core_wiki_export import _render as release_render
 from python_core_wiki_sections import section_hash
 from python_core_locale import LOCALES, format_date
@@ -5670,7 +5672,17 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 project_jobs.run_next(self.path, root)
             self.assertTrue(unique.exists())
-            self.db.executescript("UPDATE attachments SET filename='report.txt';")
+            self.db.executescript("""
+                UPDATE attachments SET filename='report.txt';
+                CREATE UNIQUE INDEX keep_positions ON projects(1) WHERE id=1 OR (id=5 AND lft<>11);
+            """)
+            with self.assertRaises(project_jobs.DeletionFailed):
+                project_jobs.run_next(self.path, root)
+            self.assertEqual(b"unique", unique.read_bytes())
+            self.assertFalse(self.db.execute("SELECT 1 FROM python_attachment_removals").fetchone())
+            self.assertEqual(3, self.db.execute("SELECT COUNT(*) FROM attachments").fetchone()[0])
+            self.db.executescript("DROP INDEX keep_positions;")
+            project_jobs.retry_failed(self.path, 1, root)
             self.assertTrue(project_jobs.run_next(self.path, root))
             self.assertEqual(b"shared", shared.read_bytes())
             self.assertFalse(unique.exists())
@@ -7402,8 +7414,6 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.db.executescript("UPDATE issues SET parent_id=NULL,category_id=1 WHERE id=3;")
             self.assertEqual(503, (await client.delete(path, headers=key)).status_code)
             self.db.executescript("UPDATE issues SET category_id=NULL WHERE id=3; INSERT INTO settings VALUES('webhooks_enabled','1');")
-            self.assertEqual(503, (await client.delete(path, headers=key)).status_code)
-            self.db.executescript("DELETE FROM settings WHERE name='webhooks_enabled';")
             self.assertEqual(204, (await client.delete(path, headers=key)).status_code)
         self.db.executescript("UPDATE news SET title='Changed' WHERE id=1;")
         with self.assertRaisesRegex(ValueError, "content changed"):
@@ -7431,6 +7441,133 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                       "issue_sprint_assignments", "project_sprints", "issue_board_limits", "projects_webhooks",
                       "wiki_redirects", "changeset_parents", "changesets_issues"):
             self.assertIsNone(self.db.execute(f"SELECT 1 FROM {table}").fetchone(), table)
+
+    async def test_project_deletion_failure_preserves_data_and_requires_a_fresh_retry(self):
+        _, key = self._project_write_credentials()
+        project_jobs.initialize(self.path)
+        webhooks.initialize(self.path)
+        self.db.executescript("""
+            INSERT INTO settings VALUES('webhooks_enabled','1');
+            UPDATE users SET language='ja' WHERE id=23;
+            INSERT INTO projects_webhooks VALUES(2),(3),(6);
+            INSERT INTO python_webhook_deliveries(project_id,webhook_id,user_id,endpoint_hash,event,payload,state)
+              VALUES(2,1,23,X'00','news.updated',X'01','pending'),(3,1,23,X'00','news.created',X'01','sending'),
+                    (6,1,23,X'00','issue.created',X'01','pending'),(3,1,23,X'00','news.created',X'01','pending');
+            CREATE UNIQUE INDEX keep_positions ON projects(1) WHERE id=1 OR (id=5 AND lft<>11);
+        """)
+        async with self._account_client("off", project_write_mode="oauth+api-key") as client:
+            self.assertEqual(204, (await client.delete("/projects/2.json", headers=key)).status_code)
+            self.assertEqual(204, (await client.delete("/projects/5.json", headers=key)).status_code)
+        hooks = "SELECT project_id,state,finished_at IS NOT NULL FROM python_webhook_deliveries ORDER BY id"
+        state = "SELECT id,lft,rgt,status FROM projects ORDER BY id"
+        before = self.db.execute(state).fetchall()
+        deliveries = self.db.execute(hooks).fetchall()
+        with self.assertRaises(ValueError):
+            project_jobs.retry_failed(self.path, 1)
+        with patch.object(project_jobs, "enqueue", side_effect=sqlite3.IntegrityError):
+            with self.assertRaises(sqlite3.IntegrityError):
+                project_jobs.run_next(self.path)
+        self.assertFalse(self.db.execute("SELECT 1 FROM python_project_deletions WHERE completed_on IS NOT NULL").fetchone())
+        with self.assertRaises(project_jobs.DeletionFailed):
+            project_jobs.run_next(self.path)
+        self.assertEqual(before, self.db.execute(state).fetchall())
+        self.assertEqual(deliveries, self.db.execute(hooks).fetchall())
+        self.assertEqual(3, self.db.execute("SELECT COUNT(*) FROM projects_webhooks").fetchone()[0])
+        self.assertEqual(("mail_destroy_project_failed", 1), self.db.execute(
+            "SELECT outcome,completed_on IS NOT NULL FROM python_project_deletions WHERE id=1").fetchone())
+        _, mail = project_mail._claim(self.path)
+        self.assertIn("プロジェクト Internal は削除できませんでした。", mail.get_body(("plain",)).get_content())
+        self.assertEqual("owner@example.test", mail["To"])
+        self.assertIsNone(project_mail._claim(self.path))
+        self.db.executescript("DROP INDEX keep_positions; UPDATE users SET admin=0 WHERE id=23;")
+        with self.assertRaises(ProjectUnavailable):
+            project_jobs.retry_failed(self.path, 1)
+        self.db.executescript("UPDATE users SET admin=1 WHERE id=23; INSERT INTO news(project_id) VALUES(3);")
+        with self.assertRaisesRegex(ValueError, "content changed"):
+            project_jobs.retry_failed(self.path, 1)
+        self.db.executescript("DELETE FROM news;")
+        self.assertTrue(project_jobs.run_next(self.path))
+        self.assertFalse(project_jobs.run_next(self.path))
+        for job in (2, 999):
+            with self.assertRaises(ValueError):
+                project_jobs.retry_failed(self.path, job)
+        project_jobs.retry_failed(self.path, 1)
+        self.db.executescript("UPDATE python_webhook_deliveries SET state='sent' WHERE id=1;")
+        with self.assertRaises(ValueError):
+            project_jobs.retry_failed(self.path, 1)
+        self.assertTrue(project_jobs.run_next(self.path))
+        self.assertFalse(project_jobs.run_next(self.path))
+        self.assertEqual([(6,)], self.db.execute("SELECT project_id FROM projects_webhooks").fetchall())
+        self.assertEqual([(2, "sent", 0), (3, "sending", 0), (6, "pending", 0), (3, "skipped", 1)],
+                         self.db.execute(hooks).fetchall())
+        self.assertEqual([(1, "sending"), (2, "pending"), (3, "pending")], self.db.execute(
+            "SELECT job_id,state FROM python_project_notifications ORDER BY id").fetchall())
+
+    async def test_project_deletion_retry_restores_the_whole_failed_batch(self):
+        _, key = self._directory_credentials()
+        password = secrets.token_urlsafe()
+        self._deletion_schema(password)
+        actor = {**key, "Origin": "https://redmine.example"}
+        url = "/projects/bulk_destroy"
+        async with self._lifecycle_client() as client:
+            data = {"_method": "delete", "ids[]": ["2", "4"]}
+            preview = await client.post(url, headers=actor, data=data)
+            revision = preview.text.split('name="revision" value="')[1].split('"')[0]
+            data.update(revision=revision, confirm="Yes", sudo_password=password)
+            self.assertEqual(302, (await client.post(url, headers=actor, data=data)).status_code)
+        self.db.executescript("CREATE UNIQUE INDEX keep_positions ON projects(1) WHERE id=1 OR (id=5 AND lft<>11);")
+        with self.assertRaises(project_jobs.DeletionFailed):
+            project_jobs.run_next(self.path)
+        self.assertFalse(project_jobs.run_next(self.path))
+        self.assertEqual(3, self.db.execute("SELECT COUNT(*) FROM projects WHERE status=10").fetchone()[0])
+        self.assertEqual([(project_jobs.FAILED,), (project_jobs.FAILED,)],
+                         self.db.execute("SELECT outcome FROM python_project_deletions").fetchall())
+        self.db.executescript("DROP INDEX keep_positions; UPDATE python_project_deletions SET remote_ip=NULL WHERE id=2;")
+        with self.assertRaisesRegex(ValueError, "Invalid scheduled batch"):
+            project_jobs.retry_failed(self.path, 2)
+        self.db.executescript("UPDATE python_project_deletions SET remote_ip='127.0.0.1' WHERE id=2;")
+        project_jobs.retry_failed(self.path, 2)
+        with self.assertRaises(ValueError):
+            project_jobs.retry_failed(self.path, 1)
+        self.assertTrue(project_jobs.run_next(self.path))
+        self.assertFalse(project_jobs.run_next(self.path))
+        self.assertEqual(2, self.db.execute("SELECT COUNT(DISTINCT batch_id) FROM python_project_deletions").fetchone()[0])
+        self.assertEqual(4, self.db.execute("SELECT COUNT(*) FROM python_project_notifications").fetchone()[0])
+        self.assertEqual([(1,), (5,), (6,)], self.db.execute("SELECT id FROM projects ORDER BY id").fetchall())
+
+    async def test_project_deletion_rolls_back_when_a_notification_is_silently_ignored(self):
+        _, key = self._project_write_credentials()
+        self.db.executescript("""
+            CREATE TABLE python_project_notifications(
+                id INTEGER PRIMARY KEY, job_id INTEGER, address_id INTEGER, address TEXT, message_id TEXT,
+                UNIQUE(job_id,address_id) ON CONFLICT IGNORE);
+            INSERT INTO python_project_notifications(job_id,address_id) VALUES(1,10);
+        """)
+        project_jobs.initialize(self.path)
+        async with self._account_client("off", project_write_mode="oauth+api-key") as client:
+            self.assertEqual(204, (await client.delete("/projects/4.json", headers=key)).status_code)
+        with self.assertRaisesRegex(ValueError, "Incomplete project notification queue"):
+            project_jobs.run_next(self.path)
+        self.assertEqual((10,), self.db.execute("SELECT status FROM projects WHERE id=4").fetchone())
+        self.assertEqual((None, None), self.db.execute(
+            "SELECT completed_on,outcome FROM python_project_deletions").fetchone())
+        self.db.executescript("DELETE FROM python_project_notifications;")
+        self.assertTrue(project_jobs.run_next(self.path))
+
+    async def test_project_deletion_limits_worker_savepoints_and_callback_writes(self):
+        self._project_write_credentials()
+        webhooks.initialize(self.path)
+        for op in (WriteOperation.SCHEDULE_PROJECT, WriteOperation.DELETE_PROJECT):
+            with account_snapshot(self.path, record_token_use=False, operation=op) as db:
+                with self.assertRaises(sqlite3.DatabaseError):
+                    db.execute("SAVEPOINT issue_row")
+                with self.assertRaises(sqlite3.DatabaseError):
+                    db.execute("UPDATE python_webhook_deliveries SET payload=NULL")
+                if op == WriteOperation.SCHEDULE_PROJECT:
+                    with self.assertRaises(sqlite3.DatabaseError):
+                        db.execute("SAVEPOINT project_removal")
+                    with self.assertRaises(sqlite3.DatabaseError):
+                        db.execute("UPDATE python_webhook_deliveries SET state='skipped'")
 
     async def test_project_deletion_upgrade_keeps_old_jobs_limited_to_empty_projects(self):
         self._project_write_credentials()

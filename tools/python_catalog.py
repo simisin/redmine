@@ -593,7 +593,7 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "projects", "status"),
         (sqlite3.SQLITE_INSERT, "python_project_deletions", None),
     })
-    DELETE_PROJECT = frozenset(_TREE | _REMOVE_FILES | {
+    DELETE_PROJECT = frozenset(_TREE | _REMOVE_FILES | DELIVER_WEBHOOK | {
         (sqlite3.SQLITE_DELETE, table, None) for table in ("projects", *DIRECT, *INDIRECT)
     } | {
         (sqlite3.SQLITE_UPDATE, "issues", "fixed_version_id"),
@@ -851,8 +851,10 @@ def _authorize(action: int, table: str, column: str, database: str, source: str 
                record_token_use: bool, operation: WriteOperation | None) -> int:
     if source is None and (
         action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_TRANSACTION)
-        or (operation is WriteOperation.RUN_ISSUE_IMPORT and action == sqlite3.SQLITE_SAVEPOINT
-            and column == "issue_row" and table in ("BEGIN", "ROLLBACK", "RELEASE"))
+        or (action == sqlite3.SQLITE_SAVEPOINT and table in ("BEGIN", "ROLLBACK", "RELEASE") and (
+            (operation is WriteOperation.RUN_ISSUE_IMPORT and column == "issue_row")
+            or (operation is WriteOperation.DELETE_PROJECT and column == "project_removal")
+        ))
         or (record_token_use and action == sqlite3.SQLITE_UPDATE
             and (database, table, column) == ("main", "tokens", "updated_on"))
         or (operation is not None and database == "main" and (action, table, column) in operation.value)
