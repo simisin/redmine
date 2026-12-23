@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from python_catalog import MAX_ROWS
@@ -27,13 +27,17 @@ ZONES = {
 
 
 def local_day(db, uid: int, now: datetime) -> date:
+    return now.astimezone(local_zone(db, uid)).date()
+
+
+def local_zone(db, uid: int):
     row = db.execute("SELECT time_zone FROM user_preferences WHERE user_id=?", (uid,)).fetchone()
     if not row:
         row = db.execute("SELECT value FROM settings WHERE name='default_users_time_zone'").fetchone()
     if not row or row[0] in (None, "", "UTC", "Etc/UTC"):
-        return now.date()
+        return UTC
     try:
-        return now.astimezone(ZoneInfo(ZONES.get(row[0], row[0]))).date()
+        return ZoneInfo(ZONES.get(row[0], row[0]))
     except ZoneInfoNotFoundError as exc:
         raise ValueError("Unsupported time zone") from exc
 
