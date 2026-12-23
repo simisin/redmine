@@ -51,7 +51,11 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     "JOIN journals j ON j.id=d.journal_id WHERE d.prop_key='fixed_version_id' ORDER BY d.id"
   ].freeze
 
-  TIME_STATE = ['SELECT id,datetime(created_on),datetime(updated_on) FROM time_entries ORDER BY id'].freeze
+  TIME_STATE = [
+    'SELECT id,datetime(created_on),datetime(updated_on) FROM time_entries ORDER BY id',
+    "SELECT id,customized_id,custom_field_id,value FROM custom_values WHERE customized_type='TimeEntry' ORDER BY id",
+    "SELECT id,container_type,container_id FROM attachments WHERE container_type='CustomValue' ORDER BY id"
+  ].freeze
 
   ISSUE_STATE = [
     'SELECT id,project_id,author_id,tracker_id,status_id,priority_id,subject,description,assigned_to_id,category_id,' \
@@ -3154,6 +3158,65 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
     role&.destroy!
     manager&.destroy!
+  end
+
+  test 'time entry webhooks and attachment fields follow the saved custom value' do
+    https!
+    set_tmp_attachments_directory
+    user = User.generate!(:language => 'en', :admin => true)
+    token = Token.create!(:user => user, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    project = Project.generate!(:enabled_module_names => %w[issue_tracking time_tracking], :tracker_ids => [1])
+    issue = Issue.generate!(:project => project, :tracker_id => 1)
+    field = TimeEntryCustomField.generate!(:field_format => 'attachment')
+    hook = Webhook.new(:user => user, :events => %w[time_entry.created time_entry.updated],
+                       :active => true, :url => 'https://receiver.example/entries')
+    hook.save!(:validate => false)
+    hook.projects << project
+    files = []
+    seed = %w[first.txt second.txt].map do |name|
+      data = SecureRandom.hex(16)
+      upload = mock_file_with_options(:original_filename => name, :content_type => 'text/plain',
+                                      :content => data, :size => data.bytesize)
+      files << Attachment.create!(:author => user, :file => upload)
+      [files.last.id, data]
+    end
+    created = []
+    check = lambda do |steps, pending|
+      clear_enqueued_jobs
+      assert_resource_writes(steps, headers, :time_entry, created, :seed => pending) do |url, result|
+        TIME_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
+          assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, "#{url} #{sql}"
+        end
+        digests = files.select {|file| File.exist?(file.diskfile)}.map {|file| Digest::SHA256.file(file.diskfile).hexdigest}
+        assert_equal digests.sort, result.fetch('disk_digests'), url
+        assert_equal enqueued_jobs.select {|job| job[:job] == WebhookJob}.pluck(:args), result.fetch('hooks'), url
+      end
+    end
+    with_settings(:webhooks_enabled => '1') do
+      attrs = {:hours => '25m', :activity_id => 9, :custom_fields => [{:id => field.id, :value => {:token => files.first.token}}]}
+      check.call([[:post, "/issues/#{issue.id}/time_entries.json", attrs, 201]], seed)
+      entry = TimeEntry.find(created.first)
+      assert_equal files.first.id.to_s, entry.custom_field_value(field)
+      assert_equal entry, files.first.reload.container.customized
+      path = "/time_entries/#{entry.id}"
+      edits = [
+        [:patch, "#{path}.xml", {:custom_field_values => {field.id => {:id => files.first.id}}}, 204],
+        [:put, "#{path}.json", {:custom_field_values => {field.id => {:token => files.second.token}}}, 204],
+        [:patch, "#{path}.json", {:custom_field_values => {field.id => ''}}, 204]
+      ]
+      check.call(edits, seed)
+      assert_empty Attachment.where(:id => files.map(&:id))
+    end
+  ensure
+    https!(false)
+    hook&.destroy!
+    token&.destroy!
+    project&.reload&.destroy!
+    field&.destroy!
+    Attachment.where(:id => files.map(&:id)).destroy_all if files
+    user&.destroy!
+    clear_enqueued_jobs
   end
 
   test 'time entry webhooks follow the worker and destination and match Rails job arguments' do

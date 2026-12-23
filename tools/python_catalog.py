@@ -383,8 +383,9 @@ _PROJECT_ADD = _TREE | _ADD_GRANTS | {
     (sqlite3.SQLITE_INSERT, table, None) for table in (*_PROJECT_LINKS, "wikis", "custom_values")
 }
 _PROJECT_REMOVE = {(sqlite3.SQLITE_DELETE, table, None) for table in (*_PROJECT_LINKS, "custom_values")}
-_BIND_UPLOADS = {(sqlite3.SQLITE_UPDATE, "attachments", column) for column in
-                 ("container_type", "container_id", "filename", "content_type", "description")}
+_BIND_FIELD_FILES = {(sqlite3.SQLITE_UPDATE, "attachments", column) for column in ("container_type", "container_id")}
+_BIND_UPLOADS = _BIND_FIELD_FILES | {(sqlite3.SQLITE_UPDATE, "attachments", column) for column in
+                                    ("filename", "content_type", "description")}
 _WEBHOOK = {(sqlite3.SQLITE_INSERT, "python_webhook_deliveries", None)}
 _BOARD_COUNTERS = {(sqlite3.SQLITE_UPDATE, "boards", column)
                    for column in ("topics_count", "messages_count", "last_message_id")}
@@ -815,6 +816,8 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "custom_values", "value"),
         (sqlite3.SQLITE_DELETE, "custom_values", None),
     })
+    CREATE_TIME_ENTRY_WITH_FILES = CREATE_TIME_ENTRY | _BIND_FIELD_FILES
+    UPDATE_TIME_ENTRY_WITH_FILES = UPDATE_TIME_ENTRY | _BIND_FIELD_FILES | _REMOVE_FILES
     DELETE_TIME_ENTRY = frozenset(_REMOVE_FILES | _WEBHOOK | {
         (sqlite3.SQLITE_DELETE, "time_entries", None),
         (sqlite3.SQLITE_DELETE, "custom_values", None),

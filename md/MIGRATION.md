@@ -793,7 +793,13 @@ Check the active project's time tracking module, `log_time` and visibility of a 
 
 Compare stored hours separately from API values. Redmine keeps the raw float and rounds to the nearest minute before rendering decimal hours. Check calendar year, month and ISO week separately at year boundaries. Test simultaneous requests against the same daily limit. Python applies stricter checks on moves. It rechecks the daily limit when the date or worker changes even at unchanged hours, and verifies the worker and activity in the destination project.
 
-Keep production writes, plugins, attachment field edits, Ruby regular expressions and unsupported time zones on Rails.
+#### Time entry attachment fields
+
+Enable [attachment writes](#binary-uploads-and-attachment-writes) for the same credential as the time entry writer. Stage the file with `POST /uploads.json`. Pass the returned token in a visible attachment field, for example `{"time_entry":{"hours":"25m","custom_field_values":{"42":{"token":"<upload-token>"}}}}`. JSON, XML and indexed URL-encoded field values are supported. For edits, omit the field to keep it, provide a fresh token to replace it or send an empty string to clear an optional field. An existing file ID can only retain the current file.
+
+When logging time alongside an issue update, enable both write modes and use a separate upload for each issue attachment, issue field and time field. The server checks all files together. The time entry, file ownership, issue changes and webhook queue share a transaction. Downloads still require access to the entry and field.
+
+Keep production writes, plugins, HTML time entry file controls, Ruby regular expressions and unsupported time zones on Rails.
 
 #### Time entry webhooks
 

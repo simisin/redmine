@@ -7,7 +7,7 @@ import re
 from python_catalog import WriteOperation
 from python_core_auth import authenticated_snapshot
 from python_core_content_writes import _bind, _content_settings, _text_field, _uploads
-from python_core_issue_field_files import IssueFieldFiles
+from python_core_field_files import FieldFiles
 from python_core_issue_fields import check_custom, custom_controls
 from python_core_issue_form import can_edit, check_submission
 from python_core_issue_includes import _allowed_statuses, _rows, workflow_roles
@@ -154,10 +154,11 @@ def _removals(db, iid, requested):
 
 
 def _save(db, storage, project, access, issue, attrs, values, fields, tracker, status, uploads,
-          settings, tree, subtasks, closures, entry, field_files):
+          settings, tree, subtasks, closures, entry, field_files, time_files):
     iid = issue["id"]
     if entry:
         tid = insert_time_entry(db, *entry, tree.stamp)
+        time_files.bind(tid)
         if settings.get("webhooks_enabled") == "1":
             enqueue_time_entry(db, project, tid)
     notes = _text_field(attrs.get("notes", ""))
@@ -305,7 +306,7 @@ def apply_update(db, storage, caller, project, access, issue, attrs, language, f
     values.update(project_id=pid, tracker_id=tid, status_id=status["id"],
                   parent_id=tree.select(attrs, pid, tracker, status, rules, errors))
     tree.check_start(values["start_date"], errors)
-    field_files = IssueFieldFiles(db, storage, access.uid, settings)
+    field_files = FieldFiles(db, storage, access.uid, settings, "Issue")
     fields = prepare_fields(db, "Issue", pid, iid, attrs, access.roles[pid], caller.admin, today, errors,
                             tracker=tid, rules=rules, moved_from=original if original != (pid, tid) else None,
                             field_files=None if bulk else field_files)
@@ -314,9 +315,10 @@ def apply_update(db, storage, caller, project, access, issue, attrs, language, f
     lock = str(move_lock if original != (pid, tid) else attrs.get("lock_version", issue["lock_version"]))
     if not re.fullmatch(r"[0-9]{1,19}", lock):
         raise InvalidProjectQuery
-    entry = None
+    entry = time_files = None
     if time:
-        entry = prepare_issue_time(db, access, issue, values, status, time, now, errors)
+        time_files = FieldFiles(db, storage, access.uid, settings, "TimeEntry", uploads=field_files.uploads)
+        entry = prepare_issue_time(db, access, issue, values, status, time, now, errors, time_files)
     if int(lock) == issue["lock_version"]:
         field_files.verify(uploads, errors)
     if errors or int(lock) != issue["lock_version"]:
@@ -329,4 +331,4 @@ def apply_update(db, storage, caller, project, access, issue, attrs, language, f
     if errors:
         return validation_errors(db, access.uid, language, errors, fmt)
     return _save(db, storage, project, access, issue, attrs, values, fields, tracker, status, uploads,
-                 settings, tree, subtasks, closures, entry, field_files)
+                 settings, tree, subtasks, closures, entry, field_files, time_files)

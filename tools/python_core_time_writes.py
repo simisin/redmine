@@ -9,6 +9,8 @@ from pathlib import Path
 
 from python_catalog import WriteOperation, document
 from python_core_auth import authenticated_snapshot
+from python_core_content_writes import _content_settings
+from python_core_field_files import FieldFiles
 from python_core_issues import project_access
 from python_core_locale import language_settings
 from python_core_projects import InvalidProjectQuery, global_permission, permissions_for
@@ -131,7 +133,7 @@ def initial_time(db, route, access):
                 activity_id=default_activity(db, pid, access.uid), comments=None, hours=None)
 
 
-def time_attributes(db, access, initial, attrs, settings, now, errors, *, bound_issue=None):
+def time_attributes(db, access, initial, attrs, settings, now, errors, *, bound_issue=None, field_files=None):
     creating = "id" not in initial
     old = {} if creating else initial
     values = initial.copy()
@@ -160,7 +162,7 @@ def time_attributes(db, access, initial, attrs, settings, now, errors, *, bound_
     conversion = []
     today = local_day(db, access.uid, now)
     changes = prepare_fields(db, "TimeEntry", pid, old.get("id"), attrs, access.roles.get(pid, []),
-                             access.admin, today, errors)
+                             access.admin, today, errors, field_files=field_files)
     if "comments" in attrs:
         try:
             values["comments"] = _text(attrs["comments"])
@@ -203,7 +205,7 @@ def time_settings(db):
     """))
 
 
-def prepare_issue_time(db, access, issue, values, status, attrs, now, errors):
+def prepare_issue_time(db, access, issue, values, status, attrs, now, errors, field_files):
     """Validate the child against the pending issue, before either record is saved."""
     pid, iid = values["project_id"], issue["id"]
     if not _loggable(db, access, pid):
@@ -223,7 +225,8 @@ def prepare_issue_time(db, access, issue, values, status, attrs, now, errors):
     initial = dict(project_id=pid, issue_id=iid, user_id=access.uid, author_id=access.uid,
                    activity_id=default_activity(db, issue["project_id"], access.uid), comments=None, hours=None)
     child_errors = []
-    result = time_attributes(db, access, initial, attrs, time_settings(db), now, child_errors, bound_issue=pending)
+    result = time_attributes(db, access, initial, attrs, time_settings(db), now, child_errors,
+                             bound_issue=pending, field_files=field_files)
     if child_errors:
         # Issue#save exposes the association error, not the individual time entry errors.
         errors.insert(0, FieldError("time_entries", "invalid"))
@@ -250,7 +253,7 @@ def remove_time(db, initial, hooks, now, storage, *, limit=None):
         raise ValueError("Time entry deletion failed")
 
 
-def persist_time(db, initial, result, hooks, now, *, limit=None):
+def persist_time(db, initial, result, hooks, now, *, limit=None, field_files=None):
     tid = initial.get("id")
     values, changes = result
     stamp = now.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
@@ -263,6 +266,8 @@ def persist_time(db, initial, result, hooks, now, *, limit=None):
                 tyear=:tyear,tmonth=:tmonth,tweek=:tweek,updated_on=:stamp WHERE id=:id
         """, dict(values, stamp=stamp))
         save_fields(db, "TimeEntry", tid, changes)
+    if field_files is not None:
+        field_files.bind(tid)
     if hooks:
         event = "time_entry.created" if "id" not in initial else "time_entry.updated"
         enqueue_time_entry(db, {"id": values["project_id"]}, tid, event, limit=limit)
@@ -274,8 +279,12 @@ def change_time_entry(path: Path, route: re.Match, method: str, credential: tupl
     if query or method == "DELETE" and body:
         raise InvalidProjectQuery
     attrs = decode_record("time_entry", headers, body)
+    operation = OPERATIONS[method]
+    if files is not None and method != "DELETE":
+        operation = (WriteOperation.CREATE_TIME_ENTRY_WITH_FILES if method == "POST"
+                     else WriteOperation.UPDATE_TIME_ENTRY_WITH_FILES)
     with (FileChanges(path, files) as storage,
-          authenticated_snapshot(path, credential, operation=OPERATIONS[method]) as (db, caller)):
+          authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
         access = project_access(db, caller=caller)
         initial = initial_time(db, route, access)
         if isinstance(initial, WriteResponse):
@@ -287,12 +296,14 @@ def change_time_entry(path: Path, route: re.Match, method: str, credential: tupl
             remove_time(db, initial, hooks, now, storage)
             return WriteResponse(204)
         errors = []
-        result = time_attributes(db, access, initial, attrs, settings, now, errors)
-        if errors:
-            return validation_errors(db, access.uid, language, errors, route["format"])
+        field_files = FieldFiles(db, storage, access.uid, _content_settings(db), "TimeEntry")
+        result = time_attributes(db, access, initial, attrs, settings, now, errors, field_files=field_files)
         if isinstance(result, WriteResponse):
             return result
-        tid = persist_time(db, initial, result, hooks, now)
+        field_files.verify((), errors)
+        if errors:
+            return validation_errors(db, access.uid, language, errors, route["format"])
+        tid = persist_time(db, initial, result, hooks, now, field_files=field_files)
         if method != "POST":
             return WriteResponse(204)
         rows = db.execute(COLUMNS + BASE + " WHERE t.id=?", (tid,)).fetchall()
