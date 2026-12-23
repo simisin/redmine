@@ -559,6 +559,21 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_DELETE, table, None) for table in ("documents", "custom_values")
     }
     CREATE_PROJECT = frozenset(_PROJECT_ADD | {(sqlite3.SQLITE_INSERT, "projects", None)})
+    COPY_PROJECT = CREATE_PROJECT | _WEBHOOK | _CONTENT_NOTICE | {
+        (sqlite3.SQLITE_INSERT, table, None) for table in (
+            "wiki_pages", "wiki_contents", "wiki_content_versions", "versions", "issue_categories",
+            "issues", "issue_relations", "watchers", "queries", "queries_roles", "boards", "documents",
+            "attachments", "python_issue_notifications", "python_wiki_notifications")
+    } | {(sqlite3.SQLITE_UPDATE, "issues", column) for column in (
+        "root_id", "lft", "rgt", "priority_id", "start_date", "due_date", "done_ratio", "updated_on", "lock_version",
+    )} | {
+        (sqlite3.SQLITE_UPDATE, "members", "mail_notification"),
+        (sqlite3.SQLITE_UPDATE, "wiki_pages", "parent_id"),
+        (sqlite3.SQLITE_UPDATE, "wikis", "start_page"),
+        (sqlite3.SQLITE_UPDATE, "wikis", "status"),
+        (sqlite3.SQLITE_UPDATE, "boards", "parent_id"),
+        (sqlite3.SQLITE_UPDATE, "projects", "default_issue_query_id"),
+    }
     UPDATE_PROJECT = frozenset(_PROJECT_ADD | _PROJECT_REMOVE | _REMOVE_GRANTS | _ISSUE_UPDATES | _WEBHOOK | {
         (sqlite3.SQLITE_UPDATE, "projects", column) for column in
         ("name", "description", "homepage", "parent_id", "is_public", "inherit_members",

@@ -5703,6 +5703,142 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         return self._account_client(directory_mode="oauth+api-key", project_mode="oauth+api-key",
                                     overview_mode="oauth+api-key", project_write_mode=writes)
 
+    def _project_copy_credentials(self):
+        credentials = self._directory_credentials()
+        self.db.executescript("""
+            INSERT INTO projects_trackers VALUES(1,2);
+            INSERT INTO custom_fields_projects VALUES(51,1);
+            INSERT INTO custom_fields(id,type,name,visible,multiple,is_for_all,field_format,position)
+                VALUES(56,'IssueCustomField','Release',1,0,1,'version',4);
+            INSERT INTO custom_fields_trackers VALUES(56,1);
+            INSERT INTO custom_values VALUES(106,'Issue',1,56,'9');
+            UPDATE projects SET default_issue_query_id=1 WHERE id=1;
+            UPDATE versions SET status='locked' WHERE id=9;
+            UPDATE issues SET fixed_version_id=10 WHERE id=5;
+            UPDATE issues SET rgt=4 WHERE id=1;
+            UPDATE issues SET parent_id=1,root_id=1,lft=2,rgt=3 WHERE id=2;
+            DELETE FROM issue_relations WHERE id=1;
+            UPDATE members SET mail_notification=1 WHERE id=1;
+            INSERT INTO queries_roles VALUES(5,9);
+            ALTER TABLE boards ADD COLUMN name TEXT;
+            ALTER TABLE boards ADD COLUMN description TEXT;
+            ALTER TABLE boards ADD COLUMN position INTEGER;
+            INSERT INTO boards VALUES(1,1,NULL,'Root','Discussion',1),(2,1,1,'Child','Questions',2);
+            ALTER TABLE documents ADD COLUMN category_id INTEGER;
+            ALTER TABLE documents ADD COLUMN title TEXT;
+            ALTER TABLE documents ADD COLUMN description TEXT;
+            ALTER TABLE documents ADD COLUMN created_on TEXT;
+            INSERT INTO documents VALUES(1,1,9,'Guide','Details','2025-01-01');
+            ALTER TABLE attachments ADD COLUMN disk_filename TEXT DEFAULT 'stored.txt';
+            ALTER TABLE attachments ADD COLUMN disk_directory TEXT DEFAULT '2025/01';
+            ALTER TABLE attachments ADD COLUMN digest TEXT;
+            ALTER TABLE attachments ADD COLUMN downloads INTEGER DEFAULT 4;
+            INSERT INTO attachments(id,container_type,container_id,filename) VALUES
+                (25,'Project',1,'Project.txt'),(26,'Version',9,'Release.txt'),
+                (27,'WikiPage',1,'Page.txt'),(28,'Document',1,'Document.txt');
+            ALTER TABLE wikis ADD COLUMN status INTEGER DEFAULT 1;
+            ALTER TABLE wiki_pages ADD COLUMN protected INTEGER DEFAULT 1;
+            ALTER TABLE wiki_contents ADD COLUMN author_id INTEGER DEFAULT 21;
+            ALTER TABLE wiki_contents ADD COLUMN text TEXT DEFAULT 'Hello';
+            ALTER TABLE wiki_contents ADD COLUMN comments TEXT DEFAULT 'Initial';
+            DROP TABLE wiki_content_versions;
+            CREATE TABLE wiki_content_versions(wiki_content_id INTEGER,page_id INTEGER,author_id INTEGER,
+                data BLOB,compression TEXT,comments TEXT,updated_on TEXT,version INTEGER);
+        """)
+        return credentials
+
+    async def test_project_copy_ownership_hierarchy_attachments_and_selected_records(self):
+        _, key = self._project_copy_credentials()
+        actor = {**key, "Origin": "https://redmine.example"}
+        url = "/projects/cookbook/copy"
+
+        def rows(sql):
+            return self.db.execute(sql).fetchall()
+
+        async with self._management_client() as client:
+            menu = await client.get("/admin/projects", headers=key)
+            self.assertIn('href="/projects/cookbook/copy"', menu.text)
+            form = await client.get(url, headers=key)
+            self.assertEqual(200, form.status_code)
+            self.assertIn('value="For group only"', form.text)
+            self.assertIn('name="project[tracker_ids][]" value="2"', form.text)
+            self.assertEqual(9, form.text.count('name="only[]"'))
+            data = {"project[name]": "Clone", "project[identifier]": "clone",
+                    "revision": await self._group_revision(client, key, url)}
+            response = await client.post(url, headers=actor, data=data)
+            self.assertEqual(302, response.status_code)
+            self.assertEqual("/projects/clone/settings", response.headers["location"])
+            self.assertEqual([("For group only",)], rows(
+                "SELECT value FROM custom_values WHERE customized_type='Project' AND customized_id=7 AND custom_field_id=14"))
+            self.assertEqual([(1, 1)], rows("SELECT count(*),sum(mail_notification) FROM members WHERE project_id=7 AND user_id=21"))
+            self.assertEqual([(9,)], rows("""SELECT role_id FROM member_roles r JOIN members m ON m.id=r.member_id
+                WHERE m.project_id=7 AND m.user_id=21 AND r.inherited_from IS NULL"""))
+            self.assertEqual([("locked", "Next")], rows("SELECT status,name FROM versions WHERE project_id=7"))
+            self.assertEqual([(7, 7)], rows("""SELECT v.project_id,c.project_id FROM issues i
+                JOIN custom_values x ON x.customized_type='Issue' AND x.customized_id=i.id AND x.custom_field_id=56
+                JOIN versions v ON v.id=x.value JOIN issues child ON child.parent_id=i.id
+                JOIN issues other ON other.project_id=i.project_id AND other.fixed_version_id=10
+                JOIN issue_categories c ON c.id=other.category_id
+                WHERE i.project_id=7 AND i.fixed_version_id=v.id AND child.root_id=i.id AND i.rgt=4"""))
+            self.assertEqual([(7, 7, "precedes", 2)], rows("""SELECT a.project_id,b.project_id,r.relation_type,r.delay
+                FROM issue_relations r JOIN issues a ON a.id=r.issue_from_id JOIN issues b ON b.id=r.issue_to_id
+                WHERE a.project_id=7 OR b.project_id=7"""))
+            self.assertEqual([("Guide",)], rows("SELECT title FROM documents WHERE project_id=7"))
+            self.assertEqual([("Root",)], rows("""SELECT p.name FROM boards b JOIN boards p ON b.parent_id=p.id
+                WHERE p.project_id=7 AND b.project_id=7"""))
+            self.assertEqual([("Project & public",)], rows("""SELECT q.name FROM projects p JOIN queries q
+                ON q.id=p.default_issue_query_id WHERE p.id=7 AND q.project_id=7"""))
+            self.assertEqual([(9,)], rows("""SELECT r.role_id FROM queries_roles r JOIN queries q ON q.id=r.query_id
+                WHERE q.project_id=7"""))
+            self.assertEqual([("abc", 1, 1)], rows("""SELECT child.title,child.protected,v.version FROM wiki_pages child
+                JOIN wiki_pages parent ON parent.id=child.parent_id AND parent.wiki_id=child.wiki_id
+                JOIN wikis w ON w.id=parent.wiki_id JOIN wiki_content_versions v ON v.page_id=child.id
+                WHERE w.project_id=7"""))
+            self.assertEqual({"Project", "Issue", "Document", "Version", "WikiPage"}, {r[0] for r in rows(
+                "SELECT container_type FROM attachments WHERE id>28 AND disk_filename='stored.txt' AND downloads=0")})
+            data.update({"project[name]": "Empty", "project[identifier]": "empty", "only[]": "",
+                         "revision": await self._group_revision(client, key, url)})
+            self.assertEqual(302, (await client.post(url, headers=actor, data=data)).status_code)
+            for table in ("members", "versions", "issues", "queries", "documents", "boards", "issue_categories"):
+                self.assertEqual([], rows(f"SELECT id FROM {table} WHERE project_id=8"))
+            self.assertEqual([("Project.txt",)], rows(
+                "SELECT filename FROM attachments WHERE container_type='Project' AND container_id=8"))
+
+    async def test_project_copy_stale_inputs_permissions_and_rollback(self):
+        oauth, key = self._project_copy_credentials()
+        actor = {**key, "Origin": "https://redmine.example"}
+        url = "/projects/1/copy"
+        async with self._management_client("off") as client:
+            self.assertEqual(403, (await client.get(url, headers=key)).status_code)
+        async with self._management_client() as client:
+            self.assertEqual(401, (await client.get(url)).status_code)
+            self.assertEqual(403, (await client.get(url, headers=oauth)).status_code)
+            self.assertEqual(404, (await client.get("/projects/888/copy", headers=key)).status_code)
+            self.assertEqual(405, (await client.put(url, headers=key)).status_code)
+            data = {"project[name]": "Copy", "project[identifier]": "copy",
+                    "revision": await self._group_revision(client, key, url)}
+            self.assertEqual(403, (await client.post(url, headers=key, data=data)).status_code)
+            for field, value, status in (("only[]", "passwords", 400), ("project[tracker_ids][]", "2", 403),
+                                         ("project[custom_field_values]", "invalid", 400),
+                                         ("notifications", "yes", 400), ("project[identifier]", "cookbook", 422)):
+                result = await client.post(url, headers=actor, data={**data, field: value})
+                self.assertEqual(status, result.status_code, field)
+            self.db.executescript("UPDATE projects SET default_issue_query_id=NULL WHERE id=1;")
+            self.assertEqual(409, (await client.post(url, headers=actor, data=data)).status_code)
+            data["revision"] = await self._group_revision(client, key, url)
+            self.db.executescript("UPDATE attachments SET filename='Change.txt' WHERE id=27;")
+            self.assertEqual(409, (await client.post(url, headers=actor, data=data)).status_code)
+            self.db.executescript("UPDATE boards SET parent_id=99 WHERE id=2;")
+            data["revision"] = await self._group_revision(client, key, url)
+            self.assertEqual(403, (await client.post(url, headers=actor, data=data)).status_code)
+            self.assertEqual((6,), self.db.execute("SELECT count(*) FROM projects").fetchone())
+            self.assertEqual((28,), self.db.execute("SELECT max(id) FROM attachments").fetchone())
+            self.assertEqual((5,), self.db.execute("SELECT count(*) FROM issues").fetchone())
+            data["only[]"] = ["members", "versions", ""]
+            self.assertEqual(302, (await client.post(url, headers=actor, data=data)).status_code)
+            self.assertEqual((1,), self.db.execute("SELECT count(*) FROM versions WHERE project_id=7").fetchone())
+            self.assertEqual((0,), self.db.execute("SELECT count(*) FROM issues WHERE project_id=7").fetchone())
+
     async def test_management_autocomplete_scope_order_and_literal_terms(self):
         oauth, key = self._directory_credentials()
         self.db.executescript("""

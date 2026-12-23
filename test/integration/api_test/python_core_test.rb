@@ -1762,6 +1762,83 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native project copy matches Rails selections and stored associations' do
+    log_user('admin', 'admin')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    source = Project.find(1)
+    path = '/projects/ecookbook/copy'
+    fields = {'name' => 'Project clone', 'identifier' => 'project-clone', 'description' => source.description,
+              'homepage' => source.homepage, 'is_public' => '1', 'inherit_members' => '0',
+              'enabled_module_names' => source.enabled_module_names, 'tracker_ids' => source.tracker_ids.sort.map(&:to_s),
+              'issue_custom_field_ids' => source.issue_custom_field_ids.sort.map(&:to_s)}
+    values = fields.to_h {|k, v| ["project[#{k}]#{'[]' if v.is_a?(Array)}", v]}
+    fields['custom_field_values'] = {'3' => 'Stable'}
+    values['project[custom_field_values][3]'] = 'Stable'
+    groups = %w[members versions issue_categories issues queries documents boards wiki]
+    state = PROJECT_STATE + [
+      'SELECT project_id,name,description,status,sharing,wiki_page_title,effective_date FROM versions ORDER BY 1,2',
+      'SELECT project_id,name,assigned_to_id FROM issue_categories ORDER BY 1,2',
+      'SELECT project_id,name,description,topics_count,messages_count,last_message_id FROM boards ORDER BY 1,2',
+      'SELECT project_id,category_id,title,description FROM documents ORDER BY 1,3',
+      'SELECT project_id,name,type,user_id,visibility,group_by,description FROM queries ORDER BY 1,2',
+      'SELECT q.project_id,q.name,r.role_id FROM queries q JOIN queries_roles r ON r.query_id=q.id ORDER BY 1,2,3',
+      'SELECT w.project_id,p.title,parent.title,p.protected,c.text,c.comments,c.author_id,c.version ' \
+        'FROM wiki_pages p JOIN wikis w ON w.id=p.wiki_id JOIN wiki_contents c ON c.page_id=p.id ' \
+        'LEFT JOIN wiki_pages parent ON parent.id=p.parent_id ORDER BY 1,2',
+      'SELECT w.project_id,p.title,v.version,v.author_id,hex(v.data),v.compression FROM wiki_content_versions v ' \
+        'JOIN wiki_pages p ON p.id=v.page_id JOIN wikis w ON w.id=p.wiki_id ORDER BY 1,2,3',
+      'SELECT i.project_id,i.subject,i.tracker_id,i.author_id,i.status_id,i.assigned_to_id,i.is_private,' \
+        'i.start_date,i.due_date,i.priority_id,i.done_ratio,i.estimated_hours,p.subject,c.name,v.name,i.lft,i.rgt ' \
+        'FROM issues i LEFT JOIN issues p ON p.id=i.parent_id LEFT JOIN issue_categories c ON c.id=i.category_id ' \
+        'LEFT JOIN versions v ON v.id=i.fixed_version_id ORDER BY i.id',
+      "SELECT customized_id,custom_field_id,value FROM custom_values WHERE customized_type='Issue' ORDER BY 1,2,3",
+      'SELECT issue_from_id,issue_to_id,relation_type,delay FROM issue_relations ORDER BY 1,2,3',
+      'SELECT container_type,filename,disk_filename,disk_directory,digest,downloads,author_id FROM attachments ' \
+        'ORDER BY 1,2,3,4,5,6,7'
+    ]
+    [groups, %w[members versions issue_categories], ['']].each do |selection|
+      data = values.merge('only[]' => selection)
+      menu, result = native_responses([path, path], :auth_headers => {'X-Redmine-API-Key' => token.value},
+                                      :writes => [['GET', nil], ['POST', data]], :stored_state => state)
+      assert_equal 200, menu['status']
+      assert_equal 302, result['status'], selection.inspect
+      groups.each {|name| assert_includes menu.fetch('directory_body'), "name=\"only[]\" value=\"#{name}\" checked"}
+      Project.transaction do
+        post path, :params => {:project => fields, :only => selection}
+        assert_response :redirect
+        assert_equal URI(response.location).path, result['headers']['location']
+        state.zip(result.fetch('stored_state')).each do |sql, rows|
+          assert_equal Project.connection.select_rows(sql), rows, sql
+        end
+        raise ActiveRecord::Rollback
+      end
+    end
+  ensure
+    token&.destroy!
+    User.current = nil
+  end
+
+  test 'native project copy requires opt in before enqueuing issue wiki and document notifications' do
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    path = '/projects/ecookbook/copy'
+    counts = %w[issue wiki content].map {|kind| "SELECT count(*) FROM python_#{kind}_notifications"}
+    with_settings(:notified_events => %w[issue_added wiki_content_added document_added]) do
+      [false, true].each do |notify|
+        data = {'project[name]' => 'Clone', 'project[identifier]' => 'clone'}
+        data['notifications'] = '1' if notify
+        results = native_responses([path, path], :auth_headers => {'X-Redmine-API-Key' => token.value},
+                                   :writes => [['GET', nil], ['POST', data]], :stored_state => counts)
+        assert_equal [200, 302], results.pluck('status')
+        counts.zip(results.last.fetch('stored_state')).each do |sql, rows|
+          assert_equal notify, rows.first.first.positive?, sql
+        end
+      end
+    end
+  ensure
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native management lists and jump results match Rails projects' do
     log_user('admin', 'admin')
     token = Token.create!(:user => User.find(1), :action => 'api')
@@ -7971,6 +8048,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               for (method, _), path in zip(writes, sys.argv[7:])
           )
           wiki = writes and any("/wiki/" in path for path in sys.argv[7:])
+          if writes and "/projects/ecookbook/copy" in sys.argv[7:]:
+              python_core_issue_mail.initialize(database)
+              python_core_wiki_mail.initialize(database)
+              python_core_content_mail.initialize(database)
           if wiki:
               python_core_wiki_mail.initialize(database)
           if creation or updating or writes and '/imports' in sys.argv[7:]:
@@ -8061,7 +8142,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           body = urlencode(dict(params, revision=revision)).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
-                      elif path == "/projects":
+                      elif path in ("/projects", "/projects/ecookbook/copy"):
                           body = urlencode(dict(params, revision=output[-1]["directory_revision"]), doseq=True).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
@@ -8120,7 +8201,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   result["content_html"] = response.decode()
                   if 'name="revision" value="' in result["content_html"]:
                       result["content_revision"] = result["content_html"].split('name="revision" value="')[1].split('"')[0]
-              if path == "/projects/new" and b'name="revision" value="' in response:
+              if path in ("/projects/new", "/projects/ecookbook/copy") and b'name="revision" value="' in response:
                   result["directory_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
               if (path == "/projects/1" or path.endswith("/activity")) and b'name="revision" value="' in response:
                   result["dashboard_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
@@ -8261,7 +8342,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           ).fetchall()
               if credentials:
                   result["digest"] = hashlib.sha256(response).hexdigest()
-                  if path in ("/projects", "/projects.csv", "/projects.atom", "/projects/new", "/admin/projects", "/projects/autocomplete.js"):
+                  if path in ("/projects", "/projects.csv", "/projects.atom", "/projects/new", "/admin/projects", "/projects/autocomplete.js", "/projects/ecookbook/copy"):
                       result["directory_body"] = response.decode()
                   if path == "/projects/ecookbook" or path.endswith(("/activity", "/activity.atom")):
                       result["dashboard_html"] = response.decode()

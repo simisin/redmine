@@ -11,6 +11,7 @@ from python_core_activity import base
 from python_core_auth import authenticated_snapshot
 from python_core_field_forms import related, revision
 from python_core_issue_bulk_form import page
+from python_core_project_copy import copy_project
 from python_core_project_directory import CSS, _filters, _list, _navigation, _table
 from python_core_project_query import directory, parameters
 from python_core_project_tree import ProjectTree
@@ -22,10 +23,10 @@ from python_core_workflow_forms import form
 from python_core_writes import WriteResponse, check_form_request, decode_body, unique_fields
 
 INDEX = "/admin/projects"
-MANAGEMENT = re.compile(rf"{INDEX}|/projects/(?P<key>{PROJECT_KEY})/(?P<action>archive|unarchive|close|reopen)")
+MANAGEMENT = re.compile(rf"{INDEX}|/projects/(?P<key>{PROJECT_KEY})/(?P<action>copy|archive|unarchive|close|reopen)")
 ACTIONS = {1: ("close", "archive"), 5: ("reopen", "archive"), 9: ("unarchive",), 10: ()}
 STYLE = CSS + """
-.directory form{margin:.6rem 0}.directory details{min-width:10rem}
+.directory td>a+a{margin-inline-start:.8rem}.directory form{margin:.6rem 0}.directory details{min-width:10rem}
 .directory summary{cursor:pointer}.directory button{margin-top:.4rem}
 """
 
@@ -38,7 +39,8 @@ def _actions(row, caller, snapshot, enabled):
     parts = []
     if row["status"] in (1, 5) and "settings" in enabled:
         parts.append(f'<a href="{base(row)}/settings">Settings</a>')
-    if snapshot:
+    if snapshot and row["status"] != 10:
+        parts.append(f'<a href="{base(row)}/copy">Copy</a>')
         for action in ACTIONS[row["status"]]:
             token = _token(caller, row["id"], action, snapshot)
             label = action.capitalize()
@@ -91,6 +93,8 @@ def _error(status, messages):
 
 def project_management(path, credential, route, method, query, language, headers, host, body, enabled):
     action = route["action"]
+    if action == "copy":
+        return copy_project(path, credential, route["key"], method, query, language, headers, host, body, enabled)
     if action:
         if "creation" not in enabled:
             raise ProjectUnavailable
