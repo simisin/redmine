@@ -414,6 +414,15 @@ _LOCK_USER = {
 }
 
 
+_FIELD_LINKS = ("custom_fields_roles", "custom_fields_trackers", "custom_fields_projects")
+_FIELD_ORDER = {(sqlite3.SQLITE_UPDATE, "custom_fields", "position")}
+_ENUM_ORDER = {(sqlite3.SQLITE_UPDATE, "enumerations", column) for column in ("position", "position_name", "is_default")}
+_ENUM_VALUES = {
+    (sqlite3.SQLITE_INSERT, "custom_values", None), (sqlite3.SQLITE_DELETE, "custom_values", None),
+    (sqlite3.SQLITE_UPDATE, "custom_values", "value"),
+}
+
+
 class WriteOperation(Enum):
     """Each authenticated mutation grants only its direct SQLite operations."""
 
@@ -554,6 +563,49 @@ class WriteOperation(Enum):
     DELIVER_PROJECT = frozenset({
         (sqlite3.SQLITE_UPDATE, "python_project_notifications", "state"),
         (sqlite3.SQLITE_UPDATE, "python_project_notifications", "sent_on"),
+    })
+    CREATE_FIELD = frozenset(_FIELD_ORDER | {
+        (sqlite3.SQLITE_INSERT, table, None) for table in (*_FIELD_LINKS, "custom_fields", "custom_field_enumerations")
+    })
+    UPDATE_FIELD = frozenset(_FIELD_ORDER | {
+        (sqlite3.SQLITE_UPDATE, "custom_fields", name) for name in (
+            "name", "description", "possible_values", "min_length", "max_length", "is_required", "is_filter",
+            "is_for_all", "searchable", "default_value", "editable", "visible", "multiple", "format_store")
+    } | {
+        (action, table, None) for table in _FIELD_LINKS for action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_DELETE)
+    } | {(sqlite3.SQLITE_DELETE, "custom_values", None)})
+    DELETE_FIELD = frozenset(_FIELD_ORDER | {
+        (sqlite3.SQLITE_DELETE, table, None) for table in (
+            *_FIELD_LINKS, "custom_fields", "custom_field_enumerations", "custom_values", "workflows")
+    })
+    CREATE_FIELD_CHOICE = frozenset({(sqlite3.SQLITE_INSERT, "custom_field_enumerations", None)})
+    UPDATE_FIELD_CHOICES = frozenset({
+        (sqlite3.SQLITE_UPDATE, "custom_field_enumerations", column) for column in ("name", "position", "active")
+    })
+    DELETE_FIELD_CHOICE = frozenset({
+        (sqlite3.SQLITE_DELETE, "custom_field_enumerations", None),
+        (sqlite3.SQLITE_UPDATE, "custom_values", "value"),
+        (sqlite3.SQLITE_UPDATE, "custom_fields", "default_value"),
+    })
+    CREATE_ENUMERATION = frozenset(_ENUM_ORDER | {
+        (sqlite3.SQLITE_INSERT, "enumerations", None), (sqlite3.SQLITE_INSERT, "custom_values", None),
+    })
+    UPDATE_ENUMERATION = frozenset(_ENUM_ORDER | _ENUM_VALUES | {
+        (sqlite3.SQLITE_UPDATE, "enumerations", column) for column in ("name", "active")
+    })
+    DELETE_ENUMERATION = frozenset(_ENUM_ORDER | {
+        (sqlite3.SQLITE_DELETE, "enumerations", None), (sqlite3.SQLITE_DELETE, "custom_values", None),
+        (sqlite3.SQLITE_UPDATE, "issues", "priority_id"), (sqlite3.SQLITE_UPDATE, "issues", "lock_version"),
+        (sqlite3.SQLITE_UPDATE, "documents", "category_id"), (sqlite3.SQLITE_UPDATE, "time_entries", "activity_id"),
+        (sqlite3.SQLITE_UPDATE, "roles", "default_time_entry_activity_id"),
+    })
+    UPDATE_ACTIVITIES = frozenset(_ENUM_VALUES | {
+        (sqlite3.SQLITE_INSERT, "enumerations", None), (sqlite3.SQLITE_UPDATE, "enumerations", "active"),
+        (sqlite3.SQLITE_UPDATE, "time_entries", "activity_id"),
+    })
+    RESET_ACTIVITIES = frozenset({
+        (sqlite3.SQLITE_DELETE, "enumerations", None), (sqlite3.SQLITE_DELETE, "custom_values", None),
+        (sqlite3.SQLITE_UPDATE, "time_entries", "activity_id"),
     })
     EDIT_WORKFLOWS = frozenset({
         (sqlite3.SQLITE_INSERT, "workflows", None), (sqlite3.SQLITE_DELETE, "workflows", None),

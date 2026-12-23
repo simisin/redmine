@@ -1762,6 +1762,76 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native field admin matches Rails field copies choices priorities and project activities' do
+    log_user('admin', 'admin')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    field = GroupCustomField.create!(:name => 'Survey', :field_format => 'enumeration')
+    first = field.enumerations.create!(:name => 'East')
+    second = field.enumerations.create!(:name => 'West')
+    url = "/custom_fields/#{field.id}"
+    choices = "#{url}/enumerations"
+    project = '/projects/1'
+    sql = [
+      "SELECT id,name,type,field_format,position,is_required,visible,multiple FROM custom_fields ORDER BY id",
+      "SELECT custom_field_id,name,position,active FROM custom_field_enumerations ORDER BY 1,3,2",
+      "SELECT custom_field_id,tracker_id FROM custom_fields_trackers ORDER BY 1,2",
+      "SELECT custom_field_id,project_id FROM custom_fields_projects ORDER BY 1,2",
+      "SELECT custom_field_id,role_id FROM custom_fields_roles ORDER BY 1,2",
+      "SELECT id,type,name,active,is_default,position,position_name,parent_id,project_id FROM enumerations ORDER BY id",
+      "SELECT customized_id,custom_field_id,value FROM custom_values WHERE customized_type='Enumeration' ORDER BY 1,2,3",
+      "SELECT id,activity_id FROM time_entries ORDER BY id",
+      "SELECT id,priority_id,lock_version FROM issues ORDER BY id",
+      "SELECT possible_values FROM custom_fields WHERE name='Region'"
+    ]
+    steps = [
+      ['/custom_fields/new?type=IssueCustomField', 'POST', '/custom_fields',
+       {'type' => 'IssueCustomField', 'custom_field[name]' => 'Region', 'custom_field[field_format]' => 'list',
+        'custom_field[possible_values]' => "West\n01\n日本語", 'custom_field[tracker_ids][]' => %w[1 2],
+        'custom_field[project_ids][]' => ['1'], 'custom_field[visible]' => '0', 'custom_field[role_ids][]' => ['2']}],
+      ["#{url}/edit", 'PATCH', url, {'custom_field[name]' => 'District', 'custom_field[is_required]' => '1'}],
+      [choices, 'POST', choices, {'custom_field_enumeration[name]' => 'Central'}],
+      [choices, 'PUT', choices, {"custom_field_enumerations[#{first.id}][name]" => 'North',
+                                 "custom_field_enumerations[#{first.id}][active]" => '0'}],
+      [choices, 'DELETE', "#{choices}/#{second.id}", {'confirm' => '1'}],
+      ["/custom_fields/new?type=GroupCustomField&copy=#{field.id}", 'POST', '/custom_fields',
+       {'type' => 'GroupCustomField', 'copy' => field.id.to_s, 'custom_field[name]' => 'District copy'}],
+      ['/enumerations/new?type=IssuePriority', 'POST', '/enumerations',
+       {'enumeration[type]' => 'IssuePriority', 'enumeration[name]' => 'Hotfix', 'enumeration[is_default]' => '1'}],
+      ['/enumerations/9/edit', 'PATCH', '/enumerations/9',
+       {'enumeration[name]' => 'Design work', 'enumeration[custom_field_values][7]' => '1'}],
+      ["#{project}/settings/activities", 'PUT', "#{project}/enumerations",
+       {'enumerations[9][parent_id]' => '9', 'enumerations[9][active]' => '0', 'enumerations[9][custom_field_values][7]' => '1'}],
+      ["#{project}/settings/activities", 'DELETE', "#{project}/enumerations", {'confirm' => '1'}],
+      ['/enumerations/5/edit', 'DELETE', '/enumerations/5', {'confirm' => '1', 'reassign_to_id' => '6'}],
+      ["#{url}/edit", 'DELETE', url, {'confirm' => '1'}]
+    ]
+    paths = steps.flat_map {|get, _, write, _| [get, write]}
+    writes = steps.flat_map {|_, method, _, params| [['GET', nil], [method, params]]}
+    results = native_responses(paths, :auth_headers => {'X-Redmine-API-Key' => token.value}, :writes => writes, :stored_state => sql)
+    assert_equal [200, 302] * steps.size, results.pluck('status')
+    CustomField.transaction do
+      paths.zip(writes, results).each do |path, (method, params), result|
+        process method.downcase.to_sym, path, :params => params && Rack::Utils.parse_nested_query(URI.encode_www_form(params))
+        assert_equal response.status, result['status'], path
+        next unless params
+
+        sql.zip(result['stored_state']).each do |statement, actual|
+          expected = CustomField.connection.select_rows(statement)
+          if statement.include?('possible_values')
+            assert_equal YAML.safe_load(expected.dig(0, 0)), YAML.safe_load(actual.dig(0, 0))
+          else
+            assert_equal expected, actual, "#{path} #{statement}"
+          end
+        end
+      end
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    field&.reload&.destroy!
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native workflow admin matches Rails transitions permissions copy and catalogs' do
     log_user('admin', 'admin')
     token = Token.create!(:user => User.find(1), :action => 'api')
@@ -7516,6 +7586,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            time_entry_mode=mode, time_entry_write_mode=mode, query_mode=mode, query_write_mode=mode,
                            membership_mode=mode,
                            membership_write_mode=mode, role_mode=mode, role_write_mode=mode,
+                           field_admin_mode=mode, field_admin_write_mode=mode,
                            workflow_mode=mode, workflow_write_mode=mode, group_mode=mode, group_write_mode=mode,
                            user_write_mode=mode, user_delete_mode=mode, user_bulk_mode=mode,
                            relation_mode=mode, relation_write_mode=mode, category_mode=mode, category_write_mode=mode,
@@ -7559,7 +7630,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           body = urlencode(dict(params, revision=revision, next="1")).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
-                      elif (path.startswith(("/roles", "/workflows", "/trackers", "/issue_statuses")) or path.startswith("/projects/") and path.count("/") == 2) and not path.endswith((".json", ".xml")):
+                      elif (path.startswith(("/roles", "/workflows", "/trackers", "/issue_statuses", "/custom_fields", "/enumerations")) or path.startswith("/projects/") and (path.count("/") == 2 or path.endswith("/enumerations"))) and not path.endswith((".json", ".xml")):
                           body = urlencode(dict(params, revision=output[-1]["settings_revision"]), doseq=True).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
@@ -7604,7 +7675,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
               if path == "/roles/permissions.csv":
                   result["role_csv"] = base64.b64encode(response).decode()
-              elif (path.startswith(("/roles", "/workflows", "/trackers", "/issue_statuses")) or path.startswith("/projects/") and "/settings/" in path) and b'name="revision" value="' in response:
+              elif (path.startswith(("/roles", "/workflows", "/trackers", "/issue_statuses", "/custom_fields", "/enumerations")) or path.startswith("/projects/") and "/settings/" in path) and b'name="revision" value="' in response:
                   result["settings_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
               if path.startswith("/groups") and not path.endswith((".json", ".xml")) and result["status"] == 200:
                   result["group_html"] = response.decode()

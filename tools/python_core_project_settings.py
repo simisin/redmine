@@ -151,7 +151,7 @@ def _render(project, tab, revision, options, lists, controls, selected, tabs, wr
     return page(parts, status)
 
 
-def project_settings(path, route, method, credential, query, headers, body, *, host, language, writable, members):
+def project_settings(path, route, method, credential, query, headers, body, *, host, language, writable, members, activities=False):
     writing = method not in READ
     if writing:
         if not writable:
@@ -183,6 +183,8 @@ def project_settings(path, route, method, credential, query, headers, body, *, h
         if members and permitted(db, caller, pid, "manage_members"):
             tabs["members"] = "Members"
         modules = _current(db, pid, "enabled_module_names")
+        if activities and "time_tracking" in modules and permitted(db, caller, pid, "manage_project_activities"):
+            tabs["activities"] = "Activities"
         if "issue_tracking" in modules:
             tabs["issues"] = "Issue tracking"
         if tab not in tabs:
