@@ -65,6 +65,7 @@ from python_core_search import SEARCH_PATH, read_search
 from python_core_time_entries import TIME_PATH, read_time_entries
 from python_core_imports import IMPORT_PATH, import_methods, import_page
 from python_core_time_menu import TIME_FORM, time_form, time_methods
+from python_core_time_uploads import multipart as time_multipart, submit_files as submit_time_files
 from python_core_time_writes import TIME_ISSUE_PATH, change_time_entry
 from python_core_user_admin import USER_ADMIN, admin_methods, user_admin
 from python_core_user_deletion import delete_user
@@ -339,6 +340,8 @@ class PythonCore:
         imports = (self.issue_mode, self.time_entry_mode, self.user_import_mode)
         wizard = IMPORT_PATH.fullmatch(path) if any(mode != "off" for mode in imports) else None
         time_page = TIME_FORM.fullmatch(path) if self.time_entry_mode != "off" else None
+        time_upload = time_multipart(time_page, method, headers)
+        streaming = streaming or time_upload
         time_entry = TIME_PATH.fullmatch(path)
         time_issue = TIME_ISSUE_PATH.fullmatch(path) if self.time_entry_write_mode != "off" else None
         document_upload = DOCUMENT_ATTACHMENT_PATH.fullmatch(path) if self.document_attachment_mode != "off" else None
@@ -862,9 +865,17 @@ class PythonCore:
                             handler = partial(query_editor, self.database, query_form,
                                               issues=_accepts(self.issue_mode, header),
                                               times=_accepts(self.time_entry_mode, header))
-                        result = await asyncio.to_thread(
-                            handler, method, credential, raw_query, headers, bytes(payload), host=self.host,
-                        )
+                        if time_upload:
+                            result = await submit_time_files(
+                                handler, self.database, time_page, credential, raw_query, headers, self.host, storage,
+                                _accepts(self.time_entry_write_mode, header), receive, length, self.uploads,
+                            )
+                            if result is None:
+                                return
+                        else:
+                            result = await asyncio.to_thread(
+                                handler, method, credential, raw_query, headers, bytes(payload), host=self.host,
+                            )
                         if isinstance(result, WikiDocument):
                             return await respond(result.status, result.content, result.headers())
                         return await respond(result.status, result.body, result.response_headers("html"))

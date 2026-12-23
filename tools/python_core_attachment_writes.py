@@ -68,8 +68,12 @@ def _validate(values, settings, errors, *, changed):
                                  substitutions=(("extension", Path(filename).suffix),)))
 
 
+def can_upload(db, caller):
+    return any(global_permission(db, caller, permission) for permission in UPLOAD_GRANTS)
+
+
 def _check_upload(db, caller, length, filename, media, fmt, language):
-    if not any(global_permission(db, caller, permission) for permission in UPLOAD_GRANTS):
+    if not can_upload(db, caller):
         raise ProjectUnavailable
     settings = _settings(db)
     errors = []

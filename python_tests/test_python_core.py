@@ -14136,6 +14136,164 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(302, (await client.post(member, headers=key, data=data)).status_code)
             self.assertIn("issue.status_id", self.db.execute("SELECT filters FROM queries WHERE id=6").fetchone()[0])
 
+    async def test_time_forms_file_creation_edit_clear_and_stale_revision(self):
+        oauth, key, root = self._time_file_credentials()
+        actor = {**oauth, "Origin": "https://redmine.example"}
+        field = "time_entry[custom_field_values][180]"
+        create = "/issues/1/time_entries"
+        edit = "/time_entries/7/edit"
+        update = "/time_entries/bulk_update"
+        async with self._time_menu_client(files=root, attachment_write_mode="oauth", download_mode="oauth") as client:
+            page = await client.get(create + "/new", headers=oauth)
+            self.assertIn('enctype="multipart/form-data"', page.text)
+            self.assertIn(f'name="{field}"', page.text)
+            self.assertNotIn("Restricted", page.text)
+            self.assertNotIn('type="file"', (await client.get(create + "/new", headers=key)).text)
+            data = {"time_entry[hours]": "10m", "continue": "1", "time_entry[custom_field_values][30]": "Work"}
+            response = await client.post(create, headers=actor, data=data, files={field: ("a&b.txt", b"original")})
+            self.assertEqual(302, response.status_code)
+            location = response.headers["location"]
+            self.assertTrue(location.startswith(create + "/new?"))
+            self.assertNotIn("custom_field", location)
+            self.assertNotIn("a&amp;b.txt", (await client.get(location, headers=oauth)).text)
+            page = await client.get(edit, headers=oauth)
+            self.assertIn("Replace a&amp;b.txt", page.text)
+            self.assertIn("Remove a&amp;b.txt", page.text)
+            link = """SELECT a.id FROM attachments a JOIN custom_values v ON v.id=a.container_id
+                      WHERE a.container_type='CustomValue' AND v.customized_type='TimeEntry'
+                      AND v.customized_id=7 AND v.custom_field_id=180 AND a.id=v.value"""
+            first = self.db.execute(link).fetchone()[0]
+            original = self._disk_file(root, first)
+            self.assertEqual(b"original", original.read_bytes())
+            data = {"ids[]": "7", "revision": self._time_revision(page), "time_entry[comments]": "Updated"}
+            self.assertEqual(302, (await client.post(update, headers=actor, data=data)).status_code)
+            self.assertEqual(first, self.db.execute(link).fetchone()[0])
+            replace = {field: ("second.txt", b"x" * 150000)}
+            self.assertEqual(409, (await client.post(update, headers=actor, data=data, files=replace)).status_code)
+            self.assertTrue(original.exists())
+            data["revision"] = self._time_revision(await client.get(edit, headers=oauth))
+            self.assertEqual(302, (await client.post(update, headers=actor, data=data, files=replace)).status_code)
+            self.assertFalse(original.exists())
+            second = self.db.execute(link).fetchone()[0]
+            path = self._disk_file(root, second)
+            response = await client.get(f"/attachments/download/{second}/second.txt", headers=oauth)
+            self.assertEqual(b"x" * 150000, response.content)
+            data = {"ids[]": "7", "revision": self._time_revision(await client.get(edit, headers=oauth))}
+            clear = [("clear_file_180", (None, "on"))]
+            conflict = clear + list(replace.items())
+            self.assertEqual(400, (await client.post(update, headers=actor, data=data, files=conflict)).status_code)
+            self.assertEqual(302, (await client.post(update, headers=actor, data=data, files=clear)).status_code)
+            self.assertIsNone(self.db.execute(link).fetchone())
+            self.assertFalse(path.exists())
+
+    async def test_time_forms_file_rollback_and_required_fields(self):
+        oauth, _, root = self._time_file_credentials()
+        self.db.executescript("UPDATE custom_fields SET is_required=1 WHERE id=180")
+        actor = {**oauth, "Origin": "https://redmine.example"}
+        path = "/projects/1/time_entries"
+        receipt = "time_entry[custom_field_values][180]"
+        report = "time_entry[custom_field_values][181]"
+        data = {"time_entry[hours]": "15m", "time_entry[comments]": "<Review>"}
+        good = [(report, ("first.txt", b"part")), (receipt, ("second.txt", b"other"))]
+        async with self._time_menu_client(files=root, attachment_write_mode="oauth") as client:
+            page = await client.get(path + "/new", headers=oauth)
+            self.assertIn(f'name="{receipt}" type="file" required', page.text)
+            disk = {p for p in root.rglob("*") if p.is_file()}
+            before = list(self.db.iterdump())
+            for files, hours, status in (
+                (good[:1], "15m", 422), (good, "-1", 422),
+                (good[:1] + [(receipt, ("bad.png", b"image"))], "15m", 422),
+                (good + good[:1], "15m", 400),
+                ([("time_entry[custom_field_values][182]", ("hidden.txt", b"hidden"))], "15m", 403),
+                ([("time_entry[custom_field_values][30]", ("text.txt", b"wrong"))], "15m", 403),
+            ):
+                result = await client.post(path, headers=actor, data={**data, "time_entry[hours]": hours}, files=files)
+                self.assertEqual(status, result.status_code)
+                if status == 422:
+                    self.assertIn("Select your files again", result.text)
+                    self.assertIn("&lt;Review&gt;", result.text)
+                    self.assertNotIn(hashlib.sha256(b"part").hexdigest(), result.text)
+                self.assertEqual(before, list(self.db.iterdump()))
+                self.assertEqual(disk, {p for p in root.rglob("*") if p.is_file()})
+            self.db.executescript("DROP TABLE python_webhook_deliveries")
+            before = list(self.db.iterdump())
+            result = await client.post(path, headers=actor, data=data, files=good)
+            self.assertEqual(503, result.status_code)
+            self.assertEqual(before, list(self.db.iterdump()))
+            self.assertEqual(disk, {p for p in root.rglob("*") if p.is_file()})
+
+    async def test_time_forms_file_move_respects_both_projects(self):
+        oauth, _, root = self._time_file_credentials()
+        self.db.executescript("""
+            UPDATE member_roles SET role_id=9 WHERE member_id=5;
+            UPDATE custom_fields SET visible=0 WHERE id=180;
+            INSERT INTO custom_fields_roles VALUES(180,8);
+        """)
+        actor = {**oauth, "Origin": "https://redmine.example"}
+        receipt = {"time_entry[custom_field_values][180]": ("receipt.txt", b"private")}
+        report = {"time_entry[custom_field_values][181]": ("report.txt", b"shared")}
+        async with self._time_menu_client(files=root, attachment_write_mode="oauth", download_mode="oauth") as client:
+            data = {"time_entry[hours]": "20m"}
+            created = await client.post("/projects/1/time_entries", headers=actor, data=data, files=receipt)
+            self.assertEqual(302, created.status_code)
+            page = await client.get("/time_entries/7/edit", headers=actor)
+            self.assertIn("Replace receipt.txt", page.text)
+            aid = self.db.execute("SELECT id FROM attachments WHERE filename='receipt.txt'").fetchone()[0]
+            url = f"/attachments/download/{aid}/receipt.txt"
+            self.assertEqual(b"private", (await client.get(url, headers=oauth)).content)
+            data = {"ids[]": "7", "revision": self._time_revision(page), "time_entry[project_id]": "2"}
+            review = await client.post("/time_entries/bulk_edit", headers=actor, data=data)
+            self.assertEqual(200, review.status_code)
+            self.assertNotIn("receipt.txt", review.text)
+            self.assertIn('id="time_entry_custom_field_values_181"', review.text)
+            data["time_entry[activity_id]"] = "1"
+            save = "/time_entries/bulk_update"
+            before = list(self.db.iterdump())
+            disk = {p for p in root.rglob("*") if p.is_file()}
+            self.assertEqual(403, (await client.post(save, headers=actor, data=data, files=receipt)).status_code)
+            bad = {**data, "time_entry[hours]": "-1"}
+            self.assertEqual(422, (await client.post(save, headers=actor, data=bad, files=report)).status_code)
+            self.assertEqual(before, list(self.db.iterdump()))
+            self.assertEqual(disk, {p for p in root.rglob("*") if p.is_file()})
+            self.assertEqual(302, (await client.post(save, headers=actor, data=data, files=report)).status_code)
+            self.assertEqual((2,), self.db.execute("SELECT project_id FROM time_entries WHERE id=7").fetchone())
+            self.assertEqual(b"private", self._disk_file(root, aid).read_bytes())
+            self.assertEqual(403, (await client.get(url, headers=oauth)).status_code)
+            page = await client.get("/time_entries/7/edit", headers=actor)
+            self.assertIn("Replace report.txt", page.text)
+            self.assertNotIn("receipt.txt", page.text)
+
+    async def test_time_forms_file_grants_and_bulk_exclusion(self):
+        oauth, key, root = self._time_file_credentials()
+        actor = {**oauth, "Origin": "https://redmine.example"}
+        path = "/time_entries"
+        field = "time_entry[custom_field_values][180]"
+        files = {field: ("work.txt", b"work")}
+        attrs = {"time_entry[hours]": "10m", "time_entry[project_id]": "1"}
+        async with self._time_menu_client(files=root, attachment_write_mode="oauth") as client:
+            for headers in (oauth, {**key, "Origin": actor["Origin"]}, {**actor, "Origin": "https://other.example"}):
+                self.assertEqual(403, (await client.post(path, headers=headers, data=attrs, files=files)).status_code)
+            large = {"time_entry[hours]": "1" * 70000, "time_entry[comments]": "a" * 70000}
+            self.assertEqual(400, (await client.post(path, headers=actor, data=large, files=files)).status_code)
+            self.assertEqual(400, (await client.post(path, headers=actor, data={**attrs, field: "3"})).status_code)
+            self.assertEqual(302, (await client.post(path, headers=actor, data=attrs, files=files)).status_code)
+            page = await client.get(path + "/bulk_edit?ids[]=1&ids[]=7", headers=actor)
+            self.assertEqual(200, page.status_code)
+            self.assertNotIn('type="file"', page.text)
+            data = {"ids[]": ["1", "7"], "revision": self._time_revision(page)}
+            response = await client.post(path + "/bulk_update", data=data, headers=actor, files=files)
+            self.assertEqual(400, response.status_code)
+            page = await client.get(path + "/7/edit", headers=actor)
+            data = {"ids[]": "7", "revision": self._time_revision(page)}
+            self.db.executescript("UPDATE custom_fields SET visible=0 WHERE id=180")
+            response = await client.post(path + "/bulk_update", data=data, headers=actor, files=files)
+            self.assertEqual(403, response.status_code)
+            self.assertNotIn("work.txt", (await client.get(path + "/7/edit", headers=actor)).text)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_time_entries log_time edit_own_time_entries'")
+            page = await client.get(path + "/new?time_entry[project_id]=1", headers=actor)
+            self.assertNotIn('type="file"', page.text)
+            self.assertEqual(403, (await client.post(path, headers=actor, data=attrs, files=files)).status_code)
+
     async def test_time_creation_permissions_defaults_and_continue(self):
         oauth, key = self._time_write_credentials()
         actor = {**oauth, "Origin": "https://redmine.example"}

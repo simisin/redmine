@@ -10,6 +10,8 @@ from urllib.parse import parse_qsl
 import python_core_time_html as html
 from python_catalog import MAX_VALUES, WriteOperation
 from python_core_auth import authenticated_snapshot
+from python_core_content_writes import _content_settings
+from python_core_field_files import FieldFiles
 from python_core_issue_deletion import selected_ids
 from python_core_issue_includes import _rows
 from python_core_issues import project_access
@@ -21,6 +23,7 @@ from python_core_time_form import CUSTOM, SCALAR, activity_options, form_attribu
 from python_core_time_new import new_time
 from python_core_time_policy import rounded_minutes
 from python_core_time_report import time_report
+from python_core_time_uploads import Rejected
 from python_core_time_writes import (
     editable_time, issue_destination, persist_time, remove_time, time_attributes, time_settings,
 )
@@ -108,7 +111,7 @@ def _describe(db, access, rows, language):
         yield dict(row, person=people[row["user_id"]]["name"], project_name=names[row["project_id"]])
 
 
-def _save(db, access, rows, attrs, language, storage, *, deleting=False):
+def _save(db, access, rows, attrs, language, storage, *, deleting=False, field_files=None):
     settings = time_settings(db)
     hooks = settings.get("webhooks_enabled") == "1"
     now = datetime.now(UTC)
@@ -121,13 +124,15 @@ def _save(db, access, rows, attrs, language, storage, *, deleting=False):
             destinations.add(initial["project_id"])
             continue
         errors = []
-        result = time_attributes(db, access, initial, attrs, settings, now, errors)
+        result = time_attributes(db, access, initial, attrs, settings, now, errors, field_files=field_files)
+        if field_files:
+            field_files.verify((), errors)
         if errors:
             failed[initial["id"]] = validation_messages(db, access.uid, language, errors)
             continue
         if isinstance(result, WriteResponse):
             raise ProjectUnavailable
-        persist_time(db, initial, result, hooks, now, limit=limit)
+        persist_time(db, initial, result, hooks, now, limit=limit, field_files=field_files)
         destinations.add(result[0]["project_id"])
     if failed:
         return html.failures(len(rows), failed)
@@ -135,13 +140,14 @@ def _save(db, access, rows, attrs, language, storage, *, deleting=False):
     return WriteResponse(302, location=(base + "/time_entries").encode())
 
 
-def time_form(path, route, method, credential, query, headers, body, *, host, language, writable, queries, query_writes, files=None):
+def time_form(path, route, method, credential, query, headers, body, *, host, language, writable, queries,
+              query_writes, files=None, submission=None):
     action = route["action"]
     if not action and not route["id"]:
         if route["suffix"] == "/new" or method == "POST":
             if not writable:
                 raise ProjectUnavailable
-            return new_time(path, route, method, credential, query, headers, body, host, language)
+            return new_time(path, route, method, credential, query, headers, body, host, language, files, submission)
         if route["issue"]:
             raise ProjectNotFound
         if (route["suffix"] or "").startswith("/report"):
@@ -149,16 +155,20 @@ def time_form(path, route, method, credential, query, headers, body, *, host, la
         return time_list(path, route, query, language, credential, host=host, writable=writable,
                          queries=queries, query_writes=queries and query_writes)
     submit = method in ("POST", "DELETE")
-    if submit:
+    if submit and submission is None:
         check_form_request(headers, host)
     if (submit and query) or len(query) > 8192:
         raise InvalidProjectQuery
     ids, params, pairs = _parse(route, body if submit else query)
+    if submission and len(ids) != 1:
+        raise InvalidProjectQuery
     deleting = action == "destroy"
     saving = submit and action in ("destroy", "bulk_update")
     operation = None
     if saving:
         operation = WriteOperation.DELETE_TIME_ENTRY if deleting else WriteOperation.UPDATE_TIME_ENTRY
+        if submission:
+            operation = WriteOperation.UPDATE_TIME_ENTRY_UPLOAD
     with (FileChanges(path, files) as storage,
           authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
         access = project_access(db, caller=caller)
@@ -198,12 +208,21 @@ def time_form(path, route, method, credential, query, headers, body, *, host, la
             raise ProjectUnavailable
         selected = {int(target)} if target else projects
         available = activity_options(db, selected)
-        fields = time_fields(db, access, projects | selected, stored)
+        single = len(ids) == 1
+        fields = time_fields(db, access, projects | selected, stored,
+                             files=single and files is not None and action != "context_menu", entry_id=ids[0])
         if action == "context_menu":
             return html.menu(ids, revision, True, available, fields, rows[0])
-        assign = len(ids) == 1 and all(access.permits(pid, "log_time_for_other_users") for pid in selected)
+        assign = single and all(access.permits(pid, "log_time_for_other_users") for pid in selected)
         if saving:
-            attrs = form_attributes(pairs, len(ids) == 1, fields, available, assign)
-            return _save(db, access, rows, attrs, language, storage)
+            changing = submission and (submission.clear or any(submission.uploads.values()))
+            attrs = form_attributes(pairs, single, fields, available, assign, file_changes=changing)
+            field_files = FieldFiles(db, storage, caller.uid, _content_settings(db), "TimeEntry") if single else None
+            if submission:
+                submission.apply(db, caller, fields, attrs, path, files, language)
+            response = _save(db, access, rows, attrs, language, storage, field_files=field_files)
+            if submission and response.status != 302:
+                raise Rejected(response)
+            return response
         return html.editor(list(_describe(db, access, rows, language)), ids, revision, destinations,
                            target, available, fields, assign)
