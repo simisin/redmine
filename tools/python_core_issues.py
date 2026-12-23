@@ -366,8 +366,8 @@ def apply_subprojects(pid, params, settings, clauses, args):
         raise InvalidProjectQuery
 
 
-def _totals(db, rows, access):
-    estimates, times = {}, {}
+def descendant_estimates(db, rows, access):
+    estimates = {}
     for row in rows:
         if _id(row["lft"]) >= _id(row["rgt"]):
             raise ValueError("Invalid issue tree")
@@ -379,6 +379,12 @@ def _totals(db, rows, access):
             f" WHERE parent.id IN ({_marks(parents)}) AND {visible} GROUP BY parent.id",
             (*parents, *args),
         ))
+    return estimates
+
+
+def _totals(db, rows, access):
+    estimates = descendant_estimates(db, rows, access)
+    times = {}
     timed = [r["id"] for r in rows if r["project_id"] in access.show_hours]
     if timed and (access.time_projects or access.caller):
         scope, args = access.time_scope()

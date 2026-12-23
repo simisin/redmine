@@ -67,6 +67,7 @@ from python_core_user_deletion import delete_user
 from python_core_user_import import load_cipher
 from python_core_user_writes import change_user
 from python_core_users import DEFAULT_AVATAR_SERVER, USER_PATH, read_user, read_user_index
+from python_core_roadmap import roadmap_admin, roadmap_methods, roadmap_route
 from python_core_version_writes import change_version
 from python_core_watchers import WATCHER_PATH, change_watchers
 from python_core_writes import MAX_BODY as WRITE_LIMIT
@@ -109,6 +110,7 @@ class PythonCore:
                  issue_write_mode: str = "off", issue_update_mode: str = "off", issue_delete_mode: str = "off",
                  time_entry_mode: str = "off", query_mode: str = "off", query_write_mode: str = "off",
                  membership_mode: str = "off", role_mode: str = "off", role_write_mode: str = "off",
+                 roadmap_mode: str = "off", roadmap_write_mode: str = "off",
                  field_admin_mode: str = "off", field_admin_write_mode: str = "off",
                  workflow_mode: str = "off", workflow_write_mode: str = "off", group_mode: str = "off",
                  relation_mode: str = "off", category_mode: str = "off", version_mode: str = "off",
@@ -137,7 +139,7 @@ class PythonCore:
         self.public_scheme = public_scheme
         modes = (account_mode, project_mode, issue_mode, issue_write_mode, issue_update_mode, issue_delete_mode,
                  time_entry_mode, query_mode, query_write_mode,
-                 field_admin_mode, field_admin_write_mode,
+                 roadmap_mode, roadmap_write_mode, field_admin_mode, field_admin_write_mode,
                  membership_mode, role_mode, role_write_mode, workflow_mode, workflow_write_mode,
                  group_mode, relation_mode, category_mode, version_mode,
                  wiki_mode, wiki_write_mode, wiki_action_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
@@ -167,6 +169,8 @@ class PythonCore:
         self.membership_write_mode = membership_write_mode
         self.role_mode = role_mode
         self.role_write_mode = role_write_mode
+        self.roadmap_mode = roadmap_mode
+        self.roadmap_write_mode = roadmap_write_mode
         self.field_admin_mode = field_admin_mode
         self.field_admin_write_mode = field_admin_write_mode
         self.workflow_mode = workflow_mode
@@ -282,7 +286,8 @@ class PythonCore:
         workflow_page = WORKFLOW_ADMIN.fullmatch(path) if self.workflow_mode != "off" else None
         role_page = ROLE_ADMIN.fullmatch(path) if self.role_mode != "off" else None
         settings = PROJECT_SETTINGS.fullmatch(path) if self.project_mode != "off" else None
-        if field_page:
+        roadmap = roadmap_route(path, scope.get("query_string", b"")) if self.roadmap_mode != "off" else None
+        if field_page or roadmap:
             settings = None
         if settings and member_page:
             raw_tab = scope.get("query_string", b"")
@@ -290,7 +295,7 @@ class PythonCore:
                 settings = None
         if settings and not settings["view"] and method in ("GET", "HEAD"):
             settings = None
-        admin_page = (settings or field_page or workflow_page or role_page or member_page or group_page
+        admin_page = (settings or roadmap or field_page or workflow_page or role_page or member_page or group_page
                       or (USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None))
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
@@ -403,6 +408,8 @@ class PythonCore:
         allowed = ("GET", "HEAD")
         if settings:
             allowed = ("GET", "HEAD") if settings["view"] else ("POST", "PATCH", "PUT")
+        elif roadmap:
+            allowed = roadmap_methods(roadmap)
         elif field_page:
             allowed = field_methods(field_page)
         elif workflow_page:
@@ -539,6 +546,8 @@ class PythonCore:
                 mode = "off"
                 if settings:
                     mode = self.project_mode
+                elif roadmap:
+                    mode = self.roadmap_mode
                 elif field_page:
                     mode = self.field_admin_mode
                 elif workflow_page:
@@ -647,8 +656,13 @@ class PythonCore:
                         if settings:
                             handler = partial(project_settings, self.database, settings, language=language,
                                               writable=_accepts(self.project_write_mode, header),
+                                              roadmap=_accepts(self.roadmap_mode, header),
                                               activities=_accepts(self.field_admin_mode, header),
                                               members=_accepts(self.membership_mode, header))
+                        elif roadmap:
+                            handler = partial(roadmap_admin, self.database, roadmap, language=language,
+                                              writable=_accepts(self.roadmap_write_mode, header),
+                                              files=self.files if _accepts(self.attachment_write_mode, header) else None)
                         elif field_page:
                             handler = partial(field_admin, self.database, field_page, language=language,
                                               writable=_accepts(self.field_admin_write_mode, header))
@@ -967,6 +981,8 @@ def create_app() -> PythonCore:
         query_write_mode=os.environ.get("REDMINE_PYTHON_CORE_QUERY_WRITE_MODE", "off"),
         membership_mode=os.environ.get("REDMINE_PYTHON_CORE_MEMBERSHIP_MODE", "off"),
         role_mode=os.environ.get("REDMINE_PYTHON_CORE_ROLE_MODE", "off"),
+        roadmap_mode=os.environ.get("REDMINE_PYTHON_CORE_ROADMAP_MODE", "off"),
+        roadmap_write_mode=os.environ.get("REDMINE_PYTHON_CORE_ROADMAP_WRITE_MODE", "off"),
         field_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_FIELD_ADMIN_MODE", "off"),
         field_admin_write_mode=os.environ.get("REDMINE_PYTHON_CORE_FIELD_ADMIN_WRITE_MODE", "off"),
         workflow_mode=os.environ.get("REDMINE_PYTHON_CORE_WORKFLOW_MODE", "off"),

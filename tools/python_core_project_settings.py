@@ -54,16 +54,21 @@ def _defaults(db, caller, pid):
         "default_issue_query_id": ("Default issue query", {str(i): name for i, name in queries}),
     }
     if caller.permits_scope("view_members"):
-        rows = bounded_rows(db, """
-            SELECT DISTINCT u.id FROM users u JOIN members m ON m.user_id=u.id
-            JOIN member_roles mr ON mr.member_id=m.id JOIN roles r ON r.id=mr.role_id
-            WHERE m.project_id=? AND u.status=1 AND r.assignable=1 AND (u.type='User' OR
-            (u.type='Group' AND EXISTS (SELECT 1 FROM settings WHERE name='issue_group_assignment' AND value='1')))
-            ORDER BY u.type DESC,u.lastname,u.firstname,u.id
-        """, (pid,), MAX_ROWS)
-        names = assignees(db, {r[0] for r in rows})
-        options["default_assigned_to_id"] = ("Default assignee", {str(i): names[i]["name"] for i, in rows})
+        options["default_assigned_to_id"] = ("Default assignee", assignable_members(db, pid))
     return options
+
+
+def assignable_members(db, pid):
+    rows = bounded_rows(db, """
+        SELECT DISTINCT u.id FROM users u JOIN members m ON m.user_id=u.id
+        JOIN member_roles mr ON mr.member_id=m.id JOIN roles r ON r.id=mr.role_id
+        WHERE m.project_id=? AND u.status=1 AND r.assignable=1 AND (u.type='User' OR
+        (u.type='Group' AND EXISTS (SELECT 1 FROM settings WHERE name='issue_group_assignment' AND value='1')))
+        ORDER BY u.type DESC,u.lastname,u.firstname,u.id
+    """, (pid,), MAX_ROWS)
+    names = assignees(db, {r[0] for r in rows})
+    return {str(i): names[i]["name"] for i, in rows}
+
 
 
 def _information(db, caller, project, tree, today):
@@ -151,7 +156,7 @@ def _render(project, tab, revision, options, lists, controls, selected, tabs, wr
     return page(parts, status)
 
 
-def project_settings(path, route, method, credential, query, headers, body, *, host, language, writable, members, activities=False):
+def project_settings(path, route, method, credential, query, headers, body, *, host, language, writable, members, activities=False, roadmap=False):
     writing = method not in READ
     if writing:
         if not writable:
@@ -187,6 +192,10 @@ def project_settings(path, route, method, credential, query, headers, body, *, h
             tabs["activities"] = "Activities"
         if "issue_tracking" in modules:
             tabs["issues"] = "Issue tracking"
+            if roadmap and permitted(db, caller, pid, "manage_versions"):
+                tabs["versions"] = "Versions"
+            if roadmap and permitted(db, caller, pid, "manage_categories"):
+                tabs["categories"] = "Categories"
         if tab not in tabs:
             raise ProjectUnavailable
         tree, now = ProjectTree(db), datetime.now(UTC)

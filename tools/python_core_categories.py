@@ -101,32 +101,36 @@ def change_category(path: Path, route: re.Match, method: str, credential: tuple[
             return WriteResponse(404)
         except ProjectUnavailable:
             return WriteResponse(403)
-        pid = project["id"]
         cid = int(route["category"]) if route["category"] else None
-        if method == "DELETE":
-            _delete(db, pid, cid, attrs["target"])
-            return WriteResponse(204)
+        return save_category(db, caller, project, cid, attrs, method, language, route["format"])
 
-        current = db.execute("SELECT name,assigned_to_id FROM issue_categories WHERE id=?", (cid,)).fetchone()
-        name = attrs.get("name", current["name"] if current else None)
-        assignee = attrs.get("assigned_to_id", current["assigned_to_id"] if current else None)
-        errors = []
-        if not name or not name.strip():
-            errors.append(FieldError("name", "blank"))
-        if db.execute("SELECT 1 FROM issue_categories WHERE project_id=? AND name=? AND id IS NOT ?",
-                      (pid, name, cid)).fetchone():
-            errors.append(FieldError("name", "taken"))
-        if name and len(name) > 60:
-            errors.append(FieldError("name", "too_long", 60))
-        if errors:
-            return validation_errors(db, caller.user["id"], language, errors, route["format"])
-        if current:
-            if (name, assignee) != tuple(current):
-                db.execute("UPDATE issue_categories SET name=?, assigned_to_id=? WHERE id=?", (name, assignee, cid))
-            return WriteResponse(204)
 
-        cid = db.execute("INSERT INTO issue_categories(project_id,name,assigned_to_id) VALUES(?,?,?)",
-                         (pid, name, assignee)).lastrowid
-        item = categories(db, _identity(project), str(cid), caller, language)[0]
-        location = f"/issue_categories/{cid}".encode()
-        return WriteResponse(201, document("issue_category", item, route["format"]), location)
+def save_category(db, caller, project, cid, attrs, method, language, format_name):
+    pid = project["id"]
+    if method == "DELETE":
+        _delete(db, pid, cid, attrs["target"])
+        return WriteResponse(204)
+
+    current = db.execute("SELECT name,assigned_to_id FROM issue_categories WHERE id=?", (cid,)).fetchone()
+    name = attrs.get("name", current["name"] if current else None)
+    assignee = attrs.get("assigned_to_id", current["assigned_to_id"] if current else None)
+    errors = []
+    if not name or not name.strip():
+        errors.append(FieldError("name", "blank"))
+    if db.execute("SELECT 1 FROM issue_categories WHERE project_id=? AND name=? AND id IS NOT ?",
+                  (pid, name, cid)).fetchone():
+        errors.append(FieldError("name", "taken"))
+    if name and len(name) > 60:
+        errors.append(FieldError("name", "too_long", 60))
+    if errors:
+        return validation_errors(db, caller.user["id"], language, errors, format_name)
+    if current:
+        if (name, assignee) != tuple(current):
+            db.execute("UPDATE issue_categories SET name=?, assigned_to_id=? WHERE id=?", (name, assignee, cid))
+        return WriteResponse(204)
+
+    cid = db.execute("INSERT INTO issue_categories(project_id,name,assigned_to_id) VALUES(?,?,?)",
+                     (pid, name, assignee)).lastrowid
+    item = categories(db, _identity(project), str(cid), caller, language)[0]
+    location = f"/issue_categories/{cid}".encode()
+    return WriteResponse(201, document("issue_category", item, format_name), location)

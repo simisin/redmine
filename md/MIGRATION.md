@@ -786,6 +786,14 @@ Each successful save queues a snapshot for each eligible subscriber in the desti
 
 The worker skips superseded creation and update snapshots. Deleted time entries retain visible field definitions with empty values. Before delivering deleted data, the worker checks the subscription, project, time visibility for the original worker, disclosed field IDs and absence of the deleted ID. Protect queued content even after removing the source records.
 
+### Roadmaps, versions and issue categories
+
+On a disposable plugin-free SQLite copy behind a trusted HTTPS gateway, set `REDMINE_PYTHON_CORE_ROADMAP_MODE` to `oauth` or `oauth+api-key` for authenticated HTML reads. Set `REDMINE_PYTHON_CORE_ROADMAP_WRITE_MODE` separately for editing. Both default to `off`. JSON and XML retain their existing controls. Use the Rails runtime for plugin hooks and session-based access.
+
+Compare `/projects/:key/roadmap` and `/projects/:key/versions` with and without subprojects, completed releases and tracker filters. Check `/versions/:id`, its six status groupings and the `.txt` download. Shared owners must be visible. Counts and estimates use visible issues. Progress weights include visible descendants and honor status-based completion ratios. Time totals also require time entry access. Filters narrow issue links without changing progress. The HTML report uses English labels, ISO dates and plain descriptions. Text downloads apply the supported site and caller date formats. Rich text still requires Rails.
+
+Use project settings to manage versions and categories. Test same-origin forms, stale edits, category replacement, default versions and supported custom fields. Closing completed versions checks every linked issue, including hidden issues, and uses the caller's local date. It only updates local open or locked versions with a past due date. Version deletion with attached files also requires attachment writes and configured storage. Check that disabling issue tracking hides the tabs and retains unrelated modules.
+
 ### Custom fields, enumerations and project activities
 
 On a disposable plugin-free SQLite copy behind a trusted HTTPS gateway, enable `REDMINE_PYTHON_CORE_FIELD_ADMIN_MODE` for HTML reads and `REDMINE_PYTHON_CORE_FIELD_ADMIN_WRITE_MODE` separately for same-origin writes. Each defaults to `off` and accepts `oauth` or `oauth+api-key`. The JSON and XML switches remain independent.
@@ -1100,7 +1108,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, compare standalone issue categories, versions and project module settings with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, compare standalone project roadmaps with Rails for rich descriptions, wiki references and attachments. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 
