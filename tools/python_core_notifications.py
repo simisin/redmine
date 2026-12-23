@@ -40,7 +40,7 @@ def _suppress_self(db, author):
     raise ValueError("Unsupported author preference")
 
 
-def recipients(db, project, author, module, uid=None, *, watched_news=None, wiki=None):
+def recipients(db, project, author, module, uid=None, *, watched_news=None, wiki=None, forum=None):
     """Combine project recipients with event-specific watchers and mentions."""
     extra = {}
     suppress = _suppress_self(db, author)
@@ -62,6 +62,19 @@ def recipients(db, project, author, module, uid=None, *, watched_news=None, wiki
                     )
                 )
             )
+        """
+    elif module == "boards":
+        membership = "LEFT JOIN"
+        extra["board"], extra["topic"] = forum
+        eligible = f"""
+            ((m.id IS NOT NULL AND {eligible}) OR (u.mail_notification<>'none' AND EXISTS (
+                SELECT 1 FROM watchers w JOIN users principal ON principal.id=w.user_id AND principal.status=1
+                LEFT JOIN groups_users gu ON principal.type='Group' AND gu.group_id=principal.id
+                WHERE (w.user_id=u.id OR gu.user_id=u.id) AND (
+                    (w.watchable_type='Board' AND w.watchable_id=:board) OR
+                    (w.watchable_type='Message' AND w.watchable_id=:topic)
+                )
+            )))
         """
     elif module == "wiki":
         membership = "LEFT JOIN"
@@ -102,7 +115,7 @@ def recipients(db, project, author, module, uid=None, *, watched_news=None, wiki
         yield user["id"], user["address_id"], user["address"]
 
 
-def eligible_project(db, row, module, event_name, *, wiki=None):
+def eligible_project(db, row, module, event_name, *, wiki=None, forum=None):
     event = db.execute("SELECT value FROM settings WHERE name='notified_events'").fetchone()
     if not event or event_name not in _list_values(event[0]):
         return None
@@ -113,7 +126,7 @@ def eligible_project(db, row, module, event_name, *, wiki=None):
         return None
     uid = row["user_id"]
     watched_news = row["record_id"] if event_name == "news_comment_added" else None
-    eligible = recipients(db, project, row["author_id"], module, uid, watched_news=watched_news, wiki=wiki)
+    eligible = recipients(db, project, row["author_id"], module, uid, watched_news=watched_news, wiki=wiki, forum=forum)
     if (uid, row["address_id"], row["address"]) not in eligible:
         return None
     return project, author[0]
@@ -188,6 +201,7 @@ class NotificationQueue:
             WriteOperation.DELIVER_ISSUES: "python_issue_notifications",
             WriteOperation.DELIVER_WIKI: "python_wiki_notifications",
             WriteOperation.DELIVER_FILES: "python_file_notifications",
+            WriteOperation.DELIVER_FORUM: "python_forum_notifications",
             WriteOperation.DELIVER_CONTENT: "python_content_notifications",
         }[operation]
 

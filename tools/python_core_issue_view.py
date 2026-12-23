@@ -190,6 +190,12 @@ def issue_markup(db, caller, pid, blocks, files, language, wiki_enabled, downloa
         links, includes, recent = _wiki_context(db, caller, pid, texts, downloads, thumbnails)
         texts.extend(page["text"] for page in includes.values())
     formatting = wiki_format(db)
+    return dict(blocks=blocks, formatting=formatting, links=links, includes=includes, recent=recent,
+                **markup_files(files, thumbnails),
+                issues=resolve_issues(db, caller, texts, language, formatting) if issue_links else {})
+
+
+def markup_files(files, thumbnails):
     attachments = {}
     for file in files:
         aid, name = file["id"], file["filename"]
@@ -199,9 +205,7 @@ def issue_markup(db, caller, pid, blocks, files, language, wiki_enabled, downloa
             path = (f"/attachments/{aid}" if "thumbnail_url" in file
                     else f"/attachments/download/{aid}/{encoded_filename(name)}")
         attachments[name.casefold()] = dict(name=name, path=path)
-    return dict(blocks=blocks, formatting=formatting, links=links, includes=includes, recent=recent,
-                images=image_index(files, thumbnails), attachments=attachments,
-                issues=resolve_issues(db, caller, texts, language, formatting) if issue_links else {})
+    return dict(images=image_index(files, thumbnails), attachments=attachments)
 
 
 def _summary(issue, statuses, fragments, downloads, actions):

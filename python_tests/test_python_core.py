@@ -28,6 +28,7 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import python_core_content_mail as content_mail
+import python_core_forum_mail as forum_mail
 import python_core_file_mail as file_mail
 import python_core_issue_mail as issue_mail
 import python_core_user_mail as user_mail
@@ -4429,6 +4430,217 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return oauth, key
 
+    def _forum_credentials(self):
+        oauth, key, root = self._page_credentials()
+        self.db.executescript("""
+            CREATE TABLE boards(id INTEGER PRIMARY KEY,project_id INTEGER,name TEXT,description TEXT,position INTEGER,
+                topics_count INTEGER DEFAULT 0,messages_count INTEGER DEFAULT 0,last_message_id INTEGER,parent_id INTEGER);
+            CREATE TABLE messages(id INTEGER PRIMARY KEY,board_id INTEGER,parent_id INTEGER,subject TEXT,content TEXT,
+                author_id INTEGER,replies_count INTEGER DEFAULT 0,last_reply_id INTEGER,created_on TEXT,updated_on TEXT,
+                locked INTEGER DEFAULT 0,sticky INTEGER DEFAULT 0);
+            INSERT INTO enabled_modules(project_id,name) VALUES(1,'boards'),(2,'boards'),(4,'boards');
+            INSERT INTO boards(id,project_id,name,description,position) VALUES
+                (1,1,'Help','Ask a question',1),(2,1,'Discussion','General chat',2),
+                (3,2,'Private','Restricted',1),(4,4,'Archive','Read only',1);
+            INSERT INTO messages VALUES
+                (1,1,NULL,'First <post>','**Welcome**',23,1,2,'2025-01-01','2025-01-01',0,0),
+                (2,1,1,'RE: First','Thank you',21,0,NULL,'2025-01-02','2025-01-02',0,0),
+                (3,1,NULL,'Read me','Rules',21,0,NULL,'2025-01-03','2025-01-03',1,1);
+            UPDATE boards SET topics_count=2,messages_count=3,last_message_id=3 WHERE id=1;
+            UPDATE roles SET permissions=permissions || '- :view_messages\n- :add_messages\n- :edit_own_messages\n- :delete_own_messages\n- :manage_boards\n- :edit_messages\n- :delete_messages\n' WHERE id=9;
+            UPDATE roles SET permissions=permissions || '- :view_messages\n' WHERE id=8;
+            UPDATE oauth_access_tokens SET scopes='view_project view_messages add_messages edit_own_messages delete_own_messages';
+            DELETE FROM member_roles WHERE member_id=5;
+            INSERT INTO members VALUES(11,23,1,0);
+            INSERT INTO member_roles VALUES(11,8,19,NULL);
+            UPDATE settings SET value='---\n- message_posted\n' WHERE name='notified_events';
+            INSERT INTO watchers(watchable_type,watchable_id,user_id) VALUES('Board',1,22),('Message',1,23);
+        """)
+        forum_mail.initialize(self.path)
+        return oauth, key, root
+
+    def _forum_client(self, root):
+        mode = "oauth+api-key"
+        return self._account_client(forum_mode=mode, forum_write_mode=mode, files=root,
+                                    attachment_write_mode=mode, download_mode=mode)
+
+    async def test_forum_modes_visibility_and_topic_paging(self):
+        oauth, key, root = self._forum_credentials()
+        base = "/projects/cookbook/boards"
+        topic = "/boards/1/topics/1"
+        async with self._account_client() as client:
+            self.assertEqual(404, (await client.get(base, headers=key)).status_code)
+        async with self._account_client(forum_mode="oauth") as client:
+            self.assertEqual(401, (await client.get(base)).status_code)
+            self.assertEqual(403, (await client.get(base, headers=key)).status_code)
+            self.assertNotIn("<form", (await client.get(topic, headers=oauth)).text)
+            self.assertEqual(403, (await client.get("/boards/1/topics/new", headers=oauth)).status_code)
+        async with self._forum_client(root) as client:
+            for url in ("/projects/2/boards", "/boards/3/topics/new", "/boards/1/topics/1/edit",
+                        "/projects/1/settings/boards", "/projects/1/boards/new"):
+                self.assertEqual(403, (await client.get(url, headers=oauth)).status_code, url)
+            for url in ("/projects/1/boards/3", "/boards/2/topics/1", "/boards/2/topics/2/edit"):
+                self.assertEqual(404, (await client.get(url, headers=key)).status_code)
+            listing = await client.get(base + "/1?sort=created_on:asc&per_page=1", headers=key)
+            self.assertIn("Read me", listing.text)
+            self.assertNotIn("First &lt;post&gt;", listing.text)
+            self.assertIn('rel="next"', listing.text)
+            detail = await client.get(topic, headers=oauth)
+            self.assertIn("<strong>Welcome</strong>", detail.text)
+            self.assertIn("First &lt;post&gt;", detail.text)
+            self.assertIn('href="/boards/1/topics/2/edit"', detail.text)
+            self.assertNotIn('href="/boards/1/topics/1/edit"', detail.text)
+            self.assertIn("&gt; Thank you", (await client.get("/boards/1/topics/quote/2", headers=oauth)).text)
+            self.assertFalse((await client.head(topic, headers=key)).content)
+            with self.db:
+                self.db.executemany("""
+                    INSERT INTO messages(board_id,parent_id,subject,content,author_id,created_on,updated_on)
+                    VALUES(1,1,?,'Body',21,'2025-02-01','2025-02-01')
+                """, [(f"Comment {i}",) for i in range(25)])
+            self.assertNotIn("Comment 24", (await client.get(topic, headers=key)).text)
+            self.assertIn("Comment 24", (await client.get(topic + "?r=28", headers=key)).text)
+            with self.db:
+                self.db.executemany("""
+                    INSERT INTO messages(board_id,parent_id,subject,content,author_id,created_on,updated_on)
+                    VALUES(1,1,?,'Body',21,'2025-02-02','2025-02-02')
+                """, [(f"Post {i}",) for i in range(2048)])
+            long_thread = await client.get(topic + "?page=3", headers=key)
+            self.assertEqual(200, long_thread.status_code)
+            self.assertIn("Post 25", long_thread.text)
+            self.assertIn("editing limit", long_thread.text)
+            self.assertNotIn("Post reply", long_thread.text)
+            self.db.executescript("DELETE FROM enabled_modules WHERE name='boards';")
+            self.assertEqual(403, (await client.get(topic, headers=key)).status_code)
+
+    async def test_forum_watch_revision_files_and_delivery_after_move(self):
+        _, key, root = self._forum_credentials()
+        actor = {**key, "Origin": "https://redmine.example"}
+        base = "/projects/cookbook/boards"
+        async with self._forum_client(root) as client:
+            self.assertIn("Manage forums", (await client.get("/projects/1/settings?tab=boards", headers=key)).text)
+            watch = {"revision": await self._group_revision(client, key, base + "/1"), "watch": "1"}
+            self.assertEqual(302, (await client.post(base + "/1/watch", headers=actor, data=watch)).status_code)
+            self.assertEqual(409, (await client.post(base + "/1/watch", headers=actor, data=watch)).status_code)
+            watch = {"revision": await self._group_revision(client, key, base + "/1"), "watch": "0"}
+            self.assertEqual(302, (await client.post(base + "/1/watch", headers=actor, data=watch)).status_code)
+            new = "/boards/1/topics/new"
+            fields = {"revision": await self._group_revision(client, key, new), "message[subject]": "Checklist",
+                      "message[content]": "attachment:plan.txt"}
+            result = await client.post(new, headers=actor, data=fields, files={"files[]": ("plan.txt", b"One")})
+            thread = result.headers["location"]
+            fields = {"revision": await self._group_revision(client, key, thread), "reply[subject]": "Updated",
+                      "reply[content]": "attachment:plan.txt"}
+            response = await client.post(thread + "/replies", headers=actor, data=fields,
+                                         files={"files[]": ("plan.txt", b"Two")})
+            self.assertEqual(302, response.status_code)
+            self.assertIn(thread + "?r=5#message-5", (await client.get(base, headers=key)).text)
+            detail = (await client.get(thread, headers=key)).text
+            files = self.db.execute("SELECT id,container_id FROM attachments WHERE container_type='Message'").fetchall()
+            self.assertEqual(2, len(files))
+            for aid, mid in files:
+                article = detail.split(f'id="message-{mid}"')[1].split("</article>")[0]
+                self.assertIn(f'class="attachment" href="/attachments/download/{aid}/plan.txt"', article)
+            delete = {"revision": await self._group_revision(client, key, base + "/1/edit"),
+                      "confirm": "1", "_method": "delete"}
+            self.db.executescript("UPDATE attachments SET description='Later' WHERE container_type='Message';")
+            self.assertEqual(409, (await client.post(base + "/1", headers=actor, data=delete)).status_code)
+            edit = thread + "/edit"
+            data = {"revision": await self._group_revision(client, key, edit), "message[subject]": "Moved",
+                    "message[content]": "Body", "message[board_id]": "2"}
+            self.assertEqual(302, (await client.post(edit, headers=actor, data=data)).status_code)
+            self.assertIsNone(forum_mail.queue.claim(self.path)[1])
+            self.assertIsNone(forum_mail.queue.claim(self.path)[1])
+            self.assertIsNone(forum_mail.queue.claim(self.path))
+
+    async def test_forum_board_management_and_cycle_rejection(self):
+        _, key, root = self._forum_credentials()
+        actor = {**key, "Origin": "https://redmine.example"}
+        base = "/projects/cookbook/boards"
+        async with self._forum_client(root) as client:
+            data = {"revision": await self._group_revision(client, key, base + "/new"), "board[name]": "Support",
+                    "board[description]": "Questions", "board[parent_id]": "1"}
+            self.assertEqual(403, (await client.post(base, headers=key, data=data)).status_code)
+            self.assertEqual(302, (await client.post(base, headers=actor, data=data)).status_code)
+            self.assertEqual(409, (await client.post(base, headers=actor, data=data)).status_code)
+            self.assertIn("— ", (await client.get(base, headers=key)).text)
+            data["revision"] = await self._group_revision(client, key, base + "/1/edit")
+            for parent in ("5", "1", "3"):
+                data["board[parent_id]"] = parent
+                self.assertEqual(422, (await client.patch(base + "/1", headers=actor, data=data)).status_code)
+            data.update({"board[parent_id]": "", "board[position]": "2"})
+            self.assertEqual(302, (await client.patch(base + "/1", headers=actor, data=data)).status_code)
+            self.assertEqual((1,), self.db.execute("SELECT position FROM boards WHERE id=2").fetchone())
+            delete = {"revision": await self._group_revision(client, key, base + "/1/edit"),
+                      "_method": "delete", "confirm": "1"}
+            self.assertEqual(302, (await client.post(base + "/1", headers=actor, data=delete)).status_code)
+            self.assertEqual((None,), self.db.execute("SELECT parent_id FROM boards WHERE id=5").fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM messages").fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM watchers WHERE watchable_type IN ('Board','Message')").fetchone())
+
+    async def test_forum_moderation_reply_mail_and_counters(self):
+        oauth, key, root = self._forum_credentials()
+        actor = {**key, "Origin": "https://redmine.example"}
+        member = {**oauth, "Origin": "https://redmine.example"}
+        topic = "/boards/1/topics/1"
+        async with self._forum_client(root) as client:
+            data = {"revision": await self._group_revision(client, oauth, topic),
+                    "reply[subject]": "Reply", "reply[content]": "A <reply>"}
+            self.assertEqual(422, (await client.post("/boards/1/topics/3/replies", headers=member, data=data)).status_code)
+            result = await client.post(topic + "/replies", headers=member, data=data)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual(topic + "?r=4", result.headers["location"])
+            self.assertEqual(409, (await client.post(topic + "/replies", headers=member, data=data)).status_code)
+            self.assertEqual((2, 4), self.db.execute("SELECT replies_count,last_reply_id FROM messages WHERE id=1").fetchone())
+            self.assertEqual((1,), self.db.execute("SELECT count(*) FROM python_forum_notifications").fetchone())
+            _, notice = forum_mail.queue.claim(self.path)
+            self.assertEqual("reader@example.test", notice["To"])
+            self.assertEqual("[Cookbook - Help - msg1] Reply", notice["Subject"])
+            self.assertIn("?r=4#message-4", notice.get_body(("plain",)).get_content())
+            self.assertIn("A &lt;reply&gt;", notice.get_body(("html",)).get_content())
+            edit = "/boards/1/topics/4/edit"
+            data = {"revision": await self._group_revision(client, oauth, edit),
+                    "message[subject]": "Updated", "message[content]": "Body", "message[board_id]": "2"}
+            self.assertEqual(403, (await client.post(edit, headers=member, data=data)).status_code)
+            data["message[board_id]"] = "3"
+            self.assertEqual(403, (await client.post(edit, headers=actor, data=data)).status_code)
+            data["message[board_id]"] = "2"
+            self.assertEqual(302, (await client.post(edit, headers=actor, data=data)).status_code)
+            self.assertEqual([(1, 1, 3), (1, 3, 4)], self.db.execute(
+                "SELECT topics_count,messages_count,last_message_id FROM boards WHERE id IN (1,2) ORDER BY id").fetchall())
+            new = "/boards/2/topics/1"
+            data = {"revision": await self._group_revision(client, oauth, new), "confirm": "1"}
+            self.assertEqual(403, (await client.post(new + "/destroy", headers=member, data=data)).status_code)
+            self.assertEqual(302, (await client.post("/boards/2/topics/4/destroy", headers=member, data=data)).status_code)
+            self.assertEqual((1, 2), self.db.execute("SELECT replies_count,last_reply_id FROM messages WHERE id=1").fetchone())
+
+    async def test_forum_attachment_rollback_preview_notifications_and_deletion(self):
+        _, key, root = self._forum_credentials()
+        actor = {**key, "Origin": "https://redmine.example"}
+        url = "/boards/1/topics/new"
+        async with self._forum_client(root) as client:
+            data = {"revision": await self._group_revision(client, key, url),
+                    "message[subject]": "Update", "message[content]": "**New**", "message[sticky]": "1"}
+            preview = await client.post("/boards/1/topics/preview", headers=actor, data=data)
+            self.assertIn("<strong>New</strong>", preview.text)
+            files = [("files[]", ("guide.txt", b"Synthetic")), ("files[]", ("bad.exe", b"x"))]
+            before = {p for p in root.rglob("*") if p.is_file()}
+            self.assertEqual(422, (await client.post(url, headers=actor, data=data, files=files)).status_code)
+            self.assertEqual(before, {p for p in root.rglob("*") if p.is_file()})
+            self.assertFalse(self.db.execute("SELECT 1 FROM messages WHERE id=4").fetchone())
+            self.assertFalse(self.db.execute("SELECT 1 FROM python_forum_notifications").fetchone())
+            result = await client.post(url, headers=actor, data=data, files=files[:1])
+            self.assertEqual(302, result.status_code)
+            thread = result.headers["location"]
+            self.assertIn("guide.txt", (await client.get(thread, headers=key)).text)
+            aid, = self.db.execute("SELECT id FROM attachments WHERE container_type='Message' AND container_id=4").fetchone()
+            self.assertEqual(b"Synthetic", (await client.get(f"/attachments/download/{aid}/guide.txt", headers=key)).content)
+            self.db.executescript("DELETE FROM watchers WHERE watchable_type='Board';")
+            self.assertIsNone(forum_mail.queue.claim(self.path)[1])
+            data = {"revision": await self._group_revision(client, key, thread), "confirm": "1"}
+            self.assertEqual(302, (await client.post(thread + "/destroy", headers=actor, data=data)).status_code)
+            self.assertEqual(before, {p for p in root.rglob("*") if p.is_file()})
+            self.assertFalse(self.db.execute("SELECT 1 FROM watchers WHERE watchable_type='Message' AND watchable_id=4").fetchone())
+
     def _page_credentials(self):
         oauth, key = self._comment_credentials()
         self.db.executescript("""
@@ -6549,6 +6761,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         _, key = self._project_write_credentials()
         project_jobs.initialize(self.path)
         wiki_mail.initialize(self.path)
+        forum_mail.initialize(self.path)
         self.db.executescript("""
             INSERT INTO news VALUES(1,6,'Before'),(2,2,'Other');
             WITH RECURSIVE batch(n) AS (VALUES(3) UNION ALL SELECT n+1 FROM batch WHERE n<520)

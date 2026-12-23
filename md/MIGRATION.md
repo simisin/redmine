@@ -794,6 +794,21 @@ Compare `/projects/:key/roadmap` and `/projects/:key/versions` with and without 
 
 Use project settings to manage versions and categories. Test same-origin forms, stale edits, category replacement, default versions and supported custom fields. Closing completed versions checks every linked issue, including hidden issues, and uses the caller's local date. It only updates local open or locked versions with a past due date. Version deletion is blocked while files remain attached. Check that disabling issue tracking hides the tabs and retains unrelated modules.
 
+### Project forums in HTML
+
+On a plugin-free SQLite copy, set `REDMINE_PYTHON_CORE_FORUM_MODE` to the required HTTPS authentication mode. Use `/projects/{project}/boards` for the forum tree, `/projects/{project}/boards/{id}` for topics and `/boards/{board}/topics/{id}` for messages. A single forum opens directly. Topic pages accept `page` or a reply ID in `r`. Board sorting supports `created_on`, `updated_on` and `replies`, with pinned topics first.
+
+Enable `REDMINE_PYTHON_CORE_FORUM_WRITE_MODE` for same-origin forms. Forum management at `/projects/{project}/settings/boards` requires `manage_boards`. Authors need the relevant own-message grant or moderator permission to edit or delete. Moving a message moves its thread within the same project. A locked topic cannot receive replies. The editor supports quotes, a separate preview, and optional multipart files through the configured attachment write mode and bound storage. Downloads require the download mode. Each submitted text field is limited to 32 KiB. Boards and bulk operations use the standalone row limits. A topic exceeding the revision budget of 2,048 rows or 8 MiB of text per input set remains readable in pages. Use Rails for changes to such topics.
+
+Initialize the forum notification queue before enabling `message_posted`. Run one delivery at a time through the local SMTP relay.
+
+```sh
+python3 tools/python_core_forum_mail.py init "$REDMINE_PYTHON_CORE_SQLITE_DB"
+python3 tools/python_core_forum_mail.py deliver-next "$REDMINE_PYTHON_CORE_SQLITE_DB" --smtp-port 2525
+```
+
+Posting subscribes the author to the topic. Delivery rechecks membership, topic and forum watchers, email preferences, address and current post ownership. HTML email escapes the message source. Rails retains anonymous and Atom access, plugin callbacks, reaction controls, partial quote scripts and management of other users' subscriptions. Test both membership changes and stale forms before enabling a project.
+
 ### News and documents in HTML
 
 On a standalone SQLite copy, enable `REDMINE_PYTHON_CORE_NEWS_MODE` or `REDMINE_PYTHON_CORE_DOCUMENT_MODE` for the required HTTPS credential type. Open `/news`, `/projects/{project}/news`, `/projects/{project}/documents`, `/news/{id}` or `/documents/{id}`. The news list supports `page` and `limit`. Documents group by category, date, title or the author of the latest attachment. The global news creation link opens a project chooser.
@@ -1122,7 +1137,7 @@ Start from the latest green `main` and rerun the standalone tests above with a d
 
 On a 32-core development host, use `PARALLEL_WORKERS=32 bundle exec rails test test/integration/api_test/python_core_test.rb test/integration/api_test/projects_test.rb test/unit/project_test.rb test/unit/project_nested_set_test.rb` with an isolated test database. Rails creates separate databases and attachment directories for each worker. Use `set_fixtures_attachments_directory` when a test needs sample attachments. It creates a private copy for each test and removes it during teardown. Attachment callbacks can delete files, so keep the tracked fixture directory read-only to the application and verify `git diff --exit-code HEAD -- test/fixtures/files` after parallel runs. For parallel Python runs, partition discovered test IDs across up to 32 processes, isolate temporary directories and collect every result. A private temporary directory on a memory-backed filesystem can reduce SQLite disk contention when space and execution permissions allow. Verify the executed test IDs and counts against discovery and account for skips. Serialize suites that share mutable inputs.
 
-Next, compare standalone forum and message pages with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
+Next, compare standalone activity timelines and project overview pages with Rails. Use the [notification checks](#news-and-document-notifications) and [webhook comparisons](#news-webhooks) to verify that failed writes leave no queued messages or partial changes. Compare permissions, callback effects and stored data with Rails before enabling each operation. Keep default traffic on Rails.
 
 ### Temporary files and post-merge cleanup
 

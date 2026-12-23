@@ -741,7 +741,7 @@ def release_fragments(releases, formatting, issues):
     return json.dumps(fragments, ensure_ascii=False).encode()
 
 
-def issue_fragments(blocks, formatting, links, images, attachments, includes, issues, recent):
+def issue_fragments(blocks, formatting, links, images, attachments, includes, issues, recent, message_files=None):
     """Keep headings, attachment scope and expansion limits consistent across a single issue."""
     # Keep hidden journal numbers unavailable as heading targets without passing any hidden IDs.
     reserved = ["history", *blocks]
@@ -759,6 +759,10 @@ def issue_fragments(blocks, formatting, links, images, attachments, includes, is
     remaining = MAX_OUTPUT
     result = {}
     for name, text in blocks.items():
+        if message_files is not None:
+            # Replies can reuse filenames. Only the current message owns its inline references.
+            images = message_files[name]["images"]
+            expansions.attachments = message_files[name]["attachments"]
         # A fragment has its own section links but can never be a Wiki page title.
         parser = WikiMarkup(("issue", name), links, targets=targets, images=images, recent=recent,
                             expansions=expansions)

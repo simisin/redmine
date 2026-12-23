@@ -386,6 +386,10 @@ _PROJECT_REMOVE = {(sqlite3.SQLITE_DELETE, table, None) for table in (*_PROJECT_
 _BIND_UPLOADS = {(sqlite3.SQLITE_UPDATE, "attachments", column) for column in
                  ("container_type", "container_id", "filename", "content_type", "description")}
 _WEBHOOK = {(sqlite3.SQLITE_INSERT, "python_webhook_deliveries", None)}
+_BOARD_COUNTERS = {(sqlite3.SQLITE_UPDATE, "boards", column)
+                   for column in ("topics_count", "messages_count", "last_message_id")}
+_TOPIC_COUNTERS = {(sqlite3.SQLITE_UPDATE, "messages", column) for column in ("replies_count", "last_reply_id")}
+_BOARD_ORDER = {(sqlite3.SQLITE_UPDATE, "boards", "position")}
 _CONTENT_NOTICE = {(sqlite3.SQLITE_INSERT, "python_content_notifications", None)}
 _REMOVE_FILES = frozenset({
     (sqlite3.SQLITE_DELETE, "attachments", None), (sqlite3.SQLITE_INSERT, "python_attachment_removals", None),
@@ -479,6 +483,25 @@ class WriteOperation(Enum):
                               for column in ("state", "sent_on"))
     DELIVER_CONTENT = frozenset((sqlite3.SQLITE_UPDATE, "python_content_notifications", column)
                                for column in ("state", "sent_on"))
+    CREATE_BOARD = frozenset(_BOARD_ORDER | {(sqlite3.SQLITE_INSERT, "boards", None)})
+    UPDATE_BOARD = frozenset(_BOARD_ORDER | {(sqlite3.SQLITE_UPDATE, "boards", column)
+                                            for column in ("name", "description", "parent_id")})
+    FOLLOW_FORUM = frozenset({(sqlite3.SQLITE_INSERT, "watchers", None), (sqlite3.SQLITE_DELETE, "watchers", None)})
+    CREATE_MESSAGE = UPLOAD | _BIND_UPLOADS | _BOARD_COUNTERS | _TOPIC_COUNTERS | {
+        (sqlite3.SQLITE_INSERT, table, None) for table in ("messages", "watchers", "python_forum_notifications")
+    }
+    UPDATE_MESSAGE = UPLOAD | _BIND_UPLOADS | _BOARD_COUNTERS | {
+        (sqlite3.SQLITE_UPDATE, "messages", column)
+        for column in ("subject", "content", "board_id", "sticky", "locked", "updated_on")
+    }
+    DELETE_MESSAGE = _REMOVE_FILES | _BOARD_COUNTERS | _TOPIC_COUNTERS | {
+        (sqlite3.SQLITE_DELETE, table, None) for table in ("messages", "watchers", "reactions")
+    }
+    DELETE_BOARD = DELETE_MESSAGE | _BOARD_ORDER | {
+        (sqlite3.SQLITE_DELETE, "boards", None), (sqlite3.SQLITE_UPDATE, "boards", "parent_id")
+    }
+    DELIVER_FORUM = frozenset((sqlite3.SQLITE_UPDATE, "python_forum_notifications", column)
+                              for column in ("state", "sent_on"))
     ADD_DOCUMENT_ATTACHMENTS = frozenset(_BIND_UPLOADS | _CONTENT_NOTICE)
     CREATE_NEWS_COMMENT = frozenset(_CONTENT_NOTICE | {
         (sqlite3.SQLITE_INSERT, "comments", None), (sqlite3.SQLITE_UPDATE, "news", "comments_count"),

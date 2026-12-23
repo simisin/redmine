@@ -98,7 +98,7 @@ def enqueue(db, project, author, kind, rid, uploads=None):
 
 def _size(size):
     if type(size) is not int or size < 0:
-        raise ValueError("Invalid news attachment size")
+        raise ValueError("Invalid notification attachment size")
     if size < 1024:
         return f"{size} Byte" if size == 1 else f"{size} Bytes"
     amount = Decimal(size)
@@ -107,7 +107,7 @@ def _size(size):
         if amount < 1024:
             rounded = amount.quantize(Decimal(1).scaleb(amount.adjusted() - 2), rounding=ROUND_HALF_UP)
             return f"{rounded.normalize():f} {unit}"
-    raise ValueError("Unsupported news attachment size")
+    raise ValueError("Unsupported notification attachment size")
 
 
 def _news_body(db, record, url, origin, translate):
@@ -115,12 +115,16 @@ def _news_body(db, record, url, origin, translate):
     text = f"{record['title']}\n{url}\n{author}\n\n{record['description']}"
     html = (f'<h1><a href="{escape(url)}">{escape(record["title"])}</a></h1>'
             f'<em>{escape(author)}</em><p>{escape(record["description"])}</p>')
+    return with_files(db, "News", record["id"], text, html, origin, translate)
+
+
+def with_files(db, model, rid, text, html, origin, translate):
     files = db.execute("""
-        SELECT id,filename,filesize FROM attachments WHERE container_type='News' AND container_id=?
+        SELECT id,filename,filesize FROM attachments WHERE container_type=? AND container_id=?
         ORDER BY created_on,id LIMIT ?
-    """, (record["id"], MAX_ROWS + 1)).fetchall()
+    """, (model, rid, MAX_ROWS + 1)).fetchall()
     if len(files) > MAX_ROWS:
-        raise ValueError("Too many news attachments")
+        raise ValueError("Too many notification attachments")
     if files:
         title = translate("label_attachment_plural")
         text += "\n\n---" + title.ljust(37, "-")

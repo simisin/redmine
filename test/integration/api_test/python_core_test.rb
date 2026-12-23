@@ -1762,6 +1762,76 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native forum pages match Rails board topics replies and attachments' do
+    log_user('admin', 'admin')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    labels = {
+      '/projects/ecookbook/boards' => ['Help', 'Discussion'],
+      '/projects/1/boards/1' => ['First post', 'Post 2'],
+      '/boards/1/topics/1' => ['First post', 'First reply', 'foo.zip'],
+      '/boards/1/topics/2' => ['First post', 'First reply'],
+      '/boards/2/topics/1' => []
+    }
+    with_settings(:text_formatting => 'none') do
+      results = native_responses(labels.keys, :auth_headers => {'X-Redmine-API-Key' => token.value})
+      labels.keys.zip(results).each do |path, result|
+        get path
+        assert_equal response.status, result['status'], path
+        labels[path].each do |label|
+          assert_includes response.body, label
+          assert_includes result['forum_html'], label
+        end
+      end
+    end
+  ensure
+    token&.destroy!
+    User.current = nil
+  end
+
+  test 'native forum mutations match Rails topic moves replies watchers positions and counters' do
+    log_user('admin', 'admin')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    sql = [
+      'SELECT id,project_id,parent_id,name,position,topics_count,messages_count,last_message_id FROM boards ORDER BY id',
+      'SELECT id,board_id,parent_id,author_id,subject,content,replies_count,last_reply_id,sticky,locked FROM messages ORDER BY id',
+      "SELECT watchable_type,watchable_id,user_id FROM watchers WHERE watchable_type IN ('Board','Message') ORDER BY 1,2,3"
+    ]
+    base = '/projects/1/boards'
+    topic = '/boards/1/topics/1'
+    new_topic = '/boards/1/topics/new'
+    steps = [
+      ["#{base}/new", 'POST', base, {'board[name]' => 'Feedback', 'board[description]' => 'Ideas', 'board[parent_id]' => '1'}],
+      ["#{base}/2/edit", 'PATCH', "#{base}/2", {'board[name]' => 'General', 'board[description]' => 'Chat', 'board[position]' => '1'}],
+      [new_topic, 'POST', new_topic, {'message[subject]' => 'Release', 'message[content]' => 'Details', 'message[sticky]' => '1'}],
+      [topic, 'POST', "#{topic}/replies", {'reply[subject]' => 'Confirmed', 'reply[content]' => 'Ready'}],
+      [topic, 'POST', '/boards/1/topics/2/destroy', {'confirm' => '1'}],
+      ["#{topic}/edit", 'POST', "#{topic}/edit", {'message[subject]' => 'Moved', 'message[content]' => 'New text',
+                                               'message[board_id]' => '2', 'message[locked]' => '1'}]
+    ]
+    paths = steps.flat_map {|get, _, write, _| [get, write]}
+    writes = steps.flat_map {|_, method, _, params| [['GET', nil], [method, params]]}
+    with_settings(:text_formatting => 'none', :notified_events => []) do
+      headers = {'X-Redmine-API-Key' => token.value}
+      results = native_responses(paths, :auth_headers => headers, :writes => writes, :stored_state => sql)
+      assert_equal [200, 302] * steps.size, results.pluck('status')
+      Board.transaction do
+        paths.zip(writes, results).each do |path, (method, params), result|
+          process method.downcase.to_sym, path, :params => params && Rack::Utils.parse_nested_query(URI.encode_www_form(params))
+          assert_equal response.status, result['status'], path
+          next unless params
+
+          sql.zip(result['stored_state']).each do |statement, actual|
+            assert_equal Board.connection.select_rows(statement), actual, "#{path} #{statement}"
+          end
+        end
+        raise ActiveRecord::Rollback
+      end
+    end
+  ensure
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native content page forms match Rails news documents comments and stored state' do
     log_user('admin', 'admin')
     token = Token.create!(:user => User.find(1), :action => 'api')
@@ -7744,6 +7814,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            issue_write_mode=mode, issue_update_mode=mode, issue_delete_mode=mode,
                            news_write_mode=mode, news_comment_mode=mode, document_write_mode=mode,
                            wiki_mode=mode, wiki_write_mode=mode, wiki_action_mode=mode,
+                           forum_mode=mode, forum_write_mode=mode,
                            news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
                            file_write_mode=mode, document_attachment_mode=mode,
                            search_mode=mode, catalog_mode=mode, user_index_mode=mode, custom_field_mode=mode)
@@ -7782,6 +7853,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           request_headers.append((b"origin", b"https://www.example.com"))
                       elif (path.startswith(("/roles", "/workflows", "/trackers", "/issue_statuses", "/custom_fields", "/enumerations", "/versions/", "/issue_categories/")) or path.startswith("/projects/") and (path.count("/") == 2 or path.endswith(("/enumerations", "/versions", "/versions/close_completed", "/issue_categories")))) and not path.endswith((".json", ".xml")):
                           body = urlencode(dict(params, revision=output[-1]["settings_revision"]), doseq=True).encode()
+                          media = b"application/x-www-form-urlencoded"
+                          request_headers.append((b"origin", b"https://www.example.com"))
+                      elif output and "forum_revision" in output[-1]:
+                          body = urlencode(dict(params, revision=output[-1]["forum_revision"]), doseq=True).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
                       elif output and "content_revision" in output[-1]:
@@ -7831,6 +7906,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   result["content_html"] = response.decode()
                   if 'name="revision" value="' in result["content_html"]:
                       result["content_revision"] = result["content_html"].split('name="revision" value="')[1].split('"')[0]
+              if "/boards" in path and b"<!doctype html>" in response:
+                  result["forum_html"] = response.decode()
+                  if 'name="revision" value="' in result["forum_html"]:
+                      result["forum_revision"] = result["forum_html"].split('name="revision" value="')[1].split('"')[0]
               if path == "/roles/permissions.csv":
                   result["role_csv"] = base64.b64encode(response).decode()
               elif (path.startswith(("/roles", "/workflows", "/trackers", "/issue_statuses", "/custom_fields", "/enumerations", "/versions/", "/issue_categories/")) or path.startswith("/projects/") and ("/settings/" in path or path.endswith(("/versions/new", "/issue_categories/new")))) and b'name="revision" value="' in response:
