@@ -473,6 +473,8 @@ class WriteOperation(Enum):
     DELIVER_ISSUES = frozenset((sqlite3.SQLITE_UPDATE, "python_issue_notifications", column)
                                for column in ("state", "sent_on"))
     CREATE_FILES = frozenset(_BIND_UPLOADS | {(sqlite3.SQLITE_INSERT, "python_file_notifications", None)})
+    UPLOAD_FILES = CREATE_FILES | UPLOAD
+    REMOVE_FILE = frozenset(_REMOVE_FILES)
     DELIVER_FILES = frozenset((sqlite3.SQLITE_UPDATE, "python_file_notifications", column)
                               for column in ("state", "sent_on"))
     DELIVER_CONTENT = frozenset((sqlite3.SQLITE_UPDATE, "python_content_notifications", column)
@@ -793,7 +795,7 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "versions", "status"),
         (sqlite3.SQLITE_UPDATE, "versions", "updated_on"),
     })
-    DELETE_VERSION = frozenset(_REMOVE_FILES | _WEBHOOK | {
+    DELETE_VERSION = frozenset(_WEBHOOK | {
         (sqlite3.SQLITE_UPDATE, "projects", "default_version_id"),
         (sqlite3.SQLITE_DELETE, "versions", None),
         (sqlite3.SQLITE_DELETE, "custom_values", None),

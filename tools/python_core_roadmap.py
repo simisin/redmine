@@ -21,7 +21,6 @@ from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUn
 from python_core_resources import issue_resource_access
 from python_core_roadmap_views import CSS, detail, roadmap, versions
 from python_core_role_admin import _check
-from python_core_storage import FileChanges
 from python_core_time_html import _hidden
 from python_core_time_policy import local_day
 from python_core_user_editor import principal_controls
@@ -224,7 +223,7 @@ def _editor(project, item, is_version, current, digest, choices, controls, targe
     return page(parts)
 
 
-def _change(db, caller, access, is_version, item, today, method, meta, pairs, storage, language, host):
+def _change(db, caller, access, is_version, item, today, method, meta, pairs, language, host):
     project, roles, modules, grants = access
     pid = project["id"]
     controls, choices, targets = {}, {}, {}
@@ -282,7 +281,7 @@ def _change(db, caller, access, is_version, item, today, method, meta, pairs, st
                     raise ProjectUnavailable
                 attrs["assigned_to_id"] = int(uid) if uid else None
     if is_version:
-        result = save_version(db, caller, project, roles, modules, grants, item, attrs, method, storage, language, "json", host)
+        result = save_version(db, caller, project, roles, modules, grants, item, attrs, method, language, "json", host)
     else:
         result = save_category(db, caller, project, item, attrs, method, language, "json")
     if result.status == 422:
@@ -292,7 +291,7 @@ def _change(db, caller, access, is_version, item, today, method, meta, pairs, st
         raise ProjectUnavailable
 
 
-def roadmap_admin(path, route, method, credential, query, headers, body, *, host, language, writable, files):
+def roadmap_admin(path, route, method, credential, query, headers, body, *, host, language, writable, content):
     method, meta, pairs = _request(route, method, headers, host, body, query, writable)
     writing = method not in READ
     is_version = not (route["category"] or route["resource"] == "issue_categories" or route["tab"] == "categories")
@@ -304,8 +303,7 @@ def roadmap_admin(path, route, method, credential, query, headers, body, *, host
     if writing:
         operation = WriteOperation.CLOSE_VERSIONS if closing else (OPERATIONS if is_version else CATEGORY_OPERATIONS)[method]
     try:
-        with (FileChanges(path, files) as storage,
-              authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
+        with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
             manager = writing or editing or route["settings"] or not is_version
             access = issue_resource_access(db, route, caller, versions=is_version, write=bool(manager))
             project, roles, _, _ = access
@@ -322,18 +320,21 @@ def roadmap_admin(path, route, method, credential, query, headers, body, *, host
             if closing:
                 _close(db, project, caller, now, today, meta, pairs)
             elif writing or editing:
-                result = _change(db, caller, access, is_version, item, today, method, meta, pairs, storage, language, host)
+                result = _change(db, caller, access, is_version, item, today, method, meta, pairs, language, host)
                 if result:
                     return result
             elif is_version:
                 manage = project["status"] == 1 and permitted(db, caller, project["id"], "manage_versions")
                 if not item:
-                    return roadmap(db, caller, project, query, today.isoformat(), manage)
-                text = route["view"] == ".txt"
-                params = meta or query_parameters(query, set() if text else {"status_by"})
-                return detail(db, caller, project, roles, item, params.get("status_by", "tracker"),
-                              today.isoformat(), language, text=text, manage=manage and writable)
-            return WriteResponse(302, location=f'/projects/{project["identifier"]}/settings/{tab}'.encode())
+                    report = roadmap(db, caller, project, query, today.isoformat(), manage, content, language)
+                else:
+                    text = route["view"] == ".txt"
+                    params = meta or query_parameters(query, set() if text else {"status_by"})
+                    report = detail(db, caller, project, item, params.get("status_by", "tracker"), today.isoformat(),
+                                    language, text=text, manage=manage and writable, content=content)
+            if writing or not is_version:
+                return WriteResponse(302, location=f'/projects/{project["identifier"]}/settings/{tab}'.encode())
+        return report if route["view"] == ".txt" else report.render()
     except StaleField:
         return page([_start("Changes detected", CSS), "<h1>Reload the form before saving changes.</h1>"], 409)
     except InvalidField as exc:

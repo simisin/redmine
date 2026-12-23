@@ -36,6 +36,7 @@ import python_core_storage as storage
 import python_core_webhook_http as webhook_http
 import python_core_webhooks as webhooks
 import python_core_wiki_mail as wiki_mail
+from python_core_wiki_export import _render as release_render
 from python_core_wiki_sections import section_hash
 from python_core_locale import LOCALES, format_date
 from python_core_projects import ProjectUnavailable
@@ -5412,6 +5413,165 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
     def _roadmap_client(self, **options):
         modes = dict.fromkeys(("roadmap_mode", "roadmap_write_mode", "category_mode", "version_mode"), "oauth+api-key")
         return self._field_admin_client(**(modes | options))
+
+    def _release_credentials(self):
+        oauth, key = self._roadmap_credentials()
+        self.db.executescript("""
+            ALTER TABLE wiki_contents ADD COLUMN text TEXT;
+            ALTER TABLE wiki_redirects ADD COLUMN title TEXT;
+            ALTER TABLE wiki_redirects ADD COLUMN redirects_to TEXT;
+            INSERT INTO wiki_redirects VALUES(1,1,'Old','abc'),(1,2,'Moved','Hidden');
+            UPDATE wiki_contents SET text='## Changes\n\n**Release notes** [[#Changes]] #1 #2\n\n{{include(Guide)}}' WHERE page_id=2;
+            UPDATE wiki_contents SET text='Private roadmap' WHERE page_id=3;
+            INSERT INTO wiki_pages VALUES(4,1,'Guide',NULL,'2026-01-01');
+            INSERT INTO wiki_contents(page_id,version,updated_on,text) VALUES(4,1,'2026-01-01','Visible guide');
+            UPDATE versions SET wiki_page_title='Old',description='<em>Plain text</em>' WHERE id=9;
+            ALTER TABLE attachments ADD COLUMN downloads INTEGER DEFAULT 0;
+            ALTER TABLE attachments ADD COLUMN digest TEXT;
+            INSERT INTO enabled_modules(project_id,name) VALUES(1,'files'),(2,'wiki');
+            UPDATE roles SET permissions=permissions || '- :view_wiki_pages\n- :view_files\n- :manage_files\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='view_project view_issues view_wiki_pages view_files manage_files';
+            DELETE FROM member_roles WHERE member_id=5;
+        """)
+        return oauth, key, self._file_storage()
+
+    def _release_client(self, root, **options):
+        modes = dict.fromkeys(("wiki_mode", "file_mode", "file_write_mode", "attachment_write_mode",
+                               "version_write_mode", "download_mode"), "oauth+api-key")
+        return self._roadmap_client(files=root, **(modes | options))
+
+    async def test_roadmap_wiki_visibility_redirects_and_headings(self):
+        oauth, key, root = self._release_credentials()
+        path = "/projects/cookbook/roadmap"
+        self.db.executescript("""
+            INSERT INTO versions(id,project_id,sharing,name,wiki_page_title) VALUES(18,1,'none','Second','abc');
+            UPDATE versions SET wiki_page_title='Moved' WHERE id=18;
+            INSERT INTO custom_fields(id,type,name,field_format,visible,position,multiple)
+                VALUES(95,'VersionCustomField','Stage','string',1,1,0),(96,'VersionCustomField','Internal','string',0,2,0);
+            INSERT INTO custom_values VALUES(96,'Version',9,95,'<Beta>'),(97,'Version',9,96,'Secret field');
+        """)
+        async with self._release_client(root) as client:
+            for url in (path, "/versions/9", "/projects/1/versions"):
+                result = await client.get(url, headers=oauth)
+                self.assertEqual(200, result.status_code, url)
+                for text in ("&lt;em&gt;Plain text&lt;/em&gt;", "&lt;Beta&gt;", "<strong>Release notes</strong>",
+                             'href="/projects/cookbook/wiki/abc"', "Visible guide", 'href="#release-9-Changes"'):
+                    self.assertIn(text, result.text)
+                for text in ("Private roadmap", "Secret field", 'href="/issues/2"', "Hidden issue"):
+                    self.assertNotIn(text, result.text)
+            self.assertIn("Private roadmap", (await client.get("/versions/18", headers=key)).text)
+            self.db.executescript("UPDATE versions SET wiki_page_title='abc' WHERE id=18;")
+            with patch("python_core_release_content._render", wraps=release_render) as renderer:
+                result = await client.get(path, headers=oauth)
+            groups = renderer.call_args.args[0]["releases"]
+            self.assertEqual(1, len(groups))
+            self.assertEqual(1, len(groups[0]["pages"]))
+            self.assertEqual({9: 2, 18: 2}, groups[0]["versions"])
+            for vid in (9, 18):
+                self.assertEqual(1, result.text.count(f'id="release-{vid}-Changes"'))
+                self.assertIn(f'href="#release-{vid}-Changes"', result.text)
+            self.assertNotIn("Visible guide", (await client.get("/versions/9.txt", headers=oauth)).text)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_project view_issues';")
+            self.assertNotIn("Release notes", (await client.get(path, headers=oauth)).text)
+            self.db.executescript("DELETE FROM enabled_modules WHERE name='wiki';")
+            self.assertNotIn("Release notes", (await client.get(path, headers=key)).text)
+
+    async def test_roadmap_wiki_markup_is_scoped_to_the_page(self):
+        _, key, root = self._release_credentials()
+        self.db.executescript("""
+            INSERT INTO settings VALUES('text_formatting','textile');
+            UPDATE wiki_contents SET text='h2. Overview\n\n*Important*\n\n!photo.png!' WHERE page_id=2;
+            UPDATE wiki_contents SET text='Unrelated' WHERE page_id=4;
+            INSERT INTO attachments(id,container_type,container_id,filename,created_on)
+                VALUES(90,'WikiPage',2,'photo.png','2026-01-01'),(91,'WikiPage',4,'photo.png','2026-02-01');
+        """)
+        async with self._release_client(root) as client:
+            response = await client.get("/versions/9", headers=key)
+            self.assertIn("<strong>Important</strong>", response.text)
+            self.assertIn("/attachments/download/90/photo.png", response.text)
+            self.assertNotIn("/attachments/download/91/", response.text)
+            self.assertIn("img-src 'self'", response.headers["content-security-policy"])
+        async with self._release_client(root, download_mode="off") as client:
+            self.assertNotIn("/attachments/download/", (await client.get("/versions/9", headers=key)).text)
+        async with self._release_client(root, wiki_mode="off") as client:
+            self.assertNotIn("Important", (await client.get("/versions/9", headers=key)).text)
+
+    async def test_roadmap_file_permissions_and_atomic_uploads(self):
+        oauth, key, root = self._release_credentials()
+        path = "/projects/cookbook/files"
+        files = [("files[]", ("a.txt", b"alpha")), ("files[]", ("b.txt", b"beta"))]
+        async with self._release_client(root, file_write_mode="off") as client:
+            self.assertEqual(401, (await client.get(path)).status_code)
+            self.assertEqual(403, (await client.get(path + "/new", headers=key)).status_code)
+            self.assertNotIn("Add files", (await client.get(path, headers=key)).text)
+            self.assertNotIn("Add release files", (await client.get("/versions/9", headers=key)).text)
+            self.assertEqual(403, (await client.post(path, headers=key, files=files)).status_code)
+        async with self._release_client(root) as client:
+            self.assertEqual(400, (await client.get(path + "/new?version_id=10", headers=oauth)).status_code)
+            self.assertEqual(400, (await client.get(path + "?sort=invalid", headers=key)).status_code)
+            self.assertEqual(403, (await client.get("/projects/private/files", headers=oauth)).status_code)
+            data = {"revision": await self._group_revision(client, oauth, path + "/new"), "version_id": "9"}
+            denied = await client.post(path, headers=oauth | {"Origin": "https://other.example"}, data=data, files=files)
+            self.assertEqual(403, denied.status_code)
+            invalid = await client.post(path, headers=oauth, data=data | {"version_id": "10"}, files=files)
+            self.assertEqual(400, invalid.status_code)
+            self.db.executescript("UPDATE versions SET name='New name' WHERE id=9;")
+            self.assertEqual(409, (await client.post(path, headers=oauth, data=data, files=files)).status_code)
+            data["revision"] = await self._group_revision(client, oauth, path + "/new?version_id=9")
+            self.db.executescript("INSERT INTO settings VALUES('attachment_extensions_denied','bat');")
+            bad = [files[0], ("files[]", ("second.bat", b"denied"))]
+            self.assertEqual(422, (await client.post(path, headers=oauth, data=data, files=bad)).status_code)
+            with patch("python_core_project_files.bind_files", side_effect=ValueError("Queue unavailable")):
+                self.assertEqual(503, (await client.post(path, headers=oauth, data=data, files=files)).status_code)
+            self.assertFalse(list(root.rglob("*.txt")))
+            self.assertEqual(3, self.db.execute("SELECT COUNT(*) FROM attachments").fetchone()[0])
+            self.assertEqual(302, (await client.post(path, headers=oauth, data=data, files=files)).status_code)
+            listing = await client.get(path + "?sort=size:asc", headers=oauth)
+            self.assertLess(listing.text.index("b.txt"), listing.text.index("a.txt"))
+            self.assertIn('href="/versions/9"', listing.text)
+            self.assertEqual(b"", (await client.head(path, headers=key)).content)
+            view = await client.get("/versions/9", headers=oauth)
+            self.assertIn("a.txt", view.text)
+            self.assertIn('href="/projects/1/files/new?version_id=9"', view.text)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues view_files view_project';")
+            viewer = await client.get("/versions/9", headers=oauth)
+            self.assertIn("a.txt", viewer.text)
+            self.assertNotIn("Add release files", viewer.text)
+            self.assertEqual(403, (await client.get(path + "/new", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues view_project';")
+            self.assertNotIn("a.txt", (await client.get("/versions/9", headers=oauth)).text)
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+            self.db.executescript("DELETE FROM enabled_modules WHERE name='files';")
+            self.assertNotIn("a.txt", (await client.get("/versions/9", headers=key)).text)
+
+    async def test_roadmap_attached_version_requires_explicit_file_removal(self):
+        _, key, root = self._release_credentials()
+        self.db.executescript("INSERT INTO versions(id,project_id,sharing,name) VALUES(18,1,'none','Archive');")
+        path = "/projects/cookbook/files"
+        async with self._release_client(root) as client:
+            data = {"revision": await self._group_revision(client, key, path + "/new"),
+                    "description": "Build <1>", "version_id": "18"}
+            response = await client.post(path, headers=key, data=data, files={"files[]": ("日本.txt", b"Build 1")})
+            self.assertEqual(302, response.status_code)
+            self.assertIn("Build &lt;1&gt;", (await client.get(path, headers=key)).text)
+            aid = self.db.execute("SELECT id FROM attachments WHERE container_type='Version'").fetchone()[0]
+            disk = self._disk_file(root, aid)
+            url = "/versions/18"
+            for fmt in (".json", ".xml"):
+                self.assertEqual(422, (await client.delete(url + fmt, headers=key)).status_code)
+            delete = {"revision": await self._group_revision(client, key, url + "/edit"), "confirm": "1", "_method": "delete"}
+            self.assertEqual(422, (await client.post(url, headers=key, data=delete)).status_code)
+            self.assertEqual(b"Build 1", disk.read_bytes())
+            remove = path + f"/{aid}/delete"
+            data = {"revision": await self._group_revision(client, key, path), "confirm": "1"}
+            self.db.executescript("UPDATE attachments SET description='Changed' WHERE container_type='Version';")
+            self.assertEqual(409, (await client.post(remove, headers=key, data=data)).status_code)
+            data["revision"] = await self._group_revision(client, key, path)
+            self.assertEqual(404, (await client.post(path + "/1/delete", headers=key, data=data)).status_code)
+            self.assertEqual(302, (await client.post(remove, headers=key, data=data)).status_code)
+            self.assertFalse(disk.exists())
+            self.assertEqual(409, (await client.post(url, headers=key, data=delete)).status_code)
+            self.assertEqual(204, (await client.delete(url + ".json", headers=key)).status_code)
 
     async def test_roadmap_gates_visibility_export_and_filters(self):
         oauth, key = self._roadmap_credentials()

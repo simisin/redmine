@@ -16,7 +16,6 @@ from python_core_issues import project_access
 from python_core_journals import journal_update
 from python_core_projects import VERSION_SHARING, InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
 from python_core_resources import issue_project_access, issue_resource_access
-from python_core_storage import FileChanges
 from python_core_versions import read_versions
 from python_core_webhooks import enqueue_issue, enqueue_version
 from python_core_write_fields import decode_record, delete_fields, materialize_issue_fields, prepare_fields, save_fields
@@ -93,15 +92,14 @@ def _attributes(db, pid, vid, attrs, caller, errors):
     return current, values
 
 
-def _delete(db, project, vid, storage, hooks, now):
+def _delete(db, project, vid, hooks, now):
     if db.execute("""
         SELECT 1 WHERE EXISTS (SELECT 1 FROM issues WHERE fixed_version_id=?)
-        OR (? AND EXISTS (SELECT 1 FROM attachments WHERE container_type='Version' AND container_id=?))
+        OR EXISTS (SELECT 1 FROM attachments WHERE container_type='Version' AND container_id=?)
         OR EXISTS (SELECT 1 FROM custom_values cv JOIN custom_fields f ON f.id=cv.custom_field_id
                    WHERE f.field_format='version' AND cv.value=?)
-    """, (vid, storage.root is None, vid, str(vid))).fetchone():
+    """, (vid, vid, str(vid))).fetchone():
         return WriteResponse(422)
-    storage.remove_container(db, "Version", vid)
     delete_fields(db, "Version", vid)
     db.execute("UPDATE projects SET default_version_id=NULL WHERE default_version_id=?", (vid,))
     if hooks:
@@ -175,12 +173,11 @@ def insert_version(db, pid, values, stamp):
 
 
 def change_version(path: Path, route: re.Match, method: str, credential: tuple[bytes, bytes],
-                   query: bytes, headers: list, body: bytes, language: bytes, *, host: bytes, files=None) -> WriteResponse:
+                   query: bytes, headers: list, body: bytes, language: bytes, *, host: bytes) -> WriteResponse:
     if query or method == "DELETE" and body:
         raise InvalidProjectQuery
     attrs = decode_record("version", headers, body)
-    with (FileChanges(path, files) as storage,
-          authenticated_snapshot(path, credential, operation=OPERATIONS[method]) as (db, caller)):
+    with authenticated_snapshot(path, credential, operation=OPERATIONS[method]) as (db, caller):
         try:
             project, roles, modules, grants = issue_resource_access(db, route, caller, versions=True, write=True)
         except ProjectNotFound:
@@ -188,16 +185,16 @@ def change_version(path: Path, route: re.Match, method: str, credential: tuple[b
         except ProjectUnavailable:
             return WriteResponse(403)
         vid = int(route["version"]) if route["version"] else None
-        return save_version(db, caller, project, roles, modules, grants, vid, attrs, method, storage,
+        return save_version(db, caller, project, roles, modules, grants, vid, attrs, method,
                             language, route["format"], host)
 
 
-def save_version(db, caller, project, roles, modules, grants, vid, attrs, method, storage, language, format_name, host):
+def save_version(db, caller, project, roles, modules, grants, vid, attrs, method, language, format_name, host):
     hooks = db.execute("SELECT 1 FROM settings WHERE name='webhooks_enabled' AND value='1'").fetchone()
     pid = project["id"]
     now = datetime.now(UTC)
     if method == "DELETE":
-        return _delete(db, project, vid, storage, hooks, now)
+        return _delete(db, project, vid, hooks, now)
     stamp = now.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
     errors = []
     changes = prepare_fields(db, "Version", pid, vid, attrs, roles, caller.admin, now.date(), errors)

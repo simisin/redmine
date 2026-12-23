@@ -93,7 +93,6 @@ def _preflight(path, root, credential, *params):
 
 
 def _store(path, root, credential, uid, data, filename, media, fmt, language):
-    digest = hashlib.sha256(data).hexdigest()
     with (FileChanges(path, root) as storage,
           authenticated_snapshot(path, credential, operation=WriteOperation.UPLOAD) as (db, caller)):
         if caller.user["id"] != uid:
@@ -101,14 +100,20 @@ def _store(path, root, credential, uid, data, filename, media, fmt, language):
         error = _check_upload(db, caller, len(data), filename, media, fmt, language)
         if error:
             return error
-        now = datetime.now(UTC)
-        directory, name = storage.store(db, filename, data, digest, now)
-        aid = db.execute("""
-            INSERT INTO attachments(author_id,filename,disk_filename,disk_directory,filesize,content_type,
-                                    digest,downloads,created_on)
-            VALUES(?,?,?,?,?,?,?,0,?)
-        """, (uid, filename, name, directory, len(data), media, digest, now.strftime("%Y-%m-%d %H:%M:%S"))).lastrowid
+        aid, digest = stage_file(db, storage, uid, data, filename, media)
         return WriteResponse(201, document("upload", {"id": aid, "token": f"{aid}.{digest}"}, fmt))
+
+
+def stage_file(db, storage, uid, data, filename, media):
+    digest = hashlib.sha256(data).hexdigest()
+    now = datetime.now(UTC)
+    directory, name = storage.store(db, filename, data, digest, now)
+    aid = db.execute("""
+        INSERT INTO attachments(author_id,filename,disk_filename,disk_directory,filesize,content_type,
+                                digest,downloads,created_on)
+        VALUES(?,?,?,?,?,?,?,0,?)
+    """, (uid, filename, name, directory, len(data), media, digest, now.strftime("%Y-%m-%d %H:%M:%S"))).lastrowid
+    return aid, digest
 
 
 async def upload(path, root, route, credential, query, headers, length, language, receive):
@@ -127,6 +132,13 @@ async def upload(path, root, route, credential, query, headers, length, language
     uid, error = await asyncio.to_thread(_preflight, path, root, credential, length, *fields)
     if error:
         return error
+    data = await receive_upload(receive, length)
+    if not isinstance(data, bytearray):
+        return data
+    return await asyncio.to_thread(_store, path, root, credential, uid, data, *fields)
+
+
+async def receive_upload(receive, length):
     data = bytearray()
     try:
         async with asyncio.timeout(60):
@@ -146,7 +158,7 @@ async def upload(path, root, route, credential, query, headers, length, language
         return WriteResponse(408)
     if len(data) != length:
         return WriteResponse(400)
-    return await asyncio.to_thread(_store, path, root, credential, uid, data, *fields)
+    return data
 
 
 def _authorize(db, row, caller, deleting):

@@ -221,7 +221,8 @@ def _replace_toc(markup, headings):
 class HeadingTargets:
     """Resolve forward references after all pages have claimed their document IDs."""
 
-    def __init__(self, reserved=(), multiple=False, reserved_pattern=None):
+    def __init__(self, reserved=(), multiple=False, reserved_pattern=None, *, prefix=""):
+        self.prefix = prefix
         self.reserved_pattern = reserved_pattern
         self.used = set(reserved)
         self.multiple = multiple
@@ -230,7 +231,7 @@ class HeadingTargets:
         self.counts = Counter()
 
     def _base(self, page, anchor):
-        return (page + "_" if self.multiple else "") + anchor
+        return self.prefix + (page + "_" if self.multiple else "") + anchor
 
     def allocate(self, page, anchor):
         base = self._base(page, anchor or "heading")
@@ -719,6 +720,27 @@ def _format(text, formatting):
     raise ValueError("Unknown Wiki formatter")
 
 
+def release_fragments(releases, formatting, issues):
+    """Keep each embedded Wiki in its own heading namespace and share expansion limits."""
+    expansions = Expansions({}, issues=issues)
+    remaining = MAX_OUTPUT
+    fragments = {}
+    for group in releases:
+        expansions.pages = {int(pid): source for pid, source in group["includes"].items()}
+        for vid, page_id in group["versions"].items():
+            source = group["pages"][str(page_id)]
+            targets = HeadingTargets(prefix=f"release-{vid}-")
+            parser = WikiMarkup(source["current"][1], group["links"], targets=targets, images=source.get("images"),
+                                recent=group["recent"], expansions=expansions)
+            parser.feed_source(source["text"], formatting)
+            fragment = targets.resolve(parser.result().encode())
+            remaining -= len(fragment)
+            if remaining < 0:
+                raise ValueError("Excessive roadmap markup")
+            fragments[vid] = fragment.decode()
+    return json.dumps(fragments, ensure_ascii=False).encode()
+
+
 def issue_fragments(blocks, formatting, links, images, attachments, includes, issues, recent):
     """Keep headings, attachment scope and expansion limits consistent across a single issue."""
     # Keep hidden journal numbers unavailable as heading targets without passing any hidden IDs.
@@ -867,6 +889,8 @@ if __name__ == "__main__":
     if "issue_table" in payload:
         from python_core_issue_export import pdf_markup
         result = offline_pdf(pdf_markup(**payload["issue_table"]))
+    elif "releases" in payload:
+        result = release_fragments(**payload)
     elif "blocks" in payload:
         result = issue_fragments(**payload)
     else:

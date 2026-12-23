@@ -7,7 +7,6 @@ from urllib.parse import parse_qsl
 
 from python_catalog import MAX_ROWS
 from python_core_group_admin import STYLE
-from python_core_issue_bulk_form import page
 from python_core_issue_list import _select
 from python_core_issues import _marks, descendant_estimates, done_ratio, project_access
 from python_core_locale import anonymous_locale, caller_language, format_date, language_settings
@@ -15,7 +14,7 @@ from python_core_membership_writes import bounded_rows
 from python_core_projects import VERSION_SHARING, InvalidProjectQuery
 from python_core_role_admin import _check
 from python_core_time_html import _hidden
-from python_core_versions import read_versions
+from python_core_release_content import release_page
 from python_core_wiki_export import WikiDocument
 from python_core_wiki_render import MAX_OUTPUT, _start
 from python_core_writes import unique_fields
@@ -28,7 +27,9 @@ CSS = STYLE + """
 .release li{padding:.45rem 0}.release ul{padding-left:1.3rem}.release del{color:#52647a}
 .release small{font-variant-numeric:tabular-nums}.late{color:#97291f;font-weight:bold}
 .options label.check{display:flex;flex-flow:row;align-items:center;gap:.55rem}.options{display:flex;gap:.6rem 1rem;align-items:center;flex-wrap:wrap}.release .entry div{min-width:0}
-.release .entry span{font-size:.9rem}.release dt{font-weight:bold}.release dd{margin:0 0 .6rem}
+.release .entry span{font-size:.9rem}.release .wiki{border-left:.22rem solid #87b9af;padding-left:1rem;margin-bottom:1rem}
+.release .wiki :is(img,pre,table){max-width:100%;overflow:auto}.release .wiki table{display:block}
+.release .wiki :is(h1,h2){font-size:1.15rem}.release-files h3{font-size:1rem}.release dt{font-weight:bold}.release dd{margin:0 0 .6rem}
 """
 
 
@@ -47,7 +48,7 @@ def _issues(db, access, ids, *, detail=False):
     condition, args = access.visible()
     order = "" if detail else "p.lft,"
     rows = bounded_rows(db, f"""
-        SELECT i.id,i.fixed_version_id,i.project_id,i.tracker_id,i.subject,i.estimated_hours,i.done_ratio,
+        SELECT i.id,i.fixed_version_id,i.project_id,i.tracker_id,i.subject,i.estimated_hours,i.done_ratio,i.done_ratio AS stored_ratio,
                i.lft,i.rgt,s.default_done_ratio,i.author_id,i.assigned_to_id,s.is_closed,s.name AS status,k.name AS tracker,
                e.name AS priority,c.name AS category,i.status_id,i.priority_id,i.category_id
         FROM issues i JOIN projects p ON p.id=i.project_id JOIN trackers k ON k.id=i.tracker_id
@@ -128,7 +129,7 @@ def _filters(db, pid, query):
     return trackers, selected, subs, "completed" in params
 
 
-def roadmap(db, caller, project, query, today, manage):
+def roadmap(db, caller, project, query, today, manage, content, language):
     pid = project["id"]
     trackers, selected, subs, completed = _filters(db, pid, query)
     access = project_access(db, caller=caller)
@@ -151,7 +152,7 @@ def roadmap(db, caller, project, query, today, manage):
                   {"0": "This project", "1": "Include subprojects"}, subs),
                   _check("completed", "1", "Show completed", completed), '<button>Apply</button></div></form>'])
     past = []
-    shown = 0
+    shown = {}
     for version in entries:
         vid = version["id"]
         rows = grouped[vid]
@@ -165,14 +166,14 @@ def roadmap(db, caller, project, query, today, manage):
                               (due and due[:10] < today and all(r["is_closed"] for r in rows))):
             past.append(f'<li>{title}</li>')
             continue
-        shown += 1
-        parts.extend([f'<section class="release"><h2>{title}</h2>', _summary(version, rows, today),
+        shown[vid] = version
+        parts.extend([f'<section class="release" id="version-{vid}"><h2>{title}</h2>', _summary(version, rows, today), vid,
                       _links(links), "</section>"])
     if past:
         parts.extend(["<details><summary>Completed versions</summary><ul>", *reversed(past), "</ul></details>"])
     if not shown and not past:
         parts.append("<p>No versions match these filters.</p>")
-    return page(parts)
+    return release_page(db, caller, access, shown, parts, content, language)
 
 
 def _groups(db, rows, access, group, language):
@@ -190,7 +191,7 @@ def _groups(db, rows, access, group, language):
     return "".join(result)
 
 
-def detail(db, caller, project, roles, vid, group, today, language, *, text, manage):
+def detail(db, caller, project, vid, group, today, language, *, text, manage, content):
     if group not in GROUPS:
         raise InvalidProjectQuery
     pid = project["id"]
@@ -209,27 +210,24 @@ def detail(db, caller, project, roles, vid, group, today, language, *, text, man
             raise ValueError("Excessive version export")
         filename = version["name"].replace("/", "_").replace("\\", "_") + ".txt"
         return WikiDocument(data, "txt", filename)
-    item = read_versions(db, pid, str(vid), caller, roles, False)[0]
-    parts = [_start(item["name"], CSS), f'<nav><a href="/projects/{project["identifier"]}/roadmap">Roadmap</a>',
+    parts = [_start(version["name"], CSS), f'<nav><a href="/projects/{project["identifier"]}/roadmap">Roadmap</a>',
              f'<a href="/versions/{vid}.txt">Export text</a>']
     if manage:
         parts.append(f'<a href="/versions/{vid}/edit">Edit version</a>')
-    parts.extend([f'</nav><section class="release"><h1>{escape(item["name"])}</h1>',
-                  _summary(version, rows, today), "<dl>"])
-    for field in item.get("custom_fields", []):
-        value = field.get("value")
-        label = ", ".join(map(str, value)) if isinstance(value, list) else str(value or "")
-        parts.append(f'<dt>{escape(field["name"])}</dt><dd>{escape(label)}</dd>')
-    parts.append("</dl>")
-    if pid in access.show_hours:
+    parts.extend([f'</nav><section class="release"><h1>{escape(version["name"])}</h1>',
+                  _summary(version, rows, today), vid])
+    estimate = sum(row["estimated_hours"] or 0 for row in rows)
+    if estimate or pid in access.show_hours:
+        remaining = sum((r["estimated_hours"] or 0) * (100 - (r["stored_ratio"] or 0)) / 100 for r in rows)
+        parts.append(f'<p>{estimate:g} h estimated · {remaining:g} h remaining</p>')
+    if pid in access.time_projects:
         condition, args = access.time_scope()
         ids = [row["id"] for row in rows]
         spent = db.execute(f"""
             SELECT total(t.hours) FROM time_entries t WHERE t.issue_id IN ({_marks(ids)}) AND {condition}
         """, (*ids, *args)).fetchone()[0]
-        estimate = sum(row["estimated_hours"] or 0 for row in rows)
-        parts.append(f'<p>{estimate:g} h estimated · {spent:g} h spent</p>')
+        parts.append(f'<p>{spent:g} h spent</p>')
     parts.extend([f'<form class="options" action="/versions/{vid}" method="get">',
                   _select("status_by", "Group by", GROUPS, group), '<button>Group</button></form>',
                   _groups(db, rows, access, group, language), "<h2>Related issues</h2>", _links(rows), "</section>"])
-    return page(parts)
+    return release_page(db, caller, access, {vid: version}, parts, content, language)
