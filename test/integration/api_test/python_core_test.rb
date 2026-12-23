@@ -1762,6 +1762,66 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'native management lists and jump results match Rails projects' do
+    log_user('admin', 'admin')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    archived = Project.find(2)
+    previous = archived.status
+    archived.update_column(:status, Project::STATUS_ARCHIVED)
+    paths = %w[/admin/projects?set_filter=1&sort=name /admin/projects?set_filter=1&f%5B%5D=&sort=name
+               /admin/projects?set_filter=1&status=9
+               /projects/autocomplete.js?q=cook /projects/autocomplete.js?q=nonexistent]
+    results = native_responses(paths, :auth_headers => {'X-Redmine-API-Key' => token.value})
+    paths.zip(results).each do |path, result|
+      get path, :xhr => path.include?('autocomplete.js')
+      assert_response :success, path
+      assert_equal response.status, result['status'], path
+      body = result.fetch('directory_body')
+      if path.start_with?('/admin')
+        ids = response.parsed_body.css('table.projects tbody tr[id]').map {|row| row['id'].delete_prefix('project-')}
+        expected = ids.map {|id| Project.find(id).name}
+        assert_not_empty expected
+        assert_equal expected, Nokogiri::HTML(body).css('table tbody td:first-child').map {|cell| cell.children.first.text}
+      else
+        assert_includes body, 'project-jump'
+        assert_includes response.body, 'project-jump'
+        Project.pluck(:name).each do |name|
+          assert_equal response.body.include?(name), body.include?(name), name
+        end
+        assert_equal response.body.include?('No data to display'), body.include?('No data to display')
+      end
+    end
+  ensure
+    archived&.update_column(:status, previous)
+    token&.destroy!
+    User.current = nil
+  end
+
+  test 'native management status changes match Rails project hierarchy' do
+    log_user('admin', 'admin')
+    token = Token.create!(:user => User.find(1), :action => 'api')
+    changes = %w[close reopen archive unarchive].map {|action| "/projects/ecookbook/#{action}"}
+    paths = changes.flat_map {|target| ['/admin/projects?set_filter=1&f%5B%5D=', target]}
+    writes = changes.flat_map {|_| [['GET', nil], ['POST', {}]]}
+    results = native_responses(paths, :auth_headers => {'X-Redmine-API-Key' => token.value},
+                               :writes => writes, :stored_state => PROJECT_STATE)
+    Project.transaction do
+      changes.zip(results.each_slice(2)).each do |path, (menu, result)|
+        assert_equal 200, menu['status'], path
+        post path
+        assert_response :redirect
+        assert_equal response.status, result['status'], path
+        PROJECT_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
+          assert_equal Project.connection.select_rows(sql), rows, sql
+        end
+      end
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native directory board list saved query and exports match Rails project selection' do
     log_user('admin', 'admin')
     token = Token.create!(:user => User.find(1), :action => 'api')
@@ -7953,7 +8013,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            issue_write_mode=mode, issue_update_mode=mode, issue_delete_mode=mode,
                            news_write_mode=mode, news_comment_mode=mode, document_write_mode=mode,
                            wiki_mode=mode, wiki_write_mode=mode, wiki_action_mode=mode,
-                           directory_mode=mode, overview_mode=mode, activity_mode=mode, preference_write_mode=mode,
+                           directory_mode=mode, project_admin_mode=mode, overview_mode=mode, activity_mode=mode, preference_write_mode=mode,
                            forum_mode=mode, forum_write_mode=mode,
                            news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
                            file_write_mode=mode, document_attachment_mode=mode,
@@ -7993,6 +8053,12 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           request_headers.append((b"origin", b"https://www.example.com"))
                       elif (path.startswith(("/roles", "/workflows", "/trackers", "/issue_statuses", "/custom_fields", "/enumerations", "/versions/", "/issue_categories/")) or path.startswith("/projects/") and (path.count("/") == 2 or path.endswith(("/enumerations", "/versions", "/versions/close_completed", "/issue_categories")))) and not path.endswith((".json", ".xml")):
                           body = urlencode(dict(params, revision=output[-1]["settings_revision"]), doseq=True).encode()
+                          media = b"application/x-www-form-urlencoded"
+                          request_headers.append((b"origin", b"https://www.example.com"))
+                      elif output and path.endswith(("/close", "/reopen", "/archive", "/unarchive")) and path.startswith("/projects/"):
+                          form = output[-1]["directory_body"].split(f'action="{path}"')[1].split("</form>")[0]
+                          revision = form.split('name="revision" value="')[1].split('"')[0]
+                          body = urlencode(dict(params, revision=revision)).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
                       elif path == "/projects":
@@ -8195,7 +8261,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           ).fetchall()
               if credentials:
                   result["digest"] = hashlib.sha256(response).hexdigest()
-                  if path in ("/projects", "/projects.csv", "/projects.atom", "/projects/new"):
+                  if path in ("/projects", "/projects.csv", "/projects.atom", "/projects/new", "/admin/projects", "/projects/autocomplete.js"):
                       result["directory_body"] = response.decode()
                   if path == "/projects/ecookbook" or path.endswith(("/activity", "/activity.atom")):
                       result["dashboard_html"] = response.decode()

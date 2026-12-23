@@ -11,7 +11,7 @@ from python_core_issue_columns import _preferences
 from python_core_issues import _list_sizes, _marks
 from python_core_membership_writes import bounded_rows
 from python_core_projects import (
-    SELECT, SORT_COLUMNS, InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_visibility,
+    ALL_PROJECTS, SELECT, SORT_COLUMNS, InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_visibility,
 )
 from python_core_queries import custom_condition, saved_filters, saved_query, saved_sort
 from python_core_ranges import range_condition, short_filter
@@ -44,6 +44,8 @@ def parameters(query, csv):
     allowed = PARAMS | FIELDS | ({"encoding", "field_separator"} if csv else set())
     for key, value in pairs:
         if key in ("f[]", "c[]") or MULTI.fullmatch(key) and key.startswith("v[") and key.endswith("[]"):
+            if key == "f[]" and not value:
+                params.setdefault(key, [])
             if value or key.startswith("v["):
                 params.setdefault(key, []).append(value)
         elif key in allowed or re.fullmatch(r"cf_[1-9][0-9]*|op\[[a-z_0-9]+\]", key):
@@ -55,19 +57,19 @@ def parameters(query, csv):
     return params
 
 
-def _queries(db, caller, params, settings):
-    # Query.visible? includes role-shared global queries, but never admin-only query types.
+def _queries(db, caller, params, settings, admin):
+    kind = "ProjectAdminQuery" if admin else "ProjectQuery"
     names = {}
     for qid, title in bounded_rows(db, """
-        SELECT id,name FROM queries WHERE type='ProjectQuery' AND project_id IS NULL AND (
+        SELECT id,name FROM queries WHERE type=? AND project_id IS NULL AND (
             ? OR visibility=2 OR (visibility=0 AND user_id=?) OR (visibility=1 AND EXISTS (
                 SELECT 1 FROM queries_roles qr JOIN member_roles mr ON mr.role_id=qr.role_id
                 JOIN members m ON m.id=mr.member_id JOIN projects p ON p.id=m.project_id
                 WHERE qr.query_id=queries.id AND m.user_id=? AND p.status<>9)))
-        ORDER BY name,id""", (caller.admin, caller.uid, caller.uid), MAX_ROWS):
+        ORDER BY name,id""", (kind, caller.admin, caller.uid, caller.uid), MAX_ROWS):
         names[str(qid)] = title
     raw = params.get("query_id")
-    if not raw and "set_filter" not in params and not params.get("without_default"):
+    if not admin and not raw and "set_filter" not in params and not params.get("without_default"):
         pref = db.execute("SELECT others FROM user_preferences WHERE user_id=?", (caller.uid,)).fetchone()
         match = re.search(r"^:default_project_query: ['\"]?([1-9][0-9]*)['\"]?$", pref[0] or "", re.M) if pref else None
         if match and match[1] in names:
@@ -78,7 +80,7 @@ def _queries(db, caller, params, settings):
                 raw = site
     if not raw:
         return names, None
-    saved_query(db, "ProjectQuery", raw, None, caller, {})
+    saved_query(db, kind, raw, None, caller, {})
     if raw not in names:
         raise ProjectNotFound
     params["query_id"] = raw
@@ -107,9 +109,10 @@ def _columns(settings, params, row, fields):
     return available, selected or {"name": COLUMNS["name"]}
 
 
-def _filters(params, saved, fields):
+def _filters(params, saved, fields, admin):
     filters = saved_filters(saved["filters"]) if saved and saved["filters"] else {}
-    if not saved and "set_filter" not in params and not params.get("without_default"):
+    default_active = "f[]" not in params if admin else "set_filter" not in params and not params.get("without_default")
+    if not saved and default_active:
         filters["status"] = ("=", ["1"])
     allowed = FIELDS | fields.keys()
     keys = params.get("f[]", [])
@@ -136,7 +139,7 @@ def _filters(params, saved, fields):
     return filters
 
 
-def _condition(key, expr, args, today, fields, mine, bookmarks):
+def _condition(key, expr, args, today, fields, mine, bookmarks, statuses):
     if key in fields:
         prefix, condition = custom_condition(fields[key], expr, args, today)
         return (f"{prefix}EXISTS (SELECT 1 FROM custom_values v WHERE v.customized_type='Project' "
@@ -159,7 +162,7 @@ def _condition(key, expr, args, today, fields, mine, bookmarks):
             ids.update(mine if value == "mine" else bookmarks)
         elif key in ("id", "parent_id"):
             ids.add(identifier(value))
-        elif value in (("1", "5") if key == "status" else ("0", "1")):
+        elif value in (statuses if key == "status" else ("0", "1")):
             ids.add(int(value))
         else:
             raise InvalidProjectQuery
@@ -205,8 +208,10 @@ class Directory:
     saved: object
 
 
-def directory(db, caller, params, fmt, settings):
-    queries, saved = _queries(db, caller, params, settings)
+def directory(db, caller, params, fmt, settings, *, admin=False):
+    if admin and (not caller.admin or fmt):
+        raise ProjectUnavailable
+    queries, saved = _queries(db, caller, params, settings, admin)
     fields = {f'cf_{row["id"]}': row for row in bounded_rows(db, """
         SELECT id,name,field_format,is_filter FROM custom_fields
         WHERE type='ProjectCustomField' AND visible=1 ORDER BY position,id""", (), MAX_ROWS)}
@@ -216,7 +221,7 @@ def directory(db, caller, params, fmt, settings):
         match = re.search(r"^:display_type: (board|list)$", saved["options"] or "", re.M)
         if match:
             display = match[1]
-    display = params.get("display_type", display)
+    display = "list" if admin else params.get("display_type", display)
     group = params.get("group_by", (saved["group_by"] if saved else None) or "")
     sort = params.get("sort", saved_sort(saved["sort_criteria"], "") if saved else "")
     if display not in ("list", "board") or group not in ("", "is_public"):
@@ -226,17 +231,18 @@ def directory(db, caller, params, fmt, settings):
     parent, parent_args = project_visibility("parent", caller)
     visible, bindings = project_visibility("p", caller)
     args = [*parent_args, *bindings]
-    conditions = [visible, "p.status IN (1,5)"]
+    statuses = ("1", "5", "9", "10") if admin else ("1", "5")
+    conditions = [visible] if admin else [visible, "p.status IN (1,5)"]
     today = local_day(db, caller.uid, datetime.now(UTC))
     try:
-        for key, expr in _filters(params, saved, fields).items():
-            conditions.append(_condition(key, expr, args, today, fields, mine, bookmarks))
+        for key, expr in _filters(params, saved, fields, admin).items():
+            conditions.append(_condition(key, expr, args, today, fields, mine, bookmarks, statuses))
     except ValueError as exc:
         raise InvalidProjectQuery from exc
     if len(args) > MAX_VALUES:
         raise InvalidProjectQuery
     order = _order(sort, group, fmt == "atom")
-    source = SELECT.format(parent_visible=parent) + " WHERE " + " AND ".join(f"({c})" for c in conditions)
+    source = (ALL_PROJECTS if admin else SELECT).format(parent_visible=parent) + " WHERE " + " AND ".join(f"({c})" for c in conditions)
     page = identifier(params.get("page", "1"))
     per_page = identifier(params["per_page"]) if "per_page" in params else _list_sizes(db)[0]
     if per_page > MAX_ROWS or page > 10_000_000:

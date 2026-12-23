@@ -28,13 +28,13 @@ SORT_COLUMNS = {
     "created_on": "created_on", "updated_on": "updated_on",
 }
 INDEX_PARAMETERS = {"page", "offset", "limit", "sort", "nometa", "status", "include", "id", "is_public"}
-SELECT = """
+ALL_PROJECTS = """
     SELECT p.id, p.name, p.identifier, p.description, p.homepage, p.status, p.is_public,
            p.inherit_members, p.created_on, p.updated_on, p.default_version_id,
            p.default_assigned_to_id, parent.id AS parent_id, parent.name AS parent_name
     FROM projects p LEFT JOIN projects parent ON parent.id = p.parent_id
-        AND parent.status IN (1, 5) AND {parent_visible}
 """
+SELECT = ALL_PROJECTS + " AND parent.status IN (1, 5) AND {parent_visible}"
 
 
 class InvalidProjectQuery(Exception):
