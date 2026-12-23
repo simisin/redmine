@@ -67,6 +67,7 @@ from python_core_user_deletion import delete_user
 from python_core_user_import import load_cipher
 from python_core_user_writes import change_user
 from python_core_users import DEFAULT_AVATAR_SERVER, USER_PATH, read_user, read_user_index
+from python_core_forums import Options as ForumOptions, forum_route, forums, methods as forum_methods, multipart as forum_upload
 from python_core_content_pages import Options as ContentOptions, content_methods, content_page, content_route
 from python_core_project_files import PROJECT_FILES, project_files
 from python_core_release_content import ReleaseOptions
@@ -118,6 +119,7 @@ class PythonCore:
                  workflow_mode: str = "off", workflow_write_mode: str = "off", group_mode: str = "off",
                  relation_mode: str = "off", category_mode: str = "off", version_mode: str = "off",
                  wiki_mode: str = "off", wiki_write_mode: str = "off", wiki_action_mode: str = "off",
+                 forum_mode: str = "off", forum_write_mode: str = "off",
                  news_mode: str = "off", document_mode: str = "off",
                  file_mode: str = "off", attachment_mode: str = "off", search_mode: str = "off",
                  catalog_mode: str = "off", user_index_mode: str = "off", custom_field_mode: str = "off",
@@ -145,7 +147,8 @@ class PythonCore:
                  roadmap_mode, roadmap_write_mode, field_admin_mode, field_admin_write_mode,
                  membership_mode, role_mode, role_write_mode, workflow_mode, workflow_write_mode,
                  group_mode, relation_mode, category_mode, version_mode,
-                 wiki_mode, wiki_write_mode, wiki_action_mode, news_mode, document_mode, file_mode, attachment_mode, search_mode,
+                 wiki_mode, wiki_write_mode, wiki_action_mode, forum_mode, forum_write_mode,
+                 news_mode, document_mode, file_mode, attachment_mode, search_mode,
                  catalog_mode, user_index_mode, user_write_mode, user_delete_mode, user_bulk_mode, user_import_mode,
                  custom_field_mode, profile_mode, watcher_mode,
                  category_write_mode, version_write_mode, relation_write_mode, time_entry_write_mode, membership_write_mode,
@@ -191,6 +194,8 @@ class PythonCore:
         self.wiki_mode = wiki_mode
         self.wiki_write_mode = wiki_write_mode
         self.wiki_action_mode = wiki_action_mode
+        self.forum_mode = forum_mode
+        self.forum_write_mode = forum_write_mode
         self.news_mode = news_mode
         self.document_mode = document_mode
         self.file_mode = file_mode
@@ -283,7 +288,9 @@ class PythonCore:
         member_page = MEMBER_ADMIN.fullmatch(path) if self.membership_mode != "off" else None
         file_page = PROJECT_FILES.fullmatch(path) if self.file_mode != "off" else None
         content = content_route(path, scope.get("query_string", b""), self.news_mode, self.document_mode)
-        streaming = binary or (content and content["upload"]) or (file_page and method == "POST" and not file_page["id"])
+        forum = forum_route(path, scope.get("query_string", b"")) if self.forum_mode != "off" else None
+        streaming = (binary or forum_upload(forum, method, headers) or content and content["upload"]
+                     or file_page and method == "POST" and not file_page["id"])
         field_page = FIELD_ADMIN.fullmatch(path) if self.field_admin_mode != "off" else None
         if field_page and field_page["settings"] == "settings":
             raw_tab = scope.get("query_string", b"")
@@ -293,7 +300,7 @@ class PythonCore:
         role_page = ROLE_ADMIN.fullmatch(path) if self.role_mode != "off" else None
         settings = PROJECT_SETTINGS.fullmatch(path) if self.project_mode != "off" else None
         roadmap = roadmap_route(path, scope.get("query_string", b"")) if self.roadmap_mode != "off" else None
-        if field_page or roadmap:
+        if field_page or roadmap or forum:
             settings = None
         if settings and member_page:
             raw_tab = scope.get("query_string", b"")
@@ -301,7 +308,7 @@ class PythonCore:
                 settings = None
         if settings and not settings["view"] and method in ("GET", "HEAD"):
             settings = None
-        admin_page = (settings or content or file_page or roadmap or field_page or workflow_page or role_page or member_page or group_page
+        admin_page = (settings or forum or content or file_page or roadmap or field_page or workflow_page or role_page or member_page or group_page
                       or (USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None))
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
@@ -416,6 +423,8 @@ class PythonCore:
         allowed = ("GET", "HEAD")
         if settings:
             allowed = ("GET", "HEAD") if settings["view"] else ("POST", "PATCH", "PUT")
+        elif forum:
+            allowed = forum_methods(forum)
         elif content:
             allowed = content_methods(content)
         elif file_page:
@@ -560,6 +569,8 @@ class PythonCore:
                 mode = "off"
                 if settings:
                     mode = self.project_mode
+                elif forum:
+                    mode = self.forum_mode
                 elif content:
                     mode = self.news_mode if content["module"] == "news" else self.document_mode
                 elif file_page:
@@ -673,7 +684,18 @@ class PythonCore:
                     if file_page or roadmap:
                         file_writes = (self.files is not None and _accepts(self.file_write_mode, header)
                                        and _accepts(self.attachment_write_mode, header))
-                    if content:
+                    if forum:
+                        options = ForumOptions(
+                            _accepts(self.forum_write_mode, header),
+                            self.files if _accepts(self.attachment_write_mode, header) else None,
+                            self.files is not None and _accepts(self.download_mode, header),
+                            _accepts(self.wiki_mode, header), _accepts(self.issue_mode, header), self.thumbnails,
+                        )
+                        result = await forums(
+                            self.database, credential, forum, method, raw_query, language, headers, self.host,
+                            options, receive, length, self.uploads, bytes(payload),
+                        )
+                    elif content:
                         news = content["module"] == "news"
                         writable = _accepts(self.news_write_mode if news else self.document_write_mode, header)
                         storage = self.files if _accepts(self.attachment_write_mode, header) else None
@@ -694,7 +716,7 @@ class PythonCore:
                             self.files is not None and _accepts(self.download_mode, header),
                             _accepts(self.roadmap_mode, header), receive, length, self.uploads, bytes(payload),
                         )
-                    if content or file_page:
+                    if forum or content or file_page:
                         if result is None:
                             return
                         if isinstance(result, WikiDocument):
@@ -1050,6 +1072,8 @@ def create_app() -> PythonCore:
         wiki_write_mode=os.environ.get("REDMINE_PYTHON_CORE_WIKI_WRITE_MODE", "off"),
         wiki_action_mode=os.environ.get("REDMINE_PYTHON_CORE_WIKI_ACTION_MODE", "off"),
         wiki_mode=os.environ.get("REDMINE_PYTHON_CORE_WIKI_MODE", "off"),
+        forum_mode=os.environ.get("REDMINE_PYTHON_CORE_FORUM_MODE", "off"),
+        forum_write_mode=os.environ.get("REDMINE_PYTHON_CORE_FORUM_WRITE_MODE", "off"),
         news_mode=os.environ.get("REDMINE_PYTHON_CORE_NEWS_MODE", "off"),
         document_mode=os.environ.get("REDMINE_PYTHON_CORE_DOCUMENT_MODE", "off"),
         file_mode=os.environ.get("REDMINE_PYTHON_CORE_FILE_MODE", "off"),

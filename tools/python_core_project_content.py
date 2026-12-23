@@ -107,7 +107,7 @@ def _inventory(ids):
 def _schema_guard(db, blockers, repos):
     known = set(DIRECT) | PROTECTED | {
         "python_project_deletions", "python_file_notifications", "python_content_notifications",
-        "python_webhook_deliveries", "python_wiki_notifications",
+        "python_webhook_deliveries", "python_wiki_notifications", "python_forum_notifications",
     }
     tables = db.execute("SELECT name,sql FROM sqlite_master WHERE type='table' LIMIT 513").fetchall()
     if len(tables) > 512:

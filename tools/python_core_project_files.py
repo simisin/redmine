@@ -126,14 +126,16 @@ def _list(db, project, caller, query, language, downloads, writable, roadmap):
     return page(parts)
 
 
-def multipart_files(headers, data):
+def multipart_files(headers, data, *, form_names=None):
+    names = form_names if form_names is not None else {"revision", "version_id", "description"}
     media = next(v for k, v in headers if k == b"content-type")
     match = re.fullmatch(rb'multipart/form-data;\s*boundary=([a-zA-Z0-9_-]{1,70})', media, re.I)
     if not match:
         raise InvalidProjectQuery
     boundary = b"--" + match[1]
-    chunks = data.split(boundary, MAX_FILES + 5)
-    if chunks[0] or chunks[-1] not in (b"--", b"--\r\n") or len(chunks) > MAX_FILES + 5:
+    limit = MAX_FILES + len(names) + 2
+    chunks = data.split(boundary, limit)
+    if chunks[0] or chunks[-1] not in (b"--", b"--\r\n") or len(chunks) > limit:
         raise InvalidProjectQuery
     fields, uploads = {}, []
     for chunk in chunks[1:-1]:
@@ -141,22 +143,27 @@ def multipart_files(headers, data):
         if not sep or len(header) > 2048 or not raw.endswith(b"\r\n"):
             raise InvalidProjectQuery
         part = re.fullmatch(
-            rb'\r\nContent-Disposition: form-data; name="(revision|version_id|description|files\[\])"'
-            rb'(?:; filename="([^"\r\n]{1,1024})"(?:\r\nContent-Type: [^\r\n]{1,256})?)?', header)
-        if not part or (part[1] == b"files[]") != bool(part[2]):
+            rb'\r\nContent-Disposition: form-data; name="([a-z_\[\]]{1,64})"'
+            rb'(?:; filename="([^"\r\n]{0,1024})"(?:\r\nContent-Type: [^\r\n]{1,256})?)?', header)
+        if not part or (part[1] == b"files[]") != (part[2] is not None):
             raise InvalidProjectQuery
         try:
+            if part[2] == b"":
+                if form_names is None or raw[:-2]:
+                    raise InvalidProjectQuery
+                continue
             if part[2]:
                 filename = sanitize_filename(part[2].decode())
                 uploads.append((filename, raw[:-2]))
             else:
                 key = part[1].decode()
-                if key in fields or len(raw) > 2048:
+                if key not in names or key in fields or len(raw) > (32770 if form_names else 2048):
                     raise InvalidProjectQuery
                 fields[key] = raw[:-2].decode()
         except UnicodeError as exc:
             raise InvalidProjectQuery from exc
-    if not 1 <= len(uploads) <= MAX_FILES or sum(len(data) for _, data in uploads) > MAX_UPLOAD:
+    if (not uploads and form_names is None or len(uploads) > MAX_FILES
+            or sum(len(data) for _, data in uploads) > MAX_UPLOAD):
         raise InvalidProjectQuery
     return fields, uploads
 
