@@ -534,6 +534,21 @@ def export_limit(db):
     return limit if limit <= 5000 else None
 
 
+def gantt_allowed(db, access, pid):
+    if pid is None:
+        return global_permission(db, access.caller, "view_gantt")
+    return access.permits(pid, "view_gantt") and bool(db.execute(
+        "SELECT 1 FROM enabled_modules WHERE project_id=? AND name='gantt'", (pid,)
+    ).fetchone())
+
+
+def _gantt_limit(db):
+    row = db.execute("SELECT value FROM settings WHERE name='gantt_items_limit'").fetchone()
+    if not row or row[0] in (None, ""):
+        return 500
+    return min(500, max(0, int(row[0])))
+
+
 def _list_sizes(db):
     row = db.execute("SELECT value FROM settings WHERE name='per_page_options'").fetchone()
     raw = _text(row[0]) if row else "25,50,100"
@@ -543,7 +558,8 @@ def _list_sizes(db):
 
 def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 origin: str, thumbnails: str, language: bytes = b"",
-                *, credential: tuple[bytes, bytes] | None = None, render_detail=None, render_list=None, exporting=False, issue_ids=()):
+                *, credential: tuple[bytes, bytes] | None = None, render_detail=None, render_list=None, exporting=False,
+                issue_ids=(), gantt=False):
     detail = route["id"]
     allowed = {"include"} if detail else PARAMS | {"include"} | CONDITIONS
     params = query_parameters(query, allowed, extra=None if detail else CUSTOM_FIELD,
@@ -563,7 +579,10 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
     with resource_snapshot(path, credential) as (db, caller):
         if (render_detail or render_list) and caller is None:
             raise LoginRequired
-        if render_list:
+        if gantt:
+            sizes = ()
+            limit = _gantt_limit(db)
+        elif render_list:
             sizes = _list_sizes(db)
             if "limit" not in params:
                 offset, limit = pagination(dict(params, limit=str(sizes[0])))
@@ -585,6 +604,8 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         else:
             key = route["key"] or params.get("project_id")
             project_id = project_scope(db, key, access)
+            if gantt and not gantt_allowed(db, access, project_id):
+                raise ProjectUnavailable
             apply_subprojects(project_id, params, settings, clauses, args)
             if issue_ids:
                 clauses.append(f"i.id IN ({_marks(issue_ids)})")
@@ -592,7 +613,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             if "query_id" in params:
                 saved = saved_issue_query(db, params["query_id"], project_id, caller, access.roles)
                 params = {**saved.params, **params}
-                group = saved.group_by
+                group = None if gantt else saved.group_by
                 apply_conditions(db, saved.conditions, project_id, access.roles, clauses, args, caller)
                 group_field = custom_group(db, group, project_id, clauses, args)
             elif direct:
@@ -605,12 +626,17 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             offset, limit = 0, export_limit(db)
             if limit is None:
                 raise ValueError("Unsupported issue export limit")
-        order, order_args = _sort(params.get("sort", "id:desc"), group, group_field)
+        if gantt:
+            order, order_args = "p.lft, i.id", ()
+        else:
+            order, order_args = _sort(params.get("sort", "id:desc"), group, group_field)
         where = " WHERE " + " AND ".join(clauses)
         if not (detail or nometa or params.get("nometa", "").strip()):
             total = db.execute("SELECT count(*)" + BASE + where, args).fetchone()[0]
             metadata = {"total_count": total, "offset": offset, "limit": limit}
         columns = LIST_COLUMNS if render_list else COLUMNS
+        if gantt:
+            columns += ", i.parent_id, i.fixed_version_id, v.project_id AS version_project, v.effective_date"
         cursor = db.execute(columns + BASE + LINKS + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
                             (*args, *order_args, limit, offset))
         rows = cursor if exporting else cursor.fetchall()

@@ -6210,6 +6210,30 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native Gantt matches Rails issue selection and visible scheduled bars' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    start = Issue.find(1).start_date
+    paths = ['/issues/gantt', '/projects/ecookbook/issues/gantt']
+    urls = paths.map {|path| "#{path}?set_filter=1&year=#{start.year}&month=#{start.month}&months=3&zoom=2"}
+    results = native_responses(urls, :auth_headers => headers)
+    urls.each_with_index do |url, index|
+      get url
+      assert_response :success
+      assert_equal 200, results[index]['status']
+      page = Nokogiri::HTML(results[index]['issue_html'])
+      expected = css_select('.issue-subject').pluck('id')
+      assert_includes expected, 'issue-1'
+      assert_equal expected.sort, page.css('tbody tr[id]').pluck('id').sort
+      scheduled = css_select('[id^="task-todo-issue-"]').pluck('id').map {|id| id.delete_prefix('task-todo-')}
+      assert_includes scheduled, 'issue-1'
+      assert_equal scheduled.sort, page.css('tbody tr[id]').select {|tr| tr.at_css('.bar')}.pluck('id').sort
+    end
+  ensure
+    token&.destroy!
+  end
+
   test 'native issue list matches visible Rails rows across projects, filters and pages' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -8896,7 +8920,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   if path == "/projects/ecookbook" or path.endswith(("/activity", "/activity.atom")):
                       result["dashboard_html"] = response.decode()
                   if (path.startswith("/issues/") and path[8:].isdigit() or path == "/issues/1/edit" or
-                          path.endswith(("/issues", "/issues/new", "/copy", "/bulk_edit", "/bulk_update", "/context_menu"))):
+                          path.endswith(("/issues", "/issues/gantt", "/issues/new", "/copy", "/bulk_edit", "/bulk_update", "/context_menu"))):
                       result["issue_html"] = response.decode()
                   if path.endswith(("/roadmap", "/files")) or path.startswith("/versions/") and path[10:].isdigit():
                       result["release_html"] = response.decode()
