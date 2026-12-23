@@ -288,7 +288,8 @@ Enable [issue creation](#issue-creation) on a disposable plugin-free SQLite data
 
 Place copy options outside `issue`. Use top-level JSON or form fields, or query parameters with any supported body format. Supply each option once. The caller needs `view_issues` and `copy_issues` on the source and `add_issues` on the destination. A hidden source returns 404. Missing copy permission on a visible source returns 403. The caller becomes the author. Check the new tracker, initial status, category mapping by name, valid assignees, destination version, custom fields and explicit overrides.
 
-- Settings `link_copied_issue` and `copy_attachments_on_issue_copy` accept `yes`, `no` and `ask`. With `ask`, pass the string `"1"` to request the option. Links use `copied_to` from the original and require cross-project relations when projects differ. Each attachment gets a new record with zero downloads and shares the existing file.
+- Settings `link_copied_issue` and `copy_attachments_on_issue_copy` accept `yes`, `no` and `ask`. With `ask`, pass the string `"1"` to request the option. Links use `copied_to` from the original and require cross-project relations when projects differ. Each ordinary issue attachment gets a new record with zero downloads and shares the existing file.
+- [File fields](#issue-attachment-fields) start empty on copies, even when **Copy attachments** is checked. The original file stays with the source issue. To fill a file field on the new issue, choose a new file or submit a fresh upload token. A required field needs a new file. This also applies when copying between projects. Bulk and project copies cannot supply individual uploads.
 - Use the project route or a top-level project query parameter to inherit active visible watchers. Rails makes that decision before applying `issue.project_id`. The caller needs `add_issue_watchers` on the destination. Explicit `watcher_user_ids` replace the inherited selection. Automatic subscriptions still apply.
 - Omit `copy_subtasks` to copy a single issue. A nonempty string requests descendants, including the string `"0"`. Hidden or invalid branches are skipped. Verify a full destination column rejects the root with 422. Keep copies above 256 descendants, trees above 2,048 nodes or depth above 32 on Rails.
 
@@ -373,7 +374,7 @@ For an API write, first upload each file to `/uploads.json` as the same user. Pa
 {"issue":{"custom_field_values":{"42":{"token":"UPLOAD_TOKEN"}}}}
 ```
 
-Use the same shape for replacement. Omit the field to keep it, or send an empty string to clear it. XML accepts a nested `token` in the custom field's `value`. Forms accept `issue[custom_field_values][42][token]`. The stored filename determines extension validation. Check the issue lock, field visibility, workflow rules, custom value link and journal after a write. Replaced files are removed after commit when no other attachment shares their bytes. Keep bulk assignment, copying populated attachment fields and plugin storage on Rails.
+Use the same shape for replacement. Omit the field to keep it, or send an empty string to clear it. XML accepts a nested `token` in the custom field's `value`. Forms accept `issue[custom_field_values][42][token]`. The stored filename determines extension validation. Check the issue lock, field visibility, workflow rules, custom value link and journal after a write. Replaced files are removed after commit when no other attachment shares their bytes. Keep bulk assignment and plugin storage on Rails.
 
 #### Log time with an issue update
 

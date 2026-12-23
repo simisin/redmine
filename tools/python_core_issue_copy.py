@@ -68,16 +68,23 @@ def custom_values(db, source, *, caller=None):
             AND NOT EXISTS (SELECT 1 FROM custom_fields_roles r WHERE r.custom_field_id=f.id
                             AND r.role_id IN ({marks}))
         """, tuple(r["id"] for r in roles), MAX_VALUES)}
-    for fid, value in _rows(db, """
-        SELECT f.id,v.value FROM custom_fields f
+    for fid, kind, multiple, value in _rows(db, """
+        SELECT f.id,f.field_format,f.multiple,v.value FROM custom_fields f
         LEFT JOIN custom_values v ON v.custom_field_id=f.id AND v.customized_type='Issue' AND v.customized_id=?
         WHERE f.type='IssueCustomField' AND (f.is_for_all=1 OR f.id IN
             (SELECT custom_field_id FROM custom_fields_projects WHERE project_id=?))
         AND f.id IN (SELECT custom_field_id FROM custom_fields_trackers WHERE tracker_id=?)
         ORDER BY f.position,f.id,v.id
     """, (source["id"], source["project_id"], source["tracker_id"]), MAX_VALUES):
-        if fid not in hidden:
-            result[fid].append(value)
+        if fid in hidden:
+            continue
+        if kind == "attachment":
+            # AttachmentFormat only accepts a stored ID on the issue that owns it.
+            if multiple or fid in result:
+                raise ValueError("Ambiguous source attachment field")
+            if value is not None:
+                value = ""
+        result[fid].append(value)
     return result
 
 

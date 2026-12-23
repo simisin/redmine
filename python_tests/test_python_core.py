@@ -4204,6 +4204,131 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
             self.assertEqual(403, (await client.post("/issues", headers=oauth, json={"issue": attrs})).status_code)
 
+    def _file_copy_credentials(self):
+        oauth, key, root = self._copy_credentials()
+        self._field_file(root, "Issue", 1, 500)
+        self._field_file(root, "Issue", 2, 501)
+        self.db.executescript("""
+            UPDATE custom_fields SET is_for_all=1 WHERE id=500;
+            INSERT INTO custom_fields_trackers VALUES(500,1);
+            UPDATE custom_values SET custom_field_id=500 WHERE id=1501;
+            UPDATE attachments SET filename='child.txt' WHERE id=501;
+        """)
+        return oauth, key, root
+
+    async def test_issue_create_copy_attachment_field_tree_and_bulk(self):
+        oauth, key, root = self._file_copy_credentials()
+        async with self._new_issue_client() as client:
+            form = await client.get("/projects/1/issues/1/copy", headers=key)
+            self.assertNotIn("issue_custom_field_values_500", form.text)
+            self.assertNotIn("field.txt", form.text)
+            data = {"copy_from": "1", "copy_subtasks": "1", "copy_attachments": "1", "issue": {"project_id": 1}}
+            result = await client.post("/issues.json?include=attachments", headers=oauth, json=data)
+            self.assertEqual(201, result.status_code)
+            item = result.json()["issue"]
+            self.assertEqual("", next(f["value"] for f in item["custom_fields"] if f["id"] == 500))
+            self.assertEqual(["info.pdf", "a b#日.png"], [f["filename"] for f in item["attachments"]])
+            bulk = {"copy": "1", "ids[]": ["1", "2"], "lock_versions[1]": "3", "lock_versions[2]": "0"}
+            headers = {**key, "Origin": "https://redmine.example"}
+            result = await client.post("/issues/bulk_update", headers=headers, data=bulk)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual([(1, "500"), (2, "501"), (6, ""), (7, ""), (8, ""), (9, "")], self.db.execute(
+                "SELECT customized_id,value FROM custom_values WHERE custom_field_id=500 ORDER BY 1").fetchall())
+            self.assertEqual([(500, 1500), (501, 1501)], self.db.execute(
+                "SELECT id,container_id FROM attachments WHERE container_type='CustomValue' ORDER BY id").fetchall())
+            self.assertEqual(b"value 500", self._disk_file(root, 500).read_bytes())
+            self.assertEqual(b"value 501", self._disk_file(root, 501).read_bytes())
+            self.db.executescript("UPDATE custom_fields SET is_required=1 WHERE id=500;")
+            self.assertEqual(422, (await client.post("/issues.json", headers=oauth, json=data)).status_code)
+            self.assertEqual(9, self.db.execute("SELECT count(*) FROM issues").fetchone()[0])
+
+    async def test_issue_create_copy_attachment_field_fresh_upload_and_rollback(self):
+        oauth, key, root = self._file_copy_credentials()
+        self.db.executescript("UPDATE custom_fields SET is_required=1 WHERE id=500;")
+        async with self._new_issue_client(files=root, attachment_write_mode="oauth", download_mode="oauth") as client:
+            draft = await client.get("/projects/1/issues/1/copy", headers=oauth)
+            self.assertEqual(200, draft.status_code)
+            self.assertIn('name="issue[custom_field_values][500]" type="file" required', draft.text)
+            self.assertIn("File fields start empty", draft.text)
+            self.assertNotIn("field.txt", draft.text)
+            self.assertNotIn("data-clear-file=", draft.text)
+            upload = await self._binary(client, oauth, b"new bytes", "fresh.txt")
+            token = {"token": upload["token"]}
+            attrs = {"lock_version": 3, "custom_field_values": {"500": token}}
+            data = {"copy_from": 1, "issue": attrs}
+            path = "/projects/1/issues"
+            self.assertEqual(403, (await client.post(path, headers=key, json=data)).status_code)
+            attrs["lock_version"] = 2
+            self.assertEqual(409, (await client.post(path, headers=oauth, json=data)).status_code)
+            attrs["lock_version"] = 3
+            for raw in ({"id": "500"}, "500", "", {"token": "invalid"}):
+                attrs["custom_field_values"]["500"] = raw
+                denial = await client.post(path, headers=oauth, json=data)
+                self.assertEqual(422, denial.status_code)
+                self.assertEqual(1, len(denial.json()["errors"]))
+            attrs["custom_field_values"]["500"] = token
+            attrs["uploads"] = [token]
+            self.assertEqual(422, (await client.post(path, headers=oauth, json=data)).status_code)
+            attrs.pop("uploads")
+            data["link_copy"] = "1"
+            attrs["parent_issue_id"] = 1
+            before = list(self.db.iterdump())
+            self.assertEqual(403, (await client.post(path, headers=oauth, json=data)).status_code)
+            self.assertEqual(before, list(self.db.iterdump()))
+            attrs.pop("parent_issue_id")
+            data["copy_subtasks"] = "1"
+            self.assertEqual(201, (await client.post(path, headers=oauth, json=data)).status_code)
+            self.assertEqual([(6,)], self.db.execute("SELECT id FROM issues WHERE id>5").fetchall())
+            self.assertEqual([(1, 500), (2, 501), (6, upload["id"])], self.db.execute("""
+                SELECT v.customized_id,a.id FROM custom_values v JOIN attachments a ON a.id=v.value
+                AND a.container_type='CustomValue' AND a.container_id=v.id WHERE v.custom_field_id=500 ORDER BY 1
+            """).fetchall())
+            for aid, name, content in ((500, "field.txt", b"value 500"), (upload["id"], "fresh.txt", b"new bytes")):
+                result = await client.get(f"/attachments/download/{aid}/{name}", headers=oauth)
+                self.assertEqual(content, result.content)
+            self.assertEqual(422, (await client.post(path + ".json?copy_from=1", headers=oauth, json={
+                "issue": {"custom_field_values": {"500": token}}})).status_code)
+
+    async def test_issue_create_copy_attachment_field_cross_project_grants(self):
+        _, key, root = self._file_copy_credentials()
+        self.db.executescript("""
+            INSERT INTO projects_trackers VALUES(2,1);
+            INSERT INTO member_roles VALUES(5,9,11,NULL);
+            DELETE FROM member_roles WHERE member_id IN (1,5) AND role_id=8;
+            UPDATE custom_fields SET visible=0 WHERE id=500;
+            INSERT INTO custom_fields_roles VALUES(500,8);
+        """)
+        path = "/projects/2/issues"
+        async with self._new_issue_client(files=root, attachment_write_mode="oauth+api-key") as client:
+            form = await client.get(path + "/1/copy", headers=key)
+            self.assertEqual(200, form.status_code)
+            self.assertNotIn("field.txt", form.text)
+            self.assertNotIn("issue_custom_field_values_500", form.text)
+            data = {"copy_from": 1, "issue": {"lock_version": 3}}
+            self.assertEqual(201, (await client.post(path, headers=key, json=data)).status_code)
+            self.assertIsNone(self.db.execute(
+                "SELECT value FROM custom_values WHERE customized_id=6 AND custom_field_id=500").fetchone()[0])
+            self.db.executescript("""
+                INSERT INTO member_roles VALUES(5,8,12,NULL);
+                UPDATE custom_fields SET is_required=1 WHERE id=500;
+            """)
+            form = await client.get(path + "/1/copy", headers=key)
+            self.assertIn("issue_custom_field_values_500", form.text)
+            self.assertNotIn("field.txt", form.text)
+            upload = await self._binary(client, key, b"target")
+            data["issue"]["custom_field_values"] = {"500": {"token": upload["token"]}}
+            self.db.executescript("DELETE FROM custom_fields_roles WHERE custom_field_id=500;")
+            self.assertEqual(403, (await client.post(path, headers=key, json=data)).status_code)
+            self.assertEqual((None,), self.db.execute(
+                "SELECT container_id FROM attachments WHERE id=?", (upload["id"],)).fetchone())
+            self.db.executescript("INSERT INTO custom_fields_roles VALUES(500,8);")
+            self.assertEqual(201, (await client.post(path, headers=key, json=data)).status_code)
+            self.assertEqual([(7, 2)], self.db.execute("""
+                SELECT i.id,i.project_id FROM issues i JOIN custom_values v ON v.customized_id=i.id
+                JOIN attachments a ON a.container_type='CustomValue' AND a.container_id=v.id AND a.id=v.value
+                WHERE v.customized_type='Issue' AND v.custom_field_id=500 AND a.id=?
+            """, (upload["id"],)).fetchall())
+
     async def test_issue_create_form_copy_options_lock_and_permissions(self):
         oauth, key, _ = self._copy_credentials()
         path = "/projects/1/issues/1/copy"
@@ -6160,6 +6285,34 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 data BLOB,compression TEXT,comments TEXT,updated_on TEXT,version INTEGER);
         """)
         return credentials
+
+    async def test_project_copy_resets_issue_file_fields(self):
+        _, key = self._project_copy_credentials()
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,type,name,visible,multiple,is_for_all,field_format,position)
+                VALUES(57,'IssueCustomField','Evidence',1,0,1,'attachment',5);
+            INSERT INTO custom_fields_trackers VALUES(57,1);
+            INSERT INTO custom_values VALUES(107,'Issue',1,57,'29');
+            INSERT INTO attachments(id,container_type,container_id,filename) VALUES(29,'CustomValue',107,'source.txt');
+        """)
+        path = "/projects/cookbook/copy"
+        async with self._management_client() as client:
+            data = {"project[name]": "Clone", "project[identifier]": "clone",
+                    "revision": await self._group_revision(client, key, path)}
+            response = await client.post(path, headers={**key, "Origin": "https://redmine.example"}, data=data)
+            self.assertEqual(302, response.status_code)
+        self.assertEqual([(1,)], self.db.execute("""
+            SELECT v.customized_id FROM custom_values v JOIN attachments a
+            ON a.container_type='CustomValue' AND a.container_id=v.id AND a.id=v.value
+            WHERE v.custom_field_id=57
+        """).fetchall())
+        self.assertEqual(("",), self.db.execute("""
+            SELECT v.value FROM custom_values v JOIN issues i ON i.id=v.customized_id
+            WHERE i.project_id=7 AND i.parent_id IS NULL AND i.subject=(SELECT subject FROM issues WHERE id=1)
+            AND v.custom_field_id=57
+        """).fetchone())
+        self.assertEqual([(29, 107)], self.db.execute(
+            "SELECT id,container_id FROM attachments WHERE filename='source.txt'").fetchall())
 
     async def test_project_copy_ownership_hierarchy_attachments_and_selected_records(self):
         _, key = self._project_copy_credentials()

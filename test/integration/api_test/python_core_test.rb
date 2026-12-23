@@ -1075,6 +1075,72 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'issue attachment fields reset on copies and accept a new upload independently of ordinary files' do
+    https!
+    set_tmp_attachments_directory
+    user = User.generate!(:language => 'en')
+    role = Role.generate!(:permissions => [:view_issues, :add_issues, :copy_issues])
+    source, target = Array.new(2) {Project.generate!(:enabled_module_names => %w[issue_tracking], :tracker_ids => [1])}
+    [source, target].each {|project| User.add_to_project(user, project, role)}
+    token = Token.create!(:user => user, :action => 'api')
+    field = IssueCustomField.generate!(:project_ids => [source.id, target.id], :tracker_ids => [1],
+                                       :field_format => 'attachment')
+    original = Issue.generate!(:project => source, :tracker_id => 1, :author => user)
+    files = []
+    seed = %w[source.txt document.txt fresh.txt].map do |name|
+      data = SecureRandom.hex(16)
+      upload = mock_file_with_options(:original_filename => name, :content_type => 'text/plain',
+                                      :content => data, :size => data.bytesize)
+      files << Attachment.create!(:author => user, :file => upload)
+      [files.last.id, data]
+    end
+    original.custom_field_values = {field.id.to_s => {:token => files.first.token}}
+    original.save!
+    original.attachments << files.second
+    Issue.generate!(:parent_issue_id => original.id, :project => source, :tracker_id => 1, :author => user)
+    headers = {'X-Redmine-API-Key' => token.value}
+    path = "/projects/#{source.id}/issues.json?copy_from=#{original.id}"
+    xml = "/projects/#{target.id}/issues.xml?copy_from=#{original.id}"
+    assign = lambda {|value| {:custom_field_values => {field.id.to_s => value}}}
+    steps = [
+      [:post, "#{path}&copy_subtasks=1&copy_attachments=1&include=attachments", {:subject => 'Tree'}, 201],
+      [:post, xml, {:subject => 'Other project'}, 201],
+      [:post, path, assign.call(files.first.id.to_s), 201],
+      [:post, path, assign.call(:id => files.first.id.to_s), 422],
+      [:post, xml, assign.call(:token => files.last.token), 201]
+    ]
+    state = ISSUE_STATE + [
+      "SELECT id,customized_id,value FROM custom_values WHERE custom_field_id=#{field.id} ORDER BY id",
+      "SELECT id,container_type,container_id FROM attachments WHERE id IN (#{files.map(&:id).join(',')}) ORDER BY id"
+    ]
+    created = []
+    with_settings(:notified_events => [], :webhooks_enabled => '0', :copy_attachments_on_issue_copy => 'ask',
+                  :link_copied_issue => 'no') do
+      assert_resource_writes(steps, headers, :issue, created, :seed => seed, :callback_state => state) do |url, result|
+        state.zip(result.fetch('stored_state')).each do |sql, rows|
+          assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, "#{url} #{sql}"
+        end
+        assert_equal seed.map {|_, data| Digest::SHA256.hexdigest(data)}.sort, result.fetch('disk_digests')
+      end
+      assert_equal ['document.txt'], Issue.find(created.first).attachments.pluck(:filename)
+      assert_equal [''] * 3, created.first(3).map {|id| Issue.find(id).custom_field_value(field)}
+      assert_equal original, files.first.reload.container.customized
+      assert_equal created.last, files.last.reload.container.customized_id
+      field.update_column(:is_required, true)
+      invalid = assign.call(:id => files.first.id.to_s)
+      assert_issue_changes([[:post, path, {}, 422], [:post, path, invalid, 422]], headers)
+    end
+  ensure
+    https!(false)
+    token&.destroy!
+    source&.reload&.destroy!
+    target&.reload&.destroy!
+    field&.destroy!
+    Attachment.where(:id => files.map(&:id)).destroy_all if files
+    role&.destroy!
+    user&.destroy!
+  end
+
   test 'issue creation copies attachments, watchers, fields and linked visible branches' do
     https!
     set_tmp_attachments_directory

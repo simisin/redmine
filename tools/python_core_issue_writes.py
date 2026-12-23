@@ -186,7 +186,7 @@ class Creation:
         field_files = IssueFieldFiles(db, self.storage, uid, settings)
         fields = prepare_fields(db, "Issue", pid, None, attrs, self.roles, access.admin, today, errors,
                                 tracker=tracker["id"], rules=rules, copied=fields_from_source,
-                                field_files=field_files if source is None else None)
+                                field_files=field_files)
         uploads = _uploads(db, uid, attrs.get("uploads", []), settings, errors)
         field_files.verify(uploads, errors)
         if errors:

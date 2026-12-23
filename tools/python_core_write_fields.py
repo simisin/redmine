@@ -464,7 +464,14 @@ def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_i
         if visible and fid in requested:
             raw = requested[fid]
             if field["field_format"] == "attachment" and field_files is not None:
+                # Rails clears a scalar file ID on a copy. Structured uploads still require validation.
+                if copied is not None and isinstance(raw, str):
+                    raw = ""
+                before = len(errors)
                 values = [field_files.resolve(field, old, raw, errors)]
+                if len(errors) != before:
+                    # Rails checks presence only after the file format has passed validation.
+                    continue
             elif isinstance(raw, list):
                 if not field["multiple"]:
                     errors.append(FieldError(field["name"], "invalid", custom=True))
