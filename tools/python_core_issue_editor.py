@@ -304,7 +304,10 @@ def _form(project, issue, fields, formatting, activity, custom, selection):
     if properties:
         parts.append('<fieldset><legend>Properties</legend><div class="grid">' + "".join(properties) + '</div></fieldset>')
     if custom:
-        parts.append('<fieldset><legend>Custom fields</legend><div class="grid">' + custom_html(custom) + '</div></fieldset>')
+        parts.append('<fieldset><legend>Custom fields</legend>')
+        if source and any(field["field_format"] == "attachment" for field, *_ in custom.values()):
+            parts.append("<p>File fields start empty on copies. Choose a new file for each required field.</p>")
+        parts.append('<div class="grid">' + custom_html(custom) + '</div></fieldset>')
     if "time_entry" in fields:
         parts.append('<fieldset id="log_time"><legend>Log time</legend><div class="grid">'
                      '<label>Hours<input id="time_entry_hours" name="time_entry[hours]" placeholder="1h 30m"></label>')

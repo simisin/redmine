@@ -86,17 +86,22 @@ def custom_controls(db, access, issue, source_access, source, rules, *, creating
         fid = _id(field["id"])
         kind = field["field_format"]
         rule = rules.get(str(fid))
-        if kind == "attachment" and (not files or field["multiple"] or (creating and source)):
+        if kind == "attachment" and (not files or field["multiple"]):
             continue
         if rule == "readonly" or kind not in FORMATS or field["regexp"]:
             continue
-        if not access.admin and not field["visible"]:
-            if not roles & grants[fid] or (fid in retained and not previous_roles & grants[fid]):
-                continue
-        if fid not in retained and fid in stored:
-            # A stale row outside the source field scope is not a destination default.
+        if not access.admin and not field["visible"] and not roles & grants[fid]:
             continue
-        values = stored[fid] if fid in retained else [field_default(field, today)]
+        if creating and kind == "attachment":
+            # A fresh upload requires only the destination grant. Never prefill it from the source.
+            values = []
+        else:
+            if fid in retained and not access.admin and not field["visible"] and not previous_roles & grants[fid]:
+                continue
+            if fid not in retained and fid in stored:
+                # A stale row outside the source field scope is not a destination default.
+                continue
+            values = stored[fid] if fid in retained else [field_default(field, today)]
         if kind == "attachment":
             field = dict(field, filename="")
             if any(values):
