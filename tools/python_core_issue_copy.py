@@ -109,14 +109,14 @@ def attachments(db, source, params, settings, errors):
     return result
 
 
-def bind_attachments(db, iid, ids):
+def bind_attachments(db, destination, ids, *, kind="Issue"):
     # Attachment#copy reuses the backing file and resets the download counter.
     db.executemany("""
         INSERT INTO attachments(container_type,container_id,filename,disk_filename,filesize,content_type,
             digest,downloads,author_id,created_on,description,disk_directory)
-        SELECT 'Issue',?,filename,disk_filename,filesize,content_type,digest,0,author_id,created_on,
+        SELECT ?,?,filename,disk_filename,filesize,content_type,digest,0,author_id,created_on,
                description,disk_directory FROM attachments WHERE id=?
-    """, [(iid, aid) for aid in ids])
+    """, [(kind, destination, aid) for aid in ids])
 
 
 def link(db, tree, source, pid, iid, assigned, params, *, notes=""):

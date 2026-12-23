@@ -444,7 +444,10 @@ class PythonCore:
         if settings:
             allowed = ("GET", "HEAD") if settings["view"] else ("POST", "PATCH", "PUT")
         elif management:
-            allowed = ("POST", "PUT") if management["action"] else ("GET", "HEAD")
+            if management["action"] == "copy":
+                allowed = ("GET", "HEAD", "POST")
+            elif management["action"]:
+                allowed = ("POST", "PUT")
         elif directory:
             allowed = directory_methods(directory)
         elif overview:

@@ -83,6 +83,22 @@ def _render(state, submitted=None, errors=(), status=200):
     return page(parts, status)
 
 
+def validate_choices(state, attrs):
+    _, _, options, lists, controls, _ = state
+    allowed = {"name", "description", "identifier", "homepage", "custom_field_values"}
+    if attrs.keys() - (allowed | options.keys() | lists.keys()):
+        raise ProjectUnavailable
+    check_custom(controls, attrs)
+    for key, (_, choices) in options.items():
+        if key in attrs and attrs[key] not in choices:
+            raise ProjectUnavailable
+    if "parent_id" not in attrs and "" not in options["parent_id"][1]:
+        raise ProjectUnavailable
+    for key, (_, choices) in lists.items():
+        if key in attrs and (not isinstance(attrs[key], list) or any(v and v not in choices for v in attrs[key])):
+            raise InvalidProjectQuery
+
+
 def new_project(path, credential, method, query, language, headers, host, body, enabled):
     if "creation" not in enabled:
         raise ProjectUnavailable
@@ -98,21 +114,9 @@ def new_project(path, credential, method, query, language, headers, host, body, 
         state = _new(db, caller, tree, now, params)
         if not writing:
             return _render(state)
-        token, _, options, lists, controls, _ = state
-        if meta.get("revision") != token:
+        if meta.get("revision") != state[0]:
             return _render(state, errors=["Project choices changed. Review them before creating a project."], status=409)
-        allowed = {"name", "description", "identifier", "homepage", "custom_field_values"}
-        if attrs.keys() - (allowed | options.keys() | lists.keys()):
-            raise ProjectUnavailable
-        check_custom(controls, attrs)
-        for key, (_, choices) in options.items():
-            if key in attrs and attrs[key] not in choices:
-                raise ProjectUnavailable
-        if "parent_id" not in attrs and "" not in options["parent_id"][1]:
-            raise ProjectUnavailable
-        for key, (_, choices) in lists.items():
-            if key in attrs and (not isinstance(attrs[key], list) or any(v and v not in choices for v in attrs[key])):
-                raise InvalidProjectQuery
+        validate_choices(state, attrs)
         result = _save(db, tree, None, caller, attrs, language, "json", host, now)
         if result.status == 422:
             return _render(state, attrs, json.loads(result.body)["errors"], 422)
