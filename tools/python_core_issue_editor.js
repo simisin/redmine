@@ -45,7 +45,11 @@
       if (!changed(control)) continue;
       const key = /^issue\[([a-z_]+)\]$/.exec(control.name);
       if (key) attrs[key[1]] = value(control);
-      if (control.dataset.customId) {
+      if (control.dataset.clearFile && control.checked) {
+        attrs.custom_field_values ??= {};
+        attrs.custom_field_values[control.dataset.clearFile] = "";
+      }
+      if (control.dataset.customId && control.type !== "file") {
         attrs.custom_field_values ??= {};
         attrs.custom_field_values[control.dataset.customId] = value(control);
       }
@@ -87,6 +91,15 @@
     });
   }
 
+  async function stage(file) {
+    if (!staged.has(file)) {
+      const query = new URLSearchParams({filename: file.name, content_type: file.type});
+      const result = await send("/uploads.json?" + query, file, "application/octet-stream");
+      staged.set(file, (await result.json()).upload.token);
+    }
+    return staged.get(file);
+  }
+
   async function submit(field, another = false) {
     if (busy) return;
     message.classList.remove("error");
@@ -95,7 +108,8 @@
     const removed = form.querySelectorAll('input[name="issue[deleted_attachment_ids][]"]:checked');
     if (removed.length) attrs.deleted_attachment_ids = Array.from(removed, node => node.value);
     const uploads = Array.from(files?.files || []);
-    if (!creating && !field && !uploads.length && Object.keys(attrs).length === 1 && !payload.time_entry) {
+    const fieldFiles = field ? [] : controls.filter(node => node.dataset.customId && node.files?.length);
+    if (!creating && !field && !uploads.length && !fieldFiles.length && Object.keys(attrs).length === 1 && !payload.time_entry) {
       message.textContent = "No changes to save.";
       return;
     }
@@ -104,13 +118,11 @@
     message.textContent = field ? "Preparing preview…" : "Saving…";
     controls.forEach(control => { control.disabled = true; });
     try {
-      for (const file of uploads) {
-        if (!staged.has(file)) {
-          const query = new URLSearchParams({filename: file.name, content_type: file.type});
-          const result = await send("/uploads.json?" + query, file, "application/octet-stream");
-          staged.set(file, (await result.json()).upload.token);
-        }
+      for (const node of fieldFiles) {
+        attrs.custom_field_values ??= {};
+        attrs.custom_field_values[node.dataset.customId] = {token: await stage(node.files[0])};
       }
+      for (const file of uploads) await stage(file);
       if (uploads.length) attrs.uploads = uploads.map(file => ({token: staged.get(file)}));
       if (field) {
         const target = creating ? "project_id=" + JSON.parse(form.dataset.selection).project_id : "issue_id=" + form.dataset.issue;
@@ -153,7 +165,8 @@
       if (!old.name || selectors.some(name => old.id === "issue_" + name) || !changed(old)) continue;
       const node = fields.get(key(old));
       if (!node || node.type !== old.type) throw conflict;
-      if (node.type === "checkbox") node.checked = old.checked;
+      if (node.type === "file") node.files = old.files;
+      else if (node.type === "checkbox") node.checked = old.checked;
       else if (node.type === "select-multiple") {
         const selected = new Set(value(old));
         for (const option of node.options) option.selected = selected.has(option.value);
@@ -225,6 +238,15 @@
     message = form.querySelector("#message");
     files = form.querySelector("#files");
     updateSizes();
+    form.addEventListener("change", event => {
+      const node = event.target;
+      if (node.dataset.clearFile && node.checked) {
+        form.querySelector('input[type=file][data-custom-id="' + node.dataset.clearFile + '"]').value = "";
+      } else if (node.dataset.customId && node.files?.length) {
+        const remove = form.elements["clear_file_" + node.dataset.customId];
+        if (remove) remove.checked = false;
+      }
+    });
     form.addEventListener("input", () => {
       message.textContent = "";
       clearPreviews();

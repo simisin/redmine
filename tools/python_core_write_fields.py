@@ -84,7 +84,9 @@ def _xml(root, name):
             if field.tag != "custom_field" or "id" not in field.attrib or len(field) != 1 or field[0].tag != "value":
                 raise InvalidProjectQuery
             value = field[0]
-            if value.attrib == {"type": "array"} and all(v.tag == "value" for v in value):
+            if name == "issue" and len(value) and not value.attrib and not (value.text or "").strip():
+                raw = unique_fields([(part.tag, _scalar(part)) for part in value])
+            elif value.attrib == {"type": "array"} and all(v.tag == "value" for v in value):
                 raw = [_scalar(v) for v in value]
             else:
                 raw = _scalar(value)
@@ -108,6 +110,8 @@ def _form(pairs, name, *, multiple_custom=False):
     fields, custom, arrays = [], [], defaultdict(list)
     uploads = defaultdict(list)
     multi = defaultdict(list)
+    file_fields = defaultdict(list)
+    file_slots = {}
     source = None
     for key, value in pairs:
         if name in ATTACHABLE:
@@ -117,6 +121,17 @@ def _form(pairs, name, *, multiple_custom=False):
                     raise InvalidProjectQuery
                 source = upload[1]
                 uploads[upload[2]].append((upload[3], value))
+                continue
+        if name == "issue":
+            part = re.fullmatch(r"issue\[custom_field_values\]\[([0-9]+)\](?:\[(p?[0-9]{1,19})\])?\[([a-z_]+)\]", key)
+            if part:
+                fid, slot, key = part.groups()
+                if key == "blank":
+                    if slot:
+                        raise InvalidProjectQuery
+                elif file_slots.setdefault(fid, slot) != slot:
+                    raise InvalidProjectQuery
+                file_fields[fid].append((key, value))
                 continue
         scalar = re.fullmatch(rf"{name}\[([a-z_]+)\]", key)
         field = re.fullmatch(rf"{name}\[custom_field_values\]\[([0-9]+)\](\[\])?", key)
@@ -134,6 +149,7 @@ def _form(pairs, name, *, multiple_custom=False):
     if uploads:
         fields.append(("uploads", {key: unique_fields(parts) for key, parts in uploads.items()}))
     custom.extend(multi.items())
+    custom.extend((fid, unique_fields(parts)) for fid, parts in file_fields.items())
     if custom:
         fields.append(("custom_field_values", unique_fields(custom)))
     fields.extend(arrays.items())
@@ -392,7 +408,7 @@ def field_default(field, today):
 
 def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_id: int | None, attrs: dict,
                    roles: list, admin: bool, today: date, errors: list[FieldError], *,
-                   tracker=None, rules=None, moved_from=None, copied=None) -> dict:
+                   tracker=None, rules=None, moved_from=None, copied=None, field_files=None) -> dict:
     """Apply field visibility before validating submitted data or replacing stored rows."""
     requested = _values(attrs)
     validate = record_id is None or moved_from is not None or "custom_fields" in attrs or "custom_field_values" in attrs
@@ -447,7 +463,9 @@ def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_i
         previous = [r["value"] for r in old]
         if visible and fid in requested:
             raw = requested[fid]
-            if isinstance(raw, list):
+            if field["field_format"] == "attachment" and field_files is not None:
+                values = [field_files.resolve(field, old, raw, errors)]
+            elif isinstance(raw, list):
                 if not field["multiple"]:
                     errors.append(FieldError(field["name"], "invalid", custom=True))
                     continue
@@ -461,10 +479,16 @@ def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_i
         else:
             # Rails materializes fields added after creation without applying their defaults.
             values = previous or [None]
-        if field["field_format"] == "attachment" and previous != values and any(previous + values):
-            raise ValueError("Attachment storage requires Rails")
+        attachment = field["field_format"] == "attachment"
+        if attachment and previous != values and any(previous + values):
+            if field_files is None or fid not in field_files.changes:
+                raise ValueError("Attachment storage requires Rails")
         if (validate or rule == "required") and (visible or model == "Version"):
-            errors.extend(_validate(db, pid, field, values, previous))
+            if attachment and field_files is not None:
+                if field["is_required"] and not any(values):
+                    errors.append(FieldError(field["name"], "blank", custom=True))
+            else:
+                errors.extend(_validate(db, pid, field, values, previous))
         if previous != values:
             changes[fid] = (old, values, field["multiple"])
     if source:

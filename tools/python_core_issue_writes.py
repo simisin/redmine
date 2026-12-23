@@ -10,6 +10,7 @@ import python_core_issue_copy as copying
 from python_catalog import WriteOperation, document
 from python_core_auth import authenticated_snapshot
 from python_core_content_writes import _authorize, _bind, _uploads
+from python_core_issue_field_files import IssueFieldFiles
 from python_core_issue_includes import issue_includes
 from python_core_issue_mail import enqueue as enqueue_mail, enqueue_update, mail_enabled
 from python_core_issue_new import check_creation, creation_settings, source_current
@@ -182,17 +183,19 @@ class Creation:
         tree = IssueTree(db, access, settings, self.now)
         values["parent_id"] = tree.select(attrs, pid, tracker, status, rules, errors, inherited=parent)
         tree.check_start(values["start_date"], errors)
+        field_files = IssueFieldFiles(db, self.storage, uid, settings)
         fields = prepare_fields(db, "Issue", pid, None, attrs, self.roles, access.admin, today, errors,
-                                tracker=tracker["id"], rules=rules, copied=fields_from_source)
+                                tracker=tracker["id"], rules=rules, copied=fields_from_source,
+                                field_files=field_files if source is None else None)
         uploads = _uploads(db, uid, attrs.get("uploads", []), settings, errors)
+        field_files.verify(uploads, errors)
         if errors:
             return
         tree.validate(values)
-        if uploads:
-            self.storage.inventory(db, uploads)
         version = source["lock_version"] if source else 0
         iid = _insert(db, pid, uid, tracker, status, values, self.now, version)
         save_fields(db, "Issue", iid, fields)
+        field_files.bind(iid)
         tree.apply(iid)
         if attachments:
             copying.bind_attachments(db, iid, attachments)

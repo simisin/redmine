@@ -57,7 +57,7 @@ def _definitions(db, pid, tid):
     """, (pid, tid))
 
 
-def custom_controls(db, access, issue, source_access, source, rules, *, creating=False):
+def custom_controls(db, access, issue, source_access, source, rules, *, creating=False, files=False):
     if not creating and not editable(access, issue):
         return {}
     pid, tid = issue["project_id"], issue["tracker_id"]
@@ -86,7 +86,9 @@ def custom_controls(db, access, issue, source_access, source, rules, *, creating
         fid = _id(field["id"])
         kind = field["field_format"]
         rule = rules.get(str(fid))
-        if rule == "readonly" or kind not in FORMATS or kind == "attachment" or field["regexp"]:
+        if kind == "attachment" and (not files or field["multiple"] or (creating and source)):
+            continue
+        if rule == "readonly" or kind not in FORMATS or field["regexp"]:
             continue
         if not access.admin and not field["visible"]:
             if not roles & grants[fid] or (fid in retained and not previous_roles & grants[fid]):
@@ -95,6 +97,17 @@ def custom_controls(db, access, issue, source_access, source, rules, *, creating
             # A stale row outside the source field scope is not a destination default.
             continue
         values = stored[fid] if fid in retained else [field_default(field, today)]
+        if kind == "attachment":
+            field = dict(field, filename="")
+            if any(values):
+                current = db.execute("""
+                    SELECT a.filename FROM attachments a JOIN custom_values v ON a.container_id=v.id
+                    WHERE a.container_type='CustomValue' AND v.customized_type='Issue' AND v.customized_id=?
+                    AND v.custom_field_id=? AND a.id=v.value
+                """, (source["id"] if source else None, fid)).fetchall()
+                if len(current) != 1 or len(values) != 1:
+                    raise ValueError("Invalid current field file")
+                field["filename"] = _text(current[0][0], required=True)
         if kind in ("user", "version"):
             key = kind, field["format_store"]
             if key not in options:
@@ -116,6 +129,8 @@ def check_custom(controls, attrs):
         if fid not in controls:
             raise ProjectUnavailable
         field, choices, current, _ = controls[fid]
+        if field["field_format"] == "attachment" and isinstance(raw, dict):
+            continue
         if isinstance(raw, list) and not field["multiple"]:
             raise InvalidProjectQuery
         for value in raw if isinstance(raw, list) else [raw]:
@@ -132,6 +147,18 @@ def custom_html(controls, *, model="issue"):
         attrs = (f'id="{model}_custom_field_values_{fid}" data-custom-id="{fid}" '
                  f'name="{model}[custom_field_values][{fid}]{suffix}"')
         label = escape(_text(field["name"], required=True))
+        if field["field_format"] == "attachment":
+            name = escape(field["filename"])
+            caption = label + (" *" if required else "")
+            if name:
+                caption += " · Replace " + name
+            needed = " required" if required and not name else ""
+            parts.append(f'<div><label>{caption}<input {attrs} type="file"{needed}></label>')
+            if name and not required:
+                parts.append(f'<label><input type="checkbox" name="clear_file_{fid}" data-clear-file="{fid}">'
+                             f'Remove {name}</label>')
+            parts.append("</div>")
+            continue
         if required:
             attrs += " required"
             label += " *"

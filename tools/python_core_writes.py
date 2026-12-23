@@ -89,6 +89,7 @@ class FieldError:
     count: int | None = None
     custom: bool = False
     substitutions: tuple[tuple[str, str], ...] = ()
+    allowed_extensions: str | None = None
 
 
 def validation_messages(db: sqlite3.Connection, uid: int, language: bytes, errors: list[FieldError]) -> list[str]:
@@ -104,6 +105,12 @@ def validation_messages(db: sqlite3.Connection, uid: int, language: bytes, error
             if key == "date" and error.code == "earlier_than_minimum_start_date":
                 value = format_date(db, locale, value)
             text = text.replace("%{" + key + "}", value)
+        if error.allowed_extensions:
+            try:
+                caption = label(locale, "setting_attachment_extensions_allowed")
+            except ValueError:
+                caption = label("en", "setting_attachment_extensions_allowed")
+            text += f" ({caption}: {error.allowed_extensions})"
         if error.field == "base" and not error.custom:
             messages.append(text)
             continue

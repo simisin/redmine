@@ -72,9 +72,9 @@ def watcher_choices(db, access, pid, source):
     return {uid: names[uid]["name"] for uid in sorted(names, key=lambda k: (names[k]["name"].casefold(), k))}, inherited
 
 
-def _custom(db, access, issue, source, rules):
+def _custom(db, access, issue, source, rules, files):
     previous = project_access(db, caller=access.caller, project_id=source["project_id"]) if source else None
-    return custom_controls(db, access, issue, previous, source, rules, creating=True)
+    return custom_controls(db, access, issue, previous, source, rules, creating=True, files=files)
 
 
 def _issue(access, pid, tracker, status):
@@ -103,7 +103,7 @@ def check_creation(db, access, pid, attrs, tracker, status, rules, source, param
             raise ProjectUnavailable
     check_attributes(fields, submitted)
     if "custom_field_values" in attrs:
-        check_custom(_custom(db, access, issue, source, rules), attrs)
+        check_custom(_custom(db, access, issue, source, rules, files), attrs)
     # Bulk options are validated across the selection, including leaves without attachments.
     if "copy_from" not in params:
         return
@@ -150,7 +150,7 @@ def draft(db, caller, key, params, files):
         fields["status_id"] = {row["id"]: _text(row["name"], required=True) for row in statuses}
     if "parent_issue_id" in fields:
         issue["parent_issue_id"] = parent_value(db, caller, issue, source or issue)
-    custom = _custom(db, access, issue, source, rules)
+    custom = _custom(db, access, issue, source, rules, files)
     watchers, selected = watcher_choices(db, access, pid, source)
     fields["watchers"] = watchers
     fields["selected_watchers"] = selected

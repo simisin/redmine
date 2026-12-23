@@ -3075,6 +3075,138 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(204, (await client.put(path, headers=key, json={"issue": {"status_id": 1}})).status_code)
             self.assertEqual((2, closed[3]), self.db.execute("SELECT status_id,closed_on FROM issues WHERE id=1").fetchone())
 
+    def _issue_file_credentials(self):
+        credentials = self._update_credentials()
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,type,position,name,field_format,is_for_all,visible,multiple,format_store) VALUES
+                (180,'IssueCustomField',4,'Evidence','attachment',1,1,0,'---\n:extensions_allowed: .TXT, pdf\n'),
+                (181,'IssueCustomField',5,'Proof','attachment',1,1,0,NULL),
+                (182,'IssueCustomField',6,'Hidden file','attachment',1,0,0,NULL);
+            INSERT INTO custom_fields_trackers VALUES(180,1),(181,1),(182,1);
+        """)
+        return credentials
+
+    async def test_issue_field_file_create_and_edit(self):
+        oauth, _, root = self._issue_file_credentials()
+        self.db.executescript("UPDATE oauth_access_tokens SET scopes=scopes || ' add_issues';")
+        async with self._issue_editor_client(files=root, issue_write_mode="oauth", attachment_write_mode="oauth") as client:
+            upload = await self._binary(client, oauth, b"original")
+            original = self._disk_file(root, upload["id"])
+            data = {"project_id": 1, "tracker_id": 1, "subject": "First",
+                    "custom_fields": [{"id": 180, "value": {"token": upload["token"]}}]}
+            created = await client.post("/issues.json", json={"issue": data}, headers=oauth)
+            self.assertEqual(201, created.status_code)
+            iid = created.json()["issue"]["id"]
+            link = """SELECT v.id,a.id FROM custom_values v JOIN attachments a ON a.container_id=v.id
+                      WHERE v.customized_type='Issue' AND v.customized_id=? AND v.custom_field_id=180
+                      AND a.container_type='CustomValue' AND a.id=v.value"""
+            cv, aid = self.db.execute(link, (iid,)).fetchone()
+            self.assertEqual(upload["id"], aid)
+            path = f"/issues/{iid}"
+            update = {"issue": {"custom_field_values": {"171": "changed", "180": {"id": str(aid)}}}}
+            self.assertEqual(204, (await client.put(path + ".json", headers=oauth, json=update)).status_code)
+            self.assertEqual(b"original", original.read_bytes())
+            page = await client.get(path + "/edit", headers=oauth)
+            self.assertIn("Replace report.txt", page.text)
+            self.assertNotIn("Hidden file", page.text)
+            for value in ({"id": ""}, {"id": None}, {"blank": "invalid"}, {"p0": {}}, {"id": aid, "token": ""}):
+                malformed = {"issue": {"custom_field_values": {"180": value}}}
+                self.assertEqual(400, (await client.patch(path + ".json", headers=oauth, json=malformed)).status_code)
+            conflict = {"issue[custom_field_values][180][p0][id]": str(aid),
+                        "issue[custom_field_values][180][1][filename]": "ignored.txt"}
+            self.assertEqual(400, (await client.patch(path + ".json", headers=oauth, data=conflict)).status_code)
+            self.assertEqual(b"original", original.read_bytes())
+            new = await self._binary(client, oauth, b"replacement", "report.PDF")
+            replacement = self._disk_file(root, new["id"])
+            xml = ('<issue><custom_fields type="array"><custom_field id="180"><value>'
+                   f'<token>{new["token"]}</token></value></custom_field></custom_fields></issue>')
+            response = await client.patch(path + ".xml", headers={**oauth, "Content-Type": "application/xml"}, content=xml)
+            self.assertEqual(204, response.status_code)
+            self.assertEqual([(cv, new["id"])], self.db.execute(link, (iid,)).fetchall())
+            self.assertFalse(original.exists())
+            self.assertEqual(b"replacement", replacement.read_bytes())
+            clear = {"issue[custom_field_values][180][blank]": ""}
+            self.assertEqual(204, (await client.put(path + ".json", headers=oauth, data=clear)).status_code)
+            self.assertFalse(replacement.exists())
+            self.assertEqual(("",), self.db.execute("SELECT value FROM custom_values WHERE id=?", (cv,)).fetchone())
+            self.assertEqual([(str(aid), str(new["id"])), (str(new["id"]), "")], self.db.execute(
+                "SELECT old_value,value FROM journal_details WHERE property='cf' AND prop_key='180' ORDER BY id").fetchall())
+
+    async def test_issue_field_file_constraints_and_rollback(self):
+        oauth, key, root = self._issue_file_credentials()
+        path = "/issues/1.json"
+        async with self._issue_editor_client(files=root, attachment_write_mode="oauth+api-key") as client:
+            upload = await self._binary(client, oauth, b"draft")
+            token = {"token": upload["token"]}
+            wrong = await self._binary(client, oauth, b"image", "test.png")
+            self.db.executescript("UPDATE custom_fields SET is_required=1 WHERE id=180")
+            for fields, extra in (
+                ({"180": token, "181": token}, {}),
+                ({"180": token}, {"uploads": [token]}),
+                ({"180": {"token": wrong["token"]}}, {}),
+                ({"180": {"token": "invalid"}}, {}),
+                ({"180": str(upload["id"])}, {}),
+                ({"180": ""}, {}),
+                ({"180": token}, {"lock_version": 9}),
+            ):
+                result = await client.put(path, headers=oauth, json={"issue": {"custom_field_values": fields, **extra}})
+                self.assertEqual(422, result.status_code)
+                if fields["180"] == {"token": wrong["token"]}:
+                    self.assertIn("Allowed extensions: .TXT, pdf", result.text)
+            data = {"issue": {"custom_field_values": {"180": token}}}
+            self.db.executescript("UPDATE tokens SET user_id=23; UPDATE users SET admin=1 WHERE id=23;")
+            self.assertEqual(422, (await client.put(path, headers=key, json=data)).status_code)
+            self.assertEqual((None,), self.db.execute(
+                "SELECT container_id FROM attachments WHERE id=?", (upload["id"],)).fetchone())
+            original = self._disk_file(root, upload["id"])
+            original.write_bytes(b"other")
+            self.assertEqual(503, (await client.put(path, headers=oauth, json=data)).status_code)
+            original.write_bytes(b"draft")
+            self.assertEqual(204, (await client.put(path, headers=oauth, json=data)).status_code)
+            self.assertEqual(422, (await client.put(path, headers=oauth, json=data)).status_code)
+            other = await self._binary(client, oauth, b"next")
+            form = {"issue[custom_field_values][180][0][token]": other["token"]}
+            with self.db:
+                self.db.execute("INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) "
+                                "VALUES('Issue',2,181,?)", (str(other["id"]),))
+            self.assertEqual(503, (await client.put(path, headers=oauth, data=form)).status_code)
+            self.db.executescript("DELETE FROM custom_values WHERE customized_id=2 AND custom_field_id=181;"
+                                  "DROP TABLE python_webhook_deliveries")
+            before = list(self.db.iterdump())
+            self.assertEqual(503, (await client.put(path, headers=oauth, data=form)).status_code)
+            self.assertEqual(before, list(self.db.iterdump()))
+            self.assertEqual(b"draft", original.read_bytes())
+            self.assertEqual(b"next", self._disk_file(root, other["id"]).read_bytes())
+        async with self._issue_editor_client(files=root) as client:
+            self.assertNotIn("Evidence", (await client.get("/issues/1/edit", headers=oauth)).text)
+            self.assertEqual(403, (await client.put(path, headers=oauth, data=form)).status_code)
+            self.assertTrue(original.exists())
+
+    async def test_issue_field_file_editor_access_and_shared_disk(self):
+        oauth, _, root = self._issue_file_credentials()
+        self.db.executescript("""
+            INSERT INTO workflows VALUES('WorkflowPermission',9,1,1,0,0,0,'181','readonly');
+        """)
+        auth = {**oauth, "Origin": "https://redmine.example"}
+        async with self._issue_editor_client(files=root, attachment_write_mode="oauth") as client:
+            upload = await self._binary(client, oauth, b"shared")
+            shared = self._disk_file(root, upload["id"])
+            current = await client.get("/issues/1/edit", headers=oauth)
+            self.assertIn('data-custom-id="181"', current.text)
+            page = await client.get("/issues/1/edit?status_id=1&lock_version=0", headers=oauth)
+            self.assertIn('data-custom-id="180"', page.text)
+            self.assertNotIn('data-custom-id="181"', page.text)
+            for fid in ("181", "182", "180"):
+                data = {"issue": {"lock_version": 0, "status_id": 1,
+                                  "custom_field_values": {fid: {"token": upload["token"]}}}}
+                response = await client.post("/issues/1/edit", headers=auth, json=data)
+                self.assertEqual(204 if fid == "180" else 403, response.status_code)
+            ordinary = await self._binary(client, oauth, b"shared")
+            self.assertEqual(shared, self._disk_file(root, ordinary["id"]))
+            clear = {"issue": {"lock_version": 1, "custom_field_values": {"180": ""}}}
+            self.assertEqual(204, (await client.post("/issues/1/edit", headers=auth, json=clear)).status_code)
+            self.assertEqual(b"shared", shared.read_bytes())
+
     async def test_issue_update_attachment_history_and_owner_checks(self):
         oauth, key, root = self._update_credentials()
         async with self._account_client(files=root, issue_update_mode="oauth+api-key",
