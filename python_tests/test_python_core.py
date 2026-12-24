@@ -4227,6 +4227,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                                      (project["start"], project["end"], project["ratio"]))
                     self.assertEqual((0, 232, 83), (release["coords"]["bar_start"],
                                                     release["coords"]["bar_end"], release["ratio"]))
+                    # 83 1/3% of sixty days minus January, at eight pixels per day.
+                    self.assertEqual(152, release["coords"]["bar_progress_end"])
                     self.assertEqual(1, issue["id"])
                     self.assertNotIn("Filtered out", str(worker.call_args))
             self.db.executescript("""
@@ -4304,6 +4306,73 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             limited = await client.get(path + "&issue_id=1", headers=oauth)
             self.assertNotIn('<svg class="arrows"', limited.text)
             self.assertNotIn("script-src", limited.headers["content-security-policy"])
+
+    async def test_gantt_progress_line_uses_local_day_and_visible_rows(self):
+        oauth, _ = self._gantt_credentials()
+        url = "/issues/gantt?year=2024&month=2&months=1&status_id=*&draw_progress_line=1"
+        async with self._account_client(issue_mode="oauth") as client:
+            with patch("python_core_gantt.local_day", return_value=date(2024, 2, 10)):
+                page = await client.get(url, headers=oauth)
+                self.assertIn('draw_progress_line=1&amp;year=', page.text)
+                self.assertIn('data-progress="done"', page.text)
+                self.assertIn('data-progress="today"', page.text)
+                self.assertNotIn('Hidden issue', page.text)
+                self.db.executescript("""
+                    UPDATE versions SET status='locked' WHERE id=9;
+                    UPDATE issues SET status_id=2,done_ratio=0 WHERE id=5;
+                    UPDATE issues SET due_date='2024-05-15' WHERE id=1;
+                """)
+                page = await client.get(url + "&issue_id=1,5", headers=oauth)
+                for row, point in (('id="issue-5"', "left"), ('id="issue-1"', "right"), ('class="version"', "today")):
+                    content = page.text.split("<tr " + row + ">", 1)[1].split("</tr>", 1)[0]
+                    self.assertIn(f'data-progress="{point}"', content)
+                self.db.executescript("UPDATE issues SET done_ratio=0 WHERE id=1;")
+                single = await client.get(url + "&issue_id=1", headers=oauth)
+                self.assertIn('data-progress="start"', single.text)
+                self.assertIn("script-src", single.headers["content-security-policy"])
+                self.db.executescript("UPDATE issues SET start_date=NULL WHERE id=1;")
+                single = await client.get(url + "&issue_id=1", headers=oauth)
+                self.assertEqual(2, single.text.count('data-progress="today"'))
+            with patch("python_core_gantt.local_day", return_value=date(2024, 3, 1)):
+                outside = await client.get(url + "&issue_id=1", headers=oauth)
+                self.assertNotIn("data-progress=", outside.text)
+                self.assertNotIn("script-src", outside.headers["content-security-policy"])
+            for suffix in ("&draw_progress_line=0", ""):
+                bad = url + suffix if suffix else url[:-1] + "2"
+                self.assertEqual(400, (await client.get(bad, headers=oauth)).status_code)
+
+    async def test_gantt_schedule_ranges_apply_to_navigation_and_exports(self):
+        oauth, key = self._gantt_credentials()
+        self.db.executescript("UPDATE issues SET due_date='2024-02-29' WHERE id=1;")
+        path = "/projects/1/issues/gantt"
+        filters = ("?status_id=*&start_date_min=2024-02-02&start_date_max=2024-02-02&due_date_max=2024-02-29"
+                   "&estimated_hours_min=2.5&estimated_hours_max=3&done_ratio_min=0&done_ratio_max=50"
+                   "&year=2024&month=2&draw_progress_line=1")
+        async with self._account_client(issue_mode="oauth+api-key", query_mode="oauth") as client:
+            page = await client.get(path + filters, headers=oauth)
+            self.assertEqual(200, page.status_code)
+            for fragment in ('<details open>', 'name="estimated_hours_min" value="2.5"', 'id="issue-1"',
+                             'Issue list without schedule filters', 'start_date_min=2024-02-02&amp;'):
+                self.assertIn(fragment, page.text)
+            self.assertNotIn('id="issue-5"', page.text)
+            self.assertEqual(200, (await client.head(path + filters, headers=key)).status_code)
+            with patch("python_core_gantt.local_day", return_value=date(2024, 2, 1)), \
+                    patch("python_core_gantt.render_document", return_value=b"test") as worker:
+                for fmt in (".png", ".pdf"):
+                    response = await client.get(path + fmt + filters, headers=key)
+                    self.assertEqual(200, response.status_code)
+                    chart = worker.call_args.args[0]["gantt"]
+                    self.assertEqual(1, chart["total"])
+                    self.assertTrue(all("point" not in row for row in chart["lines"]))
+                    self.assertEqual(1, chart["lines"][-1]["id"])
+            for condition in ("done_ratio_min=51", "start_date_max=2024-02-01", "due_date_min=2024-03-01",
+                              "estimated_hours_max=2.49"):
+                result = await client.get(path + "?issue_id=1&" + condition, headers=oauth)
+                self.assertIn("No matching issues", result.text)
+            for bad in ("due_date_min=2025-02-29", "start_date_min=2025-01-02&start_date_max=2025-01-01",
+                        "done_ratio_min=101", "done_ratio_max=0&done_ratio_max=1", "estimated_hours_min=-1",
+                        "estimated_hours_min=1|2", "estimated_hours_max=NaN", "query_id=1&done_ratio_min=10"):
+                self.assertEqual(400, (await client.get(path + "?" + bad, headers=oauth)).status_code, bad)
 
     async def test_gantt_windows_filters_hierarchy_and_truncation(self):
         oauth, _ = self._gantt_credentials()
