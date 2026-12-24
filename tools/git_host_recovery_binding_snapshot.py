@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Capture one nonsecret Rails binding for operator-authorized Git recovery."""
+"""Capture one nonsecret repository binding for operator-authorized Git recovery."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools import git_host_change_request_readback as readback  # noqa: E402
-from tools.git_host_recovery_common import DIGEST, NONCE, rails_call, verifier, write_private  # noqa: E402
+from tools.git_host_recovery_common import DIGEST, NONCE, native_recovery, rails_call, verifier, write_private  # noqa: E402
 from tools.git_host_sync_worker import REF, SHA, SyncError  # noqa: E402
 
 BINDING_KEYS = {
@@ -48,9 +48,16 @@ def capture(connection_id: int, repository_id: int, challenge: str, output: Path
         raise SyncError("argument_invalid")
     config, _, digest = verifier()
     arguments = ["sync_binding", str(connection_id), str(repository_id)]
-    before = rails_call(readback.BRIDGE, arguments)
+    native = native_recovery()
+
+    def read():
+        if native is not None:
+            return native.capture(connection_id, repository_id)
+        return rails_call(readback.BRIDGE, arguments)
+
+    before = read()
     validate_binding(before, connection_id, repository_id)
-    after = rails_call(readback.BRIDGE, arguments)
+    after = read()
     validate_binding(after, connection_id, repository_id)
     if before != after or verifier()[2] != digest:
         raise SyncError("binding_changed")

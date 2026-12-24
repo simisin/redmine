@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Apply one signed missed-push grant through the fenced Rails bridge."""
+"""Apply one signed missed-push grant through the configured importer."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools.git_host_recovery_common import grant, rails_call, verifier  # noqa: E402
+from tools.git_host_recovery_common import grant, native_recovery, rails_call, verifier  # noqa: E402
 from tools import git_host_change_request_readback as readback  # noqa: E402
 from tools.git_host_sync_reconcile_inspect import parse_id  # noqa: E402
 from tools.git_host_sync_worker import (  # noqa: E402
@@ -29,6 +29,9 @@ def apply(connection_id: int, repository_id: int, grant_path: Path,
           registry_path: Path, mirror_root: Path) -> dict[str, object]:
     if os.geteuid() == 0:
         raise SyncError("grant_unavailable")
+    native = native_recovery()
+    if native is not None:
+        return native.apply(connection_id, repository_id, grant_path, registry_path, mirror_root)
     data, digest = grant(grant_path)
     if data["connection_id"] != connection_id or data["repository_id"] != repository_id:
         raise SyncError("binding_mismatch")

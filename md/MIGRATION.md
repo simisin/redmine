@@ -1587,9 +1587,10 @@ Set `REDMINE_GIT_SYNC_NATIVE_SQLITE_DB` on the worker to the gateway database an
 Keep `REDMINE_GIT_SYNC_REGISTRY` and `REDMINE_GIT_SYNC_MIRROR_ROOT` configured.
 Use canonical absolute paths. Install the Python tools as trusted application code.
 These settings select the Python backend for pending inspection, targeted import,
-batch processing, automatic synchronization and read-only missed-push inspection.
+batch processing, automatic synchronization, missed-push inspection and manual
+recovery.
 A native error never retries through Rails. For version 2 application commands,
-pinned recovery, plugin installations or other database engines, keep the Rails
+plugin installations or other database engines, keep the Rails
 backend. Stop schedules before switching and unset the native database variable
 to restore the previous backend.
 
@@ -1646,9 +1647,26 @@ An explicit `--fetch` allows exactly three fixed-path provider GETs: repository 
 
 ### Manual recovery after a missed push
 
-The recovery commands authorize one fast-forward import from an existing checkpoint to one provider-observed branch tip. They never create a webhook delivery or run unattended. Recovery is disabled without the fixed `/etc/redmine/git-host-recovery/verification.json` public verifier, the separate confidential `rails-launch.json`, an operator signing key, and a plugin-free Rails process. An administrator must provision a unique deployment ID and Ed25519 key per environment. `/etc` and `/etc/redmine` must be root-owned and not group/other-writable; their recovery child directory and both fixed files must share one root or delegated administrator UID distinct from the importer. The launch file must be mode 0640, owned by that administrator and grouped to the importer EGID. The operator must not be in that group or have launch-file read access. The operator-owned 0600 manifest must bind the verifier digest, key fingerprint, deployment ID, importer UID/GID, lock directory, and administrator/launch file stat identity. The operator reads the public verifier and manifest, never Rails boot secrets.
+The recovery commands authorize one fast-forward import from an existing checkpoint to one provider-observed branch tip. They never create a webhook delivery or run unattended. Recovery is disabled without the fixed `/etc/redmine/git-host-recovery/verification.json` public verifier, the separate confidential `rails-launch.json`, an operator signing key, and a plugin-free importer. An administrator must provision a unique deployment ID and Ed25519 key per environment. `/etc` and `/etc/redmine` must be root-owned and not group/other-writable; their recovery child directory and both fixed files must share one root or delegated administrator UID distinct from the importer. The launch file must be mode 0640, owned by that administrator and grouped to the importer EGID. The operator must not be in that group or have launch-file read access. The operator-owned 0600 manifest must bind the verifier digest, key fingerprint, deployment ID, importer UID/GID, lock directory, and administrator/launch file stat identity. The operator reads the public verifier and manifest, never Rails boot secrets.
 
-All web Rails and importer processes must use the same effective UID and GID, with one administrator-pinned 0700 repository lock directory owned by that UID. The separate mirror-fetch UID and Rails importer must be able to open and exclusively flock the **same mirror directory inode** in both directions; an unreadable mirror or unsafe directory mode disables recovery. This is a single Linux host procedure for complete public SHA-1 Git mirrors on the four fixed cloud hosts. Stop if any role, lock, file ownership, plugin, provider token scope, or trusted one-way artifact transfer precondition cannot be verified. The operator token needs only provider read access. Keep signing keys, tokens, grants, Rails launch values, private registries, and probe output out of Git and logs.
+For standalone SQLite, use the version 1 worker policy and environment for signed
+push import. Both snapshot and apply use `REDMINE_GIT_SYNC_NATIVE_SQLITE_DB`
+when set. Keep both administrator files even when no Rails process runs. The
+launch file must specify the same canonical path in `env.DATABASE_URL`, for
+example `sqlite3:/srv/redmine/production.sqlite3`. Use only ASCII letters, digits,
+slashes, underscores, dots and hyphens in the path. Leave query parameters out.
+The importer checks the launch configuration locally. The verifier must name the
+configured lock directory. Provision it under a parent owned by a different
+user without group or other write permission. Switch all writers together while
+schedules are stopped.
+
+Native recovery allows up to 1,000 commits in the signed range and 1,000 new
+issue links. The mirror must meet the signed import limits. The changesets,
+links, checkpoint and recovery audit commit together. Recovery never creates or
+updates a webhook delivery. It requires the original unexpired grant on replay.
+The native commands never contact a provider or start a Rails process.
+
+All web and importer processes must use the same effective UID and GID, with one administrator-pinned 0700 repository lock directory owned by that UID. The separate mirror-fetch UID and importer must be able to open and exclusively flock the **same mirror directory inode** in both directions; an unreadable mirror or unsafe directory mode disables recovery. This is a single Linux host procedure for complete public SHA-1 Git mirrors on the four fixed cloud hosts. Stop if any role, lock, file ownership, plugin, provider token scope, or trusted one-way artifact transfer precondition cannot be verified. The operator token needs only provider read access. Keep signing keys, tokens, grants, Rails launch values, private registries, and probe output out of Git and logs.
 
 1. Investigate the signed delivery journal and run the read-only mirror and provider-head checks above. Require one active sync binding, an existing checkpoint Changeset, and no pending or failed signed delivery. Obtain the exact target SHA from a fresh provider-head observation and use a new 32-hex challenge.
 2. As the importer UID, capture a before-binding artifact with `python3 tools/git_host_recovery_binding_snapshot.py --connection-id 41 --repository-id 72 --challenge "$CHALLENGE" --output /private/importer/before.json`. Transfer only its canonical nonsecret bytes into a new operator-owned 0600 file under an owner-only directory; the deployment must provide and rehearse this one-way transfer.
@@ -1982,8 +2000,9 @@ A conflict requires a fresh request. No route polls a provider.
 To run issue link commands in Python, also set `REDMINE_GIT_HOST_NATIVE_LINK_WRITES=1`
 and set `REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR` to the same existing private directory used
 by Rails and all sync workers. This mode requires local POSIX locks, a process-owned
-directory with mode 0700 and a process-owned parent without group or other write access.
-Keep link commands on Rails for pinned recovery deployments. The native implementation
+directory with mode 0700 and a parent without group or other write access.
+The process must own the parent unless the recovery verifier pins the directory.
+For pinned recovery the parent must have a different owner. The native implementation
 checks the current version and command UUID under the repository lock, then commits
 the link and receipt together. Reuse the same command UUID and payload when retrying.
 
@@ -2017,7 +2036,7 @@ The gateway verifies the original bytes again inside the write transaction, queu
 eligible pushes and records pull or merge request events with their refresh requests.
 It accepts one receipt per replay key and stores no raw request body. Existing workers
 still perform mirror updates and provider polling. Keep the signed Rails path for
-plugins, pinned recovery deployments, or databases other than SQLite.
+plugins or databases other than SQLite.
 
 #### Standalone change request workers
 
@@ -2044,8 +2063,8 @@ verify the original receipt is returned. Check an empty page and a failed refres
 before restarting schedules. A partial configuration, plugin data or invalid binding
 refuses processing. A failed Python command never retries through Rails. To switch
 back, stop schedules, remove both variables, restart the broker and verify the same
-receipts before resuming. Use Rails for other database engines, plugins and pinned
-recovery installations.
+receipts before resuming. Use Rails for other database engines or plugins.
+If recovery is enabled, match the verifier's lock directory on all workers.
 
 ### Explicit issue links for observed change requests
 
