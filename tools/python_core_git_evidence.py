@@ -7,6 +7,7 @@ from datetime import timedelta
 
 from python_catalog import _boolean
 from python_core_auth import _utc
+from python_core_project_tree import permitted
 from python_git_host_connections_index_shadow import PROVIDERS, PUBLIC_ID
 from python_trackers_route import _id
 
@@ -28,22 +29,37 @@ def iso(value, precision="microseconds"):
     return _utc(value).isoformat(timespec=precision).replace("+00:00", "Z")
 
 
+def manager(db, caller, project, *, checking=False):
+    row = db.execute("""SELECT id,status,EXISTS(SELECT 1 FROM enabled_modules
+        WHERE project_id=projects.id AND name='repository') FROM projects WHERE identifier=?""", (project,)).fetchone()
+    if not row or checking and row[1] != 1:
+        raise Refused(404)
+    pid = _id(row[0])
+    if row[1] != 1 or not row[2] or not permitted(db, caller, pid, "manage_repository"):
+        raise Refused(403)
+    return pid
+
+
 def connections(db, pid, project):
     rows = db.execute(f"SELECT {CONNECTION_FIELDS} FROM git_host_connections WHERE project_id=? ORDER BY id", (pid,))
     for c in rows:
-        public = c["public_id"]
-        if c["provider"] not in PROVIDERS or not isinstance(public, str) or not PUBLIC_ID.fullmatch(public):
-            raise ValueError("Invalid connection")
-        item = {"id": _id(c["id"]), "provider": c["provider"], "active": _boolean(c["active"]),
-                "sync_enabled": _boolean(c["sync_enabled"]), "public_id": public,
-                "repository_id": _id(c["repository_id"]) if c["repository_id"] is not None else None,
-                "delivery_path": f"/projects/{project}/git_host_connections/{public}/deliveries"}
-        for key, limit in (("external_repository_id", 64), ("provider_instance", 255)):
-            value = c[key]
-            if value is not None and (not isinstance(value, str) or len(value) > limit):
-                raise ValueError("Invalid provider field")
-            item[key] = value
-        yield item
+        yield connection_payload(c, project)
+
+
+def connection_payload(c, project):
+    public = c["public_id"]
+    if c["provider"] not in PROVIDERS or not isinstance(public, str) or not PUBLIC_ID.fullmatch(public):
+        raise ValueError("Invalid connection")
+    item = {"id": _id(c["id"]), "provider": c["provider"], "active": _boolean(c["active"]),
+            "sync_enabled": _boolean(c["sync_enabled"]), "public_id": public,
+            "repository_id": _id(c["repository_id"]) if c["repository_id"] is not None else None,
+            "delivery_path": f"/projects/{project}/git_host_connections/{public}/deliveries"}
+    for key, limit in (("external_repository_id", 64), ("provider_instance", 255)):
+        value = c[key]
+        if value is not None and (not isinstance(value, str) or len(value) > limit):
+            raise ValueError("Invalid provider field")
+        item[key] = value
+    return item
 
 
 def connection(db, pid, cid):

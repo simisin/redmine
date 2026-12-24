@@ -91,6 +91,12 @@ jobs:
             exit 1
           fi
 
+      - name: Compare standalone Git host ingress with Rails
+        if: matrix.db == 'sqlite3' && matrix.ruby.series == '3.3'
+        run: |
+          export REDMINE_TEST_GIT_HOST_PYTHON="$RUNNER_TEMP/redmine-plugin-bridge-venv/bin/python"
+          bin/rails test test/functional/python_git_host_ingress_test.rb
+
       - name: Run bazaar non ascii test
         env:
           LANG: en_US.ISO8859-1

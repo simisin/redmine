@@ -49,11 +49,14 @@ class ApiDisabled(Exception):
     """The operator has not enabled public API access."""
 
 
-def _api_access(db: sqlite3.Connection, *, anonymous: bool) -> None:
+def _plugin_guard(db: sqlite3.Connection) -> None:
     if db.execute("SELECT 1 FROM schema_migrations WHERE version LIKE '%-%' LIMIT 1").fetchone():
         raise ValueError("Plugin migrations require the Rails runtime")
     if db.execute("SELECT 1 FROM settings WHERE name GLOB 'plugin_*' LIMIT 1").fetchone():
         raise ValueError("Plugin settings require the Rails runtime")
+
+
+def _api_access(db: sqlite3.Connection, *, anonymous: bool) -> None:
     settings = db.execute(
         "SELECT name, value FROM settings WHERE name IN ('rest_api_enabled', 'login_required') "
         "ORDER BY name LIMIT 3"
@@ -428,9 +431,27 @@ _ENUM_VALUES = {
 }
 
 
+GIT_CASCADES = (
+    "git_host_deliveries", "git_host_change_request_events", "git_host_change_request_refresh_requests",
+    "git_host_change_request_provider_snapshot_runs", "git_host_change_request_provider_snapshots",
+    "git_host_change_request_discovery_runs", "git_host_change_request_discovered_state_observations",
+    "git_host_change_request_issue_links", "git_host_change_request_issue_link_commands",
+)
+GIT_PROTECTED = ("git_host_push_head_applications", "git_host_push_head_apply_policies",
+                 "git_host_push_head_audit_runs", "git_host_recovery_runs")
+
+
 class WriteOperation(Enum):
     """Each authenticated mutation grants only its direct SQLite operations."""
 
+    RECEIVE_GIT_DELIVERY = frozenset((sqlite3.SQLITE_INSERT, name, None) for name in (
+        "git_host_deliveries", "git_host_change_request_events", "git_host_change_request_refresh_requests",
+    ))
+    CREATE_GIT_CONNECTION = frozenset({(sqlite3.SQLITE_INSERT, "git_host_connections", None),
+                                       (sqlite3.SQLITE_UPDATE, "repositories", "git_host_reference_only")})
+    DELETE_GIT_CONNECTION = frozenset((sqlite3.SQLITE_DELETE, name, None) for name in (
+        "git_host_connections", "git_host_change_request_discovery_items", *GIT_CASCADES,
+    ))
     LINK_GIT_REQUEST = frozenset({
         (sqlite3.SQLITE_INSERT, "git_host_change_request_issue_links", None),
         (sqlite3.SQLITE_INSERT, "git_host_change_request_issue_link_commands", None),
@@ -894,7 +915,7 @@ def _authorize(action: int, table: str, column: str, database: str, source: str 
 
 @contextmanager
 def _snapshot(path: Path, *, anonymous: bool, record_token_use: bool,
-              operation: WriteOperation | None = None) -> Iterator[sqlite3.Connection]:
+              operation: WriteOperation | None = None, delivery: bool = False) -> Iterator[sqlite3.Connection]:
     if any(entry.name != "README" or not entry.is_file() for entry in PLUGIN_DIR.iterdir()):
         raise ValueError("Plugins require the Rails runtime")
     if not _file_guard.acquire(timeout=READ_SECONDS):
@@ -905,7 +926,9 @@ def _snapshot(path: Path, *, anonymous: bool, record_token_use: bool,
         if wal_writer and _keep_wal is None:
             raise ValueError("WAL writes require SQLite checkpoint control")
         with _transaction(path, record_token_use, wal_writer, operation) as db:
-            _api_access(db, anonymous=anonymous)
+            _plugin_guard(db)
+            if not delivery:
+                _api_access(db, anonymous=anonymous)
             yield db
         if _sqlite_file(path) != identity:
             raise ValueError("Database changed during read")
@@ -925,6 +948,20 @@ def _transaction(path: Path, record_token_use: bool, wal_writer: bool,
         db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 64 * 1024)
         db.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
         db.execute("PRAGMA trusted_schema = OFF")
+        if operation in (WriteOperation.RECEIVE_GIT_DELIVERY, WriteOperation.CREATE_GIT_CONNECTION,
+                         WriteOperation.DELETE_GIT_CONNECTION):
+            db.execute("PRAGMA foreign_keys = ON")
+            if db.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+                raise ValueError("Git host writes require foreign keys")
+            if operation is WriteOperation.DELETE_GIT_CONNECTION:
+                for table in (*GIT_CASCADES, *GIT_PROTECTED, "git_host_change_request_discovery_items"):
+                    expected = "RESTRICT" if table in GIT_PROTECTED else "CASCADE"
+                    target = ("git_host_connections", "git_host_connection_id")
+                    if table == "git_host_change_request_discovery_items":
+                        target = ("git_host_change_request_discovery_runs", "discovery_run_id")
+                    constraints = db.execute(f"PRAGMA foreign_key_list({table})")
+                    if not any(row[2:4] == target and row[4] == "id" and row[6] == expected for row in constraints):
+                        raise ValueError("Incomplete Git host schema")
         if writer:
             # A short-lived writer must not remove the WAL files used by the next request.
             if wal_writer:
@@ -937,6 +974,12 @@ def _transaction(path: Path, record_token_use: bool, wal_writer: bool,
         yield db
         if writer:
             db.commit()
+
+
+def delivery_snapshot(path: Path, *, writing=False):
+    """Provider-authenticated deliveries are independent of the project REST API."""
+    operation = WriteOperation.RECEIVE_GIT_DELIVERY if writing else None
+    return _snapshot(path, anonymous=False, record_token_use=False, operation=operation, delivery=True)
 
 
 def public_snapshot(path: Path):

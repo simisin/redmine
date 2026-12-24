@@ -114,18 +114,23 @@ class GitHostIngressGateway:
     def __init__(
         self,
         *,
-        key: bytes,
-        puma_socket: Path,
+        key: bytes | None,
+        puma_socket: Path | None,
         public_host: str,
         forwarder: Callable | None = None,
         native_database: Path | None = None,
+        native_secret_key: bytes | None = None,
         native_reconciliation: bool = False,
         native_link_locks: Path | None = None,
         connections_index_database: Path | None = None,
         connections_index_owner_mode: bool = False,
         connections_index_owner_token: bytes | None = None,
     ) -> None:
-        if not isinstance(key, bytes) or not 32 <= len(key) <= 4096:
+        self._standalone = native_secret_key is not None
+        if self._standalone:
+            if key is not None or puma_socket is not None or forwarder is not None or native_database is None:
+                raise ValueError("Standalone Git host ingress cannot forward to Puma")
+        elif not isinstance(key, bytes) or not 32 <= len(key) <= 4096:
             raise ValueError("Git host ingress key length is invalid")
         if not PUBLIC_HOST.fullmatch(public_host):
             raise ValueError("Git host public host is invalid")
@@ -145,11 +150,11 @@ class GitHostIngressGateway:
             from python_core_git_host import GitHostCore
 
             self._native = GitHostCore(native_database, reconciliation=native_reconciliation,
-                                       link_locks=native_link_locks)
+                                       link_locks=native_link_locks, secret_key=native_secret_key)
         elif native_link_locks is not None or native_reconciliation:
             raise ValueError("Native Git host options require a database")
         self._key = key
-        self._encryption_key = hashlib.sha256(b"redmine-git-host-envelope-v1\0" + key).digest()
+        self._encryption_key = key and hashlib.sha256(b"redmine-git-host-envelope-v1\0" + key).digest()
         self._puma_socket = puma_socket
         self._public_host = public_host.encode("ascii").lower()
         self._forwarder = forwarder or self._forward_to_puma
@@ -246,6 +251,10 @@ class GitHostIngressGateway:
 
         async with self._slots:
             try:
+                if self._standalone and is_delivery:
+                    status = await asyncio.to_thread(self._native.delivery, target, values, body)
+                    await self._respond(send, status, headers=[(b"content-type", b"text/plain")])
+                    return
                 if self._native and self._native_route(method, raw_path):
                     status, content = await asyncio.to_thread(
                         self._native.handle, method, target, api_key, body,
@@ -253,6 +262,9 @@ class GitHostIngressGateway:
                     )
                     media = [(b"content-type", b"application/json; charset=utf-8")] if content else []
                     await self._respond(send, status, content, media)
+                    return
+                if self._standalone:
+                    await self._respond(send, 404)
                     return
                 if owned_match is not None:
                     first = await asyncio.to_thread(
@@ -305,6 +317,9 @@ class GitHostIngressGateway:
         await self._respond(send, status, response_body, response_headers)
 
     def _native_route(self, method, path):
+        if self._standalone and (method == "POST" and COLLECTION.fullmatch(path)
+                                 or method == "DELETE" and CONNECTION.fullmatch(path)):
+            return True
         if issue_link_path(path):
             return method == "GET" or method == "POST" and self._native.link_locks is not None
         return method == "GET" and (
@@ -530,6 +545,8 @@ def main() -> None:
             "For plugin-free local SQLite, REDMINE_GIT_HOST_NATIVE_SQLITE_DB selects the native reads instead.\n"
             "Enable native link writes only with REDMINE_GIT_HOST_NATIVE_LINK_WRITES=1 and the same\n"
             "REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR as Puma. See md/MIGRATION.md for deployment limits.\n"
+            "For standalone operation set REDMINE_GIT_HOST_NATIVE_ONLY=1 and REDMINE_GIT_HOST_SECRET_KEY_FILE\n"
+            "with the native database and shared lock directory. Puma settings are then unnecessary.\n"
             "Restart Puma and the gateway after changing the shared key."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -538,10 +555,15 @@ def main() -> None:
 
     import uvicorn
 
-    key = read_private_key(os.environ["REDMINE_GIT_HOST_INGRESS_KEY_FILE"])
+    mode = os.environ.get("REDMINE_GIT_HOST_NATIVE_ONLY", "0")
+    if mode not in ("0", "1"):
+        raise ValueError("Invalid Git host mode")
+    standalone = mode == "1"
+    secret_key = read_private_key(os.environ["REDMINE_GIT_HOST_SECRET_KEY_FILE"]) if standalone else None
+    key = None if standalone else read_private_key(os.environ["REDMINE_GIT_HOST_INGRESS_KEY_FILE"])
     certificate = Path(os.environ["REDMINE_GIT_HOST_TLS_CERT_FILE"])
     private_key = Path(os.environ["REDMINE_GIT_HOST_TLS_KEY_FILE"])
-    puma_socket = Path(os.environ["REDMINE_GIT_HOST_PUMA_SOCKET"])
+    puma_socket = None if standalone else Path(os.environ["REDMINE_GIT_HOST_PUMA_SOCKET"])
     host = os.environ["REDMINE_GIT_HOST_PUBLIC_HOST"]
     listen_host = os.environ.get("REDMINE_GIT_HOST_LISTEN_HOST", "127.0.0.1")
     listen_port = int(os.environ.get("REDMINE_GIT_HOST_LISTEN_PORT", "8443"))
@@ -556,12 +578,12 @@ def main() -> None:
 
     database = os.environ.get("REDMINE_GIT_HOST_NATIVE_SQLITE_DB")
     locks = os.environ.get("REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR")
-    writes = os.environ.get("REDMINE_GIT_HOST_NATIVE_LINK_WRITES", "0")
+    writes = os.environ.get("REDMINE_GIT_HOST_NATIVE_LINK_WRITES", "1" if standalone else "0")
     if writes not in {"0", "1"} or writes == "1" and not locks:
         raise ValueError("Native issue link writes require an explicit repository lock directory")
     application = GitHostIngressGateway(
         key=key, puma_socket=puma_socket, public_host=host,
-        native_database=Path(database) if database else None,
+        native_database=Path(database) if database else None, native_secret_key=secret_key,
         native_reconciliation=bool(database) and os.environ.get("REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE") == "1",
         native_link_locks=Path(locks) if writes == "1" else None,
         connections_index_database=Path(owner_database) if owner_database else None,
