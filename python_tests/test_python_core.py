@@ -4199,6 +4199,112 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("Release &lt;A&gt;", response.text)
             self.assertNotIn('class="bar"', response.text)
 
+    async def test_gantt_aggregate_schedules_use_visible_issues_across_filters(self):
+        oauth, _ = self._gantt_credentials()
+        self.db.executescript("""
+            UPDATE issues SET start_date='1999-03-01', due_date='2099-02-01', estimated_hours=9999 WHERE id=2;
+            UPDATE issues SET start_date='1998-04-01', due_date='2098-04-01' WHERE id=4;
+            UPDATE versions SET effective_date='2097-05-01' WHERE id=12;
+            UPDATE versions SET effective_date='2024-03-12' WHERE id=10;
+            UPDATE issues SET fixed_version_id=NULL WHERE id=3;
+            UPDATE issues SET subject='Filtered out' WHERE id=5;
+        """)
+        path = "/projects/1/issues/gantt"
+        query = "?year=2024&month=2&months=2&q=Paint"
+        async with self._account_client(issue_mode="oauth") as client:
+            response = await client.get(path + query, headers=oauth)
+            self.assertEqual(200, response.status_code)
+            self.assertIn("2024-01-01 – 2024-03-12", response.text)
+            self.assertIn("2024-01-01 – 2024-02-29 · 83% complete", response.text)
+            self.assertEqual(2, response.text.count('class="bar summary"'))
+            for hidden in ("Filtered out", "Hidden issue", "1999-", "2099-", "1998-", "2098-", "2097-"):
+                self.assertNotIn(hidden, response.text)
+            with patch("python_core_gantt.render_document", return_value=b"test") as worker:
+                for fmt in ("png", "pdf"):
+                    await client.get(path + "." + fmt + query, headers=oauth)
+                    project, release, issue = worker.call_args.args[0]["gantt"]["lines"]
+                    self.assertEqual(("2024-01-01", "2024-03-12", None),
+                                     (project["start"], project["end"], project["ratio"]))
+                    self.assertEqual((0, 232, 83), (release["coords"]["bar_start"],
+                                                    release["coords"]["bar_end"], release["ratio"]))
+                    self.assertEqual(1, issue["id"])
+                    self.assertNotIn("Filtered out", str(worker.call_args))
+            self.db.executescript("""
+                UPDATE issues SET estimated_hours=NULL WHERE id=5;
+                UPDATE issue_statuses SET default_done_ratio=20 WHERE id=2;
+                INSERT INTO settings VALUES('issue_done_ratio','issue_status');
+            """)
+            page = await client.get(path + query, headers=oauth)
+            self.assertIn("60% complete", page.text)
+
+    async def test_gantt_progress_crosses_batches_and_distinguishes_one_sided_dates(self):
+        _, key = self._gantt_credentials()
+        self.db.executescript("""
+            UPDATE issues SET fixed_version_id=NULL WHERE id IN (3,5);
+            UPDATE issues SET start_date=NULL,estimated_hours=1,done_ratio=0 WHERE id=1;
+            UPDATE issues SET estimated_hours=9999,done_ratio=100 WHERE id=2;
+        """)
+        with self.db:
+            self.db.executemany("""
+                INSERT INTO issues(id,project_id,fixed_version_id,is_private,root_id,estimated_hours,done_ratio)
+                VALUES(?,1,9,0,?,?,?)
+            """, [(i, i, 1, 0) for i in range(100, 355)] + [(355, 355, 256, 100)])
+        async with self._account_client(issue_mode="oauth+api-key") as client:
+            url = "/issues/gantt?issue_id=1&year=2024&month=2"
+            page = await client.get(url, headers=key)
+            self.assertEqual(200, page.status_code)
+            self.assertIn("Due 2024-02-29 · 50% complete", page.text)
+            self.db.executescript("""
+                UPDATE versions SET effective_date=NULL WHERE id=9;
+                UPDATE issues SET start_date='2024-02-06' WHERE id=355;
+            """)
+            self.assertIn("From 2024-02-06 · 50% complete", (await client.get(url, headers=key)).text)
+
+    async def test_gantt_visible_ancestor_headings_and_limit(self):
+        oauth, _ = self._gantt_credentials()
+        self.db.executescript("""
+            INSERT INTO projects(id,identifier,name,is_public,status,lft,rgt)
+                VALUES(7,'ancestor','Main & top',1,1,0,20);
+            UPDATE projects SET parent_id=7 WHERE id=1;
+        """)
+        async with self._account_client(issue_mode="oauth") as client:
+            url = "/issues/gantt?year=2024&month=2&issue_id=1"
+            page = (await client.get(url, headers=oauth)).text
+            self.assertLess(page.index("Main &amp; top"), page.index("Cookbook"))
+            self.assertIn('margin-left:6%">Cookbook', page)
+            self.assertIn('Main &amp; top<small></small></div></th><td aria-hidden="true"></td>', page)
+            self.db.executescript("INSERT INTO settings VALUES('gantt_items_limit','3');")
+            limited = (await client.get(url, headers=oauth)).text
+            self.assertIn("Showing 0 of 1 issues", limited)
+            self.assertNotIn('id="issue-1"', limited)
+            self.db.executescript("UPDATE projects SET is_public=0 WHERE id=7;")
+            hidden = (await client.get(url, headers=oauth)).text
+            self.assertNotIn("Main &amp; top", hidden)
+            self.assertIn('margin-left:0%">Cookbook', hidden)
+            self.assertIn('id="issue-1"', hidden)
+
+    async def test_gantt_relation_arrows_follow_visible_links_with_a_scoped_script(self):
+        oauth, _ = self._gantt_credentials()
+        self.db.executescript("INSERT INTO issue_relations VALUES(4,1,5,'blocks',NULL),(5,1,5,'relates',NULL);")
+        path = "/issues/gantt?year=2024&month=2&status_id=*"
+        async with self._account_client(issue_mode="oauth") as client:
+            page = await client.get(path + "&draw_relations=0", headers=oauth)
+            self.assertIn('data-relation="blocks" href="#issue-5"', page.text)
+            self.assertIn('data-relation="precedes" href="#issue-1"', page.text)
+            self.assertNotIn('href="#issue-2"', page.text)
+            self.assertNotIn('data-relation="relates"', page.text)
+            self.assertIn('value="0" selected>Hide', page.text)
+            self.assertIn('draw_relations=0&amp;year=', page.text)
+            self.assertIn('<svg class="arrows"', page.text)
+            nonce = page.text.split('<script nonce="')[1].split('"')[0]
+            self.assertIn(f"script-src 'nonce-{nonce}'", page.headers["content-security-policy"])
+            self.assertNotIn(nonce, (await client.get(path, headers=oauth)).text)
+            for value in ("2", "true", "0&draw_relations=1"):
+                self.assertEqual(400, (await client.get(path + "&draw_relations=" + value, headers=oauth)).status_code)
+            limited = await client.get(path + "&issue_id=1", headers=oauth)
+            self.assertNotIn('<svg class="arrows"', limited.text)
+            self.assertNotIn("script-src", limited.headers["content-security-policy"])
+
     async def test_gantt_windows_filters_hierarchy_and_truncation(self):
         oauth, _ = self._gantt_credentials()
         base = "/projects/1/issues"

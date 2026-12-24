@@ -19,9 +19,21 @@ TOP = 140
 LEGEND = (("Completed", GREEN), ("Late", ORANGE), ("Remaining", BLUE), ("Today", PURPLE))
 
 
+def schedule_label(line):
+    start, end = line["start"], line["end"]
+    if start and end:
+        dates = f"{start} – {end}"
+    elif start:
+        dates = f"From {start}"
+    else:
+        dates = f"Due {end}" if end else ""
+    progress = f'{line["ratio"]}% complete' if line["ratio"] is not None else ""
+    return " · ".join(value for value in (dates, progress) if value)
+
+
 def _labels(line):
     if line["kind"] != "issue":
-        return line["label"], line["end"] or ""
+        return line["label"], schedule_label(line)
     label = f'#{line["id"]}  {line["label"]}'
     detail = (f'{line["start"] or "No start"} – {line["end"] or "No due date"}'
               f'    {line["ratio"]}%    {line["status"]}')
@@ -32,7 +44,7 @@ def _segments(line):
     coords = line.get("coords")
     if coords:
         left, right = coords["bar_start"], coords["bar_end"]
-        yield left, right, BLUE
+        yield left, right, {"project": "#564e91", "version": "#506c86"}.get(line["kind"], BLUE)
         for key, color in (("bar_late_end", ORANGE), ("bar_progress_end", GREEN)):
             edge = min(coords.get(key, left), right)
             if edge > left:

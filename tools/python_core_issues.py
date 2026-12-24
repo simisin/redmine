@@ -409,6 +409,26 @@ def done_ratio(row, settings):
     return row["done_ratio"]
 
 
+def version_progress(rows):
+    """Round Redmine's weighted completion, assigning the mean weight to missing estimates."""
+    hours = weighted = 0.0
+    count = estimated = unestimated_sum = 0
+    for row in rows:
+        count += 1
+        weight = _hours(row["weight"]) or 0
+        ratio = 100 if row["is_closed"] else row["done_ratio"] or 0
+        if type(ratio) is not int or not 0 <= ratio <= 100:
+            raise ValueError("Invalid version progress")
+        if weight > 0:
+            hours += weight
+            weighted += weight * ratio
+            estimated += 1
+        else:
+            unestimated_sum += ratio
+    average = hours / estimated if estimated else 1
+    return int((weighted / average + unestimated_sum) / count + .5) if count else 0
+
+
 def _items(db, rows, access, settings, resolve, *, extended_prose=False):
     estimates, times = _totals(db, rows, access)
     people = resolve({_id(r[k]) for r in rows for k in ("author_id", "assigned_to_id") if r[k]})
