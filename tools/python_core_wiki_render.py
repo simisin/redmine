@@ -890,7 +890,10 @@ if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
     resource.setrlimit(resource.RLIMIT_AS, (1536 << 20, 1536 << 20))
     payload = json.load(sys.stdin)
-    if "issue_table" in payload:
+    if "gantt" in payload:
+        from python_core_gantt_export import render_chart
+        result = render_chart(**payload["gantt"], pdf_renderer=offline_pdf, max_output=MAX_OUTPUT)
+    elif "issue_table" in payload:
         from python_core_issue_export import pdf_markup
         result = offline_pdf(pdf_markup(**payload["issue_table"]))
     elif "releases" in payload:

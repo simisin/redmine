@@ -48,7 +48,7 @@ MEDIA = {
     "html": b"text/html; charset=utf-8", "txt": b"text/plain; charset=utf-8",
     "atom": b"application/atom+xml; charset=utf-8",
     "csv": b"text/csv; header=present",
-    "zip": b"application/zip", "pdf": b"application/pdf",
+    "zip": b"application/zip", "pdf": b"application/pdf", "png": b"image/png",
 }
 
 
@@ -68,7 +68,11 @@ class WikiDocument:
             (b"content-security-policy", self.policy),
         ]
         if self.filename:
-            headers.append((b"content-disposition", _disposition(self.filename, media.decode(), attachment=True)))
+            disposition = _disposition(self.filename, media.decode(), attachment=True)
+            if self.format == "png":
+                # Only generated charts use this type. Uploaded files have their own download policy.
+                disposition = b"inline;" + disposition.split(b";", 1)[1]
+            headers.append((b"content-disposition", disposition))
         return headers
 
 

@@ -4086,6 +4086,104 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=9;")
             self.assertEqual(403, (await client.get("/issues/gantt", headers=key)).status_code)
 
+    async def test_gantt_exports_share_selection_and_access_checks(self):
+        oauth, key = self._gantt_credentials()
+        path = "/projects/cookbook/issues/gantt"
+        async with self._account_client(issue_mode="oauth+api-key", query_mode="oauth") as client:
+            page = await client.get(path, headers=oauth)
+            with patch("python_core_gantt.render_document", return_value=b"test") as worker:
+                for fmt in ("pdf", "png"):
+                    self.assertIn(f'formaction="/projects/1/issues/gantt.{fmt}"', page.text)
+                    url = f"{path}.{fmt}"
+                    self.assertEqual(401, (await client.get(url)).status_code)
+                    self.assertEqual(405, (await client.post(url, headers=key)).status_code)
+                    self.assertEqual(403, (await client.get(url + "?query_id=1", headers=key)).status_code)
+                    self.assertEqual(403, (await client.get(url + "?query_id=2", headers=oauth)).status_code)
+                    self.assertEqual(400, (await client.get(url + "?months=1&months=2", headers=key)).status_code)
+                    worker.assert_not_called()
+                    response = await client.get(url + "?query_id=1&year=2024&month=2", headers=oauth)
+                    self.assertEqual(200, response.status_code)
+                    chart = worker.call_args.args[0]["gantt"]
+                    self.assertEqual((fmt, 1, 1), (chart["fmt"], chart["count"], chart["total"]))
+                    self.assertEqual(["Cookbook", "Release <A>", "Paint & <test>"],
+                                     [line["label"] for line in chart["lines"]])
+                    self.assertEqual("2024-02-29", chart["lines"][-1]["end"])
+                    self.assertNotIn("Hidden issue", str(chart))
+                    self.assertNotIn("query_id", str(chart))
+                    worker.reset_mock()
+                self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+                self.assertEqual(403, (await client.get("/issues/gantt.png", headers=oauth)).status_code)
+                self.db.executescript("DELETE FROM enabled_modules WHERE name='gantt';")
+                self.assertEqual(403, (await client.get(path + ".pdf", headers=key)).status_code)
+                worker.assert_not_called()
+
+    async def test_gantt_export_bytes_headers_and_failure(self):
+        from PIL import Image
+
+        oauth, key = self._gantt_credentials()
+        async with self._account_client(issue_mode="oauth+api-key") as client:
+            query = "?year=2024&month=2&months=1&zoom=4&issue_id=1"
+            for path, stem in (("/issues/gantt", "gantt"), ("/projects/1/issues/gantt", "cookbook-gantt")):
+                for fmt, media, kind in (("pdf", "application/pdf", "attachment"), ("png", "image/png", "inline")):
+                    url = f"{path}.{fmt}{query}"
+                    result = await client.get(url, headers=key)
+                    self.assertEqual(200, result.status_code)
+                    self.assertEqual(media, result.headers["content-type"])
+                    self.assertEqual("private, no-store", result.headers["cache-control"])
+                    self.assertEqual("nosniff", result.headers["x-content-type-options"])
+                    self.assertTrue(result.headers["content-disposition"].startswith(f'{kind}; filename="{stem}.{fmt}"'))
+                    if fmt == "pdf":
+                        self.assertTrue(result.content.startswith(b"%PDF-"))
+                    else:
+                        with Image.open(io.BytesIO(result.content)) as image:
+                            self.assertEqual(("PNG", (1000, 260)), (image.format, image.size))
+                            self.assertEqual((17, 114, 101), image.getpixel((490, 240)))
+                    head = await client.head(url, headers=oauth)
+                    self.assertEqual((200, b"", media), (head.status_code, head.content, head.headers["content-type"]))
+            with patch("python_core_gantt.render_document", side_effect=ValueError("private detail")):
+                failed = await client.get("/issues/gantt.pdf", headers=oauth)
+                self.assertEqual(503, failed.status_code)
+                self.assertNotIn("content-disposition", failed.headers)
+                self.assertNotIn(b"private detail", failed.content)
+
+    def test_gantt_dense_timeline_keeps_one_day_bars_in_front_of_today(self):
+        from PIL import Image
+        from python_core_gantt_export import render_chart
+
+        line = dict(kind="issue", label="Today", id=1, start="2024-01-01", end="2024-01-01",
+                    status="Done", ratio=100, depth=0,
+                    coords={"bar_start": 0, "bar_end": 2, "bar_progress_end": 2})
+        chart = dict(title="Test", lines=[line], count=1, total=1, start="2024-01-01", end="2025-12-31",
+                     today="2024-01-01", months=24, scale=2, pdf_renderer=str, max_output=8 << 20)
+        markup = render_chart(fmt="pdf", **chart)
+        self.assertIn(">2024</span>", markup)
+        self.assertIn(">2025</span>", markup)
+        self.assertEqual(2, markup.count('class="axis"'))
+        self.assertLess(markup.index("<b style="), markup.index("<i style="))
+        with Image.open(io.BytesIO(render_chart(fmt="png", **chart))) as image:
+            self.assertEqual((17, 114, 101), image.getpixel((391, 160)))
+            self.assertEqual((148, 63, 166), image.getpixel((391, 144)))
+
+    async def test_gantt_exports_empty_results_clipping_and_hidden_versions(self):
+        oauth, _ = self._gantt_credentials()
+        self.db.executescript("""
+            UPDATE versions SET project_id=5 WHERE id=9;
+            INSERT INTO settings VALUES('gantt_items_limit','2');
+        """)
+        async with self._account_client(issue_mode="oauth") as client:
+            with patch("python_core_gantt.render_document", return_value=b"test") as worker:
+                result = await client.get("/projects/1/issues/gantt.pdf?status_id=*&year=2024&month=2", headers=oauth)
+                self.assertEqual(200, result.status_code)
+                chart = worker.call_args.args[0]["gantt"]
+                self.assertEqual((1, 2), (chart["count"], chart["total"]))
+                self.assertNotIn("Release <A>", str(chart))
+                self.assertIsNone(chart["lines"][-1]["end"])
+                self.assertEqual({}, chart["lines"][-1]["coords"])
+            for fmt in ("png", "pdf"):
+                empty = await client.get(f"/issues/gantt.{fmt}?q=Missing", headers=oauth)
+                self.assertEqual(200, empty.status_code)
+                self.assertTrue(empty.content)
+
     async def test_gantt_hides_unavailable_version_and_uses_status_progress(self):
         oauth, _ = self._gantt_credentials()
         self.db.executescript("""

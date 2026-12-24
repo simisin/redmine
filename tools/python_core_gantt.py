@@ -17,7 +17,7 @@ from python_core_issues import _marks, done_ratio, read_issues
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
 from python_core_time_policy import local_day
 from python_core_wiki_editor import FORM_POLICY
-from python_core_wiki_export import WikiDocument
+from python_core_wiki_export import WikiDocument, _render as render_document
 from python_core_wiki_render import MAX_OUTPUT, _start
 from python_gantt_geometry_shadow import gantt_coordinates
 from python_gantt_window_shadow import calendar_grid, gantt_window
@@ -25,7 +25,7 @@ from python_tracker_xml_route import _text
 from python_trackers_route import _id
 from python_versions_route import _date
 
-GANTT_PATH = re.compile(r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100}))?/issues/gantt(?:\.(?P<format>html))?")
+GANTT_PATH = re.compile(r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100}))?/issues/gantt(?:\.(?P<format>html|pdf|png))?")
 OPTIONS = ("year", "month", "months", "zoom")
 STYLE = """
 body{background:#f4f7fb;max-width:90rem;margin-block:1.5rem}
@@ -107,7 +107,10 @@ def _controls(db, access, pid, base, params, values, maximum, window):
                  f'value="{values["year"]}"></label>')
     for name, label, count in (("month", "Start month", 12), ("months", "Months", maximum), ("zoom", "Zoom", 4)):
         parts.append(_select(name, label, {str(i): str(i) for i in range(1, count + 1)}, str(values[name])))
-    parts.append(f'<button type="submit">Apply</button><a href="{base}/gantt">Reset</a></form>')
+    parts.append(f'<button type="submit">Apply</button><a href="{base}/gantt">Reset</a>')
+    for fmt in ("pdf", "png"):
+        parts.append(f'<button type="submit" formaction="{base}/gantt.{fmt}">{fmt.upper()}</button>')
+    parts.append("</form>")
     parts.append(f'<nav aria-label="Timeline"><strong>{window["date_from"]} – {window["date_to"]}</strong>')
     parts.append(link(window["previous"], "Previous", 'rel="prev" '))
     parts.append(f'<a href="{base}/gantt?{escape(urlencode(params | dict(months=values["months"], zoom=values["zoom"])))}">'
@@ -196,11 +199,31 @@ def _dependencies(db, ids):
     return result
 
 
-def _bar(start, end, ratio, window, today, scale):
-    if not start or not end or start > end:
-        return ""
-    coords = gantt_coordinates(date_from=window["date_from"], date_to=window["date_to"],
-                               start_date=start, end_date=end, progress=ratio, today=today.isoformat(), zoom=scale)
+def _display_lines(access, rows, limit, settings, window, today, scale):
+    # Project only fields shared by the chart and its offline exports.
+    lines = []
+    for kind, item, depth, due in _lines(access, rows):
+        if len(lines) >= limit:
+            break
+        if kind != "issue":
+            lines.append(dict(kind=kind, label=_text(item, required=True), end=due))
+            continue
+        start = _date(item["start_date"])
+        end = _date(item["due_date"]) or due
+        ratio = done_ratio(item, settings)
+        if type(ratio) is not int or not 0 <= ratio <= 100:
+            raise ValueError("Invalid issue progress")
+        coords = {}
+        if start and end and start <= end:
+            coords = gantt_coordinates(date_from=window["date_from"], date_to=window["date_to"],
+                                       start_date=start, end_date=end, progress=ratio, today=today.isoformat(), zoom=scale)
+        lines.append(dict(kind=kind, label=_text(item["subject"], required=True), id=_id(item["id"]),
+                          depth=min(depth, 5), start=start, end=end, ratio=ratio, coords=coords,
+                          status=_text(item["status_name"], required=True)))
+    return lines
+
+
+def _bar(coords):
     if not coords:
         return ""
     left = coords["bar_start"]
@@ -212,41 +235,42 @@ def _bar(start, end, ratio, window, today, scale):
     return "".join(parts) + "</span>"
 
 
-def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *, params, options):
+def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *, params, options, fmt):
     today = local_day(db, access.uid, datetime.now(UTC))
     values, maximum, window = _window(db, access.uid, options, today)
     scale = 2 ** values["zoom"]
     base = f"/projects/{pid}/issues" if pid else "/issues"
     title = "Gantt"
+    stem = "gantt"
     if pid:
-        title += " · " + _text(db.execute("SELECT name FROM projects WHERE id=?", (pid,)).fetchone()[0], required=True)
+        name, identifier = db.execute("SELECT name,identifier FROM projects WHERE id=?", (pid,)).fetchone()
+        title += " · " + _text(name, required=True)
+        stem = _text(identifier, required=True) + "-gantt"
+    lines = _display_lines(access, rows, metadata["limit"], settings, window, today, scale)
+    ids = [line["id"] for line in lines if line["kind"] == "issue"]
+    if fmt in ("pdf", "png"):
+        return stem, dict(fmt=fmt, title=title, lines=lines, count=len(ids), total=metadata["total_count"],
+                          start=window["date_from"], end=window["date_to"], today=today.isoformat(),
+                          months=values["months"], scale=scale)
     parts = [_start(title, STYLE), f'<header><h1>{escape(title)}</h1>',
              _controls(db, access, pid, base, params, values, maximum, window)]
-    lines = list(_lines(access, rows))[:metadata["limit"]]
-    ids = [_id(row["id"]) for kind, row, _, _ in lines if kind == "issue"]
     links = _dependencies(db, ids)
     if len(ids) < metadata["total_count"]:
         parts.append(f'<p>Showing {len(ids)} of {metadata["total_count"]} issues. Narrow the filters to see more.</p>')
     if lines:
         parts.append(_header(window, values, today, scale))
-        for kind, item, depth, due in lines:
+        for line in lines:
+            kind, label, due = line["kind"], escape(line["label"]), line["end"]
             if kind != "issue":
-                label = escape(_text(item, required=True))
                 parts.append(f'<tr class="{kind}"><th scope="row"><div>{label} {due or ""}</div></th><td></td></tr>')
                 continue
-            iid = item["id"]
-            start = _date(item["start_date"])
-            end = _date(item["due_date"]) or due
-            ratio = done_ratio(item, settings)
-            if type(ratio) is not int or not 0 <= ratio <= 100:
-                raise ValueError("Invalid issue progress")
-            subject = escape(_text(item["subject"], required=True))
-            status = escape(_text(item["status_name"], required=True))
-            bar = _bar(start, end, ratio, window, today, scale)
+            iid, start, ratio = line["id"], line["start"], line["ratio"]
+            status = escape(line["status"])
+            bar = _bar(line["coords"])
             relations = " · ".join(links[iid])
-            parts.append(f'<tr id="issue-{iid}"><th scope="row"><div style="margin-left:{min(depth, 5) * 6}%">'
-                         f'<a href="/issues/{iid}">#{iid} {subject}</a><small>{status} · {ratio}%</small>'
-                         f'<small>{start or "No start"} – {end or "No due date"}</small>{relations}</div></th>'
+            parts.append(f'<tr id="issue-{iid}"><th scope="row"><div style="margin-left:{line["depth"] * 6}%">'
+                         f'<a href="/issues/{iid}">#{iid} {label}</a><small>{status} · {ratio}%</small>'
+                         f'<small>{start or "No start"} – {due or "No due date"}</small>{relations}</div></th>'
                          f'<td aria-hidden="true">{bar}</td></tr>')
         parts.append('</tbody></table></div><div class="legend">')
         for color, label in (("#117265", "Completed"), ("#cf6925", "Late"), ("#8bb5db", "Remaining"),
@@ -271,6 +295,12 @@ def read_gantt(path, route, query, nometa, origin, thumbnails, language, *, cred
         raise InvalidProjectQuery
     options = {name: params.pop(name) for name in OPTIONS if name in params}
     key, filters, ids = list_query(route, params)
-    return read_issues(path, {"id": None, "key": key}, filters, False, origin, thumbnails, language,
-                       credential=credential, issue_ids=ids, gantt=True,
-                       render_list=partial(_render, params=params, options=options))
+    fmt = route["format"]
+    result = read_issues(path, {"id": None, "key": key}, filters, False, origin, thumbnails, language,
+                         credential=credential, issue_ids=ids, gantt=True,
+                         render_list=partial(_render, params=params, options=options, fmt=fmt))
+    if fmt in ("pdf", "png"):
+        # Release the authenticated SQLite snapshot before starting a rendering process.
+        stem, chart = result
+        return WikiDocument(render_document({"gantt": chart}), fmt, f"{stem}.{fmt}")
+    return result
