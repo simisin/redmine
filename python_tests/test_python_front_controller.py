@@ -4231,7 +4231,7 @@ class PythonFrontControllerTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_issue_priorities_xml_snapshot_unavailable_fails_closed(self):
         database, _, front = self.prepare_issue_priorities_xml_owner()
-        with sqlite3.connect(database) as connection:
+        with closing(sqlite3.connect(database)) as connection, connection:
             connection.execute("UPDATE settings SET value = '0' WHERE name = 'rest_api_enabled'")
         ordinary = b"rails-snapshot-fallback"
         self.backend.scripted_responses = [

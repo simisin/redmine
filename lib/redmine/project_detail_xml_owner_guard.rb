@@ -63,7 +63,7 @@ module Redmine
       'lib/redmine/views/builders.rb' => '7df3dd257f0c5ecdb2af6edcd14e9dff56945bb4e84bc8a1edb266786d53fe97', # gitleaks:allow -- public source SHA-256
       'lib/redmine/views/builders/structure.rb' => '33fd36e7993d53b0adff93b1c65790befeb625bfbe372a79adb75499bb88981b', # gitleaks:allow -- public source SHA-256
       'lib/redmine/views/builders/xml.rb' => 'a8d09c813a45635fe6730f96f2884107ba14a1c10d07beee4baae70368463273', # gitleaks:allow -- public source SHA-256
-      'python_tests/test_python_front_controller.py' => '2cc3cd76e37f4b0fa62dcb1d19ad388016abc3d7e26a1596c9da919c8c0fe3ef', # gitleaks:allow -- public source SHA-256
+      'python_tests/test_python_front_controller.py' => '853a484035688edcd4e9e887eaad810b64bf56b6e241619844958e835ca7cad2', # gitleaks:allow -- public source SHA-256
       'python_tests/test_python_project_route.py' => '64a15850948aedb1e98e150e03f92aa2719034cbdf98f96edf5f8186ea042386', # gitleaks:allow -- public source SHA-256
       'python_tests/test_python_projects_index_route.py' => '4b4c8dc208edb317917a58c264aa228c471706742bb4f409a5b6e8ceef079499', # gitleaks:allow -- public source SHA-256
       'python_tests/test_python_projects_xml_route.py' => 'a068608c6a99b44a1c278845d64329b6902a56b1387f2adc4e2bf73fa1c81a3c', # gitleaks:allow -- public source SHA-256
