@@ -294,7 +294,7 @@ class MirrorRoot:
 
 
 @contextmanager
-def mirror_import_lock(mirror: Path) -> Iterator[None]:
+def mirror_import_lock(mirror: Path) -> Iterator[int]:
     """Hold the mirror directory lock shared with the operator updater."""
     try:
         fd = os.open(
@@ -314,7 +314,7 @@ def mirror_import_lock(mirror: Path) -> Iterator[None]:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except (BlockingIOError, OSError) as exc:
             raise SyncError("mirror_unavailable") from exc
-        yield
+        yield fd
     except OSError as exc:
         raise SyncError("mirror_unavailable") from exc
     finally:
@@ -395,12 +395,33 @@ def run_bounded(
 
 
 class Bridge:
-    """Call the private Rails command using only fixed subcommands and IDs."""
+    """Validate the same request and response contracts for both storage backends."""
+
+    def __init__(self):
+        self.native = None
+        database = os.environ.get("REDMINE_GIT_SYNC_NATIVE_SQLITE_DB")
+        if database is not None:
+            sys.path[:0] = [str(p) for p in (ROOT / "tools", ROOT) if str(p) not in sys.path]
+            from tools import git_host_rails_broker_client as broker
+            from python_core_git_sync import NativeSync
+
+            try:
+                policy = broker.load_policy()
+                if (policy.version != 1 or os.geteuid() != policy.broker_uid
+                        or os.geteuid() in (0, policy.fetch_uid)):
+                    raise SyncError("bridge_failed")
+                self.native = NativeSync(sys.modules[__name__], Path(database),
+                                         Path(os.environ["REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR"]),
+                                         Path(os.environ["REDMINE_GIT_SYNC_REGISTRY"]),
+                                         MirrorRoot(Path(os.environ["REDMINE_GIT_SYNC_MIRROR_ROOT"])))
+            except (broker.BrokerError, OSError, ValueError, KeyError) as exc:
+                raise SyncError("bridge_failed") from exc
 
     def call(
-        self, command: str, *args: int | str, deadline: float | None = None
+        self, command: str, *args: int | str, deadline: float | None = None,
+        locked: tuple[Path, int] | None = None,
     ) -> dict[str, object]:
-        if command not in {"list", "import", "satisfy", "reconcile", "fail", "inspect", "target", "next",
+        if command not in {"list", "import", "satisfy", "reconcile", "fail", "retry", "inspect", "target", "next",
                            "application_target", "application_import", "application_fail", "application_receipt"}:
             raise SyncError("bridge_failed")
         if command == "list":
@@ -444,15 +465,18 @@ class Bridge:
         elif len(args) != 1 or type(args[0]) is not int or not 0 < args[0] <= MAX_ID:
             raise SyncError("bridge_failed")
 
-        code, output = run_bounded(
-            [str(RAILS), "runner", str(BRIDGE), command, *(str(arg) for arg in args)],
-            timeout=_remaining_timeout(deadline, 180), output_limit=MAX_BRIDGE_BYTES,
-            memory_limit=2 * 1024**3, failure_code="bridge_failed", cwd=ROOT,
-            env=safe_git_environment(),
-        )
-        if code != 0 or output.count(b"\n") != 1:
-            raise SyncError("bridge_failed")
-        payload = _json_object(output, "bridge_failed")
+        if self.native is not None:
+            payload = self.native.call(command, args, deadline, locked)
+        else:
+            code, output = run_bounded(
+                [str(RAILS), "runner", str(BRIDGE), command, *(str(arg) for arg in args)],
+                timeout=_remaining_timeout(deadline, 180), output_limit=MAX_BRIDGE_BYTES,
+                memory_limit=2 * 1024**3, failure_code="bridge_failed", cwd=ROOT,
+                env=safe_git_environment(),
+            )
+            if code != 0 or output.count(b"\n") != 1:
+                raise SyncError("bridge_failed")
+            payload = _json_object(output, "bridge_failed")
         if command == "list":
             _validate_page(payload, args[0], args[1])
         elif command == "inspect":
@@ -784,7 +808,7 @@ class Worker:
                 repository_id, (item["checkpoint_ref"], item["checkpoint_sha"])
             )
             mirror = self._mirror(repository_id)
-            with mirror_import_lock(mirror):
+            with mirror_import_lock(mirror) as mirror_fd:
                 self.git.check_capacity(mirror)
                 if item.get("before") is None:
                     self.git.verify_push(
@@ -797,9 +821,8 @@ class Worker:
                         checkpoint_ref, checkpoint_sha, before=item["before"],
                     )
                 try:
-                    result = self.bridge.call(
-                        "import", delivery_id, checkpoint_sha or "-"
-                    )
+                    options = {"locked": (mirror, mirror_fd)} if getattr(self.bridge, "native", None) else {}
+                    result = self.bridge.call("import", delivery_id, checkpoint_sha or "-", **options)
                 except SyncError as exc:
                     raise SyncError("timeout" if exc.code == "timeout" else "import_failed") from exc
             if result["status"] == "completed":
@@ -985,9 +1008,13 @@ def main() -> int:
     parser.add_argument("--repository-id")
     parser.add_argument("--delivery-id")
     parser.add_argument("--application-id")
+    parser.add_argument("--retry-delivery-id")
     args = parser.parse_args()
     raw_target = (args.connection_id, args.repository_id, args.delivery_id)
     try:
+        retry_id = _cli_id(args.retry_delivery_id) if args.retry_delivery_id is not None else None
+        if retry_id is not None and (args.application_id is not None or any(v is not None for v in raw_target)):
+            raise SyncError("target_invalid")
         if args.application_id is not None and any(value is not None for value in raw_target):
             raise SyncError("target_invalid")
         if any(value is not None for value in raw_target):
@@ -1011,6 +1038,10 @@ def main() -> int:
         mirrors = MirrorRoot(Path(root_name))
         with single_worker_lock(registry_path):
             worker = Worker(mapping, mirrors, Bridge(), LocalGit())
+            if retry_id is not None:
+                result = worker.bridge.call("retry", retry_id)
+                print(json.dumps(result, separators=(",", ":")))
+                return 0 if result["status"] == "pending" else 1
             if application_id is not None:
                 summary = worker.run_application(application_id)
             else:
