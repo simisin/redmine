@@ -444,6 +444,13 @@ GIT_PROTECTED = ("git_host_push_head_applications", "git_host_push_head_apply_po
 class WriteOperation(Enum):
     """Each authenticated mutation grants only its direct SQLite operations."""
 
+    UPDATE_GIT_PUSH = frozenset((sqlite3.SQLITE_UPDATE, "git_host_deliveries", field) for field in (
+        "sync_status", "attempt_count", "next_retry_at", "last_error_code", "processed_at"))
+    IMPORT_GIT_PUSH = UPDATE_GIT_PUSH | frozenset(
+        (sqlite3.SQLITE_INSERT, table, None) for table in (
+            "changesets", "changes", "changeset_parents", "changesets_issues")
+    ) | frozenset((sqlite3.SQLITE_UPDATE, "repositories", field) for field in (
+        "extra_info", "git_host_checkpoint_ref", "git_host_checkpoint_sha"))
     SAVE_GIT_PAGE = frozenset((sqlite3.SQLITE_INSERT, name, None) for name in (
         "git_host_change_request_provider_snapshot_runs", "git_host_change_request_provider_snapshots"))
     SAVE_GIT_DISCOVERY = frozenset((sqlite3.SQLITE_INSERT, name, None) for name in (
@@ -949,7 +956,8 @@ def _snapshot(path: Path, *, anonymous: bool, record_token_use: bool,
 @contextmanager
 def _transaction(path: Path, record_token_use: bool, wal_writer: bool,
                  operation: WriteOperation | None) -> Iterator[sqlite3.Connection]:
-    deadline = time.monotonic() + READ_SECONDS
+    # Keep lock acquisition short. A verified batch can contain up to 10,000 revisions.
+    deadline = time.monotonic() + (30 if operation is WriteOperation.IMPORT_GIT_PUSH else READ_SECONDS)
     writer = record_token_use or operation is not None
     mode = "rw" if writer else "ro"
     with closing(sqlite3.connect(path.as_uri() + f"?mode={mode}&cache=private", uri=True,
@@ -961,7 +969,8 @@ def _transaction(path: Path, record_token_use: bool, wal_writer: bool,
         if operation in (WriteOperation.RECEIVE_GIT_DELIVERY, WriteOperation.CREATE_GIT_CONNECTION,
                          WriteOperation.DELETE_GIT_CONNECTION, WriteOperation.SAVE_GIT_PAGE,
                          WriteOperation.SAVE_GIT_DISCOVERY, WriteOperation.SAVE_GIT_OBSERVATION,
-                         WriteOperation.UPDATE_GIT_REFRESH):
+                         WriteOperation.UPDATE_GIT_REFRESH, WriteOperation.UPDATE_GIT_PUSH,
+                         WriteOperation.IMPORT_GIT_PUSH):
             db.execute("PRAGMA foreign_keys = ON")
             if db.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
                 raise ValueError("Git host writes require foreign keys")

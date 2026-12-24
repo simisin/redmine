@@ -1502,6 +1502,40 @@ Pull or merge requests require their own normalized, versioned model and periodi
 
 The current safe subset accepts a verified GitHub, GitLab, Bitbucket Cloud, or Azure DevOps push. First sync activation binds a fresh repository with no existing Changesets. A deleted connection can be replaced before its first import while the repository remains empty; after imported history exists, replacement requires a valid checkpoint and matching Changeset. Only one enabled connection may bind that repository, and receipt-only connections cannot be promoted through validation-skipping saves. The repository row stores a durable ref/SHA checkpoint that survives connection replacement; the private bridge advances it atomically with verified delivery completion. A previously imported delivery may be satisfied from an existing Changeset without advancing the checkpoint. Worker and Rails mirror validation reject grafts, shallow repositories, alternate object stores, and replacement refs; Git replacement objects and lazy object fetches are disabled for worker checks and the isolated Rails bridge process. Provision a complete local mirror, not a partial clone. The mirror must have one local head matching the verified ref/SHA. GitLab, Bitbucket Cloud, and Azure DevOps additionally require a before SHA: a nonzero value must be an ancestor of that exact head, and an all-zero value denotes branch creation. The operator updater and worker take the same mirror-directory lock. Force pushes, branch deletion, automatic missed-event reconciliation, automatic fetching, and multi-host workers remain outside this subset.
 
+### Standalone signed push import
+
+For a migrated plugin-free SQLite installation, the application worker can process
+signed pushes without starting Rails. Keep the existing version 1 broker policy,
+owner-only registry and separate mirror operator. Use the nonroot broker UID for
+the worker and gateway. Keep the fetch UID and mirror operator separate from the
+database owner. The worker reads a local bare mirror. Only the operator updates it.
+
+Set `REDMINE_GIT_SYNC_NATIVE_SQLITE_DB` on the worker to the gateway database and
+`REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR` to the same private repository lock directory.
+Keep `REDMINE_GIT_SYNC_REGISTRY` and `REDMINE_GIT_SYNC_MIRROR_ROOT` configured.
+Use canonical absolute paths. Install the Python tools as trusted application code.
+These settings select the Python backend for pending inspection, targeted import,
+batch processing, automatic synchronization and read-only missed-push inspection.
+A native error never retries through Rails. For version 2 application commands,
+pinned recovery, plugin installations or other database engines, keep the Rails
+backend. Stop schedules before switching and unset the native database variable
+to restore the previous backend.
+
+The importer checks the single branch, head, ancestry, registry and current binding.
+It reads at most 10,000 commits, 100,000 changed paths and 32 MiB of Git log output.
+A message over 60 KiB, unsupported serialized repository metadata or an inconsistent
+parent chain refuses the import. The SQLite write phase has a 30-second execution
+budget. Commit metadata, file changes, parent edges, issue references, repository
+heads, checkpoint and delivery completion commit together. Reference and fix
+keywords can link issues but cannot change status or log time. An already imported
+older delivery may complete without moving the checkpoint.
+
+After correcting a failed delivery, the application worker can return it to the
+queue with `python3 tools/git_host_sync_worker.py --retry-delivery-id 91`. This resets
+the retry count for that failed row only. Inspect and import it separately.
+On a disposable copy, compare the resulting changesets, parents, issue links and
+checkpoint with Rails before resuming schedules.
+
 ### Process one signed pending push
 
 As the non-root application worker UID, inspect one retry-ready delivery with canonical database IDs:
@@ -1518,7 +1552,7 @@ As the separate non-root mirror operator UID, use the existing fixed-host manual
 python3 tools/git_host_sync_worker.py --connection-id 41 --repository-id 72 --delivery-id 91
 ```
 
-Targeted mode shares the normal single-worker and mirror locks, rechecks the exact ready binding, provider/ref/SHAs and checkpoint, and then uses the existing Git verification and Rails import transaction. It does not enumerate or retry another pending delivery. Its import and retry result is subject to the same 12-attempt limit as the ordinary worker. The no-argument worker still processes every ready delivery. An inspection can become stale before fetch or import; rerun it and investigate any refusal. Neither command adds automatic fetching or cross-UID coordination.
+Targeted mode shares the normal single-worker and mirror locks, rechecks the exact ready binding, provider/ref/SHAs and checkpoint, and then uses the existing Git verification and the selected import transaction. It does not enumerate or retry another pending delivery. Its import and retry result is subject to the same 12-attempt limit as the ordinary worker. The no-argument worker still processes every ready delivery. An inspection can become stale before fetch or import; rerun it and investigate any refusal. Neither command adds automatic fetching or cross-UID coordination.
 
 Maintainer rule: keep the target bridge read-only and data-free on refusal; validate exact IDs and the fixed response schema in the Python caller. Add paired Ruby producer and Python consumer schema tests, including malformed field types, whenever target payload or provider fields change. The inspector output must remain non-authoritative, and targeted mode must never call the list or reconcile commands. Preserve the existing worker, mirror, and repository lock order and test concurrent replacement, retries and unrelated pending deliveries.
 

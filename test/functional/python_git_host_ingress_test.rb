@@ -5,6 +5,7 @@
 require_relative '../test_helper'
 require 'open3'
 require 'redmine/git_host/db_identity'
+require 'redmine/git_host/sync_bridge'
 require 'redmine/git_host/change_request_discovered_state_bridge'
 require 'redmine/git_host/change_request_refresh_bridge'
 
@@ -72,7 +73,83 @@ class PythonGitHostIngressTest < ActiveSupport::TestCase
     compare_workers(refresh)
   end
 
+  def test_python_and_rails_import_the_same_signed_git_history
+    Dir.mktmpdir do |folder|
+      path, head = push_fixture(folder, 'prepare')
+      @repository.update!(:url => path)
+      delivery = @connection.deliveries.create!(
+        :delivery_id => SecureRandom.uuid, :body_sha256 => 'a' * 64, :replay_key => 'body:' + 'a' * 64,
+        :received_at => Time.current, :sync_status => 'pending', :ref => 'refs/heads/main', :after_sha => head
+      )
+      native = push_fixture(folder, 'import', delivery.id)
+      registry = mock('mirror registry')
+      registry.expects(:validate_repository!).with(@repository).returns(path)
+      Redmine::GitHost::MirrorRegistry.stubs(:new).returns(registry)
+      assert_equal 'completed', Redmine::GitHost::SyncBridge.import(delivery.id, nil)[:status]
+      assert_equal @repository.reload.git_host_checkpoint_sha, native.fetch('checkpoint')
+      assert_equal @repository.extra_info['heads'], YAML.safe_load(native.fetch('extra'))['heads']
+      changesets = @repository.changesets.reorder(:scmid).map do |row|
+        [
+          row.revision, row.scmid, row.committer, row.committed_on.utc.iso8601, row.commit_date.iso8601,
+          row.comments, row.user_id, row.parents.pluck(:scmid).sort, row.filechanges.pluck(:action, :path).sort,
+          row.issues.pluck(:id).sort
+        ]
+      end
+      assert_equal 4, changesets.size
+      assert_equal changesets, native.fetch('history')
+    end
+  end
+
   private
+
+  def push_fixture(folder, operation, delivery_id = nil)
+    script = <<~PYTHON
+      import json, sqlite3, sys
+      from contextlib import closing
+      from datetime import datetime
+      from pathlib import Path
+      sys.path.insert(0, str(Path.cwd()))
+      from python_tests.test_native_git_push import fixture, extend, native_worker
+      root = Path(sys.argv[1]).resolve()
+      if sys.argv[2] == "prepare":
+          work, mirror, first = fixture(root)
+          print(json.dumps([str(mirror), extend(work)]))
+          sys.exit(0)
+      cid, rid, did = json.load(sys.stdin)
+      database, locks, registry = root / "test.db", root / "locks", root / "registry"
+      locks.mkdir(mode=0o700)
+      registry.write_text(json.dumps({"version":1, "repositories":{str(rid):str(root/"mirrors"/"example.git")}}))
+      registry.chmod(0o600)
+      with closing(sqlite3.connect(Path(sys.argv[3]).as_uri()+"?mode=ro",uri=True)) as source:
+          with closing(sqlite3.connect(database)) as db:
+              source.backup(db)
+              db.execute("PRAGMA journal_mode=DELETE")
+      worker = native_worker(database, registry, locks, root / "mirrors")
+      summary = worker.run_target(cid, rid, did)
+      if summary["completed"] != 1:
+          raise RuntimeError(summary)
+      with closing(sqlite3.connect(database)) as db:
+          checkpoint, extra = db.execute("SELECT git_host_checkpoint_sha,extra_info FROM repositories WHERE id=?",(rid,)).fetchone()
+          history = []
+          for row in db.execute("""SELECT id,revision,scmid,committer,committed_on,commit_date,comments,user_id
+              FROM changesets WHERE repository_id=? ORDER BY scmid""", (rid,)):
+              key = (row[0],)
+              parents = db.execute("""SELECT c.scmid FROM changeset_parents p JOIN changesets c ON p.parent_id=c.id
+                                      WHERE p.changeset_id=? ORDER BY c.scmid""", key)
+              files = db.execute("SELECT action,path FROM changes WHERE changeset_id=? ORDER BY action,path", key)
+              issues = db.execute("SELECT issue_id FROM changesets_issues WHERE changeset_id=? ORDER BY issue_id", key)
+              history.append([*row[1:4], datetime.fromisoformat(row[4]).isoformat()+"Z", *row[5:],
+                              [r[0] for r in parents], list(files), [r[0] for r in issues]])
+          print(json.dumps(dict(checkpoint=checkpoint, extra=extra, history=history)))
+    PYTHON
+    output, error, status = Open3.capture3(
+      ENV.fetch('REDMINE_TEST_GIT_HOST_PYTHON'), '-I', '-B', '-c', script, folder, operation,
+      Rails.root.join(ActiveRecord::Base.connection_db_config.database).to_s,
+      :stdin_data => JSON.generate([@connection.id, @repository.id, delivery_id])
+    )
+    assert status.success?, error
+    JSON.parse(output)
+  end
 
   def compare_workers(refresh)
     page = Redmine::GitHost::ChangeRequestProviderSnapshotBridge
