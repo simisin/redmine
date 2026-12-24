@@ -4052,6 +4052,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             UPDATE issues SET subject='Hidden issue' WHERE id=2;
             UPDATE issues SET subject='Paint & <test>',start_date='2024-02-02',done_ratio=50 WHERE id=1;
             UPDATE issues SET parent_id=1,fixed_version_id=9,start_date='2024-01-01',due_date='2024-02-03' WHERE id=5;
+            ALTER TABLE queries ADD COLUMN options TEXT;
             CREATE TABLE queries_roles(query_id INTEGER,role_id INTEGER);
         """)
         return credentials
@@ -4434,7 +4435,13 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(400, (await client.get(path + "&draw_relations=" + value, headers=oauth)).status_code)
             limited = await client.get(path + "&issue_id=1", headers=oauth)
             self.assertNotIn('<svg class="arrows"', limited.text)
-            self.assertNotIn("script-src", limited.headers["content-security-policy"])
+            # The hierarchy and column controls still need a nonce without arrows.
+            nonce = limited.text.split('<script nonce="')[1].split('"')[0]
+            self.assertEqual(2, limited.text.count(f'<script nonce="{nonce}">'))
+            self.assertIn(f"script-src 'nonce-{nonce}'", limited.headers["content-security-policy"])
+            empty = await client.get(path + "&q=Missing", headers=oauth)
+            self.assertNotIn("<script", empty.text)
+            self.assertNotIn("script-src", empty.headers["content-security-policy"])
 
     async def test_gantt_progress_line_uses_local_day_and_visible_rows(self):
         oauth, _ = self._gantt_credentials()
@@ -4465,7 +4472,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             with patch("python_core_gantt.local_day", return_value=date(2024, 3, 1)):
                 outside = await client.get(url + "&issue_id=1", headers=oauth)
                 self.assertNotIn("data-progress=", outside.text)
-                self.assertNotIn("script-src", outside.headers["content-security-policy"])
+                self.assertNotIn('<svg class="arrows"', outside.text)
             for suffix in ("&draw_progress_line=0", ""):
                 bad = url + suffix if suffix else url[:-1] + "2"
                 self.assertEqual(400, (await client.get(bad, headers=oauth)).status_code)
@@ -4502,6 +4509,96 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                         "done_ratio_min=101", "done_ratio_max=0&done_ratio_max=1", "estimated_hours_min=-1",
                         "estimated_hours_min=1|2", "estimated_hours_max=NaN", "query_id=1&done_ratio_min=10"):
                 self.assertEqual(400, (await client.get(path + "?" + bad, headers=oauth)).status_code, bad)
+
+    async def test_gantt_selected_columns_preserve_order_and_preference_navigation(self):
+        oauth, key = self._gantt_credentials()
+        base = "/projects/1/issues"
+        url = base + "/gantt"
+        columns = "c[]=priority&c[]=status&c[]=estimated_hours&c[]=fixed_version"
+        async with self._account_client(issue_mode="oauth+api-key", preference_write_mode="oauth") as client:
+            listing = (await client.get(base + "?" + columns, headers=key)).text
+            self.assertIn('href="/projects/1/issues/gantt?c%5B%5D=priority&amp;c%5B%5D=status', listing)
+            hidden = (await client.get(url + "?" + columns, headers=oauth)).text
+            self.assertNotIn('<td data-column=', hidden)
+            target = url + "?draw_selected_columns=1&" + columns
+            page = await client.get(target, headers=key)
+            self.assertEqual(200, page.status_code)
+            row = page.text.split('<tr id="issue-1">')[1].split("</tr>")[0]
+            self.assertLess(row.index('data-column="priority"'), row.index('data-column="status"'))
+            for item in ("Normal", "Open &amp; &lt;new&gt;", "2.50", "Release &lt;A&gt;"):
+                self.assertIn(item, row)
+            self.assertIn('<td colspan="4"></td>', page.text)
+            self.assertIn('draw_selected_columns=1&amp;year=', page.text)
+            self.assertIn('c%5B%5D=priority&amp;c%5B%5D=status', page.text)
+            data = await self._gantt_defaults(client, oauth, target)
+            actor = {**oauth, "Origin": "https://redmine.example"}
+            result = await client.post(url + "/preferences", data=data, headers=actor)
+            self.assertEqual(302, result.status_code)
+            self.assertIn("c%5B%5D=priority&c%5B%5D=status", result.headers["location"])
+            again = await client.get(result.headers["location"], headers=key)
+            self.assertIn(row, again.text)
+            with patch("python_core_gantt.render_document", return_value=b"pdf") as worker:
+                response = await client.get(target.replace("gantt?", "gantt.pdf?"), headers=key)
+                self.assertEqual(200, response.status_code)
+                self.assertNotIn("Normal", str(worker.call_args))
+                self.assertNotIn("level", worker.call_args.args[0]["gantt"]["lines"][0])
+            self.db.executescript("UPDATE versions SET project_id=5 WHERE id=9;")
+            inaccessible = await client.get(target, headers=oauth)
+            self.assertNotIn("Release &lt;A&gt;", inaccessible.text)
+            self.assertIn('<td data-column="fixed_version"></td>', inaccessible.text)
+            for bad in ("draw_selected_columns=yes", "draw_selected_columns=1&draw_selected_columns=0",
+                        "c[]=priority&c[]=priority", "c[]=unknown", "c[]=spent_hours"):
+                self.assertEqual(400, (await client.get(url + "?" + bad, headers=oauth)).status_code, bad)
+
+    async def test_gantt_saved_columns_respect_field_grants_and_ignore_list_groups(self):
+        oauth, key = self._gantt_credentials()
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,type,position,name,visible,multiple,is_for_all) VALUES
+                (171,'IssueCustomField',1,'Build <target>',1,0,1),(172,'IssueCustomField',2,'Restricted',0,0,1);
+            INSERT INTO custom_fields_trackers VALUES(171,1),(172,1);
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES
+                ('Issue',1,171,'A & <script>'),('Issue',1,172,'Private value'),('Issue',2,171,'Private build');
+            UPDATE queries SET column_names='---\n- :cf_171\n- :cf_172\n- :tracker\n- :subject\n- :status\n',
+                options='---\n:draw_selected_columns: ''1''\n',group_by='priority' WHERE id=1;
+        """)
+        url = "/projects/1/issues/gantt?query_id=1"
+        async with self._account_client(issue_mode="oauth+api-key", query_mode="oauth+api-key") as client:
+            page = await client.get(url, headers=oauth)
+            self.assertEqual(200, page.status_code)
+            self.assertIn("Build &lt;target&gt;", page.text)
+            self.assertIn('<td data-column="cf_171">A &amp; &lt;script&gt;</td>', page.text)
+            for hidden in ("Private value", "Private build", "cf_172", 'data-column="tracker"', 'data-column="subject"'):
+                self.assertNotIn(hidden, page.text)
+            self.assertNotIn('<td data-column=', (await client.get(url + "&draw_selected_columns=0", headers=key)).text)
+            self.assertEqual(400, (await client.get(url + "&c[]=cf_172", headers=key)).status_code)
+            self.db.executescript("INSERT INTO custom_fields_roles VALUES(172,9);")
+            self.assertIn("Private value", (await client.get(url, headers=key)).text)
+            self.db.executescript("UPDATE queries SET visibility=0 WHERE id=1;")
+            self.assertEqual(403, (await client.get(url, headers=key)).status_code)
+
+    async def test_gantt_tree_levels_preserve_deep_descendants_and_version_boundaries(self):
+        oauth, _ = self._gantt_credentials()
+        self.db.executescript("""
+            UPDATE issues SET status_id=2,tracker_id=1 WHERE id=5;
+            UPDATE versions SET name='Sibling' WHERE id=10;
+            UPDATE versions SET project_id=1 WHERE id=10;
+        """)
+        with self.db:
+            for iid in range(6, 15):
+                self.db.execute("INSERT INTO issues(id,project_id,parent_id,fixed_version_id,subject,is_private) "
+                                "VALUES(?,1,?,?,?,0)", (iid, iid - 1, 10 if iid == 14 else 9, f"Task {iid}",))
+        async with self._account_client(issue_mode="oauth") as client:
+            response = await client.get("/projects/1/issues/gantt?draw_selected_columns=1", headers=oauth)
+            self.assertEqual(200, response.status_code)
+            for iid, depth in ((1, 2), (5, 3), (13, 11), (14, 2)):
+                expected = (f'<tr id="issue-{iid}"><th scope="row" data-level="{depth}">'
+                            f'<div style="margin-left:{min(depth, 5) * 6}%">')
+                self.assertIn(expected, response.text)
+            self.assertNotIn('<td data-column="assigned_to">', response.text)
+            self.db.executescript("UPDATE trackers SET fields_bits=0 WHERE id=1;")
+            enabled = await client.get("/projects/1/issues/gantt?draw_selected_columns=1", headers=oauth)
+            for name in ("status", "priority", "assigned_to", "updated_on"):
+                self.assertIn(f'<td data-column="{name}">', enabled.text)
 
     async def test_gantt_windows_filters_hierarchy_and_truncation(self):
         oauth, _ = self._gantt_credentials()

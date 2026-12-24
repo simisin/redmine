@@ -19,9 +19,9 @@ from python_core_field_forms import StaleField, revision
 from python_core_gantt_export import schedule_label
 from python_core_gantt_schedule import project_dates, project_tree, version_schedules
 from python_core_issue_bulk_form import page
-from python_core_issue_columns import _tracker_choices
+from python_core_issue_columns import _cell, _extras, choices
 from python_core_issue_includes import _rows
-from python_core_issue_list import _parameters, _select, filter_controls, list_query
+from python_core_issue_list import SCRIPT as PICKER_SCRIPT, _column_picker, _parameters, _select, filter_controls, list_query
 from python_core_issues import _marks, done_ratio, gantt_allowed, project_access, project_scope, read_issues
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
 from python_core_time_html import _hidden
@@ -67,12 +67,27 @@ grid-template-columns:repeat(2,minmax(0,1fr))}
 nav{border:0;align-items:center;font-size:.92rem;font-weight:600}
 nav strong{margin-inline-end:auto}.chart{overflow:auto;max-height:68vh;--label:clamp(10rem,30vw,22rem)}
 :focus-visible{outline:3px solid #196aae;outline-offset:2px}
-.canvas{position:relative;width:calc(var(--label) + var(--span))}
+.canvas{position:relative;width:calc(var(--label) + var(--extras) + var(--span))}
+#columns{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(16rem,100%),1fr));gap:.4rem 1rem;
+padding:.6rem 0}#columns div,#columns label{display:flex;align-items:center;gap:.35rem}
+#columns label{flex:1;cursor:pointer;overflow-wrap:anywhere}#columns button{background:#e8f0f7;color:#224f73;padding:.3rem .7rem}
+th[data-column]{position:relative}
+th[data-column]>div,td[data-column]{padding:.5rem .75rem;overflow-wrap:anywhere;font-size:.875rem}
+td[data-column],th[data-column]{border-right:1px solid #cfdae5}
+td[data-column] progress{max-width:100%;accent-color:#117265}
+.resize{position:absolute;right:0;top:0;bottom:0;width:8px;cursor:ew-resize;touch-action:none}
+.resize:hover,.resize:focus{background:#9fc2dc}
+tr[id]{scroll-margin-top:6rem}
+.tree th[scope="row"]>div:not(:has(.expand)){padding-inline-start:2.35rem}
+.expand{padding:.1rem;background:transparent;color:inherit;border:0;font-size:1.1rem;width:1.6rem}
+.expand[aria-expanded="true"]{transform:rotate(90deg)}
+.wide th:first-child{position:static}
+.measure,.measure *{white-space:nowrap!important;overflow-wrap:normal!important}
 .arrows{position:absolute;inset:0 0 0 auto;width:var(--span);height:100%;pointer-events:none;z-index:1}
 .arrows path{fill:none;stroke-width:1.8;stroke-linejoin:round}
 .arrows .progress{stroke:#982967;stroke-width:2.25}
 .arrows .blocks{stroke:#c73545}.arrows .precedes{stroke:#1263b4}
-table{border-collapse:separate;border-spacing:0;table-layout:fixed;width:calc(var(--label) + var(--span))}
+table{border-collapse:separate;border-spacing:0;table-layout:fixed;width:100%}
 th,td{padding:0;border:0;border-bottom:1px solid #dbe4ec;text-align:left}
 th:first-child{background:white;position:sticky;left:0;z-index:2;box-shadow:1px 0 #cfdbe5}
 th:first-child>div{padding:.5rem .75rem;font-size:.9rem}th small{display:block;font-weight:400}
@@ -84,9 +99,9 @@ tr:target th,tr:hover th{background:#fff5d9}
 .axis span{position:absolute;text-align:center;border-right:1px solid #bdcddd;overflow:hidden;
 white-space:nowrap;line-height:1.65rem;font-variant-numeric:tabular-nums}
 .days,.weeks{font-size:.66rem;border-top:1px solid #cfdae5}.weekend{background:#d1dfe9}
-td{position:relative;background-image:repeating-linear-gradient(to right,#dbe4ec 0 1px,transparent 1px var(--tick));
+td:last-child{position:relative;background-image:repeating-linear-gradient(to right,#dbe4ec 0 1px,transparent 1px var(--tick));
 background-position-x:var(--week-start)}
-.today td:after{content:"";position:absolute;left:var(--today);width:2px;inset-block:0;background:#943fa6}
+.today td:last-child:after{content:"";position:absolute;left:var(--today);width:2px;inset-block:0;background:#943fa6}
 .bar,.late,.done{position:absolute;display:block;border-radius:.2rem;height:.9rem;background:#8bb5db}
 .bar{z-index:1;top:calc(50% - .45rem);overflow:hidden;box-shadow:inset 0 0 0 1px #527fa8}
 .project .bar,.version .bar{border-radius:0;height:.6rem;top:calc(50% - .3rem);background:#506c86;box-shadow:none}
@@ -95,7 +110,7 @@ background-position-x:var(--week-start)}
 .legend{font-size:.875rem;margin-top:.8rem}.legend span:before{display:inline-block;content:"";
 border-radius:.2rem;background:var(--color);width:.85rem;height:.85rem;margin-right:.35rem;vertical-align:middle}
 @media(max-width:42rem){body{padding:0 .65rem}label{flex:1 1 7rem}nav strong{flex-basis:100%}
-.chart{--label:44vw}th:first-child>div{font-size:.8rem;padding:.45rem}nav{gap:.7rem}}
+.chart{--label:44vw}.resize{display:none}th:first-child>div{font-size:.8rem;padding:.45rem}nav{gap:.7rem}}
 """
 
 
@@ -198,6 +213,7 @@ class ChartQuery:
     options: dict
     draw: str
     progress: str
+    columns: str | None
     ranges: dict
 
     def navigation(self):
@@ -206,19 +222,59 @@ class ChartQuery:
             fields["draw_relations"] = self.draw
         if self.progress == "1":
             fields["draw_progress_line"] = self.progress
+        if self.columns is not None:
+            fields["draw_selected_columns"] = self.columns
         return fields
 
 
-def _controls(db, access, pid, base, chart, values, maximum, window, state, saved):
+def _show_columns(db, chart):
+    if chart.columns is not None:
+        return chart.columns == "1"
+    if "query_id" not in chart.params:
+        return False
+    # The issue query has already been authorized in this read snapshot.
+    raw = db.execute("SELECT options FROM queries WHERE id=?", (chart.params["query_id"],)).fetchone()[0]
+    try:
+        section = _sections(raw).get("draw_selected_columns", "")
+    except ValueError:
+        return False
+    return section.strip() in (":draw_selected_columns: '1'", ':draw_selected_columns: "1"', ":draw_selected_columns: 1")
+
+
+def _column_cells(db, access, rows, ids, selected, settings, resolve, custom):
+    if not selected or not ids:
+        return {}
+    visible = set(ids)
+    displayed = [row for row in rows if row["id"] in visible]
+    people, extras = _extras(db, access, displayed, selected, resolve, custom)
+    result = {}
+    size = 0
+    for row in displayed:
+        cells = []
+        for key in selected:
+            if key == "fixed_version" and row["version_project"] not in access.trackers:
+                value = ""
+            else:
+                value = _cell(key, row, settings, people, extras[row["id"]], None)
+            cell = f'<td data-column="{key}">{value}</td>'
+            size += len(cell.encode())
+            if size > MAX_OUTPUT:
+                raise ValueError("Excessive Gantt column output")
+            cells.append(cell)
+        result[row["id"]] = "".join(cells)
+    return result
+
+
+def _controls(db, access, pid, base, chart, values, maximum, window, state, saved, *, trackers, picker):
     def link(target, label, rel=""):
         if not 1585 <= target["year"] <= 9997:
             return ""
-        query = escape(urlencode(navigation | target))
+        query = escape(urlencode(navigation | target, doseq=True))
         return f'<a {rel}href="{base}/gantt?{query}">{label}</a>'
 
     params = chart.params
     navigation = chart.navigation()
-    suffix = "?" + escape(urlencode(params)) if params else ""
+    suffix = "?" + escape(urlencode(params, doseq=True)) if params else ""
     list_label = "Issue list without schedule filters" if chart.ranges else "Issue list"
     parts = [f'<a href="{base}{suffix}">{list_label}</a></header><form method="get" action="{base}/gantt">']
     if "query_id" in params:
@@ -227,9 +283,9 @@ def _controls(db, access, pid, base, chart, values, maximum, window, state, save
     else:
         if "issue_id" in params:
             parts.append(f'<input type="hidden" name="issue_id" value="{escape(params["issue_id"])}">Selected issues')
-        trackers, _, _ = _tracker_choices(db, access, pid)
         parts.append(filter_controls(db, params, trackers))
         parts.append(_schedule_controls(chart.ranges))
+    parts.append(picker)
     parts.append(f'<label>Year<input name="year" type="number" min="1585" max="9997" required '
                  f'value="{values["year"]}"></label>')
     for name, label, count in (("month", "Start month", 12), ("months", "Months", maximum), ("zoom", "Zoom", 4)):
@@ -241,7 +297,7 @@ def _controls(db, access, pid, base, chart, values, maximum, window, state, save
         parts.append(f'<button type="submit" formaction="{base}/gantt.{fmt}">{fmt.upper()}</button>')
     parts.append("</form>")
     if state is not None:
-        view = urlencode(navigation | values)
+        view = urlencode(navigation | values, doseq=True)
         token = revision(None, "gantt", access.uid, pid, state, view)
         period = "1 month" if values["months"] == 1 else f'{values["months"]} months'
         label = "Saved defaults" if saved else "Displayed"
@@ -251,8 +307,8 @@ def _controls(db, access, pid, base, chart, values, maximum, window, state, save
                      '<button type="submit">Save as defaults</button></form>')
     parts.append(f'<nav aria-label="Timeline"><strong>{window["date_from"]} – {window["date_to"]}</strong>')
     parts.append(link(window["previous"], "Previous", 'rel="prev" '))
-    parts.append(f'<a href="{base}/gantt?{escape(urlencode(navigation | dict(months=values["months"], zoom=values["zoom"])))}">'
-                 'Today</a>')
+    current = navigation | dict(months=values["months"], zoom=values["zoom"])
+    parts.append(f'<a href="{base}/gantt?{escape(urlencode(current, doseq=True))}">Today</a>')
     parts.append(link(window["next"], "Next", 'rel="next" '))
     for delta, label in ((-1, "Zoom out"), (1, "Zoom in")):
         zoom = values["zoom"] + delta
@@ -261,15 +317,20 @@ def _controls(db, access, pid, base, chart, values, maximum, window, state, save
     return "".join(parts) + "</nav>"
 
 
-def _header(window, values, today, scale):
+def _header(window, values, today, scale, selected):
     first, last = (date.fromisoformat(window[key]) for key in ("date_from", "date_to"))
     grid = calendar_grid(first=first, last=last, today=today, months=values["months"], scale=scale)
     width = ((last - first).days + 1) * scale
     marker = "" if grid["today"] is None else f'class="today" style="--today:{grid["today"]}px"'
+    columns = '<col style="width:160px">' * len(selected)
+    headers = "".join(f'<th scope="col" data-column="{name}"><div>{escape(label)}</div></th>'
+                      for name, label in selected.items())
     parts = [f'<div role="region" aria-label="Gantt" tabindex="0" class="chart" '
-             f'style="--week-start:{-first.weekday() * scale}px;--tick:{scale * 7}px;--span:{width}px"><div class="canvas"><table {marker}>'
-             '<colgroup><col style="width:var(--label)"><col></colgroup>'
-             '<thead><tr><th scope="col"><div>Issue and progress</div></th><th scope="col">']
+             f'style="--week-start:{-first.weekday() * scale}px;--tick:{scale * 7}px;--span:{width}px;'
+             f'--extras:{len(selected) * 160}px"><div class="canvas"><table {marker}>'
+             f'<colgroup><col style="width:var(--label)">{columns}<col></colgroup>'
+             '<thead><tr><th scope="col" data-column="subjects"><div>Issue and progress</div></th>'
+             f'{headers}<th scope="col">']
     for kind in ("months", "weeks", "days"):
         if not grid[kind]:
             continue
@@ -353,7 +414,7 @@ def _progress_point(item, kind, start, end, ratio, coords, window):
     return "done" if "bar_progress_end" in coords else "start"
 
 
-def _display_lines(db, access, rows, limit, settings, window, today, scale, *, progress_line):
+def _display_lines(db, access, rows, limit, settings, window, today, scale, *, interactive):
     selected = list(islice(_lines(db, access, rows, limit), limit))
     projects = project_dates(db, access, {r["id"] for k, r, *_ in selected if k == "project"})
     versions = version_schedules(db, access, {r["fixed_version_id"] for k, r, *_ in selected if k == "version"},
@@ -382,8 +443,14 @@ def _display_lines(db, access, rows, limit, settings, window, today, scale, *, p
             coords = gantt_coordinates(date_from=window["date_from"], date_to=window["date_to"],
                                        start_date=start, end_date=end, progress=ratio, today=today.isoformat(),
                                        zoom=scale, version=kind == "version")
-        if progress_line and kind != "project":
-            extra["point"] = _progress_point(item, kind, start, end, ratio, coords, window)
+        if interactive:
+            # Retain full hierarchy depth even when visual indentation is capped.
+            level = depth + int(kind != "project")
+            if kind == "issue" and item["version_project"] in access.trackers:
+                level += 1
+            extra["level"] = level
+            if kind != "project" and window["date_from"] <= today.isoformat() <= window["date_to"]:
+                extra["point"] = _progress_point(item, kind, start, end, ratio, coords, window)
         if kind == "version":
             ratio = int(ratio + .5)
         lines.append(dict(kind=kind, label=_text(label, required=True), depth=min(depth, 5),
@@ -417,49 +484,63 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
         name, identifier = db.execute("SELECT name,identifier FROM projects WHERE id=?", (pid,)).fetchone()
         title += " · " + _text(name, required=True)
         stem = _text(identifier, required=True) + "-gantt"
-    in_view = window["date_from"] <= today.isoformat() <= window["date_to"]
     lines = _display_lines(db, access, rows, metadata["limit"], settings, window, today, scale,
-                           progress_line=in_view and fmt not in ("pdf", "png"))
+                           interactive=fmt not in ("pdf", "png"))
     ids = [line["id"] for line in lines if line["kind"] == "issue"]
     if fmt in ("pdf", "png"):
+        if "c[]" in chart.params:
+            choices(db, access, pid, chart.params)
         return stem, dict(fmt=fmt, title=title, lines=lines, count=len(ids), total=metadata["total_count"],
                           start=window["date_from"], end=window["date_to"], today=today.isoformat(),
                           months=values["months"], scale=scale)
+    trackers, available, selected, custom = choices(db, access, pid, chart.params)
+    for name in ("subject", "tracker"):
+        available.pop(name, None)
+        selected.pop(name, None)
+    show = _show_columns(db, chart)
+    picker = (_select("draw_selected_columns", "Issue columns", {"0": "Hide", "1": "Show"}, "1" if show else "0")
+              + _column_picker(available, selected))
+    if not show:
+        selected = {}
+    cells = _column_cells(db, access, rows, ids, selected, settings, resolve, custom)
     saved = all(str(values[key]) == prefs.get(key) for key in ("months", "zoom"))
     parts = [_start(title, STYLE), f'<header><h1>{escape(title)}</h1>',
              _controls(db, access, pid, base, chart, values, maximum, window,
-                       state if preferences_enabled else None, saved)]
+                       state if preferences_enabled else None, saved, trackers=trackers, picker=picker)]
     policy = FORM_POLICY
     links = _dependencies(db, ids)
     points = any("point" in line for line in lines)
     if len(ids) < metadata["total_count"]:
         parts.append(f'<p>Showing {len(ids)} of {metadata["total_count"]} issues. Narrow the filters to see more.</p>')
     if lines:
-        parts.append(_header(window, values, today, scale))
+        parts.append(_header(window, values, today, scale, selected))
+        blank = f'<td colspan="{len(selected)}"></td>' if selected else ""
         for line in lines:
             kind, label, due = line["kind"], escape(line["label"]), line["end"]
             bar = _bar(line["coords"], kind)
             if "point" in line:
                 bar += f'<span data-progress="{line["point"]}"></span>'
-            indent = line["depth"] * 6
+            level = line["level"]
+            indent = min(level, 5) * 6
             if kind != "issue":
                 detail = escape(schedule_label(line))
-                parts.append(f'<tr class="{kind}"><th scope="row"><div style="margin-left:{indent}%">'
-                             f'{label}<small>{detail}</small></div></th><td aria-hidden="true">{bar}</td></tr>')
+                parts.append(f'<tr class="{kind}"><th scope="row" data-level="{level}"><div style="margin-left:{indent}%">'
+                             f'{label}<small>{detail}</small></div></th>{blank}<td aria-hidden="true">{bar}</td></tr>')
                 continue
             iid, start, ratio = line["id"], line["start"], line["ratio"]
             status = escape(line["status"])
             relations = " · ".join(links.get(iid, ()))
-            parts.append(f'<tr id="issue-{iid}"><th scope="row"><div style="margin-left:{indent}%">'
+            parts.append(f'<tr id="issue-{iid}"><th scope="row" data-level="{level}"><div style="margin-left:{indent}%">'
                          f'<a href="/issues/{iid}">#{iid} {label}</a><small>{status} · {ratio}%</small>'
-                         f'<small>{start or "No start"} – {due or "No due date"}</small>{relations}</div></th>'
+                         f'<small>{start or "No start"} – {due or "No due date"}</small>{relations}</div></th>{cells.get(iid, "")}'
                          f'<td aria-hidden="true">{bar}</td></tr>')
         parts.append('</tbody></table>')
         if links or points:
             parts.append('<svg class="arrows" aria-hidden="true"></svg>')
-            nonce = secrets.token_urlsafe(24)
-            parts.append(f'<script nonce="{nonce}">{SCRIPT.read_text(encoding="utf-8")}</script>')
-            policy += f"; script-src 'nonce-{nonce}'".encode()
+        nonce = secrets.token_urlsafe(24)
+        for script in (PICKER_SCRIPT, SCRIPT):
+            parts.append(f'<script nonce="{nonce}">{script.read_text(encoding="utf-8")}</script>')
+        policy += f"; script-src 'nonce-{nonce}'".encode()
         parts.append('</div></div><div class="legend">')
         for color, label in (("#117265", "Completed"), ("#cf6925", "Late"), ("#8bb5db", "Remaining"),
                              ("#943fa6", "Today")):
@@ -479,16 +560,18 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
 
 
 def _chart_query(route, query, queries_enabled):
-    params = _parameters(query, extra=(*OPTIONS, *RANGE_INPUTS, "draw_relations", "draw_progress_line"))
+    params = _parameters(query, extra=(*OPTIONS, *RANGE_INPUTS, "draw_relations", "draw_progress_line",
+                                      "draw_selected_columns"))
     ranges = {key: params.pop(key) for key in RANGE_INPUTS if key in params}
     if "query_id" in params and ranges:
         raise InvalidProjectQuery
     ranges = {key: value for key, value in ranges.items() if value}
     progress = params.pop("draw_progress_line", "0")
     draw = params.pop("draw_relations", "1")
-    if draw not in ("1", "0") or progress not in ("1", "0"):
+    columns = params.pop("draw_selected_columns", None)
+    if draw not in ("1", "0") or progress not in ("1", "0") or columns not in (None, "1", "0"):
         raise InvalidProjectQuery
-    if params.keys() & {"page", "limit", "per_page", "sort", "c[]"}:
+    if params.keys() & {"page", "limit", "per_page", "sort"}:
         raise InvalidProjectQuery
     if "query_id" in params and not queries_enabled:
         raise ProjectUnavailable
@@ -498,7 +581,7 @@ def _chart_query(route, query, queries_enabled):
     key, filters, ids = list_query(route, params)
     if ranges:
         filters = b"&".join(filter(None, (filters, urlencode(_schedule_filters(ranges)).encode())))
-    return ChartQuery(key, filters, tuple(ids), params, options, draw, progress, ranges)
+    return ChartQuery(key, filters, tuple(ids), params, options, draw, progress, columns, ranges)
 
 
 def read_gantt(path, route, query, nometa, origin, thumbnails, language, *, credential, queries_enabled,
@@ -533,7 +616,7 @@ def save_gantt(path, route, method, credential, query, headers, body, *, host, q
             raise ProjectUnavailable
         # Accept only a canonical displayed view. Never take a redirect target from the request.
         values, _, _ = _window({}, _month_limit(db), chart.options, local_day(db, caller.uid, datetime.now(UTC)))
-        view = urlencode(chart.navigation() | values)
+        view = urlencode(chart.navigation() | values, doseq=True)
         if view != form["view"]:
             raise InvalidProjectQuery
         base = f"/projects/{pid}/issues" if pid else "/issues"

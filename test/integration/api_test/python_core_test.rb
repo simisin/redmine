@@ -6234,6 +6234,27 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native Gantt matches Rails selected columns and keeps project hierarchy over list grouping' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    log_user('jsmith', 'jsmith')
+    url = '/projects/ecookbook/issues/gantt?set_filter=1&draw_selected_columns=1&c[]=priority&c[]=status&c[]=subject'
+    result = native_responses([url], :auth_headers => {'X-Redmine-API-Key' => token.value}).first
+    assert_equal 200, result['status']
+    get "#{url}&group_by=priority"
+    assert_response :success
+    page = Nokogiri::HTML(result['issue_html'])
+    columns = css_select('td.gantt_selected_column').pluck('id')
+    assert_equal %w[priority status], columns
+    assert_equal columns, page.css('#issue-1 td[data-column]').pluck('data-column')
+    columns.each do |column|
+      expected = css_select("##{column}_issue_1").first.text.strip
+      assert_equal expected, page.at_css("#issue-1 td[data-column='#{column}']").text.strip
+    end
+    assert_equal css_select('.issue-subject').pluck('id').sort, page.css('tbody tr[id]').pluck('id').sort
+  ensure
+    token&.destroy!
+  end
+
   test 'native Gantt defaults round trip as integer Rails preferences' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     paths = %w[/projects/ecookbook/issues/gantt?months=1&zoom=1 /projects/1/issues/gantt/preferences /issues/gantt]
