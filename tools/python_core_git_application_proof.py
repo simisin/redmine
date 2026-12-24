@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Validate immutable push-head evidence produced by Rails and the root launcher."""
+"""Validate immutable push-head evidence shared by Rails, Python and the root launcher."""
 
 import hashlib
 import json
 import os
 import stat
+from datetime import UTC, datetime
 
 from python_core_auth import _utc
 from python_core_git_worker_common import require
@@ -54,6 +55,27 @@ def iso(value):
     return _utc(value).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+def whole_seconds(text):
+    value = _utc(text)
+    require(value.isoformat(timespec="seconds").replace("+00:00", "Z") == text)
+    return value
+
+
+def db_now(db):
+    seconds = db.execute("SELECT CAST(strftime('%s','now') AS INTEGER)").fetchone()[0]
+    require(type(seconds) is int and 10**9 <= seconds < 10**12)
+    return datetime.fromtimestamp(seconds, UTC)
+
+
+def insert(db, table, values):
+    # Column names come only from the worker's fixed field lists.
+    require(table in (APPLICATIONS, RECONCILIATIONS))
+    marks = ",".join("?" for _ in values)
+    cursor = db.execute(f"INSERT INTO {table} ({','.join(values)}) VALUES({marks})", tuple(values.values()))
+    require(cursor.rowcount == 1 and cursor.lastrowid > 0)
+    return cursor.lastrowid
+
+
 def checked_audit(db, run_id, cid, rid):
     audit = db.execute("SELECT * FROM git_host_push_head_audit_runs WHERE run_id=?", (run_id,)).fetchone()
     require(launcher._uuid4(run_id) and audit and audit["git_host_connection_id"] == cid
@@ -63,17 +85,24 @@ def checked_audit(db, run_id, cid, rid):
     return audit
 
 
+def intent_digest(row, audit):
+    cid, rid = audit["git_host_connection_id"], audit["repository_id"]
+    return digest("intent", audit["run_id"], audit["request_fingerprint"], cid, rid, audit["ref"],
+                  audit["checkpoint_sha"], audit["binding_digest"], audit["binding_config_sha256"],
+                  audit["mirror_config_sha256"], audit["binding_file_identity_sha256"],
+                  audit["mirror_file_identity_sha256"], row["policy_deployment_id"], row["policy_generation"],
+                  row["policy_sha256"], row["provider_uid"], *(row[key] for key in PROVENANCE))
+
+
 def receipt(row, audit):
     cid, rid = audit["git_host_connection_id"], audit["repository_id"]
-    require(row["run_id"] == audit["run_id"] and row["git_host_connection_id"] == cid
+    require(row["binding_digest"] == audit["binding_digest"]
+            and row["target_digest"] == digest("target", cid, row["ref"], row["checkpoint_sha"], row["observed_head_sha"])
+            and row["run_id"] == audit["run_id"] and row["git_host_connection_id"] == cid
             and row["repository_id"] == rid and row["ref"] == audit["ref"]
             and row["checkpoint_sha"] == audit["checkpoint_sha"]
             and row["observed_head_sha"] == audit["provider_head_sha"])
-    intent = digest("intent", audit["run_id"], audit["request_fingerprint"], cid, rid, audit["ref"],
-                    audit["checkpoint_sha"], audit["binding_digest"], audit["binding_config_sha256"],
-                    audit["mirror_config_sha256"], audit["binding_file_identity_sha256"],
-                    audit["mirror_file_identity_sha256"], row["policy_deployment_id"], row["policy_generation"],
-                    row["policy_sha256"], row["provider_uid"], *(row[key] for key in PROVENANCE))
+    intent = intent_digest(row, audit)
     observed = iso(row["provider_observed_at"])
     require(intent == row["intent_digest"] and row["observation_fingerprint"] == digest(
         "observation", intent, row["observed_head_sha"], observed))
@@ -88,19 +117,22 @@ def _identity(info):
 
 
 def _archive_bytes(name):
-    root = launcher.RECONCILIATION_PROOF_ROOT
+    return root_file(launcher.RECONCILIATION_PROOF_ROOT, name, 0o750, 0o640, os.getegid(), 4096)
+
+
+def root_file(root, name, directory_mode, mode, gid, limit):
     path = root / (name + ".json")
     try:
         launcher._trusted_path(path, regular=True)
     except launcher.LauncherError as error:
-        raise ValueError("Invalid reconciliation archive") from error
+        raise ValueError("Invalid reconciliation evidence") from error
     parent, before = root.lstat(), path.lstat()
-    require(stat.S_IMODE(parent.st_mode) == 0o750 and parent.st_gid == os.getegid() == before.st_gid
-            and stat.S_IMODE(before.st_mode) == 0o640 and before.st_nlink == 1 and 0 < before.st_size <= 4096)
+    require(stat.S_IMODE(parent.st_mode) == directory_mode and parent.st_gid == gid == before.st_gid
+            and stat.S_IMODE(before.st_mode) == mode and before.st_nlink == 1 and 0 < before.st_size <= limit)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
         require(_identity(before) == _identity(os.fstat(fd)))
-        raw = os.read(fd, 4097)
+        raw = os.read(fd, limit + 1)
         require(len(raw) == before.st_size and _identity(before) == _identity(os.fstat(fd)) == _identity(path.lstat()))
         return raw
     finally:
@@ -138,10 +170,13 @@ def window(db, row):
                         (row["id"],)).fetchone()
     if not ledger:
         return None, False
+    reconciliation_guards(db)
+    require(all(ledger[key] == row[key] for key in ("observed_head_sha", "binding_digest", "provider_uid")))
+    _archive(ledger)
+    return ledger["id"], db_now(db) >= _utc(ledger["valid_until"])
+
+
+def reconciliation_guards(db):
     for action in ("update", "delete"):
         _guard(db, RECONCILIATIONS, f"git_host_reconciliation_no_{action}", action.upper(),
                "reconciliation evidence immutable")
-    require(all(ledger[key] == row[key] for key in ("observed_head_sha", "binding_digest", "provider_uid")))
-    _archive(ledger)
-    now = db.execute("SELECT CAST(strftime('%s','now') AS INTEGER)").fetchone()[0]
-    return ledger["id"], now >= _utc(ledger["valid_until"]).timestamp()
