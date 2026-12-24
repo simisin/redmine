@@ -22,6 +22,8 @@ from python_core_issue_bulk_form import page
 from python_core_issue_columns import _cell, _extras, choices
 from python_core_issue_includes import _rows
 from python_core_issue_list import SCRIPT as PICKER_SCRIPT, _column_picker, _parameters, _select, filter_controls, list_query
+from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE
+from python_core_issue_policy import CORE_FIELDS
 from python_core_issues import _marks, done_ratio, gantt_allowed, project_access, project_scope, read_issues
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
 from python_core_time_html import _hidden
@@ -78,6 +80,17 @@ td[data-column] progress{max-width:100%;accent-color:#117265}
 .resize{position:absolute;right:0;top:0;bottom:0;width:8px;cursor:ew-resize;touch-action:none}
 .resize:hover,.resize:focus{background:#9fc2dc}
 tr[id]{scroll-margin-top:6rem}
+.batch{display:block;background:none;border:0;padding:0}
+.batch footer{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;margin-bottom:.6rem}
+.batch button:disabled{opacity:.6;cursor:default}
+.batch input{vertical-align:middle;width:1rem;height:1rem}
+.batch tr:has(input:checked) th{background:#dbf3ef}
+.batch .open-menu{font-size:1.15rem;line-height:1;margin-inline-end:.5rem;vertical-align:middle;border-radius:.4rem;background:#e8f0f7}
+.gantt-tip{position:fixed;z-index:5;pointer-events:none;width:min(21rem,calc(100vw - 1.5rem));
+box-sizing:border-box;max-height:calc(100dvh - 1.5rem);overflow:hidden;padding:.75rem 1rem;border-radius:.6rem;
+background:#12334b;color:white;font-size:.875rem;line-height:1.5;overflow-wrap:anywhere;box-shadow:0 4px 16px #17344f42}
+.gantt-tip strong{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.gantt-tip span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tree th[scope="row"]>div:not(:has(.expand)){padding-inline-start:2.35rem}
 .expand{padding:.1rem;background:transparent;color:inherit;border:0;font-size:1.1rem;width:1.6rem}
 .expand[aria-expanded="true"]{transform:rotate(90deg)}
@@ -241,18 +254,34 @@ def _show_columns(db, chart):
     return section.strip() in (":draw_selected_columns: '1'", ':draw_selected_columns: "1"', ":draw_selected_columns: 1")
 
 
-def _column_cells(db, access, rows, ids, selected, settings, resolve, custom):
-    if not selected or not ids:
-        return {}
+def _issue_details(db, access, rows, ids, selected, settings, resolve, custom):
+    if not ids:
+        return {}, {}
     visible = set(ids)
     displayed = [row for row in rows if row["id"] in visible]
-    people, extras = _extras(db, access, displayed, selected, resolve, custom)
-    result = {}
+    # Column choices span multiple trackers. Check each issue before adding preview fields.
+    trackers = {row["tracker_id"] for row in displayed}
+    bits = dict(db.execute(f"SELECT id,coalesce(fields_bits,0) FROM trackers WHERE id IN ({_marks(trackers)})",
+                           tuple(trackers)))
+    people, extras = _extras(db, access, displayed, set(selected) | {"assigned_to"}, resolve, custom)
+    result, details = {}, {}
     size = 0
     for row in displayed:
+        disabled = {name.removesuffix("_id") for index, name in enumerate(CORE_FIELDS)
+                    if bits.get(row["tracker_id"], -1) & (1 << index)}
+        fields = [("Project", row["project_name"])]
+        if "assigned_to" not in disabled:
+            fields.append(("Assignee", people.get(row["assigned_to_id"], {}).get("name")))
+        if "priority" not in disabled:
+            fields.append(("Priority", row["priority_name"]))
+        details[row["id"]] = "".join(f"<span>{key} · {escape(_text(value, required=True))}</span>"
+                                     for key, value in fields if value)
+        size += len(details[row["id"]].encode())
+        if size > MAX_OUTPUT:
+            raise ValueError("Excessive Gantt preview output")
         cells = []
         for key in selected:
-            if key == "fixed_version" and row["version_project"] not in access.trackers:
+            if key in disabled or (key == "fixed_version" and row["version_project"] not in access.trackers):
                 value = ""
             else:
                 value = _cell(key, row, settings, people, extras[row["id"]], None)
@@ -262,7 +291,7 @@ def _column_cells(db, access, rows, ids, selected, settings, resolve, custom):
                 raise ValueError("Excessive Gantt column output")
             cells.append(cell)
         result[row["id"]] = "".join(cells)
-    return result
+    return result, details
 
 
 def _controls(db, access, pid, base, chart, values, maximum, window, state, saved, *, trackers, picker):
@@ -502,9 +531,9 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
               + _column_picker(available, selected))
     if not show:
         selected = {}
-    cells = _column_cells(db, access, rows, ids, selected, settings, resolve, custom)
+    cells, details = _issue_details(db, access, rows, ids, selected, settings, resolve, custom)
     saved = all(str(values[key]) == prefs.get(key) for key in ("months", "zoom"))
-    parts = [_start(title, STYLE), f'<header><h1>{escape(title)}</h1>',
+    parts = [_start(title, STYLE + (MENU_STYLE if ids else "")), f'<header><h1>{escape(title)}</h1>',
              _controls(db, access, pid, base, chart, values, maximum, window,
                        state if preferences_enabled else None, saved, trackers=trackers, picker=picker)]
     policy = FORM_POLICY
@@ -513,6 +542,11 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
     if len(ids) < metadata["total_count"]:
         parts.append(f'<p>Showing {len(ids)} of {metadata["total_count"]} issues. Narrow the filters to see more.</p>')
     if lines:
+        tips = []
+        if ids:
+            parts.append('<form class="batch" method="get" action="/issues/context_menu">'
+                         f'<footer><button data-action="menu" name="back_url" value="{base}/gantt">Actions</button>'
+                         '<output aria-live="polite">Select up to 100 issues</output></footer>')
         parts.append(_header(window, values, today, scale, selected))
         blank = f'<td colspan="{len(selected)}"></td>' if selected else ""
         for line in lines:
@@ -530,18 +564,34 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
             iid, start, ratio = line["id"], line["start"], line["ratio"]
             status = escape(line["status"])
             relations = " · ".join(links.get(iid, ()))
+            summary = f'{status} · {ratio}%'
+            dates = f'{start or "No start"} – {due or "No due date"}'
+            tips.append(f'<div class="gantt-tip" role="tooltip" id="tip-{iid}" hidden><strong>#{iid} {label}</strong>'
+                        f'<span>{summary}</span><span>{dates}</span>{details[iid]}</div>')
             parts.append(f'<tr id="issue-{iid}"><th scope="row" data-level="{level}"><div style="margin-left:{indent}%">'
-                         f'<a href="/issues/{iid}">#{iid} {label}</a><small>{status} · {ratio}%</small>'
-                         f'<small>{start or "No start"} – {due or "No due date"}</small>{relations}</div></th>{cells.get(iid, "")}'
+                         f'<a aria-describedby="tip-{iid}" href="/issues/{iid}">#{iid} {label}</a>'
+                         f'<small>{summary}</small><small>{dates}</small>'
+                         f'<input type="checkbox" name="ids[]" value="{iid}" aria-label="Select issue #{iid}" data-actions="menu">'
+                         f'<a class="open-menu" aria-label="Actions for issue #{iid}" '
+                         f'href="/issues/context_menu?ids%5B%5D={iid}&amp;back_url={base}/gantt">⋯</a>'
+                         f'{relations}</div></th>{cells.get(iid, "")}'
                          f'<td aria-hidden="true">{bar}</td></tr>')
         parts.append('</tbody></table>')
         if links or points:
             parts.append('<svg class="arrows" aria-hidden="true"></svg>')
         nonce = secrets.token_urlsafe(24)
-        for script in (PICKER_SCRIPT, SCRIPT):
+        scripts = [PICKER_SCRIPT, SCRIPT]
+        if ids:
+            scripts.append(MENU_SCRIPT)
+            policy += b"; connect-src 'self'"
+        for script in scripts:
             parts.append(f'<script nonce="{nonce}">{script.read_text(encoding="utf-8")}</script>')
         policy += f"; script-src 'nonce-{nonce}'".encode()
-        parts.append('</div></div><div class="legend">')
+        parts.append('</div></div>')
+        if ids:
+            parts.append('</form>')
+            parts.extend(tips)
+        parts.append('<div class="legend">')
         for color, label in (("#117265", "Completed"), ("#cf6925", "Late"), ("#8bb5db", "Remaining"),
                              ("#943fa6", "Today")):
             parts.append(f'<span style="--color:{color}">{label}</span>')

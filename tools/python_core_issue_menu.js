@@ -41,7 +41,8 @@
   });
 
   const list = document.querySelector("table .open-menu")?.closest("table");
-  if (!list || !window.HTMLDialogElement) return;
+  if (!list) return;
+  const gantt = Boolean(list.closest(".chart"));
   const batch = list.closest("form.batch");
   if (batch) {
     const boxes = [...batch.querySelectorAll('input[name="ids[]"]')];
@@ -49,23 +50,35 @@
     toggle.type = "button";
     batch.querySelector("footer").prepend(toggle);
     function refreshSelection() {
+      if (gantt) {
+        for (const box of boxes) {
+          if (box.closest("tr").hidden) box.checked = false;
+        }
+      }
       const selection = boxes.filter(box => box.checked);
       const count = selection.length;
-      toggle.textContent = count === boxes.length ? "Clear selection" : "Select all on page";
-      batch.querySelector("output").textContent = count + " selected";
+      toggle.textContent = gantt || count === boxes.length ? "Clear selection" : "Select all on page";
+      toggle.disabled = gantt && !count;
+      batch.querySelector("output").textContent = gantt ? count + " of 100 selected" : count + " selected";
+      if (gantt) {
+        for (const box of boxes) box.disabled = !box.checked && count >= 100;
+      }
       for (const button of batch.querySelectorAll("[data-action]")) {
-        button.disabled = !count || selection.some(box => !box.dataset.actions.split(" ").includes(button.dataset.action));
+        button.disabled = !count || (gantt && count > 100) ||
+          selection.some(box => !box.dataset.actions.split(" ").includes(button.dataset.action));
       }
     }
     toggle.addEventListener("click", () => {
-      const checked = !boxes.every(box => box.checked);
+      const checked = !gantt && !boxes.every(box => box.checked);
       for (const box of boxes) box.checked = checked;
       refreshSelection();
     });
     batch.addEventListener("change", refreshSelection);
+    if (gantt) list.addEventListener("treechange", refreshSelection);
     window.addEventListener("pageshow", refreshSelection);
     refreshSelection();
   }
+  if (!window.HTMLDialogElement) return;
   const dialog = document.createElement("dialog");
   const time = list.hasAttribute("data-time-entries");
   dialog.id = time ? "time-dialog" : "issue-dialog";
@@ -74,6 +87,14 @@
   close.type = "button";
   close.textContent = "Close";
   close.addEventListener("click", () => dialog.close());
+  if (gantt) {
+    dialog.addEventListener("click", event => {
+      if (event.target !== dialog) return;
+      const rect = dialog.getBoundingClientRect();
+      if (event.clientX < rect.left || event.clientX > rect.right ||
+          event.clientY < rect.top || event.clientY > rect.bottom) dialog.close();
+    });
+  }
   document.body.append(dialog);
 
   async function openMenu(url) {
@@ -83,7 +104,7 @@
     message.textContent = "Loading actions…";
     dialog.replaceChildren(close, message);
     dialog.showModal();
-    const picker = time ? null : document.querySelector(".picker");
+    const picker = time || gantt ? null : document.querySelector(".picker");
     for (const input of picker?.querySelectorAll('input[name="c[]"]') || []) {
       if (input.checked || input.type === "hidden") url.searchParams.append("c[]", input.value);
     }
@@ -108,7 +129,7 @@
   });
 
   function showRow(event) {
-    const row = event.target.closest("tr.ticket, tr.time-entry");
+    const row = event.target.closest(gantt ? "tr[id]" : "tr.ticket, tr.time-entry");
     if (!row) return;
     event.preventDefault();
     const box = row.querySelector('input[name="ids[]"]');

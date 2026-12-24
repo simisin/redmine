@@ -138,6 +138,7 @@ function makeTree() {
       row.hidden = parent !== undefined &&
         (rows[parent].hidden || buttons.get(parent).getAttribute("aria-expanded") === "false");
     });
+    table.dispatchEvent(new Event("treechange"));
     draw();
   }
 
@@ -257,6 +258,50 @@ function resizableColumns() {
   new ResizeObserver(layout).observe(region);
 }
 
+function issuePreviews() {
+  let active, anchor, position;
+  function hide() {
+    if (active) active.hidden = true;
+    active = null;
+  }
+  function show(event) {
+    const target = event.target.closest(".bar, a[aria-describedby]");
+    if (!target || target.contains(event.relatedTarget)) return;
+    const subject = target.closest("tr").querySelector("a[aria-describedby]");
+    if (!subject) return;
+    hide();
+    active = document.getElementById(subject.getAttribute("aria-describedby"));
+    if (!active) return;
+    active.hidden = false;
+    anchor = target;
+    const rect = target.getBoundingClientRect();
+    position = rect;
+    const x = event.type === "focusin" ? rect.left : event.clientX;
+    const y = rect.bottom + 8 + active.offsetHeight <= window.innerHeight
+      ? rect.bottom + 8 : rect.top - active.offsetHeight - 8;
+    active.style.left = Math.max(8, Math.min(x, window.innerWidth - active.offsetWidth - 8)) + "px";
+    active.style.top = Math.max(8, y) + "px";
+  }
+  table.addEventListener("pointerover", show);
+  table.addEventListener("pointerout", event => {
+    const target = event.target.closest(".bar, a[aria-describedby]");
+    if (target && !target.contains(event.relatedTarget)) hide();
+  });
+  table.addEventListener("focusin", show);
+  for (const name of ["focusout", "treechange", "contextmenu", "click"]) table.addEventListener(name, hide);
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" || event.key === "ContextMenu" || event.key === "F10") hide();
+  });
+  window.addEventListener("resize", hide);
+  // A pending scroll event can follow pointerover at the new coordinates.
+  window.addEventListener("scroll", () => {
+    if (!active) return;
+    const rect = anchor.getBoundingClientRect();
+    if (rect.left !== position.left || rect.top !== position.top) hide();
+  }, true);
+}
+
 makeTree();
+issuePreviews();
 resizableColumns();
 new ResizeObserver(draw).observe(table);

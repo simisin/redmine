@@ -6234,6 +6234,34 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native Gantt exposes actions on visible issues and previews scheduled subjects' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    issue = Issue.find(1)
+    start = issue.start_date
+    url = "/projects/ecookbook/issues/gantt?set_filter=1&year=#{start.year}&month=#{start.month}&months=3"
+    get url
+    assert_response :success
+    result = native_responses([url], :auth_headers => headers).first
+    assert_equal 200, result['status']
+    page = Nokogiri::HTML(result['issue_html'])
+    expected = css_select('.issue-subject.hascontextmenu').pluck('id')
+    assert_equal expected.sort, page.css('tr[id]:has(.open-menu)').pluck('id').sort
+    assert_includes css_select('.tooltip.hascontextmenu[data-collapse-expand="issue-1"] .tip').first.text, issue.subject
+    assert_includes page.at_css('#tip-1').text, issue.subject
+    menu = page.at_css('#issue-1 .open-menu')['href']
+    assert_equal ['1'], Rack::Utils.parse_nested_query(URI.parse(menu).query)['ids']
+    get menu
+    assert_response :success
+    response = native_responses([menu], :auth_headers => headers, :writes => [['GET', nil]]).first
+    assert_equal 200, response['status']
+    actions = Nokogiri::HTML(response['issue_html'])
+    assert_equal css_select('a.icon-edit').first['href'], actions.at_css('#issue-actions nav a')['href']
+  ensure
+    token&.destroy!
+  end
+
   test 'native Gantt matches Rails selected columns and keeps project hierarchy over list grouping' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     log_user('jsmith', 'jsmith')
