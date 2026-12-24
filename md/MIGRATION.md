@@ -341,7 +341,9 @@ Review the checked options before saving. Attachment and link policies apply to 
 
 The isolated thumbnail and Wiki workers block imports of both `PIL.ImageMath` and `PIL._imagingmath`. The application uses neither module. Pillow 13.0.0 still contains [CVE-2026-137940](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9). Keep unrelated image processing outside this environment.
 
-CI reports the advisory and allows only this finding on Pillow 13.0.0 while no fix is listed, until January 15, 2027 UTC. It checks both worker entry points and repeats the strict audit for all other findings. When a fixed release is available, update the pin, remove the temporary audit exception and rerun thumbnail, PDF and Wiki tests.
+CI reports the advisory and allows only this finding on Pillow 13.0.0 while no fix is listed, until January 15, 2027 UTC. It checks both worker entry points after loading the image and PDF libraries. The audit checks the installed Pillow version against the resolved version even on a clean result. A clean report must identify a stable three-part release above 13.0.0. To accept the temporary exception, two strict audits must independently report the same package versions and only this unfixed advisory. Neither run excludes the advisory.
+
+Dependabot checks the root pip requirements on a daily schedule. Review update PRs against the advisory and the WeasyPrint dependency. When a fixed release is available, update the pin, remove the temporary audit exception and rerun thumbnail, Gantt, PDF and Wiki tests. Keep the alert open until GitHub verifies the updated default branch.
 
 #### New and copied issues
 
