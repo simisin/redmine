@@ -1237,6 +1237,28 @@ Python dependency audit rule: keep `requirements-python-front-controller.txt` re
 
 Gantt query control rule: keep each collapsible Filters and Options legend's native `type="button"` target, its `aria-controls` link to the direct panel, and `aria-expanded` synchronized with the visible panel and icon. When changing this UI or its shared toggle helper, check new and saved query states, Tab/Enter/Space, visible focus, and a narrow viewport in a real browser; preserve the behavior of other legacy fieldsets.
 
+### Standalone issue calendars
+
+Enable authenticated issue reads for HTML GET and HEAD on `/issues/calendar` and
+`/projects/:project_id/issues/calendar`. The reader checks `view_issues` and
+`view_calendar` in the same plugin-free SQLite snapshot as the issue list.
+Supply `year` and `month` together or use the caller's local month. The site
+or locale determines the first weekday. The table includes complete weeks,
+ISO week numbers, nonworking days and the adjacent months' events. Narrow
+screens show an agenda containing today and days with events.
+
+The reader selects matching starts and due dates before list pagination.
+Each issue contributes at most one ID to the actions form, even if both
+dates are visible. Due dates precede visible version milestones and remaining
+starts. Issue filters leave milestones in scope. Version links require
+roadmap reads. Query reads and writes require their respective modes.
+Calendar forms use `calendar=1` to retain schedule ranges and return to the
+calendar after saving. Month navigation does not change a saved definition.
+
+The same response size limit applies to the entire calendar. Unsupported
+filters, Rails session defaults, plugin hooks and other database adapters
+remain outside this reader. Default routing is unchanged.
+
 ### Standalone Gantt pages
 
 With authenticated issue reads enabled, open `/issues/gantt` or `/projects/:project_id/issues/gantt` via GET or HEAD. Both require issue visibility and `view_gantt`. Scoped pages also require the Gantt module. Global pages follow the global permission and ordinary issue visibility. Use issue list filters or a visible saved query with query reads enabled. Previous, Today, Next and zoom links retain the selection.

@@ -4187,6 +4187,148 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues save_queries';")
             self.assertEqual(403, (await client.post(member, headers=oauth, data=data)).status_code)
 
+    def _calendar_credentials(self, editor=False):
+        credentials = self._gantt_query_credentials() if editor else self._gantt_credentials()
+        self.db.executescript("""
+            INSERT INTO enabled_modules(project_id,name) VALUES(1,'calendar');
+            UPDATE roles SET permissions=permissions || '- :view_calendar\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes=scopes || ' view_calendar';
+        """)
+        return credentials
+
+    async def test_calendar_requires_issue_and_calendar_permissions(self):
+        oauth, key = self._calendar_credentials()
+        path = "/projects/cookbook/issues/calendar"
+        async with self._account_client() as client:
+            self.assertEqual(404, (await client.get(path, headers=key)).status_code)
+        async with self._account_client(issue_mode="oauth+api-key", query_mode="oauth") as client:
+            self.assertEqual(401, (await client.get(path)).status_code)
+            self.assertEqual(405, (await client.post(path, headers=key)).status_code)
+            for route in (path, path + ".html", "/issues/calendar", "/issues/calendar?project_id=1"):
+                response = await client.get(route, headers=key)
+                self.assertEqual(200, response.status_code, route)
+                self.assertEqual("private, no-store", response.headers["cache-control"])
+                head = await client.head(route, headers=oauth)
+                self.assertEqual((200, b""), (head.status_code, head.content))
+            for query in ("page=2", "year=bad", "year=9999", "month=1&month=2", "start_date_min=2024-02-30"):
+                self.assertEqual(400, (await client.get(path + "?" + query, headers=key)).status_code, query)
+            self.assertEqual(403, (await client.get(path + "?query_id=1", headers=key)).status_code)
+            self.assertEqual(403, (await client.get(path + "?query_id=2", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+            for route in (path, "/issues/calendar"):
+                self.assertEqual(403, (await client.get(route, headers=oauth)).status_code)
+            self.db.executescript("DELETE FROM enabled_modules WHERE name='calendar';")
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            issues = await client.get("/projects/1/issues", headers=key)
+            self.assertNotIn('href="/projects/1/issues/calendar', issues.text)
+
+    async def test_calendar_and_gantt_links_only_target_supported_years(self):
+        _, key = self._calendar_credentials()
+        async with self._account_client(issue_mode="oauth+api-key") as client:
+            for source, target, year, linked in (("gantt", "calendar", 1900, False), ("gantt", "calendar", 1901, True),
+                                                 ("calendar", "gantt", 9997, True), ("calendar", "gantt", 9998, False)):
+                url = f"/projects/1/issues/{source}?year={year}&month=2"
+                response = await client.get(url, headers=key)
+                self.assertEqual(200, response.status_code, url)
+                self.assertEqual(linked, f'href="/projects/1/issues/{target}?' in response.text, url)
+
+    async def test_calendar_events_visibility_filters_and_link_modes(self):
+        oauth, key = self._calendar_credentials()
+        self.db.executescript("""
+            UPDATE issues SET due_date='2024-02-29' WHERE id IN (1,2);
+            UPDATE issues SET start_date='2024-02-03' WHERE id=5;
+            UPDATE versions SET effective_date='2024-02-29' WHERE id=12;
+            INSERT INTO issues(id,project_id,is_private,start_date) VALUES(7,1,0,'2024-02-29');
+        """)
+        path = "/projects/1/issues/calendar?year=2024&month=2&status_id=*"
+        async with self._account_client(issue_mode="oauth+api-key", roadmap_mode="oauth") as client:
+            response = await client.get(path, headers=oauth)
+            self.assertEqual(200, response.status_code)
+            self.assertIn("script-src 'nonce-", response.headers["content-security-policy"])
+            html = response.text
+            for item in ('class="event starting ending" data-issue="5"', 'href="/versions/9"', "Release &lt;A&gt;",
+                         'class="repeat" for="select-1"', "Paint &amp; &lt;test&gt;", 'href="/projects/1/issues/gantt'):
+                self.assertIn(item, html)
+            self.assertEqual(1, html.count('id="select-1"'))
+            self.assertEqual(2, html.count('data-issue="1"'))
+            self.assertEqual(1, html.count('data-issue="5"'))
+            self.assertNotIn("Hidden issue", html)
+            self.assertNotIn('data-version="12"', html)
+            leap = html.split('datetime="2024-02-29"')[1].split("</td>")[0]
+            self.assertLess(leap.index('data-issue="1"'), leap.index('data-version="9"'))
+            self.assertLess(leap.index('data-version="9"'), leap.index('data-issue="7"'))
+            filtered = await client.get(path + "&start_date_min=2024-03-01", headers=key)
+            self.assertIn("Release &lt;A&gt;", filtered.text)
+            self.assertNotIn('href="/versions/9"', filtered.text)
+            self.assertNotIn("data-issue=", filtered.text)
+            self.assertNotIn("<script", filtered.text)
+            self.assertIn("start_date_min=2024-03-01", filtered.text)
+
+    @patch("python_core_calendar.local_day", return_value=date(2024, 2, 10))
+    async def test_calendar_week_boundaries_and_batching(self, local_day):
+        _, key = self._calendar_credentials()
+        path = "/issues/calendar"
+        self.db.executescript("UPDATE users SET language='fr' WHERE id=21;")
+        with self.db:
+            self.db.executemany("INSERT INTO issues(id,project_id,is_private,start_date) VALUES(?,1,0,'2024-02-02')",
+                                [(i,) for i in range(100, 400)])
+        async with self._account_client(issue_mode="oauth+api-key") as client:
+            page = await client.get(path, headers=key)
+            self.assertIn('datetime="2024-02-10" aria-current="date"', page.text)
+            self.assertIn('datetime="2024-01-29"', page.text)
+            self.assertNotIn('datetime="2024-01-28"', page.text)
+            self.assertEqual(35, page.text.count("<time datetime="))
+            self.assertEqual(301, page.text.count('class="event starting"'))
+            self.db.executescript("""
+                INSERT INTO settings VALUES('start_of_week','6'),('non_working_week_days','---\n- ''5''\n');
+            """)
+            page = await client.get(path, headers=key)
+            self.assertIn('datetime="2024-01-27"', page.text)
+            self.assertIn('class="this-month nwday"><time datetime="2024-02-02"', page.text)
+            self.db.executescript("UPDATE settings SET value='7' WHERE name='start_of_week';")
+            page = await client.get(path + "?year=2010&month=1", headers=key)
+            self.assertIn('<th scope="row">53</th>', page.text)
+            self.assertIn('datetime="2009-12-27"', page.text)
+            self.assertIn("No issues or milestones", page.text)
+
+    async def test_calendar_query_editor_preserves_ranges_and_chart_options(self):
+        oauth, key = self._calendar_credentials(editor=True)
+        path = "/projects/1/queries"
+        calendar = "/projects/1/issues/calendar"
+        data = {"calendar": "1", "query[name]": "Calendar <1>", "sort": "id", "status_id": "*",
+                "start_date_min": "2024-02-07"}
+        async with self._query_editor_client() as client:
+            for extra in ({"gantt": "1"}, {"calendar": "0"}, {"type": "TimeEntryQuery"}, {"draw_relations": "1"}):
+                self.assertEqual(400, (await client.post(path, headers=oauth, data=data | extra)).status_code, extra)
+            new = await client.get(path + "/new?calendar=1&year=2024&month=2&start_date_min=2024-02-07", headers=oauth)
+            self.assertIn('name="start_date_min" value="2024-02-07"', new.text)
+            self.assertNotIn("draw_relations", new.text)
+            created = await client.post(path, headers=oauth, data=data)
+            self.assertEqual(302, created.status_code)
+            location = created.headers["location"]
+            self.assertTrue(location.startswith(calendar + "?query_id="))
+            qid = int(location.split("=")[1])
+            member = f"/queries/{qid}"
+            url = location + "&year=2024&month=2"
+            page = await client.get(url, headers=key)
+            self.assertIn("<h1>Calendar &lt;1&gt;</h1>", page.text)
+            self.assertIn(f'href="{member}/edit?calendar=1"', page.text)
+            self.assertIn('data-issue="1"', page.text)
+            options = "---\n:draw_progress_line: '1'\n"
+            with self.db:
+                self.db.execute("UPDATE queries SET options=? WHERE id=?", (options, qid))
+            edit = await client.get(member + "/edit?calendar=1", headers=oauth)
+            self.assertIn('name="start_date_min" value="2024-02-07"', edit.text)
+            data.update(revision=await self._query_revision(client, member, oauth), start_date_min="2024-02-08")
+            self.assertEqual(302, (await client.post(member, headers=oauth, data=data)).status_code)
+            self.assertEqual(409, (await client.post(member, headers=oauth, data=data)).status_code)
+            self.assertNotIn('data-issue="1"', (await client.get(url, headers=key)).text)
+            self.assertIn(":draw_progress_line: '1'", self.db.execute("SELECT options FROM queries WHERE id=?", (qid,)).fetchone()[0])
+            deletion = {"calendar": "1", "_method": "delete", "revision": await self._query_revision(client, member, key)}
+            removed = await client.post(member, headers=key, data=deletion)
+            self.assertEqual(calendar, removed.headers["location"])
+            self.assertEqual(404, (await client.get(location, headers=key)).status_code)
+
     async def test_gantt_access_and_saved_queries(self):
         oauth, key = self._gantt_credentials()
         path = "/projects/cookbook/issues/gantt"

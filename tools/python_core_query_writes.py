@@ -53,14 +53,14 @@ def current(db, access, raw_id, *, issues, times):
     return row, roles, revision, share
 
 
-def read_definition(row, *, gantt=False):
+def read_definition(row, *, schedule=None):
     """Return None when the form cannot represent the complete saved definition."""
     try:
         params = {"status_id": "*", "group_by": row["group_by"] or ""}
-        if gantt:
+        if schedule == "gantt":
             params.update(saved_display(row["options"], editing=True))
         for name, (operator, values) in saved_filters(row["filters"]).items():
-            if gantt and name in RANGES:
+            if schedule and name in RANGES:
                 restore_range(params, name, operator, values)
                 continue
             if len(values) != 1:
@@ -80,7 +80,7 @@ def read_definition(row, *, gantt=False):
                 return None
         params["sort"] = saved_sort(row["sort_criteria"], "id:desc").removesuffix(":asc")
         columns = _preferences(row["column_names"])
-        if gantt and ("all_inline" in columns or len(set(columns)) != len(columns)):
+        if schedule and ("all_inline" in columns or len(set(columns)) != len(columns)):
             # The checkbox picker cannot preserve dynamic or repeated columns.
             return None
         if columns:
@@ -90,7 +90,7 @@ def read_definition(row, *, gantt=False):
         return None
 
 
-def definition(params, selected, *, use_defaults, gantt=False):
+def definition(params, selected, *, use_defaults, schedule=None):
     """Write only fixed keys and quoted scalar values read by Rails and the Python reader."""
     status = params.get("status_id", "open")
     operator = {"open": "o", "closed": "c", "*": "*"}.get(status, "=")
@@ -102,7 +102,7 @@ def definition(params, selected, *, use_defaults, gantt=False):
     if params.get("q", "").strip():
         filters["subject"] = ("~", params["q"].strip())
     conditions = {key: (op, [value]) for key, (op, value) in filters.items()}
-    if gantt:
+    if schedule:
         conditions.update(schedule_filters(params))
     text = "---\n"
     for key, (operation, values) in conditions.items():

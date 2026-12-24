@@ -212,10 +212,11 @@ def saved_query(db: sqlite3.Connection, kind: str, identifier: str, project_id: 
 
 
 def saved_issue_query(db: sqlite3.Connection, identifier: str, project_id: int | None,
-                      caller: Caller | None, roles: dict) -> SavedIssueQuery:
+                      caller: Caller | None, roles: dict, *, ignore_order=False) -> SavedIssueQuery:
     row = saved_query(db, "IssueQuery", identifier, project_id, caller, roles)
     params, conditions = _filters(row["filters"])
-    params["sort"] = saved_sort(row["sort_criteria"], "id:desc")
+    if not ignore_order:
+        params["sort"] = saved_sort(row["sort_criteria"], "id:desc")
     return SavedIssueQuery(params, conditions, _text(row["group_by"]) or None)
 
 
