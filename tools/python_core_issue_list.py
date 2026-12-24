@@ -174,7 +174,9 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     parts.append(f'<header><h1>{escape(title)}</h1>')
     if gantt_allowed(db, access, pid) and ("query_id" not in params or queries_enabled):
         filters = {k: v for k, v in params.items() if k in FILTERS | {"query_id", "issue_id"}}
-        suffix = "?" + escape(urlencode(filters)) if filters else ""
+        if "c[]" in params:
+            filters.update({"c[]": params["c[]"], "draw_selected_columns": "1"})
+        suffix = "?" + escape(urlencode(filters, doseq=True)) if filters else ""
         parts.append(f'<a href="{base}/gantt{suffix}">Gantt</a>')
     projects = {}
     if creation_enabled:

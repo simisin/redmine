@@ -1253,6 +1253,14 @@ HTML draws red **Blocks** and blue **Precedes** arrows when both displayed issue
 
 **Schedule filters** accept inclusive lower and upper bounds. Append `_min` or `_max` to `start_date`, `due_date`, `estimated_hours` or `done_ratio`. Use ISO calendar dates, nonnegative decimal hours and whole percentages from 0 through 100. For example, `?start_date_min=2026-01-01&done_ratio_max=75` selects issues scheduled to start on or after January 1 with at most 75% stored completion. These filters use stored issue values even when the bar uses the version date or status progress. They persist through navigation and exports. The issue list link drops schedule bounds. A saved query cannot be combined with these bounds. Rails still provides additional query options.
 
+#### Gantt columns and hierarchy
+
+Choose **Show** under **Issue columns**, open **Columns**, select fields, adjust their order with the arrow buttons and select **Apply**. Use `draw_selected_columns=1` with repeated `c[]` values for a direct link. For example, `?draw_selected_columns=1&c[]=priority&c[]=status` shows priority before status. The chart uses the supported issue list fields, including authorized custom fields, file names and spent hours. The picker omits ID, tracker and subject as in Rails. A visible saved query can supply its column list and display flag. Changing the view leaves the saved query unchanged.
+
+On desktop, drag a column edge or focus it and press Left or Right to resize. Double-click or press Enter to fit the visible contents. The browser remembers widths up to 2,000 pixels if local storage is available. Narrow screens use the responsive layout.
+
+The chart keeps project, version and parent issue groups even if a saved issue list groups by another field. Expand or collapse a group using its toggle. Dependency links reveal collapsed targets. Arrows and the progress line follow visible rows. Without JavaScript all rows stay expanded. PDF and PNG use the full filtered schedule within the row limit and omit the interactive columns.
+
 #### Saving Gantt defaults
 
 Enable `REDMINE_PYTHON_CORE_PREFERENCE_WRITE_MODE` and `REDMINE_PYTHON_CORE_ISSUE_MODE` for the same credential type. Choose the number of months and zoom, select **Apply**, then **Save as defaults**. Only the displayed month count and zoom become personal defaults, shared by global and project charts. The redirect keeps the current date window and filters.
