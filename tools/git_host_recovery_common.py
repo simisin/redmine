@@ -116,6 +116,12 @@ def _verifier_data(raw: bytes) -> tuple[dict[str, Any], bytes, str]:
     return data, spki, hashlib.sha256(raw).hexdigest()
 
 
+def pinned_lock_directory() -> str:
+    """Check the public verifier without opening confidential launch settings."""
+    config, _, _ = _verifier_data(_admin_file(VERIFIER_PATH))
+    return config["repository_lock_dir"]
+
+
 def verifier() -> tuple[dict[str, Any], bytes, str]:
     _admin_file(LAUNCH_PATH)
     return _verifier_data(_admin_file(VERIFIER_PATH))
@@ -286,6 +292,19 @@ def rails_environment(*, registry: str | None = None, root: str | None = None) -
     if hashlib.sha256(_admin_file(LAUNCH_PATH)).digest() != hashlib.sha256(raw).digest():
         raise SyncError("config_unavailable")
     return result
+
+
+def native_recovery():
+    """Select the same policy-checked SQLite worker as regular signed imports."""
+    if "REDMINE_GIT_SYNC_NATIVE_SQLITE_DB" not in os.environ:
+        return None
+    from tools.git_host_sync_worker import Bridge
+
+    backend = Bridge().native
+    if backend is None:
+        raise SyncError("config_unavailable")
+    from python_core_git_recovery import NativeRecovery
+    return NativeRecovery(backend)
 
 
 def rails_call(script: Path, arguments: list[str], *, timeout: float = 60,

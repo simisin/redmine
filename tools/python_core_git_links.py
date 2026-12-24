@@ -120,11 +120,21 @@ def _directory(path):
     try:
         RECOVERY.lstat()
     except FileNotFoundError:
-        pass
+        pinned = False
     else:
-        raise ValueError("Pinned recovery requires Rails locking")
+        from tools import git_host_recovery_common as recovery
+        try:
+            directory = recovery.pinned_lock_directory()
+        except recovery.SyncError as error:
+            raise ValueError("Invalid recovery lock configuration") from error
+        if str(path) != directory:
+            raise ValueError("Repository lock directory does not match the verifier")
+        pinned = True
     parent, directory = path.parent.lstat(), path.lstat()
-    if (parent.st_uid != os.geteuid() or parent.st_mode & 0o022 or not stat.S_ISDIR(directory.st_mode)
+    parent_owned = parent.st_uid == os.geteuid()
+    if (pinned and parent_owned) or (not pinned and not parent_owned):
+        raise ValueError("Unexpected repository lock parent owner")
+    if (parent.st_mode & 0o022 or not stat.S_ISDIR(directory.st_mode)
             or directory.st_uid != os.geteuid() or stat.S_IMODE(directory.st_mode) != 0o700):
         raise ValueError("Unsafe repository lock directory")
     return directory

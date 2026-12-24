@@ -453,6 +453,8 @@ class WriteOperation(Enum):
             "changesets", "changes", "changeset_parents", "changesets_issues")
     ) | frozenset((sqlite3.SQLITE_UPDATE, "repositories", field) for field in (
         "extra_info", "git_host_checkpoint_ref", "git_host_checkpoint_sha"))
+    RECOVER_GIT_PUSH = (IMPORT_GIT_PUSH - UPDATE_GIT_PUSH) | frozenset({
+        (sqlite3.SQLITE_INSERT, "git_host_recovery_runs", None)})
     SAVE_GIT_PAGE = frozenset((sqlite3.SQLITE_INSERT, name, None) for name in (
         "git_host_change_request_provider_snapshot_runs", "git_host_change_request_provider_snapshots"))
     SAVE_GIT_DISCOVERY = frozenset((sqlite3.SQLITE_INSERT, name, None) for name in (
@@ -959,7 +961,8 @@ def _snapshot(path: Path, *, anonymous: bool, record_token_use: bool,
 def _transaction(path: Path, record_token_use: bool, wal_writer: bool,
                  operation: WriteOperation | None) -> Iterator[sqlite3.Connection]:
     # Keep lock acquisition short. A verified batch can contain up to 10,000 revisions.
-    deadline = time.monotonic() + (30 if operation is WriteOperation.IMPORT_GIT_PUSH else READ_SECONDS)
+    batch = operation in (WriteOperation.IMPORT_GIT_PUSH, WriteOperation.RECOVER_GIT_PUSH)
+    deadline = time.monotonic() + (30 if batch else READ_SECONDS)
     writer = record_token_use or operation is not None
     mode = "rw" if writer else "ro"
     with closing(sqlite3.connect(path.as_uri() + f"?mode={mode}&cache=private", uri=True,
@@ -972,7 +975,7 @@ def _transaction(path: Path, record_token_use: bool, wal_writer: bool,
                          WriteOperation.DELETE_GIT_CONNECTION, WriteOperation.SAVE_GIT_PAGE,
                          WriteOperation.SAVE_GIT_DISCOVERY, WriteOperation.SAVE_GIT_OBSERVATION,
                          WriteOperation.UPDATE_GIT_REFRESH, WriteOperation.UPDATE_GIT_PUSH,
-                         WriteOperation.IMPORT_GIT_PUSH):
+                         WriteOperation.IMPORT_GIT_PUSH, WriteOperation.RECOVER_GIT_PUSH):
             db.execute("PRAGMA foreign_keys = ON")
             if db.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
                 raise ValueError("Git host writes require foreign keys")
