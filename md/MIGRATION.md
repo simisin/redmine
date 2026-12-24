@@ -1529,6 +1529,26 @@ Reads are bounded to five seconds of Git work, 2,000 entries per directory,
 12,000 line breaks. Over-budget Git reads fail without returning partial data.
 No network fetch, checkout, plugin callback or issue update runs on this path.
 
+Select a base and target on the revision list or in a path's history. The diff
+uses Redmine's parameter order. `rev_to` is the base and `rev` is the target.
+Both must be imported and reachable from the checkpoint. Omit the base to see
+the first-parent patch. Use `type=sbs` for side-by-side display or `type=inline`
+for unified display. The selection stays in the URL. Use `format=diff` to save
+the patch, including when a preview exceeds the display limit.
+
+The file view links to `annotate`. Each line shows its source revision, with
+author and previous version links at change boundaries. The site's
+`file_max_size_displayed` setting also limits annotations. Binary files and
+empty files have no annotation. The Git attribution stream is limited to 8 MiB.
+
+Open `statistics` for the last twelve calendar months and cumulative counts by
+author. The `graph` endpoint accepts `graph=commits_per_month` or
+`graph=commits_per_author` and returns JSON arrays for labels, commits and
+file changes. Statistics require complete imported history through the checkpoint
+and support up to 100,000 commits and 2,048 distinct author mappings. Graphs,
+annotations and patches require `browse_repository`. Commit detail links and
+the revision picker additionally require `view_changesets`.
+
 ### Standalone signed push import
 
 For a migrated plugin-free SQLite installation, the application worker can process
