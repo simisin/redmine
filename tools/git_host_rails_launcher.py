@@ -499,26 +499,47 @@ def _audit_database(args: list[str]) -> Path | None:
     raise LauncherError("runtime_untrusted")
 
 
-def _audit_command(request: LaunchRequest, database: Path | None) -> tuple[str, ...] | None:
+def _worker_paths(args: list[str]) -> tuple[Path | None, tuple[Path, ...]]:
+    if args[:1] != ["--python-supervised-sqlite"]:
+        return _audit_database(args), ()
+    if len(args) != 4:
+        raise LauncherError("runtime_untrusted")
+    paths = tuple(Path(value) for value in args[1:])
+    if len(set(paths)) != 3 or any(path.anchor != "/" or ".." in path.parts or not path.name
+                                    or str(path) != raw for path, raw in zip(paths, args[1:])):
+        raise LauncherError("runtime_untrusted")
+    return paths[0], paths[1:]
+
+
+def _audit_command(request: LaunchRequest, database: Path | None,
+                   mirrors: tuple[Path, ...] = ()) -> tuple[str, ...] | None:
     from tools import git_host_rails_broker as broker
 
     if database is None:
         return None
-    if request.script in {"audit_reserve", "audit_receipt", "audit_abort", "audit_final"}:
+    worker = SOURCE_ROOT / "tools" / "python_core_git_audit.py"
+    paths = (str(database),)
+    if mirrors and request.script in {"apply_receipt", "apply_preflight", "apply_internal"}:
+        payload = _canonical_json({"script": request.script, "argv": request.argv})
+        if len(mirrors) != 2 or hashlib.sha256(payload).hexdigest() != request.fingerprint:
+            raise LauncherError("request_invalid")
+        worker = SOURCE_ROOT / "tools" / "python_core_git_approval.py"
+        paths = (str(database), *map(str, mirrors))
+    elif request.script in {"audit_reserve", "audit_receipt", "audit_abort", "audit_final"}:
         if request.argv[1:3] != (request.run_id, request.fingerprint):
             raise LauncherError("request_invalid")
     elif request.script != "readback" or request.argv[0] != "sync_binding":
         return None
-    worker = SOURCE_ROOT / "tools" / "python_core_git_audit.py"
     if not broker._safe_script(worker, native=True):
         raise LauncherError("source_untrusted")
-    return (sys.executable, "-I", "-S", "-B", str(worker), str(database), request.script, *request.argv)
+    return (sys.executable, "-I", "-S", "-B", str(worker), *paths, request.script, *request.argv)
 
 
 class RootLauncherService:
     """Retain each live pidfd and cgroup until the broker retires the proof."""
 
     audit_database: Path | None = None
+    mirror_paths: tuple[Path, ...] = ()
 
     def __init__(self, rails_uid: int, journal: LaunchJournal,
                  cgroup_root: Path = CGROUP_ROOT,
@@ -577,7 +598,7 @@ class RootLauncherService:
 
         target_uid = self.rails_uid
         held_policy_files: list[tuple[Path, int, str, int]] = []
-        native = _audit_command(request, self.audit_database)
+        native = _audit_command(request, self.audit_database, self.mirror_paths)
         if native is not None:
             argv = native
         elif request.script == "apply_observe":
@@ -790,7 +811,7 @@ def main() -> int:
     """Accept one root-created systemd socket at fd 3 under isolated Python."""
     try:
         check_service_runtime()
-        audit_database = _audit_database(sys.argv[1:])
+        audit_database, mirror_paths = _worker_paths(sys.argv[1:])
         sys.path.insert(0, str(SOURCE_ROOT))
         from tools import git_host_rails_broker_client as client
 
@@ -808,6 +829,7 @@ def main() -> int:
             _checked_cgroup_root(CGROUP_ROOT)
             service = RootLauncherService(policy.rails_uid, journal, broker_policy=policy)
             service.audit_database = audit_database
+            service.mirror_paths = mirror_paths
             while True:
                 connection, _address = listener.accept()
                 with connection:

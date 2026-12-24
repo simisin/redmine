@@ -1630,6 +1630,34 @@ inspect the existing run through the resolver before retrying. There is no
 automatic Rails retry. Remove the option and restart the launcher after
 draining outstanding work to return these operations to Rails.
 
+### Approve and reopen push-head applications in Python
+
+To include approval and reconciliation, use the following launcher arguments
+in place of the audit-only option. All three paths are absolute and selected
+by the administrator. The same audit prerequisites and rollback procedure apply.
+
+```text
+--python-supervised-sqlite /srv/redmine/data/redmine.sqlite3 /srv/redmine/private/registry.json /srv/redmine/mirrors
+```
+
+Use the importer's registry and mirror root. Keep the registry in an owner-only
+directory with file mode 0600. A separate account owns the mirrors. Keep the
+version 2 broker, supervisor and provider accounts separate and use matching
+database and root approval policies. The provider child alone reads its token.
+The database worker checks the policy, binding, audit, checkpoint and outstanding
+work before accepting a fresh observation. Approval queues one application.
+Only the importer advances the checkpoint. Use the original run ID to recover
+a lost response without making another provider request.
+
+For a blocked retry, issue a root-owned reconciliation ticket against a distinct
+fresh audit of the same target. The worker checks the archived observation,
+ticket, retry cause, database time and local Git ancestry before reopening the
+application. It records the proof and resets the retry counter in one transaction.
+The window ends at the earliest of ticket expiry, 120 seconds after the fresh
+audit observation and 120 seconds after the new provider observation. Retain
+the ticket and proof for receipt checks. Do not change the database by hand.
+If the supervised option is absent, the original Rails approval path stays active.
+
 ### Import an approved push-head application
 
 With the version 2 broker policy, the standalone SQLite worker processes an
@@ -1642,7 +1670,6 @@ local mirror. It does not need a provider token or network access.
 python3 tools/git_host_sync_worker.py --application-id 37
 ```
 
-Approval and reconciliation still require Rails.
 Use a migrated database with the original application and reconciliation
 triggers. The importer verifies the approval against the stored audit and both
 policies. For reopened applications it also checks the root-owned proof archive

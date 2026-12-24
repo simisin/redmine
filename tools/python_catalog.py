@@ -459,6 +459,9 @@ class WriteOperation(Enum):
                                        for field in ("status", "attempt_count", "last_error_code", "updated_at"))
     IMPORT_GIT_APPLICATION = ((IMPORT_GIT_PUSH - UPDATE_GIT_PUSH) | UPDATE_GIT_APPLICATION
                               | frozenset({(sqlite3.SQLITE_UPDATE, "git_host_push_head_applications", "processed_at")}))
+    QUEUE_GIT_APPLICATION = frozenset({(sqlite3.SQLITE_INSERT, "git_host_push_head_applications", None)})
+    REOPEN_GIT_APPLICATION = UPDATE_GIT_APPLICATION | frozenset({
+        (sqlite3.SQLITE_INSERT, "git_host_push_head_application_reconciliations", None)})
     RESERVE_GIT_AUDIT = frozenset({(sqlite3.SQLITE_INSERT, "git_host_push_head_audit_fences", None)})
     ABORT_GIT_AUDIT = frozenset({(sqlite3.SQLITE_UPDATE, "git_host_push_head_audit_fences", "status")})
     COMMIT_GIT_AUDIT = ABORT_GIT_AUDIT | frozenset({(sqlite3.SQLITE_INSERT, "git_host_push_head_audit_runs", None)})
@@ -929,7 +932,8 @@ def _authorize(action: int, table: str, column: str, database: str, source: str 
                record_token_use: bool, operation: WriteOperation | None) -> int:
     # The Rails immutability guard compares OLD and NEW before permitting a status update.
     if (source == "git_host_app_immutable" and operation in (
-            WriteOperation.UPDATE_GIT_APPLICATION, WriteOperation.IMPORT_GIT_APPLICATION)
+            WriteOperation.UPDATE_GIT_APPLICATION, WriteOperation.IMPORT_GIT_APPLICATION,
+            WriteOperation.REOPEN_GIT_APPLICATION)
             and (action == sqlite3.SQLITE_SELECT or (action == sqlite3.SQLITE_READ
                  and database == "main" and table == "git_host_push_head_applications"))):
         return sqlite3.SQLITE_OK
@@ -990,6 +994,7 @@ def _transaction(path: Path, record_token_use: bool, wal_writer: bool,
                          WriteOperation.SAVE_GIT_DISCOVERY, WriteOperation.SAVE_GIT_OBSERVATION,
                          WriteOperation.UPDATE_GIT_REFRESH, WriteOperation.UPDATE_GIT_PUSH,
                          WriteOperation.IMPORT_GIT_PUSH, WriteOperation.RECOVER_GIT_PUSH,
+                         WriteOperation.QUEUE_GIT_APPLICATION, WriteOperation.REOPEN_GIT_APPLICATION,
                          WriteOperation.RESERVE_GIT_AUDIT, WriteOperation.ABORT_GIT_AUDIT,
                          WriteOperation.COMMIT_GIT_AUDIT, WriteOperation.UPDATE_GIT_APPLICATION,
                          WriteOperation.IMPORT_GIT_APPLICATION):

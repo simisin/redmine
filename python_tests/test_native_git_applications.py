@@ -28,13 +28,17 @@ CREATE TABLE git_host_push_head_applications(id INTEGER PRIMARY KEY,{','.join(pr
     updated_at,processed_at,status,attempt_count,last_error_code);
 CREATE TABLE git_host_push_head_apply_policies(git_host_connection_id,enabled,generation,
     deployment_id,policy_sha256,created_at,updated_at);
-CREATE TABLE git_host_push_head_audit_runs(run_id,git_host_connection_id,repository_id,authoritative,
+CREATE TABLE git_host_push_head_audit_runs(id INTEGER PRIMARY KEY,run_id UNIQUE,git_host_connection_id,repository_id,authoritative,
     work_present,classification,ref,checkpoint_sha,provider_head_sha,request_fingerprint,binding_digest,
     binding_config_sha256,mirror_config_sha256,binding_file_identity_sha256,mirror_file_identity_sha256,
     deployment_id,policy_generation,provider,checked_at,config_checked_at,recorded_at,created_at,updated_at);
 CREATE TABLE git_host_push_head_application_reconciliations(id INTEGER PRIMARY KEY,application_id,
     observed_head_sha,binding_digest,provider_uid,provider_gid,valid_until,archive_id,archive_sha256,
-    ticket_id,proof_run_id,proof_fingerprint,proof_record_sha256,observation_output_sha256);
+    ticket_id UNIQUE,proof_run_id,proof_fingerprint,proof_record_sha256,observation_output_sha256,
+    ticket_sha256,fresh_audit_id UNIQUE,reason_code,operator_id,prior_status,prior_attempt_count,
+    prior_error_code,provider_observed_at,accepted_at,created_at,updated_at,
+    provider_binding_metadata_sha256,provider_mirror_metadata_sha256,provider_token_metadata_sha256,
+    {','.join(proof.PROVENANCE[4:])});
 CREATE TRIGGER git_host_app_immutable BEFORE UPDATE ON git_host_push_head_applications WHEN
     {' OR '.join(f'NEW.{k} IS NOT OLD.{k}' for k in proof.IMMUTABLE)}
     BEGIN SELECT RAISE(ABORT, 'application target immutable'); END;
@@ -59,7 +63,7 @@ def settings(mirror, cid=41, rid=10, pid=5, external="12345"):
         connection_ids=[cid], bindings=[entry], enabled=True, provider_uid=2001))
 
 
-def seed(db, active, old, head, cid=41, rid=10):
+def seed_audit(db, active, old, head, cid=41, rid=10):
     previous = db.row_factory
     db.row_factory = sqlite3.Row
     binding = connection(db, cid)["identity"]
@@ -75,6 +79,11 @@ def seed(db, active, old, head, cid=41, rid=10):
            deployment_id=DEPLOYMENT, provider="github", checked_at=now, config_checked_at=now,
            binding_config_sha256="b"*64, mirror_config_sha256="d"*64,
            binding_file_identity_sha256="c"*64, mirror_file_identity_sha256="e"*64)
+    return common, binding, now
+
+
+def seed(db, active, old, head, cid=41, rid=10):
+    common, binding, now = seed_audit(db, active, old, head, cid, rid)
     provenance = [letter*64 for letter in "bcdeabcd"]
     intent = proof.digest("intent", RUN, "a"*64, cid, rid, REF, old, binding, "b"*64, "d"*64, "c"*64,
                           "e"*64, DEPLOYMENT, 7, active.sha256, active.provider_uid, *provenance)

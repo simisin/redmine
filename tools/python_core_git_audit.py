@@ -116,8 +116,7 @@ def _insert(db, identity, data):
     require(inserted.rowcount == 1)
 
 
-def dispatch(database, locks, script, args):
-    require(broker.valid_argv(script, args))
+def check_locks(locks):
     # The isolated interpreter cannot load the pinned recovery verifier.
     try:
         RECOVERY.lstat()
@@ -126,6 +125,11 @@ def dispatch(database, locks, script, args):
     else:
         raise ValueError("Pinned recovery requires the Rails audit worker")
     _directory(locks)
+
+
+def dispatch(database, locks, script, args):
+    require(broker.valid_argv(script, args))
+    check_locks(locks)
     if script == "readback":
         require(args[0] == "sync_binding")
         with delivery_snapshot(database) as db:
