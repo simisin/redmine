@@ -412,13 +412,18 @@ class Bridge:
 
             try:
                 policy = broker.load_policy()
-                if (policy.version != 1 or os.geteuid() != policy.broker_uid
-                        or os.geteuid() in (0, policy.fetch_uid)):
+                owner = policy.rails_uid if policy.version == 2 else policy.broker_uid
+                if policy.version not in (1, 2) or os.geteuid() != owner or owner in (0, policy.fetch_uid):
                     raise SyncError("bridge_failed")
-                self.native = NativeSync(sys.modules[__name__], Path(database),
-                                         Path(os.environ["REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR"]),
-                                         Path(os.environ["REDMINE_GIT_SYNC_REGISTRY"]),
-                                         MirrorRoot(Path(os.environ["REDMINE_GIT_SYNC_MIRROR_ROOT"])))
+                options = (sys.modules[__name__], Path(database),
+                           Path(os.environ["REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR"]),
+                           Path(os.environ["REDMINE_GIT_SYNC_REGISTRY"]),
+                           MirrorRoot(Path(os.environ["REDMINE_GIT_SYNC_MIRROR_ROOT"])))
+                if policy.version == 2:
+                    from python_core_git_applications import NativeApplications
+                    self.native = NativeApplications(*options, roles=policy)
+                else:
+                    self.native = NativeSync(*options)
             except (broker.BrokerError, OSError, ValueError, KeyError) as exc:
                 raise SyncError("bridge_failed") from exc
 
@@ -927,7 +932,7 @@ class Worker:
         }
 
     def run_application(self, application_id: int) -> dict[str, int]:
-        """Process one explicit Rails application without any provider fetch."""
+        """Process one approved application without any provider fetch."""
         from tools import git_host_push_head_apply_policy as apply_policy
 
         _positive_id(application_id)
@@ -970,7 +975,7 @@ class Worker:
                 self.errors += 1
             return summary()
         try:
-            with mirror_import_lock(mirror):
+            with mirror_import_lock(mirror) as mirror_fd:
                 self.git.check_capacity(mirror)
                 self.git.verify_push(mirror, target["ref"], target["observed_head_sha"],
                                      target["ref"], target["checkpoint_sha"])
@@ -980,8 +985,8 @@ class Worker:
                     raise SyncError("policy_changed") from exc
                 if refreshed != policy:
                     raise SyncError("policy_changed")
-                result = self.bridge.call("application_import", application_id,
-                                          target["checkpoint_sha"])
+                options = {"locked": (mirror, mirror_fd)} if getattr(self.bridge, "native", None) else {}
+                result = self.bridge.call("application_import", application_id, target["checkpoint_sha"], **options)
             if not exact_result(result, "completed"):
                 raise SyncError("sha_missing")
             self.completed += 1
