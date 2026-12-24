@@ -180,6 +180,8 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     if pid:
         parts.append('<a href="/issues">All projects</a>')
     parts.append(f'<header><h1>{escape(title)}</h1>')
+    if pid:
+        parts.append(f'<a href="{base}/board">Kanban</a><a href="{base}/backlog">Backlog</a>')
     if "query_id" not in params or queries_enabled:
         filters = {k: v for k, v in params.items() if k in FILTERS | {"query_id", "issue_id"}}
         if schedule_allowed(db, access, pid, "calendar"):

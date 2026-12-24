@@ -52,6 +52,7 @@ from python_core_issue_updates import update_issue
 from python_core_issue_writes import create_issue
 from python_core_query_editor import QUERY_FORM_PATH, query_editor
 from python_core_issue_menu import context_menu
+from python_core_agile import AGILE, agile_methods, agile_page
 from python_core_calendar import CALENDAR_PATH, read_calendar
 from python_core_gantt import GANTT_PATH, GANTT_SAVE, read_gantt, save_gantt
 from python_core_issue_list import ISSUE_LIST_PATH, read_issue_list
@@ -117,7 +118,7 @@ class PythonCore:
     def __init__(self, database: Path, public_host: str, *, thumbnails: str = "none",
                  public_scheme: str | None = None, files: Path | None = None,
                  avatar_server: str = DEFAULT_AVATAR_SERVER, account_mode: str = "off",
-                 project_mode: str = "off", issue_mode: str = "off",
+                 project_mode: str = "off", issue_mode: str = "off", agile_write_mode: str = "off",
                  issue_write_mode: str = "off", issue_update_mode: str = "off", issue_delete_mode: str = "off",
                  time_entry_mode: str = "off", query_mode: str = "off", query_write_mode: str = "off",
                  membership_mode: str = "off", role_mode: str = "off", role_write_mode: str = "off",
@@ -151,7 +152,7 @@ class PythonCore:
         if public_scheme not in (None, "http", "https"):
             raise ValueError("Invalid public scheme")
         self.public_scheme = public_scheme
-        modes = (account_mode, project_mode, issue_mode, issue_write_mode, issue_update_mode, issue_delete_mode,
+        modes = (account_mode, project_mode, issue_mode, agile_write_mode, issue_write_mode, issue_update_mode, issue_delete_mode,
                  time_entry_mode, query_mode, query_write_mode,
                  roadmap_mode, roadmap_write_mode, field_admin_mode, field_admin_write_mode,
                  membership_mode, role_mode, role_write_mode, workflow_mode, workflow_write_mode,
@@ -174,6 +175,7 @@ class PythonCore:
         self.relation_write_mode = relation_write_mode
         self.project_mode = project_mode
         self.issue_mode = issue_mode
+        self.agile_write_mode = agile_write_mode
         self.issue_write_mode = issue_write_mode
         self.issue_update_mode = issue_update_mode
         self.issue_delete_mode = issue_delete_mode
@@ -335,7 +337,8 @@ class PythonCore:
         activity = ACTIVITY.fullmatch(path) if self.activity_mode != "off" else None
         gantt_save = (GANTT_SAVE.fullmatch(path)
                       if "off" not in (self.issue_mode, self.preference_write_mode) else None)
-        admin_page = (settings or deletion or management or directory or overview or activity or gantt_save
+        agile = AGILE.fullmatch(path) if self.issue_mode != "off" else None
+        admin_page = (settings or deletion or management or directory or overview or activity or gantt_save or agile
                       or forum or content or file_page or roadmap
                       or field_page or workflow_page or role_page or member_page or group_page
                       or (USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None))
@@ -466,6 +469,10 @@ class PythonCore:
             allowed = directory_methods(directory)
         elif overview:
             allowed = ("POST", "DELETE") if overview["bookmark"] else ("GET", "HEAD")
+        elif agile:
+            allowed = agile_methods(agile, self.agile_write_mode != "off")
+            if not allowed:
+                return await respond(404)
         elif gantt_save:
             allowed = ("POST",)
         elif activity:
@@ -622,6 +629,10 @@ class PythonCore:
                     mode = self.project_admin_mode
                 elif directory:
                     mode = self.directory_mode
+                elif agile:
+                    if method not in ("GET", "HEAD") and not _accepts(self.agile_write_mode, header):
+                        return await respond(403)
+                    mode = self.issue_mode
                 elif gantt_save:
                     if not _accepts(self.preference_write_mode, header):
                         return await respond(403)
@@ -838,6 +849,10 @@ class PythonCore:
                                               writable=_accepts(self.group_write_mode, header),
                                               projects=_accepts(self.membership_mode, header),
                                               grants=_accepts(self.membership_write_mode, header))
+                        elif agile:
+                            handler = partial(agile_page, self.database, agile,
+                                              writable=_accepts(self.agile_write_mode, header),
+                                              editor=_accepts(self.issue_update_mode, header))
                         elif gantt_save:
                             handler = partial(save_gantt, self.database, gantt_save,
                                               queries_enabled=_accepts(self.query_mode, header))
@@ -1141,6 +1156,7 @@ def create_app() -> PythonCore:
         issue_delete_mode=os.environ.get("REDMINE_PYTHON_CORE_ISSUE_DELETE_MODE", "off"),
         issue_write_mode=os.environ.get("REDMINE_PYTHON_CORE_ISSUE_WRITE_MODE", "off"),
         issue_mode=os.environ.get("REDMINE_PYTHON_CORE_ISSUE_MODE", "off"),
+        agile_write_mode=os.environ.get("REDMINE_PYTHON_CORE_AGILE_WRITE_MODE", "off"),
         time_entry_mode=os.environ.get("REDMINE_PYTHON_CORE_TIME_ENTRY_MODE", "off"),
         time_entry_write_mode=os.environ.get("REDMINE_PYTHON_CORE_TIME_ENTRY_WRITE_MODE", "off"),
         membership_write_mode=os.environ.get("REDMINE_PYTHON_CORE_MEMBERSHIP_WRITE_MODE", "off"),

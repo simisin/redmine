@@ -431,6 +431,23 @@ _ENUM_VALUES = {
 class WriteOperation(Enum):
     """Each authenticated mutation grants only its direct SQLite operations."""
 
+    CREATE_SPRINT = frozenset({(sqlite3.SQLITE_INSERT, "project_sprints", None),
+                               (sqlite3.SQLITE_INSERT, "project_sprint_events", None)})
+    EDIT_SPRINT = frozenset({(sqlite3.SQLITE_INSERT, "project_sprint_events", None)} | {
+        (sqlite3.SQLITE_UPDATE, "project_sprints", col) for col in ("name", "starts_on", "ends_on", "updated_at")
+    })
+    TRANSITION_SPRINT = frozenset({(sqlite3.SQLITE_INSERT, "project_sprint_events", None),
+                                   (sqlite3.SQLITE_UPDATE, "project_sprints", "state"),
+                                   (sqlite3.SQLITE_UPDATE, "project_sprints", "updated_at")})
+    ASSIGN_SPRINT = frozenset({(sqlite3.SQLITE_INSERT, "issue_sprint_assignments", None),
+                               (sqlite3.SQLITE_UPDATE, "issue_sprint_assignments", "project_sprint_id"),
+                               (sqlite3.SQLITE_UPDATE, "issue_sprint_assignments", "updated_at"),
+                               (sqlite3.SQLITE_DELETE, "issue_sprint_assignments", None)})
+    SET_BOARD_LIMIT = frozenset({(sqlite3.SQLITE_INSERT, "issue_board_limits", None),
+                                 (sqlite3.SQLITE_UPDATE, "issue_board_limits", "maximum_issues"),
+                                 (sqlite3.SQLITE_UPDATE, "issue_board_limits", "updated_at"),
+                                 (sqlite3.SQLITE_DELETE, "issue_board_limits", None)})
+
     CREATE_QUERY = frozenset({(sqlite3.SQLITE_INSERT, "queries", None), (sqlite3.SQLITE_INSERT, "queries_roles", None)})
     UPDATE_QUERY = frozenset({
         (sqlite3.SQLITE_INSERT, "queries_roles", None), (sqlite3.SQLITE_DELETE, "queries_roles", None),
