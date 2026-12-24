@@ -4187,6 +4187,273 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues save_queries';")
             self.assertEqual(403, (await client.post(member, headers=oauth, data=data)).status_code)
 
+    def _git_data(self):
+        from python_core_git_evidence import binding, connection
+
+        _, key = self._issue_credentials()
+        self.db.executescript("""
+            INSERT INTO enabled_modules(project_id,name) VALUES(1,'repository');
+            UPDATE roles SET permissions=permissions ||
+              '- :manage_repository\n- :view_changesets\n- :manage_issue_relations\n' WHERE id=9;
+            ALTER TABLE repositories ADD COLUMN type TEXT;
+            ALTER TABLE repositories ADD COLUMN git_host_reference_only INTEGER;
+            INSERT INTO repositories VALUES(10,1,'Repository::Git',1);
+            CREATE TABLE git_host_connections(id INTEGER PRIMARY KEY,project_id,provider,provider_instance,
+                external_repository_id,public_id,active,sync_enabled,repository_id,secret_ciphertext);
+            CREATE TABLE git_host_change_request_events(id INTEGER PRIMARY KEY,git_host_connection_id,number,
+                title,state,action,url,event_at,latest_signal_at);
+            CREATE TABLE git_host_change_request_refresh_requests(id INTEGER PRIMARY KEY,git_host_connection_id,
+                git_host_change_request_event_id,status,attempt_count,next_retry_at,processed_at,last_error_code);
+            CREATE TABLE git_host_change_request_provider_snapshot_runs(id INTEGER PRIMARY KEY,git_host_connection_id,
+                repository_id,db_identity_sha256,binding_sha256,recorded_at);
+            CREATE TABLE git_host_change_request_provider_snapshots(id INTEGER PRIMARY KEY,git_host_connection_id,number,
+                provider_snapshot_run_id,provider_state,journal_status,journal_state,journal_event_at,comparison,fetched_at);
+            CREATE TABLE git_host_change_request_issue_links(id INTEGER PRIMARY KEY,project_id,git_host_connection_id,
+                number,issue_id,active,version,db_identity_sha256,last_actor_id,created_at,updated_at,
+                last_move_version INTEGER DEFAULT 0,UNIQUE(git_host_connection_id,number,issue_id));
+            CREATE TABLE git_host_change_request_issue_link_commands(id INTEGER PRIMARY KEY,project_id,
+                git_host_connection_id,git_host_change_request_issue_link_id,command_id,actor_id,payload_sha256,
+                result_active,result_version,recorded_at,UNIQUE(project_id,command_id));
+            INSERT INTO git_host_change_request_refresh_requests VALUES(1,1,1,'pending',2,NULL,NULL,'timeout');
+        """)
+        now = datetime.now(UTC).replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
+        with self.db:
+            for index, provider in enumerate(("github", "gitlab", "bitbucket", "azure_devops"), 1):
+                self.db.execute("INSERT INTO git_host_connections VALUES(?,1,?,NULL,'123',?,1,?,?,?)",
+                                (index, provider, f"{index:048x}", int(index == 1), 10, "private-field"))
+            self.db.execute("INSERT INTO git_host_change_request_events VALUES"
+                            "(1,1,7,'Merge <A>','open','opened','https://example.test/7',?,?)", (now, now))
+            self.db.row_factory = sqlite3.Row
+            digest, _ = binding(self.db, connection(self.db, 1, 1))
+            self.db.row_factory = None
+            self.db.execute("INSERT INTO git_host_change_request_provider_snapshot_runs VALUES(1,1,10,?,?,?)",
+                            (digest, "a" * 64, now))
+            self.db.execute("INSERT INTO git_host_change_request_provider_snapshots VALUES"
+                            "(1,1,7,1,'merged','observed','open',?,'different',?)", (now, now))
+        self.locks = self.path.parent / "locks"
+        self.locks.mkdir(mode=0o700)
+        self.git_index = "/projects/cookbook/git_host_connections"
+        self.git_events = self.git_index + "/1/change_requests"
+        self.git_evidence = self.git_events + "/7/reconciliation_evidence"
+        self.git_links = "/projects/cookbook/issues/1/git_host_change_requests"
+        self.git_command = dict(active=True, connection_id=1, number=7, expected_version=0,
+                                command_id="12345678-1234-4123-8123-123456789abc")
+        return key
+
+    def _git_client(self, key, *, evidence=True, writes=True):
+        from git_host_ingress_gateway import GitHostIngressGateway
+
+        app = GitHostIngressGateway(
+            key=secrets.token_bytes(32), public_host="redmine.example", puma_socket=self.path.parent / "unused",
+            forwarder=lambda *args: self.fail("Unexpected Rails request"),
+            native_database=self.path, native_link_locks=self.locks if writes else None,
+            native_reconciliation=evidence,
+        )
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://redmine.example", headers=key)
+
+    async def test_git_host_gateway_auth_scope_and_projection(self):
+        key = self._git_data()
+        async with self._git_client({}, evidence=False) as client:
+            self.assertEqual(401, (await client.get(self.git_index)).status_code)
+            self.assertEqual(401, (await client.get(self.git_index, headers={"X-Redmine-API-Key": "bad"})).status_code)
+            self.assertEqual(400, (await client.get(self.git_index + "?x=1", headers=key)).status_code)
+            self.assertEqual(503, (await client.get("http://redmine.example" + self.git_index, headers=key)).status_code)
+            self.assertEqual(404, (await client.get(self.git_evidence, headers=key)).status_code)
+            page = await client.get(self.git_index, headers=key)
+            self.assertEqual(200, page.status_code)
+            self.assertEqual("no-store", page.headers["cache-control"])
+            self.assertNotIn("private-field", page.text)
+            self.assertEqual(["github", "gitlab", "bitbucket", "azure_devops"], [r["provider"] for r in page.json()])
+            self.assertEqual(self.git_index + "/" + f"{1:048x}" + "/deliveries", page.json()[0]["delivery_path"])
+            self.assertEqual(404, (await client.get(self.git_index + "/2/change_requests", headers=key)).status_code)
+            for iid in (2, 3):
+                other = self.git_links.replace("/1/", f"/{iid}/")
+                self.assertEqual(404, (await client.get(other, headers=key)).status_code)
+                self.assertEqual(404, (await client.post(other, headers=key, json=self.git_command)).status_code)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=9;")
+            for path in (self.git_index, self.git_events, self.git_links):
+                self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21; DELETE FROM enabled_modules WHERE name='repository';")
+            self.assertEqual(403, (await client.get(self.git_index, headers=key)).status_code)
+            self.assertEqual(404, (await client.get(self.git_links, headers=key)).status_code)
+
+    async def test_git_host_journal_time_ties_and_refresh_validation(self):
+        async with self._git_client(self._git_data()) as client:
+            path = self.git_events + "/7/observation"
+            response = await client.get(self.git_events)
+            self.assertEqual("timeout", response.json()[0]["refresh"]["last_error_code"])
+            self.assertEqual("observed", (await client.get(path)).json()["status"])
+            self.db.executescript("""
+                INSERT INTO git_host_change_request_events
+                    SELECT 2,1,7,'Old','closed','closed',url,'2010-01-01 00:00:00',latest_signal_at
+                    FROM git_host_change_request_events WHERE id=1;
+            """)
+            self.assertEqual("Old", (await client.get(self.git_events)).json()[0]["title"])
+            self.assertEqual("Merge <A>", (await client.get(path)).json()["title"])
+            self.db.executescript("UPDATE git_host_change_request_events SET event_at=(SELECT max(event_at) "
+                                  "FROM git_host_change_request_events);")
+            observation = (await client.get(path)).json()
+            self.assertEqual("conflict", observation["status"])
+            self.assertNotIn("state", observation)
+            self.assertEqual("indeterminate", (await client.get(self.git_evidence)).json()["evidence_status"])
+            self.db.executescript("UPDATE git_host_change_request_refresh_requests SET attempt_count=5;")
+            self.assertEqual(503, (await client.get(self.git_events)).status_code)
+            with self.db:
+                self.db.executemany("INSERT INTO git_host_change_request_events "
+                                    "SELECT ?,1,7,title,state,action,url,event_at,latest_signal_at "
+                                    "FROM git_host_change_request_events WHERE id=1", [(i,) for i in range(3, 102)])
+            self.assertEqual("indeterminate", (await client.get(path)).json()["status"])
+            self.assertEqual(100, len((await client.get(self.git_events)).json()))
+
+    async def test_git_host_reconciliation_freshness_identity_and_reread(self):
+        from python_core_git_host import GitHostCore
+
+        async with self._git_client(self._git_data()) as client:
+            response = await client.get(self.git_evidence)
+            self.assertEqual(200, response.status_code)
+            data = response.json()
+            self.assertEqual(("possible_missed_transition", "merged", False),
+                             (data["evidence_status"], data["provider_state"], data["authoritative"]))
+            self.assertNotIn("Merge", response.text)
+            self.db.executescript("UPDATE git_host_change_request_provider_snapshots SET journal_state='closed';")
+            self.assertEqual(409, (await client.get(self.git_evidence)).status_code)
+            self.db.executescript("UPDATE git_host_change_request_provider_snapshots SET journal_state='open';")
+            original = GitHostCore._read
+
+            def changed(core, *args, **kwargs):
+                value = original(core, *args, **kwargs)
+                if kwargs["first"]:
+                    db = sqlite3.connect(self.path)
+                    try:
+                        db.executescript("UPDATE git_host_change_request_events SET title='Changed';")
+                    finally:
+                        db.close()
+                return value
+
+            with patch.object(GitHostCore, "_read", changed):
+                self.assertEqual(409, (await client.get(self.git_evidence)).status_code)
+            for sql, expected in (
+                ("UPDATE git_host_change_request_provider_snapshots SET fetched_at='2001-01-01'", "needs_refresh"),
+                ("UPDATE git_host_change_request_events SET latest_signal_at='2000-01-01'", "stale"),
+                ("UPDATE git_host_connections SET external_repository_id='456'", "unavailable"),
+                ("DELETE FROM git_host_change_request_provider_snapshots", "not_polled"),
+                ("UPDATE git_host_change_request_events SET latest_signal_at=NULL", "unavailable"),
+            ):
+                self.db.executescript(sql)
+                data = (await client.get(self.git_evidence)).json()
+                self.assertEqual(expected, data["evidence_status"])
+                self.assertIsNone(data["provider_state"])
+            self.db.executescript("UPDATE repositories SET git_host_reference_only=0;")
+            self.assertEqual(404, (await client.get(self.git_evidence)).status_code)
+
+    async def test_git_host_issue_link_replay_and_correction_visibility(self):
+        async with self._git_client(self._git_data()) as client:
+            data, path = self.git_command, self.git_links
+            results = await asyncio.gather(*(client.post(path, json=data) for _ in range(2)))
+            self.assertEqual([200, 200], [result.status_code for result in results])
+            self.assertEqual([False, True], sorted(result.json()["replayed"] for result in results))
+            self.assertEqual(1, self.db.execute("SELECT count(*) FROM git_host_change_request_issue_link_commands").fetchone()[0])
+            item = (await client.get(path)).json()["links"][0]
+            self.assertEqual(("merged", "needs_refresh"), (item["last_provider_state"], item["observation_status"]))
+            delete = data | {"active": False, "expected_version": 1}
+            self.assertEqual("command_conflict", (await client.post(path, json=delete)).json()["error"])
+            delete["command_id"] = delete["command_id"][:-1] + "d"
+            stale = delete | {"expected_version": 0}
+            self.assertEqual("version_conflict", (await client.post(path, json=stale)).json()["error"])
+            self.assertEqual(2, (await client.post(path, json=delete)).json()["version"])
+            self.assertTrue((await client.get(path)).json()["links"][0]["correction_required"])
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n- :view_changesets\n' WHERE id=9;")
+            self.assertEqual([], (await client.get(path)).json()["links"])
+            self.assertEqual(403, (await client.post(path, json=delete)).status_code)
+
+    async def test_git_host_native_scope_and_signed_delegation(self):
+        from git_host_ingress_gateway import GitHostIngressGateway
+
+        key = self._git_data()
+        calls = []
+
+        def forward(method, target, body, headers):
+            calls.append((method, target, "X-Redmine-Git-Host-Signature" in headers))
+            return 202, [], b""
+
+        options = dict(key=secrets.token_bytes(32), public_host="redmine.example", puma_socket=self.path.parent / "unused",
+                       forwarder=forward, native_database=self.path)
+        with self.assertRaises(ValueError):
+            GitHostIngressGateway(**options, connections_index_owner_mode=True, connections_index_database=self.path,
+                                  connections_index_owner_token=b"a" * 32)
+        app = GitHostIngressGateway(**options)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://redmine.example",
+                                     headers=key) as client:
+            delivery = self.git_index + "/" + f"{1:048x}" + "/deliveries"
+            self.assertEqual(200, (await client.get(self.git_index)).status_code)
+            self.assertEqual(404, (await client.get(self.git_events + "/42/observation")).status_code)
+            self.assertEqual(202, (await client.post(self.git_links, json=self.git_command)).status_code)
+            self.assertEqual(202, (await client.post(delivery, json={})).status_code)
+            self.assertEqual(202, (await client.post(self.git_index, json={})).status_code)
+            self.assertEqual(202, (await client.delete(self.git_index + "/1")).status_code)
+            self.assertEqual([("POST", self.git_links, True), ("POST", delivery, True),
+                              ("POST", self.git_index, True), ("DELETE", self.git_index + "/1", True)], calls)
+
+    async def test_git_host_link_lock_and_authorization_recheck(self):
+        from contextlib import contextmanager
+        import python_core_git_links as links
+
+        async with self._git_client(self._git_data()) as client:
+            command = self.git_command
+            original = links._lock
+            with original(self.locks, 10):
+                self.assertEqual(503, (await client.post(self.git_links, json=command)).status_code)
+
+            def lose_lock(*args):
+                receipt = apply(*args)
+                (self.locks / "repo-10.lock").unlink()
+                return receipt
+
+            apply = links._apply
+            with patch.object(links, "_apply", lose_lock):
+                self.assertEqual(503, (await client.post(self.git_links, json=command)).status_code)
+
+            @contextmanager
+            def revoke(path, rid):
+                with original(path, rid) as check:
+                    db = sqlite3.connect(self.path)
+                    try:
+                        db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n- :view_changesets\n' WHERE id=9;")
+                    finally:
+                        db.close()
+                    yield check
+
+            with patch.object(links, "_lock", revoke):
+                self.assertEqual(403, (await client.post(self.git_links, json=command)).status_code)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM git_host_change_request_issue_links").fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM git_host_change_request_issue_link_commands").fetchone())
+
+    async def test_git_host_issue_link_validation_lock_and_rollback(self):
+        async with self._git_client(self._git_data()) as client:
+            path, data = self.git_links, self.git_command
+            self.assertEqual(415, (await client.post(path, data={"number": "7"})).status_code)
+            self.assertEqual(413, (await client.post(path, content=b"X" * 1025)).status_code)
+            self.assertEqual(400, (await client.post(path, json=data | {"connection_id": True})).status_code)
+            duplicate = json.dumps(data)[:-1] + ', "active":false}'
+            self.assertEqual(400, (await client.post(path, content=duplicate,
+                                                     headers={"Content-Type": "application/json"})).status_code)
+            self.assertEqual("snapshot_required", (await client.post(path, json=data | {"number": 8})).json()["error"])
+            self.locks.chmod(0o755)
+            self.assertEqual(503, (await client.post(path, json=data)).status_code)
+            self.locks.chmod(0o700)
+            self.db.executescript("""
+                CREATE TRIGGER reject_receipt BEFORE INSERT ON git_host_change_request_issue_link_commands
+                BEGIN SELECT RAISE(ABORT,'Receipt failed'); END;
+            """)
+            self.assertEqual(503, (await client.post(path, json=data)).status_code)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM git_host_change_request_issue_links").fetchone())
+            self.db.executescript("""
+                DROP TRIGGER reject_receipt;
+                INSERT INTO git_host_change_request_provider_snapshots(id,number) VALUES(2,7);
+            """)
+            self.assertEqual("snapshot_required", (await client.post(path, json=data)).json()["error"])
+            self.assertEqual("unavailable", (await client.get(self.git_evidence)).json()["evidence_status"])
+
     def _agile_credentials(self):
         oauth, key = self._issue_credentials()
         self.db.executescript("""

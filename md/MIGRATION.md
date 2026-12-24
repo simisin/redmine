@@ -1862,6 +1862,30 @@ one-reset database limit, and a fresh snapshot run ID when changing this
 operator path. Recheck old-run completion and failure races on SQLite,
 PostgreSQL, and MySQL before widening the retry workflow.
 
+### Native Git host journal and issue links
+
+The direct TLS gateway can run the Python core for Git host reads on plugin-free SQLite.
+Use the same local database as Puma. Set `REDMINE_GIT_HOST_NATIVE_SQLITE_DB` to its absolute
+path in the gateway and leave the legacy connections index owner off. This enables the
+connection list, the latest 100 signed change-request events with refresh results,
+the observation for a request number, and issue link listings. Set
+`REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE=1` in the gateway for historical evidence.
+Evidence and link reads recheck the authenticated actor and saved data in another transaction.
+A conflict requires a fresh request. No route polls a provider.
+
+To run issue link commands in Python, also set `REDMINE_GIT_HOST_NATIVE_LINK_WRITES=1`
+and set `REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR` to the same existing private directory used
+by Rails and all sync workers. This mode requires local POSIX locks, a process-owned
+directory with mode 0700 and a process-owned parent without group or other write access.
+Keep link commands on Rails for pinned recovery deployments. The native implementation
+checks the current version and command UUID under the repository lock, then commits
+the link and receipt together. Reuse the same command UUID and payload when retrying.
+
+Without the native database setting, the gateway retains existing behavior. With native
+reads alone, link commands still use the signed Rails path. Webhook deliveries and
+connection creation and removal always use the signed Rails path. Native failures never
+replay a request to Rails. Stop the gateway before switching databases or adding plugins.
+
 ### Explicit issue links for observed change requests
 
 The Ruby-owned `GET` and `POST`
