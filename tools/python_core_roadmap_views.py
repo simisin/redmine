@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl
 from python_catalog import MAX_ROWS
 from python_core_group_admin import STYLE
 from python_core_issue_list import _select
-from python_core_issues import _marks, descendant_estimates, done_ratio, project_access
+from python_core_issues import _marks, descendant_estimates, done_ratio, project_access, version_progress
 from python_core_locale import anonymous_locale, caller_language, format_date, language_settings
 from python_core_membership_writes import bounded_rows
 from python_core_projects import VERSION_SHARING, InvalidProjectQuery
@@ -66,19 +66,8 @@ def _issues(db, access, ids, *, detail=False):
     return grouped
 
 
-def _progress(rows):
-    estimates = [r["weight"] for r in rows if (r["weight"] or 0) > 0]
-    average = sum(estimates) / len(estimates) if estimates else 1
-    total = 0
-    for row in rows:
-        hours = row["weight"] or 0
-        ratio = 100 if row["is_closed"] else row["done_ratio"] or 0
-        total += (hours if hours > 0 else average) * ratio
-    return int(total / (average * len(rows)) + .5) if rows else 0
-
-
 def _summary(version, rows, today):
-    percent = _progress(rows)
+    percent = version_progress(rows)
     count = sum(not r["is_closed"] for r in rows)
     due = version["effective_date"]
     date = f'Due {escape(due[:10])}' if due else "No due date"

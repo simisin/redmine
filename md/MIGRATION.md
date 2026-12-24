@@ -1247,7 +1247,9 @@ The PDF and PNG buttons submit the active filters and window to the same paths w
 
 PDF produces searchable landscape pages with repeated timeline headings. PNG is an inline image. The time axis fits within 32 million pixels and long labels are shortened. Install Noto Sans CJK at `/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc` for Japanese PNG labels. Otherwise the worker tries DejaVu Sans and then the Pillow default font. PDF uses system font discovery.
 
-This page groups matching issues by project and visible version. Rails still provides ancestor and aggregate bars, graphical dependency arrows, advanced query options and persistent preferences.
+HTML, PDF and PNG include visible ancestor headings in project tree order. The row limit includes these headings. A visible ancestor without issue access has no schedule. Project spans cover visible project issues, shared version dates from accessible owners and visible issues assigned to those versions. A version starts at the earliest visible assigned start date and ends on its effective date. Version progress weights visible issues by their total estimated hours. Closed issues count as complete. Issues without a positive estimate use the average positive estimate or one if all are missing. As in Rails, filtering the list or limiting the number of rows does not narrow these schedules. Hidden issues and inaccessible versions do not contribute private dates or estimates.
+
+HTML draws red **Blocks** and blue **Precedes** arrows when both displayed issues have bars in the window. Use the dependency selector or `draw_relations=0` to hide the overlay. Text links remain available without JavaScript and for unscheduled issues. The chart script runs with a per-response nonce and uses no network requests. PDF and PNG provide schedules without interactive connectors. Rails still provides advanced query options and persistent preferences.
 
 ### Optional Python Gantt calendar and issue bars
 

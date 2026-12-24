@@ -6234,6 +6234,40 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native Gantt uses the Rails version schedule and visible weighted progress' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    log_user('jsmith', 'jsmith')
+    project = Project.find(1)
+    start = Date.current.beginning_of_month + 2
+    version = Version.create!(:project => project, :name => 'Gantt milestone', :effective_date => start + 20)
+    first = Issue.generate!(:project => project, :fixed_version => version, :start_date => start,
+                            :estimated_hours => 2, :done_ratio => 25)
+    second = Issue.generate!(:project => project, :fixed_version => version, :start_date => start + 7,
+                             :estimated_hours => 6, :done_ratio => 75)
+    relation = IssueRelation.create!(:issue_from => first, :issue_to => second, :relation_type => 'blocks')
+    url = "/projects/ecookbook/issues/gantt?set_filter=1&year=#{start.year}&month=#{start.month}&months=2&zoom=3"
+    result = native_responses([url], :auth_headers => {'X-Redmine-API-Key' => token.value}).first
+    assert_equal 200, result['status']
+    get url
+    assert_response :success
+    assert_select "#task-todo-version-#{version.id}"
+    assert_select "#task-todo-issue-#{first.id}[data-rels]"
+    page = Nokogiri::HTML(result['issue_html'])
+    row = page.css('tr.version').find {|tr| tr.text.include?(version.name)}
+    assert_not_nil row
+    percent = version.visible_fixed_issues.completed_percent.round
+    assert_equal 63, percent
+    assert_includes row.text, "#{version.start_date} – #{version.due_date} · #{percent}% complete"
+    assert_equal 'left:16px;width:168px', row.at_css('.bar')['style']
+    assert page.at_css("#issue-#{first.id} a[data-relation='blocks'][href='#issue-#{second.id}']")
+  ensure
+    relation&.destroy!
+    second&.destroy!
+    first&.destroy!
+    version&.destroy!
+    token&.destroy!
+  end
+
   test 'native issue list matches visible Rails rows across projects, filters and pages' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
