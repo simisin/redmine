@@ -5,6 +5,7 @@ import re
 import secrets
 from collections import defaultdict
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from functools import partial
 from html import escape
 from itertools import islice
@@ -23,7 +24,7 @@ from python_core_time_policy import local_day
 from python_core_wiki_editor import FORM_POLICY
 from python_core_wiki_export import WikiDocument, _render as render_document
 from python_core_wiki_render import MAX_OUTPUT, _start
-from python_gantt_geometry_shadow import gantt_coordinates
+from python_gantt_geometry_shadow import NANOSECONDS_PER_DAY, _ruby_progress_nanoseconds, gantt_coordinates
 from python_gantt_window_shadow import calendar_grid, gantt_window
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
@@ -31,6 +32,10 @@ from python_versions_route import _date
 
 GANTT_PATH = re.compile(r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100}))?/issues/gantt(?:\.(?P<format>html|pdf|png))?")
 OPTIONS = ("year", "month", "months", "zoom")
+RANGES = {"start_date": "Start date", "due_date": "Due date", "estimated_hours": "Estimated hours",
+          "done_ratio": "Stored completion (%)"}
+BOUNDS = ("min", "max")
+RANGE_INPUTS = tuple(f"{key}_{bound}" for key in RANGES for bound in BOUNDS)
 SCRIPT = Path(__file__).with_suffix(".js")
 STYLE = """
 body{background:#f4f7fb;max-width:90rem;margin-block:1.5rem}
@@ -43,12 +48,17 @@ label.search{flex:1 1 11rem}label.watch{display:flex;align-items:center;min-heig
 button,input,select{border:1px solid #8299ae;border-radius:.4rem;font:inherit;padding:.45rem;
 min-width:0;max-width:100%;box-sizing:border-box;color:inherit;background:white}
 button{cursor:pointer;background:#135e58;color:white;font-weight:650;padding:.45rem 1.1rem}
+details{flex-basis:100%;min-width:0}summary{cursor:pointer;color:#135e58;font-weight:600}
+.ranges{display:grid;gap:.6rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,19rem),1fr));margin-top:.6rem}
+.ranges fieldset{min-width:0;border:1px solid #d3dfeb;border-radius:.4rem;display:grid;gap:.5rem;
+grid-template-columns:repeat(2,minmax(0,1fr))}
 nav{border:0;align-items:center;font-size:.92rem;font-weight:600}
 nav strong{margin-inline-end:auto}.chart{overflow:auto;max-height:68vh;--label:clamp(10rem,30vw,22rem)}
 :focus-visible{outline:3px solid #196aae;outline-offset:2px}
 .canvas{position:relative;width:calc(var(--label) + var(--span))}
 .arrows{position:absolute;inset:0 0 0 auto;width:var(--span);height:100%;pointer-events:none;z-index:1}
 .arrows path{fill:none;stroke-width:1.8;stroke-linejoin:round}
+.arrows .progress{stroke:#982967;stroke-width:2.25}
 .arrows .blocks{stroke:#c73545}.arrows .precedes{stroke:#1263b4}
 table{border-collapse:separate;border-spacing:0;table-layout:fixed;width:calc(var(--label) + var(--span))}
 th,td{padding:0;border:0;border-bottom:1px solid #dbe4ec;text-align:left}
@@ -97,16 +107,71 @@ def _window(db, uid, options, today):
     return values, maximum, gantt_window(**values)
 
 
-def _controls(db, access, pid, base, params, values, maximum, window, draw):
+def _range_value(key, value):
+    if key in ("start_date", "due_date"):
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            try:
+                return date.fromisoformat(value)
+            except ValueError as error:
+                raise InvalidProjectQuery from error
+    elif key == "done_ratio":
+        if re.fullmatch(r"[0-9]{1,3}", value) and int(value) <= 100:
+            return int(value)
+    elif re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,12})?", value):
+        return Decimal(value)
+    raise InvalidProjectQuery
+
+
+def _schedule_filters(ranges):
+    filters = {}
+    for key in RANGES:
+        low, high = (ranges.get(f"{key}_{bound}") for bound in BOUNDS)
+        minimum = _range_value(key, low) if low else None
+        maximum = _range_value(key, high) if high else None
+        if low and high:
+            if minimum > maximum:
+                raise InvalidProjectQuery
+            filters[key] = f"><{low}|{high}"
+        elif low:
+            filters[key] = ">=" + low
+        elif high:
+            filters[key] = "<=" + high
+    return filters
+
+
+def _schedule_controls(ranges):
+    opened = " open" if ranges else ""
+    parts = [f'<details{opened}><summary>Schedule filters</summary><div class="ranges">']
+    for key, label in RANGES.items():
+        attrs = 'type="date"'
+        if key == "done_ratio":
+            attrs = 'type="number" min="0" max="100"'
+        elif key == "estimated_hours":
+            attrs = 'type="number" min="0" step="any"'
+        parts.append(f"<fieldset><legend>{label}</legend>")
+        for bound, title in zip(BOUNDS, ("From", "Through")):
+            name = f"{key}_{bound}"
+            value = escape(ranges.get(name, ""))
+            parts.append(f'<label>{title}<input {attrs} name="{name}" value="{value}"></label>')
+        parts.append("</fieldset>")
+    return "".join(parts) + "</div></details>"
+
+
+def _controls(db, access, pid, base, params, values, maximum, window, draw, progress, ranges):
     def link(target, label, rel=""):
         if not 1585 <= target["year"] <= 9997:
             return ""
         query = escape(urlencode(navigation | target))
         return f'<a {rel}href="{base}/gantt?{query}">{label}</a>'
 
-    navigation = params if draw == "1" else params | {"draw_relations": draw}
+    navigation = params | ranges
+    if draw == "0":
+        navigation["draw_relations"] = draw
+    if progress == "1":
+        navigation["draw_progress_line"] = progress
     suffix = "?" + escape(urlencode(params)) if params else ""
-    parts = [f'<a href="{base}{suffix}">Issue list</a></header><form method="get" action="{base}/gantt">']
+    list_label = "Issue list without schedule filters" if ranges else "Issue list"
+    parts = [f'<a href="{base}{suffix}">{list_label}</a></header><form method="get" action="{base}/gantt">']
     if "query_id" in params:
         qid = escape(params["query_id"])
         parts.append(f'<input type="hidden" name="query_id" value="{qid}">Saved query #{qid}')
@@ -115,11 +180,13 @@ def _controls(db, access, pid, base, params, values, maximum, window, draw):
             parts.append(f'<input type="hidden" name="issue_id" value="{escape(params["issue_id"])}">Selected issues')
         trackers, _, _ = _tracker_choices(db, access, pid)
         parts.append(filter_controls(db, params, trackers))
+        parts.append(_schedule_controls(ranges))
     parts.append(f'<label>Year<input name="year" type="number" min="1585" max="9997" required '
                  f'value="{values["year"]}"></label>')
     for name, label, count in (("month", "Start month", 12), ("months", "Months", maximum), ("zoom", "Zoom", 4)):
         parts.append(_select(name, label, {str(i): str(i) for i in range(1, count + 1)}, str(values[name])))
     parts.append(_select("draw_relations", "Dependency arrows", {"1": "Show", "0": "Hide"}, draw))
+    parts.append(_select("draw_progress_line", "Progress line", {"0": "Hide", "1": "Show"}, progress))
     parts.append(f'<button type="submit">Apply</button><a href="{base}/gantt">Reset</a>')
     for fmt in ("pdf", "png"):
         parts.append(f'<button type="submit" formaction="{base}/gantt.{fmt}">{fmt.upper()}</button>')
@@ -214,12 +281,25 @@ def _dependencies(db, ids):
     return result
 
 
-def _display_lines(db, access, rows, limit, settings, window, today, scale):
+def _progress_point(item, kind, start, end, ratio, coords, window):
+    closed = item["is_closed"] if kind == "issue" else item["version_status"] != "open"
+    if closed or not start or not end or start > end:
+        return "today"
+    first, last = (date.fromisoformat(window[key]) for key in ("date_from", "date_to"))
+    begin = date.fromisoformat(start)
+    elapsed = _ruby_progress_nanoseconds((date.fromisoformat(end) - begin).days + 1, ratio)
+    if ratio and elapsed > (last - begin).days * NANOSECONDS_PER_DAY:
+        return "right"
+    if elapsed < (first - begin).days * NANOSECONDS_PER_DAY:
+        return "left"
+    return "done" if "bar_progress_end" in coords else "start"
+
+
+def _display_lines(db, access, rows, limit, settings, window, today, scale, *, progress_line):
     selected = list(islice(_lines(db, access, rows, limit), limit))
     projects = project_dates(db, access, {r["id"] for k, r, *_ in selected if k == "project"})
     versions = version_schedules(db, access, {r["fixed_version_id"] for k, r, *_ in selected if k == "version"},
                                  settings)
-    # Project only fields shared by the chart and its offline exports.
     lines = []
     for kind, item, depth, due in selected:
         extra = {}
@@ -242,7 +322,12 @@ def _display_lines(db, access, rows, limit, settings, window, today, scale):
         coords = {}
         if start and end and start <= end:
             coords = gantt_coordinates(date_from=window["date_from"], date_to=window["date_to"],
-                                       start_date=start, end_date=end, progress=ratio, today=today.isoformat(), zoom=scale)
+                                       start_date=start, end_date=end, progress=ratio, today=today.isoformat(),
+                                       zoom=scale, version=kind == "version")
+        if progress_line and kind != "project":
+            extra["point"] = _progress_point(item, kind, start, end, ratio, coords, window)
+        if kind == "version":
+            ratio = int(ratio + .5)
         lines.append(dict(kind=kind, label=_text(label, required=True), depth=min(depth, 5),
                           start=start, end=end, ratio=ratio, coords=coords, **extra))
     return lines
@@ -261,7 +346,8 @@ def _bar(coords, kind):
     return "".join(parts) + "</span>"
 
 
-def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *, params, options, fmt, draw):
+def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
+            params, options, fmt, draw, progress, ranges):
     today = local_day(db, access.uid, datetime.now(UTC))
     values, maximum, window = _window(db, access.uid, options, today)
     scale = 2 ** values["zoom"]
@@ -272,16 +358,19 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
         name, identifier = db.execute("SELECT name,identifier FROM projects WHERE id=?", (pid,)).fetchone()
         title += " · " + _text(name, required=True)
         stem = _text(identifier, required=True) + "-gantt"
-    lines = _display_lines(db, access, rows, metadata["limit"], settings, window, today, scale)
+    in_view = window["date_from"] <= today.isoformat() <= window["date_to"]
+    lines = _display_lines(db, access, rows, metadata["limit"], settings, window, today, scale,
+                           progress_line=in_view and fmt not in ("pdf", "png"))
     ids = [line["id"] for line in lines if line["kind"] == "issue"]
     if fmt in ("pdf", "png"):
         return stem, dict(fmt=fmt, title=title, lines=lines, count=len(ids), total=metadata["total_count"],
                           start=window["date_from"], end=window["date_to"], today=today.isoformat(),
                           months=values["months"], scale=scale)
     parts = [_start(title, STYLE), f'<header><h1>{escape(title)}</h1>',
-             _controls(db, access, pid, base, params, values, maximum, window, draw)]
+             _controls(db, access, pid, base, params, values, maximum, window, draw, progress, ranges)]
     policy = FORM_POLICY
     links = _dependencies(db, ids)
+    points = any("point" in line for line in lines)
     if len(ids) < metadata["total_count"]:
         parts.append(f'<p>Showing {len(ids)} of {metadata["total_count"]} issues. Narrow the filters to see more.</p>')
     if lines:
@@ -289,6 +378,8 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
         for line in lines:
             kind, label, due = line["kind"], escape(line["label"]), line["end"]
             bar = _bar(line["coords"], kind)
+            if "point" in line:
+                bar += f'<span data-progress="{line["point"]}"></span>'
             indent = line["depth"] * 6
             if kind != "issue":
                 detail = escape(schedule_label(line))
@@ -303,7 +394,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
                          f'<small>{start or "No start"} – {due or "No due date"}</small>{relations}</div></th>'
                          f'<td aria-hidden="true">{bar}</td></tr>')
         parts.append('</tbody></table>')
-        if links:
+        if links or points:
             parts.append('<svg class="arrows" aria-hidden="true"></svg>')
             nonce = secrets.token_urlsafe(24)
             parts.append(f'<script nonce="{nonce}">{SCRIPT.read_text(encoding="utf-8")}</script>')
@@ -312,6 +403,9 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
         for color, label in (("#117265", "Completed"), ("#cf6925", "Late"), ("#8bb5db", "Remaining"),
                              ("#943fa6", "Today")):
             parts.append(f'<span style="--color:{color}">{label}</span>')
+        if points:
+            parts.append('<span class="progress-key" style="--color:#982967"'
+                         + (' hidden' if progress == "0" else '') + '>Progress line</span>')
         if links:
             parts.append('<span style="--color:#c73545">Blocks</span><span style="--color:#1263b4">Precedes</span>')
         parts.append("</div>")
@@ -324,9 +418,14 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
 
 
 def read_gantt(path, route, query, nometa, origin, thumbnails, language, *, credential, queries_enabled):
-    params = _parameters(query, extra=(*OPTIONS, "draw_relations"))
+    params = _parameters(query, extra=(*OPTIONS, *RANGE_INPUTS, "draw_relations", "draw_progress_line"))
+    ranges = {key: params.pop(key) for key in RANGE_INPUTS if key in params}
+    if "query_id" in params and ranges:
+        raise InvalidProjectQuery
+    ranges = {key: value for key, value in ranges.items() if value}
+    progress = params.pop("draw_progress_line", "0")
     draw = params.pop("draw_relations", "1")
-    if draw not in ("1", "0"):
+    if draw not in ("1", "0") or progress not in ("1", "0"):
         raise InvalidProjectQuery
     if params.keys() & {"page", "limit", "per_page", "sort", "c[]"}:
         raise InvalidProjectQuery
@@ -336,10 +435,13 @@ def read_gantt(path, route, query, nometa, origin, thumbnails, language, *, cred
         raise InvalidProjectQuery
     options = {name: params.pop(name) for name in OPTIONS if name in params}
     key, filters, ids = list_query(route, params)
+    if ranges:
+        filters = b"&".join(filter(None, (filters, urlencode(_schedule_filters(ranges)).encode())))
     fmt = route["format"]
     result = read_issues(path, {"id": None, "key": key}, filters, False, origin, thumbnails, language,
                          credential=credential, issue_ids=ids, gantt=True,
-                         render_list=partial(_render, params=params, options=options, fmt=fmt, draw=draw))
+                         render_list=partial(_render, params=params, options=options, fmt=fmt, draw=draw,
+                                             progress=progress, ranges=ranges))
     if fmt in ("pdf", "png"):
         # Release the authenticated SQLite snapshot before starting a rendering process.
         stem, chart = result

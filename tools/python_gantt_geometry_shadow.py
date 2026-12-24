@@ -43,7 +43,7 @@ def _date(value: str | None, *, optional: bool = False) -> date | None:
     return parsed
 
 
-def _ruby_progress_nanoseconds(days: int, progress: int) -> int:
+def _ruby_progress_nanoseconds(days: int, progress: int | float) -> int:
     # Ruby Date adds a Float, then rounds the resulting fractional day to a nanosecond.
     binary_days = days * (progress / 100.0)
     nanoseconds = Fraction.from_float(binary_days) * NANOSECONDS_PER_DAY
@@ -56,9 +56,10 @@ def gantt_coordinates(
     date_to: str,
     start_date: str | None,
     end_date: str | None,
-    progress: int | None,
+    progress: int | float | None,
     today: str,
     zoom: int,
+    version: bool = False,
 ) -> dict[str, int]:
     """Match Gantt#coordinates for a bounded caller-selected issue; never authorize it."""
     first = _date(date_from)
@@ -66,9 +67,11 @@ def gantt_coordinates(
     start = _date(start_date, optional=True)
     end = _date(end_date, optional=True)
     current = _date(today)
+    # Only the standalone version schedule uses a fractional percentage.
+    progress_types = (int, float) if version else (int,)
     if (
         type(zoom) is not int or not 1 <= zoom <= 16
-        or progress is not None and (type(progress) is not int or not 0 <= progress <= 100)
+        or progress is not None and (type(progress) not in progress_types or not 0 <= progress <= 100)
         or last < first or (last - first).days + 1 > MAX_WINDOW_DAYS
         or start is not None and end is not None and start > end
     ):

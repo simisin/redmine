@@ -4,7 +4,7 @@
 from itertools import chain, groupby
 
 from python_catalog import MAX_ROWS
-from python_core_issues import _marks, descendant_estimates, done_ratio, version_progress
+from python_core_issues import _marks, descendant_estimates, done_ratio, weighted_progress
 from python_core_projects import VERSION_SHARING, project_visibility
 from python_versions_route import _date
 
@@ -81,5 +81,5 @@ def version_schedules(db, access, ids, settings):
     schedules = {}
     for vid, issues in groupby(weighted_issues(), key=lambda row: row["fixed_version_id"]):
         first = next(issues)
-        schedules[vid] = _date(first["start_date"]), version_progress(chain((first,), issues))
+        schedules[vid] = _date(first["start_date"]), weighted_progress(chain((first,), issues))
     return schedules

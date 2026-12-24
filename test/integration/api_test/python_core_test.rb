@@ -6234,12 +6234,35 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native Gantt filters include the Rails schedule boundaries and draw progress' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    log_user('jsmith', 'jsmith')
+    start = Date.current.beginning_of_month + 1
+    issue = Issue.generate!(:project => Project.find(1), :start_date => start, :due_date => start + 10,
+                            :done_ratio => 40, :estimated_hours => 2.5)
+    url = "/projects/ecookbook/issues/gantt?set_filter=1&year=#{start.year}&month=#{start.month}&draw_progress_line=1"
+    native = "#{url}&start_date_min=#{start}&due_date_max=#{start + 10}&done_ratio_min=40&estimated_hours_max=2.5"
+    result = native_responses([native], :auth_headers => {'X-Redmine-API-Key' => token.value}).first
+    assert_equal 200, result['status']
+    get "#{url}&start_date=%3E%3D#{start}&due_date=%3C%3D#{start + 10}&done_ratio=%3E%3D40&estimated_hours=%3C%3D2.5"
+    assert_response :success
+    expected = css_select('.issue-subject').pluck('id')
+    assert_includes expected, "issue-#{issue.id}"
+    page = Nokogiri::HTML(result['issue_html'])
+    assert_equal expected.sort, page.css('tbody tr[id]').pluck('id').sort
+    assert page.at_css("#issue-#{issue.id} [data-progress='done']")
+    assert page.at_css("select[name='draw_progress_line'] option[value='1'][selected]")
+  ensure
+    issue&.destroy!
+    token&.destroy!
+  end
+
   test 'native Gantt uses the Rails version schedule and visible weighted progress' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     log_user('jsmith', 'jsmith')
     project = Project.find(1)
     start = Date.current.beginning_of_month + 2
-    version = Version.create!(:project => project, :name => 'Gantt milestone', :effective_date => start + 20)
+    version = Version.create!(:project => project, :name => 'Gantt milestone', :effective_date => start + 26)
     first = Issue.generate!(:project => project, :fixed_version => version, :start_date => start,
                             :estimated_hours => 2, :done_ratio => 25)
     second = Issue.generate!(:project => project, :fixed_version => version, :start_date => start + 7,
@@ -6258,7 +6281,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     percent = version.visible_fixed_issues.completed_percent.round
     assert_equal 63, percent
     assert_includes row.text, "#{version.start_date} – #{version.due_date} · #{percent}% complete"
-    assert_equal 'left:16px;width:168px', row.at_css('.bar')['style']
+    assert_equal 'left:16px;width:216px', row.at_css('.bar')['style']
+    assert_equal 'left:0;width:135px', row.at_css('.done')['style']
     assert page.at_css("#issue-#{first.id} a[data-relation='blocks'][href='#issue-#{second.id}']")
   ensure
     relation&.destroy!

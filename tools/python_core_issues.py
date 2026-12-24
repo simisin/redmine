@@ -410,23 +410,40 @@ def done_ratio(row, settings):
 
 
 def version_progress(rows):
-    """Round Redmine's weighted completion, assigning the mean weight to missing estimates."""
-    hours = weighted = 0.0
-    count = estimated = unestimated_sum = 0
+    return int(weighted_progress(rows) + .5)
+
+
+def weighted_progress(rows):
+    """Use the mean weight for missing estimates and retain fractions for Gantt geometry."""
+    # Rails divides the closed and open contributions separately. Combining
+    # them first can change which pixel contains a fractional progress date.
+    weighted = [0.0, 0.0]
+    unestimated = [0, 0]
+    hours = 0.0
+    count = estimated = 0
+    all_closed = True
     for row in rows:
         count += 1
         weight = _hours(row["weight"]) or 0
-        ratio = 100 if row["is_closed"] else row["done_ratio"] or 0
+        closed = bool(row["is_closed"])
+        all_closed = all_closed and closed
+        ratio = 100 if closed else row["done_ratio"] or 0
         if type(ratio) is not int or not 0 <= ratio <= 100:
             raise ValueError("Invalid version progress")
         if weight > 0:
             hours += weight
-            weighted += weight * ratio
+            weighted[closed] += weight * ratio
             estimated += 1
         else:
-            unestimated_sum += ratio
+            unestimated[closed] += ratio
+    if not count:
+        return 0
+    if all_closed:
+        return 100
     average = hours / estimated if estimated else 1
-    return int((weighted / average + unestimated_sum) / count + .5) if count else 0
+    total = average * count
+    percent = sum((value + missing * average) / total for value, missing in zip(weighted, unestimated))
+    return min(percent, 100)
 
 
 def _items(db, rows, access, settings, resolve, *, extended_prose=False):
@@ -583,7 +600,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
     detail = route["id"]
     allowed = {"include"} if detail else PARAMS | {"include"} | CONDITIONS
     params = query_parameters(query, allowed, extra=None if detail else CUSTOM_FIELD,
-                              max_fields=9 if render_list else 8)
+                              max_fields=10 if gantt else 9 if render_list else 8)
     direct = {k: v for k, v in params.items() if k in CONDITIONS or CUSTOM_FIELD.fullmatch(k)}
     if render_list and "subject" in direct:
         # The search box accepts one literal operand, including pipes and leading operators.
@@ -656,7 +673,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             metadata = {"total_count": total, "offset": offset, "limit": limit}
         columns = LIST_COLUMNS if render_list else COLUMNS
         if gantt:
-            columns += ", i.parent_id, i.fixed_version_id, v.project_id AS version_project, v.effective_date"
+            columns += ", i.parent_id, i.fixed_version_id, v.project_id AS version_project, v.effective_date, v.status AS version_status"
         cursor = db.execute(columns + BASE + LINKS + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
                             (*args, *order_args, limit, offset))
         rows = cursor if exporting else cursor.fetchall()
