@@ -1684,6 +1684,68 @@ retrying an uncertain result. Never edit the queue or the audit by hand.
 Version 2 does not accept version 1 delivery or manual recovery commands.
 Unset `REDMINE_GIT_SYNC_NATIVE_SQLITE_DB` to use the Rails importer again.
 
+### Schedule approved private mirror imports
+
+On a single Linux host, use the optional version 2 scheduler after the audit and
+approval steps above. It supports GitHub, GitLab.com, Bitbucket Cloud and Azure
+DevOps Services. Start with one bare branch and a matching imported checkpoint.
+Use the same plugin-free SQLite database, version 2 policies, registry, lock
+directory and proof permissions as the manual importer. Keep the mirror operator
+separate from the database, broker, fetch, resolver and provider accounts.
+
+The examples in [config/systemd](../config/systemd) use connection 41 as
+`redmine-git-host-sync@41.timer`. Adapt the paths and accounts to the installation.
+Install the root-owned source-only tree and private credentials described below.
+Give the mirror operator ownership of `/var/lib/redmine-mirrors` and the bare
+repository at `/var/lib/redmine-mirrors/41/repo.git`. Grant the database worker
+read and traversal access through the dedicated `redmine-mirror-read` group.
+Only those two accounts should belong to this group. Keep the operator's token
+outside the mirror and unreadable to the worker.
+
+Create two mode 0600 JSON files in separate mode 0700 directories owned by their
+respective service accounts. Both files must contain these exact shared fields.
+
+| Field | Value |
+| --- | --- |
+| `version` | Integer 2. Version 1 remains reserved for signed deliveries. |
+| `connection_id`, `repository_id` | Positive database IDs |
+| `provider`, `ref` | Approved provider and full branch ref |
+| `identity` | The application's 64-character binding digest |
+| `socket_path` | `/run/redmine-mirror-41/operator.sock` |
+| `socket_gid` | Numeric GID of the dedicated group |
+
+Add only `operator_uid` to the worker file `/var/lib/redmine/sync/41.json`.
+In the operator file `/etc/redmine/mirrors/41/service.json`, add `peer_uid`
+(the database UID), `mirror_path`, `remote_url`, `fetch_config` and
+`credential_config`. Use absolute paths and the approved canonical HTTPS URL.
+The separate fetch and credential files retain their version 1 formats.
+Restart the operator whenever its service configuration changes.
+
+Create the private database, registry and lock directories before starting the
+units. Use the same lock parent ownership as the gateway. New mirror files must
+inherit the read group. Install all three templates, reload systemd, start
+`redmine-git-host-mirror@41.service` and wait for its socket. Run
+`systemctl start redmine-git-host-sync@41.service` once and check the receipt.
+Enable `redmine-git-host-sync@41.timer` with `--now` for periodic checks.
+Stagger passes that share a registry. Monitor refusals and failed units.
+
+Each pass selects at most one pending approval. Competing work, expired proof
+or a changed binding prevents automatic import. The authenticated socket carries
+an application ID, two commit IDs and a digest of the local and remote binding.
+The operator trusts the worker UID to check approvals. It independently restricts
+updates to its fixed remote and a fast-forward from the checkpoint to the exact
+approved tip. If already at that commit it skips network access. A lost reply
+can therefore be retried without another fetch. A fetch refusal leaves the
+import attempt count unchanged. Stale approvals need operator review.
+An interrupted or refused import can leave the
+mirror ahead of the database. Inspect the receipt, mirror and checkpoint before
+manual recovery. For a moved remote tip, stop the timer and investigate the
+approval before proceeding. The scheduler cannot approve a new head.
+
+To roll back, disable the timer with `--now`, wait for any active worker to finish
+and stop the mirror service. Preserve the database, approval evidence and mirror.
+Use the manual importer above for an approved head already present locally.
+
 ### Process one signed pending push
 
 As the non-root application worker UID, inspect one retry-ready delivery with canonical database IDs:

@@ -6,7 +6,7 @@ This GPL-2.0-or-later derivative uses [official Redmine 7.0.4](https://www.redmi
 
 - Rails serves default traffic. The [standalone Python core](md/MIGRATION.md#standalone-python-core) supports 39 public read paths, authenticated reads, selected writes, file transfers and [notifications](md/MIGRATION.md#news-and-document-notifications) on plugin-free SQLite. Full data compatibility and support for 30 unchanged Ruby plugins remain unverified.
 - Scrum, Kanban, WIP limits on ordinary issue saves, Gantt improvements and selected [RedMica](https://github.com/redmica/redmica) features are available. UI modernization is in progress.
-- Webhooks cover GitHub, GitLab, Bitbucket Cloud and Azure DevOps. [Git synchronization](md/MIGRATION.md) still has limits on private mirrors, automatic fetch and missed events.
+- Webhooks cover GitHub, GitLab, Bitbucket Cloud and Azure DevOps. [Scheduled Git sync](md/MIGRATION.md#schedule-approved-private-mirror-imports) needs a single-branch mirror, an existing checkpoint and a separate operator service. Missed pushes still require approval.
 
 ## Development
 

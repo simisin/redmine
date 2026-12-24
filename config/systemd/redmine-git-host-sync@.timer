@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for an approved Redmine Git head for connection %i
+
+[Timer]
+OnActiveSec=15s
+OnUnitInactiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
