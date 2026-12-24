@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Run allowlisted Redmine Git bridges as a token-inaccessible Rails UID."""
+"""Run allowlisted Redmine Git bridges under a token-inaccessible service UID."""
 
 from __future__ import annotations
 
@@ -697,10 +697,13 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 def valid_argv(script: str, argv: object) -> bool:
     """Mirror the Ruby entrypoint's fixed dispatch and bounded argument shape."""
+    # Empty pages have one empty row list. All other arguments must be nonempty.
+    rows_index = {"snapshot": 12, "discovery_snapshot": 14}.get(script)
     if (script not in SCRIPTS or not isinstance(argv, list) or not argv
-            or not all(isinstance(item, str) and item.isascii() and 0 < len(item.encode("utf-8")) <= 4096
+            or not all(isinstance(item, str) and item.isascii() and len(item) <= 4096
+                       and (item or (index == rows_index and argv[0] == "persist"))
                        and "\x00" not in item and not any(ord(char) < 32 for char in item)
-                       for item in argv)):
+                       for index, item in enumerate(argv))):
         return False
     first = argv[0]
     if script == "apply_receipt":
@@ -908,11 +911,42 @@ def _environment() -> dict[str, str]:
     return environment
 
 
-def _safe_script(path: Path) -> bool:
+def _v1_command(script, argv, policy, check_source):
+    database = os.environ.get("REDMINE_GIT_BROKER_SQLITE_DB")
+    locks = os.environ.get("REDMINE_GIT_BROKER_LOCK_DIR")
+    if database is None and locks is None:
+        path = ROOT / "tools" / SCRIPTS[script][0]
+        if check_source and not _safe_script(path):
+            raise client.BrokerError()
+        return [str(RAILS), "runner", str(path), *argv]
+
+    if (not database or not locks or not Path(database).is_absolute() or not Path(locks).is_absolute()
+            or os.geteuid() != policy.broker_uid or os.geteuid() in {0, policy.fetch_uid}):
+        raise client.BrokerError()
+    path = ROOT / "tools" / "python_core_git_worker.py"
+    if check_source and not _safe_script(path, native=True):
+        raise client.BrokerError()
+    return ["/usr/bin/python3", "-I", "-S", "-B", str(path), database, locks, script, *argv]
+
+
+def _safe_script(path: Path, *, native=False) -> bool:
     try:
-        for item in (ROOT, *ROOT.parents, ROOT / "tools", ROOT / "bin", RAILS, path,
-                     *ROOT.joinpath("tools").glob("git_host_*.py"),
-                     *ROOT.joinpath("tools").glob("git_host_*.rb")):
+        tools = ROOT / "tools"
+        if native:
+            # -B disables cache writes, but the interpreter can read existing bytecode.
+            files = [*tools.glob("*.py"), *tools.glob("*.pyc")]
+            cache = tools / "__pycache__"
+            try:
+                info = cache.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISDIR(info.st_mode):
+                    return False
+                files.extend((cache, *cache.iterdir()))
+        else:
+            files = [ROOT / "bin", RAILS, *tools.glob("git_host_*.py"), *tools.glob("git_host_*.rb")]
+        for item in (ROOT, *ROOT.parents, tools, path, *files):
             info = item.lstat()
             if info.st_uid != 0 or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode):
                 return False
@@ -1768,11 +1802,9 @@ def dispatch(request: object, peer_uid: int, policy: client.Policy,
             or type(timeout) not in (int, float) or not 0 < timeout <= 60
             or type(output_limit) is not int or not 0 < output_limit <= SCRIPTS[script][1]):
         raise client.BrokerError()
-    path = ROOT / "tools" / SCRIPTS[script][0]
-    if check_source and not _safe_script(path):
-        raise client.BrokerError()
+    command = _v1_command(script, argv, policy, check_source)
     try:
-        code, output = runner([str(RAILS), "runner", str(path), *argv], timeout=timeout,
+        code, output = runner(command, timeout=timeout,
                               output_limit=output_limit, memory_limit=2 * 1024**3,
                               failure_code="bridge_failed", cwd=ROOT, env=_environment())
         if code != 0 or output.count(b"\n") != 1 or not output.endswith(b"\n"):
