@@ -4415,6 +4415,49 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn('margin-left:0%">Cookbook', hidden)
             self.assertIn('id="issue-1"', hidden)
 
+    async def test_gantt_issue_previews_and_menu_recheck_visibility(self):
+        oauth, _ = self._gantt_credentials()
+        self.db.executescript("""
+            UPDATE issues SET assigned_to_id=21,tracker_id=1 WHERE id=1;
+            UPDATE users SET firstname='Person <one>' WHERE id=21;
+            UPDATE trackers SET fields_bits=0 WHERE id=1;
+        """)
+        path = "/projects/1/issues/gantt?year=2024&month=2&status_id=*"
+        url = "/issues/context_menu?ids%5B%5D=1&back_url=/projects/1/issues/gantt"
+        async with self._account_client(issue_mode="oauth") as client:
+            page = await client.get(path, headers=oauth)
+            self.assertEqual(200, page.status_code)
+            self.assertIn("connect-src 'self'", page.headers["content-security-policy"])
+            self.assertIn(f'href="{url.replace("&", "&amp;")}"', page.text)
+            self.assertIn('aria-describedby="tip-1"', page.text)
+            self.assertNotIn('id="tip-2"', page.text)
+            self.assertNotIn('aria-label="Select issue #2"', page.text)
+            tip = page.text.split('id="tip-1"')[1].split('</div>')[0]
+            for value in ("Paint &amp; &lt;test&gt;", "Open &amp; &lt;new&gt;", "Project · Cookbook",
+                          "Person &lt;one&gt;", "Priority · Normal", "2024-02-02 – 2024-02-29"):
+                self.assertIn(value, tip)
+            menu = await client.get(url, headers=oauth)
+            self.assertEqual(200, menu.status_code)
+            self.assertNotIn("/issues/1/edit", menu.text)
+            self.assertEqual(403, (await client.get(url + "&ids[]=2", headers=oauth)).status_code)
+            self.db.executescript("""
+                INSERT INTO projects_trackers VALUES(1,2);
+                UPDATE trackers SET fields_bits=513 WHERE id=1;
+                UPDATE issues SET tracker_id=2,assigned_to_id=21 WHERE id=5;
+            """)
+            columns = "&draw_selected_columns=1&c[]=priority&c[]=assigned_to"
+            limited = await client.get(path + columns, headers=oauth)
+            row = limited.text.split('<tr id="issue-1">')[1].split("</tr>")[0]
+            self.assertIn('<td data-column="priority"></td>', row)
+            self.assertIn('<td data-column="assigned_to"></td>', row)
+            other = limited.text.split('<tr id="issue-5">')[1].split("</tr>")[0]
+            self.assertIn("Person &lt;one&gt;", other)
+            tip = limited.text.split('id="tip-1"')[1].split('</div>')[0]
+            self.assertNotIn("Priority", tip)
+            self.assertNotIn("Assignee", tip)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_gantt';")
+            self.assertEqual(403, (await client.get(url, headers=oauth)).status_code)
+
     async def test_gantt_relation_arrows_follow_visible_links_with_a_scoped_script(self):
         oauth, _ = self._gantt_credentials()
         self.db.executescript("INSERT INTO issue_relations VALUES(4,1,5,'blocks',NULL),(5,1,5,'relates',NULL);")
@@ -4437,11 +4480,13 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('<svg class="arrows"', limited.text)
             # The hierarchy and column controls still need a nonce without arrows.
             nonce = limited.text.split('<script nonce="')[1].split('"')[0]
-            self.assertEqual(2, limited.text.count(f'<script nonce="{nonce}">'))
+            self.assertEqual(3, limited.text.count(f'<script nonce="{nonce}">'))
             self.assertIn(f"script-src 'nonce-{nonce}'", limited.headers["content-security-policy"])
             empty = await client.get(path + "&q=Missing", headers=oauth)
             self.assertNotIn("<script", empty.text)
             self.assertNotIn("script-src", empty.headers["content-security-policy"])
+            self.assertNotIn("connect-src", empty.headers["content-security-policy"])
+            self.assertNotIn("/issues/context_menu", empty.text)
 
     async def test_gantt_progress_line_uses_local_day_and_visible_rows(self):
         oauth, _ = self._gantt_credentials()
