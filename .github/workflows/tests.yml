@@ -27,7 +27,7 @@ jobs:
     services:
       postgres:
         # Keep this service on a supported major; validate every PostgreSQL Ruby job when updating it.
-        image: postgres:19
+        image: ${{ matrix.db == 'postgresql' && 'postgres:19' || '' }}
         env:
           POSTGRES_DB: redmine_test
           POSTGRES_USER: root
@@ -41,7 +41,7 @@ jobs:
           --health-retries 5
 
       mysql:
-        image: mysql:8.4
+        image: ${{ (matrix.db == 'mysql2' || matrix.db == 'trilogy') && 'mysql:8.4' || '' }}
         env:
           MYSQL_DATABASE: redmine_test
           MYSQL_ROOT_PASSWORD: 'root'
