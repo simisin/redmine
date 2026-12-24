@@ -1883,14 +1883,41 @@ the link and receipt together. Reuse the same command UUID and payload when retr
 
 Without the native database setting, the gateway retains existing behavior. With native
 reads alone, link commands still use the signed Rails path. Webhook deliveries and
-connection creation and removal always use the signed Rails path. Native failures never
+connection changes stay on Rails unless standalone mode is selected. Native failures never
 replay a request to Rails. Stop the gateway before switching databases or adding plugins.
+
+#### Standalone Git host gateway
+
+Set `REDMINE_GIT_HOST_NATIVE_ONLY=1` to serve all nine operations in
+`tools/git_host_ingress_gateway.py` without Puma. Use the fully migrated plugin-free SQLite
+schema, native database, repository lock directory and direct TLS settings above.
+Keep the legacy index owner off and native link writes enabled. Historical evidence
+still requires its own switch. The Puma socket and shared transport key are unused.
+
+Set `REDMINE_GIT_HOST_SECRET_KEY_FILE` to a private process-owned file containing exactly
+32 raw bytes. Existing installations must provision the same dedicated key returned by
+`Rails.application.key_generator.generate_key('redmine-git-host-secret-v1', 32)`.
+Transfer it directly to protected storage without logging or printing it. Keep the
+Rails master key and transport key separate. A new Python-only installation can provision
+a new random key before creating any connections. Preserve it with the database and
+verify an existing delivery on an isolated copy before switching. Changing the key alone
+makes previously stored connection secrets unreadable.
+
+Connection management uses a header API key. Only administrators can bind a repository
+for synchronization or revoke a synchronized connection. Revocation retains the
+repository's reference-only policy. Protected audit or recovery records block removal.
+Provider deliveries use their own authentication even when the REST API is disabled.
+The gateway verifies the original bytes again inside the write transaction, queues
+eligible pushes and records pull or merge request events with their refresh requests.
+It accepts one receipt per replay key and stores no raw request body. Existing workers
+still perform mirror updates and provider polling. Keep the signed Rails path for
+plugins, pinned recovery deployments, or databases other than SQLite.
 
 ### Explicit issue links for observed change requests
 
-The Ruby-owned `GET` and `POST`
+The `GET` and `POST`
 `/projects/:project_identifier/issues/:issue_id/git_host_change_requests`
-API passes only through the signed direct-TLS Git-host gateway. The project
+API passes through the direct TLS Git host gateway. The project
 segment is a lower-case, nonnumeric Redmine identifier and the Issue ID is a
 canonical positive decimal. Both actions require an API key, a visible Issue
 in the same active project, issue tracking and repository modules, and

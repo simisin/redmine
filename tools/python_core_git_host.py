@@ -9,10 +9,8 @@ from pathlib import Path
 
 from python_catalog import ApiDisabled
 from python_core_auth import InvalidCredential, authenticated_snapshot
-from python_core_git_evidence import Refused, connection, connections, events, evidence, observation
+from python_core_git_evidence import Refused, connection, connections, events, evidence, manager, observation
 from python_core_git_links import MAX_ID, command, list_links
-from python_core_project_tree import permitted
-from python_trackers_route import _id
 
 
 def _identifier(value):
@@ -24,14 +22,8 @@ def _identifier(value):
 
 def _management(db, caller, parts, now):
     project = parts[2]
-    row = db.execute("""SELECT id,status,EXISTS(SELECT 1 FROM enabled_modules
-        WHERE project_id=projects.id AND name='repository') FROM projects WHERE identifier=?""", (project,)).fetchone()
     checking = parts[-1] == "reconciliation_evidence"
-    if not row or checking and row[1] != 1:
-        raise Refused(404)
-    pid = _id(row[0])
-    if row[1] != 1 or not row[2] or not permitted(db, caller, pid, "manage_repository"):
-        raise Refused(403)
+    pid = manager(db, caller, project, checking=checking)
     if len(parts) == 4:
         return connections(db, pid, project), None
     cid = _identifier(parts[4])
@@ -64,12 +56,15 @@ def _index(items, limit):
 
 
 class GitHostCore:
-    def __init__(self, database, *, reconciliation=False, link_locks=None):
+    def __init__(self, database, *, reconciliation=False, link_locks=None, secret_key=None):
         if not isinstance(database, Path) or not database.is_absolute() or type(reconciliation) is not bool:
             raise ValueError("Invalid native Git host configuration")
         if link_locks is not None and (os.name != "posix" or not isinstance(link_locks, Path)
                                        or not link_locks.is_absolute()):
             raise ValueError("Link writes require a shared local repository lock directory")
+        if secret_key is not None and (type(secret_key) is not bytes or len(secret_key) != 32 or link_locks is None):
+            raise ValueError("Native Git host ingress requires the derived 32-byte key and shared repository locks")
+        self._secret_key = secret_key
         self.database = database
         self.reconciliation = reconciliation
         self.link_locks = link_locks
@@ -85,12 +80,34 @@ class GitHostCore:
                 raise Refused(503)
             return result, caller.uid, fingerprint
 
+    def delivery(self, target, headers, body):
+        from python_core_git_ingress import receive
+
+        parts = target.split("/")
+        if self._secret_key is None:
+            return 404
+        try:
+            return receive(self.database, self._secret_key, parts[2], parts[4], headers, body)
+        except Refused as error:
+            return error.status
+        except (OSError, ValueError, sqlite3.Error, OverflowError, RuntimeError):
+            return 503
+
     def handle(self, method, target, key, body, content_type, limit):
         """Run after gateway path, method, TLS, header and body validation."""
         parts = target.split("/")
         links = parts[-1] == "git_host_change_requests"
         credential = (b"x-redmine-api-key", key)
         try:
+            if self._secret_key is not None and not links and method in ("POST", "DELETE"):
+                from python_core_git_connections import create, destroy
+
+                if method == "DELETE":
+                    destroy(self.database, credential, parts[2], _identifier(parts[4]), self.link_locks)
+                    return 204, b""
+                media = content_type.split(b";", 1)[0].strip().lower()
+                item = create(self.database, credential, parts[2], body, media, self._secret_key, self.link_locks)
+                return 201, _encode(item)
             if method == "POST":
                 if not links or self.link_locks is None:
                     raise Refused(404)
@@ -111,6 +128,8 @@ class GitHostCore:
                     raise Refused(409, "refresh_required" if links else None)
             return 200, first[0]
         except Refused as error:
+            if error.status == 422:
+                return 422, _encode({"errors": ["Invalid Git host connection or repository binding"]})
             return error.status, _encode(dict(error=error.code, authoritative=False)) if error.code else b""
         except (ApiDisabled, InvalidCredential):
             return 401, b""
