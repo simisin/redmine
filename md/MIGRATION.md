@@ -1549,6 +1549,31 @@ and support up to 100,000 commits and 2,048 distinct author mappings. Graphs,
 annotations and patches require `browse_repository`. Commit detail links and
 the revision picker additionally require `view_changesets`.
 
+#### Related issues on Git revisions
+
+Enable both the repository and issue readers to navigate between visible issues
+and synchronized revisions. Revision details check chronological neighbors and
+up to eight parents and eight children against the signed checkpoint. Callers
+with source access see up to 256 changed files. Both directions preview up to
+256 links across the first 256 eligible projects in project ID order.
+Set `REDMINE_PYTHON_CORE_REPOSITORY_WRITE_MODE` to `oauth` or
+`oauth+api-key` to enable manual links. The default is `off`. All three modes
+must accept the credential. The repository project must be active and grant
+`manage_related_issues`. The target must be visible under the caller's
+`view_issues` permission, tracker rules and private issue policy.
+
+Use `/projects/<project>/repository/<repo>/revisions/<full-sha>/issues`.
+POST to `issues.json` or `issues.xml` with an `issue_id` field such as
+`{"issue_id":"#123"}`, `<issue_id>123</issue_id>` or URL-encoded form data.
+DELETE `issues/123.json` or `issues/123.xml` without a body to unlink.
+Success returns 204. Duplicate, hidden and ineligible additions return the
+same 422 response. Deletion of an absent or inaccessible link has no effect.
+The default allows the same project, ancestors and descendants. Enable
+`commit_cross_project_ref` to allow other visible projects. Existing links can
+still be removed after this setting changes. The HTML forms require a same-origin
+POST and reject changes to the visible link preview. Only the changeset association changes.
+Issue fields, journals, time logs and remote hosts are unaffected.
+
 ### Standalone signed push import
 
 For a migrated plugin-free SQLite installation, the application worker can process

@@ -6,7 +6,7 @@ import re
 from functools import partial
 from html import escape
 
-from python_catalog import MAX_BODY
+from python_catalog import MAX_BODY, MAX_ROWS
 from python_core_attachments import encoded_filename
 from python_core_downloads import CSP
 from python_core_issue_file_display import IssueFile, display_fields
@@ -137,7 +137,10 @@ def _wiki_context(db, caller, pid, texts, downloads, thumbnails):
 
 
 def _prepare(db, caller, issue, language, *, wiki_enabled, downloads, thumbnails, editor_enabled, creation_enabled,
-             time_enabled, time_writable):
+             time_enabled, time_writable, repository_enabled):
+    if repository_enabled:
+        from python_core_repositories import issue_revisions
+        issue["revisions"] = issue_revisions(db, caller, issue["id"])
     if editor_enabled:
         try:
             _, access, row = issue_source(db, caller, issue["id"])
@@ -241,6 +244,14 @@ def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails)
         for file in issue["attachments"]:
             parts.append(f'<li><a href="{escape(file["content_url"])}">{escape(file["filename"])}</a></li>')
         parts.append("</ul></section>")
+    if issue.get("revisions"):
+        parts.append('<section><h2>Associated revisions</h2><ul>')
+        for url, sha, message in issue["revisions"][:MAX_ROWS]:
+            parts.append(f'<li><a href="{url}"><code>{sha}</code></a> {escape(message)}</li>')
+        parts.append("</ul>")
+        if len(issue["revisions"]) > MAX_ROWS:
+            parts.append(f"<p>Showing the latest {MAX_ROWS} revisions.</p>")
+        parts.append("</section>")
     parts.append(_history(issue, statuses, fragments, file_labels))
     parts.append("</main></body></html>")
     content = "".join(parts).encode()
@@ -252,13 +263,13 @@ def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails)
 
 def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
                     credential, downloads, wiki_enabled=False, editor_enabled=False, creation_enabled=False,
-                    time_enabled=False, time_writable=False):
+                    time_enabled=False, time_writable=False, repository_enabled=False):
     if query:
         raise InvalidProjectQuery
     includes = b"include=children,journals" + (b",attachments" if downloads else b"")
     prepare = partial(_prepare, wiki_enabled=wiki_enabled, downloads=downloads, thumbnails=thumbnails,
                       editor_enabled=editor_enabled, creation_enabled=creation_enabled,
-                      time_enabled=time_enabled, time_writable=time_writable)
+                      time_enabled=time_enabled, time_writable=time_writable, repository_enabled=repository_enabled)
     issue, statuses, payload, actions, custom = read_issues(
         path, route, includes, nometa, origin, thumbnails, language, credential=credential, render_detail=prepare,
     )

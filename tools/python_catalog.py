@@ -444,6 +444,8 @@ GIT_PROTECTED = ("git_host_push_head_applications", "git_host_push_head_apply_po
 class WriteOperation(Enum):
     """Each authenticated mutation grants only its direct SQLite operations."""
 
+    LINK_CHANGESET = frozenset({(sqlite3.SQLITE_INSERT, "changesets_issues", None)})
+    UNLINK_CHANGESET = frozenset({(sqlite3.SQLITE_DELETE, "changesets_issues", None)})
     UPDATE_GIT_PUSH = frozenset((sqlite3.SQLITE_UPDATE, "git_host_deliveries", field) for field in (
         "sync_status", "attempt_count", "next_retry_at", "last_error_code", "processed_at"))
     IMPORT_GIT_PUSH = UPDATE_GIT_PUSH | frozenset(
