@@ -141,8 +141,8 @@ def _directory(path):
 
 
 @contextmanager
-def _lock(path, rid):
-    """Use the same file, permissions and half-second deadline as RepositoryLock."""
+def _lock(path, rid, *, wait_timeout=0.5):
+    """Match the Rails lock file and permissions, with a bounded wait."""
     import fcntl
 
     directory = _directory(path)
@@ -153,7 +153,7 @@ def _lock(path, rid):
         name = f"repo-{_id(rid)}.lock"
         fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=root)
         try:
-            deadline = time.monotonic() + 0.5
+            deadline = time.monotonic() + wait_timeout
             while True:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

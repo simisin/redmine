@@ -459,6 +459,9 @@ class WriteOperation(Enum):
                                        for field in ("status", "attempt_count", "last_error_code", "updated_at"))
     IMPORT_GIT_APPLICATION = ((IMPORT_GIT_PUSH - UPDATE_GIT_PUSH) | UPDATE_GIT_APPLICATION
                               | frozenset({(sqlite3.SQLITE_UPDATE, "git_host_push_head_applications", "processed_at")}))
+    RESERVE_GIT_AUDIT = frozenset({(sqlite3.SQLITE_INSERT, "git_host_push_head_audit_fences", None)})
+    ABORT_GIT_AUDIT = frozenset({(sqlite3.SQLITE_UPDATE, "git_host_push_head_audit_fences", "status")})
+    COMMIT_GIT_AUDIT = ABORT_GIT_AUDIT | frozenset({(sqlite3.SQLITE_INSERT, "git_host_push_head_audit_runs", None)})
     SAVE_GIT_PAGE = frozenset((sqlite3.SQLITE_INSERT, name, None) for name in (
         "git_host_change_request_provider_snapshot_runs", "git_host_change_request_provider_snapshots"))
     SAVE_GIT_DISCOVERY = frozenset((sqlite3.SQLITE_INSERT, name, None) for name in (
@@ -987,7 +990,9 @@ def _transaction(path: Path, record_token_use: bool, wal_writer: bool,
                          WriteOperation.SAVE_GIT_DISCOVERY, WriteOperation.SAVE_GIT_OBSERVATION,
                          WriteOperation.UPDATE_GIT_REFRESH, WriteOperation.UPDATE_GIT_PUSH,
                          WriteOperation.IMPORT_GIT_PUSH, WriteOperation.RECOVER_GIT_PUSH,
-                         WriteOperation.UPDATE_GIT_APPLICATION, WriteOperation.IMPORT_GIT_APPLICATION):
+                         WriteOperation.RESERVE_GIT_AUDIT, WriteOperation.ABORT_GIT_AUDIT,
+                         WriteOperation.COMMIT_GIT_AUDIT, WriteOperation.UPDATE_GIT_APPLICATION,
+                         WriteOperation.IMPORT_GIT_APPLICATION):
             db.execute("PRAGMA foreign_keys = ON")
             if db.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
                 raise ValueError("Git host writes require foreign keys")

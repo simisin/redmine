@@ -107,7 +107,10 @@ class Redmine::GitHost::PushHeadAuditBridgeTest < ActiveSupport::TestCase
       @fingerprint = @bridge.request_fingerprint(@run_id, @deployment_id, 1, data)
       @bridge.reserve(*identity)
       assert_equal classification, @bridge.final_insert(*identity, data)[:classification]
-      assert_equal data['provider_head_sha'], @bridge.receipt(*identity)[:provider_head_sha]
+      receipt = @bridge.receipt(*identity)
+      assert_equal data['provider_head_sha'], receipt[:provider_head_sha]
+      assert_equal data['checked_at'], receipt[:checked_at]
+      assert_equal data['config_checked_at'], receipt[:config_checked_at]
       GitHostPushHeadAuditRun.where(run_id: @run_id).delete_all
       GitHostPushHeadAuditFence.where(run_id: @run_id).delete_all
       Changeset.where(repository_id: @repository.id).delete_all

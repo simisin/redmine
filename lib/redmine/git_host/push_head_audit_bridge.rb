@@ -99,7 +99,7 @@ module Redmine
             provider: row.provider, ref: row.ref,
             classification: row.classification, checkpoint_sha: row.checkpoint_sha,
             provider_head_sha: row.provider_head_sha, work_present: row.work_present,
-            checked_at: row.checked_at&.utc&.iso8601(6),
+            checked_at: row.checked_at&.utc&.iso8601,
             config_checked_at: row.config_checked_at.utc.iso8601(6),
             recorded_at: row.recorded_at.utc.iso8601(6), authoritative: false
           }
