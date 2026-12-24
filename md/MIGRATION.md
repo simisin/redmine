@@ -1243,7 +1243,11 @@ With authenticated issue reads enabled, open `/issues/gantt` or `/projects/:proj
 
 The chart reads the user's local day and numeric month and zoom preferences without writing them. Use `year`, `month`, `months` and `zoom` (1–4). Windows cover up to 24 months starting in years 1585–9997. The server applies smaller configured limits. Up to 500 rows include project and version headings. Only displayed issues participate in nesting and dependency links. A visible target version supplies a missing due date. Issues without a usable schedule retain their labels.
 
-This page groups matching issues by project and visible version. Rails still provides ancestor and aggregate bars, graphical dependency arrows, advanced query options, persistent preferences and PDF and PNG exports.
+The PDF and PNG buttons submit the active filters and window to the same paths with `.pdf` or `.png`. Both require the same credentials and grants as HTML. The renderer receives only the selected labels, visible dates and progress geometry after the database snapshot closes. Exports show how many issues fit the row limit. They use the isolated renderer and dependencies from `requirements-python-wiki.txt` with the same 8 MiB output cap. A rendering failure returns HTTP 503.
+
+PDF produces searchable landscape pages with repeated timeline headings. PNG is an inline image. The time axis fits within 32 million pixels and long labels are shortened. Install Noto Sans CJK at `/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc` for Japanese PNG labels. Otherwise the worker tries DejaVu Sans and then the Pillow default font. PDF uses system font discovery.
+
+This page groups matching issues by project and visible version. Rails still provides ancestor and aggregate bars, graphical dependency arrows, advanced query options and persistent preferences.
 
 ### Optional Python Gantt calendar and issue bars
 
