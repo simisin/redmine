@@ -249,3 +249,11 @@ check the final generated redirect Location against the configured site origin
 and mount path. Repeat real-route comparisons and origin checks after any
 plugin, host, Rails, or proxy change. Keep the guard active and the candidate
 excluded until the remaining selection gates pass.
+
+## HTML mail styles
+
+The Rails mail layout applies Redmine's fixed styles with Nokogiri. It preserves
+explicit inline styles and does not read stylesheets supplied by message content.
+Use inline styles for plugin-specific formatting. The base bundle no longer
+provides Roadie or css_parser. Check plugins that rely on those libraries or
+replace the mail layout separately before enabling them.
