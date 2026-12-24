@@ -11,7 +11,7 @@ module Redmine
     SOURCE_SHA256 = {
       "lib/plugins/acts_as_attachable/init.rb" => "e1430aa53a3a3e438fd0c9da61d7d508cf5189931d8898588ff980fb7b957858", # gitleaks:allow -- public source SHA-256
       "lib/plugins/acts_as_attachable/lib/acts_as_attachable.rb" => "f6374b5add51975cd72f15c62397baad3264f797cd225c7ec96890923ea5654f", # gitleaks:allow -- public source SHA-256
-      "Gemfile" => "36ce1a2a78f027b8b7aaa546d05cfd7ea1379a13a3c45589c1d4d1bb57308819", # gitleaks:allow -- public source SHA-256
+      "Gemfile" => "b3ffbf6a2c87623e82fce90be17448ba7ff44e44ff78a8af586ee6aa45f23fe0", # gitleaks:allow -- public source SHA-256
       "app/controllers/application_controller.rb" => "fac0335e0a8c9f9d282d11d23f89c7335ba4e9a87348c012ed33a3276996bbd7", # gitleaks:allow -- public source SHA-256
       "app/controllers/news_controller.rb" => "a91721496e235ed2d71b1a6850cd5232ce1964330edce7cfd91de878a8adf78d", # gitleaks:allow -- public source SHA-256
       "app/controllers/projects_controller.rb" => "3ced76a29bf3bf34c6c4727b2bdedfc4d4c638e4e73bd95386caf7503d2a2a5d", # gitleaks:allow -- public source SHA-256
@@ -49,9 +49,9 @@ module Redmine
       "lib/redmine/plugin.rb" => "72445250fc4dd92761d783d815047755192a5c99f2602628caaed666d204fee4", # gitleaks:allow -- public source SHA-256
       "lib/redmine/plugin_loader.rb" => "2985dd12a247836c7f33fe486441cf6716f0cf07c0d8f2c7d993ef2d25699ac2", # gitleaks:allow -- public source SHA-256
       "lib/redmine/preparation.rb" => "3f47ea2cd281012d8351c88537bebb76650e9f7db400b8cd56526edae10a389c", # gitleaks:allow -- public source SHA-256
-      "lib/redmine/project_detail_xml_owner_guard.rb" => "583588103f2cc5da0801403048acb8dcd5957907d68682ec15d6ccac07841a5b", # gitleaks:allow -- public source SHA-256
+      "lib/redmine/project_detail_xml_owner_guard.rb" => "7ec56c432a2236efb4d00fbd0f8aca4b4d8460d7381a47eeaee0dfa40880ac44", # gitleaks:allow -- public source SHA-256
       "lib/redmine/project_jump_box.rb" => "e5dc6e7dfe44954d4e6d949bb3055c470bc47a5dc141093bd81cf1445c7ad0f9", # gitleaks:allow -- public source SHA-256
-      "lib/redmine/projects_xml_owner_guard.rb" => "4b9535dd0755eca69db505b47b0ee008af55c1bd044f26ae26906eee9cc75ec4", # gitleaks:allow -- public source SHA-256
+      "lib/redmine/projects_xml_owner_guard.rb" => "34ef6f37f0b4b889ad7cd77dc9fa9e62180af8a048da45bcb5300e49990c0222", # gitleaks:allow -- public source SHA-256
       "lib/redmine/reaction.rb" => "4ceead4c855c4c05d26c72d90615feeb64b616d3cb401f32eaba0f0e01ef1b31", # gitleaks:allow -- public source SHA-256
       "lib/redmine/sudo_mode.rb" => "67b387c23c01b5f9b38eb34a797c66334c4a068bd3c595a34bb4ad0da83a2b21", # gitleaks:allow -- public source SHA-256
       "lib/redmine/views/api_template_handler.rb" => "845549c27cf86acc68f0b8bdde7282e7a68a1e11fcb6baa77e21b506c213fbbc", # gitleaks:allow -- public source SHA-256

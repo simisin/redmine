@@ -264,6 +264,19 @@ class MailerTest < ActiveSupport::TestCase
     assert mail.encoded.include?('href')
   end
 
+  def test_delivered_html_uses_the_mail_layout_styles
+    with_settings :plain_text_mail => 0, :emails_footer => 'Footer text' do
+      Mailer.deliver_issue_edit(Journal.find(2))
+      html = Nokogiri::HTML5(html_part.body.decoded)
+      assert_includes html.at_css('body')['style'], 'font-family: sans-serif;'
+      assert_includes html.at_css('a[href]')['style'], 'color: #1864ab;'
+      assert_includes html.at_css('ul.details')['style'], 'margin-bottom: 1.5em;'
+      assert_includes html.at_css('span.footer')['style'], 'font-style: italic;'
+      assert_includes text_part.body.decoded, 'Footer text'
+      assert_not_includes text_part.body.decoded, 'font-style:'
+    end
+  end
+
   def test_from_header
     with_settings :mail_from => 'redmine@example.net' do
       Mailer.deliver_test_email(User.find(1))

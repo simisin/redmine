@@ -16,9 +16,6 @@ gem 'json', '3.3.0', require: false
 gem 'rouge', '~> 5.0'
 gem 'mini_mime', '~> 1.1.0'
 gem "actionpack-xml_parser"
-gem 'roadie-rails', '~> 3.4.0'
-# css_parser 3.3.0 fixes SSRF, local-file read, and ReDoS advisories.
-gem 'css_parser', '>= 3.3.0', require: false
 gem 'marcel', '>= 1.2.1', '< 2.0'
 gem 'mail', '~> 2.9.0', '>= 2.9.1'
 gem 'nokogiri', '~> 1.19.7'

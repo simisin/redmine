@@ -17,16 +17,14 @@
 # along with this program; if not, write to the Free Software
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
-require 'roadie'
-
 class Mailer < ActionMailer::Base
   layout 'mailer'
   helper :application
   helper :issues
+  helper :mailer
   helper :custom_fields
 
   include Redmine::I18n
-  include Roadie::Rails::Automatic
 
   class DeliveryJob < ActionMailer::MailDeliveryJob
     include Redmine::JobWrapper
