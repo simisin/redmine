@@ -6,6 +6,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import quote
@@ -46,6 +47,9 @@ class RepositoryTest(unittest.IsolatedAsyncioTestCase):
             ALTER TABLE repositories ADD COLUMN git_host_checkpoint_ref TEXT DEFAULT 'refs/heads/main';
             ALTER TABLE repositories ADD COLUMN git_host_checkpoint_sha TEXT;
             ALTER TABLE repositories ADD COLUMN url TEXT;
+            ALTER TABLE changesets ADD COLUMN committer TEXT DEFAULT 'Fixture <private@example.invalid>';
+            ALTER TABLE changesets ADD COLUMN commit_date TEXT DEFAULT '2026-01-01';
+            CREATE TABLE changes(changeset_id INTEGER);
             DELETE FROM changesets;
         """)
         with self.db:
@@ -134,10 +138,13 @@ class RepositoryTest(unittest.IsolatedAsyncioTestCase):
         await self.get(headers=self.oauth, expected=403)
         self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_project view_changesets';")
         self.assertIn("Initial", (await self.get(headers=self.oauth)).text)
-        for path in ("browse", "entry/original", "diff", "raw/original", "changes/original"):
+        for path in ("browse", "entry/original", "diff", "raw/original", "changes/original",
+                     "diff.diff", "annotate/original", "statistics", "graph?graph=commits_per_month"):
             await self.get("/1/" + path, headers=self.oauth, expected=403)
         self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_project browse_repository';")
         self.assertNotIn("Revisions", (await self.get(headers=self.oauth)).text)
+        lines = await self.get("/1/annotate/original", headers=self.oauth)
+        self.assertNotIn(f'href="{self.base}/1/revisions/{self.head}"', lines.text)
         await self.get("/1/revisions", headers=self.oauth, expected=403)
         await self.get("/1/revisions/" + self.head, headers=self.oauth, expected=403)
         self.db.executescript("DELETE FROM enabled_modules WHERE name='repository';")
@@ -165,7 +172,9 @@ class RepositoryTest(unittest.IsolatedAsyncioTestCase):
         with self.db:
             self.insert(future, "Future")
         await self.get("/1/revisions/" + future, expected=404)
+        await self.get("/1/diff?rev_to=" + future, expected=404)
         self.assertNotIn("Future", (await self.get("/1/revisions")).text)
+        self.assertEqual(2, sum((await self.get("/1/graph?graph=commits_per_author")).json()["commits"]))
         self.registry.chmod(0o644)
         await self.get(expected=503)
 
@@ -181,3 +190,143 @@ class RepositoryTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(reader.Git, "blob", changed):
             response = await self.get("/1/raw/original", expected=403)
             self.assertFalse(response.content)
+
+    async def test_compare_both_directions_and_download_patch(self):
+        log = await self.get("/main/changes/original")
+        self.assertIn('action="/projects/cookbook/repository/1/diff/original"', log.text)
+        self.assertIn(f'<option value="{self.first}" selected>', log.text)
+        target = f"/main/diff/original?rev={self.head}&rev_to={self.first}"
+        inline = await self.get(target)
+        self.assertIn("-one", inline.text)
+        self.assertIn("+two", inline.text)
+        reverse = await self.get(f"/1/revisions/{self.first}/diff?rev_to={self.head}")
+        self.assertIn("+one", reverse.text)
+        self.assertIn("-two", reverse.text)
+        self.assertIn("No changes", (await self.get("/1/diff?rev_to=" + self.head)).text)
+        split = await self.get(target + "&type=sbs")
+        self.assertIn('class="split"', split.text)
+        self.assertIn('<td class="code del"><code>one</code>', split.text)
+        self.assertIn('<td class="code add"><code>two</code>', split.text)
+        self.assertIn(f"rev_to={self.first}&amp;format=diff", split.text)
+        raw = await self.get(target + "&format=diff")
+        self.assertEqual("text/x-patch", raw.headers["content-type"])
+        self.assertIn("attachment;", raw.headers["content-disposition"])
+        expected = git("diff", self.first, self.head, "--", "original", cwd=self.work)
+        self.assertEqual(expected + "\n", raw.text)
+        self.assertEqual(raw.content, (await self.get(target.replace("/diff/", "/diff.diff/"))).content)
+        full = await self.get("/1/diff?type=sbs")
+        self.assertIn("&lt;script&gt;", full.text)
+        self.assertNotIn("<script>", full.text)
+
+    async def test_annotation_previous_revision_unicode_and_limits(self):
+        current = await self.get("/1/annotate/original")
+        self.assertIn(f'href="{self.base}/1/revisions/{self.first}/annotate/original"', current.text)
+        self.assertIn('<code>two</code>', current.text)
+        self.assertIn('href="#L1"', current.text)
+        self.assertIn("Fixture", current.text)
+        self.assertNotIn("@example", current.text)
+        old = await self.get(f"/1/revisions/{self.first}/annotate/original")
+        self.assertIn("<code>one</code>", old.text)
+        self.assertNotIn(">Previous<", old.text)
+        escaped = await self.get("/1/annotate/" + quote(self.name))
+        self.assertIn("&lt;script&gt;", escaped.text)
+        self.assertNotIn("<script>", escaped.text)
+        self.assertIn("literal\\value\r+continued", (await self.get("/1/annotate/src/%2A")).text)
+        self.assertIn("No annotation", (await self.get("/1/annotate/src/binary")).text)
+        self.db.executescript("INSERT INTO settings VALUES('file_max_size_displayed','0');")
+        self.assertIn("No annotation", (await self.get("/1/annotate/original")).text)
+        await self.get("/1/annotate", expected=404)
+        await self.get("/1/annotate/src", expected=404)
+
+    async def test_annotation_tracks_renamed_source(self):
+        name = "src/renamed file.txt"
+        git("mv", "original", name, cwd=self.work)
+        (self.work / name).write_text("two\nok\n")
+        git("commit", "-am", "Rename", cwd=self.work)
+        git("push", "origin", "main", cwd=self.work)
+        latest = git("rev-parse", "HEAD", cwd=self.work)
+        with self.db:
+            self.insert(latest, "Rename")
+            self.db.execute("UPDATE repositories SET git_host_checkpoint_sha=?", (latest,))
+        response = await self.get("/1/annotate/" + quote(name))
+        self.assertIn('id="L2"', response.text)
+        self.assertIn(f"/revisions/{self.head}/annotate/original", response.text)
+        self.assertIn(f"/revisions/{self.first}/annotate/original", response.text)
+
+    async def test_statistics_use_calendar_days_and_distinct_commits(self):
+        self.db.executescript("""
+            UPDATE changesets SET commit_date='2025-12-31' WHERE comments='Initial';
+            UPDATE changesets SET user_id=21 WHERE comments<>'Initial';
+            UPDATE users SET firstname='Mapped',lastname='User' WHERE id=21;
+            INSERT INTO changes SELECT id FROM changesets WHERE comments='Initial';
+            INSERT INTO changes SELECT id FROM changesets WHERE comments='Initial';
+        """)
+        with patch("python_core_repository_stats.local_day", return_value=date(2026, 1, 12)):
+            response = await self.get("/1/graph.json?graph=commits_per_month")
+            self.assertTrue(response.headers["content-type"].startswith("application/json"))
+            data = response.json()
+            self.assertEqual(12, len(data["labels"]))
+            self.assertEqual(["December", "January"], data["labels"][-2:])
+            self.assertEqual([1, 1], data["commits"][-2:])
+            self.assertEqual([2, 0], data["changes"][-2:])
+        by_author = (await self.get("/1/graph?graph=commits_per_author")).json()
+        self.assertEqual(10, len(by_author["labels"]))
+        self.assertEqual(["Fixture", "Mapped User"], by_author["labels"][-2:])
+        self.assertEqual([2, 0], by_author["changes"][-2:])
+        chart = await self.get("/1/statistics")
+        self.assertIn("Commits per month", chart.text)
+        self.assertIn("Mapped User", chart.text)
+        self.assertNotIn("@example", chart.text)
+
+    async def test_strict_comparison_and_graph_parameters(self):
+        for query in ("rev_to=HEAD", "rev_to=", "type=unknown", "format=zip", "rev_to=abc&rev_to=abc"):
+            await self.get("/1/diff?" + query, expected=400)
+        await self.get("/1/diff?rev_to=" + "1" * 40, expected=404)
+        await self.get("/1/entry/original?rev_to=" + self.first, expected=400)
+        await self.get("/1/graph?graph=unknown", expected=404)
+        await self.get("/1/statistics/other", expected=404)
+        await self.get("/1/raw.diff/original", expected=404)
+
+    async def test_recheck_comparison_base_after_git(self):
+        original = reader.Git.diff
+
+        def changed(git_reader, path, rev_to):
+            data = original(git_reader, path, rev_to)
+            with self.db:
+                self.db.execute("DELETE FROM changesets WHERE scmid=?", (rev_to,))
+            return data
+
+        with patch.object(reader.Git, "diff", changed):
+            result = await self.get("/1/diff?format=diff&rev_to=" + self.first, expected=404)
+            self.assertFalse(result.content)
+
+    async def test_attribution_and_statistics_require_imported_history(self):
+        with self.db:
+            self.db.execute("DELETE FROM changesets WHERE scmid=?", (self.first,))
+        await self.get("/1/annotate/original", expected=404)
+        await self.get("/1/statistics", expected=503)
+        await self.get("/1/graph?graph=commits_per_month", expected=503)
+        await self.get("/1/diff?rev_to=" + self.first, expected=404)
+
+    async def test_final_line_replacement_and_author_labels(self):
+        git("config", "user.name", "unknown@example.invalid", cwd=self.work)
+        (self.work / "original").write_text("after")
+        git("commit", "-am", "No newline", cwd=self.work)
+        source = git("rev-parse", "HEAD", cwd=self.work)
+        (self.work / "original").write_text("replacement")
+        git("commit", "-am", "Replace", cwd=self.work)
+        git("push", "origin", "main", cwd=self.work)
+        target = git("rev-parse", "HEAD", cwd=self.work)
+        with self.db:
+            self.insert(source, "No newline")
+            self.insert(target, "Replace")
+            self.db.execute("UPDATE repositories SET git_host_checkpoint_sha=?", (target,))
+        split = await self.get("/1/diff/original?type=sbs")
+        self.assertEqual(2, split.text.count("No newline at end of file"))
+        row = next(part for part in split.text.split("</tr>") if '<td class="code del">' in part)
+        self.assertIn("after", row)
+        self.assertIn("replacement", row)
+        lines = await self.get("/1/annotate/original")
+        self.assertIn("Unknown", lines.text)
+        self.assertNotIn("@example", lines.text)
+        self.assertIn("replacement", lines.text)

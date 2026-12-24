@@ -1,17 +1,21 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Authenticated views of Git repositories imported by the signed push worker."""
 
+import json
 import re
 from dataclasses import dataclass
 from html import escape
 from urllib.parse import quote
 
+import python_core_repository_views as views
+from python_catalog import MAX_ROWS
 from python_core_auth import authenticated_snapshot
 from python_core_downloads import CSP, _disposition
 from python_core_issues import access_for_projects
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, query_parameters, visible_project,
 )
+from python_core_repository_stats import GRAPHS, charts, statistics
 from python_core_wiki_export import WikiDocument
 from python_core_wiki_render import MAX_OUTPUT, _start
 
@@ -21,7 +25,8 @@ ROUTE = re.compile(
     r"/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/repository"
     r"(?:/(?P<repo>[a-zA-Z0-9_-]{1,100})"
     rf"(?:/(?P<log>revisions)(?:/(?P<rev>{SHA}))?|/(?P<single>revision))?"
-    r"(?:/(?P<action>browse|show|entry|raw|changes|diff)(?:/(?P<path>.+))?)?)?"
+    r"(?:/(?P<action>browse|show|entry|raw|changes|annotate|diff|statistics|graph)"
+    r"(?P<extension>\.diff|\.json)?(?:/(?P<path>.+))?)?)?"
 )
 ELIGIBLE = """r.type='Repository::Git' AND r.git_host_reference_only=1
     AND r.git_host_checkpoint_ref IS NOT NULL AND EXISTS (
@@ -56,7 +61,18 @@ class Selection:
     action: str
 
 
-def _select(db, caller, route, rev):
+@dataclass(frozen=True)
+class Request:
+    path: str
+    rev: str | None
+    rev_to: str | None
+    page: int | None
+    mode: str
+    patch: bool
+    graph: str | None
+
+
+def _select(db, caller, route, request):
     project = visible_project(db, route["key"], caller)
     pid = project["id"]
     access = access_for_projects(db, [pid], caller, issue_projects=set(), time_projects=set())
@@ -82,11 +98,12 @@ def _select(db, caller, route, rev):
     if len(rows) != 1:
         raise ProjectNotFound
     rid, identifier, url, ref, head = rows[0]
-    if rev and rev != head and not db.execute(
-            "SELECT 1 FROM changesets WHERE repository_id=? AND scmid=?", (rid, rev)).fetchone():
-        raise ProjectNotFound
+    for sha in (request.rev, request.rev_to):
+        if sha and sha != head and not db.execute(
+                "SELECT 1 FROM changesets WHERE repository_id=? AND scmid=?", (rid, sha)).fetchone():
+            raise ProjectNotFound
     return Selection(caller.uid, pid, project["name"], rid, identifier or str(rid), url, ref, head,
-                     rev or head, browse, history, action)
+                     request.rev or head, browse, history, action)
 
 
 def _messages(db, rid, ids):
@@ -101,34 +118,71 @@ def _messages(db, rid, ids):
     return result
 
 
+def _check_annotations(db, rid, lines):
+    # Git follows renames into older commits. Link only to imported changesets.
+    ids = {sha for sha, _, _, _ in lines}
+    ids.update(previous[0] for _, _, previous, _ in lines if previous)
+    ordered = sorted(ids)
+    for start in range(0, len(ordered), MAX_ROWS):
+        batch = ordered[start:start + MAX_ROWS]
+        rows = db.execute(f"""SELECT scmid FROM changesets WHERE repository_id=?
+            AND scmid IN ({','.join('?' for _ in batch)})""", (rid, *batch))
+        if {row[0] for row in rows} != set(batch):
+            raise ProjectNotFound
+
+
 def _request(route, query):
     path = route["path"] or ""
     if path and not valid_path(path):
         raise ProjectNotFound
-    if not path and route["action"] in ("entry", "raw", "changes"):
+    action = route["action"]
+    if not path and action in ("entry", "raw", "changes", "annotate"):
         raise ProjectNotFound
-    if route["action"] and (route["single"] or route["log"] and not route["rev"]):
+    if action and (route["single"] or route["log"] and not route["rev"]):
         raise ProjectNotFound
-    params = query_parameters(query, {"rev", "page"})
+    extension = route["extension"]
+    if extension and (action, extension) not in (("graph", ".json"), ("diff", ".diff")):
+        raise ProjectNotFound
+    if action in ("statistics", "graph"):
+        if route["rev"] or path:
+            raise ProjectNotFound
+        params = query_parameters(query, {"graph"} if action == "graph" else set())
+        if action == "graph" and params.get("graph") not in GRAPHS:
+            raise ProjectNotFound
+    elif action == "diff":
+        params = query_parameters(query, {"rev", "rev_to", "type", "format"})
+        if params.get("type", "inline") not in ("inline", "sbs"):
+            raise InvalidProjectQuery
+        if params.get("format", "html") not in ("html", "diff") or extension and "format" in params:
+            raise InvalidProjectQuery
+    else:
+        params = query_parameters(query, {"rev", "page"})
     rev = route["rev"] or params.get("rev")
     if route["rev"] and "rev" in params:
         raise InvalidProjectQuery
-    if rev is not None and not re.fullmatch(SHA, rev):
-        raise InvalidProjectQuery
+    for sha in (rev, params.get("rev_to")):
+        if sha is not None and not re.fullmatch(SHA, sha):
+            raise InvalidProjectQuery
     page = params.get("page", "1")
     if not re.fullmatch("[1-9][0-9]{0,3}", page) or int(page) > LAST_PAGE:
         raise InvalidProjectQuery
-    return path, rev, int(page), "page" in params
+    return Request(path, rev, params.get("rev_to"), int(page) if "page" in params else None,
+                   params.get("type", "inline"), extension == ".diff" or params.get("format") == "diff",
+                   params.get("graph"))
 
 
 def read_repository(database, credential, route, query, registry, root, overview):
     # Only this opt-in backend requires the Linux worker's mirror and process primitives.
     from python_core_repository_git import Git, mirror, worker
 
-    path, rev, page, paged = _request(route, query)
+    request = _request(route, query)
+    path = request.path
     with authenticated_snapshot(database, credential) as (db, caller):
-        repo = _select(db, caller, route, rev)
-    if paged and repo.action not in ("revisions", "changes"):
+        repo = _select(db, caller, route, request)
+        if repo.action == "annotate":
+            setting = db.execute("SELECT value FROM settings WHERE name='file_max_size_displayed'").fetchone()
+            size = int(setting[0]) * 1024 if setting else views.PREVIEW_BYTES
+    if request.page and repo.action not in ("revisions", "changes"):
         raise InvalidProjectQuery
     ids, more, content = [], False, None
     try:
@@ -138,12 +192,16 @@ def read_repository(database, credential, route, query, registry, root, overview
             content = git.tree(path)
         elif repo.action in ("entry", "raw"):
             content = git.blob(path)
+        elif repo.action == "annotate":
+            content = git.annotate(path, min(size, views.PREVIEW_BYTES), views.PREVIEW_LINES)
+        elif repo.action in ("statistics", "graph"):
+            content = git.history_ids()
         elif repo.action in ("changes", "revisions"):
-            ids, more = git.revisions(path, page)
+            ids, more = git.revisions(path, request.page or 1)
         elif repo.action == "revision":
             ids = [repo.revision]
         elif repo.action == "diff":
-            content = git.diff(path)
+            content = git.diff(path, request.rev_to)
         else:
             raise ProjectNotFound
         if binding != mirror(registry, root, repo):
@@ -151,18 +209,30 @@ def read_repository(database, credential, route, query, registry, root, overview
     except worker.SyncError as error:
         raise ValueError("Mirror read failed") from error
     with authenticated_snapshot(database, credential, record_usage=False) as (db, caller):
-        if repo != _select(db, caller, route, rev):
+        if repo != _select(db, caller, route, request):
             raise ProjectUnavailable
         messages = _messages(db, repo.id, ids)
-    if repo.action == "raw":
-        return content, [(b"content-type", b"application/octet-stream"), (b"cache-control", b"private, no-store"),
-                         (b"content-disposition", _disposition(path.split("/")[-1], "", attachment=True)),
+        if repo.action == "annotate":
+            _check_annotations(db, repo.id, content)
+        elif repo.action in ("statistics", "graph"):
+            content = statistics(db, repo, content)
+    if repo.action == "raw" or request.patch:
+        if request.patch:
+            suffix = f"_r{request.rev_to}" if request.rev_to else ""
+            name, media = f"changeset_r{repo.revision}{suffix}.diff", b"text/x-patch"
+        else:
+            name, media = path.split("/")[-1], b"application/octet-stream"
+        return content, [(b"content-type", media), (b"cache-control", b"private, no-store"),
+                         (b"content-disposition", _disposition(name, "", attachment=True)),
                          (b"x-content-type-options", b"nosniff"), (b"content-security-policy", CSP)]
-    document = _render(route, repo, path, content, messages, ids, page, more and page < LAST_PAGE, overview)
+    if request.graph:
+        document = WikiDocument(json.dumps(content[request.graph]).encode(), "json", None)
+    else:
+        document = _render(route, repo, request, content, messages, ids, more, overview)
     return document.content, document.headers()
 
 
-STYLE = """
+STYLE = views.STYLE + """
 body{max-width:78rem;background:#f4f7fb;color:#19324b}
 header,nav,.row{display:flex;align-items:center;flex-wrap:wrap;gap:.65rem}
 header{justify-content:space-between}h1{font-size:1.5rem;margin:.5rem 0}
@@ -202,23 +272,9 @@ def _directory(entries, path, revision):
     return "".join(rows) or '<div class="row">Empty directory</div>'
 
 
-def _preview(data, diff):
-    if not data:
-        return '<div class="row">No changes</div>' if diff else '<div class="row">Empty file</div>'
-    if b"\0" in data or len(data) > 512 * 1024 or data.count(b"\n") > 12000:
-        return '<div class="row">Preview unavailable for binary or large content.</div>'
-    text = escape(data.decode("utf-8", "replace"), quote=False)
-    if diff:
-        lines = []
-        styles = {"+": "add", "-": "del"}
-        for line in text.removesuffix("\n").split("\n"):
-            style = "hunk" if line.startswith("@@") else styles.get(line[:1], "")
-            lines.append(f'<span class="{style}">{line or " "}</span>')
-        text = "".join(lines)
-    return f'<pre tabindex="0"><code>{text}</code></pre>'
-
-
-def _render(route, repo, path, content, messages, ids, page, more, overview):
+def _render(route, repo, request, content, messages, ids, more, overview):
+    path, page = request.path, request.page or 1
+    more = more and page < LAST_PAGE
     project = "/projects/" + route["key"]
     base = f"{project}/repository/{repo.id}"
     revision = f"{base}/revisions/{repo.revision}"
@@ -231,6 +287,7 @@ def _render(route, repo, path, content, messages, ids, page, more, overview):
     if repo.browse:
         parts.append(f'<a href="{revision}/browse">Files</a>')
         parts.append(f'<a href="{revision}/diff">Diff</a>')
+        parts.append(f'<a href="{base}/statistics">Statistics</a>')
     if repo.history:
         parts.append(f'<a href="{base}/revisions">Revisions</a>')
         parts.append(f'<a href="{revision}">Commit</a>')
@@ -244,7 +301,9 @@ def _render(route, repo, path, content, messages, ids, page, more, overview):
             parent = quote("/".join(segments[:index]))
             parts.append(f'<a href="{revision}/browse/{parent}">{escape(name)}</a> /')
         parts.append(f'<strong>{escape(segments[-1])}</strong>')
-        if repo.action == "entry":
+        if repo.action in ("entry", "annotate"):
+            other, label = ("annotate", "Annotate") if repo.action == "entry" else ("entry", "Source")
+            parts.append(f'<a href="{revision}/{other}/{quote(path)}">{label}</a>')
             parts.append(f'<a href="{revision}/raw/{quote(path)}">Download</a>')
         if repo.history:
             parts.append(f'<a href="{base}/changes/{quote(path)}?rev={repo.revision}">History</a>')
@@ -252,9 +311,18 @@ def _render(route, repo, path, content, messages, ids, page, more, overview):
     parts.append("<section>")
     if repo.action in ("browse", "show"):
         parts.append(_directory(content, path, revision))
-    elif repo.action in ("entry", "diff"):
-        parts.append(_preview(content, repo.action == "diff"))
+    elif repo.action == "entry":
+        parts.append(views.preview(content))
+    elif repo.action == "diff":
+        parts.append(views.diff_actions(revision, request))
+        parts.append(views.preview(content, request.mode))
+    elif repo.action == "annotate":
+        parts.append(views.annotations(content, base, repo.history, valid_path))
+    elif repo.action == "statistics":
+        parts.append(charts(content, base))
     else:
+        if repo.browse:
+            parts.append(views.comparison(base, path, ids, messages))
         for sha in ids:
             date, message = messages[sha]
             url = f"{base}/revisions/{sha}"
