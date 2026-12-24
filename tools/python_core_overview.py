@@ -17,6 +17,7 @@ from python_core_issues import _marks
 from python_core_membership_writes import bounded_rows
 from python_core_project_lifecycle import controls
 from python_core_project_tree import permitted
+from python_core_repositories import has_repository
 from python_core_projects import _visible_trackers, add_custom_fields
 from python_core_wiki_export import _render
 from python_core_wiki_render import _start
@@ -113,13 +114,16 @@ def _navigation(db, pid, context, enabled):
         ("time_entries", "Spent time", "time_entries"), ("news", "News", "news"),
         ("documents", "Documents", "documents"), ("messages", "Forums", "boards"),
         ("files", "Files", "files"), ("wiki", "Wiki", "wiki"), ("roadmap", "Roadmap", "roadmap"),
-        ("settings", "Settings", "settings"),
+        ("repository", "Repository", "repository"), ("settings", "Settings", "settings"),
     ):
         if kind not in enabled:
             continue
         if kind == "wiki":
             if not context.access.permits(pid, "view_wiki_pages") or not db.execute(
                     "SELECT 1 FROM enabled_modules WHERE project_id=? AND name='wiki'", (pid,)).fetchone():
+                continue
+        elif kind == "repository":
+            if not has_repository(db, pid, context.access):
                 continue
         elif kind == "settings":
             if not context.access.permits(pid, "edit_project"):

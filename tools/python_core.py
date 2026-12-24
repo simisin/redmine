@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote_to_bytes, urlsplit
+from urllib.parse import quote, unquote_to_bytes, urlsplit
 
 from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired, catalog_document
 from python_core_account import ACCOUNT_PATH, read_account
@@ -40,6 +40,7 @@ from python_core_field_admin import FIELD_ADMIN, field_admin, field_methods
 from python_core_workflow_admin import WORKFLOW_ADMIN, WORKFLOW_LIMIT, workflow_admin, workflow_methods
 from python_core_role_admin import ROLE_ADMIN, role_admin, role_methods
 from python_core_project_writes import PROJECT_ACTION_PATH, change_project
+from python_core_repositories import ROUTE as REPOSITORY, read_repository
 from python_core_projects import (
     PROJECT_PATH, InvalidProjectQuery, ProjectNotFound, ProjectQuery, ProjectUnavailable, read_projects, resource_snapshot,
 )
@@ -128,6 +129,7 @@ class PythonCore:
                  relation_mode: str = "off", category_mode: str = "off", version_mode: str = "off",
                  wiki_mode: str = "off", wiki_write_mode: str = "off", wiki_action_mode: str = "off",
                  directory_mode: str = "off", project_admin_mode: str = "off", project_delete_mode: str = "off",
+                 repository_mode: str = "off", registry: Path | None = None, mirror_root: Path | None = None,
                  overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
                  forum_mode: str = "off", forum_write_mode: str = "off",
                  news_mode: str = "off", document_mode: str = "off",
@@ -152,7 +154,7 @@ class PythonCore:
         if public_scheme not in (None, "http", "https"):
             raise ValueError("Invalid public scheme")
         self.public_scheme = public_scheme
-        modes = (account_mode, project_mode, issue_mode, agile_write_mode, issue_write_mode, issue_update_mode, issue_delete_mode,
+        modes = (repository_mode, account_mode, project_mode, issue_mode, agile_write_mode, issue_write_mode, issue_update_mode, issue_delete_mode,
                  time_entry_mode, query_mode, query_write_mode,
                  roadmap_mode, roadmap_write_mode, field_admin_mode, field_admin_write_mode,
                  membership_mode, role_mode, role_write_mode, workflow_mode, workflow_write_mode,
@@ -209,6 +211,10 @@ class PythonCore:
         self.directory_mode = directory_mode
         self.project_admin_mode = project_admin_mode
         self.project_delete_mode = project_delete_mode
+        if repository_mode != "off" and (not registry or not mirror_root):
+            raise ValueError("The repository browser requires a registry and a mirror root")
+        self.repository_mode = repository_mode
+        self.registry, self.mirror_root = registry, mirror_root
         self.overview_mode = overview_mode
         self.activity_mode = activity_mode
         self.preference_write_mode = preference_write_mode
@@ -331,6 +337,7 @@ class PythonCore:
         deletion = deletion_route(path, method) if self.project_delete_mode != "off" else None
         if directory or management or deletion:
             settings = None
+        repository = REPOSITORY.fullmatch(path) if self.repository_mode != "off" else None
         overview = OVERVIEW.fullmatch(path) if self.overview_mode != "off" else None
         if overview and not overview["bookmark"] and method not in ("GET", "HEAD"):
             overview = None
@@ -399,11 +406,13 @@ class PythonCore:
         if linked and reader is read_issue_list and method in ("GET", "HEAD"):
             issue_form = None
             creating = False
-        dynamic = (project or action or resource or queries or time_entry or time_issue or linked or relation or membership
+        dynamic = (repository or project or action or resource or queries or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or fields or watcher or binary or download
                    or document_upload or comment or wiki_action or editor or issue_form or query_form
                    or bulk or delete_form or menu or time_page or wizard or admin_page)
         expected = encoded_download_path(download) if download and download.re is DOWNLOAD_PATH else path.encode()
+        if repository:
+            expected = quote(path).encode("ascii")
         raw = scope.get("raw_path", expected)
         wiki_view = linked and reader in (read_wiki_history, read_wiki_view)
         issue_view = linked and reader in (read_issue_view, read_issue_list, read_gantt, read_calendar)
@@ -612,7 +621,7 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
-            if (watcher or resource_write or download or wiki_view or issue_view or editing) and not credentials and not (
+            if (repository or watcher or resource_write or download or wiki_view or issue_view or editing) and not credentials and not (
                     group_page and profile_request(group_page, method)):
                 return await respond(401)
             allow_other = False
@@ -621,7 +630,9 @@ class PythonCore:
                     return await respond(403)
                 header = credentials[0][0]
                 mode = "off"
-                if settings:
+                if repository:
+                    mode = self.repository_mode
+                elif settings:
                     mode = self.project_mode
                 elif deletion:
                     mode = self.project_delete_mode
@@ -752,6 +763,12 @@ class PythonCore:
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
                     storage = self.files if credential and _accepts(self.attachment_write_mode, credential[0]) else None
+                    if repository:
+                        body, extra = await asyncio.to_thread(
+                            read_repository, self.database, credential, repository, raw_query,
+                            self.registry, self.mirror_root, _accepts(self.overview_mode, header),
+                        )
+                        return await respond(200, body, extra)
                     if file_page or roadmap:
                         file_writes = (self.files is not None and _accepts(self.file_write_mode, header)
                                        and _accepts(self.attachment_write_mode, header))
@@ -766,6 +783,7 @@ class PythonCore:
                             "management": self.project_admin_mode, "deletion": self.project_delete_mode,
                             "directory": self.directory_mode, "creation": self.project_write_mode,
                             "overview": self.overview_mode, "activity": self.activity_mode,
+                            "repository": self.repository_mode,
                             "preferences": self.preference_write_mode, "settings": self.project_mode,
                             "issues": self.issue_mode, "wiki": self.wiki_mode, "time_entries": self.time_entry_mode,
                             "news": self.news_mode, "documents": self.document_mode, "messages": self.forum_mode,
@@ -1190,6 +1208,9 @@ def create_app() -> PythonCore:
         project_delete_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_DELETE_MODE", "off"),
         project_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_ADMIN_MODE", "off"),
         directory_mode=os.environ.get("REDMINE_PYTHON_CORE_DIRECTORY_MODE", "off"),
+        repository_mode=os.environ.get("REDMINE_PYTHON_CORE_REPOSITORY_MODE", "off"),
+        registry=Path(registry) if (registry := os.environ.get("REDMINE_GIT_SYNC_REGISTRY")) else None,
+        mirror_root=Path(root) if (root := os.environ.get("REDMINE_GIT_SYNC_MIRROR_ROOT")) else None,
         overview_mode=os.environ.get("REDMINE_PYTHON_CORE_OVERVIEW_MODE", "off"),
         activity_mode=os.environ.get("REDMINE_PYTHON_CORE_ACTIVITY_MODE", "off"),
         preference_write_mode=os.environ.get("REDMINE_PYTHON_CORE_PREFERENCE_WRITE_MODE", "off"),

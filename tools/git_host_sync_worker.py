@@ -361,6 +361,11 @@ def run_bounded(
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise SyncError(failure_code) from exc
+    return bounded_output(process, timeout, output_limit, failure_code)
+
+
+def bounded_output(process: subprocess.Popen[bytes], timeout: float, output_limit: int, failure_code: str) -> tuple[int, bytes]:
+    """Drain one isolated process group with a deadline and a hard output limit."""
     assert process.stdout is not None
     output = bytearray()
     deadline = time.monotonic() + timeout
