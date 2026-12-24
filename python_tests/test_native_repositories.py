@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Read signed-push checkpoints through the standalone HTTP application."""
 
+import asyncio
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -49,13 +51,17 @@ class RepositoryTest(unittest.IsolatedAsyncioTestCase):
             ALTER TABLE repositories ADD COLUMN url TEXT;
             ALTER TABLE changesets ADD COLUMN committer TEXT DEFAULT 'Fixture <private@example.invalid>';
             ALTER TABLE changesets ADD COLUMN commit_date TEXT DEFAULT '2026-01-01';
-            CREATE TABLE changes(changeset_id INTEGER);
+            CREATE TABLE changes(changeset_id INTEGER,action TEXT,path TEXT);
+            CREATE TABLE changeset_parents(changeset_id INTEGER,parent_id INTEGER);
             DELETE FROM changesets;
         """)
         with self.db:
             self.db.execute("UPDATE repositories SET url=?,git_host_checkpoint_sha=?", (str(self.mirror), self.head))
             for sha, text in ((self.first, "Initial"), (self.head, "Second <unsafe>\n\nLonger description")):
                 self.insert(sha, text)
+            self.change = self.db.execute("SELECT id FROM changesets WHERE scmid=?", (self.head,)).fetchone()[0]
+            self.db.execute("INSERT INTO changeset_parents SELECT ?,id FROM changesets WHERE scmid=?",
+                            (self.change, self.first))
         self.registry = root / "registry"
         self.registry.write_text(json.dumps({"version": 1, "repositories": {"1": str(self.mirror)}}))
         self.registry.chmod(0o600)
@@ -66,6 +72,17 @@ class RepositoryTest(unittest.IsolatedAsyncioTestCase):
             overview_mode="oauth+api-key", repository_mode="oauth+api-key", registry=self.registry,
             mirror_root=self.mirror.parent))
         self.base = "/projects/cookbook/repository"
+        self.detail = f"{self.base}/1/revisions/{self.head}"
+        self.endpoint = self.detail + "/issues"
+
+    async def enable_links(self, mode="oauth+api-key"):
+        self.db.executescript("UPDATE roles SET permissions=permissions || '- :manage_related_issues\n' WHERE id=9;")
+        self.client = await self.enterAsyncContext(self.core._account_client(
+            issue_mode="oauth+api-key", overview_mode="oauth+api-key", repository_mode="oauth+api-key",
+            repository_write_mode=mode, registry=self.registry, mirror_root=self.mirror.parent))
+
+    def linked(self):
+        return list(self.db.execute("SELECT changeset_id,issue_id FROM changesets_issues ORDER BY 1,2"))
 
     def insert(self, sha, message):
         self.db.execute("""INSERT INTO changesets(repository_id,revision,scmid,comments,committed_on)
@@ -174,6 +191,7 @@ class RepositoryTest(unittest.IsolatedAsyncioTestCase):
         await self.get("/1/revisions/" + future, expected=404)
         await self.get("/1/diff?rev_to=" + future, expected=404)
         self.assertNotIn("Future", (await self.get("/1/revisions")).text)
+        self.assertNotIn(future, (await self.get("/1/revisions/" + self.head)).text)
         self.assertEqual(2, sum((await self.get("/1/graph?graph=commits_per_author")).json()["commits"]))
         self.registry.chmod(0o644)
         await self.get(expected=503)
@@ -258,8 +276,8 @@ class RepositoryTest(unittest.IsolatedAsyncioTestCase):
             UPDATE changesets SET commit_date='2025-12-31' WHERE comments='Initial';
             UPDATE changesets SET user_id=21 WHERE comments<>'Initial';
             UPDATE users SET firstname='Mapped',lastname='User' WHERE id=21;
-            INSERT INTO changes SELECT id FROM changesets WHERE comments='Initial';
-            INSERT INTO changes SELECT id FROM changesets WHERE comments='Initial';
+            INSERT INTO changes(changeset_id) SELECT id FROM changesets WHERE comments='Initial';
+            INSERT INTO changes(changeset_id) SELECT id FROM changesets WHERE comments='Initial';
         """)
         with patch("python_core_repository_stats.local_day", return_value=date(2026, 1, 12)):
             response = await self.get("/1/graph.json?graph=commits_per_month")
@@ -330,3 +348,185 @@ class RepositoryTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Unknown", lines.text)
         self.assertNotIn("@example", lines.text)
         self.assertIn("replacement", lines.text)
+
+    async def test_revision_metadata_and_visible_files(self):
+        with self.db:
+            self.db.executemany("INSERT INTO changes VALUES(?,?,?)",
+                                [(self.change, "A", self.name), (self.change, "D", "removed")])
+        detail = await self.get("/1/revisions/" + self.head)
+        self.assertIn(f"Parent {self.first[:12]}", detail.text)
+        self.assertIn(">Previous</a>", detail.text)
+        self.assertIn("Fixture", detail.text)
+        self.assertNotIn("private@example.invalid", detail.text)
+        self.assertIn("/entry/" + quote(self.name), detail.text)
+        self.assertIn("/diff/removed", detail.text)
+        first = await self.get("/main/revisions/" + self.first)
+        self.assertIn(f"Child {self.head[:12]}", first.text)
+        self.assertIn(">Next</a>", first.text)
+        self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_project view_changesets';")
+        limited = await self.get("/main/revisions/" + self.head, headers=self.oauth)
+        self.assertNotIn("Changed files", limited.text)
+
+    async def test_manual_links_json_xml_and_issue_backlinks(self):
+        await self.enable_links()
+        before = self.db.execute("SELECT * FROM issues ORDER BY id").fetchall()
+        result = await self.client.post(self.endpoint + ".json", headers=self.key, json={"issue_id": "#1"})
+        self.assertEqual(204, result.status_code)
+        self.assertEqual([(self.change, 1)], self.linked())
+        entry = await self.get("/main/revisions/" + self.head)
+        self.assertIn('href="/issues/1"', entry.text)
+        self.assertIn('</nav><div class="references"', entry.text)
+        self.assertIn("Lunch &amp; dinner", entry.text)
+        issue = await self.client.get("/issues/1", headers=self.key)
+        self.assertEqual(200, issue.status_code)
+        self.assertIn(f'href="/projects/1/repository/1/revisions/{self.head}"', issue.text)
+        self.assertIn("Second &lt;unsafe&gt;", issue.text)
+        self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_project view_issues';")
+        restricted = await self.client.get("/issues/1", headers=self.oauth)
+        self.assertEqual(200, restricted.status_code)
+        self.assertNotIn("Associated revisions", restricted.text)
+        duplicate = await self.client.post(self.endpoint + ".json", headers=self.key, data={"issue_id": "1"})
+        self.assertEqual(422, duplicate.status_code)
+        self.assertEqual({"errors": ["Issue is invalid"]}, duplicate.json())
+        for _ in range(2):
+            result = await self.client.delete(self.endpoint + "/1.xml", headers=self.key)
+            self.assertEqual(204, result.status_code)
+        self.assertFalse(self.linked())
+        xml = {**self.key, "Content-Type": "application/xml"}
+        result = await self.client.post(self.endpoint + ".xml", headers=xml, content="<issue_id>#1</issue_id>")
+        self.assertEqual(204, result.status_code)
+        self.assertEqual([(self.change, 1)], self.linked())
+        self.assertEqual(204, (await self.client.delete(self.endpoint + "/1.json", headers=self.key)).status_code)
+        self.assertFalse(self.linked())
+        self.assertEqual(before, self.db.execute("SELECT * FROM issues ORDER BY id").fetchall())
+
+    async def test_link_policy_and_private_issues(self):
+        await self.enable_links()
+        self.db.executescript("UPDATE roles SET issues_visibility='default';")
+        for value in (2, 3, 9999, "#x", None, True):
+            response = await self.client.post(self.endpoint + ".xml", headers=self.key, json={"issue_id": value})
+            self.assertEqual(422, response.status_code, value)
+            self.assertIn("<error>Issue is invalid</error>", response.text)
+        self.assertFalse(self.linked())
+        with self.db:
+            self.db.execute("INSERT INTO changesets_issues VALUES(?,2)", (self.change,))
+        self.assertNotIn("Sensitive issue", (await self.get("/1/revisions/" + self.head)).text)
+        self.assertEqual(204, (await self.client.delete(self.endpoint + "/2.json", headers=self.key)).status_code)
+        self.assertEqual([(self.change, 2)], self.linked())
+        child = await self.client.post(self.endpoint + ".xml", headers=self.key, data={"issue_id": "#4"})
+        self.assertEqual(204, child.status_code)
+        self.db.executescript("INSERT INTO settings VALUES('commit_cross_project_ref','1');")
+        other = await self.client.post(self.endpoint + ".json", headers=self.key, json={"issue_id": 3})
+        self.assertEqual(204, other.status_code)
+        self.assertEqual([(self.change, i) for i in (2, 3, 4)], self.linked())
+
+    async def test_write_mode_scope_and_closed_projects(self):
+        path = self.endpoint + ".json"
+        body = {"issue_id": 1}
+        self.assertEqual(404, (await self.client.post(path, headers=self.key, json=body)).status_code)
+        await self.enable_links("oauth")
+        self.assertEqual(403, (await self.client.post(path, headers=self.key, json=body)).status_code)
+        self.assertEqual(401, (await self.client.post(path, json=body)).status_code)
+        self.assertEqual(403, (await self.client.post(path, headers=self.oauth, json=body)).status_code)
+        self.db.executescript("UPDATE oauth_access_tokens SET scopes='manage_related_issues view_issues';")
+        self.assertEqual(204, (await self.client.post(path, headers=self.oauth, json=body)).status_code)
+        self.db.executescript("UPDATE projects SET status=5 WHERE id=1;")
+        self.assertEqual(403, (await self.client.delete(self.endpoint + "/1.json", headers=self.oauth)).status_code)
+        self.assertEqual([(self.change, 1)], self.linked())
+
+    async def test_link_form_origin_staleness_and_remove(self):
+        await self.enable_links()
+        headers = {**self.key, "Origin": "https://redmine.example"}
+
+        async def token():
+            detail = await self.client.get(self.detail, headers=self.key)
+            return re.search(r'name="revision" value="([0-9a-f]{64})"', detail.text)[1]
+
+        data = {"revision": await token(), "issue_id": "1"}
+        for origin in ("https://other.example", ""):
+            response = await self.client.post(self.endpoint, headers={**headers, "Origin": origin}, data=data)
+            self.assertEqual(403, response.status_code)
+        result = await self.client.post(self.endpoint, headers=headers, data=data)
+        self.assertEqual(302, result.status_code)
+        self.assertEqual(self.detail, result.headers["location"])
+        self.assertEqual(409, (await self.client.post(self.endpoint, headers=headers, data=data)).status_code)
+        unlink = {"revision": await token(), "_method": "delete"}
+        self.assertEqual(302, (await self.client.post(self.endpoint + "/1", headers=headers, data=unlink)).status_code)
+        self.assertFalse(self.linked())
+
+    async def test_duplicate_requests_and_transaction_failure(self):
+        await self.enable_links()
+        path = self.endpoint + ".json"
+        responses = await asyncio.gather(*(self.client.post(path, headers=self.key, json={"issue_id": 1})
+                                           for _ in range(2)))
+        self.assertEqual([204, 422], sorted(response.status_code for response in responses))
+        self.assertEqual([(self.change, 1)], self.linked())
+        self.db.executescript("""CREATE TRIGGER unrelated AFTER DELETE ON changesets_issues
+            BEGIN UPDATE issues SET subject='Unexpected' WHERE id=OLD.issue_id; END;""")
+        response = await self.client.delete(self.endpoint + "/1.json", headers=self.key)
+        self.assertEqual(503, response.status_code)
+        self.assertEqual([(self.change, 1)], self.linked())
+
+    async def test_large_collections_still_allow_navigation_and_removal(self):
+        await self.enable_links()
+        with self.db:
+            for iid in range(100, 357):
+                self.db.execute("INSERT INTO issues(id,project_id,subject,is_private) VALUES(?,1,'Extra',0)", (iid,))
+                self.db.execute("INSERT INTO changesets_issues VALUES(?,?)", (self.change, iid))
+                self.insert(f"{iid:040x}", "Past")
+                self.db.execute("INSERT INTO changesets_issues VALUES(last_insert_rowid(),1)")
+            self.db.execute("INSERT INTO changes VALUES(?, 'A', ?)", (self.change, 'x' * 12000))
+        with patch.object(reader, "MAX_HISTORY", 1):
+            detail = await self.get("/1/revisions/" + self.head)
+            self.assertIn("Showing the first 256 related issues.", detail.text)
+            self.assertNotIn('href="/issues/356"', detail.text)
+            self.assertNotIn("x" * 1025, detail.text)
+            self.assertIn("Child " + self.head[:12], (await self.get("/1/revisions/" + self.first)).text)
+        issue = await self.client.get("/issues/1", headers=self.key)
+        self.assertEqual(200, issue.status_code)
+        self.assertIn("Showing the latest 256 revisions.", issue.text)
+        result = await self.client.delete(self.endpoint + "/100.json", headers=self.key)
+        self.assertEqual(204, result.status_code)
+        updated = await self.get("/1/revisions/" + self.head)
+        self.assertIn('href="/issues/356"', updated.text)
+        self.assertNotIn('href="/issues/100"', updated.text)
+
+    async def test_revalidate_checkpoint_before_writing(self):
+        await self.enable_links()
+        original = reader.Git.run
+
+        def replace_checkpoint(instance, *args, **kwargs):
+            result = original(instance, *args, **kwargs)
+            with self.db:
+                self.db.execute("UPDATE repositories SET git_host_checkpoint_sha=?", (self.first,))
+            return result
+
+        with patch.object(reader.Git, "run", replace_checkpoint):
+            result = await self.client.post(self.endpoint + ".json", headers=self.key, json={"issue_id": 1})
+            self.assertEqual(403, result.status_code)
+        self.assertFalse(self.linked())
+
+    async def test_revalidate_role_before_writing(self):
+        await self.enable_links()
+        original = reader.Git.run
+
+        def revoke(instance, *args, **kwargs):
+            result = original(instance, *args, **kwargs)
+            self.db.executescript("UPDATE roles SET permissions='--- []' WHERE id=9;")
+            return result
+
+        with patch.object(reader.Git, "run", revoke):
+            result = await self.client.post(self.endpoint + ".json", headers=self.key, json={"issue_id": 1})
+            self.assertEqual(403, result.status_code)
+        self.assertFalse(self.linked())
+
+    async def test_link_rejects_malformed_inputs_and_wrong_methods(self):
+        await self.enable_links()
+        api = self.endpoint + ".json"
+        self.assertEqual(405, (await self.client.get(api, headers=self.key)).status_code)
+        self.assertEqual(405, (await self.client.post(self.endpoint + "/1.xml", headers=self.key, data={"x": "1"})).status_code)
+        for content in ('{"issue_id":1,"issue_id":2}', '{"issue_id":1,"admin":true}', '[]'):
+            result = await self.client.post(api, headers={**self.key, "Content-Type": "application/json"}, content=content)
+            self.assertEqual(400, result.status_code)
+        self.assertEqual(400, (await self.client.post(api + "?issue_id=1", headers=self.key, json={"issue_id": 1})).status_code)
+        self.assertFalse(self.linked())

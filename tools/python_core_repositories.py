@@ -7,26 +7,35 @@ from dataclasses import dataclass
 from html import escape
 from urllib.parse import quote
 
+import python_core_repository_issues as links
 import python_core_repository_views as views
 from python_catalog import MAX_ROWS
 from python_core_auth import authenticated_snapshot
 from python_core_downloads import CSP, _disposition
+from python_core_issue_includes import changeset_projects
 from python_core_issues import access_for_projects
 from python_core_projects import (
-    InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, query_parameters, visible_project,
+    InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, assignees, query_parameters, visible_project,
 )
 from python_core_repository_stats import GRAPHS, charts, statistics
+from python_core_wiki_editor import FORM_POLICY
 from python_core_wiki_export import WikiDocument
+from python_trackers_route import _id
 from python_core_wiki_render import MAX_OUTPUT, _start
 
 SHA = r"[0-9a-f]{40}"
 LAST_PAGE = 9999
+MAX_EDGES = 8
 ROUTE = re.compile(
     r"/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/repository"
     r"(?:/(?P<repo>[a-zA-Z0-9_-]{1,100})"
     rf"(?:/(?P<log>revisions)(?:/(?P<rev>{SHA}))?|/(?P<single>revision))?"
     r"(?:/(?P<action>browse|show|entry|raw|changes|annotate|diff|statistics|graph)"
     r"(?P<extension>\.diff|\.json)?(?:/(?P<path>.+))?)?)?"
+)
+LINK = re.compile(
+    r"/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/repository/(?P<repo>[a-zA-Z0-9_-]{1,100})"
+    rf"/revisions/(?P<rev>{SHA})/issues(?:/(?P<iid>[1-9][0-9]{{0,18}}))?(?:\.(?P<format>json|xml))?"
 )
 ELIGIBLE = """r.type='Repository::Git' AND r.git_host_reference_only=1
     AND r.git_host_checkpoint_ref IS NOT NULL AND EXISTS (
@@ -58,6 +67,7 @@ class Selection:
     revision: str
     browse: bool
     history: bool
+    manage: bool
     action: str
 
 
@@ -73,12 +83,17 @@ class Request:
 
 
 def _select(db, caller, route, request):
-    project = visible_project(db, route["key"], caller)
+    writing = route.re is LINK
+    permission = "manage_related_issues" if writing and route["format"] else "view_project"
+    project = visible_project(db, route["key"], caller, permission)
     pid = project["id"]
     access = access_for_projects(db, [pid], caller, issue_projects=set(), time_projects=set())
     browse = access.permits(pid, "browse_repository")
     history = access.permits(pid, "view_changesets")
-    action = route["action"]
+    manage = project["status"] == 1 and access.permits(pid, "manage_related_issues")
+    if writing and (not manage or not caller.permits_scope("view_issues") or not route["format"] and not history):
+        raise ProjectUnavailable
+    action = "link" if writing else route["action"]
     if not action:
         if route["rev"] or route["single"]:
             action = "revision"
@@ -86,7 +101,7 @@ def _select(db, caller, route, request):
             action = "revisions"
         else:
             action = "browse"
-    if action not in ("revision", "revisions") and not browse:
+    if action not in ("revision", "revisions", "link") and not browse:
         raise ProjectUnavailable
     if action in ("revision", "revisions", "changes") and not history:
         raise ProjectUnavailable
@@ -103,7 +118,7 @@ def _select(db, caller, route, request):
                 "SELECT 1 FROM changesets WHERE repository_id=? AND scmid=?", (rid, sha)).fetchone():
             raise ProjectNotFound
     return Selection(caller.uid, pid, project["name"], rid, identifier or str(rid), url, ref, head,
-                     request.rev or head, browse, history, action)
+                     request.rev or head, browse, history, manage, action)
 
 
 def _messages(db, rid, ids):
@@ -171,7 +186,30 @@ def _request(route, query):
                    params.get("graph"))
 
 
-def read_repository(database, credential, route, query, registry, root, overview):
+def change_repository(database, credential, route, method, query, headers, body, host, language, registry, root):
+    from python_core_repository_git import Git, mirror, worker
+
+    if query:
+        raise InvalidProjectQuery
+    submitted = links.submission(route, method, headers, body, host)
+    request = Request("", route["rev"], None, None, "inline", False, None)
+    with authenticated_snapshot(database, credential, record_usage=False) as (db, caller):
+        repo = _select(db, caller, route, request)
+        change = _id(links.changeset(db, repo)["id"])
+    try:
+        binding = mirror(registry, root, repo)
+        git = Git(binding[0], repo.revision, repo.checkpoint)
+        git.run("cat-file", "-e", repo.revision + "^{commit}")
+        with authenticated_snapshot(database, credential, operation=submitted[0]) as (db, caller):
+            if (repo != _select(db, caller, route, request) or change != links.changeset(db, repo)["id"]
+                    or binding != mirror(registry, root, repo)):
+                raise ProjectUnavailable
+            return links.update(db, caller, repo, change, route, submitted, language)
+    except worker.SyncError as error:
+        raise ValueError("Mirror check failed") from error
+
+
+def read_repository(database, credential, route, query, registry, root, overview, *, issues=False, writable=False):
     # Only this opt-in backend requires the Linux worker's mirror and process primitives.
     from python_core_repository_git import Git, mirror, worker
 
@@ -179,7 +217,9 @@ def read_repository(database, credential, route, query, registry, root, overview
     path = request.path
     with authenticated_snapshot(database, credential) as (db, caller):
         repo = _select(db, caller, route, request)
-        if repo.action == "annotate":
+        if repo.action == "revision":
+            candidates = _neighbors(db, repo, links.changeset(db, repo))
+        elif repo.action == "annotate":
             setting = db.execute("SELECT value FROM settings WHERE name='file_max_size_displayed'").fetchone()
             size = int(setting[0]) * 1024 if setting else views.PREVIEW_BYTES
     if request.page and repo.action not in ("revisions", "changes"):
@@ -200,6 +240,14 @@ def read_repository(database, credential, route, query, registry, root, overview
             ids, more = git.revisions(path, request.page or 1)
         elif repo.action == "revision":
             ids = [repo.revision]
+            git.run("cat-file", "-e", repo.revision + "^{commit}")
+            content = set()
+            for sha in dict.fromkeys(sha for _, sha in candidates):
+                try:
+                    git.verify(sha)
+                except ProjectNotFound:
+                    continue
+                content.add(sha)
         elif repo.action == "diff":
             content = git.diff(path, request.rev_to)
         else:
@@ -212,7 +260,9 @@ def read_repository(database, credential, route, query, registry, root, overview
         if repo != _select(db, caller, route, request):
             raise ProjectUnavailable
         messages = _messages(db, repo.id, ids)
-        if repo.action == "annotate":
+        if repo.action == "revision":
+            content = _detail(db, caller, repo, route["key"], content, issues, writable)
+        elif repo.action == "annotate":
             _check_annotations(db, repo.id, content)
         elif repo.action in ("statistics", "graph"):
             content = statistics(db, repo, content)
@@ -232,7 +282,7 @@ def read_repository(database, credential, route, query, registry, root, overview
     return document.content, document.headers()
 
 
-STYLE = views.STYLE + """
+STYLE = views.STYLE + links.STYLE + """
 body{max-width:78rem;background:#f4f7fb;color:#19324b}
 header,nav,.row{display:flex;align-items:center;flex-wrap:wrap;gap:.65rem}
 header{justify-content:space-between}h1{font-size:1.5rem;margin:.5rem 0}
@@ -333,6 +383,8 @@ def _render(route, repo, request, content, messages, ids, more, overview):
             if repo.browse:
                 parts.append(f'<a href="{url}/browse">Files</a><a href="{url}/diff">Diff</a>')
             parts.append("</article>")
+        if repo.action == "revision":
+            parts.append(content)
         if not ids:
             parts.append('<div class="row">No revisions</div>')
     parts.append("</section>")
@@ -348,4 +400,74 @@ def _render(route, repo, request, content, messages, ids, more, overview):
     body = "".join(parts).encode()
     if len(body) > MAX_OUTPUT:
         raise ValueError("Repository page too large")
-    return WikiDocument(body, "html", None, policy=b"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'")
+    return WikiDocument(body, "html", None, policy=FORM_POLICY)
+
+
+def _neighbors(db, repo, row):
+    """Bound the number of candidates needing a Git ancestry check."""
+    change = _id(row["id"])
+    candidates = []
+    for title, op, order in (("Previous", "<", "DESC"), ("Next", ">", "ASC")):
+        neighbor = db.execute(f"""SELECT scmid FROM changesets WHERE repository_id=?
+            AND (committed_on,id) {op} (?,?) ORDER BY committed_on {order},id {order} LIMIT 1""",
+                              (repo.id, row["committed_on"], change)).fetchone()
+        if neighbor and neighbor[0]:
+            candidates.append((title, neighbor[0]))
+    for title, column, other in (("Parent", "changeset_id", "parent_id"), ("Child", "parent_id", "changeset_id")):
+        edges = db.execute(f"""SELECT c.scmid FROM changeset_parents e JOIN changesets c ON c.id=e.{other}
+            WHERE e.{column}=? AND c.repository_id=? ORDER BY c.id LIMIT ?""", (change, repo.id, MAX_EDGES))
+        candidates.extend((f"{title} {sha[:12]}", sha) for sha, in edges if sha)
+    return candidates
+
+
+def _detail(db, caller, repo, key, reachable, issues, writable):
+    row = links.changeset(db, repo)
+    change = _id(row["id"])
+    base = f"/projects/{key}/repository/{repo.id}/revisions"
+    url = f"{base}/{repo.revision}"
+    author = row["committer"]
+    if row["user_id"]:
+        mapped = assignees(db, {_id(row["user_id"])}, anonymous="Anonymous")
+        if row["user_id"] in mapped:
+            author = mapped[row["user_id"]]["name"]
+    parts = [f'<div class="row"><strong>{escape(views.author_label(author))}</strong>'
+             f'<code>{repo.revision}</code></div>', '<nav class="row" aria-label="Revision history">']
+    for title, sha in _neighbors(db, repo, row):
+        if sha in reachable:
+            parts.append(f'<a href="{base}/{sha}">{title}</a>')
+    parts.append("</nav>")
+    if issues:
+        parts.append(links.related(db, caller, repo, change, url, writable))
+    if repo.browse:
+        files = db.execute("""SELECT action,substr(path,1,1025) FROM changes WHERE changeset_id=?
+            ORDER BY path LIMIT ?""", (change, MAX_ROWS + 1)).fetchall()
+        if files:
+            parts.append('<div class="files"><h2 class="row">Changed files</h2>')
+            labels = {"A": "Added", "M": "Modified", "D": "Deleted", "T": "Type changed"}
+            for action, path in files[:MAX_ROWS]:
+                name = escape(path[:1024]) + ("…" if len(path) > 1024 else "")
+                if valid_path(path):
+                    target = "diff" if action == "D" else "entry"
+                    name = f'<a href="{url}/{target}/{quote(path)}">{name}</a>'
+                parts.append(f'<div class="row"><strong>{labels.get(action, "Changed")}</strong>{name}</div>')
+            if len(files) > MAX_ROWS:
+                parts.append(f'<div class="row">Showing the first {MAX_ROWS} files.</div>')
+            parts.append("</div>")
+    return "".join(parts)
+
+
+def issue_revisions(db, caller, iid):
+    """Use the same repository visibility as the issue API before linking to commit pages."""
+    if not caller.permits_scope("view_project"):
+        return []
+    owners = changeset_projects(db, caller, iid, preview=True)
+    if not owners:
+        return []
+    rows = db.execute(f"""SELECT r.project_id,r.id,c.scmid,substr(c.comments,1,240)
+        FROM changesets_issues ci JOIN changesets c ON c.id=ci.changeset_id
+        JOIN repositories r ON r.id=c.repository_id WHERE ci.issue_id=? AND {ELIGIBLE}
+        AND r.project_id IN ({','.join('?' for _ in owners)}) ORDER BY c.committed_on DESC,c.id DESC LIMIT ?""",
+                      (iid, *owners, MAX_ROWS + 1))
+    return [(f"/projects/{_id(pid)}/repository/{_id(rid)}/revisions/{sha}", sha[:12],
+             (message or "").partition("\n")[0]) for pid, rid, sha, message in rows
+            if sha and re.fullmatch(SHA, sha)]

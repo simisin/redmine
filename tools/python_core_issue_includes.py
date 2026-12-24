@@ -115,18 +115,27 @@ def _children(db: sqlite3.Connection, access: Access, item: dict) -> None:
             parents[identifier] = node["children"], depth + 1, left, right
 
 
-def _changesets(db: sqlite3.Connection, access: Access, item: dict, resolve: ResolveNames) -> None:
+def changeset_projects(db, caller, issue_id, *, preview=False):
     # A linked repository may belong to a project without issue tracking.
-    visible, args = project_visibility("p", access.caller, "view_changesets")
-    owners = _rows(db, f"""
+    visible, args = project_visibility("p", caller, "view_changesets")
+    sql = f"""
         SELECT DISTINCT p.id FROM changesets_issues link
         JOIN changesets c ON c.id=link.changeset_id
         JOIN repositories r ON r.id=c.repository_id JOIN projects p ON p.id=r.project_id
         JOIN enabled_modules m ON m.project_id=p.id AND m.name='repository'
         WHERE link.issue_id=? AND {visible} AND p.status IN (1,5)
-    """, (item["id"], *args))
-    roles = project_roles(db, [_id(row["id"]) for row in owners], access.caller)
-    allowed = [pid for pid, grants in roles.items() if access.admin or "view_changesets" in permissions_for(grants)]
+    """
+    if preview:
+        owners = db.execute(sql + " ORDER BY p.id LIMIT ?", (issue_id, *args, MAX_ROWS))
+    else:
+        owners = _rows(db, sql, (issue_id, *args))
+    roles = project_roles(db, [_id(row["id"]) for row in owners], caller)
+    return [pid for pid, grants in roles.items()
+            if (caller and caller.admin) or "view_changesets" in permissions_for(grants)]
+
+
+def _changesets(db: sqlite3.Connection, access: Access, item: dict, resolve: ResolveNames) -> None:
+    allowed = changeset_projects(db, access.caller, item["id"])
     item["changesets"] = []
     if not allowed:
         return
