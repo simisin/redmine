@@ -1607,6 +1607,29 @@ the retry count for that failed row only. Inspect and import it separately.
 On a disposable copy, compare the resulting changesets, parents, issue links and
 checkpoint with Rails before resuming schedules.
 
+### Run supervised push-head audits in Python
+
+For a plugin-free SQLite installation using broker policy version 2, append
+`--python-audit-sqlite /absolute/path/to/redmine.sqlite3` to the root launcher's
+existing systemd `ExecStart` command. Keep its isolated interpreter options,
+working directory, socket, journal and cgroup settings. Stop schedules and
+resolve outstanding runs before changing the service. Use the same migrated
+database and database owner (`rails_uid`) as Rails. For WAL databases use a
+Python build with SQLite checkpoint control. Precreate
+`tmp/git_host_sync_locks` under the application root with mode 0700. Both it
+and its parent must belong to the database owner. Leave this option unset
+for plugins, pinned recovery configurations or custom lock directories.
+
+The launcher runs only sync binding reads and the audit reserve, receipt,
+abort and final operations in the isolated Python child. Keep Git available
+at `/usr/bin/git` for local ref checks. The child requires no provider token.
+It rejects changed bindings and never updates a checkpoint or approves an
+application. Provider observation times use whole UTC seconds. Configuration
+and recording times retain six fractional digits. If the result is uncertain,
+inspect the existing run through the resolver before retrying. There is no
+automatic Rails retry. Remove the option and restart the launcher after
+draining outstanding work to return these operations to Rails.
+
 ### Import an approved push-head application
 
 With the version 2 broker policy, the standalone SQLite worker processes an
@@ -1619,7 +1642,7 @@ local mirror. It does not need a provider token or network access.
 python3 tools/git_host_sync_worker.py --application-id 37
 ```
 
-The supervised audit, approval and reconciliation steps still require Rails.
+Approval and reconciliation still require Rails.
 Use a migrated database with the original application and reconciliation
 triggers. The importer verifies the approval against the stored audit and both
 policies. For reopened applications it also checks the root-owned proof archive

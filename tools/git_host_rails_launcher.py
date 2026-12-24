@@ -488,8 +488,37 @@ def _exact_identity(value: object) -> tuple[str, str, str, str]:
     return value["run_id"], value["fingerprint"], value["nonce"], value["broker_instance"]
 
 
+def _audit_database(args: list[str]) -> Path | None:
+    """Only the root service command line selects the database."""
+    if not args:
+        return None
+    if len(args) == 2 and args[0] == "--python-audit-sqlite":
+        path = Path(args[1])
+        if path.is_absolute() and ".." not in path.parts and str(path) == args[1] and path.name:
+            return path
+    raise LauncherError("runtime_untrusted")
+
+
+def _audit_command(request: LaunchRequest, database: Path | None) -> tuple[str, ...] | None:
+    from tools import git_host_rails_broker as broker
+
+    if database is None:
+        return None
+    if request.script in {"audit_reserve", "audit_receipt", "audit_abort", "audit_final"}:
+        if request.argv[1:3] != (request.run_id, request.fingerprint):
+            raise LauncherError("request_invalid")
+    elif request.script != "readback" or request.argv[0] != "sync_binding":
+        return None
+    worker = SOURCE_ROOT / "tools" / "python_core_git_audit.py"
+    if not broker._safe_script(worker, native=True):
+        raise LauncherError("source_untrusted")
+    return (sys.executable, "-I", "-S", "-B", str(worker), str(database), request.script, *request.argv)
+
+
 class RootLauncherService:
     """Retain each live pidfd and cgroup until the broker retires the proof."""
+
+    audit_database: Path | None = None
 
     def __init__(self, rails_uid: int, journal: LaunchJournal,
                  cgroup_root: Path = CGROUP_ROOT,
@@ -548,7 +577,10 @@ class RootLauncherService:
 
         target_uid = self.rails_uid
         held_policy_files: list[tuple[Path, int, str, int]] = []
-        if request.script == "apply_observe":
+        native = _audit_command(request, self.audit_database)
+        if native is not None:
+            argv = native
+        elif request.script == "apply_observe":
             from tools import git_host_rails_broker_client as client
 
             try:
@@ -758,6 +790,7 @@ def main() -> int:
     """Accept one root-created systemd socket at fd 3 under isolated Python."""
     try:
         check_service_runtime()
+        audit_database = _audit_database(sys.argv[1:])
         sys.path.insert(0, str(SOURCE_ROOT))
         from tools import git_host_rails_broker_client as client
 
@@ -774,6 +807,7 @@ def main() -> int:
             journal = LaunchJournal()
             _checked_cgroup_root(CGROUP_ROOT)
             service = RootLauncherService(policy.rails_uid, journal, broker_policy=policy)
+            service.audit_database = audit_database
             while True:
                 connection, _address = listener.accept()
                 with connection:
