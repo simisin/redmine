@@ -1526,7 +1526,7 @@ The owner-operated `python3 tools/git_host_sync_reconcile_inspect.py CONNECTION_
 
 Maintainer rule: keep missed-push inspection read-only. Accept only canonical positive decimal IDs, validate the exact active binding and checkpoint Changeset in both Rails samples, pass the observed sole-head SHA as `LocalGit.verify_push`'s expected value, and classify a candidate only after checkpoint ancestry and a different head SHA are proved. Preserve the worker-to-mirror-to-repository lock order, no-network Git environment, 300-second propagated deadline, sanitized bounded output, and four-provider/three-database race and identity tests. An unsigned mirror observation must never create a delivery, advance a checkpoint, or authorize changeset or issue writes.
 
-Credentialed Git host readback now requires a local Rails broker before any provider request. The fetch UID owns the binding and token files in 0700 directories with 0600 files. A distinct Rails UID runs the broker and all Rails/plugin initialization; the Rails UID must be unable to traverse the credential directories. Install the application source as root-owned, without group or other write permission. Install `/etc/redmine/git-host-rails-broker/policy.json` as root-owned mode 0644 with exactly `version`, `fetch_uid`, `broker_uid`, and `ipc_gid` (positive integer IDs, version 1, distinct UIDs). The policy directory must be root-owned and not group or other writable. The fixed socket path is `/run/redmine-git-host-rails-broker/bridge.sock`; create its parent as root:`ipc_gid` mode 0750 and the socket as root:`ipc_gid` mode 0660. Only the fetch and Rails UIDs belong to this IPC group. A root-owned systemd socket unit should create the socket and pass it as fd 3 to a service running `/usr/bin/python3 -I -S /opt/redmine/tools/git_host_rails_broker.py` as the Rails UID. Set `LISTEN_PID`/`LISTEN_FDS` through systemd socket activation; do not manually start the service with an arbitrary socket. Give the service no DAC-bypass capability, hide the credential directories with `InaccessiblePaths`, and keep token values out of its environment. The broker checks client peer credentials; the client checks credentials on each reply. The Rails environment must obtain its database settings without exposing the provider token.
+Credentialed Git host readback requires a local broker before any provider request. The default backend uses Rails. For the optional Python backend see [Standalone change request workers](#standalone-change-request-workers). The fetch UID owns the binding and token files in 0700 directories with 0600 files. A distinct Rails UID runs the broker and all Rails/plugin initialization; the Rails UID must be unable to traverse the credential directories. Install the application source as root-owned, without group or other write permission. Install `/etc/redmine/git-host-rails-broker/policy.json` as root-owned mode 0644 with exactly `version`, `fetch_uid`, `broker_uid`, and `ipc_gid` (positive integer IDs, version 1, distinct UIDs). The policy directory must be root-owned and not group or other writable. The fixed socket path is `/run/redmine-git-host-rails-broker/bridge.sock`; create its parent as root:`ipc_gid` mode 0750 and the socket as root:`ipc_gid` mode 0660. Only the fetch and Rails UIDs belong to this IPC group. A root-owned systemd socket unit should create the socket and pass it as fd 3 to a service running `/usr/bin/python3 -I -S /opt/redmine/tools/git_host_rails_broker.py` as the Rails UID. Set `LISTEN_PID`/`LISTEN_FDS` through systemd socket activation; do not manually start the service with an arbitrary socket. Give the service no DAC-bypass capability, hide the credential directories with `InaccessiblePaths`, and keep token values out of its environment. The broker checks client peer credentials; the client checks credentials on each reply. The Rails environment must obtain its database settings without exposing the provider token.
 
 Stop the readback, discovery, snapshot, refresh and reconcile schedules before moving credentials to the fetch-only directories. Verify that the Rails UID cannot open a known token path, and that the fetch UID cannot run any direct `rails runner` bridge through the Git tools. Then start the socket and broker, run the synthetic broker privilege test and one bounded local readback with fake provider responses, and only then resume credentialed schedules. Missing policy, socket, correct UID, fixed source ownership or broker response refuses the command before a token or provider request. Signed-push and recovery Rails callers must run under a UID distinct from the fetch UID; their direct Rails subprocess guard also requires the root-pinned broker policy. If the host cannot enforce this separation, keep credentialed schedules stopped. On rollback, stop those schedules and broker, preserve the token-inaccessible directories, and assess whether token rotation is needed; do not restore same-UID Rails execution.
 
@@ -1912,6 +1912,34 @@ eligible pushes and records pull or merge request events with their refresh requ
 It accepts one receipt per replay key and stores no raw request body. Existing workers
 still perform mirror updates and provider polling. Keep the signed Rails path for
 plugins, pinned recovery deployments, or databases other than SQLite.
+
+#### Standalone change request workers
+
+After enabling standalone ingress, the version 1 socket broker can also process the
+change request journal, known-page audits, snapshots, refresh queue, provider discovery
+and individual discovered states in Python. Existing fetch commands and the socket
+protocol stay unchanged. The version 2 push supervisor and mirror importer remain separate.
+
+Stop the schedules before switching. Retain the root-owned installation, socket,
+policy and separate fetch and broker accounts described above. Use the same application
+UID for the gateway and broker. Only the fetch UID may read provider tokens. The
+broker must own the migrated plugin-free SQLite database and the shared repository
+lock directory. Use a system Python with the SQLite features required by the gateway.
+The worker runs through `/usr/bin/python3 -I -S -B` and uses the standard library.
+
+Set these two variables on the **broker service** only, using canonical absolute paths.
+
+- `REDMINE_GIT_BROKER_SQLITE_DB` points to the same file as `REDMINE_GIT_HOST_NATIVE_SQLITE_DB`.
+- `REDMINE_GIT_BROKER_LOCK_DIR` points to the same directory as `REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR`.
+
+Restart the broker. On an isolated copy, compare a signed event, its queue entry,
+snapshot, discovery page and discovered state with Rails. Repeat each run UUID and
+verify the original receipt is returned. Check an empty page and a failed refresh
+before restarting schedules. A partial configuration, plugin data or invalid binding
+refuses processing. A failed Python command never retries through Rails. To switch
+back, stop schedules, remove both variables, restart the broker and verify the same
+receipts before resuming. Use Rails for other database engines, plugins and pinned
+recovery installations.
 
 ### Explicit issue links for observed change requests
 

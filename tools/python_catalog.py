@@ -444,6 +444,16 @@ GIT_PROTECTED = ("git_host_push_head_applications", "git_host_push_head_apply_po
 class WriteOperation(Enum):
     """Each authenticated mutation grants only its direct SQLite operations."""
 
+    SAVE_GIT_PAGE = frozenset((sqlite3.SQLITE_INSERT, name, None) for name in (
+        "git_host_change_request_provider_snapshot_runs", "git_host_change_request_provider_snapshots"))
+    SAVE_GIT_DISCOVERY = frozenset((sqlite3.SQLITE_INSERT, name, None) for name in (
+        "git_host_change_request_discovery_runs", "git_host_change_request_discovery_items"))
+    SAVE_GIT_OBSERVATION = frozenset({
+        (sqlite3.SQLITE_INSERT, "git_host_change_request_discovered_state_observations", None)})
+    UPDATE_GIT_REFRESH = frozenset((sqlite3.SQLITE_UPDATE, "git_host_change_request_refresh_requests", field)
+                                   for field in ("status", "attempt_count", "next_retry_at", "last_error_code",
+                                                 "processed_at", "operator_retry_count", "operator_retried_at",
+                                                 "previous_run_id", "previous_error_code", "run_id"))
     RECEIVE_GIT_DELIVERY = frozenset((sqlite3.SQLITE_INSERT, name, None) for name in (
         "git_host_deliveries", "git_host_change_request_events", "git_host_change_request_refresh_requests",
     ))
@@ -949,7 +959,9 @@ def _transaction(path: Path, record_token_use: bool, wal_writer: bool,
         db.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
         db.execute("PRAGMA trusted_schema = OFF")
         if operation in (WriteOperation.RECEIVE_GIT_DELIVERY, WriteOperation.CREATE_GIT_CONNECTION,
-                         WriteOperation.DELETE_GIT_CONNECTION):
+                         WriteOperation.DELETE_GIT_CONNECTION, WriteOperation.SAVE_GIT_PAGE,
+                         WriteOperation.SAVE_GIT_DISCOVERY, WriteOperation.SAVE_GIT_OBSERVATION,
+                         WriteOperation.UPDATE_GIT_REFRESH):
             db.execute("PRAGMA foreign_keys = ON")
             if db.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
                 raise ValueError("Git host writes require foreign keys")

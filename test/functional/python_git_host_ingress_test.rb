@@ -5,6 +5,8 @@
 require_relative '../test_helper'
 require 'open3'
 require 'redmine/git_host/db_identity'
+require 'redmine/git_host/change_request_discovered_state_bridge'
+require 'redmine/git_host/change_request_refresh_bridge'
 
 class PythonGitHostIngressTest < ActiveSupport::TestCase
   self.use_transactional_tests = false
@@ -67,9 +69,55 @@ class PythonGitHostIngressTest < ActiveSupport::TestCase
     assert_equal [delivery.delivery_id, delivery.body_sha256, delivery.replay_key, delivery.sync_status,
                   event.number, event.title, event.state, event.action, event.url, event.event_at.utc.iso8601,
                   refresh.db_identity_sha256, refresh.status, refresh.attempt_count], result.fetch('stored')
+    compare_workers(refresh)
   end
 
   private
+
+  def compare_workers(refresh)
+    page = Redmine::GitHost::ChangeRequestProviderSnapshotBridge
+    discovery = Redmine::GitHost::ChangeRequestDiscoverySnapshotBridge
+    state = Redmine::GitHost::ChangeRequestDiscoveredStateBridge
+    meta = {
+      :connection_id => @connection.id, :project_id => @project.id,
+      :provider => 'github', :provider_instance => 'github.com', :external_repository_id => '345',
+      :repository_path => 'team/project', :external_project_id => nil
+    }
+    full = meta.merge(:token_file => '/unused/token')
+    digest = discovery.binding_sha256(full)
+    source = SecureRandom.uuid
+    observation = SecureRandom.uuid
+    now = Time.current.utc
+    checked = now.iso8601
+    rows = page.parse_rows("7:closed:#{now.strftime('%Y%m%dT%H%M%SZ')}")
+    page.persist(meta, refresh.run_id, 6, false, rows, page.binding_sha256(meta),
+                 page.page_sha256(meta, refresh.run_id, 6, false, rows))
+    items = discovery.parse_rows('0:7:1')
+    discovery.persist(full, source, 'open', 1, checked, items, digest,
+                      discovery.result_sha256(full, source, 'open', 1, checked, items))
+    state.persist(full, source, observation, 7, 'closed', checked, digest,
+                  state.provider_input_sha256(full, source, observation, 7, 'closed', checked))
+    input = [@connection.id, @project.id, source, observation, checked]
+    output, error, status = Open3.capture3(
+      ENV.fetch('REDMINE_TEST_GIT_HOST_PYTHON'), '-I', '-B', Rails.root.join('python_tests/git_host_worker_comparison.py').to_s,
+      Rails.root.join(ActiveRecord::Base.connection_db_config.database).to_s, :stdin_data => JSON.generate(input)
+    )
+    assert status.success?, error
+    result = JSON.parse(output)
+    expected = {
+      :queued => Redmine::GitHost::ChangeRequestRefreshBridge.next_request(@connection.id),
+      :page => Redmine::GitHost::ChangeRequestReadbackBridge.known_page(@connection.id, 6),
+      :snapshot => page.lookup(meta, refresh.run_id, page.binding_sha256(meta)),
+      :discovery => discovery.lookup(full, source, 'open', digest),
+      :observation => state.lookup(full, source, observation, 7, digest)
+    }
+    expected.each {|key, value| assert_equal JSON.parse(JSON.generate(value)), result.fetch(key.to_s)}
+    assert_equal 'completed', result.dig('complete', 'status')
+    assert_equal 'idle', result.dig('next', 'status')
+    assert_equal result.dig('snapshot', 'receipt', 'requests'), result.dig('new_page', 'receipt', 'requests')
+    assert_equal result.dig('discovery', 'receipt', 'requests'), result.dig('new_discovery', 'receipt', 'requests')
+    assert_equal 'different', result.dig('new_state', 'receipt', 'comparison')
+  end
 
   def native(body, headers, replacement)
     script = <<~PYTHON
