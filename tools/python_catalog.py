@@ -455,6 +455,10 @@ class WriteOperation(Enum):
         "extra_info", "git_host_checkpoint_ref", "git_host_checkpoint_sha"))
     RECOVER_GIT_PUSH = (IMPORT_GIT_PUSH - UPDATE_GIT_PUSH) | frozenset({
         (sqlite3.SQLITE_INSERT, "git_host_recovery_runs", None)})
+    UPDATE_GIT_APPLICATION = frozenset((sqlite3.SQLITE_UPDATE, "git_host_push_head_applications", field)
+                                       for field in ("status", "attempt_count", "last_error_code", "updated_at"))
+    IMPORT_GIT_APPLICATION = ((IMPORT_GIT_PUSH - UPDATE_GIT_PUSH) | UPDATE_GIT_APPLICATION
+                              | frozenset({(sqlite3.SQLITE_UPDATE, "git_host_push_head_applications", "processed_at")}))
     SAVE_GIT_PAGE = frozenset((sqlite3.SQLITE_INSERT, name, None) for name in (
         "git_host_change_request_provider_snapshot_runs", "git_host_change_request_provider_snapshots"))
     SAVE_GIT_DISCOVERY = frozenset((sqlite3.SQLITE_INSERT, name, None) for name in (
@@ -920,6 +924,12 @@ class WriteOperation(Enum):
 
 def _authorize(action: int, table: str, column: str, database: str, source: str | None, *,
                record_token_use: bool, operation: WriteOperation | None) -> int:
+    # The Rails immutability guard compares OLD and NEW before permitting a status update.
+    if (source == "git_host_app_immutable" and operation in (
+            WriteOperation.UPDATE_GIT_APPLICATION, WriteOperation.IMPORT_GIT_APPLICATION)
+            and (action == sqlite3.SQLITE_SELECT or (action == sqlite3.SQLITE_READ
+                 and database == "main" and table == "git_host_push_head_applications"))):
+        return sqlite3.SQLITE_OK
     if source is None and (
         action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_TRANSACTION)
         or (action == sqlite3.SQLITE_SAVEPOINT and table in ("BEGIN", "ROLLBACK", "RELEASE") and (
@@ -961,7 +971,8 @@ def _snapshot(path: Path, *, anonymous: bool, record_token_use: bool,
 def _transaction(path: Path, record_token_use: bool, wal_writer: bool,
                  operation: WriteOperation | None) -> Iterator[sqlite3.Connection]:
     # Keep lock acquisition short. A verified batch can contain up to 10,000 revisions.
-    batch = operation in (WriteOperation.IMPORT_GIT_PUSH, WriteOperation.RECOVER_GIT_PUSH)
+    batch = operation in (WriteOperation.IMPORT_GIT_PUSH, WriteOperation.RECOVER_GIT_PUSH,
+                          WriteOperation.IMPORT_GIT_APPLICATION)
     deadline = time.monotonic() + (30 if batch else READ_SECONDS)
     writer = record_token_use or operation is not None
     mode = "rw" if writer else "ro"
@@ -975,7 +986,8 @@ def _transaction(path: Path, record_token_use: bool, wal_writer: bool,
                          WriteOperation.DELETE_GIT_CONNECTION, WriteOperation.SAVE_GIT_PAGE,
                          WriteOperation.SAVE_GIT_DISCOVERY, WriteOperation.SAVE_GIT_OBSERVATION,
                          WriteOperation.UPDATE_GIT_REFRESH, WriteOperation.UPDATE_GIT_PUSH,
-                         WriteOperation.IMPORT_GIT_PUSH, WriteOperation.RECOVER_GIT_PUSH):
+                         WriteOperation.IMPORT_GIT_PUSH, WriteOperation.RECOVER_GIT_PUSH,
+                         WriteOperation.UPDATE_GIT_APPLICATION, WriteOperation.IMPORT_GIT_APPLICATION):
             db.execute("PRAGMA foreign_keys = ON")
             if db.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
                 raise ValueError("Git host writes require foreign keys")

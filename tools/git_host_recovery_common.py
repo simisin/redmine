@@ -301,7 +301,7 @@ def native_recovery():
     from tools.git_host_sync_worker import Bridge
 
     backend = Bridge().native
-    if backend is None:
+    if backend is None or getattr(backend, "applications_only", False):
         raise SyncError("config_unavailable")
     from python_core_git_recovery import NativeRecovery
     return NativeRecovery(backend)

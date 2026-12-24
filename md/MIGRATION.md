@@ -1588,10 +1588,8 @@ Keep `REDMINE_GIT_SYNC_REGISTRY` and `REDMINE_GIT_SYNC_MIRROR_ROOT` configured.
 Use canonical absolute paths. Install the Python tools as trusted application code.
 These settings select the Python backend for pending inspection, targeted import,
 batch processing, automatic synchronization, missed-push inspection and manual
-recovery.
-A native error never retries through Rails. For version 2 application commands,
-plugin installations or other database engines, keep the Rails
-backend. Stop schedules before switching and unset the native database variable
+recovery. A native error never retries through Rails. Keep the Rails backend
+for plugin installations or other database engines. Stop schedules before switching and unset the native database variable
 to restore the previous backend.
 
 The importer checks the single branch, head, ancestry, registry and current binding.
@@ -1608,6 +1606,33 @@ queue with `python3 tools/git_host_sync_worker.py --retry-delivery-id 91`. This 
 the retry count for that failed row only. Inspect and import it separately.
 On a disposable copy, compare the resulting changesets, parents, issue links and
 checkpoint with Rails before resuming schedules.
+
+### Import an approved push-head application
+
+With the version 2 broker policy, the standalone SQLite worker processes an
+existing application by ID. Run it as the database owner (`rails_uid`) with
+the four worker paths above. Keep the provider UID, fetch UID, broker UID and
+resolver UID separate. The importer reads the public apply policy and the
+local mirror. It does not need a provider token or network access.
+
+```sh
+python3 tools/git_host_sync_worker.py --application-id 37
+```
+
+The supervised audit, approval and reconciliation steps still require Rails.
+Use a migrated database with the original application and reconciliation
+triggers. The importer verifies the approval against the stored audit and both
+policies. For reopened applications it also checks the root-owned proof archive
+and the database clock. Leave the archive readable by the importer's primary
+group. Keep the mirror at the approved head until import finishes.
+
+The changesets, issue references, checkpoint and application completion commit
+together. A pending or failed webhook prevents import. Policy changes, binding
+drift and expired reconciliation windows block the application. A retry uses the
+same ID and stops after three attempts. Inspect the application receipt before
+retrying an uncertain result. Never edit the queue or the audit by hand.
+Version 2 does not accept version 1 delivery or manual recovery commands.
+Unset `REDMINE_GIT_SYNC_NATIVE_SQLITE_DB` to use the Rails importer again.
 
 ### Process one signed pending push
 
