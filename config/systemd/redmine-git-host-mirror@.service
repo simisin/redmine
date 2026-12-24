@@ -1,0 +1,22 @@
+[Unit]
+Description=Redmine private Git mirror operator for connection %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=redmine-mirror
+Group=redmine-mirror-read
+RuntimeDirectory=redmine-mirror-%i
+RuntimeDirectoryMode=0710
+ExecStart=/usr/bin/python3 -I -S -B /opt/redmine/tools/git_host_mirror_private_fetch.py --serve-config /etc/redmine/mirrors/%i/service.json
+UMask=0027
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/redmine-mirrors/%i
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+Restart=on-failure
+RestartSec=30s

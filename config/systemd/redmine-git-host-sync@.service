@@ -1,0 +1,25 @@
+[Unit]
+Description=Import one approved Redmine Git head for connection %i
+Requires=redmine-git-host-mirror@%i.service
+After=redmine-git-host-mirror@%i.service
+
+[Service]
+Type=oneshot
+User=redmine
+Group=redmine
+SupplementaryGroups=redmine-mirror-read
+Environment=REDMINE_GIT_SYNC_NATIVE_SQLITE_DB=/var/lib/redmine/db/redmine.sqlite3
+Environment=REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR=/opt/redmine/tmp/git_host_sync_locks
+Environment=REDMINE_GIT_SYNC_REGISTRY=/var/lib/redmine/sync/registry.json
+Environment=REDMINE_GIT_SYNC_MIRROR_ROOT=/var/lib/redmine-mirrors
+ExecStart=/usr/bin/python3 -I -S -B /opt/redmine/tools/git_host_sync_auto.py --config /var/lib/redmine/sync/%i.json
+UMask=0077
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/redmine/db /var/lib/redmine/sync /opt/redmine/tmp/git_host_sync_locks
+RestrictAddressFamilies=AF_UNIX
+TimeoutStartSec=5min

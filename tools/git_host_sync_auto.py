@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Fetch and import one retry-ready signed push through a separate operator."""
+"""Fetch and import one signed push or approved missed push through a separate operator."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools import git_host_sync_worker as worker  # noqa: E402
-from tools.git_host_mirror_fetch import _safe_owned_file  # noqa: E402
+from tools.git_host_mirror_fetch import _safe_owned_file, application_binding  # noqa: E402
 
 
 MAX_CONFIG_BYTES = 8192
@@ -42,6 +42,7 @@ class AutoConfig:
     socket_path: Path
     operator_uid: int
     socket_gid: int
+    version: int = 1
 
 
 def read_config(path: Path) -> AutoConfig:
@@ -51,7 +52,7 @@ def read_config(path: Path) -> AutoConfig:
         "version", "connection_id", "repository_id", "provider", "ref", "identity",
         "socket_path", "operator_uid", "socket_gid",
     }
-    if set(payload) != keys or type(payload["version"]) is not int or payload["version"] != 1:
+    if set(payload) != keys or type(payload["version"]) is not int or payload["version"] not in (1, 2):
         raise worker.SyncError("config_unavailable")
     for key in ("connection_id", "repository_id", "operator_uid", "socket_gid"):
         if type(payload[key]) is not int or not 0 < payload[key] <= worker.MAX_ID:
@@ -69,7 +70,7 @@ def read_config(path: Path) -> AutoConfig:
         raise worker.SyncError("config_unavailable")
     return AutoConfig(
         payload["connection_id"], payload["repository_id"], provider, ref,
-        identity, Path(socket_path), payload["operator_uid"], payload["socket_gid"],
+        identity, Path(socket_path), payload["operator_uid"], payload["socket_gid"], payload["version"],
     )
 
 
@@ -115,7 +116,7 @@ def _receive_exact(connection: socket.socket, count: int, deadline: float) -> by
 
 def request_fetch(config: AutoConfig, target: dict[str, object]) -> bool:
     """Send one bounded SHA request to the pinned operator service."""
-    message = {
+    message = target if config.version == 2 else {
         "version": 1, "connection_id": target["connection_id"],
         "repository_id": target["repository_id"], "delivery_id": target["delivery_id"],
         "provider": target["provider"], "ref": target["ref"],
@@ -162,7 +163,23 @@ def run_once(
     config: AutoConfig, bridge: worker.Bridge, instance: worker.Worker,
     *, fetch=request_fetch,
 ) -> dict[str, int]:
-    """Select, fetch, recheck and import at most one signed delivery."""
+    """Process at most one request using only the configured protocol."""
+    if config.version == 2:
+        native = getattr(bridge, "native", None)
+        if not getattr(native, "applications_only", False) or instance.bridge is not bridge:
+            raise worker.SyncError("binding_mismatch")
+        with native.approved_fetch(config) as selected:
+            if selected is None:
+                return {"empty": 1, "completed": 0, "retrying": 0, "failed": 0, "errors": 0}
+            row = selected.row
+            fetch(config, {
+                "version": 2, "application_id": row["id"],
+                "binding_sha256": application_binding(config, selected.remote, selected.mirror),
+                "checkpoint_sha": row["checkpoint_sha"], "after": row["observed_head_sha"],
+            })
+            return {"empty": 0, **instance.run_application(row["id"])}
+    if config.version != 1:
+        raise worker.SyncError("config_unavailable")
     selected = bridge.call("next", config.connection_id, config.repository_id)
     if selected == {"status": "empty"}:
         return {"empty": 1, "completed": 0, "retrying": 0, "failed": 0, "errors": 0}
@@ -218,7 +235,7 @@ def main() -> int:
         print(f"Automatic Git sync refused: {code}", file=sys.stderr)
         return 2
     print(json.dumps(result, separators=(",", ":"), ensure_ascii=True))
-    return 1 if result["errors"] else 0
+    return 1 if result["errors"] or (config.version == 2 and result["failed"]) else 0
 
 
 if __name__ == "__main__":

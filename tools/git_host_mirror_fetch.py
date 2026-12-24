@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import os
@@ -448,6 +449,7 @@ def _require_expected_on_fetched_branch(
 def fetch_and_advance(
     config_path: Path, expected_sha: str, *, credential_config: Path | None = None,
     existing_head_required: bool = False,
+    expected_checkpoint: str | None = None,
     expected_mirror: tuple[Path, int, int] | None = None,
     expected_fetch_binding: tuple[Path, str, str, str] | None = None,
     public_gitlab: bool = False,
@@ -455,6 +457,12 @@ def fetch_and_advance(
     """Fetch a configured branch and advance only a safe local head."""
     if not isinstance(expected_sha, str) or not SHA.fullmatch(expected_sha):
         raise SyncError("commit_missing")
+    if expected_checkpoint is not None and (
+        not existing_head_required or not isinstance(expected_checkpoint, str)
+        or not SHA.fullmatch(expected_checkpoint) or expected_checkpoint == expected_sha
+        or "0" * 40 in (expected_checkpoint, expected_sha)
+    ):
+        raise SyncError("request_invalid")
     if public_gitlab and (
         credential_config is not None or existing_head_required
         or expected_mirror is not None or expected_fetch_binding is not None
@@ -501,8 +509,12 @@ def fetch_and_advance(
             current = None
         if current == expected_sha:
             return False
+        if expected_checkpoint is not None and current != expected_checkpoint:
+            raise SyncError("head_mismatch")
         address = _public_instance_ipv4(host) if public_gitlab else _public_ipv4(host)
         fetched_tip = _fetch_objects(mirror, remote, ref, host, address, credential)
+        if expected_checkpoint is not None and fetched_tip != expected_sha:
+            raise SyncError("head_mismatch")
         _require_expected_on_fetched_branch(mirror, expected_sha, fetched_tip, git)
         if credential is not None:
             try:
@@ -523,6 +535,8 @@ def fetch_and_advance(
             if fetched_tip != expected_sha:
                 raise SyncError("head_mismatch")
             return bootstrap_head_locked(mirror, ref, expected_sha, git)
+        if expected_checkpoint is not None and current_head_locked(mirror, ref, git) != expected_checkpoint:
+            raise SyncError("head_mismatch")
         return advance_head_locked(mirror, ref, expected_sha, git)
 
 
@@ -540,6 +554,15 @@ class AutoServiceConfig:
     ref: str
     remote_url: str
     identity: str
+    version: int = 1
+
+
+def application_binding(config, remote: str, mirror: tuple[Path, int, int]) -> str:
+    """Bind the approval and operator to the same remote and local mirror without sending paths."""
+    path, device, inode = mirror
+    fields = ("application-v2", config.connection_id, config.repository_id, config.provider,
+              config.ref, config.identity, remote, str(path), device, inode)
+    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
 def read_auto_service_config(path: Path) -> AutoServiceConfig:
@@ -551,7 +574,7 @@ def read_auto_service_config(path: Path) -> AutoServiceConfig:
         "peer_uid", "socket_gid", "connection_id", "repository_id",
         "provider", "ref", "remote_url", "identity",
     }
-    if set(payload) != keys or type(payload["version"]) is not int or payload["version"] != 1:
+    if set(payload) != keys or type(payload["version"]) is not int or payload["version"] not in (1, 2):
         raise SyncError("config_unavailable")
     for key in ("peer_uid", "socket_gid", "connection_id", "repository_id"):
         value = payload[key]
@@ -590,7 +613,7 @@ def read_auto_service_config(path: Path) -> AutoServiceConfig:
     return AutoServiceConfig(
         fetch_config, credential_config, mirror_binding, socket_path, payload["peer_uid"],
         payload["socket_gid"], payload["connection_id"], payload["repository_id"],
-        provider, ref, remote, identity,
+        provider, ref, remote, identity, payload["version"],
     )
 
 
@@ -644,6 +667,30 @@ def _read_auto_frame(connection: socket.socket) -> dict[str, object]:
     return _json_object(payload, "request_invalid")
 
 
+def _auto_options(request: dict, config: AutoServiceConfig) -> dict:
+    if (type(request.get("version")) is not int or request["version"] != config.version
+            or not isinstance(request.get("after"), str) or not SHA.fullmatch(request["after"])):
+        raise SyncError("request_invalid")
+    if config.version == 2:
+        if (set(request) != {"version", "application_id", "binding_sha256", "checkpoint_sha", "after"}
+                or type(request["application_id"]) is not int or not 0 < request["application_id"] <= 2**63 - 1
+                or request["binding_sha256"] != application_binding(config, config.remote_url, config.mirror_binding)
+                or not isinstance(request["checkpoint_sha"], str) or not SHA.fullmatch(request["checkpoint_sha"])
+                or request["after"] == request["checkpoint_sha"]
+                or "0" * 40 in (request["checkpoint_sha"], request["after"])):
+            raise SyncError("request_invalid")
+        return {"expected_checkpoint": request["checkpoint_sha"]}
+    if (set(request) != {"version", "connection_id", "repository_id", "delivery_id",
+                         "provider", "ref", "after", "identity"}
+            or type(request["delivery_id"]) is not int or not 0 < request["delivery_id"] <= 2**63 - 1
+            or type(request["connection_id"]) is not int or type(request["repository_id"]) is not int
+            or request["connection_id"] != config.connection_id or request["repository_id"] != config.repository_id
+            or request["provider"] != config.provider or request["ref"] != config.ref
+            or request["identity"] != config.identity):
+        raise SyncError("request_invalid")
+    return {}
+
+
 def handle_auto_connection(
     connection: socket.socket, config: AutoServiceConfig,
     *, fetcher=fetch_and_advance,
@@ -655,21 +702,7 @@ def handle_auto_connection(
         if peer_uid != config.peer_uid:
             raise SyncError("peer_invalid")
         request = _read_auto_frame(connection)
-        keys = {
-            "version", "connection_id", "repository_id", "delivery_id",
-            "provider", "ref", "after", "identity",
-        }
-        if set(request) != keys or type(request["version"]) is not int or request["version"] != 1:
-            raise SyncError("request_invalid")
-        if (type(request["delivery_id"]) is not int or not 0 < request["delivery_id"] <= 2**63 - 1
-                or type(request["connection_id"]) is not int
-                or type(request["repository_id"]) is not int
-                or request["connection_id"] != config.connection_id
-                or request["repository_id"] != config.repository_id
-                or request["provider"] != config.provider or request["ref"] != config.ref
-                or request["identity"] != config.identity
-                or type(request["after"]) is not str or not SHA.fullmatch(request["after"])):
-            raise SyncError("request_invalid")
+        options = _auto_options(request, config)
         if read_config(config.fetch_config) != (
             config.mirror_binding[0], config.provider, config.remote_url, config.ref
         ) or _mirror_binding(config.mirror_binding[0]) != config.mirror_binding:
@@ -681,6 +714,7 @@ def handle_auto_connection(
             expected_fetch_binding=(
                 config.mirror_binding[0], config.provider, config.remote_url, config.ref,
             ),
+            **options,
         )
         return {"status": "ready", "updated": updated}
     except (OSError, ValueError, SyncError) as exc:
