@@ -16,18 +16,17 @@ from python_catalog import MAX_VALUES, WriteOperation
 from python_core_auth import authenticated_snapshot
 from python_core_field_forms import StaleField, revision
 from python_core_gantt_export import schedule_label
-from python_core_gantt_query import (DISPLAY, OPTIONS, RANGE_INPUTS, display_inputs, saved_display,
-                                     schedule_controls, schedule_filters)
+from python_core_gantt_query import (DISPLAY, OPTIONS, RANGE_INPUTS, display_inputs, extract_ranges, saved_display,
+                                     schedule_controls, with_ranges)
 from python_core_gantt_schedule import project_dates, project_tree, version_schedules
 from python_core_issue_bulk_form import page
 from python_core_issue_columns import _cell, _extras, choices
 from python_core_issue_includes import _rows
-from python_core_issue_list import SCRIPT as PICKER_SCRIPT, _column_picker, _parameters, _select, filter_controls, list_query
+from python_core_issue_list import SCRIPT as PICKER_SCRIPT, _column_picker, _parameters, _select, filter_controls, list_query, saved_links
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE
 from python_core_issue_policy import CORE_FIELDS
-from python_core_issues import _marks, done_ratio, gantt_allowed, project_access, project_scope, read_issues
+from python_core_issues import _marks, done_ratio, gantt_allowed, project_access, project_scope, read_issues, schedule_allowed
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
-from python_core_queries import query_page
 from python_core_query_writes import rights
 from python_core_time_html import _hidden
 from python_core_time_policy import local_day
@@ -225,14 +224,6 @@ def _issue_details(db, access, rows, ids, selected, settings, resolve, custom):
     return result, details
 
 
-def _query_links(db, access, base, pid):
-    items, _ = query_page(db, {"limit": "100"}, {pid} if pid else set(), True, access.caller)
-    if not items:
-        return ""
-    links = "".join(f'<a href="{base}/gantt?query_id={item["id"]}">{escape(item["name"])}</a>' for item in items)
-    return f'<details class="queries"><summary>Saved queries</summary>{links}</details>'
-
-
 def _controls(db, access, pid, base, chart, values, maximum, window, state, saved, *,
               trackers, picker, query, queries_enabled, query_writes):
     def link(target, label, rel=""):
@@ -246,6 +237,10 @@ def _controls(db, access, pid, base, chart, values, maximum, window, state, save
     suffix = "?" + escape(urlencode(params, doseq=True)) if params else ""
     list_label = "Issue list without schedule filters" if chart.ranges else "Issue list"
     parts = [f'<a href="{base}{suffix}">{list_label}</a>']
+    if values["year"] > 1900 and schedule_allowed(db, access, pid, "calendar"):
+        selection = {key: value for key, value in params.items() if key != "c[]"}
+        selection.update(chart.ranges, year=values["year"], month=values["month"])
+        parts.append(f'<a href="{base}/calendar?{escape(urlencode(selection))}">Calendar</a>')
     save_action = None
     if queries_enabled and query_writes:
         if query:
@@ -256,7 +251,7 @@ def _controls(db, access, pid, base, chart, values, maximum, window, state, save
             save_action = f"/projects/{pid}/queries/new" if pid else "/queries/new"
     parts.append("</header>")
     if queries_enabled:
-        parts.append(_query_links(db, access, base, pid))
+        parts.append(saved_links(db, access, pid, base + "/gantt", css=' class="queries"'))
     if query and query["description"]:
         parts.append(f'<p class="query-info">{escape(_text(query["description"]))}</p>')
     opened = "" if query else " open"
@@ -576,10 +571,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
 
 def _chart_query(route, query, queries_enabled):
     params = _parameters(query, extra=(*OPTIONS, *RANGE_INPUTS, *DISPLAY))
-    ranges = {key: params.pop(key) for key in RANGE_INPUTS if key in params}
-    if "query_id" in params and ranges:
-        raise InvalidProjectQuery
-    ranges = {key: value for key, value in ranges.items() if value}
+    ranges = extract_ranges(params)
     display = display_inputs(params)
     for name in display:
         del params[name]
@@ -591,10 +583,7 @@ def _chart_query(route, query, queries_enabled):
         raise InvalidProjectQuery
     options = {name: params.pop(name) for name in OPTIONS if name in params}
     key, filters, ids = list_query(route, params)
-    if ranges:
-        conditions = {key: op + "|".join(values) for key, (op, values) in schedule_filters(ranges).items()}
-        filters = b"&".join(filter(None, (filters, urlencode(conditions).encode())))
-    return ChartQuery(key, filters, tuple(ids), params, options, display, ranges)
+    return ChartQuery(key, with_ranges(filters, ranges), tuple(ids), params, options, display, ranges)
 
 
 def read_gantt(path, route, query, nometa, origin, thumbnails, language, *, credential, queries_enabled,

@@ -6210,6 +6210,45 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native calendar matches Rails weeks, issue endpoints and version dates' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    start = Issue.find(1).start_date
+    version = Version.create!(:project => Project.find(1), :name => 'Calendar milestone', :effective_date => start)
+    paths = ['/issues/calendar', '/projects/ecookbook/issues/calendar']
+    urls = paths.map {|path| "#{path}?set_filter=1&year=#{start.year}&month=#{start.month}"}
+    results = native_responses(urls, :auth_headers => headers)
+    urls.each_with_index do |url, index|
+      get url
+      assert_response :success
+      assert_equal 200, results[index]['status']
+      page = Nokogiri::HTML(results[index]['issue_html'])
+      days = css_select('ul.cal li.calbody')
+      cells = page.css('table.month tbody td')
+      assert_includes page.css('article.event').pluck('data-issue'), '1'
+      assert_select ".icon-package a[href='/versions/#{version.id}']"
+      weeks = css_select('ul.cal li.week-number:not(.calhead)').map {|week| week.text.split.last}
+      assert_equal weeks, page.css('table.month tbody th').map(&:text)
+      assert_equal days.size, cells.size
+      days.zip(cells).each do |day, cell|
+        assert_equal day.at_css('.day-value').text.to_i, Date.iso8601(cell.at_css('time')['datetime']).day
+        expected = day.css('div.issue').map do |event|
+          [event.at_css('input')['value'], event['class'].split & %w[starting ending]]
+        end
+        actual = cell.css('article.event').map do |event|
+          [event['data-issue'], event['class'].split & %w[starting ending]]
+        end
+        assert_equal expected, actual
+        versions = day.css('.icon-package a').pluck('href').map {|href| href.split('/').last}
+        assert_equal versions.sort, cell.css('.milestone').pluck('data-version').sort
+      end
+    end
+  ensure
+    version&.destroy!
+    token&.destroy!
+  end
+
   test 'native Gantt matches Rails issue selection and visible scheduled bars' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -9110,7 +9149,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   if path == "/projects/ecookbook" or path.endswith(("/activity", "/activity.atom")):
                       result["dashboard_html"] = response.decode()
                   if (path.startswith("/issues/") and path[8:].isdigit() or path == "/issues/1/edit" or
-                          path.endswith(("/issues", "/issues/gantt", "/issues/new", "/copy", "/bulk_edit", "/bulk_update", "/context_menu"))):
+                          path.endswith(("/issues", "/issues/gantt", "/issues/calendar", "/issues/new", "/copy", "/bulk_edit", "/bulk_update", "/context_menu"))):
                       result["issue_html"] = response.decode()
                   if path.endswith(("/roadmap", "/files")) or path.startswith("/versions/") and path[10:].isdigit():
                       result["release_html"] = response.decode()

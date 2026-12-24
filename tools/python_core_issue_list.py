@@ -14,7 +14,7 @@ from python_core_issue_deletion import selected_ids
 from python_core_issue_form import destination_choices
 from python_core_issue_includes import _rows
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE
-from python_core_issues import export_limit, gantt_allowed, read_issues
+from python_core_issues import export_limit, gantt_allowed, read_issues, schedule_allowed
 from python_core_projects import InvalidProjectQuery
 from python_core_queries import query_page
 from python_core_query_writes import rights
@@ -161,6 +161,14 @@ def _navigation(base, params, total_count, offset, limit):
     return "".join(links) + "</nav>"
 
 
+def saved_links(db, access, pid, target, *, suffix="", css=""):
+    items, _ = query_page(db, {"limit": "100"}, {pid} if pid else set(), True, access.caller)
+    if not items:
+        return ""
+    links = "".join(f'<a href="{target}?query_id={item["id"]}{suffix}">{escape(item["name"])}</a>' for item in items)
+    return f'<details{css}><summary>Saved queries</summary>{links}</details>'
+
+
 def _render(db, access, pid, rows, settings, resolve, metadata, group, page_sizes, *,
             params, creation_enabled, queries_enabled, query_writes, bulk_enabled, delete_enabled, thumbnails):
     base = f"/projects/{pid}/issues" if pid else "/issues"
@@ -172,12 +180,16 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     if pid:
         parts.append('<a href="/issues">All projects</a>')
     parts.append(f'<header><h1>{escape(title)}</h1>')
-    if gantt_allowed(db, access, pid) and ("query_id" not in params or queries_enabled):
+    if "query_id" not in params or queries_enabled:
         filters = {k: v for k, v in params.items() if k in FILTERS | {"query_id", "issue_id"}}
-        if "c[]" in params:
-            filters.update({"c[]": params["c[]"], "draw_selected_columns": "1"})
-        suffix = "?" + escape(urlencode(filters, doseq=True)) if filters else ""
-        parts.append(f'<a href="{base}/gantt{suffix}">Gantt</a>')
+        if schedule_allowed(db, access, pid, "calendar"):
+            suffix = "?" + escape(urlencode(filters)) if filters else ""
+            parts.append(f'<a href="{base}/calendar{suffix}">Calendar</a>')
+        if gantt_allowed(db, access, pid):
+            if "c[]" in params:
+                filters.update({"c[]": params["c[]"], "draw_selected_columns": "1"})
+            suffix = "?" + escape(urlencode(filters, doseq=True)) if filters else ""
+            parts.append(f'<a href="{base}/gantt{suffix}">Gantt</a>')
     projects = {}
     if creation_enabled:
         projects, _, creation_access = destination_choices(db, access.caller)
@@ -197,12 +209,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
             save_action = f"/projects/{pid}/queries/new" if pid else "/queries/new"
     parts.append("</header>")
     if queries_enabled:
-        queries, _ = query_page(db, {"limit": "100"}, {pid} if pid else set(), True, access.caller)
-        if queries:
-            parts.append("<details><summary>Saved queries</summary>")
-            for item in queries:
-                parts.append(f'<a href="{base}?query_id={item["id"]}">{escape(item["name"])}</a>')
-            parts.append("</details>")
+        parts.append(saved_links(db, access, pid, base))
     trackers, available, selected, custom = choices(db, access, pid, params)
     parts.append(_controls(db, base, params, metadata["limit"], group, page_sizes, trackers, available,
                            selected, save_action, metadata["total_count"]))

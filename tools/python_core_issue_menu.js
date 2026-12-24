@@ -43,9 +43,24 @@
   const list = document.querySelector("table .open-menu")?.closest("table");
   if (!list) return;
   const gantt = Boolean(list.closest(".chart"));
+  const calendar = list.hasAttribute("data-calendar");
+  const schedule = gantt || calendar;
   const batch = list.closest("form.batch");
   if (batch) {
     const boxes = [...batch.querySelectorAll('input[name="ids[]"]')];
+    // A calendar issue can appear twice. Only its first checkbox contributes to the request.
+    const mirrors = new Map();
+    if (calendar) {
+      for (const label of list.querySelectorAll("label.repeat")) {
+        const original = label.control;
+        const mirror = original.cloneNode();
+        mirror.removeAttribute("name");
+        mirror.removeAttribute("id");
+        mirror.addEventListener("change", () => { original.checked = mirror.checked; });
+        mirrors.set(original, mirror);
+        label.replaceWith(mirror);
+      }
+    }
     const toggle = document.createElement("button");
     toggle.type = "button";
     batch.querySelector("footer").prepend(toggle);
@@ -57,19 +72,23 @@
       }
       const selection = boxes.filter(box => box.checked);
       const count = selection.length;
-      toggle.textContent = gantt || count === boxes.length ? "Clear selection" : "Select all on page";
-      toggle.disabled = gantt && !count;
-      batch.querySelector("output").textContent = gantt ? count + " of 100 selected" : count + " selected";
-      if (gantt) {
+      toggle.textContent = schedule || count === boxes.length ? "Clear selection" : "Select all on page";
+      toggle.disabled = schedule && !count;
+      batch.querySelector("output").textContent = schedule ? count + " of 100 selected" : count + " selected";
+      if (schedule) {
         for (const box of boxes) box.disabled = !box.checked && count >= 100;
+        for (const [box, mirror] of mirrors) {
+          mirror.checked = box.checked;
+          mirror.disabled = box.disabled;
+        }
       }
       for (const button of batch.querySelectorAll("[data-action]")) {
-        button.disabled = !count || (gantt && count > 100) ||
+        button.disabled = !count || (schedule && count > 100) ||
           selection.some(box => !box.dataset.actions.split(" ").includes(button.dataset.action));
       }
     }
     toggle.addEventListener("click", () => {
-      const checked = !gantt && !boxes.every(box => box.checked);
+      const checked = !schedule && !boxes.every(box => box.checked);
       for (const box of boxes) box.checked = checked;
       refreshSelection();
     });
@@ -87,7 +106,7 @@
   close.type = "button";
   close.textContent = "Close";
   close.addEventListener("click", () => dialog.close());
-  if (gantt) {
+  if (schedule) {
     dialog.addEventListener("click", event => {
       if (event.target !== dialog) return;
       const rect = dialog.getBoundingClientRect();
@@ -104,7 +123,7 @@
     message.textContent = "Loading actions…";
     dialog.replaceChildren(close, message);
     dialog.showModal();
-    const picker = time || gantt ? null : document.querySelector(".picker");
+    const picker = time || schedule ? null : document.querySelector(".picker");
     for (const input of picker?.querySelectorAll('input[name="c[]"]') || []) {
       if (input.checked || input.type === "hidden") url.searchParams.append("c[]", input.value);
     }
@@ -129,10 +148,10 @@
   });
 
   function showRow(event) {
-    const row = event.target.closest(gantt ? "tr[id]" : "tr.ticket, tr.time-entry");
+    const row = event.target.closest(calendar ? "article.event" : gantt ? "tr[id]" : "tr.ticket, tr.time-entry");
     if (!row) return;
     event.preventDefault();
-    const box = row.querySelector('input[name="ids[]"]');
+    const box = calendar ? document.getElementById("select-" + row.dataset.issue) : row.querySelector('input[name="ids[]"]');
     if (!box) return openMenu(new URL(row.querySelector(".open-menu").href));
     if (!box.checked) {
       for (const other of batch.querySelectorAll('input[name="ids[]"]')) other.checked = other === box;

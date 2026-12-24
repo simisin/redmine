@@ -5,6 +5,7 @@ import re
 from datetime import date
 from decimal import Decimal
 from html import escape
+from urllib.parse import urlencode
 
 from python_core_projects import InvalidProjectQuery
 from python_core_user_preferences import _sections
@@ -49,6 +50,20 @@ def schedule_filters(ranges):
         elif high:
             filters[key] = ("<=", [high])
     return filters
+
+
+def extract_ranges(params):
+    ranges = {key: params.pop(key) for key in RANGE_INPUTS if key in params}
+    if "query_id" in params and ranges:
+        raise InvalidProjectQuery
+    return {key: value for key, value in ranges.items() if value}
+
+
+def with_ranges(filters, ranges):
+    if not ranges:
+        return filters
+    conditions = {key: op + "|".join(values) for key, (op, values) in schedule_filters(ranges).items()}
+    return b"&".join(filter(None, (filters, urlencode(conditions).encode())))
 
 
 def schedule_controls(ranges):

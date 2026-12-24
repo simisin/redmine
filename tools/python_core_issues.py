@@ -571,12 +571,19 @@ def export_limit(db):
     return limit if limit <= 5000 else None
 
 
-def gantt_allowed(db, access, pid):
+def schedule_allowed(db, access, pid, module):
+    if module not in ("calendar", "gantt"):
+        raise ValueError("Unknown issue schedule")
+    permission = "view_" + module
     if pid is None:
-        return global_permission(db, access.caller, "view_gantt")
-    return access.permits(pid, "view_gantt") and bool(db.execute(
-        "SELECT 1 FROM enabled_modules WHERE project_id=? AND name='gantt'", (pid,)
+        return global_permission(db, access.caller, permission)
+    return access.permits(pid, permission) and bool(db.execute(
+        "SELECT 1 FROM enabled_modules WHERE project_id=? AND name=?", (pid, module)
     ).fetchone())
+
+
+def gantt_allowed(db, access, pid):
+    return schedule_allowed(db, access, pid, "gantt")
 
 
 def _gantt_limit(db):
@@ -596,13 +603,13 @@ def _list_sizes(db):
 def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 origin: str, thumbnails: str, language: bytes = b"",
                 *, credential: tuple[bytes, bytes] | None = None, render_detail=None, render_list=None, exporting=False,
-                issue_ids=(), gantt=False):
+                issue_ids=(), gantt=False, render_calendar=None):
     detail = route["id"]
     allowed = {"include"} if detail else PARAMS | {"include"} | CONDITIONS
     params = query_parameters(query, allowed, extra=None if detail else CUSTOM_FIELD,
-                              max_fields=10 if gantt else 9 if render_list else 8)
+                              max_fields=10 if gantt or render_calendar else 9 if render_list else 8)
     direct = {k: v for k, v in params.items() if k in CONDITIONS or CUSTOM_FIELD.fullmatch(k)}
-    if render_list and "subject" in direct:
+    if (render_list or render_calendar) and "subject" in direct:
         # The search box accepts one literal operand, including pipes and leading operators.
         direct["subject"] = ("~", [params["subject"]])
     requested = issue_includes(params.pop("include", ""), bool(detail))
@@ -614,7 +621,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
     metadata = {}
     group = group_field = None
     with resource_snapshot(path, credential) as (db, caller):
-        if (render_detail or render_list) and caller is None:
+        if (render_detail or render_list or render_calendar) and caller is None:
             raise LoginRequired
         if gantt:
             sizes = ()
@@ -641,6 +648,8 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         else:
             key = route["key"] or params.get("project_id")
             project_id = project_scope(db, key, access)
+            if render_calendar and not schedule_allowed(db, access, project_id, "calendar"):
+                raise ProjectUnavailable
             if gantt and not gantt_allowed(db, access, project_id):
                 raise ProjectUnavailable
             apply_subprojects(project_id, params, settings, clauses, args)
@@ -648,9 +657,10 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 clauses.append(f"i.id IN ({_marks(issue_ids)})")
                 args.extend(issue_ids)
             if "query_id" in params:
-                saved = saved_issue_query(db, params["query_id"], project_id, caller, access.roles)
+                saved = saved_issue_query(db, params["query_id"], project_id, caller, access.roles,
+                                          ignore_order=render_calendar is not None)
                 params = {**saved.params, **params}
-                group = None if gantt else saved.group_by
+                group = None if gantt or render_calendar else saved.group_by
                 apply_conditions(db, saved.conditions, project_id, access.roles, clauses, args, caller)
                 group_field = custom_group(db, group, project_id, clauses, args)
             elif direct:
@@ -659,6 +669,9 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 except (ValueError, OverflowError) as error:
                     raise InvalidProjectQuery from error
             _filter(db, params, clauses, args, access)
+            if render_calendar:
+                # Calendar dates, milestone scope and issue selection must share the same snapshot.
+                return render_calendar(db, access, project_id, settings, clauses, args, language)
         if exporting:
             offset, limit = 0, export_limit(db)
             if limit is None:
