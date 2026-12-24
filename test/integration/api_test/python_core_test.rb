@@ -6234,6 +6234,34 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native Gantt defaults round trip as integer Rails preferences' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    paths = %w[/projects/ecookbook/issues/gantt?months=1&zoom=1 /projects/1/issues/gantt/preferences /issues/gantt]
+    writes = [['GET', nil], ['POST', {}], ['GET', nil]]
+    results = native_responses(paths, :auth_headers => {'X-Redmine-API-Key' => token.value},
+                               :writes => writes, :stored_state => ['SELECT others FROM user_preferences WHERE user_id=2'])
+    assert_equal [200, 302, 200], results.pluck('status')
+    raw = results[1]['stored_state'].first.first.first
+    preference = UserPreference.type_for_attribute('others').deserialize(raw)
+    assert_equal 1, preference[:gantt_months]
+    assert_equal 1, preference[:gantt_zoom]
+    assert_equal results[1]['stored_state'], results.last['stored_state']
+    page = Nokogiri::HTML(results.last['issue_html'])
+    %w[months zoom].each do |field|
+      assert_equal '1', page.at_css("select[name='#{field}'] option[selected]")['value']
+    end
+    UserPreference.transaction do
+      User.current = User.find(2)
+      User.current.pref.update!(:others => preference)
+      chart = Redmine::Helpers::Gantt.new
+      assert_equal [1, 1], [chart.months, chart.zoom]
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native Gantt filters include the Rails schedule boundaries and draw progress' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     log_user('jsmith', 'jsmith')
@@ -8580,7 +8608,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
   def native_responses(paths, language = nil, auth_headers: nil, writes: nil, stored_state: nil, run_deletion: false, seed: nil)
     database = Rails.root.join(ActiveRecord::Base.connection_db_config.database)
     script = <<~PYTHON
-      import asyncio, base64, hashlib, json, shutil, sqlite3, sys, tempfile
+      import asyncio, base64, hashlib, html, json, shutil, sqlite3, sys, tempfile
       from contextlib import closing
       from datetime import datetime
       from pathlib import Path
@@ -8764,6 +8792,13 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           request_headers.append((b"origin", b"https://www.example.com"))
                       elif path in ("/projects", "/projects/ecookbook/copy"):
                           body = urlencode(dict(params, revision=output[-1]["directory_revision"]), doseq=True).encode()
+                          media = b"application/x-www-form-urlencoded"
+                          request_headers.append((b"origin", b"https://www.example.com"))
+                      elif output and path.endswith("/issues/gantt/preferences"):
+                          form = output[-1]["issue_html"].split('<form class="defaults"', 1)[1].split("</form>", 1)[0]
+                          fields = {key: html.unescape(form.split(f'name="{key}" value="')[1].split('"')[0])
+                                    for key in ("revision", "view")}
+                          body = urlencode(fields).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
                       elif output and "dashboard_revision" in output[-1] and path.endswith(("/bookmark", "/activity")):

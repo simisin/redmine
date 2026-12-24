@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Read-only Gantt charts for authenticated issue queries."""
+"""Authenticated Gantt charts and personal display defaults."""
 
 import re
 import secrets
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from functools import partial
@@ -12,25 +13,34 @@ from itertools import islice
 from pathlib import Path
 from urllib.parse import urlencode
 
-from python_catalog import MAX_VALUES
+from python_catalog import MAX_VALUES, WriteOperation
+from python_core_auth import authenticated_snapshot
+from python_core_field_forms import StaleField, revision
 from python_core_gantt_export import schedule_label
 from python_core_gantt_schedule import project_dates, project_tree, version_schedules
+from python_core_issue_bulk_form import page
 from python_core_issue_columns import _tracker_choices
 from python_core_issue_includes import _rows
 from python_core_issue_list import _parameters, _select, filter_controls, list_query
-from python_core_issues import _marks, done_ratio, read_issues
+from python_core_issues import _marks, done_ratio, gantt_allowed, project_access, project_scope, read_issues
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
+from python_core_time_html import _hidden
 from python_core_time_policy import local_day
+from python_core_user_preferences import _sections, save_options
+from python_core_user_writes import _preferences
 from python_core_wiki_editor import FORM_POLICY
 from python_core_wiki_export import WikiDocument, _render as render_document
 from python_core_wiki_render import MAX_OUTPUT, _start
+from python_core_writes import WriteResponse, check_form_request, decode_body, unique_fields
 from python_gantt_geometry_shadow import NANOSECONDS_PER_DAY, _ruby_progress_nanoseconds, gantt_coordinates
 from python_gantt_window_shadow import calendar_grid, gantt_window
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 from python_versions_route import _date
 
-GANTT_PATH = re.compile(r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100}))?/issues/gantt(?:\.(?P<format>html|pdf|png))?")
+GANTT_BASE = r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100}))?/issues/gantt"
+GANTT_PATH = re.compile(GANTT_BASE + r"(?:\.(?P<format>html|pdf|png))?")
+GANTT_SAVE = re.compile(GANTT_BASE + "/preferences")
 OPTIONS = ("year", "month", "months", "zoom")
 RANGES = {"start_date": "Start date", "due_date": "Due date", "estimated_hours": "Estimated hours",
           "done_ratio": "Stored completion (%)"}
@@ -43,6 +53,8 @@ header,form,.legend{display:flex;flex-wrap:wrap;gap:.75rem;align-items:center}
 header{justify-content:space-between}h1{font-size:1.7rem;margin:.4rem 0}
 form,.chart{background:white;border:1px solid #d3dfeb;border-radius:.75rem}
 form{padding:1rem;align-items:end;margin-top:.75rem}
+.defaults{background:transparent;border:0;padding:0;align-items:center;color:#344e64;font-size:.875rem}
+.defaults button{background:white;color:#135e58;border-color:#135e58}
 label{display:grid;gap:.25rem;font-weight:600;min-width:0;font-size:.875rem}
 label.search{flex:1 1 11rem}label.watch{display:flex;align-items:center;min-height:2.4rem}
 button,input,select{border:1px solid #8299ae;border-radius:.4rem;font:inherit;padding:.45rem;
@@ -87,11 +99,31 @@ border-radius:.2rem;background:var(--color);width:.85rem;height:.85rem;margin-ri
 """
 
 
-def _window(db, uid, options, today):
-    row = db.execute("SELECT others FROM user_preferences WHERE user_id=?", (uid,)).fetchone()
-    prefs = dict(re.findall(r"^:gantt_(months|zoom): ([0-9]{1,2}) *$", row[0] or "", re.M)) if row else {}
-    setting = db.execute("SELECT value FROM settings WHERE name='gantt_months_limit'").fetchone()
-    maximum = min(24, max(1, int(setting[0]))) if setting else 24
+def _preferences_state(db, uid):
+    rows = db.execute("SELECT others FROM user_preferences WHERE user_id=? LIMIT 2", (uid,)).fetchall()
+    if len(rows) > 1:
+        return {}, None
+    raw = rows[0][0] if rows else None
+    prefs = dict(re.findall(r"^:gantt_(months|zoom): ([0-9]{1,2}) *$", raw, re.M)) if isinstance(raw, str) else {}
+    try:
+        sections = _sections(raw)
+    except ValueError:
+        return prefs, None
+    for name in ("months", "zoom"):
+        section = sections.get("gantt_" + name)
+        if section and not re.fullmatch(r":gantt_" + name + r": [0-9]{1,2} *\n?", section):
+            return prefs, None
+    return prefs, (bool(rows), raw)
+
+
+def _month_limit(db):
+    rows = db.execute("SELECT value FROM settings WHERE name='gantt_months_limit' LIMIT 2").fetchall()
+    if len(rows) > 1:
+        raise ValueError("Ambiguous Gantt month limit")
+    return min(24, max(1, int(rows[0][0]))) if rows else 24
+
+
+def _window(prefs, maximum, options, today):
     for key, raw in options.items():
         if not re.fullmatch(r"[0-9]{1,4}", raw):
             raise InvalidProjectQuery
@@ -157,20 +189,37 @@ def _schedule_controls(ranges):
     return "".join(parts) + "</div></details>"
 
 
-def _controls(db, access, pid, base, params, values, maximum, window, draw, progress, ranges):
+@dataclass(frozen=True)
+class ChartQuery:
+    key: str | None
+    filters: bytes
+    ids: tuple[int, ...]
+    params: dict
+    options: dict
+    draw: str
+    progress: str
+    ranges: dict
+
+    def navigation(self):
+        fields = self.params | self.ranges
+        if self.draw == "0":
+            fields["draw_relations"] = self.draw
+        if self.progress == "1":
+            fields["draw_progress_line"] = self.progress
+        return fields
+
+
+def _controls(db, access, pid, base, chart, values, maximum, window, state, saved):
     def link(target, label, rel=""):
         if not 1585 <= target["year"] <= 9997:
             return ""
         query = escape(urlencode(navigation | target))
         return f'<a {rel}href="{base}/gantt?{query}">{label}</a>'
 
-    navigation = params | ranges
-    if draw == "0":
-        navigation["draw_relations"] = draw
-    if progress == "1":
-        navigation["draw_progress_line"] = progress
+    params = chart.params
+    navigation = chart.navigation()
     suffix = "?" + escape(urlencode(params)) if params else ""
-    list_label = "Issue list without schedule filters" if ranges else "Issue list"
+    list_label = "Issue list without schedule filters" if chart.ranges else "Issue list"
     parts = [f'<a href="{base}{suffix}">{list_label}</a></header><form method="get" action="{base}/gantt">']
     if "query_id" in params:
         qid = escape(params["query_id"])
@@ -180,17 +229,26 @@ def _controls(db, access, pid, base, params, values, maximum, window, draw, prog
             parts.append(f'<input type="hidden" name="issue_id" value="{escape(params["issue_id"])}">Selected issues')
         trackers, _, _ = _tracker_choices(db, access, pid)
         parts.append(filter_controls(db, params, trackers))
-        parts.append(_schedule_controls(ranges))
+        parts.append(_schedule_controls(chart.ranges))
     parts.append(f'<label>Year<input name="year" type="number" min="1585" max="9997" required '
                  f'value="{values["year"]}"></label>')
     for name, label, count in (("month", "Start month", 12), ("months", "Months", maximum), ("zoom", "Zoom", 4)):
         parts.append(_select(name, label, {str(i): str(i) for i in range(1, count + 1)}, str(values[name])))
-    parts.append(_select("draw_relations", "Dependency arrows", {"1": "Show", "0": "Hide"}, draw))
-    parts.append(_select("draw_progress_line", "Progress line", {"0": "Hide", "1": "Show"}, progress))
+    parts.append(_select("draw_relations", "Dependency arrows", {"1": "Show", "0": "Hide"}, chart.draw))
+    parts.append(_select("draw_progress_line", "Progress line", {"0": "Hide", "1": "Show"}, chart.progress))
     parts.append(f'<button type="submit">Apply</button><a href="{base}/gantt">Reset</a>')
     for fmt in ("pdf", "png"):
         parts.append(f'<button type="submit" formaction="{base}/gantt.{fmt}">{fmt.upper()}</button>')
     parts.append("</form>")
+    if state is not None:
+        view = urlencode(navigation | values)
+        token = revision(None, "gantt", access.uid, pid, state, view)
+        period = "1 month" if values["months"] == 1 else f'{values["months"]} months'
+        label = "Saved defaults" if saved else "Displayed"
+        parts.append(f'<form class="defaults" method="post" action="{base}/gantt/preferences">'
+                     + _hidden("revision", token) + _hidden("view", view)
+                     + f'<span>{label} · {period} at zoom {values["zoom"]}</span>'
+                     '<button type="submit">Save as defaults</button></form>')
     parts.append(f'<nav aria-label="Timeline"><strong>{window["date_from"]} – {window["date_to"]}</strong>')
     parts.append(link(window["previous"], "Previous", 'rel="prev" '))
     parts.append(f'<a href="{base}/gantt?{escape(urlencode(navigation | dict(months=values["months"], zoom=values["zoom"])))}">'
@@ -347,9 +405,10 @@ def _bar(coords, kind):
 
 
 def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
-            params, options, fmt, draw, progress, ranges):
+            chart, fmt, preferences_enabled):
     today = local_day(db, access.uid, datetime.now(UTC))
-    values, maximum, window = _window(db, access.uid, options, today)
+    prefs, state = _preferences_state(db, access.uid)
+    values, maximum, window = _window(prefs, _month_limit(db), chart.options, today)
     scale = 2 ** values["zoom"]
     base = f"/projects/{pid}/issues" if pid else "/issues"
     title = "Gantt"
@@ -366,8 +425,10 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
         return stem, dict(fmt=fmt, title=title, lines=lines, count=len(ids), total=metadata["total_count"],
                           start=window["date_from"], end=window["date_to"], today=today.isoformat(),
                           months=values["months"], scale=scale)
+    saved = all(str(values[key]) == prefs.get(key) for key in ("months", "zoom"))
     parts = [_start(title, STYLE), f'<header><h1>{escape(title)}</h1>',
-             _controls(db, access, pid, base, params, values, maximum, window, draw, progress, ranges)]
+             _controls(db, access, pid, base, chart, values, maximum, window,
+                       state if preferences_enabled else None, saved)]
     policy = FORM_POLICY
     links = _dependencies(db, ids)
     points = any("point" in line for line in lines)
@@ -405,7 +466,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
             parts.append(f'<span style="--color:{color}">{label}</span>')
         if points:
             parts.append('<span class="progress-key" style="--color:#982967"'
-                         + (' hidden' if progress == "0" else '') + '>Progress line</span>')
+                         + (' hidden' if chart.progress == "0" else '') + '>Progress line</span>')
         if links:
             parts.append('<span style="--color:#c73545">Blocks</span><span style="--color:#1263b4">Precedes</span>')
         parts.append("</div>")
@@ -417,7 +478,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
     return WikiDocument(content, "html", None, policy)
 
 
-def read_gantt(path, route, query, nometa, origin, thumbnails, language, *, credential, queries_enabled):
+def _chart_query(route, query, queries_enabled):
     params = _parameters(query, extra=(*OPTIONS, *RANGE_INPUTS, "draw_relations", "draw_progress_line"))
     ranges = {key: params.pop(key) for key in RANGE_INPUTS if key in params}
     if "query_id" in params and ranges:
@@ -437,13 +498,55 @@ def read_gantt(path, route, query, nometa, origin, thumbnails, language, *, cred
     key, filters, ids = list_query(route, params)
     if ranges:
         filters = b"&".join(filter(None, (filters, urlencode(_schedule_filters(ranges)).encode())))
+    return ChartQuery(key, filters, tuple(ids), params, options, draw, progress, ranges)
+
+
+def read_gantt(path, route, query, nometa, origin, thumbnails, language, *, credential, queries_enabled,
+               preferences_enabled=False):
+    chart = _chart_query(route, query, queries_enabled)
     fmt = route["format"]
-    result = read_issues(path, {"id": None, "key": key}, filters, False, origin, thumbnails, language,
-                         credential=credential, issue_ids=ids, gantt=True,
-                         render_list=partial(_render, params=params, options=options, fmt=fmt, draw=draw,
-                                             progress=progress, ranges=ranges))
+    result = read_issues(path, {"id": None, "key": chart.key}, chart.filters, False, origin, thumbnails, language,
+                         credential=credential, issue_ids=chart.ids, gantt=True,
+                         render_list=partial(_render, chart=chart, fmt=fmt, preferences_enabled=preferences_enabled))
     if fmt in ("pdf", "png"):
         # Release the authenticated SQLite snapshot before starting a rendering process.
-        stem, chart = result
-        return WikiDocument(render_document({"gantt": chart}), fmt, f"{stem}.{fmt}")
+        stem, document = result
+        return WikiDocument(render_document({"gantt": document}), fmt, f"{stem}.{fmt}")
     return result
+
+
+def save_gantt(path, route, method, credential, query, headers, body, *, host, queries_enabled):
+    check_form_request(headers, host)
+    form = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=unique_fields, max_form_fields=2)
+    if method != "POST" or query or form.keys() != {"revision", "view"} or not form["view"].isascii():
+        raise InvalidProjectQuery
+    chart = _chart_query(route, form["view"].encode(), queries_enabled)
+    if chart.key != route["key"] or chart.options.keys() != set(OPTIONS):
+        raise InvalidProjectQuery
+    with authenticated_snapshot(path, credential, operation=WriteOperation.SAVE_PROJECT_PREFERENCES) as (db, caller):
+        access = project_access(db, caller=caller)
+        pid = project_scope(db, chart.key, access)
+        if not gantt_allowed(db, access, pid):
+            raise ProjectUnavailable
+        _, state = _preferences_state(db, caller.uid)
+        if state is None:
+            raise ProjectUnavailable
+        # Accept only a canonical displayed view. Never take a redirect target from the request.
+        values, _, _ = _window({}, _month_limit(db), chart.options, local_day(db, caller.uid, datetime.now(UTC)))
+        view = urlencode(chart.navigation() | values)
+        if view != form["view"]:
+            raise InvalidProjectQuery
+        base = f"/projects/{pid}/issues" if pid else "/issues"
+        location = f"{base}/gantt?{view}"
+        try:
+            revision(form["revision"], "gantt", caller.uid, pid, state, view)
+        except StaleField:
+            return page([_start("Preferences changed", STYLE), "<h1>Preferences changed</h1>",
+                         "<p>Your defaults were not updated. Reload the chart and try again.</p>",
+                         f'<a href="{escape(location)}">Reload Gantt chart</a>'], 409)
+        policy = dict(db.execute("""SELECT name,value FROM settings WHERE name IN (
+            'default_users_time_zone','default_users_hide_mail','default_users_auto_watch_on',
+            'default_users_no_self_notified')"""))
+        _preferences(db, caller.uid, {}, policy)
+        save_options(db, caller.uid, {"gantt_months": chart.options["months"], "gantt_zoom": chart.options["zoom"]})
+    return WriteResponse(302, location=location.encode())
