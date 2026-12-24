@@ -118,6 +118,9 @@ class GitHostIngressGateway:
         puma_socket: Path,
         public_host: str,
         forwarder: Callable | None = None,
+        native_database: Path | None = None,
+        native_reconciliation: bool = False,
+        native_link_locks: Path | None = None,
         connections_index_database: Path | None = None,
         connections_index_owner_mode: bool = False,
         connections_index_owner_token: bytes | None = None,
@@ -135,6 +138,16 @@ class GitHostIngressGateway:
             or not INDEX_TOKEN.fullmatch(connections_index_owner_token)
         ):
             raise ValueError("Git host connections index owner configuration is invalid")
+        self._native = None
+        if native_database is not None:
+            if connections_index_owner_mode:
+                raise ValueError("Choose one Git host connection index implementation")
+            from python_core_git_host import GitHostCore
+
+            self._native = GitHostCore(native_database, reconciliation=native_reconciliation,
+                                       link_locks=native_link_locks)
+        elif native_link_locks is not None or native_reconciliation:
+            raise ValueError("Native Git host options require a database")
         self._key = key
         self._encryption_key = hashlib.sha256(b"redmine-git-host-envelope-v1\0" + key).digest()
         self._puma_socket = puma_socket
@@ -233,6 +246,14 @@ class GitHostIngressGateway:
 
         async with self._slots:
             try:
+                if self._native and self._native_route(method, raw_path):
+                    status, content = await asyncio.to_thread(
+                        self._native.handle, method, target, api_key, body,
+                        values.get(b"content-type", b""), MAX_RESPONSE_BODY,
+                    )
+                    media = [(b"content-type", b"application/json; charset=utf-8")] if content else []
+                    await self._respond(send, status, content, media)
+                    return
                 if owned_match is not None:
                     first = await asyncio.to_thread(
                         self._forwarder, method, target, body, signed_headers(preflight=True)
@@ -282,6 +303,14 @@ class GitHostIngressGateway:
                 await self._respond(send, 502)
                 return
         await self._respond(send, status, response_body, response_headers)
+
+    def _native_route(self, method, path):
+        if issue_link_path(path):
+            return method == "GET" or method == "POST" and self._native.link_locks is not None
+        return method == "GET" and (
+            COLLECTION.fullmatch(path) or CHANGE_REQUESTS.fullmatch(path)
+            or CHANGE_REQUEST_OBSERVATION.fullmatch(path) or reconciliation_evidence_path(path)
+        )
 
     @staticmethod
     def _body_limit(method: object, raw_path: object) -> int | None:
@@ -498,6 +527,9 @@ def main() -> None:
             "The optional connection index owner requires REDMINE_GIT_HOST_CONNECTIONS_INDEX_OWNER=1,\n"
             "REDMINE_GIT_HOST_CONNECTIONS_INDEX_OWNER_TOKEN shared with Rails, and\n"
             "REDMINE_GIT_HOST_CONNECTIONS_INDEX_SQLITE_DB set to a private absolute SQLite path.\n"
+            "For plugin-free local SQLite, REDMINE_GIT_HOST_NATIVE_SQLITE_DB selects the native reads instead.\n"
+            "Enable native link writes only with REDMINE_GIT_HOST_NATIVE_LINK_WRITES=1 and the same\n"
+            "REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR as Puma. See md/MIGRATION.md for deployment limits.\n"
             "Restart Puma and the gateway after changing the shared key."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -522,8 +554,16 @@ def main() -> None:
         raise ValueError("Git host gateway TLS or listener configuration is invalid")
     require_private_file(private_key)
 
+    database = os.environ.get("REDMINE_GIT_HOST_NATIVE_SQLITE_DB")
+    locks = os.environ.get("REDMINE_GIT_SYNC_REPOSITORY_LOCK_DIR")
+    writes = os.environ.get("REDMINE_GIT_HOST_NATIVE_LINK_WRITES", "0")
+    if writes not in {"0", "1"} or writes == "1" and not locks:
+        raise ValueError("Native issue link writes require an explicit repository lock directory")
     application = GitHostIngressGateway(
         key=key, puma_socket=puma_socket, public_host=host,
+        native_database=Path(database) if database else None,
+        native_reconciliation=bool(database) and os.environ.get("REDMINE_GIT_HOST_RECONCILIATION_EVIDENCE") == "1",
+        native_link_locks=Path(locks) if writes == "1" else None,
         connections_index_database=Path(owner_database) if owner_database else None,
         connections_index_owner_mode=owner_mode == "1",
         connections_index_owner_token=owner_token.encode("ascii") if owner_token else None,

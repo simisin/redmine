@@ -431,6 +431,12 @@ _ENUM_VALUES = {
 class WriteOperation(Enum):
     """Each authenticated mutation grants only its direct SQLite operations."""
 
+    LINK_GIT_REQUEST = frozenset({
+        (sqlite3.SQLITE_INSERT, "git_host_change_request_issue_links", None),
+        (sqlite3.SQLITE_INSERT, "git_host_change_request_issue_link_commands", None),
+    } | {(sqlite3.SQLITE_UPDATE, "git_host_change_request_issue_links", name)
+         for name in ("active", "version", "last_actor_id", "db_identity_sha256", "updated_at")})
+
     CREATE_SPRINT = frozenset({(sqlite3.SQLITE_INSERT, "project_sprints", None),
                                (sqlite3.SQLITE_INSERT, "project_sprint_events", None)})
     EDIT_SPRINT = frozenset({(sqlite3.SQLITE_INSERT, "project_sprint_events", None)} | {
