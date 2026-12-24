@@ -1502,6 +1502,33 @@ Pull or merge requests require their own normalized, versioned model and periodi
 
 The current safe subset accepts a verified GitHub, GitLab, Bitbucket Cloud, or Azure DevOps push. First sync activation binds a fresh repository with no existing Changesets. A deleted connection can be replaced before its first import while the repository remains empty; after imported history exists, replacement requires a valid checkpoint and matching Changeset. Only one enabled connection may bind that repository, and receipt-only connections cannot be promoted through validation-skipping saves. The repository row stores a durable ref/SHA checkpoint that survives connection replacement; the private bridge advances it atomically with verified delivery completion. A previously imported delivery may be satisfied from an existing Changeset without advancing the checkpoint. Worker and Rails mirror validation reject grafts, shallow repositories, alternate object stores, and replacement refs; Git replacement objects and lazy object fetches are disabled for worker checks and the isolated Rails bridge process. Provision a complete local mirror, not a partial clone. The mirror must have one local head matching the verified ref/SHA. GitLab, Bitbucket Cloud, and Azure DevOps additionally require a before SHA: a nonzero value must be an ancestor of that exact head, and an all-zero value denotes branch creation. The operator updater and worker take the same mirror-directory lock. Force pushes, branch deletion, automatic missed-event reconciliation, automatic fetching, and multi-host workers remain outside this subset.
 
+### Standalone repository browser
+
+On Linux, set `REDMINE_PYTHON_CORE_REPOSITORY_MODE` to `oauth` or `oauth+api-key`
+on the HTTPS application. It defaults to `off`. Supply the worker's
+`REDMINE_GIT_SYNC_REGISTRY` and `REDMINE_GIT_SYNC_MIRROR_ROOT` to the application
+under the same nonroot UID. Install Git and util-linux prlimit under `/usr/bin`.
+The operator must maintain trusted, complete bare mirrors with trusted local
+configuration, readable but not writable by the application. Do not expose these
+directories through a file server. Keep other SCM adapters and unsynchronized
+repositories on Rails.
+
+Open `/projects/<project>/repository` for the default repository or append a
+repository ID or identifier. Project overview links require an eligible default.
+Only reference-only Git repositories with a signed import checkpoint are served.
+The application uses the checkpoint even when the mirror is ahead. Older revisions
+require a full lowercase SHA-1 recorded for that repository and reachable from
+the checkpoint. Unimported branches, tags and arbitrary object IDs are unavailable.
+
+Grant project visibility and enable the repository module. `browse_repository`
+allows trees, UTF-8 paths, source preview, attachment downloads and first-parent
+unified diffs. `view_changesets` allows revision lists and commit messages.
+Path history requires both grants. OAuth scopes must also allow these operations.
+Reads are bounded to five seconds of Git work, 2,000 entries per directory,
+1 MiB of tree or patch output, and 2 MiB per blob. Previews stop at 512 KiB or
+12,000 line breaks. Over-budget Git reads fail without returning partial data.
+No network fetch, checkout, plugin callback or issue update runs on this path.
+
 ### Standalone signed push import
 
 For a migrated plugin-free SQLite installation, the application worker can process
