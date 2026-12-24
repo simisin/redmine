@@ -1253,9 +1253,17 @@ HTML draws red **Blocks** and blue **Precedes** arrows when both displayed issue
 
 **Schedule filters** accept inclusive lower and upper bounds. Append `_min` or `_max` to `start_date`, `due_date`, `estimated_hours` or `done_ratio`. Use ISO calendar dates, nonnegative decimal hours and whole percentages from 0 through 100. For example, `?start_date_min=2026-01-01&done_ratio_max=75` selects issues scheduled to start on or after January 1 with at most 75% stored completion. These filters use stored issue values even when the bar uses the version date or status progress. They persist through navigation and exports. The issue list link drops schedule bounds. A saved query cannot be combined with these bounds. Rails still provides additional query options.
 
+#### Gantt filters and saved queries
+
+Open **Filters** or **Options** with a click, Enter or Space. Filters start expanded on a new chart. The two sections collapse independently. **Apply** submits both sections even when collapsed. The **Saved queries** list shows up to 100 visible issue queries when query reads are enabled.
+
+Enable `REDMINE_PYTHON_CORE_QUERY_MODE`, `REDMINE_PYTHON_CORE_QUERY_WRITE_MODE` and issue reads for the same credential type. With permission to save queries, choose **Save query** on a new chart to review the current filters, inclusive schedule bounds, ordered columns, dependency arrows and progress line. Choose **Save** in the editor to create a Rails issue query. Explicit issue ID selections cannot be saved here. Zoom, starting month and window length stay separate from the query.
+
+Open a saved chart to see its title and description. A temporary display override survives chart navigation. Choose **Edit query** to change the stored settings or confirm deletion. The editor checks access in the query's own scope and rejects stale submissions. Advanced definitions that the form cannot reproduce keep their filters and display settings unchanged during metadata edits.
+
 #### Gantt columns and hierarchy
 
-Choose **Show** under **Issue columns**, open **Columns**, select fields, adjust their order with the arrow buttons and select **Apply**. Use `draw_selected_columns=1` with repeated `c[]` values for a direct link. For example, `?draw_selected_columns=1&c[]=priority&c[]=status` shows priority before status. The chart uses the supported issue list fields, including authorized custom fields, file names and spent hours. The picker omits ID, tracker and subject as in Rails. A visible saved query can supply its column list and display flag. Changing the view leaves the saved query unchanged.
+Open **Options**, choose **Show** under **Issue columns**, open **Columns**, select fields, adjust their order with the arrow buttons and select **Apply**. Use `draw_selected_columns=1` with repeated `c[]` values for a direct link. For example, `?draw_selected_columns=1&c[]=priority&c[]=status` shows priority before status. The chart uses the supported issue list fields, including authorized custom fields, file names and spent hours. The picker omits ID, tracker and subject as in Rails. A visible saved query can supply its column list and display flag. Changing the view leaves the saved query unchanged.
 
 On desktop, drag a column edge or focus it and press Left or Right to resize. Double-click or press Enter to fit the visible contents. The browser remembers widths up to 2,000 pixels if local storage is available. Narrow screens use the responsive layout.
 

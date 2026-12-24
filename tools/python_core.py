@@ -1047,6 +1047,7 @@ class PythonCore:
                                                  creation_enabled=_accepts(self.issue_write_mode, header))
                             elif reader is read_gantt:
                                 reader = partial(reader, queries_enabled=_accepts(self.query_mode, header),
+                                                 query_writes=_accepts(self.query_write_mode, header),
                                                  preferences_enabled=_accepts(self.preference_write_mode, header))
                             elif issue_view:
                                 reader = partial(reader, wiki_enabled=_accepts(self.wiki_mode, header),

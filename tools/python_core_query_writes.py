@@ -4,6 +4,7 @@
 import hashlib
 import json
 
+from python_core_gantt_query import RANGES, restore_range, saved_display, schedule_filters
 from python_core_issue_columns import _preferences
 from python_core_issue_includes import _rows
 from python_core_project_tree import permitted
@@ -52,11 +53,16 @@ def current(db, access, raw_id, *, issues, times):
     return row, roles, revision, share
 
 
-def read_definition(row):
+def read_definition(row, *, gantt=False):
     """Return None when the form cannot represent the complete saved definition."""
     try:
         params = {"status_id": "*", "group_by": row["group_by"] or ""}
+        if gantt:
+            params.update(saved_display(row["options"], editing=True))
         for name, (operator, values) in saved_filters(row["filters"]).items():
+            if gantt and name in RANGES:
+                restore_range(params, name, operator, values)
+                continue
             if len(values) != 1:
                 return None
             value = values[0]
@@ -74,6 +80,9 @@ def read_definition(row):
                 return None
         params["sort"] = saved_sort(row["sort_criteria"], "id:desc").removesuffix(":asc")
         columns = _preferences(row["column_names"])
+        if gantt and ("all_inline" in columns or len(set(columns)) != len(columns)):
+            # The checkbox picker cannot preserve dynamic or repeated columns.
+            return None
         if columns:
             params["c[]"] = columns
         return params
@@ -81,7 +90,7 @@ def read_definition(row):
         return None
 
 
-def definition(params, selected, *, use_defaults):
+def definition(params, selected, *, use_defaults, gantt=False):
     """Write only fixed keys and quoted scalar values read by Rails and the Python reader."""
     status = params.get("status_id", "open")
     operator = {"open": "o", "closed": "c", "*": "*"}.get(status, "=")
@@ -92,9 +101,13 @@ def definition(params, selected, *, use_defaults):
             filters[key] = (value, "") if value in ("*", "!*") else ("=", value)
     if params.get("q", "").strip():
         filters["subject"] = ("~", params["q"].strip())
+    conditions = {key: (op, [value]) for key, (op, value) in filters.items()}
+    if gantt:
+        conditions.update(schedule_filters(params))
     text = "---\n"
-    for key, (operation, value) in filters.items():
-        text += f"{key}:\n  :operator: {json.dumps(operation)}\n  :values:\n  - {json.dumps(value, ensure_ascii=False)}\n"
+    for key, (operation, values) in conditions.items():
+        text += f"{key}:\n  :operator: {json.dumps(operation)}\n  :values:\n"
+        text += "".join(f"  - {json.dumps(value, ensure_ascii=False)}\n" for value in values)
     name, _, direction = params.get("sort", "id:desc").partition(":")
     sort = f"---\n- - {name}\n  - {direction or 'asc'}\n"
     columns = None
@@ -120,12 +133,13 @@ def remove(db, row):
     db.execute("DELETE FROM queries WHERE id=? AND type=?", (qid, row["type"]))
 
 
-def save(db, access, pid, row, name, description, visibility, role_ids, fields, kind):
+def save(db, access, pid, row, name, description, visibility, role_ids, fields, kind, *, options=None):
     if row is None:
         qid = db.execute("""
-            INSERT INTO queries(type,project_id,user_id,name,description,visibility,filters,sort_criteria,column_names,group_by)
-            VALUES(?,?,?,?,?,?,?,?,?,?)
-        """, (kind, pid, access.uid, name, description, visibility, *fields)).lastrowid
+            INSERT INTO queries(type,project_id,user_id,name,description,visibility,filters,sort_criteria,
+                                column_names,group_by,options)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)
+        """, (kind, pid, access.uid, name, description, visibility, *fields, options)).lastrowid
     else:
         qid = row["id"]
         db.execute("UPDATE queries SET name=?,description=?,visibility=? WHERE id=?",
@@ -133,6 +147,8 @@ def save(db, access, pid, row, name, description, visibility, role_ids, fields, 
         if fields is not None:
             db.execute("UPDATE queries SET filters=?,sort_criteria=?,column_names=?,group_by=? WHERE id=?",
                        (*fields, qid))
+            if options is not None:
+                db.execute("UPDATE queries SET options=? WHERE id=?", (options, qid))
         db.execute("DELETE FROM queries_roles WHERE query_id=?", (qid,))
         if visibility != 2 and kind == "IssueQuery":
             _detach(db, qid)

@@ -438,6 +438,7 @@ class WriteOperation(Enum):
     } | {(sqlite3.SQLITE_UPDATE, "queries", column) for column in (
         "name", "description", "visibility", "filters", "sort_criteria", "column_names", "group_by",
     )})
+    UPDATE_GANTT_QUERY = UPDATE_QUERY | {(sqlite3.SQLITE_UPDATE, "queries", "options")}
     DELETE_QUERY = frozenset({
         (sqlite3.SQLITE_DELETE, "queries_roles", None), (sqlite3.SQLITE_DELETE, "queries", None),
         (sqlite3.SQLITE_UPDATE, "projects", "default_issue_query_id"),

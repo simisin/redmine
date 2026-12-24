@@ -4053,9 +4053,139 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             UPDATE issues SET subject='Paint & <test>',start_date='2024-02-02',done_ratio=50 WHERE id=1;
             UPDATE issues SET parent_id=1,fixed_version_id=9,start_date='2024-01-01',due_date='2024-02-03' WHERE id=5;
             ALTER TABLE queries ADD COLUMN options TEXT;
+            ALTER TABLE queries ADD COLUMN description TEXT;
             CREATE TABLE queries_roles(query_id INTEGER,role_id INTEGER);
         """)
         return credentials
+
+    def _gantt_query_credentials(self):
+        credentials = self._query_editor_credentials()
+        self.db.executescript("""
+            INSERT INTO enabled_modules(project_id,name) VALUES(1,'gantt');
+            UPDATE roles SET permissions=permissions || '- :view_gantt\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='view_issues view_gantt save_queries';
+            UPDATE issues SET start_date='2024-02-07', due_date='2024-02-09', done_ratio=40 WHERE id=1;
+        """)
+        return credentials
+
+    async def test_gantt_query_editor_round_trips_ranges_flags_and_other_options(self):
+        oauth, key = self._gantt_query_credentials()
+        path = "/projects/1/queries"
+        chart = "/projects/1/issues/gantt"
+        data = {"gantt": "1", "query[name]": "Sprint <1>", "query[description]": "Scope & timing",
+                "status_id": "*", "sort": "id", "draw_relations": "0", "draw_progress_line": "1",
+                "draw_selected_columns": "1", "c[]": ["priority", "status"], "start_date_min": "2024-02-07",
+                "start_date_max": "2024-02-14", "due_date_max": "2024-02-09", "estimated_hours_min": "2.5",
+                "done_ratio_max": "40"}
+        async with self._query_editor_client() as client:
+            initial = await client.get(chart, headers=oauth)
+            self.assertIn('formaction="/projects/1/queries/new"', initial.text)
+            self.assertIn('id="filters" open', initial.text)
+            self.assertNotIn("Private query", initial.text)
+            self.assertNotIn("Save query", (await client.get(chart + "?issue_id=1", headers=key)).text)
+            new = await client.get(path + "/new?gantt=1&year=2024&month=2&start_date_min=2024-02-07", headers=oauth)
+            self.assertIn('name="start_date_min" value="2024-02-07"', new.text)
+            created = await client.post(path, headers=oauth, data=data)
+            self.assertEqual(302, created.status_code)
+            location = created.headers["location"]
+            self.assertTrue(location.startswith(chart + "?query_id="))
+            qid = int(location.split("=")[1])
+            member = f"/queries/{qid}"
+            page = await client.get(location, headers=key)
+            self.assertEqual(200, page.status_code)
+            for fragment in ('<h1>Sprint &lt;1&gt;</h1>', "Scope &amp; timing", 'id="filters"><summary>',
+                             f'href="{member}/edit?gantt=1"', 'id="issue-1"', '<td data-column="priority">',
+                             'value="0" selected>Hide', 'value="1" selected>Show'):
+                self.assertIn(fragment, page.text)
+            self.assertNotIn('id="issue-5"', page.text)
+            override = await client.get(location + "&draw_relations=1&draw_progress_line=0&draw_selected_columns=0",
+                                        headers=key)
+            self.assertIn("draw_relations=1&amp;draw_progress_line=0&amp;draw_selected_columns=0", override.text)
+            self.assertNotIn("<td data-column=", override.text)
+            with self.db:
+                self.db.execute("UPDATE queries SET options=options || ? WHERE id=?", (":totalable_names:\n- :spent_hours\n", qid))
+            edit = await client.get(member + "/edit?gantt=1", headers=oauth)
+            self.assertIn('name="start_date_max" value="2024-02-14"', edit.text)
+            self.assertIn('name="estimated_hours_min" value="2.5"', edit.text)
+            data.update({"revision": await self._query_revision(client, member, oauth),
+                         "draw_progress_line": "0", "done_ratio_max": "39"})
+            self.assertEqual(302, (await client.post(member, headers=oauth, data=data)).status_code)
+            self.assertEqual(409, (await client.post(member, headers=oauth, data=data)).status_code)
+            self.assertIn("No matching issues", (await client.get(location, headers=oauth)).text)
+            options = self.db.execute("SELECT options FROM queries WHERE id=?", (qid,)).fetchone()[0]
+            self.assertIn(":totalable_names:\n- :spent_hours\n", options)
+            self.assertNotIn(":draw_progress_line: '1'", options)
+            deletion = {"gantt": "1", "_method": "delete", "revision": await self._query_revision(client, member, key)}
+            removed = await client.post(member, headers=key, data=deletion)
+            self.assertEqual(chart, removed.headers["location"])
+            self.assertEqual(404, (await client.get(location, headers=key)).status_code)
+
+    async def test_gantt_advanced_options_survive_metadata_edits_and_view_overrides(self):
+        _, key = self._gantt_query_credentials()
+        member = "/queries/1"
+        chart = "/projects/1/issues/gantt"
+        options = "---\n:draw_relations: '0'\n:draw_progress_line: '1'\n:draw_selected_columns: '1'\n"
+        async with self._account_client(issue_mode="oauth+api-key", query_mode="oauth+api-key",
+                                        query_write_mode="oauth+api-key", preference_write_mode="oauth+api-key") as client:
+            bad = await client.get(member + "/edit?gantt=1&c[]=", headers=key)
+            self.assertEqual(400, bad.status_code)
+            for columns, settings in (("---\n- :all_inline\n", options), ("---\n- :status\n- :status\n", options),
+                                      ("---\n- :status\n", "---\n:draw_relations: [custom]\n")):
+                with self.db:
+                    self.db.execute("UPDATE queries SET options=?,column_names=? WHERE id=1", (settings, columns))
+                edit = await client.get(member + "/edit?gantt=1", headers=key)
+                self.assertIn('name="keep_definition"', edit.text)
+                form = {"revision": await self._query_revision(client, member, key), "gantt": "1",
+                        "query[name]": "Updated", "keep_definition": "1"}
+                result = await client.post(member, headers=key, data=form | {"draw_relations": "1"})
+                self.assertEqual(409, result.status_code)
+                self.assertEqual(302, (await client.post(member, headers=key, data=form)).status_code)
+                self.assertEqual((settings, columns), self.db.execute(
+                    "SELECT options,column_names FROM queries WHERE id=1").fetchone())
+            with self.db:
+                self.db.execute("UPDATE queries SET options=? WHERE id=1", (options,))
+            extra = "draw_relations=1&draw_progress_line=0&draw_selected_columns=0"
+            form = await self._gantt_defaults(client, key, chart + "?query_id=1&" + extra)
+            response = await client.post(chart + "/preferences", headers=key, data=form)
+            self.assertEqual(302, response.status_code)
+            self.assertIn(extra, response.headers["location"])
+            self.assertEqual(options, self.db.execute("SELECT options FROM queries WHERE id=1").fetchone()[0])
+
+    async def test_gantt_query_editor_enforces_scope_form_and_transaction_boundaries(self):
+        oauth, key = self._gantt_query_credentials()
+        path = "/projects/1/queries"
+        data = {"gantt": "1", "query[name]": "Chart", "status_id": "open", "sort": "id",
+                "draw_relations": "1", "draw_progress_line": "0", "draw_selected_columns": "1"}
+        async with self._query_editor_client("oauth") as client:
+            self.assertNotIn("Save query", (await client.get("/issues/gantt", headers=key)).text)
+            self.assertEqual(403, (await client.post(path, headers=key, data=data)).status_code)
+            cross = {**oauth, "Origin": "https://other.example"}
+            self.assertEqual(403, (await client.post(path, headers=cross, data=data)).status_code)
+            for extra in ({"gantt": "0"}, {"draw_relations": ["1", "0"]}, {"draw_selected_columns": "2"},
+                          {"year": "2024"}, {"type": "TimeEntryQuery"}, {"estimated_hours_min": "-1"},
+                          {"start_date_max": "2024-02-30"}, {"done_ratio_min": "30", "done_ratio_max": "29"}):
+                result = await client.post(path, headers=oauth, data=data | extra)
+                self.assertEqual(400, result.status_code, extra)
+            self.assertEqual(400, (await client.get(path + "/new?draw_relations=0", headers=oauth)).status_code)
+            self.assertEqual(8, self.db.execute("SELECT count(*) FROM queries").fetchone()[0])
+            created = await client.post("/queries", headers=oauth, data=data)
+            self.assertTrue(created.headers["location"].startswith("/issues/gantt?query_id="))
+            member = "/queries/" + created.headers["location"].split("=")[1]
+            data["revision"] = await self._query_revision(client, member, oauth)
+            self.db.executescript("""
+                CREATE TRIGGER guard BEFORE UPDATE OF options ON queries
+                BEGIN UPDATE projects SET name='Unexpected'; END;
+            """)
+            data["query[name]"] = "Changed"
+            self.assertEqual(503, (await client.post(member, headers=oauth, data=data)).status_code)
+            self.assertEqual(0, self.db.execute("SELECT count(*) FROM queries WHERE name='Changed'").fetchone()[0])
+            self.db.executescript("""
+                DROP TRIGGER guard;
+                DELETE FROM enabled_modules WHERE name='gantt';
+            """)
+            self.assertEqual(403, (await client.get(path + "/new?gantt=1", headers=oauth)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues save_queries';")
+            self.assertEqual(403, (await client.post(member, headers=oauth, data=data)).status_code)
 
     async def test_gantt_access_and_saved_queries(self):
         oauth, key = self._gantt_credentials()
