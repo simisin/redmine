@@ -4039,6 +4039,169 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(403, denied.status_code)
                 self.assertNotIn("content-disposition", denied.headers)
 
+    def _my_page_credentials(self):
+        oauth, key = self._gantt_credentials()
+        self.db.executescript(TIME_ENTRIES + DOCUMENTS + NEWS + """
+            UPDATE member_roles SET role_id=8 WHERE member_id=6;
+            UPDATE roles SET permissions=permissions || '- :view_news\n- :view_documents\n' WHERE id=9;
+            UPDATE issues SET assigned_to_id=22,start_date=date('now','+9 hours') WHERE id=1;
+            UPDATE time_entries SET spent_on=date('now','+9 hours') WHERE id=1;
+            UPDATE oauth_access_tokens SET scopes='view_project view_issues';
+            UPDATE user_preferences SET others='---\n:comments_sorting: desc\n:gantt_zoom: 3\n';
+        """)
+        return oauth, key
+
+    def _my_page_client(self, **changes):
+        mode = "oauth+api-key"
+        modes = dict(my_page_mode=mode, preference_write_mode=mode, issue_mode=mode, query_mode=mode,
+                     news_mode=mode, document_mode=mode, time_entry_mode=mode, activity_mode=mode)
+        return self._account_client(**(modes | changes))
+
+    def _my_page_raw(self):
+        return self.db.execute("SELECT others FROM user_preferences WHERE user_id=21").fetchone()[0]
+
+    async def _my_page_post(self, client, headers, action, data, status=302):
+        current = await client.get("/my/page", headers=headers)
+        self.assertEqual(200, current.status_code)
+        token = current.text.split('name="revision" value="')[1].split('"')[0]
+        response = await client.post("/my/" + action, headers=headers | {"Origin": "https://redmine.example"},
+                                     data={"revision": token, **data})
+        self.assertEqual(status, response.status_code)
+        if status == 302:
+            self.assertEqual("/my/page", response.headers["location"])
+
+    async def test_my_page_personal_scope_and_private_issues(self):
+        oauth, key = self._my_page_credentials()
+        original = self._my_page_raw()
+        self.assertEqual(404, (await self.client.get("/my/page", headers=key)).status_code)
+        async with self._my_page_client() as client:
+            self.assertEqual(401, (await client.get("/my")).status_code)
+            for headers in (oauth, key):
+                result = await client.get("/my", headers=headers)
+                self.assertEqual(200, result.status_code)
+                self.assertIn("Paint &amp; &lt;test&gt;", result.text)
+                self.assertIn('id="block-issuesassignedtome"', result.text)
+                self.assertIn('id="block-issuesreportedbyme"', result.text)
+                self.assertNotIn("Hidden issue", result.text)
+                head = await client.head("/my/page", headers=headers)
+                self.assertEqual((200, b""), (head.status_code, head.content))
+            self.assertEqual(original, self._my_page_raw())
+            with self.db:
+                self.db.execute("UPDATE oauth_access_tokens SET scopes='view_issues'")
+            self.assertEqual(403, (await client.get("/my/page", headers=oauth)).status_code)
+        async with self._my_page_client(preference_write_mode="off", issue_mode="off") as client:
+            result = await client.get("/my/page", headers=key)
+            self.assertNotIn("Paint", result.text)
+            self.assertNotIn("<form", result.text)
+            self.assertEqual(404, (await client.post("/my/add_block", headers=key)).status_code)
+
+    async def test_my_page_all_blocks_and_query_visibility(self):
+        _, key = self._my_page_credentials()
+        async with self._my_page_client() as client:
+            for block in ("issueswatched", "issuesupdatedbyme", "documents", "news", "calendar",
+                          "timelog", "activity", "issuequery", "issuequery__1", "issuequery__2"):
+                await self._my_page_post(client, key, "add_block", {"block": block})
+            await self._my_page_post(client, key, "page", {"settings[issuequery][query_id]": "2"}, 400)
+            await self._my_page_post(client, key, "page", {"settings[issuequery][query_id]": "1",
+                                                         "settings[issuequery__2][query_id]": "4",
+                                                         "settings[timelog][days]": "14"})
+            result = await client.get("/my/page", headers=key)
+            self.assertEqual(200, result.status_code)
+            self.assertEqual(12, result.text.count('<section class="mypage-box"'))
+            for label in ("Notes &amp; samples", "Release &amp; notes", "Last 14 days", "Project &amp; public",
+                          "Starts · #1", "My activity", "Global"):
+                self.assertIn(label, result.text)
+            for label in ("Private query", "Hidden issue", "issuequery__3", "Unassigned private"):
+                self.assertNotIn(label, result.text)
+            for name in ("issuesupdatedbyme", "issueswatched", "issuequery"):
+                body = result.text.split(f'id="block-{name}"')[1].split("</section>")[0]
+                self.assertIn('data-issue="1"', body)
+            with self.db:
+                self.db.execute("UPDATE queries SET visibility=0 WHERE id=1")
+                self.db.execute("UPDATE roles SET permissions='--- []' WHERE id=9")
+            denied = await client.get("/my/page", headers=key)
+            self.assertEqual(200, denied.status_code)
+            for label in ("Project &amp; public", "Paint", "Release &amp; notes", "Notes &amp; samples"):
+                self.assertNotIn(label, denied.text)
+
+    async def test_my_page_preserves_rails_symbols_and_query_ids_during_moves(self):
+        _, key = self._my_page_credentials()
+        options = ("  issuequery:\n    :query_id: 1\n    :columns:\n    - :subject\n    - :due_date\n"
+                   "    :sort: due_date\n  issueswatched: {}\n")
+        raw = ("---\n:my_page_layout:\n  top:\n  - issuequery\n  - issueswatched\n"
+               ":my_page_settings:\n" + options)
+        with self.db:
+            self.db.execute("UPDATE user_preferences SET others=?", (raw,))
+        async with self._my_page_client() as client:
+            await self._my_page_post(client, key, "order_blocks",
+                                     {"block": "issuequery", "group": "right", "position": "1"})
+            self.assertIn(options, self._my_page_raw())
+            result = await client.get("/my/page", headers=key)
+            self.assertIn('value="due_date" selected', result.text)
+            self.assertIn('class="due_date"', result.text)
+            self.assertNotIn('value="assigned_to"', result.text)
+            await self._my_page_post(client, key, "page", {"settings[issuequery][sort]": "subject:asc"})
+            self.assertIn("    :query_id: 1\n    :columns:\n    - :subject\n    - :due_date\n", self._my_page_raw())
+
+    async def test_my_page_layout_settings_and_cleanup(self):
+        _, key = self._my_page_credentials()
+        async with self._my_page_client() as client:
+            await self._my_page_post(client, key, "add_block", {"block": "issueswatched"})
+            await self._my_page_post(client, key, "order_blocks", {
+                "group": "left", "blocks[]": ["issueswatched", "issuesassignedtome"]})
+            await self._my_page_post(client, key, "page", {
+                "settings[issueswatched][columns][]": ["subject", "priority"],
+                "settings[issueswatched][sort]": "priority:desc"})
+            raw = self._my_page_raw()
+            self.assertIn("  left:\n  - issueswatched\n  - issuesassignedtome", raw)
+            self.assertIn(":gantt_zoom: 3\n", raw)
+            self.assertIn(":comments_sorting: desc\n", raw)
+            self.assertIn("    :columns:\n    - subject\n    - priority", raw)
+            await self._my_page_post(client, key, "order_blocks",
+                                     {"group": "right", "block": "issueswatched", "position": "2"})
+            self.assertIn("  right:\n  - issuesreportedbyme\n  - issueswatched", self._my_page_raw())
+            await self._my_page_post(client, key, "remove_block", {"block": "issueswatched"})
+            self.assertNotIn("issueswatched", self._my_page_raw())
+            self.assertIn(":my_page_settings: {}", self._my_page_raw())
+
+    async def test_my_page_invalid_forms_and_concurrent_changes(self):
+        _, key = self._my_page_credentials()
+        async with self._my_page_client() as client:
+            previous = self._my_page_raw()
+            for action, data in (("add_block", {"block": "issuesassignedtome"}),
+                                 ("add_block", {"block": "issuequery__1"}),
+                                 ("add_block", {"block": "news", "user_id": "23"}),
+                                 ("add_block", {"block": "invalid"}),
+                                 ("order_blocks", {"group": "left", "blocks[]": ["issuesreportedbyme"]}),
+                                 ("page", {"settings[issuesassignedtome][sort]": "not_a_field"}),
+                                 ("page", {"settings[issuesassignedtome][columns][]": ["subject", "subject"]}),
+                                 ("page", {"settings[timelog][days]": "3"})):
+                await self._my_page_post(client, key, action, data, 400)
+            self.assertEqual(previous, self._my_page_raw())
+            old = await client.get("/my", headers=key)
+            token = old.text.split('name="revision" value="')[1].split('"')[0]
+            data = dict(revision=token, block="news")
+            self.assertEqual(403, (await client.post("/my/add_block", headers=key, data=data)).status_code)
+            await self._my_page_post(client, key, "add_block", {"block": "calendar"})
+            await self._my_page_post(client, key, "add_block", data, 409)
+            self.assertNotIn("news", self._my_page_raw())
+
+    async def test_my_page_absent_preferences_and_unsupported_layout(self):
+        _, key = self._my_page_credentials()
+        self.db.executescript("DELETE FROM user_preferences")
+        async with self._my_page_client() as client:
+            await client.get("/my", headers=key)
+            self.assertEqual(0, self.db.execute("SELECT count(*) FROM user_preferences").fetchone()[0])
+            await self._my_page_post(client, key, "add_block", {"block": "news"})
+            self.assertIn("auto_watch_on", self._my_page_raw())
+            self.assertIn("issuesassignedtome", self._my_page_raw())
+            for bad in ("---\n:my_page_layout:\n  top:\n  - news\n  - news\n",
+                        "---\n:my_page_layout: !ruby/object:Test {}\n"):
+                with self.db:
+                    self.db.execute("UPDATE user_preferences SET others=?", (bad,))
+                self.assertEqual(503, (await client.get("/my/page", headers=key)).status_code)
+                self.assertEqual(bad, self._my_page_raw())
+
     def _gantt_credentials(self):
         credentials = self._issue_credentials()
         self._field_schema()

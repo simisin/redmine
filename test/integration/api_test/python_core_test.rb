@@ -2381,6 +2381,79 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     User.current = nil
   end
 
+  test 'native my page matches Rails assigned and reported issue rows' do
+    log_user('jsmith', 'jsmith')
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    results = native_responses(%w[/my /my/page], :auth_headers => {'X-Redmine-API-Key' => token.value})
+    assert_equal [200, 200], results.pluck('status')
+    get '/my/page'
+    assert_response :success
+    rails = response.parsed_body
+    results.each do |result|
+      native = Nokogiri::HTML(result['dashboard_html'])
+      %w[issuesassignedtome issuesreportedbyme].each do |block|
+        selector = "#block-#{block} table.issues tbody tr"
+        ids = rails.css(selector).map {|row| row['id'].delete_prefix('issue-')}
+        assert_not_empty ids
+        assert_equal ids, native.css(selector).pluck('data-issue')
+      end
+    end
+  ensure
+    token&.destroy!
+    User.current = nil
+  end
+
+  test 'native my page keeps the types of untouched Rails block settings' do
+    user = User.find(2)
+    token = Token.create!(:user => user, :action => 'api')
+    previous = user.pref.others.deep_dup
+    user.pref.my_page_layout = {'left' => ['issuequery'], 'right' => ['issueswatched']}
+    user.pref.my_page_settings = {'issuequery' => {:query_id => 1, :columns => [:subject, :due_date]},
+                                  'issueswatched' => {}}
+    user.pref.save!
+    paths = %w[/my/page /my/order_blocks /my/page]
+    writes = [['GET', nil], ['POST', {'group' => 'top', 'blocks[]' => ['issuequery']}], ['GET', nil]]
+    results = native_responses(paths, :auth_headers => {'X-Redmine-API-Key' => token.value},
+                               :writes => writes, :stored_state => ['SELECT others FROM user_preferences WHERE user_id=2'])
+    assert_equal [200, 302, 200], results.pluck('status')
+    stored = UserPreference.type_for_attribute('others').deserialize(results[1]['stored_state'].first.first.first)
+    assert_equal user.pref.my_page_settings, stored[:my_page_settings]
+    user.pref.order_blocks('top', ['issuequery'])
+    assert_equal user.pref.my_page_layout, stored[:my_page_layout]
+  ensure
+    user.pref.update_column(:others, previous) if previous
+    token&.destroy!
+  end
+
+  test 'native my page layout and settings round trip through Rails' do
+    user = User.find(2)
+    token = Token.create!(:user => user, :action => 'api')
+    paths = %w[/my /my/add_block /my/page /my/page /my/page /my/order_blocks /my/page /my/remove_block /my/page]
+    writes = [
+      ['GET', nil], ['POST', {'block' => 'issueswatched'}], ['GET', nil],
+      ['POST', {'settings[issueswatched][columns][]' => %w[subject due_date],
+                'settings[issueswatched][sort]' => 'due_date:desc'}], ['GET', nil],
+      ['POST', {'group' => 'left', 'blocks[]' => %w[issueswatched issuesassignedtome]}], ['GET', nil],
+      ['POST', {'block' => 'issueswatched'}], ['GET', nil]
+    ]
+    results = native_responses(paths, :auth_headers => {'X-Redmine-API-Key' => token.value},
+                               :writes => writes, :stored_state => ['SELECT others FROM user_preferences WHERE user_id=2'])
+    assert_equal [200, 302] * 4 + [200], results.pluck('status')
+    pref = user.pref
+    pref.add_block('issueswatched')
+    pref.update_block_settings('issueswatched', :columns => %w[subject due_date], :sort => 'due_date:desc')
+    pref.order_blocks('left', %w[issueswatched issuesassignedtome])
+    saved = UserPreference.type_for_attribute('others').deserialize(results[5]['stored_state'].first.first.first)
+    assert_equal pref.my_page_layout, saved[:my_page_layout]
+    assert_equal pref.my_page_settings, saved[:my_page_settings]
+    assert_equal pref[:no_self_notified], saved[:no_self_notified]
+    removed = UserPreference.type_for_attribute('others').deserialize(results[7]['stored_state'].first.first.first)
+    assert_not_includes removed[:my_page_layout].values.flatten, 'issueswatched'
+    assert_not removed[:my_page_settings].key?('issueswatched')
+  ensure
+    token&.destroy!
+  end
+
   test 'native dashboard bookmarks and activity filters round trip through Rails preferences' do
     log_user('admin', 'admin')
     token = Token.create!(:user => User.find(1), :action => 'api')
@@ -8940,7 +9013,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            news_write_mode=mode, news_comment_mode=mode, document_write_mode=mode,
                            wiki_mode=mode, wiki_write_mode=mode, wiki_action_mode=mode,
                            directory_mode=mode, project_admin_mode=mode, project_delete_mode=mode,
-                           overview_mode=mode, activity_mode=mode, preference_write_mode=mode,
+                           overview_mode=mode, activity_mode=mode, preference_write_mode=mode, my_page_mode=mode,
                            forum_mode=mode, forum_write_mode=mode,
                            news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
                            file_write_mode=mode, document_attachment_mode=mode,
@@ -9001,6 +9074,11 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           request_headers.append((b"origin", b"https://www.example.com"))
                       elif path in ("/projects", "/projects/ecookbook/copy"):
                           body = urlencode(dict(params, revision=output[-1]["directory_revision"]), doseq=True).encode()
+                          media = b"application/x-www-form-urlencoded"
+                          request_headers.append((b"origin", b"https://www.example.com"))
+                      elif output and path in ("/my/page", "/my/add_block", "/my/order_blocks", "/my/remove_block"):
+                          revision = output[-1]["dashboard_html"].split('name="revision" value="')[1].split('"')[0]
+                          body = urlencode(dict(params, revision=revision), doseq=True).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
                       elif output and path.endswith("/issues/gantt/preferences"):
@@ -9219,7 +9297,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   result["digest"] = hashlib.sha256(response).hexdigest()
                   if path in ("/projects", "/projects.csv", "/projects.atom", "/projects/new", "/admin/projects", "/projects/autocomplete.js", "/projects/ecookbook/copy"):
                       result["directory_body"] = response.decode()
-                  if path == "/projects/ecookbook" or path.endswith(("/activity", "/activity.atom")):
+                  if path in ("/my", "/my/page", "/projects/ecookbook") or path.endswith(("/activity", "/activity.atom")):
                       result["dashboard_html"] = response.decode()
                   if (path.startswith("/issues/") and path[8:].isdigit() or path == "/issues/1/edit" or
                           path.endswith(("/issues", "/issues/board", "/issues/backlog", "/issues/gantt", "/issues/calendar", "/issues/new", "/copy", "/bulk_edit", "/bulk_update", "/context_menu"))):

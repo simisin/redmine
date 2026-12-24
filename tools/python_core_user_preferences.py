@@ -126,10 +126,14 @@ def save_options(db, uid, changes):
             # Values come from OPTIONS. Match the Rails string type for check boxes.
             body = " '" + value + "'" if value in ("1", "0", "") else " " + value
         sections[key] = f":{key}:{body}\n"
+    write_sections(db, uid, sections, row[0])
+
+
+def write_sections(db, uid, sections, previous):
     raw = "---\n" + "".join(s if s.endswith("\n") else s + "\n" for s in sections.values())
     if len(raw) > 131072:
         raise InvalidProjectQuery
-    if raw != row[0]:
+    if raw != previous:
         try:
             db.execute("UPDATE user_preferences SET others=? WHERE user_id=?", (raw, uid))
         except sqlite3.DataError as exc:

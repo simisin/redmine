@@ -161,6 +161,34 @@ Python returns attachment metadata. Keep anonymous file transfers on Rails. Enab
 
 Public readers reject credentials, cookies, writes and unsupported input. Wiki pages, user profiles, issue, news, document, time entry and project lists and details, project membership and file lists, saved query lists, version lists and category lists accept query parameters. Unsupported filters and duplicate parameters return 400. A disabled or unspecified API policy returns 403. Required login returns 401 when the API is enabled. Unexpected plugin entries, plugin migration records, plugin settings or unavailable data prevent database reads. Keep customized and plugin-backed installations on Rails. No automatic traffic switch occurs. The default front's route ledger still tracks Rails ownership.
 
+### Personal dashboard
+
+Set `REDMINE_PYTHON_CORE_MY_PAGE_MODE` to `oauth` or `oauth+api-key` to serve
+`/my` and `/my/page` as authenticated HTML. The default is `off`. Use the same
+HTTPS header credentials as the other standalone pages. OAuth needs
+`view_project` and the relevant resource scopes. These routes use a plugin-free
+SQLite database. Keep the Rails runtime for plugin blocks and session login.
+
+Enable the issue, query, time entry, news, document and activity modes for
+the corresponding blocks. The default columns show assigned and reported
+open issues in active projects. The other blocks show updated and watched
+issues, up to three saved issue queries, the current week, recent news,
+documents, personal hours by day and project, and the user's activity.
+The query picker lists up to 256 visible queries. It supports the same filters
+as the standalone issue list and standard columns. An unavailable block or
+query does not remove the saved layout.
+
+Enable `REDMINE_PYTHON_CORE_PREFERENCE_WRITE_MODE` for the same credential
+to change the page. The controls submit same-origin HTTPS forms to
+`/my/add_block`, `/my/remove_block`, `/my/order_blocks` and `/my/page`.
+Choose a section and a one-based position to move a block. A full
+`blocks[]` order must include every block in the destination. Settings
+include the query ID, issue columns, sort order and a time range of 1 to 365
+days. A stale form returns 409. Reload before retrying. Updates retain unrelated
+Rails preference sections and remove settings for deleted blocks. Unsupported
+serialized structures stop the request before any layout write. Turn off the
+page mode to revert to Rails with the saved preferences intact.
+
 ### Authenticated account reads
 
 Set `REDMINE_PYTHON_CORE_ACCOUNT_MODE` before starting the standalone process. The default is `off`. Both enabled modes support GET and HEAD on `/my/account`, `/users/current` and `/users/{own-numeric-id}` with a `.json` or `.xml` suffix. The REST API must be enabled. Login may be required. Use HTTPS directly or set `REDMINE_PYTHON_CORE_PUBLIC_SCHEME=https` only behind a trusted TLS terminator on a private socket.

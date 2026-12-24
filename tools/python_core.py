@@ -16,6 +16,7 @@ from urllib.parse import quote, unquote_to_bytes, urlsplit
 
 from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired, catalog_document
 from python_core_account import ACCOUNT_PATH, read_account
+from python_core_my_page import MY_PAGE, methods as my_methods, my_page
 from python_core_auth import AUTH_MODES, InvalidCredential
 from python_core_attachment_detail import ATTACHMENT_PATH, read_attachment
 from python_core_attachment_writes import UPLOAD_PATH, change_attachment, upload
@@ -131,7 +132,7 @@ class PythonCore:
                  directory_mode: str = "off", project_admin_mode: str = "off", project_delete_mode: str = "off",
                  repository_mode: str = "off", repository_write_mode: str = "off",
                  registry: Path | None = None, mirror_root: Path | None = None,
-                 overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
+                 my_page_mode: str = "off", overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
                  forum_mode: str = "off", forum_write_mode: str = "off",
                  news_mode: str = "off", document_mode: str = "off",
                  file_mode: str = "off", attachment_mode: str = "off", search_mode: str = "off",
@@ -161,7 +162,7 @@ class PythonCore:
                  roadmap_mode, roadmap_write_mode, field_admin_mode, field_admin_write_mode,
                  membership_mode, role_mode, role_write_mode, workflow_mode, workflow_write_mode,
                  group_mode, relation_mode, category_mode, version_mode,
-                 directory_mode, project_admin_mode, project_delete_mode, overview_mode, activity_mode, preference_write_mode,
+                 directory_mode, project_admin_mode, project_delete_mode, my_page_mode, overview_mode, activity_mode, preference_write_mode,
                  wiki_mode, wiki_write_mode, wiki_action_mode, forum_mode, forum_write_mode,
                  news_mode, document_mode, file_mode, attachment_mode, search_mode,
                  catalog_mode, user_index_mode, user_write_mode, user_delete_mode, user_bulk_mode, user_import_mode,
@@ -220,6 +221,7 @@ class PythonCore:
         self.registry, self.mirror_root = registry, mirror_root
         self.overview_mode = overview_mode
         self.activity_mode = activity_mode
+        self.my_page_mode = my_page_mode
         self.preference_write_mode = preference_write_mode
         self.forum_mode = forum_mode
         self.forum_write_mode = forum_write_mode
@@ -346,11 +348,12 @@ class PythonCore:
         overview = OVERVIEW.fullmatch(path) if self.overview_mode != "off" else None
         if overview and not overview["bookmark"] and method not in ("GET", "HEAD"):
             overview = None
+        personal = MY_PAGE.fullmatch(path) if self.my_page_mode != "off" else None
         activity = ACTIVITY.fullmatch(path) if self.activity_mode != "off" else None
         gantt_save = (GANTT_SAVE.fullmatch(path)
                       if "off" not in (self.issue_mode, self.preference_write_mode) else None)
         agile = AGILE.fullmatch(path) if self.issue_mode != "off" else None
-        admin_page = (settings or deletion or management or directory or overview or activity or gantt_save or agile
+        admin_page = (settings or deletion or management or directory or overview or activity or personal or gantt_save or agile
                       or forum or content or file_page or roadmap
                       or field_page or workflow_page or role_page or member_page or group_page
                       or (USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None))
@@ -487,6 +490,10 @@ class PythonCore:
             allowed = ("POST", "DELETE") if overview["bookmark"] else ("GET", "HEAD")
         elif agile:
             allowed = agile_methods(agile, self.agile_write_mode != "off")
+            if not allowed:
+                return await respond(404)
+        elif personal:
+            allowed = my_methods(personal, self.preference_write_mode != "off")
             if not allowed:
                 return await respond(404)
         elif gantt_save:
@@ -657,6 +664,10 @@ class PythonCore:
                     if not _accepts(self.preference_write_mode, header):
                         return await respond(403)
                     mode = self.issue_mode
+                elif personal:
+                    if method == "POST" and not _accepts(self.preference_write_mode, header):
+                        return await respond(403)
+                    mode = self.my_page_mode
                 elif overview or activity:
                     mode = self.overview_mode if overview else self.activity_mode
                 elif forum:
@@ -796,22 +807,24 @@ class PythonCore:
                             bytes(payload), _accepts(self.project_write_mode, header),
                             storage, scope.get("client"),
                         )
-                    elif management or directory or overview or activity:
+                    elif management or directory or overview or activity or personal:
                         features = {
                             "management": self.project_admin_mode, "deletion": self.project_delete_mode,
                             "directory": self.directory_mode, "creation": self.project_write_mode,
                             "overview": self.overview_mode, "activity": self.activity_mode,
                             "repository": self.repository_mode,
                             "preferences": self.preference_write_mode, "settings": self.project_mode,
+                            "queries": self.query_mode,
                             "issues": self.issue_mode, "wiki": self.wiki_mode, "time_entries": self.time_entry_mode,
                             "news": self.news_mode, "documents": self.document_mode, "messages": self.forum_mode,
                             "files": self.file_mode, "roadmap": self.roadmap_mode,
                         }
                         enabled = {name for name, mode in features.items() if _accepts(mode, header)}
                         result = await asyncio.to_thread(
-                            project_management if management else project_directory if directory else dashboard,
-                            self.database, credential, management or directory or overview or activity, method, raw_query, language, headers, self.host,
-                            bytes(payload), enabled,
+                            project_management if management else project_directory if directory else
+                            my_page if personal else dashboard,
+                            self.database, credential, management or directory or overview or activity or personal,
+                            method, raw_query, language, headers, self.host, bytes(payload), enabled,
                         )
                     elif forum:
                         options = ForumOptions(
@@ -844,7 +857,7 @@ class PythonCore:
                             self.files is not None and _accepts(self.download_mode, header),
                             _accepts(self.roadmap_mode, header), receive, length, self.uploads, bytes(payload),
                         )
-                    if deletion or management or directory or overview or activity or forum or content or file_page:
+                    if deletion or management or directory or overview or activity or personal or forum or content or file_page:
                         if result is None:
                             return
                         if isinstance(result, WikiDocument):
@@ -1233,6 +1246,7 @@ def create_app() -> PythonCore:
         mirror_root=Path(root) if (root := os.environ.get("REDMINE_GIT_SYNC_MIRROR_ROOT")) else None,
         overview_mode=os.environ.get("REDMINE_PYTHON_CORE_OVERVIEW_MODE", "off"),
         activity_mode=os.environ.get("REDMINE_PYTHON_CORE_ACTIVITY_MODE", "off"),
+        my_page_mode=os.environ.get("REDMINE_PYTHON_CORE_MY_PAGE_MODE", "off"),
         preference_write_mode=os.environ.get("REDMINE_PYTHON_CORE_PREFERENCE_WRITE_MODE", "off"),
         forum_mode=os.environ.get("REDMINE_PYTHON_CORE_FORUM_MODE", "off"),
         forum_write_mode=os.environ.get("REDMINE_PYTHON_CORE_FORUM_WRITE_MODE", "off"),
