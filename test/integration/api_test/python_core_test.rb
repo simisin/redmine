@@ -6283,6 +6283,54 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native Gantt query preserves Rails schedule filters and drawing options' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    issue = Issue.find(1)
+    first = issue.start_date.to_s
+    last = (issue.start_date + 1).to_s
+    path = '/projects/ecookbook/queries'
+    name = 'Two day Gantt'
+    fields = %w(type project_id user_id name description visibility filters column_names options group_by sort_criteria)
+    data = {'query[name]' => name, 'gantt' => '1', 'status_id' => '*', 'c[]' => %w(status priority),
+            'start_date_min' => first, 'start_date_max' => last, 'done_ratio_max' => '100',
+            'draw_relations' => '0', 'draw_progress_line' => '1', 'draw_selected_columns' => '1'}
+    state = ["SELECT #{fields.join(',')} FROM queries WHERE name='Two day Gantt'"]
+    result = native_responses([path], :auth_headers => headers, :writes => [['POST', data]], :stored_state => state).first
+    assert_equal 302, result['status']
+    native = IssueQuery.instantiate(fields.zip(result['stored_state'].first.first).to_h)
+    assert native.valid?, native.errors.full_messages.join(', ')
+    post path, :params => {
+      :gantt => '1', :f => %w(status_id start_date done_ratio),
+      :op => {'status_id' => '*', 'start_date' => '><', 'done_ratio' => '<='},
+      :v => {'status_id' => [''], 'start_date' => [first, last], 'done_ratio' => ['100']},
+      :query => {:name => name, :visibility => '0', :draw_relations => '0',
+                 :draw_progress_line => '1', :draw_selected_columns => '1'},
+      :c => %w(status priority)
+    }
+    assert_response :redirect
+    saved = IssueQuery.find_by!(:name => name)
+    assert_equal saved.filters, native.filters
+    assert_equal saved.column_names, native.column_names
+    assert_not native.draw_relations
+    assert native.draw_selected_columns
+    assert native.draw_progress_line
+    assert_includes native.issues.map(&:id), issue.id
+    assert_equal saved.issues.map(&:id).sort, native.issues.map(&:id).sort
+    url = "/projects/1/issues/gantt?query_id=#{saved.id}"
+    chart = native_responses([url], :auth_headers => headers).first
+    assert_equal 200, chart['status']
+    page = Nokogiri::HTML(chart['issue_html'])
+    assert_equal name, page.at_css('h1').text
+    assert_equal '0', page.at_css('select[name=draw_relations] option[selected]')['value']
+    assert_equal '1', page.at_css('select[name=draw_progress_line] option[selected]')['value']
+    assert_equal %w(status priority), page.css('#issue-1 td[data-column]').pluck('data-column')
+  ensure
+    saved&.destroy!
+    token&.destroy!
+  end
+
   test 'native Gantt defaults round trip as integer Rails preferences' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     paths = %w[/projects/ecookbook/issues/gantt?months=1&zoom=1 /projects/1/issues/gantt/preferences /issues/gantt]
