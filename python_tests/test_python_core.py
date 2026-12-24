@@ -7,6 +7,7 @@ import email
 import email.policy
 import hashlib
 import hmac
+import html
 import io
 import json
 import os
@@ -4085,6 +4086,134 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(">Gantt</a>", (await client.get("/projects/1/issues", headers=key)).text)
             self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=9;")
             self.assertEqual(403, (await client.get("/issues/gantt", headers=key)).status_code)
+
+    async def _gantt_defaults(self, client, headers, url):
+        page = await client.get(url, headers=headers)
+        self.assertEqual(200, page.status_code)
+        form = page.text.split('<form class="defaults"', 1)[1].split("</form>", 1)[0]
+        return {key: html.unescape(form.split(f'name="{key}" value="')[1].split('"')[0])
+                for key in ("revision", "view")}
+
+    async def test_gantt_defaults_preserve_filters_and_unrelated_preferences(self):
+        oauth, key = self._gantt_credentials()
+        url = "/projects/cookbook/issues/gantt"
+        target = "/projects/1/issues/gantt/preferences"
+        extra = ":my_page_layout:\n  top:\n  - news\n:comments_sorting: desc\n"
+        with self.db:
+            self.db.execute("UPDATE user_preferences SET others=others || ? WHERE user_id=21", (extra,))
+            self.db.execute("INSERT INTO user_preferences(user_id,others) VALUES(23,'--- {}' || char(10))")
+
+        def preferences():
+            return self.db.execute("SELECT others FROM user_preferences WHERE user_id=21").fetchone()[0]
+
+        async with self._account_client(issue_mode="oauth+api-key", preference_write_mode="oauth+api-key",
+                                        query_mode="oauth+api-key") as client:
+            old = preferences()
+            query = ("?year=2024&month=2&zoom=1&months=1&q=Paint+%26&draw_relations=0"
+                     "&draw_progress_line=1&done_ratio_max=75")
+            await client.head(url + query, headers=key)
+            with patch("python_core_gantt.render_document", return_value=b"pdf"):
+                self.assertEqual(200, (await client.get(url + ".pdf" + query, headers=key)).status_code)
+            data = await self._gantt_defaults(client, oauth, url + ".html" + query)
+            self.assertEqual(old, preferences())
+            actor = {**oauth, "Origin": "https://redmine.example"}
+            saved = await client.post(target, headers=actor, data=data)
+            self.assertEqual(302, saved.status_code)
+            location = saved.headers["location"]
+            self.assertTrue(location.startswith("/projects/1/issues/gantt?"))
+            for pair in query[1:].split("&"):
+                self.assertIn(pair, location)
+            current = await client.get(location, headers=key)
+            self.assertEqual(200, current.status_code)
+            self.assertIn("Saved defaults · 1 month at zoom 1", current.text)
+            conflict = await client.post(target, headers=actor, data=data)
+            self.assertEqual(409, conflict.status_code)
+            self.assertIn(f'href="{html.escape(location)}">Reload Gantt chart', conflict.text)
+            self.assertIn(":gantt_months: 1\n:gantt_zoom: 1\n", preferences())
+            self.assertIn(extra, preferences())
+            self.assertEqual("--- {}\n", self.db.execute("SELECT others FROM user_preferences WHERE user_id=23").fetchone()[0])
+            defaults = await self._gantt_defaults(client, key, "/issues/gantt")
+            self.assertIn("months=1&zoom=1", defaults["view"])
+            self.assertNotIn("Paint", defaults["view"])
+            outdated = await self._gantt_defaults(client, key, url + "?months=5&zoom=4")
+            self.db.executescript("UPDATE user_preferences SET others=replace(others, 'desc', 'asc') WHERE user_id=21;")
+            self.assertEqual(409, (await client.post(target, headers=actor, data=outdated)).status_code)
+            self.assertIn(":comments_sorting: asc", preferences())
+            self.assertIn(":gantt_months: 1", preferences())
+            data = await self._gantt_defaults(client, key, url + "?query_id=1&months=4&zoom=2")
+            saved = await client.post(target, headers={**key, "Origin": "https://redmine.example"}, data=data)
+            self.assertEqual(302, saved.status_code)
+            self.assertIn("query_id=1", saved.headers["location"])
+            self.assertIn(":gantt_months: 4\n:gantt_zoom: 2\n", preferences())
+
+    async def test_gantt_defaults_require_current_grants_origin_and_valid_form(self):
+        oauth, key = self._gantt_credentials()
+        url = "/projects/1/issues/gantt"
+        target = url + "/preferences"
+        actor = {**oauth, "Origin": "https://redmine.example"}
+        old = self.db.execute("SELECT others FROM user_preferences WHERE user_id=21").fetchone()[0]
+        async with self._account_client(issue_mode="oauth") as client:
+            self.assertNotIn("Save as defaults", (await client.get(url, headers=oauth)).text)
+            self.assertEqual(404, (await client.post(target, headers=actor)).status_code)
+        async with self._account_client(preference_write_mode="oauth") as client:
+            self.assertEqual(404, (await client.post(target, headers=actor)).status_code)
+        async with self._account_client(issue_mode="oauth+api-key", preference_write_mode="oauth") as client:
+            data = await self._gantt_defaults(client, oauth, url + "?months=8&zoom=4")
+            self.assertNotIn("Save as defaults", (await client.get(url, headers=key)).text)
+            self.assertEqual(405, (await client.get(target, headers=oauth)).status_code)
+            self.assertEqual(401, (await client.post(target, data=data)).status_code)
+            for headers in (oauth, {**key, "Origin": "https://redmine.example"},
+                            {**oauth, "Origin": "https://other.example"}, {**actor, "Sec-Fetch-Site": "cross-site"}):
+                self.assertEqual(403, (await client.post(target, headers=headers, data=data)).status_code)
+            self.assertEqual(400, (await client.post(target + "?months=1", headers=actor, data=data)).status_code)
+            self.assertEqual(400, (await client.post(target, headers=actor, json=data)).status_code)
+            self.assertEqual(409, (await client.post("/issues/gantt/preferences", headers=actor, data=data)).status_code)
+            for form in (dict(data, view="https://other.example"), dict(data, user_id="23"), {"view": data["view"]},
+                         dict(data, view=data["view"] + "&zoom=1"), dict(data, view=[data["view"]] * 2),
+                         dict(data, view=data["view"].replace("zoom=4", "zoom=5")),
+                         dict(data, view=data["view"].replace("months=8", "months=25"))):
+                self.assertEqual(400, (await client.post(target, headers=actor, data=form)).status_code)
+            self.db.executescript("INSERT INTO settings VALUES('gantt_months_limit','6');")
+            self.assertEqual(400, (await client.post(target, headers=actor, data=data)).status_code)
+            self.db.executescript("DELETE FROM settings WHERE name='gantt_months_limit';")
+            for scope in ("view_issues", "view_gantt"):
+                with self.db:
+                    self.db.execute("UPDATE oauth_access_tokens SET scopes=?", (scope,))
+                self.assertEqual(403, (await client.post(target, headers=actor, data=data)).status_code)
+            self.db.executescript("""
+                UPDATE oauth_access_tokens SET scopes='view_issues view_gantt';
+                DELETE FROM enabled_modules WHERE name='gantt';
+            """)
+            self.assertEqual(403, (await client.post(target, headers=actor, data=data)).status_code)
+            self.assertEqual(old, self.db.execute("SELECT others FROM user_preferences WHERE user_id=21").fetchone()[0])
+
+    async def test_gantt_defaults_create_missing_row_and_refuse_ambiguous_data(self):
+        _, key = self._gantt_credentials()
+        actor = {**key, "Origin": "https://redmine.example"}
+        self.db.executescript("""
+            DELETE FROM user_preferences;
+            INSERT INTO settings VALUES('default_users_time_zone','Tokyo'),('default_users_hide_mail','0');
+        """)
+        url = "/issues/gantt"
+        target = url + "/preferences"
+        async with self._account_client(issue_mode="oauth+api-key", preference_write_mode="oauth+api-key") as client:
+            data = await self._gantt_defaults(client, key, url + "?months=3&zoom=4")
+            self.assertEqual(0, self.db.execute("SELECT count(*) FROM user_preferences").fetchone()[0])
+            self.assertEqual(302, (await client.post(target, headers=actor, data=data)).status_code)
+            uid, hide, raw, zone = self.db.execute("SELECT user_id,hide_mail,others,time_zone FROM user_preferences").fetchone()
+            self.assertEqual((21, 0, "Tokyo"), (uid, hide, zone))
+            for item in (":gantt_months: 3\n", ":gantt_zoom: 4\n", ":auto_watch_on:", ":my_page_layout:"):
+                self.assertIn(item, raw)
+            for invalid in ("---\n:gantt_zoom: 1\n:gantt_zoom: 2\n", "---\n:gantt_months: &custom 1\n", "unknown"):
+                with self.db:
+                    self.db.execute("UPDATE user_preferences SET others=?", (invalid,))
+                self.assertNotIn("Save as defaults", (await client.get(url, headers=key)).text)
+                self.assertEqual(403, (await client.post(target, headers=actor, data=data)).status_code)
+                self.assertEqual(invalid, self.db.execute("SELECT others FROM user_preferences").fetchone()[0])
+            self.db.executescript("UPDATE user_preferences SET others=NULL; INSERT INTO user_preferences(user_id) VALUES(21);")
+            self.assertNotIn("Save as defaults", (await client.get(url, headers=key)).text)
+            self.assertEqual(403, (await client.post(target, headers=actor, data=data)).status_code)
+            self.assertEqual(0, self.db.execute("SELECT count(others) FROM user_preferences").fetchone()[0])
 
     async def test_gantt_exports_share_selection_and_access_checks(self):
         oauth, key = self._gantt_credentials()

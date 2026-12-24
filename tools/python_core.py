@@ -52,7 +52,7 @@ from python_core_issue_updates import update_issue
 from python_core_issue_writes import create_issue
 from python_core_query_editor import QUERY_FORM_PATH, query_editor
 from python_core_issue_menu import context_menu
-from python_core_gantt import GANTT_PATH, read_gantt
+from python_core_gantt import GANTT_PATH, GANTT_SAVE, read_gantt, save_gantt
 from python_core_issue_list import ISSUE_LIST_PATH, read_issue_list
 from python_core_issue_view import ISSUE_VIEW_PATH, read_issue_view
 from python_core_issues import ISSUE_PATH, RELATION_PATH, read_issues, read_queries, read_relations
@@ -332,7 +332,10 @@ class PythonCore:
         if overview and not overview["bookmark"] and method not in ("GET", "HEAD"):
             overview = None
         activity = ACTIVITY.fullmatch(path) if self.activity_mode != "off" else None
-        admin_page = (settings or deletion or management or directory or overview or activity or forum or content or file_page or roadmap
+        gantt_save = (GANTT_SAVE.fullmatch(path)
+                      if "off" not in (self.issue_mode, self.preference_write_mode) else None)
+        admin_page = (settings or deletion or management or directory or overview or activity or gantt_save
+                      or forum or content or file_page or roadmap
                       or field_page or workflow_page or role_page or member_page or group_page
                       or (USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None))
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
@@ -462,6 +465,8 @@ class PythonCore:
             allowed = directory_methods(directory)
         elif overview:
             allowed = ("POST", "DELETE") if overview["bookmark"] else ("GET", "HEAD")
+        elif gantt_save:
+            allowed = ("POST",)
         elif activity:
             allowed = ("GET", "HEAD") if activity["atom"] else ("GET", "HEAD", "POST")
         elif forum:
@@ -616,6 +621,10 @@ class PythonCore:
                     mode = self.project_admin_mode
                 elif directory:
                     mode = self.directory_mode
+                elif gantt_save:
+                    if not _accepts(self.preference_write_mode, header):
+                        return await respond(403)
+                    mode = self.issue_mode
                 elif overview or activity:
                     mode = self.overview_mode if overview else self.activity_mode
                 elif forum:
@@ -828,6 +837,9 @@ class PythonCore:
                                               writable=_accepts(self.group_write_mode, header),
                                               projects=_accepts(self.membership_mode, header),
                                               grants=_accepts(self.membership_write_mode, header))
+                        elif gantt_save:
+                            handler = partial(save_gantt, self.database, gantt_save,
+                                              queries_enabled=_accepts(self.query_mode, header))
                         elif admin_page:
                             handler = partial(user_admin, self.database, admin_page, language=language,
                                               status=can_change_status, remove=can_remove_users,
@@ -1034,7 +1046,8 @@ class PythonCore:
                                                  query_writes=_accepts(self.query_write_mode, header),
                                                  creation_enabled=_accepts(self.issue_write_mode, header))
                             elif reader is read_gantt:
-                                reader = partial(reader, queries_enabled=_accepts(self.query_mode, header))
+                                reader = partial(reader, queries_enabled=_accepts(self.query_mode, header),
+                                                 preferences_enabled=_accepts(self.preference_write_mode, header))
                             elif issue_view:
                                 reader = partial(reader, wiki_enabled=_accepts(self.wiki_mode, header),
                                                  time_enabled=_accepts(self.time_entry_mode, header),

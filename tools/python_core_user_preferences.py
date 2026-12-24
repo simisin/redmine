@@ -120,7 +120,7 @@ def save_options(db, uid, changes):
             body = "".join(f"\n- {item}" for item in value) or " []"
         elif key in ("bookmarked_project_ids", "recently_used_project_ids"):
             body = " '" + ",".join(str(i) for i in value) + "'"
-        elif key == "recently_used_projects":
+        elif key in ("recently_used_projects", "gantt_months", "gantt_zoom"):
             body = " " + value
         else:
             # Values come from OPTIONS. Match the Rails string type for check boxes.
