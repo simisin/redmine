@@ -4187,6 +4187,180 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues save_queries';")
             self.assertEqual(403, (await client.post(member, headers=oauth, data=data)).status_code)
 
+    def _agile_credentials(self):
+        oauth, key = self._issue_credentials()
+        self.db.executescript("""
+            CREATE TABLE project_sprints(id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT, starts_on TEXT,
+                ends_on TEXT, state TEXT, created_at TEXT, updated_at TEXT, UNIQUE(project_id,name));
+            CREATE TABLE project_sprint_events(id INTEGER PRIMARY KEY, project_sprint_id INTEGER, actor_id INTEGER,
+                actor_login TEXT, event_type TEXT, changes_json TEXT, created_at TEXT, updated_at TEXT);
+            CREATE TABLE issue_sprint_assignments(id INTEGER PRIMARY KEY, issue_id INTEGER UNIQUE,
+                project_sprint_id INTEGER, created_at TEXT, updated_at TEXT);
+            CREATE TABLE issue_board_limits(project_id INTEGER, issue_status_id INTEGER, maximum_issues INTEGER,
+                created_at TEXT, updated_at TEXT, UNIQUE(project_id,issue_status_id));
+            UPDATE roles SET permissions=permissions || '- :edit_project\n- :edit_issues\n' WHERE id=9;
+            UPDATE oauth_access_tokens SET scopes='view_issues edit_project edit_issues';
+            UPDATE issues SET subject='Hidden' WHERE id=2;
+            INSERT INTO project_sprints(id,project_id,name,starts_on,ends_on,state)
+                VALUES(1,1,'Sprint <one>','2026-01-01','2026-01-07','planned'),
+                      (2,2,'Other','2026-01-01','2026-01-07','active');
+        """)
+        origin = {"Origin": "https://redmine.example"}
+        return oauth | origin, key | origin
+
+    def _agile_client(self):
+        return self._account_client(issue_mode="oauth+api-key", agile_write_mode="oauth+api-key",
+                                    issue_update_mode="oauth+api-key")
+
+    async def test_agile_visibility_filters_and_pages(self):
+        oauth, key = self._agile_credentials()
+        base = "/projects/cookbook/issues"
+        self.db.executescript("""
+            INSERT INTO issue_board_limits VALUES(1,2,1,NULL,NULL);
+            INSERT INTO issue_sprint_assignments(issue_id,project_sprint_id) VALUES(1,1);
+        """)
+        async with self._agile_client() as client:
+            for path in ("/board", "/board.html?sprint=1", "/backlog"):
+                page = await client.get(base + path, headers=oauth)
+                self.assertEqual(200, page.status_code)
+                self.assertIn("Sprint &lt;one&gt;", page.text)
+                self.assertIn("Lunch &amp; dinner", page.text)
+                self.assertNotIn("Hidden", page.text)
+                self.assertNotIn(">Other<", page.text)
+            page = await client.get(base + "/board?sprint=unassigned", headers=key)
+            self.assertNotIn('data-issue="1"', page.text)
+            self.assertIn("Project WIP · 1 / 1", page.text)
+            self.assertNotIn("Above WIP limit", page.text)
+            self.assertEqual(404, (await client.get(base + "/board?sprint=2", headers=key)).status_code)
+            self.assertEqual(400, (await client.get(base + "/backlog?page=0", headers=key)).status_code)
+            with self.db:
+                self.db.executemany("INSERT INTO issues(id,project_id,is_private,root_id) VALUES(?,1,0,?)",
+                                    [(i, i) for i in range(100, 200)])
+                self.db.executemany("INSERT INTO project_sprints(project_id,name,starts_on,ends_on,state) "
+                                    "VALUES(1,?,'2025-01-01','2025-01-07','closed')", [(str(i),) for i in range(260)])
+            first = await client.get(base + "/board", headers=key)
+            self.assertEqual(100, first.text.count('data-issue="'))
+            self.assertIn("Above WIP limit", first.text)
+            self.assertIn('data-issue="1"', (await client.get(base + "/backlog?page=2", headers=key)).text)
+
+    async def test_agile_large_sprint_menus_and_project_capacity(self):
+        _, key = self._agile_credentials()
+        base = "/projects/1/issues"
+        insert = ("INSERT INTO project_sprints(project_id,name,starts_on,ends_on,state) "
+                  "VALUES(1,?,'2026-01-01','2026-01-07','planned')")
+        with self.db:
+            self.db.executemany(insert, [(str(i).zfill(100),) for i in range(700)])
+            self.db.executemany("INSERT INTO issues(id,project_id,is_private,root_id) VALUES(?,1,0,?)",
+                                [(i, i) for i in range(100, 200)])
+        async with self._agile_client() as client:
+            first = await client.get(base + "/backlog", headers=key)
+            second = await client.get(base + "/backlog?page=2", headers=key)
+            size = first.text.count('data-issue="')
+            self.assertGreater(size, 0)
+            self.assertLess(size, 100)
+            self.assertIn('href="/projects/1/issues/backlog?page=2"', first.text)
+            self.assertIn(f'data-issue="{200 - size}"', first.text)
+            self.assertIn(f'data-issue="{199 - size}"', second.text)
+            with self.db:
+                self.db.executemany(insert, [(str(i),) for i in range(4096 - 701)])
+            response = await client.post(base + "/sprints", headers=key, data={
+                "project_sprint[name]": "Extra", "project_sprint[starts_on]": "2027-01-01",
+                "project_sprint[ends_on]": "2027-01-07"})
+            self.assertEqual(422, response.status_code)
+            self.assertIn("4096", response.text)
+            self.assertEqual(200, (await client.get(base + "/board", headers=key)).status_code)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM project_sprint_events").fetchone())
+
+    async def test_agile_permissions_and_write_switch(self):
+        oauth, key = self._agile_credentials()
+        base = "/projects/1/issues"
+        path = base + "/1/sprint"
+        data = {"project_sprint_id": "1"}
+        self.assertEqual(404, (await self.client.get(base + "/board", headers=key)).status_code)
+        async with self._account_client(issue_mode="oauth+api-key") as client:
+            page = await client.get(base + "/backlog", headers=oauth)
+            self.assertEqual(200, page.status_code)
+            self.assertNotIn("<form", page.text)
+            self.assertEqual(404, (await client.patch(path, data=data, headers=key)).status_code)
+        async with self._agile_client() as client:
+            self.assertEqual(401, (await client.get(base + "/board")).status_code)
+            self.assertEqual(403, (await client.patch(path, data=data, headers=key | {"Origin": "null"})).status_code)
+            self.assertEqual(400, (await client.post(path, data=data, headers=key)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_issues';")
+            self.assertEqual(403, (await client.patch(path, data=data, headers=oauth)).status_code)
+            self.assertEqual(403, (await client.get(base + "/sprints/1", headers=oauth)).status_code)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=9;")
+            self.assertEqual(403, (await client.patch(path, data=data, headers=key)).status_code)
+            self.assertEqual(403, (await client.get(base + "/board/limits", headers=key)).status_code)
+            self.db.executescript("DELETE FROM enabled_modules WHERE project_id=1 AND name='issue_tracking';")
+            self.assertEqual(403, (await client.get(base + "/board", headers=key)).status_code)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM issue_sprint_assignments").fetchone())
+
+    async def test_agile_sprint_changes_and_assignment_guards(self):
+        oauth, key = self._agile_credentials()
+        base = "/projects/1/issues"
+        path = base + "/sprints"
+        data = {"project_sprint[name]": "New <A>", "project_sprint[starts_on]": "2026-02-01",
+                "project_sprint[ends_on]": "2026-02-07"}
+        patch = oauth | {"Content-Type": "application/x-www-form-urlencoded"}
+        async with self._agile_client() as client:
+            for invalid in ({"project_sprint[name]": "SPRINT <one>"}, {"project_sprint[ends_on]": "2026-01-01"}):
+                self.assertEqual(422, (await client.post(path, headers=oauth, data=data | invalid)).status_code)
+            created = await client.post(path, headers=key, data=data)
+            self.assertEqual(302, created.status_code)
+            self.assertEqual(base + "/backlog", created.headers["location"])
+            sprint = path + "/3"
+            edit = await client.get(sprint + "/edit", headers=oauth)
+            revision = edit.text.split('name="revision" value="')[1].split('"')[0]
+            for _ in range(2):
+                response = await client.patch(sprint, headers=oauth, data={"project_sprint[name]": "Delivery"})
+                self.assertEqual(302, response.status_code)
+            stale = data | {"_method": "patch", "revision": revision}
+            self.assertEqual(409, (await client.post(sprint, headers=key, data=stale)).status_code)
+            starts = await asyncio.gather(*(client.patch(sprint + "/start", headers=patch) for _ in range(2)))
+            self.assertEqual([302, 409], sorted(response.status_code for response in starts))
+            for iid, sid, status in ((2, "3", 404), (3, "3", 404), (5, "3", 403), (1, "2", 404),
+                                     (1, "1", 302), (1, "3", 302)):
+                result = await client.patch(f"{base}/{iid}/sprint", headers=oauth, data={"project_sprint_id": sid})
+                self.assertEqual(status, result.status_code)
+            self.assertEqual(302, (await client.patch(sprint + "/close", headers=patch)).status_code)
+            self.assertEqual(403, (await client.patch(sprint, headers=key, data=data)).status_code)
+            for status in (403, 302):
+                result = await client.patch(base + "/1/sprint", headers=key, data={"project_sprint_id": ""})
+                self.assertEqual(status, result.status_code)
+                if status == 403:
+                    self.assertEqual(302, (await client.patch(sprint + "/reopen", headers=patch)).status_code)
+            history = await client.get(sprint, headers=key)
+            self.assertIn("New &lt;A&gt; → Delivery", history.text)
+            self.assertNotIn("New <A>", history.text)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM issue_sprint_assignments").fetchone())
+            events = self.db.execute("SELECT event_type,changes_json FROM project_sprint_events "
+                                     "WHERE actor_id=21 ORDER BY id").fetchall()
+            self.assertEqual(["created", "edited", "started", "closed", "reopened"], [e[0] for e in events])
+            self.assertEqual({"state": ["closed", "active"]}, json.loads(events[-1][1]))
+            self.db.executescript("""CREATE TRIGGER reject_event BEFORE INSERT ON project_sprint_events
+                BEGIN SELECT RAISE(ABORT,'Rejected'); END;""")
+            self.assertEqual(503, (await client.patch(sprint + "/close", headers=patch)).status_code)
+            self.assertEqual(("active",), self.db.execute("SELECT state FROM project_sprints WHERE id=3").fetchone())
+
+    async def test_agile_wip_limit_controls_issue_transitions(self):
+        _, key, _ = self._update_credentials()
+        self.db.executescript("""
+            ALTER TABLE issue_board_limits ADD COLUMN created_at TEXT;
+            ALTER TABLE issue_board_limits ADD COLUMN updated_at TEXT;
+            UPDATE roles SET permissions=permissions || '- :edit_project\n' WHERE id=9;
+        """)
+        path = "/projects/1/issues/board/limits/1"
+        async with self._agile_client() as client:
+            headers = key | {"Origin": "https://redmine.example"}
+            for value, expected in (("0", 422), ("10001", 422), ("1", 302), ("2", 302), ("", 302)):
+                result = await client.patch(path, headers=headers, data={"maximum_issues": value})
+                self.assertEqual(expected, result.status_code)
+                if value in ("1", "2"):
+                    update = await client.put("/issues/1.json", headers=key, json={"issue": {"status_id": 1}})
+                    self.assertEqual(422 if value == "1" else 204, update.status_code)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM issue_board_limits").fetchone())
+
     def _calendar_credentials(self, editor=False):
         credentials = self._gantt_query_credentials() if editor else self._gantt_credentials()
         self.db.executescript("""

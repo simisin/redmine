@@ -6210,6 +6210,75 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native agile board and backlog match visible Rails cards in order' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    sprint = ProjectSprint.create!(:project_id => 1, :name => 'Sprint snapshot',
+                                   :starts_on => Date.current, :ends_on => Date.current + 7)
+    IssueSprintAssignment.create!(:issue_id => 1, :project_sprint => sprint)
+    base = '/projects/ecookbook/issues'
+    paths = ['board', 'board?sprint=unassigned', "board?sprint=#{sprint.id}", 'backlog'].map {|part| "#{base}/#{part}"}
+    results = native_responses(paths, :auth_headers => headers)
+    paths.zip(results).each do |path, result|
+      get path
+      assert_response :success
+      assert_equal 200, result['status'], path
+      page = Nokogiri::HTML(result['issue_html'])
+      if path.end_with?('/backlog')
+        links = css_select('a.scrum-backlog-issue-link')
+      else
+        links = css_select('.issue-board-card a')
+        columns = css_select('.issue-board-column').map {|node| node['aria-labelledby'].split('-').last}
+        assert_equal columns, page.css('.lane').map {|node| node['data-status']}
+      end
+      assert_equal links.map {|a| a['href'].split('/').last}, page.css('li[data-issue]').map {|li| li['data-issue']}, path
+    end
+  ensure
+    sprint&.destroy!
+    token&.destroy!
+  end
+
+  test 'native agile writes match Rails sprint history, assignments and WIP limits' do
+    token = Token.create!(:user => User.find(2), :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    log_user('jsmith', 'jsmith')
+    sprint = ProjectSprint.create!(:project_id => 1, :name => 'Release plan',
+                                   :starts_on => Date.current, :ends_on => Date.current + 7)
+    base = '/projects/1/issues'
+    path = "#{base}/sprints/#{sprint.id}"
+    paths = ["#{base}/sprints", path, "#{path}/start", "#{base}/1/sprint", "#{base}/board/limits/2",
+             "#{path}/close", "#{path}/reopen", "#{base}/1/sprint", "#{base}/board/limits/2"]
+    fields = {'project_sprint[name]' => 'Future sprint', 'project_sprint[starts_on]' => '2027-01-02',
+              'project_sprint[ends_on]' => '2027-01-09'}
+    writes = [['POST', fields], ['PATCH', {'project_sprint[name]' => 'Updated plan'}], ['PATCH', {}],
+              ['PATCH', {'project_sprint_id' => sprint.id.to_s}], ['PATCH', {'maximum_issues' => '15'}],
+              ['PATCH', {}], ['PATCH', {}], ['PATCH', {'project_sprint_id' => ''}], ['PATCH', {'maximum_issues' => ''}]]
+    state = [
+      'SELECT project_id,name,starts_on,ends_on,state FROM project_sprints ORDER BY name',
+      'SELECT actor_id,actor_login,event_type,changes_json FROM project_sprint_events ORDER BY id',
+      'SELECT issue_id,project_sprint_id FROM issue_sprint_assignments ORDER BY issue_id',
+      'SELECT project_id,issue_status_id,maximum_issues FROM issue_board_limits ORDER BY 1,2'
+    ]
+    results = native_responses(paths, :auth_headers => headers, :writes => writes, :stored_state => state)
+    paths.zip(writes, results).each do |url, (method, params), result|
+      public_send(method.downcase, url, :params => Rack::Utils.parse_nested_query(URI.encode_www_form(params)))
+      assert_response :redirect
+      assert_equal response.status, result['status'], url
+      state.zip(result.fetch('stored_state')).each do |sql, rows|
+        assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, "#{url} #{sql}"
+      end
+    end
+  ensure
+    if sprint
+      ids = [sprint.id, ProjectSprint.find_by(:project_id => 1, :name => 'Future sprint')&.id].compact
+      ProjectSprintEvent.where(:project_sprint_id => ids).delete_all
+      ProjectSprint.where(:id => ids).destroy_all
+      IssueBoardLimit.where(:project_id => 1, :issue_status_id => 2).delete_all
+    end
+    token&.destroy!
+  end
+
   test 'native calendar matches Rails weeks, issue endpoints and version dates' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -8867,7 +8936,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            user_write_mode=mode, user_delete_mode=mode, user_bulk_mode=mode,
                            relation_mode=mode, relation_write_mode=mode, category_mode=mode, category_write_mode=mode,
                            version_mode=mode, version_write_mode=mode, project_write_mode=mode,
-                           issue_write_mode=mode, issue_update_mode=mode, issue_delete_mode=mode,
+                           issue_write_mode=mode, issue_update_mode=mode, issue_delete_mode=mode, agile_write_mode=mode,
                            news_write_mode=mode, news_comment_mode=mode, document_write_mode=mode,
                            wiki_mode=mode, wiki_write_mode=mode, wiki_action_mode=mode,
                            directory_mode=mode, project_admin_mode=mode, project_delete_mode=mode,
@@ -8917,6 +8986,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           request_headers.append((b"origin", b"https://www.example.com"))
                       elif (path.startswith(("/roles", "/workflows", "/trackers", "/issue_statuses", "/custom_fields", "/enumerations", "/versions/", "/issue_categories/")) or path.startswith("/projects/") and (path.count("/") == 2 or path.endswith(("/enumerations", "/versions", "/versions/close_completed", "/issue_categories")))) and not path.endswith((".json", ".xml")):
                           body = urlencode(dict(params, revision=output[-1]["settings_revision"]), doseq=True).encode()
+                          media = b"application/x-www-form-urlencoded"
+                          request_headers.append((b"origin", b"https://www.example.com"))
+                      elif "/issues/sprints" in path or "/issues/board/limits/" in path or path.endswith("/sprint"):
+                          body = urlencode(params).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
                       elif output and path.endswith(("/close", "/reopen", "/archive", "/unarchive")) and path.startswith("/projects/"):
@@ -9149,7 +9222,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   if path == "/projects/ecookbook" or path.endswith(("/activity", "/activity.atom")):
                       result["dashboard_html"] = response.decode()
                   if (path.startswith("/issues/") and path[8:].isdigit() or path == "/issues/1/edit" or
-                          path.endswith(("/issues", "/issues/gantt", "/issues/calendar", "/issues/new", "/copy", "/bulk_edit", "/bulk_update", "/context_menu"))):
+                          path.endswith(("/issues", "/issues/board", "/issues/backlog", "/issues/gantt", "/issues/calendar", "/issues/new", "/copy", "/bulk_edit", "/bulk_update", "/context_menu"))):
                       result["issue_html"] = response.decode()
                   if path.endswith(("/roadmap", "/files")) or path.startswith("/versions/") and path[10:].isdigit():
                       result["release_html"] = response.decode()

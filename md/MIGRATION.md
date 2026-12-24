@@ -1239,6 +1239,23 @@ Python dependency audit rule: keep `requirements-python-front-controller.txt` re
 
 Gantt query control rule: keep each collapsible Filters and Options legend's native `type="button"` target, its `aria-controls` link to the direct panel, and `aria-expanded` synchronized with the visible panel and icon. When changing this UI or its shared toggle helper, check new and saved query states, Tab/Enter/Space, visible focus, and a narrow viewport in a real browser; preserve the behavior of other legacy fieldsets.
 
+### Standalone Kanban and Scrum
+
+With the standalone SQLite issue reader enabled, open `/projects/:project_id/issues/board` or
+`/projects/:project_id/issues/backlog`. Both pages apply issue visibility before counting
+or paging (up to 100 cards per page, fewer for large sprint menus). Filter the board by
+sprint or unassigned work. WIP counts
+span visible work across all sprints. Existing issue writes enforce limits against the
+whole project. Status changes use the issue editor with its own write switch and workflow.
+
+Set `REDMINE_PYTHON_CORE_AGILE_WRITE_MODE` to the required credential mode for form writes
+(default `off`). Project editors can configure WIP limits, create and edit sprints, start,
+close or reopen them and inspect the latest 100 events. Issue editors can assign open
+work to planned or active sprints. Reopen a closed sprint before moving its work.
+Browser changes require same-origin forms and check revisions on existing records.
+The standalone pages support up to 4,096 sprints within the 8 MiB page limit.
+Default Rails routing and Ruby plugin hooks are unchanged.
+
 ### Standalone issue calendars
 
 Enable authenticated issue reads for HTML GET and HEAD on `/issues/calendar` and
