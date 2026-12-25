@@ -60,7 +60,11 @@ def issue_options(db, access, name, options, queries):
     return dict(options, columns=selected, available=available, sort=order)
 
 
-def _issues(db, access, name, options, queries, policy, language):
+def _link(url, text, links):
+    return f'<a href="{escape(url)}">{escape(text)}</a>' if links else escape(text)
+
+
+def _issues(db, access, name, options, queries, policy, language, links):
     visible, args = access.visible()
     clauses = [visible]
     group = field = None
@@ -106,8 +110,9 @@ def _issues(db, access, name, options, queries, policy, language):
     rows = db.execute(LIST_COLUMNS + BASE + LINKS + where + " ORDER BY " + order + " LIMIT 10",
                       (*args, *bindings)).fetchall()
     people, extra = _extras(db, access, rows, columns, access.resolve_names(db, policy, language), {})
-    label = escape(query["name"]) if name == "issuequery" else "View issues"
-    parts = [f'<p><a href="{escape(link)}">{label}</a> · {total} total</p>' if link else f"<p>{total} total</p>"]
+    label = query["name"] if name == "issuequery" else "View issues"
+    prefix = _link(link, label, links) + " · " if link and (links or name == "issuequery") else ""
+    parts = [f"<p>{prefix}{total} total</p>"]
     if not rows:
         return parts[0] + EMPTY
     parts.append('<div class="scroll" tabindex="0" role="region" aria-label="Issues"><table class="issues">'
@@ -116,15 +121,16 @@ def _issues(db, access, name, options, queries, policy, language):
     parts.append("</tr></thead><tbody>")
     for row in rows:
         iid = _id(row["id"])
-        parts.append(f'<tr data-issue="{iid}"><th scope="row"><a href="/issues/{iid}">{iid}</a></th>')
+        number = _link(f"/issues/{iid}", str(iid), links)
+        parts.append(f'<tr data-issue="{iid}"><th scope="row">{number}</th>')
         for col in columns:
-            cell = _cell(col, row, policy, people, extra[iid], "")
+            cell = _cell(col, row, policy, people, extra[iid], "", links=links)
             parts.append(f'<td class="{col}">{cell}</td>')
         parts.append("</tr>")
     return "".join(parts) + "</tbody></table></div>"
 
 
-def _content(db, context, name):
+def _content(db, context, name, links):
     ids = context.allowed[name]
     membership = ""
     args = list(ids)
@@ -134,11 +140,11 @@ def _content(db, context, name):
     rows = db.execute(f"""SELECT id,project_id,title,created_on FROM {name}
         WHERE project_id IN ({_marks(ids)}){membership} ORDER BY created_on DESC,id DESC LIMIT 10""", args)
     entries = [f'<li><small>{escape(context.projects[pid]["name"])} · {escape(created[:10])}</small>'
-               f'<a href="/{name}/{_id(key)}">{escape(title)}</a></li>' for key, pid, title, created in rows]
+               f'{_link(f"/{name}/{_id(key)}", title, links)}</li>' for key, pid, title, created in rows]
     return "<ul>" + "".join(entries) + "</ul>" if entries else EMPTY
 
 
-def _calendar(db, access, policy, language):
+def _calendar(db, access, policy, language, links):
     _, today, month, _ = _month(db, access, policy, language, {})
     start = month.index(today) // 7 * 7
     week = month[start:start+7]
@@ -156,7 +162,8 @@ def _calendar(db, access, policy, language):
         for iid, subject, first, last in rows[:MAX_ROWS]:
             if stamp in (first, last):
                 label = "Starts and ends" if first == last else "Starts" if stamp == first else "Due"
-                parts.append(f'<a href="/issues/{_id(iid)}">{label} · #{iid} {escape(subject)}</a>')
+                entry = _link(f"/issues/{_id(iid)}", f"{label} · #{iid} {subject}", links)
+                parts.append(entry if links else f"<div>{entry}</div>")
         parts.append("</div></li>")
     parts.append("</ul>")
     if len(rows) > MAX_ROWS:
@@ -184,19 +191,19 @@ def _time(db, access, policy, days):
     return "".join(parts) + "</ul>"
 
 
-def render_block(db, context, name, options, queries, policy, language, enabled):
+def render_block(db, context, name, options, queries, policy, language, enabled, *, links=True):
     access = context.access
     if name.startswith("issue"):
-        return _issues(db, access, name, options, queries, policy, language)
+        return _issues(db, access, name, options, queries, policy, language, links)
     if name in ("news", "documents"):
-        return _content(db, context, name)
+        return _content(db, context, name, links)
     if name == "calendar":
-        return _calendar(db, access, policy, language)
+        return _calendar(db, access, policy, language, links)
     if name == "timelog":
         return _time(db, access, policy, int(options.get("days", 7)))
     if name == "activity":
         aliases = {"changesets": "repository", "wiki_edits": "wiki"}
         kinds = [k for k in context.allowed if aliases.get(k, k) in enabled]
         items, _, _ = events(db, context, kinds, access.uid, language, policy, limit=10)
-        return "".join(_timeline(items, local_zone(db, access.uid), None)) or EMPTY
+        return "".join(_timeline(items, local_zone(db, access.uid), None, links=links)) or EMPTY
     raise ValueError("Unknown dashboard block")

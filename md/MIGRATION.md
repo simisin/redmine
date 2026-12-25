@@ -163,14 +163,38 @@ Public readers reject credentials, cookies, writes and unsupported input. Wiki p
 
 ### Personal dashboard
 
+#### Browser sessions
+
+After setting up [local browser sign-in](#local-browser-authentication), set
+`REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE` to `read` or `edit`. It defaults
+to `off` and requires `REDMINE_PYTHON_CORE_BROWSER_MODE=local`. Open **My page**
+from **My account** or visit `/my` or `/my/page`. Both modes enable the built-in
+blocks below, subject to project membership, role permissions and query
+visibility. The browser shows records as text when their detail pages still
+require a credential header. Use Rails for plugin blocks.
+
+In `edit` mode use **Add block** and **Customize block** to change your layout
+and block settings. Each form uses the current session, an action-specific
+token and a page revision. Reload after a conflict or a session change.
+Layout changes require no password re-entry. Signing in and editing the
+dashboard work with REST disabled. The browser setting is independent of the
+header and API resource modes. Never send credential headers with a cookie.
+
+#### Header credentials
+
 Set `REDMINE_PYTHON_CORE_MY_PAGE_MODE` to `oauth` or `oauth+api-key` to serve
 `/my` and `/my/page` as authenticated HTML. The default is `off`. Use the same
 HTTPS header credentials as the other standalone pages. OAuth needs
 `view_project` and the relevant resource scopes. These routes use a plugin-free
-SQLite database. Keep the Rails runtime for plugin blocks and session login.
+SQLite database. Keep the Rails runtime for plugin blocks.
 
 Enable the issue, query, time entry, news, document and activity modes for
-the corresponding blocks. The default columns show assigned and reported
+the corresponding blocks. Enable `REDMINE_PYTHON_CORE_PREFERENCE_WRITE_MODE`
+for the same credential to change the page.
+
+#### Blocks and layout
+
+The default columns show assigned and reported
 open issues in active projects. The other blocks show updated and watched
 issues, up to three saved issue queries, the current week, recent news,
 documents, personal hours by day and project, and the user's activity.
@@ -178,8 +202,7 @@ The query picker lists up to 256 visible queries. It supports the same filters
 as the standalone issue list and standard columns. An unavailable block or
 query does not remove the saved layout.
 
-Enable `REDMINE_PYTHON_CORE_PREFERENCE_WRITE_MODE` for the same credential
-to change the page. The controls submit same-origin HTTPS forms to
+The controls submit same-origin HTTPS forms to
 `/my/add_block`, `/my/remove_block`, `/my/order_blocks` and `/my/page`.
 Choose a section and a one-based position to move a block. A full
 `blocks[]` order must include every block in the destination. Settings
@@ -244,8 +267,9 @@ site limits apply within a maximum 24-hour lifetime and 60-minute idle timeout.
 Use Rails for external authentication, two-factor authentication (including
 mandatory enrollment), account recovery, account deletion, plugin traffic
 and other session-based pages. Use Rails or the authorized API key flow below
-to edit another user's addresses. Browser mode does not grant cookie access to REST
-resources, dashboards, projects or issue pages.
+to edit another user's addresses. The [personal dashboard](#personal-dashboard)
+has a separate browser setting. Browser mode does not grant cookie access to
+REST resources, project pages or issue pages.
 
 ### My account
 

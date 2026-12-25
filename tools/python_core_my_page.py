@@ -33,7 +33,7 @@ h1,h2,h3,p{margin:0}h1{font-size:1.9rem}h2{font-size:1.1rem}h3,.activity-day{fon
 box-shadow:0 3px 8px #162e4606;padding:1rem}
 .heading{border-bottom:1px solid var(--line);padding-bottom:.75rem;margin-bottom:.85rem}
 .heading span{color:var(--muted);font-size:.8rem;font-weight:600}
-p,small{color:var(--muted)}small,li a{display:block}ul{list-style:none;margin:0;padding:0}
+p,small{color:var(--muted)}li,article{overflow-wrap:anywhere}small,li a{display:block}ul{list-style:none;margin:0;padding:0}
 li,article{padding:.65rem 0}li+li,article+article{border-top:1px solid var(--line)}
 details{margin-top:1rem;font-size:.9rem}summary{cursor:pointer;color:var(--teal);font-weight:650}
 details[open]{background:#f3f7fb;padding:.85rem;border-radius:.65rem}
@@ -81,24 +81,24 @@ def _select(label, field, choices, selected=None):
     return f'<label>{label}<select name="{field}">{options}</select></label>'
 
 
-def _controls(layout, group, index, block, options, token, queries, allowed):
-    parts = ['<details><summary>Customize block</summary>', form("/my/order_blocks", token),
+def _controls(layout, group, index, block, options, start_form, queries, allowed):
+    parts = ['<details><summary>Customize block</summary>', start_form("/my/order_blocks"),
              _hidden("block", block), _select("Section", "group", [(g, g.title()) for g in GROUPS], group),
              f'<label>Position<input type="number" min="1" max="{len(layout.blocks)}" name="position" '
              f'value="{index}" required></label><button>Move</button></form>']
     name = kind(block)
     prefix = f"settings[{block}]"
     if name in allowed and name == "timelog":
-        parts.extend([form("/my/page", token), f'<label>Days<input name="{prefix}[days]" type="number" '
+        parts.extend([start_form("/my/page"), f'<label>Days<input name="{prefix}[days]" type="number" '
                       f'min="1" max="365" value="{options.get("days", 7)}" required></label>',
                       "<button>Save period</button></form>"])
     if name in allowed and name.startswith("issue"):
         if name == "issuequery" and queries:
             choices = [(key, q["name"]) for key, q in queries.items()]
-            parts.extend([form("/my/page", token), _select("Saved query", prefix + "[query_id]", choices,
+            parts.extend([start_form("/my/page"), _select("Saved query", prefix + "[query_id]", choices,
                                                           options.get("query_id")),
                           "<button>Apply query</button></form>"])
-        parts.extend([form("/my/page", token), "<fieldset><legend>Columns</legend>"])
+        parts.extend([start_form("/my/page"), "<fieldset><legend>Columns</legend>"])
         selected = options.get("columns", DEFAULT_COLUMNS)
         for col in [*selected, *(c for c in options.get("available", COLUMNS) if c not in selected)]:
             checked = " checked" if col in selected else ""
@@ -110,24 +110,32 @@ def _controls(layout, group, index, block, options, token, queries, allowed):
         current = options.get("sort")
         if current and current not in dict(choices):
             choices.insert(0, (current, current))
-        parts.extend([form("/my/page", token), _select("Sort by", prefix + "[sort]", choices, current),
+        parts.extend([start_form("/my/page"), _select("Sort by", prefix + "[sort]", choices, current),
                       "<button>Apply sort</button></form>"])
-    parts.extend([form("/my/remove_block", token), _hidden("block", block),
+    parts.extend([start_form("/my/remove_block"), _hidden("block", block),
                   '<button class="remove">Remove block</button></form></details>'])
     return "".join(parts)
 
 
-def _render(db, context, policy, language, enabled, layout, token, allowed, queries):
+def _render(db, context, policy, language, enabled, layout, token, allowed, queries, form_token):
+    def start_form(path):
+        opening = form(path, token)
+        if form_token:
+            opening += _hidden("authenticity_token", form_token(path))
+        return opening
+
     parts = [_start("My page", STYLE), '<nav aria-label="Workspace"><strong>Redmine</strong>']
     for feature, path, label in (("directory", "projects", "Projects"), ("issues", "issues", "Issues"),
                                  ("activity", "activity", "Activity"), ("time_entries", "time_entries", "Spent time"),
                                  ("account", "my/account", "My account")):
-        if feature in enabled:
+        if feature in enabled and (not form_token or feature == "account"):
             parts.append(f'<a href="/{path}">{label}</a>')
+    if form_token:
+        parts.append('<a href="/logout">Sign out</a>')
     parts.append("</nav><header><h1>My page</h1>")
     choices = [(b, TITLES[kind(b)]) for b in layout.available() if kind(b) in allowed]
     if token and choices:
-        parts.extend([form("/my/add_block", token), _select("Add to my page", "block", choices),
+        parts.extend([start_form("/my/add_block"), _select("Add to my page", "block", choices),
                       "<button>Add block</button></form>"])
     parts.append('</header><div class="board">')
     for group in GROUPS:
@@ -141,11 +149,12 @@ def _render(db, context, policy, language, enabled, layout, token, allowed, quer
                          f'<div class="heading"><h2 id="title-{block}">{TITLES.get(name, "Unavailable block")}</h2>'
                          f'<span>{group.title()} · {index}</span></div>')
             if name in allowed:
-                parts.append(render_block(db, context, name, options, queries, policy, language, enabled))
+                parts.append(render_block(db, context, name, options, queries, policy, language, enabled,
+                                          links=form_token is None))
             else:
                 parts.append("<p>This block is unavailable.</p>")
             if token:
-                parts.append(_controls(layout, group, index, block, options, token, queries, allowed))
+                parts.append(_controls(layout, group, index, block, options, start_form, queries, allowed))
             parts.append("</section>")
         parts.append("</div>")
     parts.append("</div>")
@@ -154,48 +163,54 @@ def _render(db, context, policy, language, enabled, layout, token, allowed, quer
     return page(parts)
 
 
+def dashboard_fields(headers, host, body):
+    check_form_request(headers, host)
+    return decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=_fields, max_form_fields=64)
+
+
 def my_page(path, credential, route, method, query, language, headers, host, body, enabled):
     if query:
         raise InvalidProjectQuery
-    submit = method == "POST"
-    if submit:
-        if "preferences" not in enabled:
-            raise ProjectUnavailable
-        check_form_request(headers, host)
-        data = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=_fields, max_form_fields=64)
-    operation = WriteOperation.SAVE_PROJECT_PREFERENCES if submit else None
+    data = dashboard_fields(headers, host, body) if method == "POST" else None
+    operation = WriteOperation.SAVE_PROJECT_PREFERENCES if data is not None else None
     with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
-        if not caller.permits_scope("view_project"):
-            raise ProjectUnavailable
-        rows = db.execute("SELECT others FROM user_preferences WHERE user_id=? LIMIT 2", (caller.uid,)).fetchall()
-        if len(rows) > 1:
-            raise ValueError("Ambiguous user preferences")
-        raw = rows[0][0] if rows else None
-        layout = Layout.read(raw)
-        token = None
-        if "preferences" in enabled:
-            try:
-                token = revision(data.pop("revision", "") if submit else None, "my-page", caller.uid, bool(rows), raw)
-            except StaleField:
-                return page([_start("Page changed", STYLE), "<h1>Page changed</h1>",
-                             '<p><a href="/my/page">Reload my page</a> before saving again.</p>'], 409)
-        policy = dict(db.execute("""SELECT name,value FROM settings WHERE name IN (
-            'default_users_time_zone','default_users_hide_mail','default_users_auto_watch_on',
-            'default_users_no_self_notified','default_language','force_default_language_for_anonymous',
-            'timespan_format','issue_done_ratio','display_subprojects_issues')"""))
-        context = scope(db, caller, None, False)
-        allowed = {name for name in ("news", "documents", "activity") if name in enabled}
-        if "time_entries" in enabled and caller.permits_scope("view_time_entries"):
-            allowed.add("timelog")
-        if "issues" in enabled and caller.permits_scope("view_issues"):
-            allowed.update(("issuesassignedtome", "issuesreportedbyme", "issuesupdatedbyme", "issueswatched", "calendar"))
-            if "queries" in enabled:
-                allowed.add("issuequery")
-        queries = {}
-        if "issuequery" in allowed and any(kind(b) == "issuequery" for b in layout.blocks):
-            queries = query_choices(db, context.access)
-        if submit:
-            layout.change(route["action"], data, allowed, queries)
-            layout.save(db, caller.uid, policy)
-            return WriteResponse(302, location=b"/my/page")
-        return _render(db, context, policy, language, enabled, layout, token, allowed, queries)
+        return personal_page(db, caller, route, data, language, enabled)
+
+
+def personal_page(db, caller, route, data, language, enabled, *, form_token=None):
+    """Handle a header or browser request within the caller's authenticated transaction."""
+    submit = data is not None
+    if not caller.permits_scope("view_project") or (submit and "preferences" not in enabled):
+        raise ProjectUnavailable
+    rows = db.execute("SELECT others FROM user_preferences WHERE user_id=? LIMIT 2", (caller.uid,)).fetchall()
+    if len(rows) > 1:
+        raise ValueError("Ambiguous user preferences")
+    raw = rows[0][0] if rows else None
+    layout = Layout.read(raw)
+    token = None
+    if "preferences" in enabled:
+        try:
+            token = revision(data.pop("revision", "") if submit else None, "my-page", caller.uid, bool(rows), raw)
+        except StaleField:
+            return page([_start("Page changed", STYLE), "<h1>Page changed</h1>",
+                         '<p><a href="/my/page">Reload my page</a> before saving again.</p>'], 409)
+    policy = dict(db.execute("""SELECT name,value FROM settings WHERE name IN (
+        'default_users_time_zone','default_users_hide_mail','default_users_auto_watch_on',
+        'default_users_no_self_notified','default_language','force_default_language_for_anonymous',
+        'timespan_format','issue_done_ratio','display_subprojects_issues')"""))
+    context = scope(db, caller, None, False)
+    allowed = {name for name in ("news", "documents", "activity") if name in enabled}
+    if "time_entries" in enabled and caller.permits_scope("view_time_entries"):
+        allowed.add("timelog")
+    if "issues" in enabled and caller.permits_scope("view_issues"):
+        allowed.update(("issuesassignedtome", "issuesreportedbyme", "issuesupdatedbyme", "issueswatched", "calendar"))
+        if "queries" in enabled:
+            allowed.add("issuequery")
+    queries = {}
+    if "issuequery" in allowed and any(kind(b) == "issuequery" for b in layout.blocks):
+        queries = query_choices(db, context.access)
+    if submit:
+        layout.change(route["action"], data, allowed, queries)
+        layout.save(db, caller.uid, policy)
+        return WriteResponse(302, location=b"/my/page")
+    return _render(db, context, policy, language, enabled, layout, token, allowed, queries, form_token)

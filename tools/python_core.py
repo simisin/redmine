@@ -137,6 +137,7 @@ class PythonCore:
                  directory_mode: str = "off", project_admin_mode: str = "off", project_delete_mode: str = "off",
                  repository_mode: str = "off", repository_write_mode: str = "off",
                  registry: Path | None = None, mirror_root: Path | None = None,
+                 browser_dashboard_mode: str = "off",
                  my_page_mode: str = "off", overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
                  forum_mode: str = "off", forum_write_mode: str = "off",
                  news_mode: str = "off", document_mode: str = "off",
@@ -184,6 +185,11 @@ class PythonCore:
         if browser_mode not in ("off", "local"):
             raise ValueError("Invalid browser authentication mode")
         self.browser_attempts = LoginAttempts() if browser_mode == "local" else None
+        if browser_dashboard_mode not in ("off", "read", "edit"):
+            raise ValueError("Invalid browser dashboard mode")
+        if browser_dashboard_mode != "off" and self.browser_attempts is None:
+            raise ValueError("The browser dashboard requires local browser authentication")
+        self.browser_dashboard_mode = browser_dashboard_mode
         self.account_mode = account_mode
         self.profile_mode = profile_mode
         self.watcher_mode = watcher_mode
@@ -360,7 +366,11 @@ class PythonCore:
         overview = OVERVIEW.fullmatch(path) if self.overview_mode != "off" else None
         if overview and not overview["bookmark"] and method not in ("GET", "HEAD"):
             overview = None
-        personal = MY_PAGE.fullmatch(path) if self.my_page_mode != "off" else None
+        dashboard_enabled = self.browser_dashboard_mode != "off"
+        personal = MY_PAGE.fullmatch(path) if self.my_page_mode != "off" or dashboard_enabled else None
+        browser_page = personal and dashboard_enabled and not any(
+            k in (b"authorization", b"x-redmine-api-key") for k, _ in headers
+        )
         activity = ACTIVITY.fullmatch(path) if self.activity_mode != "off" else None
         gantt_save = (GANTT_SAVE.fullmatch(path)
                       if "off" not in (self.issue_mode, self.preference_write_mode) else None)
@@ -372,9 +382,10 @@ class PythonCore:
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
         address_route = EMAIL_ADDRESSES.fullmatch(path) if self.email_edits or self.browser_attempts else None
         emails = address_route if self.email_edits else None
-        browser = self.browser_attempts is not None and (path in BROWSER_PATHS or address_route) and (
+        browser_account = self.browser_attempts is not None and (path in BROWSER_PATHS or address_route) and (
             (path != "/my/account" and not emails) or not any(k == b"x-redmine-api-key" for k, _ in headers)
         )
+        browser = browser_account or browser_page
         account_form = self.account_edits and path == "/my/account"
         account_edit = account_form or (account and method == "PUT" and self.account_edits)
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
@@ -511,7 +522,7 @@ class PythonCore:
             allowed = agile_methods(agile, self.agile_write_mode != "off")
             if not allowed:
                 return await respond(404)
-        elif browser:
+        elif browser_account:
             allowed = ("POST",) if address_route and address_route["id"] else ("GET", "HEAD", "POST")
         elif emails:
             allowed = ("POST", "PUT", "PATCH", "DELETE") if emails["id"] else ("GET", "HEAD", "POST")
@@ -520,7 +531,8 @@ class PythonCore:
         elif account and self.account_edits:
             allowed += ("PUT",)
         elif personal:
-            allowed = my_methods(personal, self.preference_write_mode != "off")
+            writable = self.browser_dashboard_mode == "edit" if browser_page else self.preference_write_mode != "off"
+            allowed = my_methods(personal, writable)
             if not allowed:
                 return await respond(404)
         elif gantt_save:
@@ -822,7 +834,7 @@ class PythonCore:
                     if browser:
                         status, content, extra = await asyncio.to_thread(
                             browser_request, self.database, self.host, path, method, credential, headers, bytes(payload),
-                            language, self.browser_attempts, address_route,
+                            language, self.browser_attempts, address_route, personal, self.browser_dashboard_mode,
                         )
                         return await respond(status, content, extra)
                     storage = self.files if credential and _accepts(self.attachment_write_mode, credential[0]) else None
@@ -1265,6 +1277,7 @@ def create_app() -> PythonCore:
         account_write_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_WRITE_MODE", "off"),
         account_email_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE", "off"),
         browser_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MODE", "off"),
+        browser_dashboard_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE", "off"),
         profile_mode=os.environ.get("REDMINE_PYTHON_CORE_PROFILE_MODE", "off"),
         watcher_mode=os.environ.get("REDMINE_PYTHON_CORE_WATCHER_MODE", "off"),
         project_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_MODE", "off"),

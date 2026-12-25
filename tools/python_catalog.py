@@ -855,6 +855,7 @@ class WriteOperation(Enum):
     BROWSER_KEYS = BROWSER_TOKENS | {(sqlite3.SQLITE_UPDATE, "tokens", "value")}
     BROWSER_LOGIN = BROWSER_TOKENS | {(sqlite3.SQLITE_UPDATE, "users", "last_login_on")}
     BROWSER_ACCOUNT = BROWSER_TOKENS | UPDATE_PERSONAL_EMAIL_FIELDS
+    BROWSER_DASHBOARD = BROWSER_SESSION | SAVE_PROJECT_PREFERENCES
     BROWSER_PASSWORD = BROWSER_TOKENS | {
         (sqlite3.SQLITE_UPDATE, "users", column)
         for column in ("hashed_password", "salt", "must_change_passwd", "passwd_changed_on", "updated_on")
@@ -1086,7 +1087,8 @@ def browser_snapshot(path: Path, operation: WriteOperation):
     """Browser sessions authenticate independently of the REST API switch."""
     if operation not in (WriteOperation.BROWSER_SESSION, WriteOperation.BROWSER_TOKENS, WriteOperation.BROWSER_KEYS,
                          WriteOperation.BROWSER_LOGIN, WriteOperation.BROWSER_PASSWORD,
-                         WriteOperation.BROWSER_ACCOUNT, WriteOperation.BROWSER_ADD_EMAIL,
+                         WriteOperation.BROWSER_ACCOUNT, WriteOperation.BROWSER_DASHBOARD,
+                         WriteOperation.BROWSER_ADD_EMAIL,
                          WriteOperation.BROWSER_TOGGLE_EMAIL, WriteOperation.BROWSER_DELETE_EMAIL):
         raise ValueError("Unsupported browser operation")
     return _snapshot(path, anonymous=False, record_token_use=False, operation=operation, browser=True)
