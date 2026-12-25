@@ -2381,6 +2381,44 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     User.current = nil
   end
 
+  test 'native personal account updates match Rails profile notifications and typed preferences' do
+    user = User.find(2)
+    token = Token.create!(:user => user, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    profile = {:firstname => 'Avery', :language => 'fr', :mail_notification => 'selected', :notified_project_ids => ['1']}
+    pref = {:time_zone => 'Tokyo', :hide_mail => '0', :comments_sorting => 'desc',
+            :auto_watch_on => ['issue_assigned_to_me'], :recently_used_projects => '8'}
+    paths = %w[/my/account.json /my/account /my/account /my/account]
+    form = {'_method' => 'put', 'user[lastname]' => 'West', 'pref[textarea_font]' => 'monospace'}
+    writes = [['PUT', {:user => profile, :pref => pref}], ['GET', nil], ['POST', form], ['GET', nil]]
+    queries = ['SELECT firstname,lastname,language,mail_notification FROM users WHERE id=2',
+               'SELECT project_id FROM members WHERE user_id=2 AND mail_notification=1 ORDER BY project_id',
+               'SELECT time_zone,hide_mail,others FROM user_preferences WHERE user_id=2']
+    results = native_responses(paths, :auth_headers => headers, :writes => writes, :stored_state => queries)
+    assert_equal [204, 200, 302, 200], results.pluck('status')
+    assert_includes results.last['dashboard_html'], 'value="West"'
+    assert_equal '/my/account', results[2]['headers']['location']
+    User.transaction do
+      put paths.first, :params => {:user => profile, :pref => pref}, :headers => headers
+      assert_response :no_content
+      assert_equal [1], user.reload.notified_projects_ids
+      put paths.first, :params => {:user => {:lastname => 'West'}, :pref => {:textarea_font => 'monospace'}},
+          :headers => headers
+      assert_response :no_content
+      stored = results.last['stored_state']
+      queries.first(2).each_with_index do |sql, index|
+        assert_equal User.connection.select_rows(sql), stored[index]
+      end
+      zone, hidden, raw = stored.last.first
+      assert_equal [user.reload.pref.time_zone, user.pref.hide_mail], [zone, hidden == 1]
+      assert_equal user.pref.others, UserPreference.type_for_attribute('others').deserialize(raw)
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native my page matches Rails assigned and reported issue rows' do
     log_user('jsmith', 'jsmith')
     token = Token.create!(:user => User.find(2), :action => 'api')
@@ -9047,7 +9085,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                               shutil.copyfile(Path(sys.argv[5]).joinpath(*row), files.joinpath(*row))
           app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3], download_mode=mode,
                            files=files, avatar_server=sys.argv[6], attachment_write_mode=mode if binary else "off",
-                           account_mode=mode, profile_mode=mode, project_mode=mode, issue_mode=mode, watcher_mode=mode,
+                           account_mode=mode, account_write_mode="api-key", profile_mode=mode,
+                           project_mode=mode, issue_mode=mode, watcher_mode=mode,
                            time_entry_mode=mode, time_entry_write_mode=mode, query_mode=mode, query_write_mode=mode,
                            membership_mode=mode,
                            membership_write_mode=mode, role_mode=mode, role_write_mode=mode,
@@ -9124,7 +9163,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           body = urlencode(dict(params, revision=output[-1]["directory_revision"]), doseq=True).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
-                      elif output and path in ("/my/page", "/my/add_block", "/my/order_blocks", "/my/remove_block"):
+                      elif output and path in ("/my/account", "/my/page", "/my/add_block", "/my/order_blocks", "/my/remove_block"):
                           revision = output[-1]["dashboard_html"].split('name="revision" value="')[1].split('"')[0]
                           body = urlencode(dict(params, revision=revision), doseq=True).encode()
                           media = b"application/x-www-form-urlencoded"
@@ -9345,7 +9384,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   result["digest"] = hashlib.sha256(response).hexdigest()
                   if path in ("/projects", "/projects.csv", "/projects.atom", "/projects/new", "/admin/projects", "/projects/autocomplete.js", "/projects/ecookbook/copy"):
                       result["directory_body"] = response.decode()
-                  if path in ("/my", "/my/page", "/projects/ecookbook") or path.endswith(("/activity", "/activity.atom")):
+                  if path in ("/my", "/my/account", "/my/page", "/projects/ecookbook") or path.endswith(("/activity", "/activity.atom")):
                       result["dashboard_html"] = response.decode()
                   if (path.startswith("/issues/") and path[8:].isdigit() or path == "/issues/1/edit" or
                           path.endswith(("/issues", "/issues/board", "/issues/backlog", "/issues/gantt", "/issues/calendar", "/issues/new", "/copy", "/bulk_edit", "/bulk_update", "/context_menu"))):

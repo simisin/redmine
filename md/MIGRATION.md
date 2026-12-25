@@ -196,11 +196,41 @@ Set `REDMINE_PYTHON_CORE_ACCOUNT_MODE` before starting the standalone process. T
 - `oauth` accepts one `Authorization` header with a Bearer token. Python checks the Doorkeeper token hash, application, owner, expiry, revocation and active user in a read-only transaction. OAuth responses never issue or return a permanent API key, including on administrator profiles.
 - `oauth+api-key` also accepts one `X-Redmine-API-Key` header. Successful key requests return the presented key and update only its `tokens.updated_on` value at most once per minute. This mode requires a writable database for key requests.
 
-Keep credentials and response bodies out of logs. Responses use `private, no-store` without validators. Leave cookies, Basic authentication, delegation and account changes on Rails. Requests with multiple credentials are rejected.
+Keep credentials and response bodies out of logs. Responses use `private, no-store` without validators. Leave cookies, Basic authentication and delegation on Rails. Requests with multiple credentials are rejected.
 
 The account route takes no query parameters. Profiles accept `include=memberships,groups,auth_source`. Memberships can include private and closed projects. Ordinary OAuth callers need `view_members` for memberships. Groups and authentication sources require administrator privileges, which also require the `admin` scope for OAuth.
 
 The standalone process serializes SQLite snapshots because closing a separate file descriptor during a header check can release process locks. Contention can return 503. WAL key tracking requires Python's SQLite module to expose `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` so the short-lived writer preserves the sidecars. Otherwise key requests return 503 before writing. Use rollback journaling on a disposable copy or use OAuth for read-only testing.
+
+### My account
+
+On a disposable, plugin-free SQLite database, enable both
+`REDMINE_PYTHON_CORE_ACCOUNT_MODE=oauth+api-key` and
+`REDMINE_PYTHON_CORE_ACCOUNT_WRITE_MODE=api-key` (default `off`).
+Use one HTTPS `X-Redmine-API-Key` header per request. OAuth cannot edit accounts.
+The standalone page assumes a trusted client that supplies the header for this origin.
+Keep Rails session and sudo flows on Rails.
+
+Open `/my/account` directly or from My page. The form requires a same-origin
+POST with its revision and method override. Reload after a 409 conflict.
+Use PUT on `/my/account.json` or `/my/account.xml` for partial API updates.
+A successful PUT returns 204. For example, this JSON selects notifications
+for project 1 and changes the caller's time zone.
+
+```json
+{
+  "user": {"mail_notification": "selected", "notified_project_ids": [1]},
+  "pref": {"time_zone": "Tokyo", "hide_mail": true}
+}
+```
+
+The editor supports up to 256 non-archived memberships and API bodies up to 8 KiB.
+Supply only the caller's non-archived membership IDs. An empty list clears
+the selection. The editor also supports first and last names, language unless
+forced, automatic watching, notification preferences, editor font, history tab,
+comment order, the unsaved changes warning and the recent project count.
+Use Rails for login, primary email, credentials, account deletion, custom fields,
+default queries, toolbar languages and unsupported preference documents.
 
 ### Authenticated user profiles
 

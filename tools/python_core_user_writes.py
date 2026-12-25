@@ -121,9 +121,11 @@ def _groups(db, uid, requested):
     return current - ids, ids - current
 
 
-def _identity(db, uid, attrs, old, address, policy, errors):
+def profile_names(attrs, old, errors, *, include_login=False):
     values = {}
     for key, limit in (("login", 60), ("firstname", 30), ("lastname", 255)):
+        if key == "login" and not include_login:
+            continue
         value = attrs.get(key, old.get(key, ""))
         if not value.strip():
             errors.append(FieldError(key, "blank"))
@@ -132,6 +134,11 @@ def _identity(db, uid, attrs, old, address, policy, errors):
         if "\n" in value or "\r" in value:
             errors.append(FieldError(key, "invalid"))
         values[key] = value
+    return values
+
+
+def _identity(db, uid, attrs, old, address, policy, errors):
+    values = profile_names(attrs, old, errors, include_login=True)
     login = values["login"]
     if not re.fullmatch(r"[a-zA-Z0-9_@.-]*", login):
         errors.append(FieldError("login", "invalid"))
@@ -165,6 +172,10 @@ def _account(db, attrs, old, policy, values, errors):
     if source and not db.execute("SELECT 1 FROM auth_sources WHERE id=?", (source,)).fetchone():
         errors.append(FieldError("auth_source", "invalid"))
     values["auth_source_id"] = source
+    profile_settings(attrs, old, policy, values, errors)
+
+
+def profile_settings(attrs, old, policy, values, errors):
     language = attrs.get("language", old.get("language", policy.get("default_language", "en")))
     if "language" in attrs and language and language.lower() not in LOCALES:
         errors.append(FieldError("language", "inclusion"))
@@ -239,6 +250,13 @@ def load_account(db, uid):
     return old, address
 
 
+def save_notifications(db, uid, notification, projects):
+    db.execute("UPDATE members SET mail_notification=0 WHERE user_id=?", (uid,))
+    if notification == "selected":
+        db.executemany("UPDATE members SET mail_notification=1 WHERE user_id=? AND project_id=?",
+                       [(uid, pid) for pid in projects])
+
+
 def save_account(db, caller, uid, old, address, attrs, pref, notify):
     """Validate the entire account before saving it in the caller's transaction."""
     create = uid is None
@@ -270,10 +288,7 @@ def save_account(db, caller, uid, old, address, attrs, pref, notify):
     for gid in sorted(remove):
         _change_users(db, gid, [], [uid])
     if projects is not None and not create:
-        db.execute("UPDATE members SET mail_notification=0 WHERE user_id=?", (uid,))
-        if values["mail_notification"] == "selected":
-            db.executemany("UPDATE members SET mail_notification=1 WHERE user_id=? AND project_id=?",
-                           [(uid, pid) for pid in projects])
+        save_notifications(db, uid, values["mail_notification"], projects)
     return uid, []
 
 

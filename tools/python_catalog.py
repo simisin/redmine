@@ -825,6 +825,14 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_INSERT, "user_preferences", None),
         (sqlite3.SQLITE_UPDATE, "user_preferences", "others"),
     })
+    UPDATE_PERSONAL_ACCOUNT = SAVE_PROJECT_PREFERENCES | {
+        (sqlite3.SQLITE_UPDATE, "users", column)
+        for column in ("firstname", "lastname", "language", "mail_notification", "updated_on")
+    } | {
+        (sqlite3.SQLITE_UPDATE, "user_preferences", "time_zone"),
+        (sqlite3.SQLITE_UPDATE, "user_preferences", "hide_mail"),
+        (sqlite3.SQLITE_UPDATE, "members", "mail_notification"),
+    }
     CREATE_USER_FORM = CREATE_USER | {(sqlite3.SQLITE_UPDATE, "user_preferences", "others")}
     UPDATE_USER_FORM = UPDATE_USER | {(sqlite3.SQLITE_UPDATE, "user_preferences", "others")}
     CREATE_GROUP = frozenset({

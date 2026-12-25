@@ -120,7 +120,8 @@ def _controls(layout, group, index, block, options, token, queries, allowed):
 def _render(db, context, policy, language, enabled, layout, token, allowed, queries):
     parts = [_start("My page", STYLE), '<nav aria-label="Workspace"><strong>Redmine</strong>']
     for feature, path, label in (("directory", "projects", "Projects"), ("issues", "issues", "Issues"),
-                                 ("activity", "activity", "Activity"), ("time_entries", "time_entries", "Spent time")):
+                                 ("activity", "activity", "Activity"), ("time_entries", "time_entries", "Spent time"),
+                                 ("account", "my/account", "My account")):
         if feature in enabled:
             parts.append(f'<a href="/{path}">{label}</a>')
     parts.append("</nav><header><h1>My page</h1>")
