@@ -603,7 +603,7 @@ The list supports standard summary fields, estimates, progress, direct spent hou
 
 Choose **CSV** or **PDF** to export the current filters, sort order and checked columns across all pages. The global and project lists support authenticated GET and HEAD with an `.csv` or `.pdf` suffix. Saved queries use the same visibility checks as the list. The site setting `issues_export_limit` defaults to 500 rows. The form warns when more rows match. Use Rails for site limits above 5,000. The standalone exporter allows up to 100,000 cells including headings and 8 MiB of output.
 
-CSV defaults to UTF-8 with a BOM. Select `encoding=ISO-8859-1` for the Rails English default, which replaces unsupported characters with question marks. Supported field separators are comma, semicolon and period. Other `field_separator` values fall back to comma. Spreadsheet formula prefixes in labels and text cells receive a quoted tab prefix. Use `query_name` to override the saved query's download name. Both formats use English captions and US dates with UTC times. Install `requirements-python-wiki.txt` and suitable fonts for PDF. The offline renderer repeats the ID across groups of seven columns. Use Rails for other locales, advanced columns and plugin formats.
+CSV defaults to UTF-8 with a BOM. Select `encoding=ISO-8859-1` for the Rails English default, which replaces unsupported characters with question marks. Supported field separators are comma, semicolon and period. Other `field_separator` values fall back to comma. Spreadsheet formula prefixes in labels and text cells receive a quoted tab prefix. Use `query_name` to override the saved query's download name. Both formats use English captions and US dates with UTC times. Use the [renderer installer](#temporary-pillow-restriction) and suitable fonts for PDF. The offline renderer repeats the ID across groups of seven columns. Use Rails for other locales, advanced columns and plugin formats.
 
 To manage saved issue queries, enable `REDMINE_PYTHON_CORE_QUERY_WRITE_MODE` (`oauth` or `oauth+api-key`, default `off`) together with the issue and query readers for the same credential. The gateway must forward the browser's original HTTPS Origin on write requests. Never fill in a missing Origin. For local sessions, see [browser saved queries](#browser-saved-queries). Keep plugin traffic on Rails.
 
@@ -611,7 +611,7 @@ Choose **Save query** from the global or project list, enter a name and save. Th
 
 The editor requires issue access and query saving or management permission. Private queries belong to the creator. Project managers with `manage_public_queries` can share queries publicly or with selected roles. Only administrators can share global queries. OAuth scopes must cover the same operations. Changing visibility or deleting a query also updates its role assignments and affected project defaults in the same transaction. Advanced filters and column sets that the editor cannot reproduce remain unchanged during metadata edits. Other query types, moving a query between scopes and individual default query preferences remain on Rails.
 
-The issue read switch `REDMINE_PYTHON_CORE_ISSUE_MODE` enables authenticated GET and HEAD on `/issues/{id}` and `/issues/{id}.html`. This read-only summary shows visible fields, direct subtasks, descriptions, history and file links when downloads are enabled. It requires a valid credential even for a public issue. Descriptions and notes use the configured CommonMark, Textile or plain text formatter. Install `requirements-python-wiki.txt` for CommonMark and Textile. Missing formatters return 503. The HTML reader allows 48 KiB per prose field, 1 MiB for visible descriptions and notes including description changes, and 8 MiB of rendered output. JSON and XML retain their existing limits and raw text. The history shows visible changes and keeps the original note numbers when comments are hidden or sorted newest first. Links to `#change-{journal_id}` and `#note-{number}` reach the same entry. The [issue editor](#issue-editor-and-preview) needs the update switch. Full Rails screen parity remains pending.
+The issue read switch `REDMINE_PYTHON_CORE_ISSUE_MODE` enables authenticated GET and HEAD on `/issues/{id}` and `/issues/{id}.html`. This read-only summary shows visible fields, direct subtasks, descriptions, history and file links when downloads are enabled. It requires a valid credential even for a public issue. Descriptions and notes use the configured CommonMark, Textile or plain text formatter. Use the [renderer installer](#temporary-pillow-restriction) for CommonMark and Textile. Missing formatters return 503. The HTML reader allows 48 KiB per prose field, 1 MiB for visible descriptions and notes including description changes, and 8 MiB of rendered output. JSON and XML retain their existing limits and raw text. The history shows visible changes and keeps the original note numbers when comments are hidden or sorted newest first. Links to `#change-{journal_id}` and `#note-{number}` reach the same entry. The [issue editor](#issue-editor-and-preview) needs the update switch. Full Rails screen parity remains pending.
 
 The issue reader resolves inline issue references and supported macros in the same database snapshot as the visible notes. Wiki links, page includes and recent pages require the Wiki read mode and permission. Inline images, thumbnails and `attachment:` links require enabled downloads. Descriptions and comments share the latest matching issue file. Included Wiki pages use their own images. Attachment links open supported previews or a named download. A single offline worker formats the visible text after the snapshot closes. Heading IDs cannot replace journal targets.
 
@@ -714,11 +714,34 @@ Review the checked options before saving. Attachment and link policies apply to 
 
 #### Temporary Pillow restriction
 
-The isolated thumbnail and Wiki workers block imports of both `PIL.ImageMath` and `PIL._imagingmath`. The application uses neither module. Pillow 13.0.0 still contains [CVE-2026-137940](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9). Keep unrelated image processing outside this environment.
+Use a dedicated Linux virtual environment with Python headers, a C compiler
+and the development libraries listed below. On Ubuntu 24.04, run these
+commands from the repository root with the virtual environment active.
 
-CI reports the advisory and allows only this finding on Pillow 13.0.0 while no fix is listed, until January 15, 2027 UTC. It checks both worker entry points after loading the image and PDF libraries. The audit checks the installed Pillow version against the resolved version even on a clean result. A clean report must identify a stable three-part release above 13.0.0. To accept the temporary exception, two strict audits must independently report the same package versions and only this unfixed advisory. Neither run excludes the advisory.
+```sh
+sudo apt-get install libjpeg-dev zlib1g-dev libfreetype-dev libraqm-dev libwebp-dev libavif-dev libtiff-dev libopenjp2-7-dev liblcms2-dev
+python tools/install_python_wiki.py
+python -m pip check
+```
 
-Dependabot checks the root pip requirements on a daily schedule. Review update PRs against the advisory and the WeasyPrint dependency. When a fixed release is available, update the pin, remove the temporary audit exception and rerun thumbnail, Gantt, PDF and Wiki tests. Keep the alert open until GitHub verifies the updated default branch.
+Installing `requirements-python-wiki.txt` alone can install the affected
+PyPI build. The installer verifies the Pillow 13.0.0 source archive and the
+[upstream fix](https://github.com/python-pillow/Pillow/commit/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08),
+applies only the ImageMath division and modulo changes, and verifies the
+resulting C file before compilation. The local build is
+`13.0.0+redmine.f1d7ae1`. Rebuild existing environments and restart the
+service. Both isolated renderers continue to block `PIL.ImageMath` and
+`PIL._imagingmath` before reading input.
+
+The public base pin remains visible to Dependabot and pip-audit.
+CI checks the exact local version and reports
+[CVE-2026-137940](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9).
+The temporary exception expires January 15, 2027 UTC. Both strict audits
+must return identical package versions and only this advisory with no
+published fix. A clean audit requires a matching installed stable release
+above 13.0.0.
+
+Dependabot checks the root pip requirements on a daily schedule. Review update PRs against the advisory and the WeasyPrint dependency. When a fixed release is available, update the pin, remove the backport and temporary audit exception and rerun thumbnail, Gantt, PDF and Wiki tests. Keep the alert open until GitHub verifies the updated default branch.
 
 #### New and copied issues
 
@@ -728,7 +751,7 @@ Submit to `POST /issues` or `POST /projects/{key}/issues`. A successful form wri
 
 #### Issue editor and preview
 
-Enable both the authenticated issue reader and issue updates for the same HTTPS credential on a plugin-free SQLite copy. Use a trusted same-origin gateway that supplies the credential on the form, preview, upload and save requests. The page never embeds API keys or bearer tokens. Install `requirements-python-wiki.txt` for rich previews.
+Enable both the authenticated issue reader and issue updates for the same HTTPS credential on a plugin-free SQLite copy. Use a trusted same-origin gateway that supplies the credential on the form, preview, upload and save requests. The page never embeds API keys or bearer tokens. Use the [renderer installer](#temporary-pillow-restriction) for rich previews.
 
 - Open `/issues/{id}/edit` from a visible issue in an active project. Tracker and author grants control issue fields and notes independently. Workflow rules and derived parent values restrict the available controls. Membership lists require `view_members`. The issue author, current assignee and eligible current user can still appear.
 - Send a POST, PUT or PATCH to `/issues/preview?issue_id={id}` with `text` in JSON or a form. An optional `project_id` must match the issue. Preview accepts up to 48 KiB of text. Wiki and file downloads retain their own gates. An upload initiated for preview stays staged until a successful save.
@@ -912,7 +935,7 @@ Use a disposable plugin-free SQLite copy in UTC. Set `REDMINE_PYTHON_CORE_WIKI_M
 | Append `.txt`, `.html` or `.pdf` to a page | Original UTF-8 text or a formatted download. A query such as `?version=2` also selects a stored revision. |
 | `/export`, `/export.html`, `/export.pdf`, `/export.zip` | Linked single HTML document, hierarchical PDF with attachment metadata, or a ZIP of current page sources |
 
-Install `python -m pip install -r requirements-python-wiki.txt` in the service environment for formatted page views, HTML and PDF. Use Linux with Pango and fonts covering the project languages. The date and title indexes, TXT and ZIP do not use these packages. The rendering process has a 30-second deadline, a 20-second CPU limit and a 1.5 GiB address space limit. Allow at most 256 pages, 48 KiB per page, 1 MiB of source per export and 8 MiB of output. Missing render dependencies, invalid hierarchies and exceeded limits return 503.
+Use the [renderer installer](#temporary-pillow-restriction) in the service environment for formatted page views, HTML and PDF. Use Linux with Pango and fonts covering the project languages. The date and title indexes, TXT and ZIP do not use these packages. The rendering process has a 30-second deadline, a 20-second CPU limit and a 1.5 GiB address space limit. Allow at most 256 pages, 48 KiB per page, 1 MiB of source per export and 8 MiB of output. Missing render dependencies, invalid hierarchies and exceeded limits return 503.
 
 Test the same Wiki with `bundle exec rails test test/integration/api_test/python_core_test.rb -i /native_wiki_date_index/`. Compare page order, historical TXT, archive names, entry bytes, local DOS timestamps and UTC extra fields. Check PDF text and installed fonts with a multilingual fixture. The offline renderer supports CommonMark, Textile and plain text. Keep Rails for browser sessions, plugins, other macros and exact Rails formatting.
 
@@ -1500,7 +1523,7 @@ A matching `If-None-Match` returns 304. The Rails test stack returns the entire 
 
 ### Authenticated thumbnails
 
-Enable [authenticated downloads](#authenticated-attachment-downloads) and install `requirements-python-wiki.txt` on Linux. Set `REDMINE_PYTHON_CORE_THUMBNAILS=images` for AVIF, BMP, GIF, JPEG, PNG and WebP. For PDF and PDF-compatible Illustrator files, install Poppler with `/usr/bin/pdftoppm` and use `images_and_pdf`. Restart after changing modes. The default `none` disables the preview routes.
+Enable [authenticated downloads](#authenticated-attachment-downloads) and use the [renderer installer](#temporary-pillow-restriction) on Linux. Set `REDMINE_PYTHON_CORE_THUMBNAILS=images` for AVIF, BMP, GIF, JPEG, PNG and WebP. For PDF and PDF-compatible Illustrator files, install Poppler with `/usr/bin/pdftoppm` and use `images_and_pdf`. Restart after changing modes. The default `none` disables the preview routes.
 
 Use GET or HEAD with the same HTTPS credential as the original download.
 
@@ -1659,7 +1682,7 @@ With authenticated issue reads enabled, open `/issues/gantt` or `/projects/:proj
 
 The chart reads the user's local day and numeric month and zoom preferences. GET, HEAD and exports leave these preferences unchanged. Use `year`, `month`, `months` and `zoom` (1–4). Windows cover up to 24 months starting in years 1585–9997. The server applies smaller configured limits. Up to 500 rows include project and version headings. Only displayed issues participate in nesting and dependency links. A visible target version supplies a missing due date. Issues without a usable schedule retain their labels.
 
-The PDF and PNG buttons submit the active filters and window to the same paths with `.pdf` or `.png`. Both require the same credentials and grants as HTML. The renderer receives only the selected labels, visible dates and progress geometry after the database snapshot closes. Exports show how many issues fit the row limit. They use the isolated renderer and dependencies from `requirements-python-wiki.txt` with the same 8 MiB output cap. A rendering failure returns HTTP 503.
+The PDF and PNG buttons submit the active filters and window to the same paths with `.pdf` or `.png`. Both require the same credentials and grants as HTML. The renderer receives only the selected labels, visible dates and progress geometry after the database snapshot closes. Exports show how many issues fit the row limit. They use the isolated renderer and dependencies from the [renderer installer](#temporary-pillow-restriction) with the same 8 MiB output cap. A rendering failure returns HTTP 503.
 
 PDF produces searchable landscape pages with repeated timeline headings. PNG is an inline image. The time axis fits within 32 million pixels and long labels are shortened. Install Noto Sans CJK at `/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc` for Japanese PNG labels. Otherwise the worker tries DejaVu Sans and then the Pillow default font. PDF uses system font discovery.
 

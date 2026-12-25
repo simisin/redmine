@@ -1,4 +1,5 @@
-# Optional standalone Wiki rendering and authenticated thumbnails.
+# Use python tools/install_python_wiki.py in a Linux venv to apply the ImageMath backport.
+# Keep the public base pin visible to pip-audit and Dependabot.
 Pillow==13.0.0
 markdown-it-py==4.4.0
 textile==4.0.6
