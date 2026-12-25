@@ -873,6 +873,9 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_DELETE, "tokens", None),
         (sqlite3.SQLITE_INSERT, "python_user_notifications", None),
     })
+    BROWSER_ADD_EMAIL = BROWSER_SESSION | ADD_EMAIL
+    BROWSER_TOGGLE_EMAIL = BROWSER_SESSION | TOGGLE_EMAIL
+    BROWSER_DELETE_EMAIL = BROWSER_TOKENS | DELETE_EMAIL
     CREATE_USER_FORM = CREATE_USER | {(sqlite3.SQLITE_UPDATE, "user_preferences", "others")}
     UPDATE_USER_FORM = UPDATE_USER | {(sqlite3.SQLITE_UPDATE, "user_preferences", "others")}
     CREATE_GROUP = frozenset({
@@ -1083,7 +1086,8 @@ def browser_snapshot(path: Path, operation: WriteOperation):
     """Browser sessions authenticate independently of the REST API switch."""
     if operation not in (WriteOperation.BROWSER_SESSION, WriteOperation.BROWSER_TOKENS, WriteOperation.BROWSER_KEYS,
                          WriteOperation.BROWSER_LOGIN, WriteOperation.BROWSER_PASSWORD,
-                         WriteOperation.BROWSER_ACCOUNT):
+                         WriteOperation.BROWSER_ACCOUNT, WriteOperation.BROWSER_ADD_EMAIL,
+                         WriteOperation.BROWSER_TOGGLE_EMAIL, WriteOperation.BROWSER_DELETE_EMAIL):
         raise ValueError("Unsupported browser operation")
     return _snapshot(path, anonymous=False, record_token_use=False, operation=operation, browser=True)
 

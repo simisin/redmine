@@ -225,7 +225,15 @@ Protect displayed keys and update all clients when rotating them. Resetting a
 key also rotates the current browser cookie without extending its lifetime.
 Reload older forms before submitting them again.
 
-This mode accepts only its own secure host cookie on those six HTML paths.
+Open **Additional email addresses** from **My account** to manage your
+own addresses at `/users/{user_id}/email_addresses`. Enter your current
+password in the form for the action you want to perform. You can add an
+address, enable or disable its notifications, or remove it. Removing an
+address invalidates other interactive logins, automatic logins and recovery
+tokens, then renews your current browser session. Reload the list after a
+conflict or a session change. These forms work with the REST API disabled.
+
+This mode accepts only its own secure host cookie on the account pages above.
 Do not combine it with Rails cookies or credential headers. Each form requires
 a matching token and same-origin POST. Python creates a separate session and
 stores a verifier in a Redmine session row. Password or primary email changes
@@ -235,8 +243,8 @@ site limits apply within a maximum 24-hour lifetime and 60-minute idle timeout.
 
 Use Rails for external authentication, two-factor authentication (including
 mandatory enrollment), account recovery, account deletion, plugin traffic
-and other session-based pages. Additional addresses still use the separate
-API key flow below. The browser mode does not grant cookie access to REST
+and other session-based pages. Use Rails or the authorized API key flow below
+to edit another user's addresses. Browser mode does not grant cookie access to REST
 resources, dashboards, projects or issue pages.
 
 ### My account
@@ -317,8 +325,8 @@ upgrade the [user notification queue](#user-csv-imports) before enabling edits.
 python3 tools/python_core_user_mail.py init "$REDMINE_PYTHON_CORE_SQLITE_DB"
 ```
 
-Start the updated worker with the local SMTP relay. In addition to the personal
-account settings above, set `REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE=api-key`.
+Start the updated worker with the local SMTP relay. For the separate API key
+flow, in addition to the personal account settings above, set `REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE=api-key`.
 The default is off. With a single API key over HTTPS, change the primary address
 in **My account** or submit `user.mail` to `PUT /my/account.json` or its XML
 equivalent. Open **Additional email addresses** to add, mute, enable or remove

@@ -17034,6 +17034,130 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             await self._browser_post(client, "/logout", {})
             await self._sign_in(client, password)
 
+    def _email_form(self, page, path, password, method=None):
+        self.assertEqual(200, page.status_code)
+        forms = page.text.split(f'<form method="post" action="{path}">')[1:]
+        for form in forms:
+            form = form.split("</form>")[0]
+            if method and f'name="_method" value="{method}"' not in form:
+                continue
+            self.assertTrue('name="password"' in form)
+            data = {"password": password}
+            for field in form.split('<input type="hidden" name="')[1:]:
+                name, value = field.split('">')[0].split('" value="')
+                data[name] = html.unescape(value)
+            return data
+        self.fail("Missing address form")
+
+    async def test_browser_email_changes_and_session_renewal(self):
+        password = self._browser_credentials()
+        path = "/users/21/email_addresses"
+        origin = {"Origin": "https://redmine.example"}
+        self.db.executescript("""
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+            INSERT INTO settings VALUES('max_additional_emails','2');
+        """)
+        async with self._browser(mode="off") as client, self._browser() as other:
+            original = await self._sign_in(client, password)
+            await self._sign_in(other, password)
+            self.assertIn(f'href="{path}"', (await client.get("/my/account")).text)
+            page = await client.get(path)
+            self.assertEqual(200, (await client.head(path)).status_code)
+            self.assertIn("no-store", page.headers["cache-control"])
+            self.assertNotIn("owner@example.test", page.text)
+            self.assertNotIn(self.browser_key, page.text)
+            data = self._email_form(page, path, password)
+            field = "email_address[address]"
+            invalid = await client.post(path, data=data | {field: "<bad>"}, headers=origin)
+            self.assertEqual(422, invalid.status_code)
+            self.assertNotIn("<bad>", invalid.text)
+            self.assertNotIn(password, invalid.text)
+            data[field] = "alias@example.test"
+            result = await client.post(path, data=data, headers=origin)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual(path, result.headers["location"])
+            self.assertEqual(409, (await client.post(path, data=data, headers=origin)).status_code)
+            page = await client.get(path)
+            self.assertNotIn('name="email_address[address]"', page.text)
+            alias = self.db.execute("SELECT id FROM email_addresses WHERE address='alias@example.test'").fetchone()[0]
+            member = f"{path}/{alias}"
+            for notify in ("0", "1"):
+                toggle = self._email_form(page, member, password, "patch")
+                self.assertEqual(notify, toggle["notify"])
+                self.assertEqual(302, (await client.post(member, data=toggle, headers=origin)).status_code)
+                page = await client.get(path)
+            self.assertTrue(client.cookies["__Host-redmine-python"] == original)
+            remove = self._email_form(page, member, password, "delete")
+            self.assertEqual(302, (await client.post(member, data=remove, headers=origin)).status_code)
+            self.assertTrue(client.cookies["__Host-redmine-python"] != original)
+            page = await client.get(path)
+            self.assertEqual(200, page.status_code)
+            self.assertNotIn("alias@example.test", page.text)
+            self.assertEqual("/login", (await other.get(path)).headers["location"])
+            self.assertEqual(["api", "feeds", "session"], [row[0] for row in self.db.execute(
+                "SELECT action FROM tokens WHERE user_id=21 ORDER BY action")])
+            self.assertEqual(["alias_added", "alias_disabled", "alias_enabled", "alias_removed"],
+                             [row[0] for row in self.db.execute(
+                                 "SELECT kind FROM python_user_notifications WHERE address='Test@example.test' ORDER BY id")])
+
+    async def test_browser_email_ownership_grants_and_form_isolation(self):
+        password = self._browser_credentials()
+        path = "/users/21/email_addresses"
+        origin = {"Origin": "https://redmine.example"}
+        key = {"X-Redmine-API-Key": self.browser_key}
+        self.db.executescript("UPDATE users SET admin=1 WHERE id=21")
+        async with self._browser() as client:
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            self.assertEqual("/login", (await client.get(path)).headers["location"])
+            await self._sign_in(client, password)
+            self.assertEqual(403, (await client.get("/users/23/email_addresses")).status_code)
+            self.assertEqual(400, (await client.get(path + "?user_id=23")).status_code)
+            ids = dict(self.db.execute("SELECT address,id FROM email_addresses"))
+            member = f"{path}/{ids['other@example.test']}"
+            page = await client.get(path)
+            for method in ("GET", "DELETE", "PATCH", "PUT"):
+                self.assertEqual(405, (await client.request(method, member)).status_code)
+            toggle = self._email_form(page, member, password, "patch")
+            remove = self._email_form(page, member, password, "delete")
+            for name in ("Test@example.test", "owner@example.test"):
+                self.assertEqual(403, (await client.post(f"{path}/{ids[name]}", data=remove, headers=origin)).status_code)
+            for change, status in (({"password": "wrong"}, 401), ({"notify": "0"}, 400),
+                                   ({"authenticity_token": toggle["authenticity_token"]}, 403)):
+                response = await client.post(member, data=remove | change, headers=origin)
+                self.assertEqual(status, response.status_code)
+                if status == 401:
+                    self.assertIn(f'href="{path}"', response.text)
+            self.assertEqual(403, (await client.post(member, data=remove)).status_code)
+            self.db.executescript("UPDATE users SET must_change_passwd=1 WHERE id=21")
+            self.assertEqual("/my/password", (await client.post(member, data=remove, headers=origin)).headers["location"])
+            self.db.executescript("UPDATE users SET must_change_passwd=0 WHERE id=21")
+            self.assertEqual(0, self.db.execute("SELECT COUNT(*) FROM python_user_notifications").fetchone()[0])
+        async with self._email_client(browser_mode="local") as client:
+            api = await client.get(path, headers=key)
+            self.assertEqual(200, api.status_code)
+            self.assertNotIn('name="password"', api.text)
+            await self._sign_in(client, password)
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            self.assertEqual(200, (await client.get(path)).status_code)
+
+    async def test_browser_email_delete_rolls_back_with_notification_failure(self):
+        password = self._browser_credentials()
+        path = "/users/21/email_addresses"
+        aid = self.db.execute("SELECT id FROM email_addresses WHERE user_id=21 AND is_default=0").fetchone()[0]
+        member = f"{path}/{aid}"
+        async with self._browser() as client, self._browser() as other:
+            await self._sign_in(client, password)
+            await self._sign_in(other, password)
+            remove = self._email_form(await client.get(path), member, password, "delete")
+            self.db.executescript("ALTER TABLE python_user_notifications DROP COLUMN event_address")
+            result = await client.post(member, data=remove, headers={"Origin": "https://redmine.example"})
+            self.assertEqual(503, result.status_code)
+            self.assertNotIn("set-cookie", result.headers)
+            for session in (client, other):
+                self.assertIn("other@example.test", (await session.get(path)).text)
+            self.assertEqual(2, self.db.execute(
+                "SELECT COUNT(*) FROM tokens WHERE action IN ('autologin','recovery') AND user_id=21").fetchone()[0])
+
     def _email_client(self, **options):
         return self._account_client(account_write_mode="api-key", account_email_mode="api-key", **options)
 

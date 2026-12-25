@@ -2400,6 +2400,34 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     assert User.find(2).check_password?('jsmith')
   end
 
+  test 'native browser manages Rails email addresses and renews the current session on removal' do
+    user = User.find(2)
+    extra = user.email_addresses.create!(:address => 'secondary@example.test', :notify => true)
+    base = '/users/2/email_addresses'
+    member = "#{base}/#{extra.id}"
+    paths = ['/login', '/login', base, member, base, member, base, base]
+    password = {'password' => 'jsmith'}
+    writes = [
+      ['GET', nil], ['POST', password.merge('username' => 'jsmith')],
+      ['GET', nil], ['POST', password.merge('_method' => 'patch', 'notify' => '0')],
+      ['GET', nil], ['POST', password.merge('_method' => 'delete')],
+      ['GET', nil], ['POST', password.merge('email_address[address]' => 'new@example.test')]
+    ]
+    queries = ['SELECT address,notify FROM email_addresses WHERE user_id=2 AND is_default=0 ORDER BY id',
+               "SELECT COUNT(*) FROM tokens WHERE user_id=2 AND action='session'",
+               "SELECT kind FROM python_user_notifications WHERE address='jsmith@somenet.foo' ORDER BY id"]
+    results = native_responses(paths, :writes => writes, :stored_state => queries)
+    assert_equal [200, 302, 200, 302, 200, 302, 200, 302], results.pluck('status')
+    assert_equal [['secondary@example.test', 0]], results[3]['stored_state'].first
+    assert_empty results[5]['stored_state'].first
+    assert_equal [[['new@example.test', 1]], [[1]], [%w[alias_disabled], %w[alias_removed], %w[alias_added]]],
+                 results.last['stored_state']
+    assert extra.reload.notify?
+    assert_not user.email_addresses.exists?(:address => 'new@example.test')
+  ensure
+    extra&.destroy!
+  end
+
   test 'native personal custom fields match Rails on API and form updates' do
     user = User.find(2)
     token = Token.create!(:user => user, :action => 'api')
@@ -9249,7 +9277,14 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       request_headers.extend((k.lower().encode(), v.encode()) for k, v in params.items())
                   elif params is not None:
                       if browser:
-                          csrf = response.decode().split('name="authenticity_token" value="')[1].split('"')[0]
+                          form = response.decode()
+                          if "/email_addresses" in path:
+                              forms = form.split(f'<form method="post" action="{path}">')[1:]
+                              verb = params.get("_method")
+                              form = next(part.split("</form>")[0] for part in forms
+                                          if not verb or f'name="_method" value="{verb}"' in part.split("</form>")[0])
+                              params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
+                          csrf = form.split('name="authenticity_token" value="')[1].split('"')[0]
                           body = urlencode(dict(params, authenticity_token=csrf)).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
