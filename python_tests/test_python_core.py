@@ -16456,6 +16456,156 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             self._account_client(project_mode="unsupported")
 
+    def _personal_account_credentials(self):
+        oauth, key = self._account_credentials()
+        self._membership_write_schema()
+        self.db.executescript("""
+            ALTER TABLE users ADD COLUMN mail_notification TEXT DEFAULT 'only_assigned';
+            ALTER TABLE email_addresses ADD COLUMN id INTEGER;
+            ALTER TABLE user_preferences ADD COLUMN time_zone TEXT;
+            UPDATE users SET language='en' WHERE id=21;
+            UPDATE members SET mail_notification=1 WHERE id IN (5,8);
+            UPDATE oauth_access_tokens SET scopes='admin view_project';
+        """)
+        return oauth, key
+
+    async def test_personal_account_opt_in_and_credentials(self):
+        oauth, key = self._personal_account_credentials()
+        path = "/my/account"
+        data = {"user": {"lastname": "Changed"}}
+        with self.assertRaises(ValueError):
+            self._account_client(account_write_mode="oauth")
+        for mode, write in (("oauth+api-key", "off"), ("oauth", "api-key")):
+            async with self._account_client(mode, account_write_mode=write) as client:
+                self.assertEqual(404, (await client.get(path, headers=key)).status_code)
+                self.assertEqual(405, (await client.put(path + ".json", json=data, headers=key)).status_code)
+        async with self._account_client(account_write_mode="api-key", scheme="http") as client:
+            self.assertEqual(403, (await client.put(path + ".json", json=data, headers=key)).status_code)
+        async with self._account_client(account_write_mode="api-key") as client:
+            for headers, status in (({}, 401), (oauth, 403), (oauth | key, 403),
+                                    (key | {"Cookie": "session=x"}, 403), (key | {"X-Redmine-Switch-User": "other"}, 403)):
+                self.assertEqual(status, (await client.get(path, headers=headers)).status_code)
+                self.assertEqual(status, (await client.put(path + ".json", json=data, headers=headers)).status_code)
+            self.assertEqual(200, (await client.get(path + ".json", headers=oauth)).status_code)
+            self.assertEqual(405, (await client.patch(path + ".json", json=data, headers=key)).status_code)
+            self.assertEqual(400, (await client.put(path + ".json?id=23", headers=key, json=data)).status_code)
+            self.assertEqual("User", self.db.execute("SELECT lastname FROM users WHERE id=21").fetchone()[0])
+
+    async def test_personal_account_membership_bounds_and_stale_selection(self):
+        _, key = self._personal_account_credentials()
+        headers = key | {"Origin": "https://redmine.example"}
+        url = "/my/account"
+        async with self._account_client(account_write_mode="api-key") as client:
+            result = await client.put(url + ".json", headers=key, json={"user": {"firstname": "A" * 8192}})
+            self.assertEqual(400, result.status_code)
+            response = await client.get(url, headers=key)
+            data = {"_method": "put", "revision": response.text.split('name="revision" value="')[1].split('"')[0],
+                    "user[mail_notification]": "selected", "user[notified_project_ids][]": ["", "1"]}
+            with self.db:
+                self.db.execute("DELETE FROM members WHERE user_id=21")
+                self.db.executemany("INSERT INTO projects(id,name,status) VALUES(?,'Active',1)", [(i,) for i in range(100, 356)])
+                self.db.execute("INSERT INTO members(user_id,project_id) SELECT 21,id FROM projects WHERE id>=100")
+            self.assertEqual(409, (await client.post(url, headers=headers, data=data)).status_code)
+            response = await client.get(url, headers=key)
+            data["revision"] = response.text.split('name="revision" value="')[1].split('"')[0]
+            data["user[notified_project_ids][]"] = [""] + [str(i) for i in range(100, 356)]
+            self.assertEqual(302, (await client.post(url, headers=headers, data=data)).status_code)
+            self.assertEqual(256, self.db.execute("SELECT sum(mail_notification) FROM members WHERE user_id=21").fetchone()[0])
+
+    async def test_personal_account_scoped_updates_and_rails_options(self):
+        _, key = self._personal_account_credentials()
+        async with self._account_client(account_write_mode="api-key") as client:
+            result = await client.put("/my/account.json", headers=key, json={
+                "user": {"firstname": "Casey", "mail_notification": "selected", "notified_project_ids": [1]},
+                "pref": {"time_zone": "Tokyo", "hide_mail": False, "comments_sorting": "desc",
+                         "auto_watch_on": ["issue_assigned_to_me"], "recently_used_projects": "8"},
+            })
+            self.assertEqual((204, b""), (result.status_code, result.content))
+            self.assertEqual("Casey", (await client.get("/my/account.json", headers=key)).json()["user"]["firstname"])
+            notified = "SELECT id FROM members WHERE mail_notification=1 ORDER BY id"
+            self.assertEqual([1, 8], [row[0] for row in self.db.execute(notified)])
+            zone, hidden, raw = self.db.execute("SELECT time_zone,hide_mail,others FROM user_preferences").fetchone()
+            self.assertEqual(("Tokyo", 0), (zone, hidden))
+            self.assertIn(":comments_sorting: desc\n", raw)
+            self.assertIn(":auto_watch_on:\n- issue_assigned_to_me\n", raw)
+            self.assertIn(":recently_used_projects: 8\n", raw)
+            xml = "<user><lastname>West</lastname><notified_project_ids type=\"array\"/></user>"
+            result = await client.put("/my/account.xml", headers=key | {"Content-Type": "application/xml"}, content=xml)
+            self.assertEqual(204, result.status_code)
+            self.assertEqual([8], [row[0] for row in self.db.execute(notified)])
+            self.assertEqual(["West", "User"], [row[0] for row in self.db.execute(
+                "SELECT lastname FROM users WHERE id IN (21,23) ORDER BY id")])
+
+    async def test_personal_account_rejects_unsafe_and_invalid_fields_atomically(self):
+        _, key = self._personal_account_credentials()
+        url = "/my/account.json"
+        async with self._account_client(account_write_mode="api-key") as client:
+            self.db.executescript("""
+                INSERT INTO settings VALUES('force_default_language_for_loggedin','1');
+                UPDATE projects SET status=9 WHERE id=2;
+            """)
+            for field in ("id", "login", "mail", "status", "admin", "password", "group_ids", "auth_source_id",
+                          "custom_field_values", "must_change_passwd", "twofa_scheme"):
+                response = await client.put(url, headers=key, json={"user": {field: "1", "firstname": "Changed"}})
+                self.assertEqual(400, response.status_code, field)
+            for data, status in [
+                ({"user": {"firstname": ""}}, 422), ({"user": {"lastname": "A\nB"}}, 422),
+                ({"user": {"mail_notification": "wrong"}}, 422), ({"user": {"language": "fr"}}, 403),
+                ({"user": {"notified_project_ids": [2]}}, 403), ({"user": {"notified_project_ids": [900]}}, 403),
+                ({"pref": {"time_zone": "unknown-zone"}}, 400), ({"pref": {"auto_watch_on": [{}]}}, 400),
+                ({"pref": {"no_self_notified": []}}, 400), ({"pref": {"others": "x"}}, 400),
+                ({"pref": {"auto_watch_on": ["unsupported"]}}, 400), ({"pref": {"recently_used_projects": -1}}, 400),
+            ]:
+                response = await client.put(url, headers=key, json=data)
+                self.assertEqual(status, response.status_code, data)
+                if status == 422:
+                    self.assertTrue(response.json()["errors"])
+            self.assertNotIn('name="user[language]"', (await client.get("/my/account", headers=key)).text)
+            self.assertEqual(0, self.db.execute("SELECT count(*) FROM user_preferences").fetchone()[0])
+            self.assertIsNone(self.db.execute("SELECT updated_on FROM users WHERE id=21").fetchone()[0])
+            # A late preference write failure must roll back both profile and membership updates.
+            self.db.executescript("""
+                CREATE TRIGGER reject_preferences BEFORE INSERT ON user_preferences BEGIN
+                    SELECT RAISE(ABORT, 'Read only'); END;
+            """)
+            response = await client.put(url, headers=key, json={"user": {"firstname": "Casey", "notified_project_ids": []}})
+            self.assertEqual(503, response.status_code)
+            self.assertEqual("Test", self.db.execute("SELECT firstname FROM users WHERE id=21").fetchone()[0])
+            self.assertEqual(1, self.db.execute("SELECT mail_notification FROM members WHERE id=5").fetchone()[0])
+
+    async def test_personal_account_form_origin_stale_state_and_layout(self):
+        _, key = self._personal_account_credentials()
+        url = "/my/account"
+        headers = key | {"Origin": "https://redmine.example"}
+        self.db.executescript("""
+            INSERT INTO user_preferences VALUES(21,1,'---\n:my_page_layout:\n  left:\n  - news\n:gantt_zoom: 3\n','UTC');
+        """)
+        async with self._account_client(account_write_mode="api-key", my_page_mode="oauth+api-key") as client:
+            response = await client.get(url, headers=key)
+            self.assertEqual(200, response.status_code)
+            self.assertIn("no-store", response.headers["cache-control"])
+            self.assertIn('href="/my/page"', response.text)
+            self.assertNotIn(key["X-Redmine-API-Key"], response.text)
+            self.assertNotIn('name="user[mail]"', response.text)
+            self.assertEqual(b"", (await client.head(url, headers=key)).content)
+            data = {"_method": "put", "revision": response.text.split('name="revision" value="')[1].split('"')[0],
+                    "user[firstname]": "A<New>", "pref[auto_watch_on][]": ["", "issue_created"]}
+            self.assertEqual(403, (await client.post(url, headers=key, data=data)).status_code)
+            invalid = await client.post(url, headers=headers, data=data | {"user[lastname]": ""})
+            self.assertEqual(422, invalid.status_code)
+            self.assertIn("A&lt;New&gt;", invalid.text)
+            self.db.executescript("UPDATE user_preferences SET others=replace(others,'zoom: 3','zoom: 4');")
+            self.assertEqual(409, (await client.post(url, headers=headers, data=data)).status_code)
+            response = await client.get(url, headers=key)
+            data["revision"] = response.text.split('name="revision" value="')[1].split('"')[0]
+            result = await client.post(url, headers=headers, data=data)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual(url, result.headers["location"])
+            self.assertIn(":my_page_layout:\n  left:\n  - news\n:gantt_zoom: 4\n", self._my_page_raw())
+            self.assertIn(":auto_watch_on:\n- issue_created\n", self._my_page_raw())
+            self.assertIn("A&lt;New&gt;", (await client.get(url, headers=key)).text)
+            self.assertEqual(409, (await client.post(url, headers=headers, data=data)).status_code)
+
     async def test_account_oauth_scopes_and_lifecycle(self):
         oauth, key = self._account_credentials()
         self.db.executescript("""

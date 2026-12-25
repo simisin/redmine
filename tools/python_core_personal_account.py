@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Edit the API key owner's profile and notifications without administrator grants."""
+
+from datetime import UTC, datetime
+from html import escape
+
+from python_catalog import WriteOperation
+from python_core_auth import authenticated_snapshot
+from python_core_group_writes import _ids
+from python_core_issue_bulk_form import page
+from python_core_projects import InvalidProjectQuery, ProjectUnavailable
+from python_core_time_html import _hidden
+from python_core_user_editor import STYLE, _editor, _submission, language_controls, preference_controls
+from python_core_user_preferences import extract_options, save_options
+from python_core_user_writes import (
+    _preferences, _xml_user, load_account, profile_names, profile_settings, save_notifications, user_attributes,
+)
+from python_core_wiki_render import _start
+from python_core_writes import WriteResponse, check_form_request, decode_body, validation_errors, validation_messages
+
+PROFILE = {"firstname", "lastname", "language", "mail_notification", "notified_project_ids"}
+
+
+def _render(editor, dashboard, messages=()):
+    user = editor.user
+    parts = [_start("My account", STYLE)]
+    if dashboard:
+        parts.append('<nav><a href="/my/page">My page</a></nav>')
+    parts.append('<h1>My account</h1>')
+    if messages:
+        parts.append('<ul role="alert">')
+        parts.extend(f'<li>{escape(message)}</li>' for message in messages)
+        parts.append('</ul>')
+    parts.extend(['<form action="/my/account" method="post">', _hidden("revision", editor.revision),
+                  _hidden("_method", "put"), '<div class="panels"><fieldset><legend>Profile</legend>',
+                  f'<p>Login<br><strong>{escape(user["login"])}</strong></p>',
+                  f'<p>Email<br>{escape(user["mail"])}</p>'])
+    for key, label, limit in (("firstname", "First name", 30), ("lastname", "Last name", 255)):
+        parts.append(f'<label>{label}<input name="user[{key}]" value="{escape(user[key])}" '
+                     f'maxlength="{limit}" required></label>')
+    parts.extend(language_controls(editor))
+    parts.append("</fieldset>")
+    parts.extend(preference_controls(editor))
+    parts.append('</div><div class="actions"><button type="submit">Save changes</button></div></form>')
+    return page(parts, 422 if messages else 200)
+
+
+def _attributes(editor, data):
+    if not isinstance(data, dict) or data.keys() - {"user", "pref"}:
+        raise InvalidProjectQuery
+    attrs, pref = data.setdefault("user", {}), data.setdefault("pref", {})
+    if (not isinstance(attrs, dict) or attrs.keys() - PROFILE or not isinstance(pref, dict)
+            or not (attrs or pref)):
+        raise InvalidProjectQuery
+    if any(not isinstance(value, str) for key, value in attrs.items() if key != "notified_project_ids"):
+        raise InvalidProjectQuery
+    if "language" in attrs and attrs["language"] == editor.user["language"] and not editor.forced:
+        del attrs["language"]
+    if editor.forced and "language" in attrs:
+        raise ProjectUnavailable
+    if attrs.get("mail_notification") == "selected" and not editor.projects and editor.user["mail_notification"] != "selected":
+        raise ProjectUnavailable
+    projects = None
+    if "notified_project_ids" in attrs:
+        selection = attrs["notified_project_ids"]
+        # The HTML form includes an empty first value so unchecking every box clears the list.
+        if isinstance(selection, list) and selection[:1] == [""]:
+            selection = selection[1:]
+        projects = _ids(selection)
+        if any(str(pid) not in editor.projects for pid in projects):
+            raise ProjectUnavailable
+        attrs["notified_project_ids"] = [str(pid) for pid in projects]
+    # Accept only scalar preferences and a flat list of known watch events.
+    for key, value in pref.items():
+        if key == "auto_watch_on":
+            if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
+                raise InvalidProjectQuery
+        elif key != "hide_mail" and not isinstance(value, str):
+            raise InvalidProjectQuery
+    if "time_zone" in pref:
+        if pref["time_zone"] == (editor.pref["time_zone"] or ""):
+            del pref["time_zone"]
+        elif len(pref["time_zone"]) > 128 or not pref["time_zone"].isascii():
+            raise InvalidProjectQuery
+    changes = extract_options(pref, editor.options)
+    attrs, pref, _, _ = user_attributes(data, {})
+    return attrs, pref, changes, projects
+
+
+def _save(db, editor, data, language, fmt, dashboard):
+    attrs, pref, changes, projects = _attributes(editor, data)
+    uid, errors = editor.uid, []
+    values = profile_names(attrs, editor.user, errors)
+    profile_settings(attrs, editor.user, editor.policy, values, errors)
+    if errors:
+        if fmt != "html":
+            return validation_errors(db, uid, language, errors, fmt)
+        editor.user.update(attrs)
+        editor.pref.update(pref)
+        if editor.options is not None:
+            editor.options.update(changes)
+        return _render(editor, dashboard, validation_messages(db, uid, language, errors))
+
+    if any(editor.user[key] != value for key, value in values.items()):
+        db.execute("""
+            UPDATE users SET firstname=:firstname,lastname=:lastname,language=:language,
+                mail_notification=:mail_notification,updated_on=:now WHERE id=:uid AND type='User'
+        """, dict(values, uid=uid, now=datetime.now(UTC).replace(tzinfo=None).isoformat(" ")))
+    if projects is not None:
+        save_notifications(db, uid, values["mail_notification"], projects)
+    _preferences(db, uid, pref, editor.policy)
+    if editor.options is not None:
+        save_options(db, uid, changes)
+    return WriteResponse(302, location=b"/my/account") if fmt == "html" else WriteResponse(204)
+
+
+def personal_account(path, credential, fmt, method, query, headers, body, host, language, dashboard):
+    if credential[0] != b"x-redmine-api-key":
+        raise ProjectUnavailable
+    if query:
+        raise InvalidProjectQuery
+    submit = method not in ("GET", "HEAD")
+    if submit:
+        if fmt == "html":
+            check_form_request(headers, host)
+            meta, data = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=_submission,
+                                     max_form_fields=4096)
+            if meta.get("_method") != "put" or "continue" in meta:
+                raise InvalidProjectQuery
+        else:
+            data = decode_body(headers, body, json_fields=lambda item: item, xml_fields=_xml_user, form_fields=_form)
+    operation = WriteOperation.UPDATE_PERSONAL_ACCOUNT if submit else None
+    with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
+        old, address = load_account(db, caller.uid)
+        editor = _editor(db, caller, caller.uid, old, address, groups=False, personal=True)
+        if not submit:
+            return _render(editor, dashboard)
+        if fmt == "html" and meta.get("revision") != editor.revision:
+            return page([_start("Account changed", STYLE), '<h1>Account changed</h1>',
+                         '<p>Nothing was saved. <a href="/my/account">Reload the form</a>.</p>'], 409)
+        return _save(db, editor, data, language, fmt, dashboard)
+
+
+def _form(pairs):
+    meta, data = _submission(pairs)
+    if meta:
+        raise InvalidProjectQuery
+    return data

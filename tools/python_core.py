@@ -16,6 +16,7 @@ from urllib.parse import quote, unquote_to_bytes, urlsplit
 
 from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired, catalog_document
 from python_core_account import ACCOUNT_PATH, read_account
+from python_core_personal_account import personal_account
 from python_core_my_page import MY_PAGE, methods as my_methods, my_page
 from python_core_auth import AUTH_MODES, InvalidCredential
 from python_core_attachment_detail import ATTACHMENT_PATH, read_attachment
@@ -120,6 +121,7 @@ class PythonCore:
     def __init__(self, database: Path, public_host: str, *, thumbnails: str = "none",
                  public_scheme: str | None = None, files: Path | None = None,
                  avatar_server: str = DEFAULT_AVATAR_SERVER, account_mode: str = "off",
+                 account_write_mode: str = "off",
                  project_mode: str = "off", issue_mode: str = "off", agile_write_mode: str = "off",
                  issue_write_mode: str = "off", issue_update_mode: str = "off", issue_delete_mode: str = "off",
                  time_entry_mode: str = "off", query_mode: str = "off", query_write_mode: str = "off",
@@ -172,6 +174,9 @@ class PythonCore:
                  file_write_mode, document_attachment_mode, news_comment_mode)
         if any(mode not in AUTH_MODES for mode in modes):
             raise ValueError("Invalid authentication mode")
+        if account_write_mode not in ("off", "api-key"):
+            raise ValueError("Invalid account write mode")
+        self.account_edits = account_write_mode == "api-key" and account_mode == "oauth+api-key"
         self.account_mode = account_mode
         self.profile_mode = profile_mode
         self.watcher_mode = watcher_mode
@@ -358,6 +363,8 @@ class PythonCore:
                       or field_page or workflow_page or role_page or member_page or group_page
                       or (USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None))
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
+        account_form = self.account_edits and path == "/my/account"
+        account_edit = account_form or (account and method == "PUT" and self.account_edits)
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
         watcher = WATCHER_PATH.fullmatch(path) if self.watcher_mode != "off" else None
         imports = (self.issue_mode, self.time_entry_mode, self.user_import_mode)
@@ -415,7 +422,7 @@ class PythonCore:
             issue_form = None
             creating = False
         dynamic = (related or repository or project or action or resource or queries or time_entry or time_issue or linked or relation or membership
-                   or role or group or group_users or user or account or fields or watcher or binary or download
+                   or role or group or group_users or user or account or account_form or fields or watcher or binary or download
                    or document_upload or comment or wiki_action or editor or issue_form or query_form
                    or bulk or delete_form or menu or time_page or wizard or admin_page)
         expected = encoded_download_path(download) if download and download.re is DOWNLOAD_PATH else path.encode()
@@ -492,6 +499,10 @@ class PythonCore:
             allowed = agile_methods(agile, self.agile_write_mode != "off")
             if not allowed:
                 return await respond(404)
+        elif account_form:
+            allowed += ("POST",)
+        elif account and self.account_edits:
+            allowed += ("PUT",)
         elif personal:
             allowed = my_methods(personal, self.preference_write_mode != "off")
             if not allowed:
@@ -586,13 +597,15 @@ class PythonCore:
         length = 0
         lengths = [v for k, v in headers if k == b"content-length"]
         optional_body = action or wiki_action or (method == "DELETE" and not (query_form or delete_form or time_page or admin_page))
-        editing = editor or issue_form or query_form or bulk or delete_form or menu or time_page or wizard or admin_page
+        editing = account_edit or editor or issue_form or query_form or bulk or delete_form or menu or time_page or wizard or admin_page
         if (not optional_body and method in ("POST", "PUT", "PATCH", "DELETE")) or resource_write and lengths:
             digits = 9 if streaming else 6 if editing else 4
             if len(lengths) != 1 or not 1 <= len(lengths[0]) <= digits or not lengths[0].isdigit():
                 return await respond(400)
             length = int(lengths[0])
             limit = WORKFLOW_LIMIT if workflow_page or field_page else EDIT_LIMIT if editing else WRITE_LIMIT
+            if account and method == "PUT":
+                limit = WRITE_LIMIT
             if not streaming and (length > limit
                                or not length and not (optional_body or admin_page)):
                 return await respond(400)
@@ -664,6 +677,10 @@ class PythonCore:
                     if not _accepts(self.preference_write_mode, header):
                         return await respond(403)
                     mode = self.issue_mode
+                elif account_edit:
+                    if header != b"x-redmine-api-key":
+                        return await respond(403)
+                    mode = self.account_mode
                 elif personal:
                     if method == "POST" and not _accepts(self.preference_write_mode, header):
                         return await respond(403)
@@ -783,6 +800,15 @@ class PythonCore:
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
                     storage = self.files if credential and _accepts(self.attachment_write_mode, credential[0]) else None
+                    if account_edit:
+                        fmt = "html" if account_form else account["format"]
+                        result = await asyncio.to_thread(
+                            personal_account, self.database, credential, fmt, method, raw_query, headers, bytes(payload),
+                            self.host, language, _accepts(self.my_page_mode, header),
+                        )
+                        if isinstance(result, WikiDocument):
+                            return await respond(result.status, result.content, result.headers())
+                        return await respond(result.status, result.body, result.response_headers(fmt))
                     if related:
                         result = await asyncio.to_thread(
                             change_repository, self.database, credential, related, method, raw_query, headers, bytes(payload),
@@ -820,6 +846,8 @@ class PythonCore:
                             "files": self.file_mode, "roadmap": self.roadmap_mode,
                         }
                         enabled = {name for name, mode in features.items() if _accepts(mode, header)}
+                        if personal and self.account_edits and header == b"x-redmine-api-key":
+                            enabled.add("account")
                         result = await asyncio.to_thread(
                             project_management if management else project_directory if directory else
                             my_page if personal else dashboard,
@@ -1199,6 +1227,7 @@ def create_app() -> PythonCore:
         thumbnails=os.environ.get("REDMINE_PYTHON_CORE_THUMBNAILS", "none"),
         avatar_server=os.environ.get("REDMINE_PYTHON_CORE_AVATAR_SERVER", DEFAULT_AVATAR_SERVER),
         account_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_MODE", "off"),
+        account_write_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_WRITE_MODE", "off"),
         profile_mode=os.environ.get("REDMINE_PYTHON_CORE_PROFILE_MODE", "off"),
         watcher_mode=os.environ.get("REDMINE_PYTHON_CORE_WATCHER_MODE", "off"),
         project_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_MODE", "off"),

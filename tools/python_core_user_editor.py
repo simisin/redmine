@@ -94,7 +94,7 @@ class Editor:
     show_memberships: bool = False
 
 
-def _editor(db, caller, uid, old, address, groups):
+def _editor(db, caller, uid, old, address, groups, *, personal=False):
     policy = user_policy(db)
     forced = db.execute("SELECT 1 FROM settings WHERE name='force_default_language_for_loggedin' AND value='1'").fetchone()
     prefs = bounded_rows(db, "SELECT hide_mail,time_zone,others FROM user_preferences WHERE user_id=?", (uid,), 1)
@@ -102,8 +102,10 @@ def _editor(db, caller, uid, old, address, groups):
     pref = dict(row) if row else {"time_zone": policy.get("default_users_time_zone", ""),
                                  "hide_mail": policy.get("default_users_hide_mail", "1")}
     options = read_options(row, policy)
-    controls = principal_controls(db, uid, local_day(db, caller.uid, datetime.now(UTC)), "User")
-    sources = {str(_id(k)): v for k, v in bounded_rows(db, "SELECT id,name FROM auth_sources ORDER BY name,id", ())}
+    controls, sources = {}, {}
+    if not personal:
+        controls = principal_controls(db, uid, local_day(db, caller.uid, datetime.now(UTC)), "User")
+        sources = {str(_id(k)): v for k, v in bounded_rows(db, "SELECT id,name FROM auth_sources ORDER BY name,id", ())}
     user = dict(old, mail=address["address"] if address else "")
     if not uid:
         user.update(language=policy.get("default_language", "en"),
@@ -146,52 +148,18 @@ def _checks(name, choices, selected):
     return "".join(parts) + "</div>"
 
 
-def _render(editor, messages=(), notify=False):
-    user, pref = editor.user, editor.pref
-    title = "Edit user" if editor.uid else "New user"
-    action = f"/users/{editor.uid}" if editor.uid else "/users"
-    parts = [_start(title, STYLE), '<a href="/users">Users</a>', f'<h1>{title}</h1>']
-    if editor.uid and editor.show_memberships:
-        parts.append(f'<nav><a href="{action}/edit?tab=memberships">Projects</a></nav>')
-    if messages:
-        parts.append('<div role="alert"><strong>Check the form</strong><ul>')
-        parts.extend(f"<li>{escape(message)}</li>" for message in messages)
-        parts.append("</ul></div>")
-    parts.extend([f'<form action="{action}" method="post" autocomplete="off">', _hidden("revision", editor.revision)])
-    if editor.uid:
-        parts.append(_hidden("_method", "put"))
-    parts.append('<div class="panels"><fieldset><legend>Account</legend>')
-    for key, label, limit in (("login", "Login", 60), ("firstname", "First name", 30),
-                              ("lastname", "Last name", 255), ("mail", "Email", 254)):
-        kind = "email" if key == "mail" else "text"
-        value = escape(user.get(key) or "")
-        parts.append(f'<label>{label}<input type="{kind}" name="user[{key}]" value="{value}" '
-                     f'maxlength="{limit}" required></label>')
+def language_controls(editor):
+    parts = []
     if not editor.forced:
         languages = {"": "Default", **{p.stem: p.stem for p in LOCALES.values()}}
-        parts.append(_choice("user[language]", "Language", languages, user.get("language")))
-    if not editor.own:
-        parts.append(_choice("user[admin]", "Administrator", YES_NO, user.get("admin", 0)))
-        parts.append(_choice("user[status]", "Status", {"1": "Active", "2": "Registered", "3": "Locked"},
-                             user.get("status", 1)))
-    parts.append('</fieldset><fieldset><legend>Authentication</legend>')
-    if editor.sources:
-        parts.append(_choice("user[auth_source_id]", "Authentication source",
-                             {"": "Internal", **editor.sources}, user.get("auth_source_id")))
-    minimum = escape(str(editor.policy.get("password_min_length", "8")))
-    rules = escape(", ".join(editor.policy["classes"]))
-    hint = f" Include {rules}." if rules else ""
-    parts.append(f'<p>Internal passwords require at least {minimum} characters.{hint}</p>')
-    if editor.uid:
-        parts.append('<p>Leave the password blank to keep the current one.</p>')
-    parts.append(_choice("user[generate_password]", "Generate a password", YES_NO, user.get("generate_password", 0)))
-    for key, label in (("password", "Password"), ("password_confirmation", "Confirm password")):
-        parts.append(f'<label>{label}<input type="password" name="user[{key}]" autocomplete="new-password"></label>')
-    parts.append(_choice("user[must_change_passwd]", "Require a new password at next sign-in",
-                         YES_NO, user.get("must_change_passwd", 0)))
-    if editor.uid:
-        parts.append('<p>Two-factor authentication is ' + ("active" if user["twofa_scheme"] else "inactive") + '.</p>')
-    parts.append('</fieldset><fieldset><legend>Notifications</legend>')
+        parts.append(_choice("user[language]", "Language", languages, editor.user.get("language")))
+    return parts
+
+
+def preference_controls(editor, notify=False):
+    user, pref = editor.user, editor.pref
+    parts = []
+    parts.append('<fieldset><legend>Notifications</legend>')
     notices = NOTICES if editor.projects else {k: v for k, v in NOTICES.items() if k != "selected"}
     parts.append(_choice("user[mail_notification]", "Email notifications", notices, user.get("mail_notification")))
     if editor.projects:
@@ -218,6 +186,54 @@ def _render(editor, messages=(), notify=False):
     else:
         parts.append("<p>Additional preferences must be edited in Rails.</p>")
     parts.append("</fieldset>")
+    return parts
+
+
+def _render(editor, messages=(), notify=False):
+    user = editor.user
+    title = "Edit user" if editor.uid else "New user"
+    action = f"/users/{editor.uid}" if editor.uid else "/users"
+    parts = [_start(title, STYLE), '<a href="/users">Users</a>', f'<h1>{title}</h1>']
+    if editor.uid and editor.show_memberships:
+        parts.append(f'<nav><a href="{action}/edit?tab=memberships">Projects</a></nav>')
+    if messages:
+        parts.append('<div role="alert"><strong>Check the form</strong><ul>')
+        parts.extend(f"<li>{escape(message)}</li>" for message in messages)
+        parts.append("</ul></div>")
+    parts.extend([f'<form action="{action}" method="post" autocomplete="off">', _hidden("revision", editor.revision)])
+    if editor.uid:
+        parts.append(_hidden("_method", "put"))
+    parts.append('<div class="panels"><fieldset><legend>Account</legend>')
+    for key, label, limit in (("login", "Login", 60), ("firstname", "First name", 30),
+                              ("lastname", "Last name", 255), ("mail", "Email", 254)):
+        kind = "email" if key == "mail" else "text"
+        value = escape(user.get(key) or "")
+        parts.append(f'<label>{label}<input type="{kind}" name="user[{key}]" value="{value}" '
+                     f'maxlength="{limit}" required></label>')
+    parts.extend(language_controls(editor))
+    if not editor.own:
+        parts.append(_choice("user[admin]", "Administrator", YES_NO, user.get("admin", 0)))
+        parts.append(_choice("user[status]", "Status", {"1": "Active", "2": "Registered", "3": "Locked"},
+                             user.get("status", 1)))
+    parts.append('</fieldset><fieldset><legend>Authentication</legend>')
+    if editor.sources:
+        parts.append(_choice("user[auth_source_id]", "Authentication source",
+                             {"": "Internal", **editor.sources}, user.get("auth_source_id")))
+    minimum = escape(str(editor.policy.get("password_min_length", "8")))
+    rules = escape(", ".join(editor.policy["classes"]))
+    hint = f" Include {rules}." if rules else ""
+    parts.append(f'<p>Internal passwords require at least {minimum} characters.{hint}</p>')
+    if editor.uid:
+        parts.append('<p>Leave the password blank to keep the current one.</p>')
+    parts.append(_choice("user[generate_password]", "Generate a password", YES_NO, user.get("generate_password", 0)))
+    for key, label in (("password", "Password"), ("password_confirmation", "Confirm password")):
+        parts.append(f'<label>{label}<input type="password" name="user[{key}]" autocomplete="new-password"></label>')
+    parts.append(_choice("user[must_change_passwd]", "Require a new password at next sign-in",
+                         YES_NO, user.get("must_change_passwd", 0)))
+    if editor.uid:
+        parts.append('<p>Two-factor authentication is ' + ("active" if user["twofa_scheme"] else "inactive") + '.</p>')
+    parts.append("</fieldset>")
+    parts.extend(preference_controls(editor, notify))
     if editor.groups:
         parts.extend(["<fieldset><legend>Groups</legend>", _checks("user[group_ids][]", editor.groups, user["group_ids"]),
                       "</fieldset>"])
