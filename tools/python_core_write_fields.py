@@ -408,12 +408,17 @@ def field_default(field, today):
 
 def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_id: int | None, attrs: dict,
                    roles: list, admin: bool, today: date, errors: list[FieldError], *,
-                   tracker=None, rules=None, moved_from=None, copied=None, field_files=None) -> dict:
+                   tracker=None, rules=None, moved_from=None, copied=None, field_files=None,
+                   personal_controls=None) -> dict:
     """Apply field visibility before validating submitted data or replacing stored rows."""
     requested = _values(attrs)
     validate = record_id is None or moved_from is not None or "custom_fields" in attrs or "custom_field_values" in attrs
     scope = ""
     bindings = [model + "CustomField"]
+    if personal_controls is not None:
+        if model != "User" or record_id is None or requested.keys() - personal_controls.keys():
+            raise InvalidProjectQuery
+        scope = "AND editable=1"
     if model == "Issue":
         scope = ISSUE_CUSTOM_SCOPE
         bindings.extend((pid, tracker))
@@ -453,8 +458,13 @@ def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_i
                 changes[fid] = (old, [], True)
     for field in fields:
         fid = field["id"]
-        visible = admin or field["visible"] or any(r[0] in role_ids for r in db.execute(
-            "SELECT role_id FROM custom_fields_roles WHERE custom_field_id=?", (fid,)))
+        if personal_controls is not None:
+            if fid not in personal_controls:
+                continue
+            visible = True
+        else:
+            visible = admin or field["visible"] or any(r[0] in role_ids for r in db.execute(
+                "SELECT role_id FROM custom_fields_roles WHERE custom_field_id=?", (fid,)))
         rule = (rules or {}).get(str(fid))
         if rule == "readonly":
             visible = False
@@ -499,6 +509,10 @@ def prepare_fields(db: sqlite3.Connection, model: str, pid: int | None, record_i
                 errors.extend(_validate(db, pid, field, values, previous))
         if previous != values:
             changes[fid] = (old, values, field["multiple"])
+    if personal_controls is not None:
+        delta = sum(len(values) - len(old) for old, values, _ in changes.values())
+        if len(rows) + delta > MAX_VALUES:
+            raise ValueError("Too many account field values")
     if source:
         changes = {fid: changes[fid] for fid in source if fid in changes} | changes
     return changes

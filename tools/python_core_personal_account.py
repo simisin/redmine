@@ -8,9 +8,13 @@ from python_catalog import WriteOperation
 from python_core_auth import authenticated_snapshot, revoke_login_tokens
 from python_core_group_writes import _ids
 from python_core_issue_bulk_form import page
+from python_core_issue_fields import check_custom
+from python_core_locale import anonymous_locale, caller_language, label, language_settings
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
 from python_core_time_html import _hidden
-from python_core_user_editor import STYLE, _editor, _submission, language_controls, preference_controls
+from python_core_user_editor import (
+    STYLE, _editor, _submission, language_controls, preference_controls, redisplay_fields, user_field_controls,
+)
 from python_core_user_mail import enqueue_address
 from python_core_user_preferences import QUERY_KEYS, extract_options, save_options
 from python_core_user_writes import (
@@ -18,9 +22,11 @@ from python_core_user_writes import (
     validate_email,
 )
 from python_core_wiki_render import _start
+from python_core_write_fields import _values, prepare_fields, save_fields
 from python_core_writes import WriteResponse, check_form_request, decode_body, validation_errors, validation_messages
 
-PROFILE = {"firstname", "lastname", "language", "mail_notification", "notified_project_ids"}
+CUSTOM = {"custom_fields", "custom_field_values"}
+PROFILE = {"firstname", "lastname", "language", "mail_notification", "notified_project_ids"} | CUSTOM
 
 
 def _render(editor, dashboard, messages=()):
@@ -48,6 +54,7 @@ def _render(editor, dashboard, messages=()):
                      f'maxlength="{limit}" required></label>')
     parts.extend(language_controls(editor))
     parts.append("</fieldset>")
+    parts.extend(user_field_controls(editor))
     parts.extend(preference_controls(editor))
     parts.append('</div><div class="actions"><button type="submit">Save changes</button></div></form>')
     return page(parts, 422 if messages else 200)
@@ -61,7 +68,7 @@ def _attributes(editor, data):
     if (not isinstance(attrs, dict) or attrs.keys() - allowed or not isinstance(pref, dict)
             or not (attrs or pref)):
         raise InvalidProjectQuery
-    if any(not isinstance(value, str) for key, value in attrs.items() if key != "notified_project_ids"):
+    if any(not isinstance(attrs[key], str) for key in attrs.keys() - CUSTOM - {"notified_project_ids"}):
         raise InvalidProjectQuery
     if "language" in attrs and attrs["language"] == editor.user["language"] and not editor.forced:
         del attrs["language"]
@@ -93,7 +100,23 @@ def _attributes(editor, data):
             raise InvalidProjectQuery
     changes = extract_options(pref, editor.options, editor.queries)
     attrs, pref, _, _ = user_attributes(data, {})
+    check_custom(editor.controls, attrs)
     return attrs, pref, changes, projects
+
+
+def _field_input(db, editor, attrs, language):
+    values = _values(attrs)
+    floats = [fid for fid, value in values.items()
+              if isinstance(value, str) and editor.controls[fid][0]["field_format"] == "float"]
+    if floats:
+        locale = anonymous_locale(caller_language(db, editor.uid, language_settings(db)), language)
+        try:
+            separator = label(locale, "separator", indent=6)
+        except ValueError:
+            separator = "."
+        for fid in floats:
+            values[fid] = values[fid].replace(separator, ".")
+    return {"custom_field_values": values}
 
 
 def _save(db, editor, address, data, language, fmt, dashboard):
@@ -104,24 +127,33 @@ def _save(db, editor, address, data, language, fmt, dashboard):
     email = None
     if "mail" in attrs:
         email = validate_email(db, attrs["mail"], address, editor.policy, errors)
+    fields = {}
+    now = datetime.now(UTC)
+    if attrs.keys() & CUSTOM:
+        submitted = _field_input(db, editor, attrs, language)
+        fields = prepare_fields(db, "User", None, uid, submitted, [], False, now.date(), errors,
+                                personal_controls=editor.controls)
     if errors:
         if fmt != "html":
             return validation_errors(db, uid, language, errors, fmt)
+        redisplay_fields(editor, attrs)
         editor.user.update(attrs)
         editor.pref.update(pref)
         if editor.options is not None:
             editor.options.update(changes)
         return _render(editor, dashboard, validation_messages(db, uid, language, errors))
 
-    if any(editor.user[key] != value for key, value in values.items()):
+    if fields:
+        save_fields(db, "User", uid, fields)
+    if fields or any(editor.user[key] != value for key, value in values.items()):
         db.execute("""
             UPDATE users SET firstname=:firstname,lastname=:lastname,language=:language,
                 mail_notification=:mail_notification,updated_on=:now WHERE id=:uid AND type='User'
-        """, dict(values, uid=uid, now=datetime.now(UTC).replace(tzinfo=None).isoformat(" ")))
+        """, dict(values, uid=uid, now=now.replace(tzinfo=None).isoformat(" ")))
     if email is not None and email != address["address"]:
         updated = db.execute("""
             UPDATE email_addresses SET address=?,updated_on=? WHERE id=? AND user_id=? AND is_default=1
-        """, (email, datetime.now(UTC).replace(tzinfo=None).isoformat(" "), address["id"], uid))
+        """, (email, now.replace(tzinfo=None).isoformat(" "), address["id"], uid))
         if updated.rowcount != 1:
             raise ValueError("Missing primary address")
         revoke_login_tokens(db, uid)
@@ -154,7 +186,10 @@ def personal_account(path, credential, fmt, method, query, headers, body, host, 
     if submit:
         user = data.get("user") if isinstance(data, dict) else None
         change_email = emails and isinstance(user, dict) and "mail" in user
-        operation = WriteOperation.UPDATE_PERSONAL_EMAIL if change_email else WriteOperation.UPDATE_PERSONAL_ACCOUNT
+        if isinstance(user, dict) and user.keys() & CUSTOM:
+            operation = WriteOperation.UPDATE_PERSONAL_EMAIL_FIELDS if change_email else WriteOperation.UPDATE_PERSONAL_FIELDS
+        else:
+            operation = WriteOperation.UPDATE_PERSONAL_EMAIL if change_email else WriteOperation.UPDATE_PERSONAL_ACCOUNT
     with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
         old, address = load_account(db, caller.uid)
         editor = _editor(db, caller, caller.uid, old, address, groups=False, personal=True)
