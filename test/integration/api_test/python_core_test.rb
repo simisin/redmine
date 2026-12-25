@@ -6788,7 +6788,13 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       ['/projects/ecookbook/issues', 'sort=id&tracker_id=1&priority_id=4&c[]=priority&c[]=author&c[]=subject']
     ]
     with_settings(:per_page_options => '10,25,50') do
-      results = native_responses(cases.map {|path, query| "#{path}?#{query}"}, :auth_headers => headers)
+      paths = cases.map {|path, query| "#{path}?#{query}"}
+      results = native_responses(paths, :auth_headers => headers)
+      browser = native_responses(
+        %w[/login /login] + paths,
+        :writes => [['GET', nil], ['POST', {:username => 'jsmith', :password => 'jsmith'}]] +
+          Array.new(paths.length) {['GET', nil]}
+      ).drop(2)
       cases.each_with_index do |(path, query), index|
         get "#{path}?set_filter=1&#{query}"
         assert_response :success
@@ -6797,6 +6803,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
         assert_equal 200, results[index]['status']
         page = Nokogiri::HTML(results[index]['issue_html'])
         assert_equal expected, page.css('tr.ticket').pluck('id'), query
+        assert_equal 200, browser[index]['status']
+        assert_equal expected, Nokogiri::HTML(browser[index]['issue_html']).css('tr.ticket').pluck('id'), query
         columns = css_select('table.issues thead th:not(.checkbox):not(.buttons)').pluck('class')
         assert_equal columns, page.css('thead th').pluck('data-column'), query
         assert_equal expected.map {|id| id.sub('issue-', '/issues/')}, page.css('a.subject').pluck('href')
@@ -6983,6 +6991,15 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       response = native_responses(['/issues/1'], :auth_headers => headers).first
       assert_equal 200, response['status']
       summary = Nokogiri::HTML(response['issue_html'])
+      browser = native_responses(
+        %w[/login /login /issues/1],
+        :writes => [['GET', nil], ['POST', {:username => 'jsmith', :password => 'jsmith'}], ['GET', nil]]
+      ).last
+      assert_equal 200, browser['status']
+      detail = Nokogiri::HTML(browser['issue_html'])
+      assert_equal issue.subject, detail.at_css('h1').text
+      assert_equal summary.css('#history .note').pluck('id'), detail.css('#history .note').pluck('id')
+      assert_equal summary.css('#history .journal-note').map(&:text), detail.css('#history .journal-note').map(&:text)
       ['#issue_description_wiki.wiki', '#journal-2-notes.wiki.journal-note'].each do |selector|
         expected = css_select(selector).first
         actual = summary.at_css(selector)
@@ -9246,6 +9263,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3], download_mode=mode,
                            browser_mode="local" if browser else "off",
                            browser_dashboard_mode="edit" if browser else "off",
+                           browser_issue_mode="read" if browser else "off",
                            files=files, avatar_server=sys.argv[6], attachment_write_mode=mode if binary else "off",
                            account_mode=mode, account_write_mode="api-key", account_email_mode="api-key", profile_mode=mode,
                            project_mode=mode, issue_mode=mode, watcher_mode=mode,
@@ -9590,6 +9608,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       result["preview"] = response.decode()
                   if "/wiki/" in path and path.endswith(("/history.json", "/diff.json", "/annotate.json", "/edit.json")) and response:
                       result["data"] = json.loads(response)
+              elif browser and (path.endswith("/issues") or path.startswith("/issues/") and path[8:].isdigit()):
+                  result["issue_html"] = response.decode()
               elif not browser:
                   result["body"] = response.decode()
               output.append(result)

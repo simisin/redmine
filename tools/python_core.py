@@ -16,7 +16,7 @@ from urllib.parse import quote, unquote_to_bytes, urlsplit
 
 from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired, catalog_document
 from python_core_account import ACCOUNT_PATH, read_account
-from python_core_browser import OPERATIONS as BROWSER_PATHS, browser_request
+from python_core_browser import OPERATIONS as BROWSER_PATHS, browser_issue_request, browser_request
 from python_core_browser_sessions import LoginAttempts
 from python_core_personal_account import personal_account
 from python_core_email_addresses import EMAIL_ADDRESSES, email_addresses
@@ -137,7 +137,7 @@ class PythonCore:
                  directory_mode: str = "off", project_admin_mode: str = "off", project_delete_mode: str = "off",
                  repository_mode: str = "off", repository_write_mode: str = "off",
                  registry: Path | None = None, mirror_root: Path | None = None,
-                 browser_dashboard_mode: str = "off",
+                 browser_dashboard_mode: str = "off", browser_issue_mode: str = "off",
                  my_page_mode: str = "off", overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
                  forum_mode: str = "off", forum_write_mode: str = "off",
                  news_mode: str = "off", document_mode: str = "off",
@@ -190,6 +190,11 @@ class PythonCore:
         if browser_dashboard_mode != "off" and self.browser_attempts is None:
             raise ValueError("The browser dashboard requires local browser authentication")
         self.browser_dashboard_mode = browser_dashboard_mode
+        if browser_issue_mode not in ("off", "read"):
+            raise ValueError("Invalid browser issue mode")
+        self.browser_issues = browser_issue_mode == "read"
+        if self.browser_issues and self.browser_attempts is None:
+            raise ValueError("Browser issue reads require local browser authentication")
         self.account_mode = account_mode
         self.profile_mode = profile_mode
         self.watcher_mode = watcher_mode
@@ -368,9 +373,8 @@ class PythonCore:
             overview = None
         dashboard_enabled = self.browser_dashboard_mode != "off"
         personal = MY_PAGE.fullmatch(path) if self.my_page_mode != "off" or dashboard_enabled else None
-        browser_page = personal and dashboard_enabled and not any(
-            k in (b"authorization", b"x-redmine-api-key") for k, _ in headers
-        )
+        header_auth = any(k in (b"authorization", b"x-redmine-api-key") for k, _ in headers)
+        browser_page = personal and dashboard_enabled and not header_auth
         activity = ACTIVITY.fullmatch(path) if self.activity_mode != "off" else None
         gantt_save = (GANTT_SAVE.fullmatch(path)
                       if "off" not in (self.issue_mode, self.preference_write_mode) else None)
@@ -454,7 +458,10 @@ class PythonCore:
         raw = scope.get("raw_path", expected)
         wiki_view = linked and reader in (read_wiki_history, read_wiki_view)
         issue_view = linked and reader in (read_issue_view, read_issue_list, read_gantt, read_calendar)
-        if issue_view and self.issue_mode == "off":
+        browser_issue = self.browser_issues and not header_auth and linked and reader in (read_issue_list, read_issue_view)
+        if browser_issue and method not in ("GET", "HEAD"):
+            return await respond(405, extra=((b"allow", b"GET, HEAD"),))
+        if issue_view and not browser_issue and self.issue_mode == "off":
             return await respond(404)
         if wiki_view and self.wiki_mode == "off":
             return await respond(404)
@@ -676,7 +683,7 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
-            if browser:
+            if browser or browser_issue:
                 if ((self.public_scheme or scope.get("scheme")) != "https" or len(credentials) > 1
                         or credentials and credentials[0][0] != b"cookie"):
                     return await respond(403)
@@ -684,7 +691,7 @@ class PythonCore:
                     group_page and profile_request(group_page, method)):
                 return await respond(401)
             allow_other = False
-            if credentials and not browser:
+            if credentials and not (browser or browser_issue):
                 if (self.public_scheme or scope.get("scheme")) != "https" or len(credentials) != 1:
                     return await respond(403)
                 header = credentials[0][0]
@@ -831,10 +838,17 @@ class PythonCore:
                     nometa = any(k == b"x-redmine-nometa" for k, _ in headers)
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
+                    if browser_issue:
+                        status, content, extra = await asyncio.to_thread(
+                            browser_issue_request, self.database, self.host, linked, raw_query, credential, headers,
+                            language, dashboard_enabled,
+                        )
+                        return await respond(status, content, extra)
                     if browser:
                         status, content, extra = await asyncio.to_thread(
                             browser_request, self.database, self.host, path, method, credential, headers, bytes(payload),
                             language, self.browser_attempts, address_route, personal, self.browser_dashboard_mode,
+                            self.browser_issues,
                         )
                         return await respond(status, content, extra)
                     storage = self.files if credential and _accepts(self.attachment_write_mode, credential[0]) else None
@@ -1278,6 +1292,7 @@ def create_app() -> PythonCore:
         account_email_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE", "off"),
         browser_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MODE", "off"),
         browser_dashboard_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE", "off"),
+        browser_issue_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_MODE", "off"),
         profile_mode=os.environ.get("REDMINE_PYTHON_CORE_PROFILE_MODE", "off"),
         watcher_mode=os.environ.get("REDMINE_PYTHON_CORE_WATCHER_MODE", "off"),
         project_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_MODE", "off"),

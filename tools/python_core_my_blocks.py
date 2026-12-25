@@ -40,6 +40,7 @@ def issue_options(db, access, name, options, queries):
     """Use one column and sort selection for the issue table and its controls."""
     columns = options.get("columns")
     order = options.get("sort")
+    custom_sort = bool(order)
     pid = None
     if name == "issuequery":
         query = queries.get(options.get("query_id"))
@@ -57,7 +58,7 @@ def issue_options(db, access, name, options, queries):
     _, _, hidden = _tracker_choices(db, access, pid)
     available = [name for name in COLUMNS if name not in hidden]
     selected = [col for col in (columns or DEFAULT_COLUMNS) if col in available]
-    return dict(options, columns=selected, available=available, sort=order)
+    return dict(options, columns=selected, available=available, sort=order, custom_sort=custom_sort)
 
 
 def _link(url, text, links):
@@ -88,6 +89,8 @@ def _issues(db, access, name, options, queries, policy, language, links):
             if pid:
                 link = f"/projects/{pid}/issues"
             link += "?query_id=" + identifier
+            if options["custom_sort"]:
+                link += "&" + urlencode({"sort": options["sort"]})
         except (ProjectUnavailable, ProjectNotFound, InvalidProjectQuery, ValueError):
             return "<p>This saved query is unavailable.</p>"
     else:
@@ -194,16 +197,17 @@ def _time(db, access, policy, days):
 def render_block(db, context, name, options, queries, policy, language, enabled, *, links=True):
     access = context.access
     if name.startswith("issue"):
-        return _issues(db, access, name, options, queries, policy, language, links)
+        return _issues(db, access, name, options, queries, policy, language, links or "issue_links" in enabled)
     if name in ("news", "documents"):
         return _content(db, context, name, links)
     if name == "calendar":
-        return _calendar(db, access, policy, language, links)
+        return _calendar(db, access, policy, language, links or "issue_links" in enabled)
     if name == "timelog":
         return _time(db, access, policy, int(options.get("days", 7)))
     if name == "activity":
         aliases = {"changesets": "repository", "wiki_edits": "wiki"}
         kinds = [k for k in context.allowed if aliases.get(k, k) in enabled]
         items, _, _ = events(db, context, kinds, access.uid, language, policy, limit=10)
-        return "".join(_timeline(items, local_zone(db, access.uid), None, links=links)) or EMPTY
+        return "".join(_timeline(items, local_zone(db, access.uid), None, links=links,
+                                 issue_links="issue_links" in enabled)) or EMPTY
     raise ValueError("Unknown dashboard block")

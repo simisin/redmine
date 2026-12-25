@@ -170,7 +170,8 @@ After setting up [local browser sign-in](#local-browser-authentication), set
 to `off` and requires `REDMINE_PYTHON_CORE_BROWSER_MODE=local`. Open **My page**
 from **My account** or visit `/my` or `/my/page`. Both modes enable the built-in
 blocks below, subject to project membership, role permissions and query
-visibility. The browser shows records as text when their detail pages still
+visibility. Enable [browser issue reads](#browser-issue-reads) to follow
+issue links. Other records appear as text when their detail pages still
 require a credential header. Use Rails for plugin blocks.
 
 In `edit` mode use **Add block** and **Customize block** to change your layout
@@ -268,8 +269,8 @@ Use Rails for external authentication, two-factor authentication (including
 mandatory enrollment), account recovery, account deletion, plugin traffic
 and other session-based pages. Use Rails or the authorized API key flow below
 to edit another user's addresses. The [personal dashboard](#personal-dashboard)
-has a separate browser setting. Browser mode does not grant cookie access to
-REST resources, project pages or issue pages.
+and [issue pages](#browser-issue-reads) have separate browser settings.
+Browser mode does not grant cookie access to REST resources or project settings.
 
 ### My account
 
@@ -408,6 +409,26 @@ Apply visibility before pagination and totals. A private project requires a dire
 An ordinary OAuth caller needs `view_project`. Without it the list is empty and an existing detail returns 403. Issue and time includes also require their respective `view_issues` and `view_time_entries` scopes and role permissions. Apply tracker restrictions within each project. An administrator using OAuth needs the `admin` scope to exercise administrator rights.
 
 Project responses never include the key. Redmine tracks a valid key even when project access returns 403 or 404. The Python reader commits that timestamp at most once per minute and rolls back on rendering errors. For an unknown well-formed key or an inactive owner, reopen a read-only anonymous snapshot and recheck public access. This matches Rails when login is optional. Required login returns 401. A revoked OAuth token returns 401.
+
+### Browser issue reads
+
+After setting up [local browser sign-in](#local-browser-authentication), set
+`REDMINE_PYTHON_CORE_BROWSER_ISSUE_MODE=read`. The default is `off`. This
+setting requires `REDMINE_PYTHON_CORE_BROWSER_MODE=local` and works with the
+REST API disabled. It is independent of OAuth and API key settings.
+
+Open **Issues** from **My account** or **My page**. Visit `/issues`,
+`/projects/{id-or-identifier}/issues` or `/issues/{id}` using GET or HEAD.
+The HTML pages also accept `.html`. The lists support filtering, paging,
+ordered columns, saved queries and the CSV and PDF exports described below.
+The personal dashboard carries filters such as `author_id=me` and up to three
+sort fields into the list. Issue details include visible subtasks and history.
+Each request rechecks the session and current permissions before reading data.
+
+The browser cookie does not authorize issue changes, context menus, attachment
+downloads, query edits, boards, Gantt or calendar pages. Keep using the
+appropriate header credentials on a separate origin or Rails for these flows.
+Do not send a cookie together with a credential header.
 
 ### Authenticated issue reads
 

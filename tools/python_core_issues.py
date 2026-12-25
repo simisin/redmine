@@ -227,6 +227,13 @@ def access_for_projects(db: sqlite3.Connection, projects: list[int], caller: Cal
     return access
 
 
+def valid_issue_order(value):
+    terms = value.split(",")
+    return 1 <= len(terms) <= 3 and all(
+        term.split(":")[0] in SORTS and re.fullmatch("[a-z_]+(?::asc|:desc)?", term) for term in terms
+    )
+
+
 def _sort(raw: str, group: str | None, group_field: tuple[str, int] | None) -> tuple[str, list]:
     terms = raw.split(",")
     if len(terms) > 3:
@@ -604,11 +611,11 @@ def _list_sizes(db):
 def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 origin: str, thumbnails: str, language: bytes = b"",
                 *, credential: tuple[bytes, bytes] | None = None, render_detail=None, render_list=None, exporting=False,
-                issue_ids=(), gantt=False, render_calendar=None, default_list=None):
+                issue_ids=(), gantt=False, render_calendar=None, default_list=None, session=None):
     detail = route["id"]
     allowed = {"include"} if detail else PARAMS | {"include"} | CONDITIONS
     params = query_parameters(query, allowed, extra=None if detail else CUSTOM_FIELD,
-                              max_fields=10 if gantt or render_calendar else 9 if render_list else 8)
+                              max_fields=10 if gantt or render_calendar or render_list else 8)
     direct = {k: v for k, v in params.items() if k in CONDITIONS or CUSTOM_FIELD.fullmatch(k)}
     if (render_list or render_calendar) and "subject" in direct:
         # The search box accepts one literal operand, including pipes and leading operators.
@@ -621,7 +628,10 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         raise InvalidProjectQuery
     metadata = {}
     group = group_field = None
-    with resource_snapshot(path, credential) as (db, caller):
+    if session is not None and (credential is not None or not (render_detail or render_list)):
+        raise ProjectUnavailable
+    source = session.snapshot(path) if session is not None else resource_snapshot(path, credential)
+    with source as (db, caller):
         if (render_detail or render_list or render_calendar) and caller is None:
             raise LoginRequired
         if gantt:

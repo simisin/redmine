@@ -7,10 +7,12 @@ import re
 import secrets
 import time
 from collections import deque
-from datetime import timedelta
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 
-from python_catalog import _boolean
-from python_core_auth import _utc
+from python_catalog import WriteOperation, _boolean, browser_snapshot
+from python_core_auth import Caller, _utc
 from python_core_user_policy import password_digest
 from python_trackers_route import _id
 
@@ -156,3 +158,35 @@ def session_user(db, host, secret, policy, now):
     if user and used <= now - timedelta(minutes=1):
         db.execute("UPDATE tokens SET updated_on=? WHERE id=? AND action='session'", (_stamp(now), token["id"]))
     return user
+
+
+class BrowserRedirect(Exception):
+    def __init__(self, path, cookie=None):
+        self.path = path
+        self.cookie = cookie
+
+
+@dataclass(frozen=True)
+class BrowserSession:
+    host: bytes
+    secret: bytes = field(repr=False)
+    dashboard: bool
+
+    def navigation(self):
+        links = [("/my/account", "My account"), ("/logout", "Sign out")]
+        if self.dashboard:
+            links.insert(0, ("/my/page", "My page"))
+        return links
+
+    @contextmanager
+    def snapshot(self, path):
+        """Authenticate inside the reader's transaction, with no public fallback."""
+        with browser_snapshot(path, WriteOperation.BROWSER_SESSION) as db:
+            now = datetime.now(UTC)
+            policy = settings(db)
+            user = session_user(db, self.host, self.secret, policy, now)
+            if not user:
+                raise BrowserRedirect("/login", b"" if self.secret.startswith(b"s") else None)
+            if password_due(user, policy, now):
+                raise BrowserRedirect("/my/password")
+            yield db, Caller(user, None)

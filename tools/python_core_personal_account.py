@@ -34,6 +34,7 @@ PROFILE = {"firstname", "lastname", "language", "mail_notification", "notified_p
 class BrowserForm:
     csrf: str
     api_enabled: bool
+    issue_links: bool
     primary_changed: bool = False
 
 
@@ -44,6 +45,8 @@ def _render(editor, dashboard, messages=(), *, browser=None):
         parts.append('<nav><a href="/my/page">My page</a></nav>')
     if browser:
         parts.append('<nav><a href="/my/password">Change password</a> ')
+        if browser.issue_links:
+            parts.append('<a href="/issues">Issues</a> ')
         if browser.api_enabled:
             parts.append('<a href="/my/api_key">API key</a> ')
         parts.append('<a href="/my/atom_key">Feeds key</a> <a href="/logout">Sign out</a></nav>')
