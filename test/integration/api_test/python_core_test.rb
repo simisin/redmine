@@ -6538,6 +6538,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     version = Version.create!(:project => Project.find(1), :name => 'Calendar milestone', :effective_date => start)
     paths = ['/issues/calendar', '/projects/ecookbook/issues/calendar']
     urls = paths.map {|path| "#{path}?set_filter=1&year=#{start.year}&month=#{start.month}"}
+    browser = browser_issue_pages(urls)
     results = native_responses(urls, :auth_headers => headers)
     urls.each_with_index do |url, index|
       get url
@@ -6551,17 +6552,23 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       weeks = css_select('ul.cal li.week-number:not(.calhead)').map {|week| week.text.split.last}
       assert_equal weeks, page.css('table.month tbody th').map(&:text)
       assert_equal days.size, cells.size
-      days.zip(cells).each do |day, cell|
+      browser_cells = browser[index].css('table.month tbody td')
+      assert_equal weeks, browser[index].css('table.month tbody th').map(&:text)
+      assert_equal cells.size, browser_cells.size
+      days.zip(cells, browser_cells).each do |day, cell, browser_cell|
+        assert_equal cell.at_css('time')['datetime'], browser_cell.at_css('time')['datetime']
         assert_equal day.at_css('.day-value').text.to_i, Date.iso8601(cell.at_css('time')['datetime']).day
         expected = day.css('div.issue').map do |event|
           [event.at_css('input')['value'], event['class'].split & %w[starting ending]]
         end
-        actual = cell.css('article.event').map do |event|
-          [event['data-issue'], event['class'].split & %w[starting ending]]
-        end
-        assert_equal expected, actual
         versions = day.css('.icon-package a').pluck('href').map {|href| href.split('/').last}
-        assert_equal versions.sort, cell.css('.milestone').pluck('data-version').sort
+        [cell, browser_cell].each do |rendered|
+          actual = rendered.css('article.event').map do |event|
+            [event['data-issue'], event['class'].split & %w[starting ending]]
+          end
+          assert_equal expected, actual
+          assert_equal versions.sort, rendered.css('.milestone').pluck('data-version').sort
+        end
       end
     end
   ensure
@@ -6576,6 +6583,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     start = Issue.find(1).start_date
     paths = ['/issues/gantt', '/projects/ecookbook/issues/gantt']
     urls = paths.map {|path| "#{path}?set_filter=1&year=#{start.year}&month=#{start.month}&months=3&zoom=2"}
+    browser = browser_issue_pages(urls)
     results = native_responses(urls, :auth_headers => headers)
     urls.each_with_index do |url, index|
       get url
@@ -6584,10 +6592,13 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       page = Nokogiri::HTML(results[index]['issue_html'])
       expected = css_select('.issue-subject').pluck('id')
       assert_includes expected, 'issue-1'
-      assert_equal expected.sort, page.css('tbody tr[id]').pluck('id').sort
       scheduled = css_select('[id^="task-todo-issue-"]').pluck('id').map {|id| id.delete_prefix('task-todo-')}
       assert_includes scheduled, 'issue-1'
-      assert_equal scheduled.sort, page.css('tbody tr[id]').select {|tr| tr.at_css('.bar')}.pluck('id').sort
+      [page, browser[index]].each do |rendered|
+        rows = rendered.css('tbody tr[id]')
+        assert_equal expected.sort, rows.pluck('id').sort
+        assert_equal scheduled.sort, rows.select {|tr| tr.at_css('.bar')}.pluck('id').sort
+      end
     end
   ensure
     token&.destroy!
@@ -6790,11 +6801,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     with_settings(:per_page_options => '10,25,50') do
       paths = cases.map {|path, query| "#{path}?#{query}"}
       results = native_responses(paths, :auth_headers => headers)
-      browser = native_responses(
-        %w[/login /login] + paths,
-        :writes => [['GET', nil], ['POST', {:username => 'jsmith', :password => 'jsmith'}]] +
-          Array.new(paths.length) {['GET', nil]}
-      ).drop(2)
+      browser = browser_issue_pages(paths)
       cases.each_with_index do |(path, query), index|
         get "#{path}?set_filter=1&#{query}"
         assert_response :success
@@ -6803,8 +6810,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
         assert_equal 200, results[index]['status']
         page = Nokogiri::HTML(results[index]['issue_html'])
         assert_equal expected, page.css('tr.ticket').pluck('id'), query
-        assert_equal 200, browser[index]['status']
-        assert_equal expected, Nokogiri::HTML(browser[index]['issue_html']).css('tr.ticket').pluck('id'), query
+        assert_equal expected, browser[index].css('tr.ticket').pluck('id'), query
         columns = css_select('table.issues thead th:not(.checkbox):not(.buttons)').pluck('class')
         assert_equal columns, page.css('thead th').pluck('data-column'), query
         assert_equal expected.map {|id| id.sub('issue-', '/issues/')}, page.css('a.subject').pluck('href')
@@ -6991,12 +6997,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       response = native_responses(['/issues/1'], :auth_headers => headers).first
       assert_equal 200, response['status']
       summary = Nokogiri::HTML(response['issue_html'])
-      browser = native_responses(
-        %w[/login /login /issues/1],
-        :writes => [['GET', nil], ['POST', {:username => 'jsmith', :password => 'jsmith'}], ['GET', nil]]
-      ).last
-      assert_equal 200, browser['status']
-      detail = Nokogiri::HTML(browser['issue_html'])
+      detail = browser_issue_pages(['/issues/1']).first
       assert_equal issue.subject, detail.at_css('h1').text
       assert_equal summary.css('#history .note').pluck('id'), detail.css('#history .note').pluck('id')
       assert_equal summary.css('#history .journal-note').map(&:text), detail.css('#history .journal-note').map(&:text)
@@ -9121,6 +9122,18 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  def browser_issue_pages(paths)
+    results = native_responses(
+      %w[/login /login] + paths,
+      :writes => [['GET', nil], ['POST', {:username => 'jsmith', :password => 'jsmith'}]] +
+        Array.new(paths.length) {['GET', nil]}
+    ).drop(2)
+    paths.zip(results).map do |path, result|
+      assert_equal 200, result['status'], path
+      Nokogiri::HTML(result['issue_html'])
+    end
+  end
+
   def native_responses(paths, language = nil, auth_headers: nil, writes: nil, stored_state: nil, run_deletion: false, seed: nil)
     database = Rails.root.join(ActiveRecord::Base.connection_db_config.database)
     script = <<~PYTHON
@@ -9263,7 +9276,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3], download_mode=mode,
                            browser_mode="local" if browser else "off",
                            browser_dashboard_mode="edit" if browser else "off",
-                           browser_issue_mode="read" if browser else "off",
+                           browser_issue_mode="read+schedule" if browser else "off",
                            files=files, avatar_server=sys.argv[6], attachment_write_mode=mode if binary else "off",
                            account_mode=mode, account_write_mode="api-key", account_email_mode="api-key", profile_mode=mode,
                            project_mode=mode, issue_mode=mode, watcher_mode=mode,
@@ -9608,7 +9621,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       result["preview"] = response.decode()
                   if "/wiki/" in path and path.endswith(("/history.json", "/diff.json", "/annotate.json", "/edit.json")) and response:
                       result["data"] = json.loads(response)
-              elif browser and (path.endswith("/issues") or path.startswith("/issues/") and path[8:].isdigit()):
+              elif browser and (path.endswith(("/issues", "/issues/gantt", "/issues/calendar")) or
+                                path.startswith("/issues/") and path[8:].isdigit()):
                   result["issue_html"] = response.decode()
               elif not browser:
                   result["body"] = response.decode()

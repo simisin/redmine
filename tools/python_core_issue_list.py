@@ -111,6 +111,8 @@ def filter_controls(db, params, trackers):
         parts.append(_select(name, label, {"": "Any", **values}, value))
     parts.append(_select("assigned_to_id", "Assignee", {"": "Anyone", "me": "Me", "!*": "Unassigned",
                                                         "*": "Assigned"}, params.get("assigned_to_id", "")))
+    if "author_id" in params:
+        parts.append('<label class="watch"><input type="checkbox" name="author_id" value="me" checked>Reported by me</label>')
     checked = " checked" if "watcher_id" in params else ""
     parts.append(f'<label class="watch"><input type="checkbox" name="watcher_id" value="me"{checked}>Watching</label>')
     return "".join(parts)
@@ -127,8 +129,6 @@ def _controls(db, base, params, limit, group, page_sizes, trackers, available, s
         sorts = {"": "Saved order", **SORT}
     else:
         parts.append(filter_controls(db, params, trackers))
-        if "author_id" in params:
-            parts.append('<label class="watch"><input type="checkbox" name="author_id" value="me" checked>Reported by me</label>')
         sorts = SORT
     sizes = {str(n): str(n) for n in sorted({*page_sizes, limit})}
     sort = params.get("sort", "" if "query_id" in params else "id:desc")
@@ -182,15 +182,15 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
         title = _text(name, required=True) + " · Issues"
     parts = [_start(title, STYLE if session else STYLE + MENU_STYLE)]
     if session:
-        links = "".join(f'<a href="{url}">{label}</a>' for url, label in session.navigation())
-        parts.append(f'<nav aria-label="Workspace">{links}</nav>')
+        parts.append(session.workspace_nav())
     if pid:
         parts.append('<a href="/issues">All projects</a>')
     parts.append(f'<header><h1>{escape(title)}</h1>')
     if pid and not session:
         parts.append(f'<a href="{base}/board">Kanban</a><a href="{base}/backlog">Backlog</a>')
-    if not session and "author_id" not in params and ("query_id" not in params or queries_enabled):
-        filters = {k: v for k, v in params.items() if k in FILTERS | {"query_id", "issue_id"}}
+    schedules = session.schedules if session else "author_id" not in params
+    if schedules and ("query_id" not in params or queries_enabled):
+        filters = {k: v for k, v in params.items() if k in FILTERS | {"query_id", "issue_id", "author_id"}}
         if schedule_allowed(db, access, pid, "calendar"):
             suffix = "?" + escape(urlencode(filters)) if filters else ""
             parts.append(f'<a href="{base}/calendar{suffix}">Calendar</a>')

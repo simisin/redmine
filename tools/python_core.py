@@ -190,9 +190,10 @@ class PythonCore:
         if browser_dashboard_mode != "off" and self.browser_attempts is None:
             raise ValueError("The browser dashboard requires local browser authentication")
         self.browser_dashboard_mode = browser_dashboard_mode
-        if browser_issue_mode not in ("off", "read"):
+        if browser_issue_mode not in ("off", "read", "read+schedule"):
             raise ValueError("Invalid browser issue mode")
-        self.browser_issues = browser_issue_mode == "read"
+        self.browser_issues = browser_issue_mode != "off"
+        self.browser_schedules = browser_issue_mode == "read+schedule"
         if self.browser_issues and self.browser_attempts is None:
             raise ValueError("Browser issue reads require local browser authentication")
         self.account_mode = account_mode
@@ -458,7 +459,9 @@ class PythonCore:
         raw = scope.get("raw_path", expected)
         wiki_view = linked and reader in (read_wiki_history, read_wiki_view)
         issue_view = linked and reader in (read_issue_view, read_issue_list, read_gantt, read_calendar)
-        browser_issue = self.browser_issues and not header_auth and linked and reader in (read_issue_list, read_issue_view)
+        browser_issue = self.browser_issues and not header_auth and issue_view and (
+            self.browser_schedules or reader in (read_issue_list, read_issue_view)
+        )
         if browser_issue and method not in ("GET", "HEAD"):
             return await respond(405, extra=((b"allow", b"GET, HEAD"),))
         if issue_view and not browser_issue and self.issue_mode == "off":
@@ -841,7 +844,7 @@ class PythonCore:
                     if browser_issue:
                         status, content, extra = await asyncio.to_thread(
                             browser_issue_request, self.database, self.host, linked, raw_query, credential, headers,
-                            language, dashboard_enabled,
+                            language, dashboard_enabled, self.browser_schedules,
                         )
                         return await respond(status, content, extra)
                     if browser:

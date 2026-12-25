@@ -614,8 +614,11 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 issue_ids=(), gantt=False, render_calendar=None, default_list=None, session=None):
     detail = route["id"]
     allowed = {"include"} if detail else PARAMS | {"include"} | CONDITIONS
-    params = query_parameters(query, allowed, extra=None if detail else CUSTOM_FIELD,
-                              max_fields=10 if gantt or render_calendar or render_list else 8)
+    # Browser schedules can combine six list filters, the current author and four ranges.
+    fields = 10 if render_calendar or render_list else 8
+    if session and (gantt or render_calendar):
+        fields = 11
+    params = query_parameters(query, allowed, extra=None if detail else CUSTOM_FIELD, max_fields=fields)
     direct = {k: v for k, v in params.items() if k in CONDITIONS or CUSTOM_FIELD.fullmatch(k)}
     if (render_list or render_calendar) and "subject" in direct:
         # The search box accepts one literal operand, including pipes and leading operators.
@@ -628,7 +631,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         raise InvalidProjectQuery
     metadata = {}
     group = group_field = None
-    if session is not None and (credential is not None or not (render_detail or render_list)):
+    if session is not None and (credential is not None or not (render_detail or render_list or render_calendar)):
         raise ProjectUnavailable
     source = session.snapshot(path) if session is not None else resource_snapshot(path, credential)
     with source as (db, caller):

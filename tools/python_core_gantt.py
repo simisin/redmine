@@ -454,7 +454,7 @@ def _bar(coords, kind):
 
 
 def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
-            chart, fmt, preferences_enabled, queries_enabled, query_writes):
+            chart, fmt, preferences_enabled, queries_enabled, query_writes, session):
     today = local_day(db, access.uid, datetime.now(UTC))
     prefs, state = _preferences_state(db, access.uid)
     values, maximum, window = _window(prefs, _month_limit(db), chart.options, today)
@@ -492,7 +492,9 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
         selected = {}
     cells, details = _issue_details(db, access, rows, ids, selected, settings, resolve, custom)
     saved = all(str(values[key]) == prefs.get(key) for key in ("months", "zoom"))
-    parts = [_start(title, STYLE + (MENU_STYLE if ids else "")), f'<header><h1>{escape(title)}</h1>',
+    menus = ids and not session
+    parts = [_start(title, STYLE + (MENU_STYLE if menus else "")), session.workspace_nav() if session else "",
+             f'<header><h1>{escape(title)}</h1>',
              _controls(db, access, pid, base, chart, values, maximum, window,
                        state if preferences_enabled else None, saved, trackers=trackers, picker=picker,
                        query=query, queries_enabled=queries_enabled, query_writes=query_writes)]
@@ -503,7 +505,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
         parts.append(f'<p>Showing {len(ids)} of {metadata["total_count"]} issues. Narrow the filters to see more.</p>')
     if lines:
         tips = []
-        if ids:
+        if menus:
             parts.append('<form class="batch" method="get" action="/issues/context_menu">'
                          f'<footer><button data-action="menu" name="back_url" value="{base}/gantt">Actions</button>'
                          '<output aria-live="polite">Select up to 100 issues</output></footer>')
@@ -526,31 +528,33 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
             relations = " · ".join(links.get(iid, ()))
             summary = f'{status} · {ratio}%'
             dates = f'{start or "No start"} – {due or "No due date"}'
+            actions = ""
+            if menus:
+                actions = (f'<input type="checkbox" name="ids[]" value="{iid}" aria-label="Select issue #{iid}" '
+                           f'data-actions="menu"><a class="open-menu" aria-label="Actions for issue #{iid}" '
+                           f'href="/issues/context_menu?ids%5B%5D={iid}&amp;back_url={base}/gantt">⋯</a>')
             tips.append(f'<div class="gantt-tip" role="tooltip" id="tip-{iid}" hidden><strong>#{iid} {label}</strong>'
                         f'<span>{summary}</span><span>{dates}</span>{details[iid]}</div>')
             parts.append(f'<tr id="issue-{iid}"><th scope="row" data-level="{level}"><div style="margin-left:{indent}%">'
                          f'<a aria-describedby="tip-{iid}" href="/issues/{iid}">#{iid} {label}</a>'
                          f'<small>{summary}</small><small>{dates}</small>'
-                         f'<input type="checkbox" name="ids[]" value="{iid}" aria-label="Select issue #{iid}" data-actions="menu">'
-                         f'<a class="open-menu" aria-label="Actions for issue #{iid}" '
-                         f'href="/issues/context_menu?ids%5B%5D={iid}&amp;back_url={base}/gantt">⋯</a>'
-                         f'{relations}</div></th>{cells.get(iid, "")}'
+                         f'{actions}{relations}</div></th>{cells.get(iid, "")}'
                          f'<td aria-hidden="true">{bar}</td></tr>')
         parts.append('</tbody></table>')
         if links or points:
             parts.append('<svg class="arrows" aria-hidden="true"></svg>')
         nonce = secrets.token_urlsafe(24)
         scripts = [PICKER_SCRIPT, SCRIPT]
-        if ids:
+        if menus:
             scripts.append(MENU_SCRIPT)
             policy += b"; connect-src 'self'"
         for script in scripts:
             parts.append(f'<script nonce="{nonce}">{script.read_text(encoding="utf-8")}</script>')
         policy += f"; script-src 'nonce-{nonce}'".encode()
         parts.append('</div></div>')
-        if ids:
+        if menus:
             parts.append('</form>')
-            parts.extend(tips)
+        parts.extend(tips)
         parts.append('<div class="legend">')
         for color, label in (("#117265", "Completed"), ("#cf6925", "Late"), ("#8bb5db", "Remaining"),
                              ("#943fa6", "Today")):
@@ -569,8 +573,9 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
     return WikiDocument(content, "html", None, policy)
 
 
-def _chart_query(route, query, queries_enabled):
-    params = _parameters(query, extra=(*OPTIONS, *RANGE_INPUTS, *DISPLAY))
+def _chart_query(route, query, queries_enabled, *, browser=False):
+    extra = (*OPTIONS, *RANGE_INPUTS, *DISPLAY)
+    params = _parameters(query, extra=extra + ("author_id",) if browser else extra)
     ranges = extract_ranges(params)
     display = display_inputs(params)
     for name in display:
@@ -587,13 +592,13 @@ def _chart_query(route, query, queries_enabled):
 
 
 def read_gantt(path, route, query, nometa, origin, thumbnails, language, *, credential, queries_enabled,
-               preferences_enabled=False, query_writes=False):
-    chart = _chart_query(route, query, queries_enabled)
+               preferences_enabled=False, query_writes=False, session=None):
+    chart = _chart_query(route, query, queries_enabled, browser=session is not None)
     fmt = route["format"]
     result = read_issues(path, {"id": None, "key": chart.key}, chart.filters, False, origin, thumbnails, language,
-                         credential=credential, issue_ids=chart.ids, gantt=True,
+                         credential=credential, issue_ids=chart.ids, gantt=True, session=session,
                          render_list=partial(_render, chart=chart, fmt=fmt, preferences_enabled=preferences_enabled,
-                                             queries_enabled=queries_enabled, query_writes=query_writes))
+                                             queries_enabled=queries_enabled, query_writes=query_writes, session=session))
     if fmt in ("pdf", "png"):
         # Release the authenticated SQLite snapshot before starting a rendering process.
         stem, document = result
