@@ -188,6 +188,7 @@ class BrowserSession:
     project_files: bool = False
     wiki_mode: str = "off"
     wiki_admin: bool = False
+    content_files: frozenset[str] = frozenset()
 
     @property
     def time_writable(self):

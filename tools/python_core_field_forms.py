@@ -10,7 +10,7 @@ from python_core_projects import InvalidProjectQuery
 from python_core_role_admin import _check
 from python_core_time_html import _hidden
 from python_core_wiki_render import _start
-from python_core_workflow_forms import CSS, confirm, form
+from python_core_workflow_forms import CSS, confirm, project_form
 from python_core_writes import identifier
 
 STYLE = CSS + """
@@ -108,8 +108,8 @@ def text_input(key, label, value, limit=30, *, required=False):
             + (" required" if required else "") + "></label>")
 
 
-def deletion(url, rev, message, options=None):
-    parts = ['<details><summary>Delete</summary>', form(url, rev, "delete")]
+def deletion(url, rev, message, options=None, *, session=None):
+    parts = ['<details><summary>Delete</summary>', project_form(url, rev, session, "delete")]
     if options is not None:
         parts.append(_select("reassign_to_id", "Reassign to", {"": "Select replacement", **options}, ""))
     return parts + [confirm(message), '<button class="danger">Delete</button></form></details>']

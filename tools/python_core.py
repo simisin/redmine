@@ -152,6 +152,7 @@ class PythonCore:
                  browser_roadmap_mode: str = "off", browser_project_file_mode: str = "off",
                  browser_wiki_mode: str = "off", browser_wiki_admin_mode: str = "off",
                  my_page_mode: str = "off", overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
+                 browser_news_mode: str = "off", browser_document_mode: str = "off", browser_forum_mode: str = "off",
                  forum_mode: str = "off", forum_write_mode: str = "off",
                  news_mode: str = "off", document_mode: str = "off",
                  file_mode: str = "off", attachment_mode: str = "off", search_mode: str = "off",
@@ -224,6 +225,15 @@ class PythonCore:
         self.browser_wiki_admin = browser_wiki_admin_mode == "manage"
         if self.browser_wiki_admin and not browser_wiki_mode.startswith("edit"):
             raise ValueError("Browser Wiki management requires the browser editor")
+        content_modes = {"news": browser_news_mode, "documents": browser_document_mode, "messages": browser_forum_mode}
+        self.browser_content = {key: mode for key, mode in content_modes.items() if mode != "off"}
+        if self.browser_content and not self.browser_projects:
+            raise ValueError("Browser content requires browser projects")
+        if any(mode not in ("read", "edit", "read+files", "edit+files") for mode in self.browser_content.values()):
+            raise ValueError("Invalid browser content mode")
+        self.browser_content_files = frozenset(key for key, mode in content_modes.items() if mode.endswith("+files"))
+        if self.browser_content_files and files is None:
+            raise ValueError("Browser content files require attachment storage")
         self.browser_wiki_mode = browser_wiki_mode
         self.browser_wiki_files = browser_wiki_mode.endswith("+files")
         if self.browser_wiki_files and files is None:
@@ -373,7 +383,7 @@ class PythonCore:
             download = None
             if (self.download_mode != "off" or self.browser_issue_files != "off"
                     or self.browser_time_mode == "edit+files" or self.browser_project_file_mode != "off"
-                    or self.browser_wiki_files):
+                    or self.browser_wiki_files or self.browser_content_files):
                 download = DOWNLOAD_PATH.fullmatch(scope["path"])
                 if not download and self.thumbnails != "none":
                     download = PREVIEW_PATH.fullmatch(scope["path"])
@@ -426,8 +436,12 @@ class PythonCore:
         use_roadmap = use_projects and self.browser_roadmap_mode != "off"
         use_files = use_projects and self.browser_project_file_mode != "off"
         file_page = PROJECT_FILES.fullmatch(path) if use_files or self.file_mode != "off" else None
-        content = content_route(path, scope.get("query_string", b""), self.news_mode, self.document_mode)
-        forum = forum_route(path, scope.get("query_string", b"")) if self.forum_mode != "off" else None
+        local_content = self.browser_content if use_projects else {}
+        content = content_route(path, scope.get("query_string", b""), local_content.get("news", self.news_mode),
+                                local_content.get("documents", self.document_mode))
+        forum = (forum_route(path, scope.get("query_string", b""))
+                 if "messages" in local_content or self.forum_mode != "off" else None)
+        browser_content = local_content.get("messages" if forum else content["module"]) if forum or content else None
         streaming = (binary or forum_upload(forum, method, headers) or content and content["upload"]
                      or file_page and method == "POST" and not file_page["id"])
         field_page = FIELD_ADMIN.fullmatch(path) if self.field_admin_mode != "off" else None
@@ -470,6 +484,7 @@ class PythonCore:
         personal = MY_PAGE.fullmatch(path) if self.my_page_mode != "off" or dashboard_enabled else None
         browser_download = download and not header_auth and (
             self.browser_issue_files != "off" or self.browser_time_mode == "edit+files" or use_files or self.browser_wiki_files
+            or self.browser_content_files
         )
         browser_upload = None
         if not header_auth and self.browser_issue_files == "read+write":
@@ -549,7 +564,7 @@ class PythonCore:
         menu = (use_actions or self.issue_mode != "off") and (path == "/issues/context_menu" or menu_watch)
         browser_actions = use_actions and bool(menu or delete_form or bulk)
         browser_editor = (browser_query or browser_time or browser_actions or browser_project is not None
-                          or browser_settings or browser_members or browser_roadmap or browser_files)
+                          or browser_settings or browser_members or browser_roadmap or browser_files or browser_content)
         if session_issues or self.issue_mode != "off":
             if can_update:
                 issue_form = ISSUE_EDITOR_PATH.fullmatch(path)
@@ -791,6 +806,8 @@ class PythonCore:
             allowed += ("POST",) if relation["issue"] else ("DELETE",)
         elif resource_write:
             allowed += ("POST",) if resource["index"] else ("PUT", "PATCH", "DELETE")
+        if browser_content:
+            allowed = tuple(verb for verb in allowed if verb in ("GET", "HEAD", "POST"))
         if method not in allowed:
             return await respond(405, extra=((b"allow", ", ".join(allowed).encode()),))
         length = 0
@@ -1010,7 +1027,7 @@ class PythonCore:
                             self.host, headers, credential, dashboard_enabled, self.browser_schedules,
                             self.browser_agile_mode, self.browser_issue_files, self.browser_time_mode, self.browser_queries,
                             self.browser_actions, bool(self.browser_projects), use_roadmap, use_files,
-                            self.browser_wiki_mode, self.browser_wiki_admin,
+                            self.browser_wiki_mode, self.browser_wiki_admin, self.browser_content_files,
                         )
                     if browser_upload or wiki_stream:
                         if self.uploads.locked():
@@ -1029,6 +1046,19 @@ class PythonCore:
                             self.files if self.browser_wiki_files else None,
                         )
                         return await respond(*result)
+                    if browser_content:
+                        writable = browser_content.startswith("edit")
+                        can_upload = browser_content == "edit+files"
+                        common = dict(writable=writable, storage=self.files if can_upload else None,
+                                      downloads=browser_content.endswith("+files"), wiki=use_wiki,
+                                      issues=self.browser_issues, thumbnails=self.thumbnails, session=session)
+                        options = ForumOptions(**common) if forum else ContentOptions(comments=writable, upload=can_upload, **common)
+                        handler = forums if forum else content_page
+                        result = await handler(self.database, None, forum or content, method, raw_query, language,
+                                               headers, self.host, options, receive, length, self.uploads, bytes(payload))
+                        if result is None:
+                            return
+                        return await respond(*browser_response(result, workspace=session))
                     if browser_files:
                         result = await project_files(
                             self.database, None, file_page, method, raw_query, language, headers, self.host,
@@ -1057,7 +1087,7 @@ class PythonCore:
                         )
                         return await respond(*browser_response(result))
                     if browser_project:
-                        enabled = {"directory", "overview", "activity"}
+                        enabled = {"directory", "overview", "activity", *local_content}
                         if use_settings:
                             enabled.add("settings")
                         if use_members:
@@ -1567,6 +1597,9 @@ def create_app() -> PythonCore:
         browser_project_settings_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_SETTINGS_MODE", "off"),
         browser_membership_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MEMBERSHIP_MODE", "off"),
         browser_wiki_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_WIKI_ADMIN_MODE", "off"),
+        browser_news_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_NEWS_MODE", "off"),
+        browser_document_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_DOCUMENT_MODE", "off"),
+        browser_forum_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_FORUM_MODE", "off"),
         browser_wiki_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_WIKI_MODE", "off"),
         browser_roadmap_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ROADMAP_MODE", "off"),
         browser_project_file_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_FILE_MODE", "off"),

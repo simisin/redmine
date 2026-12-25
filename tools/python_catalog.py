@@ -1099,6 +1099,12 @@ def browser_snapshot(path: Path, operation: WriteOperation):
                      WriteOperation.CREATE_VERSION, WriteOperation.UPDATE_VERSION, WriteOperation.DELETE_VERSION,
                      WriteOperation.CLOSE_VERSIONS, WriteOperation.CREATE_CATEGORY, WriteOperation.UPDATE_CATEGORY,
                      WriteOperation.DELETE_CATEGORY, WriteOperation.UPLOAD_FILES, WriteOperation.REMOVE_FILE,
+                     WriteOperation.CREATE_NEWS, WriteOperation.UPDATE_NEWS, WriteOperation.DELETE_NEWS,
+                     WriteOperation.CREATE_NEWS_COMMENT, WriteOperation.DELETE_NEWS_COMMENT, WriteOperation.UPLOAD_NEWS,
+                     WriteOperation.CREATE_DOCUMENT, WriteOperation.UPDATE_DOCUMENT, WriteOperation.DELETE_DOCUMENT,
+                     WriteOperation.UPLOAD_DOCUMENT, WriteOperation.CREATE_BOARD, WriteOperation.UPDATE_BOARD,
+                     WriteOperation.DELETE_BOARD, WriteOperation.FOLLOW_FORUM, WriteOperation.CREATE_MESSAGE,
+                     WriteOperation.UPDATE_MESSAGE, WriteOperation.DELETE_MESSAGE,
                      WriteOperation.SAVE_WIKI, WriteOperation.RENAME_WIKI, WriteOperation.PROTECT_WIKI,
                      WriteOperation.DELETE_WIKI, WriteOperation.DELETE_WIKI_REVISION, WriteOperation.DOWNLOAD):
         # Allow only the selected mutation and the timestamp update for the active session.

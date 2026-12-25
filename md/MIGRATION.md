@@ -540,6 +540,35 @@ the form and check the current data before retrying. To disable
 management, set its mode to `off`. To disable all browser Wiki access,
 set both modes to `off` and restart.
 
+### Browser news, documents and forums
+
+Enable [browser projects](#browser-projects) on a disposable, plugin-free
+SQLite copy. Configure each area separately and restart the service.
+
+| Variable | Pages and actions |
+| --- | --- |
+| `REDMINE_PYTHON_CORE_BROWSER_NEWS_MODE` | Global and project news, articles and comments |
+| `REDMINE_PYTHON_CORE_BROWSER_DOCUMENT_MODE` | Project documents, categories, sorting and supported custom fields |
+| `REDMINE_PYTHON_CORE_BROWSER_FORUM_MODE` | Forums, topics, replies, quotes, previews, watches and moderation |
+
+Each variable defaults to `off`. Use `read` for browsing or `edit` for
+permission-checked changes. Use `read+files` or `edit+files` with
+[bound attachment storage](#binary-uploads-and-attachment-writes) for
+downloads belonging to that area. Uploads and deletion of records with
+attached files require `edit+files`. Wiki inclusions follow the separate
+[browser Wiki](#browser-wiki) setting.
+
+Open a project overview and follow **News**, **Documents** or **Forums**.
+Forms use same-origin HTTPS POSTs and session tokens bound to the action
+and revision. Reload after a 409. API clients still need their own header
+modes. Leave unmarked API routes and plugin traffic on their existing
+authentication paths.
+
+Before enabling writes, prepare [content notifications](#news-and-document-notifications),
+[news webhooks](#news-webhooks) and [forum mail](#project-forums-in-html)
+as applicable. Local edits can enqueue events with REST disabled. Check
+worker requirements and verify delivery separately before relying on it.
+
 ### Browser issue reads
 
 After setting up [local browser sign-in](#local-browser-authentication), set
@@ -1379,6 +1408,8 @@ Enable `REDMINE_PYTHON_CORE_PREFERENCE_WRITE_MODE` separately to bookmark projec
 
 ### Project forums in HTML
 
+For local login, see [browser forums](#browser-news-documents-and-forums).
+
 On a plugin-free SQLite copy, set `REDMINE_PYTHON_CORE_FORUM_MODE` to the required HTTPS authentication mode. Use `/projects/{project}/boards` for the forum tree, `/projects/{project}/boards/{id}` for topics and `/boards/{board}/topics/{id}` for messages. A single forum opens directly. Topic pages accept `page` or a reply ID in `r`. Board sorting supports `created_on`, `updated_on` and `replies`, with pinned topics first.
 
 Enable `REDMINE_PYTHON_CORE_FORUM_WRITE_MODE` for same-origin forms. Forum management at `/projects/{project}/settings/boards` requires `manage_boards`. Authors need the relevant own-message grant or moderator permission to edit or delete. Moving a message moves its thread within the same project. A locked topic cannot receive replies. The editor supports quotes, a separate preview, and optional multipart files through the configured attachment write mode and bound storage. Downloads require the download mode. Each submitted text field is limited to 32 KiB. Boards and bulk operations use the standalone row limits. A topic exceeding the revision budget of 2,048 rows or 8 MiB of text per input set remains readable in pages. Use Rails for changes to such topics.
@@ -1393,6 +1424,8 @@ python3 tools/python_core_forum_mail.py deliver-next "$REDMINE_PYTHON_CORE_SQLIT
 Posting subscribes the author to the topic. Delivery rechecks membership, topic and forum watchers, email preferences, address and current post ownership. HTML email escapes the message source. Rails retains anonymous and Atom access, plugin callbacks, reaction controls, partial quote scripts and management of other users' subscriptions. Test both membership changes and stale forms before enabling a project.
 
 ### News and documents in HTML
+
+For local login, see [browser news and documents](#browser-news-documents-and-forums).
 
 On a standalone SQLite copy, enable `REDMINE_PYTHON_CORE_NEWS_MODE` or `REDMINE_PYTHON_CORE_DOCUMENT_MODE` for the required HTTPS credential type. Open `/news`, `/projects/{project}/news`, `/projects/{project}/documents`, `/news/{id}` or `/documents/{id}`. The news list supports `page` and `limit`. Documents group by category, date, title or the author of the latest attachment. The global news creation link opens a project chooser.
 
@@ -1532,7 +1565,7 @@ Create a document with `{"document":{"title":"Guide","category_id":1}}`. Omit th
 
 For staged files, pass an `uploads` array inside the record or a single top-level `attachments` collection. Use the token from a [binary upload](#binary-uploads-and-attachment-writes) on the same test copy. Only the uploader can claim an unbound attachment. A repeated, unavailable or disallowed file returns 422 without saving the record. Verify the record, watcher, custom values and attachment links together after a failed request. Run `bundle exec rails test test/integration/api_test/python_core_test.rb -i '/content_write|content_OAuth/'` with the test SQLite database to compare responses and stored rows.
 
-Keep browser sessions and multipart requests on Rails. Initialize the [news webhook queue](#news-webhooks) before testing news writes with webhooks enabled. Deleting a record with linked files or creating one with uploads and notifications requires [initialized attachment writes](#binary-uploads-and-attachment-writes) for the same credential type.
+For local sessions and multipart forms, see [browser news and documents](#browser-news-documents-and-forums). Initialize the [news webhook queue](#news-webhooks) before testing news writes with webhooks enabled. Deleting a record with linked files or creating one with uploads and notifications requires [initialized attachment writes](#binary-uploads-and-attachment-writes) for the same credential type.
 
 #### News comments
 
