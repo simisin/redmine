@@ -8548,6 +8548,177 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                                     document_write_mode=mode, document_attachment_mode=mode, files=root,
                                     download_mode=mode, attachment_write_mode=mode)
 
+    def _browser_content_login(self):
+        credentials = self._forum_credentials()
+        self.db.executescript("""
+            ALTER TABLE users ADD COLUMN hashed_password TEXT;
+            ALTER TABLE users ADD COLUMN salt TEXT;
+            UPDATE users SET language='en' WHERE id=21;
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+        """)
+        return self._local_password(), credentials
+
+    async def test_browser_content_modes_and_authentication(self):
+        password, (oauth, key, _) = self._browser_content_login()
+        for switch in ("browser_news_mode", "browser_document_mode", "browser_forum_mode"):
+            for settings in ({switch: "read"}, {switch: "write", "browser_project_mode": "read"},
+                             {switch: "read+files", "browser_project_mode": "read"}):
+                with self.assertRaises(ValueError):
+                    self._browser(**settings)
+        paths = ("/news/1", "/documents/1", "/boards/1/topics/1")
+        async with self._browser(browser_project_mode="read") as client:
+            for path in paths:
+                self.assertEqual(404, (await client.get(path)).status_code, path)
+        async with self._browser(browser_project_mode="read", browser_news_mode="read", browser_document_mode="read",
+                                 browser_forum_mode="read", news_mode="oauth+api-key") as client:
+            self.assertEqual("/login", (await client.get("/news")).headers["location"])
+            await self._sign_in(client, password)
+            for path in paths:
+                page = await client.get(path)
+                self.assertEqual(200, page.status_code, path)
+                self.assertIn('aria-label="Workspace"', page.text)
+                self.assertNotIn("authenticity_token", page.text)
+                self.assertEqual(405, (await client.delete(path)).status_code)
+                self.assertEqual(403, (await client.get(path, headers={"Sec-Fetch-Site": "cross-site"})).status_code)
+            for path in ("/documents/1/edit", "/news/1/edit", "/boards/1/topics/new", "/projects/1/settings?tab=boards"):
+                self.assertEqual(403, (await client.get(path)).status_code, path)
+            for headers in (oauth, key):
+                self.assertEqual(403, (await client.get("/news/1", headers=headers)).status_code)
+            self.db.executescript("UPDATE settings SET value='1' WHERE name='rest_api_enabled'")
+            client.cookies.clear()
+            self.assertEqual(200, (await client.get("/news/1", headers=key)).status_code)
+
+    async def test_browser_news_comments_revision_origin_and_revocation(self):
+        password, _ = self._browser_content_login()
+        origin = {"Origin": "https://redmine.example"}
+        base = "/projects/cookbook/news"
+        async with self._browser(browser_project_mode="read", browser_news_mode="edit") as client:
+            await self._sign_in(client, password)
+            data = self._project_form_fields(await client.get(base + "/new"))
+            data.update({"news[title]": "Release", "news[description]": "Ready"})
+            self.assertEqual(403, (await client.post(base, data=data)).status_code)
+            self.assertEqual(302, (await client.post(base, headers=origin, data=data)).status_code)
+            path = "/news/8"
+            target = path + "/comments?form=1"
+            comment = self._project_form_fields(await client.get(path)) | {"comment[comments]": "Approved"}
+            edit = self._project_form_fields(await client.get(path + "/edit"))
+            invalid = comment | {"authenticity_token": edit["authenticity_token"]}
+            self.assertEqual(403, (await client.post(target, headers=origin, data=invalid)).status_code)
+            self.assertEqual(302, (await client.post(target, headers=origin, data=comment)).status_code)
+            self.assertEqual(409, (await client.post(target, headers=origin, data=comment)).status_code)
+            detail = await client.get(path)
+            self.assertIn("Approved", detail.text)
+            delete = self._project_form_fields(detail) | {"_method": "delete", "confirm": "1"}
+            url = path + "/comments/5?form=1"
+            self.assertEqual(302, (await client.post(url, headers=origin, data=delete)).status_code)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_news\n' WHERE id=9")
+            self.assertEqual(403, (await client.post(base, headers=origin, data=data)).status_code)
+            self.assertEqual((0,), self.db.execute("SELECT comments_count FROM news WHERE id=8").fetchone())
+
+    async def test_browser_content_files_separate_owners_and_rollback(self):
+        password, (_, _, root) = self._browser_content_login()
+        origin = {"Origin": "https://redmine.example"}
+        downloads = {}
+        async with self._browser(browser_project_mode="read", browser_news_mode="edit+files",
+                                 browser_document_mode="edit+files", files=root) as client:
+            await self._sign_in(client, password)
+            for path in ("/news/2", "/documents/1"):
+                target = path + "/add_attachment?form=1"
+                data = self._project_form_fields(await client.get(path))
+                files = [("files[]", ("notes.txt", path.encode())), ("files[]", ("bad.exe", b"bad"))]
+                before = {p for p in root.rglob("*") if p.is_file()}
+                self.assertEqual(422, (await client.post(target, headers=origin, data=data, files=files)).status_code)
+                self.assertEqual(before, {p for p in root.rglob("*") if p.is_file()})
+                self.assertEqual(302, (await client.post(target, headers=origin, data=data, files=files[:1])).status_code)
+                page = await client.get(path)
+                downloads[path] = page.text.split('">notes.txt</a>')[0].rsplit('href="', 1)[1]
+                self.assertEqual(path.encode(), (await client.get(downloads[path])).content)
+            self.assertEqual(403, (await client.get("/attachments/download/20/plan.txt")).status_code)
+        async with self._browser(browser_project_mode="read", browser_news_mode="read+files",
+                                 browser_document_mode="edit", files=root) as client:
+            await self._sign_in(client, password)
+            self.assertEqual(403, (await client.get(downloads["/documents/1"])).status_code)
+            self.assertNotIn("Delete document", (await client.get("/documents/1")).text)
+            self.assertEqual(b"/news/2", (await client.get(downloads["/news/2"])).content)
+            self.assertNotIn("Add attachments", (await client.get("/news/2")).text)
+            self.db.executescript("DELETE FROM enabled_modules WHERE name='news'")
+            self.assertIn((await client.get(downloads["/news/2"])).status_code, (403, 404))
+
+    async def test_browser_forum_preview_upload_watch_and_delete(self):
+        password, (_, _, root) = self._browser_content_login()
+        origin = {"Origin": "https://redmine.example"}
+        base = "/boards/1/topics"
+        async with self._browser(browser_project_mode="read", browser_forum_mode="edit+files", files=root) as client:
+            await self._sign_in(client, password)
+            board = "/projects/cookbook/boards/1"
+            watch = self._project_form_fields(await client.get(board)) | {"watch": "1"}
+            self.assertEqual(302, (await client.post(board + "/watch", headers=origin, data=watch)).status_code)
+            page = await client.get(base + "/new")
+            fields = self._project_form_fields(page) | {"message[subject]": "Review", "message[content]": "**Ready**"}
+            preview = page.text.split('name="preview_token" value="')[1].split('"')[0]
+            self.assertEqual(403, (await client.post(base + "/preview", headers=origin, data=fields)).status_code)
+            result = await client.post(base + "/preview", headers=origin, data=fields | {"preview_token": preview})
+            self.assertIn("<strong>Ready</strong>", result.text)
+            files = {"files[]": ("topic.txt", b"topic")}
+            invalid = fields | {"authenticity_token": preview}
+            self.assertEqual(403, (await client.post(base + "/new", headers=origin, data=invalid, files=files)).status_code)
+            result = await client.post(base + "/new", headers=origin, data=fields, files=files)
+            thread = result.headers["location"]
+            page = await client.get(thread)
+            download = page.text.split('">topic.txt</a>')[0].rsplit('href="', 1)[1]
+            self.assertEqual(b"topic", (await client.get(download)).content)
+            delete = self._project_form_fields(page) | {"confirm": "1"}
+            self.assertEqual(302, (await client.post(thread + "/destroy", headers=origin, data=delete)).status_code)
+            self.assertEqual(404, (await client.get(download)).status_code)
+
+    async def test_browser_forum_attachment_deletion_requires_storage(self):
+        password, (_, _, root) = self._browser_content_login()
+        origin = {"Origin": "https://redmine.example"}
+        board, topic = "/projects/cookbook/boards/1", "/boards/1/topics/1"
+        self.db.executescript("DELETE FROM boards WHERE id=2")
+        async with self._browser(browser_project_mode="read", browser_forum_mode="edit+files", files=root) as client:
+            await self._sign_in(client, password)
+            self.assertIn("Manage forums", (await client.get("/projects/cookbook/boards")).text)
+            page = await client.get(topic)
+            data = self._project_form_fields(page, 2) | {"reply[subject]": "Files", "reply[content]": "Details"}
+            result = await client.post(topic + "/replies", headers=origin, data=data, files={"files[]": ("a.txt", b"a")})
+            self.assertEqual(302, result.status_code)
+            delete = self._project_form_fields(await client.get(topic)) | {"confirm": "1"}
+            cookie = client.cookies["__Host-redmine-python"]
+        async with self._browser(browser_project_mode="read", browser_forum_mode="edit") as client:
+            client.cookies.set("__Host-redmine-python", cookie)
+            self.assertNotIn("Delete the forum", (await client.get(board + "/edit")).text)
+            page = await client.get(topic)
+            self.assertEqual(200, page.status_code)
+            self.assertNotIn("Delete topic", page.text)
+            self.assertEqual(1, page.text.count("Delete reply"))
+            self.assertEqual(403, (await client.post(topic + "/destroy", headers=origin, data=delete)).status_code)
+            self.assertIn("a.txt", (await client.get(topic)).text)
+
+    async def test_browser_content_rechecks_upload_permissions(self):
+        password, (_, _, root) = self._browser_content_login()
+        async with self._browser(browser_project_mode="read", browser_document_mode="edit+files",
+                                 browser_forum_mode="edit+files", files=root) as client:
+            await self._sign_in(client, password)
+            for path, target, extra in (("/documents/1", "/documents/1/add_attachment?form=1", {}),
+                                        ("/boards/1/topics/new", "/boards/1/topics/new",
+                                         {"message[subject]": "Test", "message[content]": "Test"})):
+                data = self._project_form_fields(await client.get(path)) | extra
+                request = client.build_request("POST", target, headers={"Origin": "https://redmine.example"},
+                                               data=data, files={"files[]": ("blocked.txt", b"blocked")})
+                payload = await request.aread()
+
+                async def revoke():
+                    yield payload[:50]
+                    module = "documents" if path.startswith("/documents") else "boards"
+                    with self.db:
+                        self.db.execute("DELETE FROM enabled_modules WHERE name=?", (module,))
+                    yield payload[50:]
+
+                headers = {key: request.headers[key] for key in ("content-type", "content-length", "origin")}
+                self.assertEqual(403, (await client.post(target, headers=headers, content=revoke())).status_code)
+                self.assertFalse(self.db.execute("SELECT 1 FROM attachments WHERE filename='blocked.txt'").fetchone())
+
     async def test_content_page_visibility_and_modes(self):
         oauth, key, root = self._page_credentials()
         async with self._account_client() as client:

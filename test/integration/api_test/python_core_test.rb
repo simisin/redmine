@@ -2733,6 +2733,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       headers = {'X-Redmine-API-Key' => token.value}
       results = native_responses(paths, :auth_headers => headers, :writes => writes, :stored_state => sql)
       assert_equal [200, 302] * steps.size, results.pluck('status')
+      assert_browser_content_changes(steps, sql, results)
       Board.transaction do
         paths.zip(writes, results).each do |path, (method, params), result|
           process method.downcase.to_sym, path, :params => params && Rack::Utils.parse_nested_query(URI.encode_www_form(params))
@@ -2775,6 +2776,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     with_settings(:text_formatting => 'none', :notified_events => [], :webhooks_enabled => '0') do
       results = native_responses(paths, :auth_headers => headers, :writes => writes, :stored_state => sql)
       assert_equal [200, 302] * steps.size, results.pluck('status')
+      assert_browser_content_changes(steps, sql, results)
       News.transaction do
         paths.zip(writes, results).each do |path, (method, params), result|
           process method.downcase.to_sym, path, :params => params && Rack::Utils.parse_nested_query(URI.encode_www_form(params))
@@ -9383,6 +9385,16 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  def assert_browser_content_changes(steps, sql, results)
+    changes = steps.map do |source, method, target, params|
+      params = params.merge('_method' => method.downcase) unless method == 'POST'
+      [source, target.sub('/projects/1/', '/projects/ecookbook/'), params]
+    end
+    browser = browser_form_changes(changes, sql, :login => 'admin')
+    assert_equal [302] * changes.size, browser.pluck('status')
+    assert_equal results.each_slice(2).map {|_, write| write['stored_state']}, browser.pluck('stored_state')
+  end
+
   def browser_form_changes(changes, state = nil, login: 'jsmith')
     targets = %w[/login /login]
     requests = [['GET', nil], ['POST', {:username => login, :password => login}]]
@@ -9560,6 +9572,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            browser_project_settings_mode="edit" if browser else "off",
                            browser_membership_mode="edit" if browser else "off",
                            browser_roadmap_mode="edit" if browser else "off",
+                           browser_news_mode="edit" if browser else "off",
+                           browser_document_mode="edit" if browser else "off",
+                           browser_forum_mode="edit" if browser else "off",
                            browser_wiki_mode="edit" if browser and wiki else "off",
                            browser_wiki_admin_mode="manage" if browser and wiki else "off",
                            browser_project_file_mode="read" if browser and downloads else "off",
@@ -9636,12 +9651,13 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                               if 'name="_method" value="patch"' in form:
                                   params["_method"] = "patch"
                                   params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
-                          elif ("/email_addresses" in path or "/memberships" in path or
+                          elif ("/boards" in path or "/news" in path or "/documents" in path or
+                                "/email_addresses" in path or "/memberships" in path or
                                 path.startswith(("/versions/", "/issue_categories/")) or
                                 path.endswith(("/versions", "/close_completed", "/issue_categories")) or
                                 path.startswith("/projects/") and path.count("/") == 2 or
                                 path in ("/my/page", "/my/add_block", "/my/remove_block", "/my/order_blocks")):
-                              forms = form.split(f'<form method="post" action="{path}">')[1:]
+                              forms = form.split(f'<form method="post" action="{target}">')[1:]
                               verb = params.get("_method")
                               form = next(part.split("</form>")[0] for part in forms
                                           if not verb or f'name="_method" value="{verb}"' in part.split("</form>")[0])

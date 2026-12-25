@@ -15,11 +15,13 @@ from python_core_auth import Caller, authenticated_snapshot
 from python_core_content_writes import _bind
 from python_core_field_forms import InvalidField, checked_name, flag, ordered, related, revision
 from python_core_forum_mail import enqueue
+from python_core_issues import editor_snapshot
 from python_core_membership_writes import bounded_rows
 from python_core_project_tree import permitted
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row
 from python_core_resources import resource_permissions
 from python_core_storage import FileChanges
+from python_core_workflow_forms import project_action
 from python_core_writes import WriteResponse, identifier
 
 
@@ -43,7 +45,8 @@ def _history(db, board, topic=None):
         SELECT a.id,a.container_id,a.filename,a.digest,a.filesize,a.description FROM attachments a
         JOIN messages m ON m.id=a.container_id AND a.container_type='Message'
     """ + scope + " ORDER BY a.id")
-    return related(messages), related(files)
+    message_state, file_state = related(messages), related(files)
+    return (message_state, file_state), bool(file_state[0])
 
 
 @dataclass
@@ -97,13 +100,14 @@ class Forum:
 
     def board_revision(self, db, token=None):
         bid = self.board["id"] if self.board else None
-        contents = _history(db, bid) if bid else None
-        return revision(token, self.caller.uid, self.project["id"], bid, related(self.boards.values()), contents)
+        contents, attached = _history(db, bid) if bid else (None, False)
+        return revision(token, self.caller.uid, self.project["id"], bid, related(self.boards.values()), contents), attached
 
     def revision(self, db, token=None):
         tid = self.topic["id"] if self.topic else None
-        history = _history(db, self.board["id"], tid) if tid else None
-        return revision(token, self.caller.uid, self.project["id"], self.board["id"], self.board["name"], tid, history)
+        history, attached = _history(db, self.board["id"], tid) if tid else (None, False)
+        current = revision(token, self.caller.uid, self.project["id"], self.board["id"], self.board["name"], tid, history)
+        return current, attached
 
 
 def access(db, caller, route, writable):
@@ -174,7 +178,10 @@ def _remove(db, storage, ids):
     files = bounded_rows(db, f"""
         SELECT id FROM attachments WHERE container_type='Message' AND container_id IN ({marks}) ORDER BY id
     """, ids)
-    storage.remove(db, [row[0] for row in files])
+    if files:
+        if storage is None:
+            raise ProjectUnavailable
+        storage.remove(db, [row[0] for row in files])
     db.execute(f"DELETE FROM watchers WHERE watchable_type='Message' AND watchable_id IN ({marks})", ids)
     db.execute(f"DELETE FROM reactions WHERE reactable_type='Message' AND reactable_id IN ({marks})", ids)
     db.execute(f"DELETE FROM messages WHERE id IN ({marks})", ids)
@@ -329,11 +336,13 @@ def _save(db, forum, action, fields):
     return target, tid or mid, mid, stamp
 
 
-def preflight(path, credential, route, root):
-    with authenticated_snapshot(path, credential, record_usage=False) as (db, caller):
+def preflight(path, credential, route, options):
+    snapshot = (options.session.snapshot(path) if options.session else
+                authenticated_snapshot(path, credential, record_usage=False))
+    with snapshot as (db, caller):
         forum = access(db, caller, route, True)
         require_post(forum, route["action"] or route["new"])
-        FileChanges(path, root).check(db)
+        FileChanges(path, options.storage).check(db)
         return caller.uid, forum.project["id"]
 
 
@@ -360,11 +369,16 @@ def write(path, credential, route, method, fields, uploads, options, language, i
         "watch": WriteOperation.FOLLOW_FORUM, "new": WriteOperation.CREATE_MESSAGE, "replies": WriteOperation.CREATE_MESSAGE,
         "edit": WriteOperation.UPDATE_MESSAGE, "destroy": WriteOperation.DELETE_MESSAGE,
     }[action]
-    with (ExitStack() as stack, authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
+    with (ExitStack() as stack, editor_snapshot(path, credential, options.session, operation) as (db, caller)):
+        if options.session:
+            options.session.check_form_token(project_action(route[0], verb.lower(), fields.get("revision", "")),
+                                             fields.pop("authenticity_token", ""))
         forum = access(db, caller, route, True)
         if identity and identity != (caller.uid, forum.project["id"]):
             raise ProjectUnavailable
-        storage = stack.enter_context(FileChanges(path, options.storage))
+        storage = None
+        if not options.session or options.storage:
+            storage = stack.enter_context(FileChanges(path, options.storage))
         if action in ("create", "update", "delete"):
             return _board(db, forum, action, fields, storage)
         if action == "watch":

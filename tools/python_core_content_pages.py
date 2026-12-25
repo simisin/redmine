@@ -14,10 +14,12 @@ from python_catalog import MAX_ROWS, WriteOperation
 from python_core_attachment_writes import _check_upload, receive_upload, stage_file
 from python_core_attachments import add_attachments, attachment_type, author_resolver
 from python_core_auth import authenticated_snapshot
+from python_core_browser_sessions import BrowserSession
 from python_core_content_writes import OPERATIONS, _authorize, attach_documents, save_comment, save_content
 from python_core_field_forms import StaleField, related, revision
 from python_core_group_admin import STYLE
-from python_core_issue_bulk_form import page
+from python_core_issue_bulk_form import page, token_input
+from python_core_issues import editor_snapshot
 from python_core_issue_fields import check_custom, custom_html
 from python_core_issue_list import _select
 from python_core_issue_view import issue_markup
@@ -35,7 +37,7 @@ from python_core_time_policy import local_day
 from python_core_user_editor import principal_controls
 from python_core_wiki_export import _render
 from python_core_wiki_render import _start
-from python_core_workflow_forms import confirm, form
+from python_core_workflow_forms import confirm, project_action, project_form
 from python_core_write_fields import _form
 from python_core_writes import WriteResponse, check_form_request, decode_body, identifier, unique_fields
 
@@ -63,6 +65,7 @@ class Options:
     wiki: bool
     issues: bool
     thumbnails: str
+    session: BrowserSession | None = None
 
 
 def content_route(path, query, news_mode, document_mode):
@@ -151,7 +154,7 @@ def _editor(db, caller, route, project, row, options):
     url = f'/{module}/{row["id"]}' if row else base
     values = dict(row) if row else {}
     parts = [_start(title, CSS), f'<a href="{url}">Back</a>', f'<h1>{title}</h1><small>{escape(project["name"])}</small>',
-             form(url, token, "patch" if row else "post"),
+             project_form(url, token, options.session, "patch" if row else "post"),
              f'<label>Title<input name="{name}[title]" required maxlength="{60 if news else 255}" '
              f'value="{escape(values.get("title") or "")}"></label>']
     if news:
@@ -272,8 +275,8 @@ def _picker(db, caller, query, writable):
     return page([_start("New news", CSS), "<h1>Choose a project</h1><ul>", *links, "</ul>"])
 
 
-def _delete_form(url, token, label):
-    return (f'<details><summary>Delete {label}</summary>' + form(url, token, "delete")
+def _delete_form(url, token, label, session):
+    return (f'<details><summary>Delete {label}</summary>' + project_form(url, token, session, "delete")
             + confirm(f"Delete this {label}") + f'<button class="danger">Delete {label}</button></form></details>')
 
 
@@ -321,8 +324,10 @@ def _detail(db, caller, project, grants, route, row, options, language):
             parts.append(f'<li>{label} · {file["filesize"]:,} B {escape(file["description"] or "")}</li>')
         parts.append("</ul>")
     if upload and options.upload:
-        parts.extend([f'<form action="{url}/add_attachment?form=1" method="post" enctype="multipart/form-data">',
-                      _hidden("revision", token), '<label>Files<input type="file" name="files[]" multiple required></label>',
+        target = f"{url}/add_attachment?form=1"
+        parts.extend([f'<form action="{target}" method="post" enctype="multipart/form-data">',
+                      _hidden("revision", token), token_input(options.session, project_action(target, "post", token)),
+                      '<label>Files<input type="file" name="files[]" multiple required></label>',
                       '<label>Description<input name="description" maxlength="255"></label>',
                       '<button>Add attachments</button></form>'])
     if news:
@@ -338,21 +343,22 @@ def _detail(db, caller, project, grants, route, row, options, language):
             author = escape(comment.get("author", {}).get("name", "Anonymous"))
             parts.extend([f'<article id="{key}"><h3>{author}</h3>', (key,)])
             if manage and options.comments:
-                parts.append(_delete_form(f"{url}/comments/{cid}?form=1", token, "comment"))
+                parts.append(_delete_form(f"{url}/comments/{cid}?form=1", token, "comment", options.session))
             parts.append("</article>")
         if active and options.comments and (caller.admin or "comment_news" in grants):
-            parts.extend([form(f"{url}/comments?form=1", token),
+            parts.extend([project_form(f"{url}/comments?form=1", token, options.session),
                           '<label>Comment<textarea name="comment[comments]" required></textarea></label>',
                           "<button>Add comment</button></form>"])
     if delete and options.writable and (not files or options.storage):
-        parts.append(_delete_form(url, token, model.lower()))
+        parts.append(_delete_form(url, token, model.lower(), options.session))
     payload = issue_markup(db, caller, pid, blocks, files if downloads else [], language,
-                           options.wiki, downloads, options.thumbnails, issue_links=options.issues)
+                           options.wiki, options.session.wiki_mode.endswith("+files") if options.session else downloads,
+                           options.thumbnails, issue_links=options.issues)
     return parts, payload
 
 
 def _read(path, credential, route, query, language, options):
-    with authenticated_snapshot(path, credential) as (db, caller):
+    with editor_snapshot(path, credential, options.session) as (db, caller):
         if not route["key"] and not route["id"]:
             if route["new"]:
                 return _picker(db, caller, query, options.writable)
@@ -382,7 +388,10 @@ class Rejected(Exception):
 
 def _write(path, credential, route, method, headers, body, options, language):
     pairs = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=list, max_form_fields=512)
-    fields = unique_fields([(k, v) for k, v in pairs if k in ("_method", "revision", "confirm")])
+    names = {"_method", "revision", "confirm"}
+    if options.session:
+        names.add("authenticity_token")
+    fields = unique_fields([(k, v) for k, v in pairs if k in names])
     values = [(k, v) for k, v in pairs if k not in fields]
     verb = fields.get("_method", method).upper()
     if method != "POST" and verb != method:
@@ -407,7 +416,11 @@ def _write(path, credential, route, method, headers, body, options, language):
         action = "delete" if deleting else "update" if route["id"] else "create"
         operation, permission = OPERATIONS[module][action]
     with (FileChanges(path, options.storage) as storage,
-          authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
+          editor_snapshot(path, credential, options.session, operation) as (db, caller)):
+        if options.session:
+            target = route[0] + ("?form=1" if route["comment"] else "")
+            options.session.check_form_token(project_action(target, verb.lower(), fields.get("revision", "")),
+                                             fields.pop("authenticity_token", ""))
         project, _, row = _record(db, caller, route)
         _, roles = _authorize(db, caller, str(project["id"]), module, permission)
         _, (_, _, controls) = _state(db, caller, project, route, row, fields.get("revision", ""))
@@ -418,6 +431,10 @@ def _write(path, credential, route, method, headers, body, options, language):
             save_comment(db, caller, project, row["id"], row["created_on"],
                          identifier(route["cid"]) if deleting else None, attrs.get("comment[comments]"))
             return WriteResponse(302, location=f'/news/{row["id"]}'.encode())
+        if deleting and options.session and not options.storage and db.execute(
+                "SELECT 1 FROM attachments WHERE container_type=? AND container_id=?",
+                ("News" if news else "Document", row["id"])).fetchone():
+            raise ProjectUnavailable
         attrs = _form(values, "news" if news else "document", multiple_custom=True)
         allowed = {"title", "summary", "description"} if news else {"title", "description", "category_id", "custom_field_values"}
         if attrs.keys() - allowed or not deleting and "title" not in attrs:
@@ -441,21 +458,27 @@ def _upload_access(db, caller, route):
     return project, row
 
 
-def _preflight(path, credential, route, root):
-    with authenticated_snapshot(path, credential, record_usage=False) as (db, caller):
+def _preflight(path, credential, route, options):
+    snapshot = (options.session.snapshot(path) if options.session else
+                authenticated_snapshot(path, credential, record_usage=False))
+    with snapshot as (db, caller):
         project, _ = _upload_access(db, caller, route)
-        FileChanges(path, root).check(db)
+        FileChanges(path, options.storage).check(db)
         return caller.uid, project["id"]
 
 
-def _upload(path, credential, route, root, identity, headers, body, language):
-    fields, files = multipart_files(headers, body)
+def _upload(path, credential, route, options, identity, headers, body, language):
+    session = options.session
+    fields, files = multipart_files(headers, body, browser=session is not None)
+    if session:
+        session.check_form_token(project_action(route[0] + "?form=1", "post", fields.get("revision", "")),
+                                 fields.pop("authenticity_token", ""))
     description = fields.get("description", "").strip()
     if fields.keys() - {"revision", "description"} or len(description) > 255 or any(ord(c) < 32 for c in description):
         raise InvalidProjectQuery
     news = route["module"] == "news"
     operation = WriteOperation.UPLOAD_NEWS if news else WriteOperation.UPLOAD_DOCUMENT
-    with (ExitStack() as stack, authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
+    with (ExitStack() as stack, editor_snapshot(path, credential, session, operation) as (db, caller)):
         project, row = _upload_access(db, caller, route)
         if identity != (caller.uid, project["id"]):
             raise ProjectUnavailable
@@ -466,7 +489,7 @@ def _upload(path, credential, route, root, identity, headers, body, language):
             error = _check_upload(db, caller, len(content), name, media, "json", language)
             if error:
                 raise Rejected(error)
-            storage = stack.enter_context(FileChanges(path, root))
+            storage = stack.enter_context(FileChanges(path, options.storage))
             aid, digest = stage_file(db, storage, caller.uid, content, name, media)
             uploads.append({"token": f"{aid}.{digest}", "description": description})
         if news:
@@ -496,11 +519,11 @@ async def content_page(path, credential, route, method, query, language, headers
         if slots.locked():
             return WriteResponse(503)
         async with slots:
-            identity = await asyncio.to_thread(_preflight, path, credential, route, options.storage)
+            identity = await asyncio.to_thread(_preflight, path, credential, route, options)
             data = await receive_upload(receive, length)
             if not isinstance(data, bytearray):
                 return data
-            return await asyncio.to_thread(_upload, path, credential, route, options.storage, identity, headers, data, language)
+            return await asyncio.to_thread(_upload, path, credential, route, options, identity, headers, data, language)
     except StaleField:
         return page([_start("Changes detected", CSS), "<h1>Reload this page before continuing.</h1>"], 409)
     except Rejected as exc:

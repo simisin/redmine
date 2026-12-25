@@ -83,6 +83,8 @@ def _browser_file(db, row, session):
     kind, owner = row["container_type"], row["container_id"]
     if owner is None:
         return kind is None and (session.issue_files == "read+write" or session.wiki_mode == "edit+files")
+    if kind in ("News", "Document", "Message"):
+        return {"News": "news", "Document": "documents", "Message": "messages"}[kind] in session.content_files
     if kind == "WikiPage":
         return session.wiki_mode.endswith("+files")
     if kind in ("Project", "Version"):

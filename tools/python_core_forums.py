@@ -11,11 +11,12 @@ from urllib.parse import urlencode
 
 from python_core_attachment_writes import receive_upload
 from python_core_attachments import add_attachments, author_resolver
-from python_core_auth import authenticated_snapshot
+from python_core_browser_sessions import BrowserSession
 from python_core_content_pages import CSS as CONTENT_STYLE
 from python_core_field_forms import InvalidField, StaleField, deletion, revision, text_input
 from python_core_forum_writes import ThreadLimit, access, preflight, require_post, watching, write
-from python_core_issue_bulk_form import page
+from python_core_issue_bulk_form import page, token_input
+from python_core_issues import editor_snapshot
 from python_core_issue_list import _select
 from python_core_issue_view import issue_markup, markup_files
 from python_core_project_files import MAX_REQUEST, multipart_files
@@ -23,7 +24,7 @@ from python_core_projects import InvalidProjectQuery, ProjectUnavailable, pagina
 from python_core_time_html import _hidden
 from python_core_wiki_export import _render
 from python_core_wiki_render import _start
-from python_core_workflow_forms import confirm, form
+from python_core_workflow_forms import confirm, project_action, project_form
 from python_core_writes import WriteResponse, check_form_request, decode_body, identifier, unique_fields
 
 FORUM = re.compile(
@@ -53,6 +54,7 @@ class Options:
     wiki: bool
     issues: bool
     thumbnails: str
+    session: BrowserSession | None = None
 
 
 def forum_route(path, query):
@@ -87,7 +89,7 @@ def _home(forum, title):
             f'<small>{escape(forum.project["name"])}</small></nav>']
 
 
-def _watch(db, forum):
+def _watch(db, forum, session):
     if not forum.writable:
         return ""
     if forum.topic:
@@ -97,29 +99,30 @@ def _watch(db, forum):
     uid = forum.caller.uid
     active = watching(db, kind, rid, uid)
     label = "Unwatch" if active else "Watch"
-    return (form(url + "/watch", revision(None, uid, kind, rid, active)) + _hidden("watch", int(not active))
+    return (project_form(url + "/watch", revision(None, uid, kind, rid, active), session) + _hidden("watch", int(not active))
             + f'<button>{label} {"topic" if forum.topic else "forum"}</button></form>')
 
 
-def _board_editor(db, forum):
+def _board_editor(db, forum, options):
+    session = options.session
     if not forum.allows("manage_boards"):
         raise ProjectUnavailable
     board = dict(forum.board) if forum.board else {}
     title = "Edit forum" if board else "New forum"
     base = f"{forum.base()}/boards"
     url = forum.board_url() if board else base
-    token = forum.board_revision(db)
+    token, attached = forum.board_revision(db)
     parent = {"": "Top level"}
     parent.update({str(b["id"]): "— " * depth + b["name"] for b, depth in forum.tree(board.get("id"))})
     parts = _home(forum, title) + [
-        f"<h1>{title}</h1>", form(url, token, "patch" if board else "post"),
+        f"<h1>{title}</h1>", project_form(url, token, session, "patch" if board else "post"),
         text_input("board[name]", "Name", board.get("name"), required=True),
         text_input("board[description]", "Description", board.get("description"), 255, required=True),
         _select("board[parent_id]", "Parent forum", parent, str(board.get("parent_id") or "")),
         text_input("board[position]", "Position", board.get("position"), 8), "<button>Save forum</button></form>",
     ]
-    if board:
-        parts.extend(deletion(url, token, "Delete the forum and all of its messages"))
+    if board and (not session or options.storage or not attached):
+        parts.extend(deletion(url, token, "Delete the forum and all of its messages", session=session))
     return page(parts)
 
 
@@ -174,7 +177,7 @@ def _pages(parts, params, offset, limit, more):
     parts.append("</nav>")
 
 
-def _board(db, forum, query, language):
+def _board(db, forum, query, language, session):
     board = forum.board
     params = query_parameters(query, {"sort", "page", "per_page"})
     order = {"created_on": "m.id", "replies": "m.replies_count", "updated_on": "coalesce(m.last_reply_id,m.id)"}
@@ -197,6 +200,8 @@ def _board(db, forum, query, language):
         parts.append(f'<a href="/boards/{board["id"]}/topics/new">New topic</a>')
     if forum.allows("manage_boards"):
         parts.append(f'<a href="{forum.board_url()}/edit">Edit forum</a>')
+        if session:
+            parts.append(f'<a href="{forum.base()}/settings/boards">Manage forums</a>')
     parts.extend(["</header>", f'<p>{escape(board["description"] or "")}</p>', '<nav aria-label="Sort topics">'])
     for key, label in (("updated_on", "Last activity"), ("created_on", "Created"), ("replies", "Replies")):
         direction = "asc" if params.get("sort", "updated_on:desc") == key + ":desc" else "desc"
@@ -219,7 +224,7 @@ def _board(db, forum, query, language):
                          f'{escape(author)} · {escape(row["last_date"])}</small>')
         parts.append("</article>")
     _pages(parts, params, offset, limit, len(rows) > limit)
-    return page(parts + [_watch(db, forum)])
+    return page(parts + [_watch(db, forum, session)])
 
 
 def _editor(forum, action, token, options, quote=""):
@@ -237,6 +242,7 @@ def _editor(forum, action, token, options, quote=""):
         subject = row.get("subject", "")
     encoding = ' enctype="multipart/form-data"' if options.storage else ""
     parts = [f'<form method="post" action="{url}"{encoding}>', _hidden("revision", token),
+             token_input(options.session, project_action(url, "post", token)),
              text_input(f"{prefix}[subject]", "Subject", subject, 255, required=True)]
     if not reply and forum.allows("edit_messages"):
         for key, label in (("sticky", "Pinned"), ("locked", "Locked")):
@@ -244,14 +250,18 @@ def _editor(forum, action, token, options, quote=""):
         if row:
             choices = {str(b["id"]): b["name"] for b, _ in forum.tree()}
             parts.append(_select("message[board_id]", "Forum", choices, str(board["id"])))
-    parts.append(f'<label>Message<textarea name="{prefix}[content]" required>\n'
-                 f'{escape(row.get("content") or quote)}</textarea></label>')
+    parts.append(f'<label for="message-content">Message</label><textarea id="message-content" name="{prefix}[content]" required>\n'
+                 f'{escape(row.get("content") or quote)}</textarea>')
     if options.storage:
         parts.append('<label>Attachments<input type="file" name="files[]" multiple></label>')
     label = "Post reply" if reply else "Save message" if row else "Post topic"
     preview = f'{base}/preview' + (f'?id={forum.message["id"]}' if forum.message else "")
+    preview_field = ""
+    if options.session:
+        csrf = options.session.form_token(project_action(preview, "post", token))
+        preview_field = f' name="preview_token" value="{csrf}"'
     parts.extend([f'<div class="action"><button>{label}</button>',
-                  f'<button formaction="{preview}" formenctype="application/x-www-form-urlencoded" '
+                  f'<button formaction="{preview}"{preview_field} formenctype="application/x-www-form-urlencoded" '
                   'formtarget="_blank">Preview</button></div></form>'])
     return parts
 
@@ -259,7 +269,8 @@ def _editor(forum, action, token, options, quote=""):
 def _payload(db, forum, blocks, files, options, language):
     downloads = options.downloads and forum.caller.permits_scope("view_project")
     payload = issue_markup(db, forum.caller, forum.project["id"], blocks, [], language,
-                           options.wiki, downloads, options.thumbnails, issue_links=options.issues)
+                           options.wiki, options.session.wiki_mode.endswith("+files") if options.session else downloads,
+                           options.thumbnails, issue_links=options.issues)
     if downloads and files:
         payload["message_files"] = {f"message-{mid}": markup_files(item["attachments"], options.thumbnails)
                                     for mid, item in files.items()}
@@ -287,10 +298,10 @@ def _topic(db, forum, query, options, language, quote):
         f'<a href="{forum.board_url()}">{escape(forum.board["name"])}</a>', f'<h1>{escape(topic["subject"])}</h1>']
     if topic["locked"]:
         parts.append("<p>This topic is locked.</p>")
-    token = None
+    token, attached = None, False
     if forum.allows("add_messages") or any(forum.may_change(a, m) for m in posts for a in ("edit", "delete")):
         try:
-            token = forum.revision(db)
+            token, attached = forum.revision(db)
         except ThreadLimit as exc:
             parts.append(f'<p role="status">{escape(str(exc))}</p>')
     can_reply = token and forum.allows("add_messages") and not topic["locked"]
@@ -316,9 +327,11 @@ def _topic(db, forum, query, options, language, quote):
         if token and forum.may_change("edit", post):
             parts.append(f'<a href="{base}/{mid}/edit">Edit</a>')
         parts.append("</nav>")
-        if token and forum.may_change("delete", post):
+        needs_storage = attached if mid == tid else bool(files[mid]["attachments"])
+        if token and forum.may_change("delete", post) and (not options.session or options.storage or not needs_storage):
             label = "topic and all replies" if mid == tid else "reply"
-            parts.extend([f'<details><summary>Delete {label}</summary>', form(f"{base}/{mid}/destroy", token),
+            parts.extend([f'<details><summary>Delete {label}</summary>',
+                          project_form(f"{base}/{mid}/destroy", token, options.session),
                           confirm(f"Delete this {label}"), '<button class="danger">Delete</button></form></details>'])
         parts.append("</article>")
     _pages(parts, {}, offset, limit, len(replies) > limit)
@@ -330,17 +343,21 @@ def _topic(db, forum, query, options, language, quote):
             quoted = name + " wrote:\n\n" + "\n".join("> " + s for s in (message["content"] or "").splitlines()) + "\n\n"
         parts.append('<h2 id="reply">Reply</h2>')
         parts.extend(_editor(forum, "replies", token, options, quoted))
-    parts.append(_watch(db, forum))
+    parts.append(_watch(db, forum, options.session))
     return parts, _payload(db, forum, blocks, files, options, language)
 
 
 def _read(path, credential, route, query, language, options, preview):
-    with authenticated_snapshot(path, credential) as (db, caller):
+    with editor_snapshot(path, credential, options.session) as (db, caller):
         forum = access(db, caller, route, options.writable)
         if preview is not None:
             if not forum.allows("add_messages") and not forum.allows("edit_messages") and not forum.allows("edit_own_messages"):
                 raise ProjectUnavailable
             params = query_parameters(query, {"id"})
+            if options.session:
+                target = route[0] + (f'?id={identifier(params["id"])}' if "id" in params else "")
+                options.session.check_form_token(project_action(target, "post", preview.get("revision", "")),
+                                                 preview.get("preview_token", ""))
             if "id" in params and not db.execute("SELECT 1 FROM messages WHERE id=? AND board_id=?",
                                                   (identifier(params["id"]), forum.board["id"])).fetchone():
                 raise ProjectUnavailable
@@ -353,14 +370,14 @@ def _read(path, credential, route, query, language, options, preview):
             return _index(db, forum, True, language)
         elif route["board_new"] or route["board_action"] == "edit":
             query_parameters(query, set())
-            return _board_editor(db, forum)
+            return _board_editor(db, forum, options)
         elif route["key"]:
             if not forum.board and len(forum.boards) == 1:
                 forum.board = next(iter(forum.boards.values()))
             if not forum.board:
                 query_parameters(query, set())
                 return _index(db, forum, False, language)
-            return _board(db, forum, query, language)
+            return _board(db, forum, query, language, options.session)
         elif route["new"] or route["action"] == "edit":
             query_parameters(query, set())
             action = route["new"] or route["action"]
@@ -368,7 +385,8 @@ def _read(path, credential, route, query, language, options, preview):
             title = "New topic" if action == "new" else "Edit message"
             parts = _home(forum, title) + [f'<a href="{forum.board_url()}">{escape(forum.board["name"])}</a>',
                                            f"<h1>{title}</h1>"]
-            return page(parts + _editor(forum, action, forum.revision(db), options))
+            token, _ = forum.revision(db)
+            return page(parts + _editor(forum, action, token, options))
         else:
             if route["quote"]:
                 require_post(forum, "quote")
@@ -391,11 +409,12 @@ async def forums(path, credential, route, method, query, language, headers, host
             if slots.locked():
                 return WriteResponse(503)
             async with slots:
-                identity = await asyncio.to_thread(preflight, path, credential, route, options.storage)
+                identity = await asyncio.to_thread(preflight, path, credential, route, options)
                 data = await receive_upload(receive, length)
                 if not isinstance(data, bytearray):
                     return data
-                fields, uploads = await asyncio.to_thread(multipart_files, headers, data, form_names=MESSAGE_FIELDS)
+                fields, uploads = await asyncio.to_thread(multipart_files, headers, data, form_names=MESSAGE_FIELDS,
+                                                          browser=options.session is not None)
                 return await asyncio.to_thread(write, path, credential, route, method, fields, uploads, options, language, identity)
         check_form_request(headers, host)
         fields = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=unique_fields)

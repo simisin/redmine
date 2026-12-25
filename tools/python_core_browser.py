@@ -216,20 +216,23 @@ def _cookie(headers, credential):
     return secret
 
 
-def browser_response(result):
+def browser_response(result, *, workspace=None):
     """Apply local browser headers to shared HTML handlers and their redirects."""
     if isinstance(result, BrowserRedirect):
         return _redirect(result.path, result.cookie)
     if isinstance(result, WriteResponse):
         return result.status, result.body, (*result.response_headers("html"), (b"referrer-policy", b"same-origin"))
+    if workspace:
+        nav = b"<main>" + workspace.workspace_nav().encode()
+        result = replace(result, content=result.content.replace(b"<main>", nav, 1))
     return _document(result)
 
 
 def workspace_session(host, headers, credential, dashboard, schedules, agile_mode, file_mode, time_mode, query_writes,
-                      issue_actions, project_links, roadmap, project_files, wiki_mode, wiki_admin_enabled):
+                      issue_actions, project_links, roadmap, project_files, wiki_mode, wiki_admin_enabled, content_files):
     return BrowserSession(host, _cookie(headers, credential), dashboard, schedules, agile_mode != "off",
                           file_mode, time_mode, query_writes, issue_actions, project_links, roadmap, project_files, wiki_mode,
-                          wiki_admin_enabled)
+                          wiki_admin_enabled, content_files)
 
 
 def browser_wiki_request(database, session, route, method, query, headers, body, language, thumbnails,
