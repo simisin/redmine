@@ -8,13 +8,13 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode
 
 from python_catalog import WriteOperation
-from python_core_auth import authenticated_snapshot
-from python_core_issue_bulk_form import LABELS, STYLE, edit_controls, shared_fields
+from python_core_issue_bulk_form import LABELS, STYLE, bulk_action, edit_controls, shared_fields, token_input
 from python_core_issue_deletion import selected_ids, selection
 from python_core_issue_form import controls, destination_choices
 from python_core_issue_moves import allowed, editable
 from python_core_issue_policy import CORE_FIELDS, workflow
 from python_core_issue_updates import visible_source
+from python_core_issues import editor_snapshot
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
 from python_core_time_policy import default_activity
 from python_core_watchers import eligible_watcher, insert_watcher
@@ -48,7 +48,11 @@ MENU_STYLE = """
 LIST = re.compile(r"(?:/projects/[a-zA-Z0-9_-]{1,100})?/issues(?:/gantt|/calendar)?")
 
 
-def _parse(raw, watching):
+def _watch_action(ids, action):
+    return "/issues/context_menu/watchers:" + action + ":" + ",".join(map(str, sorted(ids)))
+
+
+def _parse(raw, watching, session):
     if len(raw) > 8192:
         raise InvalidProjectQuery
     try:
@@ -65,9 +69,12 @@ def _parse(raw, watching):
     ids = selected_ids(params)
     if watching:
         action = params.get("action")
+        token = params.pop("authenticity_token", "") if session else None
         if columns or action not in ("watch", "unwatch", "add") or set(params) != (
                 {"action", "user_id"} if action == "add" else {"action"}):
             raise InvalidProjectQuery
+        if session:
+            session.check_form_token(_watch_action(ids, action), token)
     elif params.keys() - {"back_url"}:
         raise InvalidProjectQuery
     return ids, params, columns
@@ -77,7 +84,7 @@ def _may_add(sources):
     return all(access.permits(p["id"], "add_issue_watchers") for p, access, _ in sources)
 
 
-def _change(db, caller, sources, params):
+def _change(db, caller, sources, params, session):
     action = params["action"]
     uid = caller.user["id"]
     permission = "delete_issue_watchers" if action == "unwatch" else "add_issue_watchers"
@@ -93,21 +100,26 @@ def _change(db, caller, sources, params):
                        (issue["id"], uid))
         else:
             insert_watcher(db, issue["id"], uid)
-    return WriteResponse(303, location=b"/issues")
+    return WriteResponse(302 if session else 303, location=b"/issues")
 
 
-def _watchers(db, caller, sources, hidden):
+def _watchers(db, caller, sources, hidden, session):
     marks = ",".join("?" for _ in sources)
     watching = db.execute(f"""
         SELECT 1 FROM watchers WHERE watchable_type='Issue' AND user_id=? AND watchable_id IN ({marks}) LIMIT 1
     """, (caller.user["id"], *(i["id"] for _, _, i in sources))).fetchone()
-    start = f'<form action="/issues/context_menu/watchers" method="post">{hidden}'
+    ids = [row["id"] for _, _, row in sources]
+
+    def start(action):
+        token = token_input(session, _watch_action(ids, action))
+        return f'<form action="/issues/context_menu/watchers" method="post">{hidden}{token}'
+
     parts = []
     if caller.permits_scope("delete_issue_watchers" if watching else "add_issue_watchers"):
         action = "unwatch" if watching else "watch"
-        parts.append(f'{start}<button name="action" value="{action}">{action.title()}</button></form>')
+        parts.append(f'{start(action)}<button name="action" value="{action}">{action.title()}</button></form>')
     if _may_add(sources):
-        parts.append(f'<details><summary>Add watcher</summary>{start}'
+        parts.append(f'<details><summary>Add watcher</summary>{start("add")}'
                      '<label>User ID <input name="user_id" inputmode="numeric" required pattern="[1-9][0-9]*"></label>'
                      '<button name="action" value="add">Add watcher</button></form></details>')
     return "".join(parts)
@@ -121,7 +133,7 @@ def choice_buttons(field, label, choices, current):
     return "".join(parts) + "</details>"
 
 
-def _quick(db, sources, hidden, trackers):
+def _quick(db, sources, hidden, trackers, session):
     # Intersect as we go so large choice lists are not retained for every issue.
     required, current = set(), {}
     single = len(sources) == 1
@@ -168,7 +180,8 @@ def _quick(db, sources, hidden, trackers):
                               options_by_value, current.get(fid)))
     if not parts:
         return ""
-    locks = []
+    versions = {row["id"]: row["lock_version"] for _, _, row in sources}
+    locks = [token_input(session, bulk_action(versions, False, True))]
     for _, _, row in sources:
         version = row["lock_version"]
         if type(version) is not int or version < 0:
@@ -178,13 +191,15 @@ def _quick(db, sources, hidden, trackers):
             f'{"".join(parts)}</form>')
 
 
-def _time(db, access, issue):
+def _time(db, access, issue, session):
     if issue["was_closed"] and db.execute(
             "SELECT 1 FROM settings WHERE name='timelog_accept_closed_issues' AND value='0'").fetchone():
         return ""
     choices = controls(db, access, issue, False, True, requested=()).get("time_entry")
     if not choices:
         return ""
+    if session:
+        return f'<a href="/issues/{issue["id"]}/time_entries/new">Log time</a>'
     default = default_activity(db, issue["project_id"], access.uid)
     options = "".join(f'<option value="{key}"{" selected" if key == default else ""}>{escape(name)}</option>'
                       for key, name in choices.items())
@@ -211,7 +226,7 @@ def _subtask(db, access, issue, base, trackers):
     return ""
 
 
-def _render(db, caller, sources, ids, host, columns, back, *, can_edit, can_delete, can_create, can_log, can_watch):
+def _render(db, caller, sources, ids, host, columns, back, session, *, can_edit, can_delete, can_create, can_log, can_watch):
     project, access, issue = sources[0]
     pid = project["id"]
     single = len(ids) == 1
@@ -224,7 +239,8 @@ def _render(db, caller, sources, ids, host, columns, back, *, can_edit, can_dele
     query = escape(urlencode({"ids[]": ids}, doseq=True))
     hidden = "".join(f'<input type="hidden" name="ids[]" value="{iid}">' for iid in ids)
     title = f'#{ids[0]} · {escape(_text(issue["subject"], required=True))}' if single else f"{len(ids)} issues"
-    parts = [_start("Issue actions", STYLE + MENU_STYLE), '<a href="/issues">Issues</a>',
+    parts = [_start("Issue actions", STYLE + MENU_STYLE), session.workspace_nav() if session else "",
+             '<a href="/issues">Issues</a>',
              f'<section id="issue-actions" aria-label="Issue actions"><h2>{title}</h2><nav>']
     edit = active and can_edit and all(editable(a, i) for _, a, i in sources)
     projects, trackers = {}, {}
@@ -251,11 +267,11 @@ def _render(db, caller, sources, ids, host, columns, back, *, can_edit, can_dele
     parts.append(f'</nav><div class="menu-link"><input aria-label="Issue URL" readonly value="{absolute}">'
                  '<button type="button" data-copy-url>Copy link</button></div>')
     if active and can_watch:
-        parts.append(_watchers(db, caller, sources, hidden))
+        parts.append(_watchers(db, caller, sources, hidden, session))
     if active and single and can_log:
-        parts.append(_time(db, access, issue))
+        parts.append(_time(db, access, issue, session))
     if edit:
-        parts.append(_quick(db, sources, hidden, trackers))
+        parts.append(_quick(db, sources, hidden, trackers, session))
     nonce = secrets.token_urlsafe(24)
     parts.append(f'</section><script nonce="{nonce}">{MENU_SCRIPT.read_text(encoding="utf-8")}</script>'
                  '</main></body></html>')
@@ -266,17 +282,17 @@ def _render(db, caller, sources, ids, host, columns, back, *, can_edit, can_dele
     return WikiDocument(content, "html", None, policy)
 
 
-def context_menu(path, method, credential, query, headers, body, *, host, watching, **modes):
+def context_menu(path, method, credential, query, headers, body, *, host, watching, session=None, **modes):
     if method == "POST":
         check_form_request(headers, host)
         if query:
             raise InvalidProjectQuery
-    ids, params, columns = _parse(body if method == "POST" else query, watching)
+    ids, params, columns = _parse(body if method == "POST" else query, watching, session)
     operation = None
     if watching:
         operation = WriteOperation.REMOVE_WATCHER if params["action"] == "unwatch" else WriteOperation.ADD_WATCHER
-    with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
+    with editor_snapshot(path, credential, session, operation) as (db, caller):
         sources = [visible_source(db, caller, iid) for iid in ids]
         if watching:
-            return _change(db, caller, sources, params)
-        return _render(db, caller, sources, ids, host, columns, params.get("back_url", ""), **modes)
+            return _change(db, caller, sources, params, session)
+        return _render(db, caller, sources, ids, host, columns, params.get("back_url", ""), session, **modes)

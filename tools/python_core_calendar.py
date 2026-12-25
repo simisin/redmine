@@ -269,8 +269,8 @@ def _render(db, access, pid, settings, clauses, args, language, *, params, range
     current, today, days, off = _month(db, access, settings, language, options)
     base = f"/projects/{pid}/issues" if pid else "/issues"
     events, count = _events(db, access, pid, settings, clauses, args, days, language, roadmap_enabled,
-                            None if session else base)
-    menus = count and not session
+                            None if session and not session.issue_actions else base)
+    menus = count and (not session or bool(session.issue_actions))
     title = "Calendar"
     query = None
     if "query_id" in params:

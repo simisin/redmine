@@ -83,7 +83,7 @@ def _forest(db, sources, subtasks):
     return forest
 
 
-def bulk_copy(db, path, caller, sources, attrs, options, saving, language):
+def bulk_copy(db, path, caller, sources, attrs, options, saving, language, *, session=None):
     if "private_notes" in attrs or "status_id" in attrs:
         raise InvalidProjectQuery
     projects, trackers, access = destination_choices(db, caller)
@@ -91,12 +91,12 @@ def bulk_copy(db, path, caller, sources, attrs, options, saving, language):
     if required:
         if saving:
             raise ProjectUnavailable
-        return form(db, sources, attrs, copy_fields=[(required, {})], review_only=True)
+        return form(db, sources, attrs, copy_fields=[(required, {})], review_only=True, session=session)
     settings = creation_settings(db)
     choices = _options(db, sources, attrs, settings, access)
     if not saving:
         fields = _controls(db, sources, attrs, projects, trackers, access)
-        return form(db, sources, attrs, copy_fields=fields, options=choices)
+        return form(db, sources, attrs, copy_fields=fields, options=choices, session=session)
 
     enabled = {key for key, value in options.items() if value == "1"}
     if enabled - choices.keys() - {"follow"}:

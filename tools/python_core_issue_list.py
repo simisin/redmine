@@ -180,7 +180,8 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     if pid:
         name = db.execute("SELECT name FROM projects WHERE id=?", (pid,)).fetchone()[0]
         title = _text(name, required=True) + " · Issues"
-    parts = [_start(title, STYLE if session else STYLE + MENU_STYLE)]
+    menus = not session or bool(session.issue_actions)
+    parts = [_start(title, STYLE + MENU_STYLE if menus else STYLE)]
     if session:
         parts.append(session.workspace_nav())
     if pid:
@@ -227,12 +228,12 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     if rows:
         parts.append(table(db, access, rows, settings, resolve, selected, custom, base=base, bulk_enabled=bulk_enabled,
                            copy_enabled=bool(projects), delete_enabled=delete_enabled, thumbnails=thumbnails,
-                           menus=session is None))
+                           menus=menus))
     else:
         parts.append("<p>No issues on this page.</p>")
     nonce = secrets.token_urlsafe(24)
     parts.append(f'<script nonce="{nonce}">{SCRIPT.read_text(encoding="utf-8")}</script>')
-    if not session:
+    if menus:
         parts.append(f'<script nonce="{nonce}">{MENU_SCRIPT.read_text(encoding="utf-8")}</script>')
     parts.append("</main></body></html>")
     content = "".join(parts).encode()

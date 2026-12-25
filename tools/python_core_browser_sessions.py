@@ -182,6 +182,7 @@ class BrowserSession:
     issue_files: str = "off"
     time_mode: str = "off"
     query_writes: bool = False
+    issue_actions: frozenset[str] = frozenset()
 
     @property
     def time_writable(self):

@@ -110,11 +110,23 @@ def _widget(name, label, choices, *, selected=None, clear=None, kind="text", mul
     return f"<div>{html}</div>"
 
 
-def form(db, sources, context, *, empty=False, copy_fields=None, options=None, review_only=False):
+def token_input(session, action):
+    if not session:
+        return ""
+    return f'<input type="hidden" name="authenticity_token" value="{session.form_token(action)}">'
+
+
+def bulk_action(locks, copying, saving):
+    route = "bulk_update" if saving else "bulk_edit"
+    selection = ",".join(f"{iid}:{version}" for iid, version in sorted(locks.items()))
+    return f"/issues/{route}:{'copy' if copying else 'edit'}:{selection}"
+
+
+def form(db, sources, context, *, empty=False, copy_fields=None, options=None, review_only=False, session=None):
     copying = copy_fields is not None
     fields, custom = shared_fields(copy_fields if copying else edit_controls(db, sources, context))
     title = "Bulk copy issues" if copying else "Bulk edit issues"
-    parts = [_start(title, STYLE), '<a href="/issues">Issues</a>',
+    parts = [_start(title, STYLE), session.workspace_nav() if session else "", '<a href="/issues">Issues</a>',
              f'<h1>{title} ({len(sources)})</h1>', '<ul>']
     if empty:
         parts.insert(-1, '<p role="alert">Choose at least one change or enter a note.</p>')
@@ -128,6 +140,7 @@ def form(db, sources, context, *, empty=False, copy_fields=None, options=None, r
         ids.append(f'<input type="hidden" name="ids[]" value="{iid}">'
                    f'<input type="hidden" name="lock_versions[{iid}]" value="{row["lock_version"]}">')
     parts.append("</ul>")
+    locks = {row["id"]: row["lock_version"] for _, _, row in sources}
     hidden = "".join(ids)
     if copying:
         hidden += '<input type="hidden" name="copy" value="1">'
@@ -136,7 +149,8 @@ def form(db, sources, context, *, empty=False, copy_fields=None, options=None, r
                    "A move can also move subtasks. Fields unavailable at the destination are cleared, including file fields.")
         if review_only:
             warning = "Choose an available project or tracker to continue. The current selection cannot be copied as is."
-        parts.append(f'<form action="/issues/bulk_edit" method="post">{hidden}<fieldset><legend>Destination</legend>'
+        token = token_input(session, bulk_action(locks, copying, False))
+        parts.append(f'<form action="/issues/bulk_edit" method="post">{hidden}{token}<fieldset><legend>Destination</legend>'
                      f'<p>Review the destination before filling in changes below. {warning}</p><div class="grid">')
         for name, label in TARGET.items():
             if fields.get(name):
@@ -145,7 +159,8 @@ def form(db, sources, context, *, empty=False, copy_fields=None, options=None, r
     if review_only:
         parts.append('<a href="/issues">Cancel</a>')
         return page(parts)
-    parts.append(f'<form id="bulk_edit_form" action="/issues/bulk_update" method="post">{hidden}')
+    token = token_input(session, bulk_action(locks, copying, True))
+    parts.append(f'<form id="bulk_edit_form" action="/issues/bulk_update" method="post">{hidden}{token}')
     for key, value in context.items():
         label = fields.get(key, {}).get(int(value))
         if not label:
