@@ -7506,6 +7506,44 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native browser wiki management matches Rails protection revisions and child reassignment' do
+    log_user('admin', 'admin')
+    base = '/projects/ecookbook/wiki'
+    protect = "#{base}/CookBook_documentation/protect"
+    revision = "#{base}/CookBook_documentation/3"
+    rename = "#{base}/Another_page/rename"
+    renamed = "#{base}/Browser_guide"
+    attrs = {'wiki_id' => '1', 'title' => 'Browser guide', 'parent_id' => '1', 'redirect_existing_links' => '1'}
+    children = {'todo' => 'reassign', 'reassign_to_id' => '1'}
+    changes = [
+      [protect, protect, {}],
+      ["#{revision}/delete", "#{revision}/delete", {'confirm' => '1'}],
+      [rename, rename, attrs],
+      ["#{renamed}/delete", "#{renamed}/delete", children.merge('confirm' => '1')]
+    ]
+    actions = [
+      [:post, protect, {:protected => '0'}],
+      [:delete, revision, {}],
+      [:post, rename, {:wiki_page => attrs}],
+      [:delete, renamed, children]
+    ]
+    with_settings(:rest_api_enabled => '0') do
+      results = browser_form_changes(changes, WIKI_STATE, :login => 'admin')
+      WikiPage.transaction do
+        actions.zip(results).each do |(method, target, params), result|
+          public_send(method, target, :params => params)
+          assert_response :redirect
+          assert_equal 302, result['status'], target
+          WIKI_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
+            assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, "#{target} #{sql}"
+          end
+        end
+        assert_equal [1, 1], WikiPage.where(:id => [5, 6]).pluck(:parent_id)
+        raise ActiveRecord::Rollback
+      end
+    end
+  end
+
   test 'native browser wiki matches Rails editor revisions with REST disabled' do
     log_user('jsmith', 'jsmith')
     page = WikiPage.find(1)
@@ -9523,6 +9561,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            browser_membership_mode="edit" if browser else "off",
                            browser_roadmap_mode="edit" if browser else "off",
                            browser_wiki_mode="edit" if browser and wiki else "off",
+                           browser_wiki_admin_mode="manage" if browser and wiki else "off",
                            browser_project_file_mode="read" if browser and downloads else "off",
                            browser_issue_actions="menu+watch+delete" if browser else "off",
                            browser_dashboard_mode="edit" if browser else "off",
@@ -9583,6 +9622,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       elif browser:
                           form = response.decode()
                           if path == "/projects" or path.endswith(("/bookmark", "/activity")):
+                              form = form.split(f'<form method="post" action="{path}">')[1].split("</form>")[0]
+                              params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
+                          elif "/wiki/" in path:
                               form = form.split(f'<form method="post" action="{path}">')[1].split("</form>")[0]
                               params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
                           elif "/time_entries" in path or path.endswith(("/queries", "/bulk_update")):

@@ -88,7 +88,7 @@ def _start(title, extra_style=""):
             f'<title>{escape(title)}</title><style>{STYLE}{extra_style}</style></head><body><main>')
 
 
-def _nav(base, export, page=None, edits=False, version=None, create=False, edit=False):
+def _nav(base, export, page=None, edits=False, version=None, create=False, edit=False, actions=None):
     links = [(base + "index", "By title"), (base + "date_index", "By date")]
     if edit:
         url = base + _path(page) + "/edit"
@@ -97,6 +97,8 @@ def _nav(base, export, page=None, edits=False, version=None, create=False, edit=
         links.append((base + "new" + ("?parent=" + quote(page, safe="") if page else ""), "New page"))
     if page and edits:
         links.append((base + _path(page) + "/history", "History"))
+    if actions:
+        links.extend((base + _path(page) + "/" + action, label) for action, label in actions.items())
     if export:
         stem = base + _path(page) if page else base + "export"
         if version:
@@ -859,7 +861,8 @@ def render(pages, project, base, formatting, pdf, multiple, inline, export, edit
     elif inline or pdf:
         output.extend(f'<small>{escape(project)} · v{pages[0]["version"]}</small>'.encode())
         if inline:
-            output.extend(_nav(base, export, pages[0]["title"], edits, version, create, pages[0].get("edit")).encode())
+            output.extend(_nav(base, export, pages[0]["title"], edits, version, create,
+                               pages[0].get("edit"), pages[0].get("actions")).encode())
     if len({title_key(page["title"]) for page in pages}) != len(pages):
         raise ValueError("Ambiguous Wiki link targets")
     targets = HeadingTargets((page["title"] for page in pages) if multiple else (), multiple)

@@ -96,6 +96,7 @@ from python_core_watchers import WATCHER_PATH, change_watchers
 from python_core_writes import MAX_BODY as WRITE_LIMIT
 from python_core_wiki_writes import change_wiki, change_wiki_action
 from python_core_wiki import WIKI_ACTION_PATH, WIKI_PATH, WikiRedirect, encoded_wiki_path, read_wiki
+from python_core_wiki_admin import WIKI_ADMIN_PATH
 from python_core_wiki_editor import EDIT_LIMIT, WIKI_EDITOR_PATH, WIKI_UPLOAD_PATH, wiki_editor, wiki_upload
 from python_core_wiki_export import WIKI_VIEW_PATH, WikiDocument, read_wiki_view
 from python_core_wiki_history import WIKI_HISTORY_PATH, read_wiki_history
@@ -149,7 +150,7 @@ class PythonCore:
                  browser_issue_actions: str = "off", browser_project_mode: str = "off",
                  browser_project_settings_mode: str = "off", browser_membership_mode: str = "off",
                  browser_roadmap_mode: str = "off", browser_project_file_mode: str = "off",
-                 browser_wiki_mode: str = "off",
+                 browser_wiki_mode: str = "off", browser_wiki_admin_mode: str = "off",
                  my_page_mode: str = "off", overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
                  forum_mode: str = "off", forum_write_mode: str = "off",
                  news_mode: str = "off", document_mode: str = "off",
@@ -218,6 +219,11 @@ class PythonCore:
             raise ValueError("Invalid browser Wiki mode")
         if browser_wiki_mode != "off" and not self.browser_projects:
             raise ValueError("Browser Wiki requires browser projects")
+        if browser_wiki_admin_mode not in ("off", "manage"):
+            raise ValueError("Invalid browser Wiki administration mode")
+        self.browser_wiki_admin = browser_wiki_admin_mode == "manage"
+        if self.browser_wiki_admin and not browser_wiki_mode.startswith("edit"):
+            raise ValueError("Browser Wiki management requires the browser editor")
         self.browser_wiki_mode = browser_wiki_mode
         self.browser_wiki_files = browser_wiki_mode.endswith("+files")
         if self.browser_wiki_files and files is None:
@@ -553,8 +559,9 @@ class PythonCore:
                                   not candidate["key"] and new_preview(scope.get("query_string", b""))):
                     issue_form = candidate
                     creating = True
+        wiki_admin = WIKI_ADMIN_PATH.fullmatch(path) if use_wiki and self.browser_wiki_admin else None
         wiki_action = None
-        if self.wiki_action_mode != "off" and method not in ("GET", "HEAD"):
+        if not wiki_admin and self.wiki_action_mode != "off" and method not in ("GET", "HEAD"):
             wiki_action = WIKI_ACTION_PATH.fullmatch(path)
         # Readers that build absolute URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (ISSUE_VIEW_PATH, read_issue_view),
@@ -574,7 +581,7 @@ class PythonCore:
             creating = False
         dynamic = (browser or browser_upload or wiki_stream or related or repository or project or action or resource or queries or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or account_form or emails or fields or watcher or binary or download
-                   or document_upload or comment or wiki_action or editor or issue_form or query_form
+                   or document_upload or comment or wiki_admin or wiki_action or editor or issue_form or query_form
                    or bulk or delete_form or menu or time_page or wizard or admin_page)
         expected = encoded_download_path(download) if download and download.re is DOWNLOAD_PATH else path.encode()
         if repository:
@@ -591,7 +598,7 @@ class PythonCore:
             return await respond(405, extra=((b"allow", b"GET, HEAD"),))
         if issue_view and not browser_issue and self.issue_mode == "off":
             return await respond(404)
-        browser_wiki = None
+        browser_wiki = wiki_admin
         if wiki_edits and editor and not editor["format"]:
             browser_wiki = editor
         elif use_wiki and wiki_view and (reader is read_wiki_view or not linked["format"]):
@@ -599,7 +606,7 @@ class PythonCore:
         browser_editor = browser_editor or browser_wiki
         if wiki_view and not browser_wiki and self.wiki_mode == "off":
             return await respond(404)
-        wiki_route = wiki_stream or editor or wiki_action or (linked if reader is read_wiki or wiki_view else None)
+        wiki_route = wiki_stream or editor or wiki_admin or wiki_action or (linked if reader is read_wiki or wiki_view else None)
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
                 or raw != expected and not (wiki_route and raw == encoded_wiki_path(wiki_route))):
             return await respond(404)
@@ -738,7 +745,9 @@ class PythonCore:
         elif creating and issue_form["copy"]:
             allowed = ("GET", "HEAD")
         elif browser_wiki:
-            if editor:
+            if wiki_admin:
+                allowed += ("POST",)
+            elif editor:
                 allowed = ("POST",) if editor["preview"] else ("GET", "HEAD", "POST")
         elif editor or issue_form:
             allowed = ("POST", "PUT", "PATCH") if (editor or issue_form)["preview"] else ("GET", "HEAD", "POST")
@@ -1001,7 +1010,7 @@ class PythonCore:
                             self.host, headers, credential, dashboard_enabled, self.browser_schedules,
                             self.browser_agile_mode, self.browser_issue_files, self.browser_time_mode, self.browser_queries,
                             self.browser_actions, bool(self.browser_projects), use_roadmap, use_files,
-                            self.browser_wiki_mode,
+                            self.browser_wiki_mode, self.browser_wiki_admin,
                         )
                     if browser_upload or wiki_stream:
                         if self.uploads.locked():
@@ -1557,6 +1566,7 @@ def create_app() -> PythonCore:
         browser_project_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_MODE", "off"),
         browser_project_settings_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_SETTINGS_MODE", "off"),
         browser_membership_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MEMBERSHIP_MODE", "off"),
+        browser_wiki_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_WIKI_ADMIN_MODE", "off"),
         browser_wiki_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_WIKI_MODE", "off"),
         browser_roadmap_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ROADMAP_MODE", "off"),
         browser_project_file_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_FILE_MODE", "off"),

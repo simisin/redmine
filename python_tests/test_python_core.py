@@ -13144,6 +13144,179 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(mode == "read", "Visible guide" in release.text)
                 self.assertNotIn("Private roadmap", release.text)
 
+    def _wiki_admin_login(self):
+        credentials = self._browser_wiki_login()
+        self.db.executescript("""
+            UPDATE roles SET permissions=permissions || '- :protect_wiki_pages\n' WHERE id=9;
+            INSERT INTO enabled_modules(project_id,name) VALUES(2,'wiki');
+            UPDATE member_roles SET role_id=9 WHERE member_id=5;
+            INSERT INTO projects_webhooks VALUES(2,3);
+        """)
+        return credentials
+
+    def _wiki_manager(self, **options):
+        return self._browser(browser_project_mode="read", browser_wiki_admin_mode="manage",
+                             browser_wiki_mode="edit+files" if "files" in options else "edit", **options)
+
+    async def _wiki_submit(self, client, url, form, **fields):
+        return await client.post(url, data=self._project_form_fields(form) | fields,
+                                 headers={"Origin": "https://redmine.example"})
+
+    async def test_browser_wiki_admin_modes_protection_and_stale_forms(self):
+        password, (oauth, key, _) = self._wiki_admin_login()
+        base = "/projects/cookbook/wiki/abc"
+        url = base + "/protect"
+        for mode in ("off", "read"):
+            with self.assertRaises(ValueError):
+                self._browser(browser_project_mode="read", browser_wiki_mode=mode, browser_wiki_admin_mode="manage")
+        with self.assertRaises(ValueError):
+            self._browser(browser_project_mode="read", browser_wiki_mode="edit", browser_wiki_admin_mode="delete")
+        async with self._browser(browser_project_mode="read", browser_wiki_mode="edit") as client:
+            await self._sign_in(client, password)
+            self.assertNotIn("/protect", (await client.get(base)).text)
+            self.assertEqual(404, (await client.get(url)).status_code)
+        async with self._wiki_manager(wiki_action_mode="oauth+api-key") as client:
+            self.assertEqual("/login", (await client.get(url)).headers["location"])
+            await self._sign_in(client, password)
+            for suffix in ("", "/history", "/2", ".html"):
+                view = await client.get(base + suffix)
+                self.assertEqual(200, view.status_code)
+                self.assertEqual(not suffix, ">Protect</a>" in view.text)
+                self.assertEqual(suffix == "/history", 'href="2/delete"' in view.text)
+            form = await client.get(url)
+            fields = self._project_form_fields(form)
+            self.assertEqual(405, (await client.delete(url)).status_code)
+            for invalid in (oauth, key, {"Origin": "https://other.example"}, {}):
+                self.assertEqual(403, (await client.post(url, data=fields, headers=invalid)).status_code)
+            self.assertEqual(403, (await self._wiki_submit(client, base + "/delete", form, confirm="1")).status_code)
+            self.assertEqual(400, (await self._wiki_submit(client, url, form, protected="1")).status_code)
+            self.assertEqual(302, (await self._wiki_submit(client, url, form)).status_code)
+            self.assertEqual(409, (await self._wiki_submit(client, url, form)).status_code)
+            self.assertIn(">Unprotect</a>", (await client.get(base)).text)
+            self.assertEqual(302, (await self._wiki_submit(client, url, await client.get(url))).status_code)
+            self.db.executescript("UPDATE roles SET permissions=replace(permissions,':protect_wiki_pages','') WHERE id=9;")
+            self.assertEqual(403, (await self._wiki_submit(client, url, form)).status_code)
+            self.assertEqual((0,), self.db.execute("SELECT protected FROM wiki_pages WHERE id=2").fetchone())
+            self.assertEqual((2,), self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone())
+
+    async def test_browser_wiki_admin_move_parent_redirect_and_recheck_target(self):
+        password, _ = self._wiki_admin_login()
+        base = "/projects/cookbook/wiki/"
+        url = base + "abc/rename"
+        async with self._wiki_manager() as client:
+            await self._sign_in(client, password)
+            form = await client.get(url)
+            self.assertIn('name="wiki_id"', form.text)
+            attrs = dict(wiki_id="2", parent_id="3", title="New guide", redirect_existing_links="1")
+            self.assertEqual(409, (await self._wiki_submit(client, url, form, **attrs)).status_code)
+            target = await client.get(url + "?wiki_id=2")
+            self.assertIn("Hidden", target.text)
+            self.assertEqual(422, (await self._wiki_submit(client, url, target, **attrs)).status_code)
+            self.db.executescript("UPDATE member_roles SET role_id=8 WHERE member_id=5;")
+            self.assertEqual(403, (await self._wiki_submit(client, url, target, **attrs, confirm="1")).status_code)
+            self.assertEqual((1, "abc"), self.db.execute("SELECT wiki_id,title FROM wiki_pages WHERE id=2").fetchone())
+            self.db.executescript("UPDATE member_roles SET role_id=9 WHERE member_id=5;")
+            moved = await self._wiki_submit(client, url, target, **attrs, confirm="1", is_start_page="1")
+            self.assertEqual(302, moved.status_code)
+            self.assertEqual("/projects/private/wiki/New_guide", moved.headers["location"])
+            self.assertEqual((2, "New_guide", 3), self.db.execute(
+                "SELECT wiki_id,title,parent_id FROM wiki_pages WHERE id=2").fetchone())
+            self.assertEqual(("New_guide",), self.db.execute("SELECT start_page FROM wikis WHERE id=2").fetchone())
+            self.assertEqual(302, (await client.get(base + "abc")).status_code)
+            self.assertEqual(404, (await self._wiki_submit(client, url, target, **attrs, confirm="1")).status_code)
+            self.assertEqual([(2,)], self.db.execute("SELECT project_id FROM python_webhook_deliveries").fetchall())
+
+    async def test_browser_wiki_admin_checks_protected_descendants_in_both_projects(self):
+        password, _ = self._wiki_admin_login()
+        self.db.executescript("""
+            INSERT INTO wiki_pages(id,wiki_id,title,parent_id,protected) VALUES(4,1,'Child',2,1);
+            UPDATE projects SET name='Same name' WHERE id IN (1,2);
+            UPDATE roles SET permissions=permissions || '- :rename_wiki_pages\n' WHERE id=8;
+        """)
+        path = "/projects/cookbook/wiki/abc/rename"
+        async with self._wiki_manager() as client:
+            await self._sign_in(client, password)
+            destination = path + "?wiki_id=2"
+            form = await client.get(destination)
+            self.assertIn("Same name (#1)", form.text)
+            self.assertIn("Save in Same name (#2)", form.text)
+            self.assertIn("Attachments in this branch · 1", form.text)
+            for project in (2, 1):
+                self.db.execute("""
+                    UPDATE member_roles SET role_id=CASE WHEN member_id IN
+                    (SELECT id FROM members WHERE project_id=?) THEN 8 ELSE 9 END
+                    WHERE member_id IN (SELECT id FROM members WHERE user_id=21)
+                """, (project,))
+                self.db.commit()
+                self.assertEqual(403, (await client.get(destination)).status_code)
+                denied = await self._wiki_submit(client, path, form, wiki_id="2", title="Guide", parent_id="", confirm="1")
+                self.assertEqual(403, denied.status_code)
+                self.assertEqual([(1,), (1,)], self.db.execute("SELECT wiki_id FROM wiki_pages WHERE id IN (2,4)").fetchall())
+
+    async def test_browser_wiki_admin_revision_removal_and_attachment_guard(self):
+        password, _ = self._wiki_admin_login()
+        self.db.executescript("UPDATE wiki_content_versions SET wiki_content_id=13 WHERE page_id=3;")
+        base = "/projects/cookbook/wiki/abc"
+        async with self._wiki_manager() as client:
+            await self._sign_in(client, password)
+            older = base + "/2/delete"
+            latest = base + "/3/delete"
+            previous = await client.get(older)
+            form = await client.get(latest)
+            self.assertIn("restores the previous", form.text)
+            self.assertEqual(422, (await self._wiki_submit(client, latest, form)).status_code)
+            self.assertEqual(403, (await self._wiki_submit(client, latest, previous, confirm="1")).status_code)
+            result = await self._wiki_submit(client, latest, form, confirm="1")
+            self.assertEqual(302, result.status_code)
+            self.assertEqual(base + "/history", result.headers["location"])
+            self.assertEqual((2, "Previous"), self.db.execute("SELECT version,text FROM wiki_contents WHERE page_id=2").fetchone())
+            self.assertEqual(409, (await self._wiki_submit(client, older, previous, confirm="1")).status_code)
+            final = await client.get(older)
+            self.assertIn("final revision", final.text)
+            self.assertIn("Enable Wiki file editing", final.text)
+            self.assertNotIn('name="authenticity_token"', final.text)
+            async with self._wiki_manager(files=self.path.parent / "files") as enabled:
+                enabled.cookies.update(client.cookies)
+                review = await enabled.get(older)
+                self.assertEqual(403, (await self._wiki_submit(client, older, review, confirm="1")).status_code)
+            self.db.executescript("DELETE FROM attachments WHERE container_type='WikiPage';")
+            self.assertEqual(409, (await self._wiki_submit(client, older, review, confirm="1")).status_code)
+            result = await self._wiki_submit(client, older, await client.get(older), confirm="1")
+            self.assertEqual("/projects/cookbook/wiki/index", result.headers["location"])
+            self.assertIsNone(self.db.execute("SELECT id FROM wiki_pages WHERE id=2").fetchone())
+
+    async def test_browser_wiki_admin_deletion_subtree_reassignment_and_rollback(self):
+        password, _ = self._wiki_admin_login()
+        self.db.executescript("""
+            DELETE FROM attachments WHERE container_type='WikiPage';
+            INSERT INTO wiki_pages(id,wiki_id,title,parent_id) VALUES(4,1,'Child',2),(5,1,'Twig',4),(6,1,'Manual',NULL);
+            INSERT INTO wiki_contents(page_id,author_id,text,version,updated_on)
+                SELECT id,21,title,1,'2025-03-01' FROM wiki_pages WHERE id>=4;
+        """)
+        base = "/projects/cookbook/wiki/"
+        url = base + "abc/delete"
+        async with self._wiki_manager() as client:
+            await self._sign_in(client, password)
+            form = await client.get(url)
+            self.assertIn("Descendants · 2", form.text)
+            self.assertNotIn(">Twig</option>", form.text)
+            self.db.executescript("UPDATE wiki_pages SET protected=1 WHERE id=5;")
+            self.assertEqual(409, (await self._wiki_submit(client, url, form, confirm="1", todo="destroy")).status_code)
+            self.db.executescript("UPDATE roles SET permissions=replace(permissions,':protect_wiki_pages','') WHERE id=9;")
+            form = await client.get(url)
+            self.assertEqual(403, (await self._wiki_submit(client, url, form, confirm="1", todo="destroy")).status_code)
+            self.assertIsNone(self.db.execute("SELECT id FROM python_webhook_deliveries").fetchone())
+            self.assertEqual(400, (await self._wiki_submit(client, url, form, confirm="1", todo="reassign",
+                                                         reassign_to_id="5")).status_code)
+            result = await self._wiki_submit(client, url, form, confirm="1", todo="reassign", reassign_to_id="6")
+            self.assertEqual(302, result.status_code)
+            self.assertEqual((6,), self.db.execute("SELECT parent_id FROM wiki_pages WHERE id=4").fetchone())
+            self.db.executescript("UPDATE wiki_pages SET protected=0;")
+            url = base + "Manual/delete"
+            result = await self._wiki_submit(client, url, await client.get(url), confirm="1", todo="destroy")
+            self.assertEqual(302, result.status_code)
+            self.assertIsNone(self.db.execute("SELECT id FROM wiki_pages WHERE id>=4").fetchone())
+
     def _editor_client(self, **options):
         return self._account_client(wiki_mode="oauth+api-key", wiki_write_mode="oauth+api-key", **options)
 

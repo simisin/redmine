@@ -513,9 +513,32 @@ save require JavaScript. On conflict, copy the draft and reopen the
 latest page before retrying. To restore an older revision, select
 **History**, **View v…** and **Restore this version**, then save.
 
-JSON and XML endpoints, page renames, protection changes and page or
-revision deletion retain their separate authentication requirements.
-Set the browser Wiki mode to `off` and restart to disable browser access.
+### Browser Wiki management
+
+Set `REDMINE_PYTHON_CORE_BROWSER_WIKI_ADMIN_MODE=manage` with browser Wiki
+mode `edit` or `edit+files` and restart. Management defaults to `off`.
+The session must have the relevant project and Wiki permissions. The
+header-authenticated API keeps its own settings.
+
+- From a current page, choose **Rename or move** to edit its title or
+  parent, keep a redirect or select a different destination project.
+  Choose the destination before editing the title. Review the new
+  parent options and confirm the move. Descendant branches with
+  conflicting titles stay in the original Wiki. Moving a branch with
+  protected pages requires protection rights in both projects. Wiki managers can
+  designate the start page.
+- Use **Protect** or **Unprotect** to change editing restrictions.
+- Under **History**, choose **Delete v…** to review a revision. Removing
+  the latest revision restores the preceding one. Removing the only
+  revision also deletes the page and its attachments.
+- **Delete page** offers to keep child pages at the top level, reassign
+  them to another parent or delete the whole branch. Removing attached
+  files requires `edit+files` and the matching file store.
+
+All changes use same-origin forms. If a review becomes stale, reopen
+the form and check the current data before retrying. To disable
+management, set its mode to `off`. To disable all browser Wiki access,
+set both modes to `off` and restart.
 
 ### Browser issue reads
 
