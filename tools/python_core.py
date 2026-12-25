@@ -144,7 +144,7 @@ class PythonCore:
                  browser_dashboard_mode: str = "off", browser_issue_mode: str = "off",
                  browser_agile_mode: str = "off",
                  browser_issue_write_mode: str = "off", browser_issue_file_mode: str = "off",
-                 browser_time_mode: str = "off",
+                 browser_time_mode: str = "off", browser_query_mode: str = "off",
                  my_page_mode: str = "off", overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
                  forum_mode: str = "off", forum_write_mode: str = "off",
                  news_mode: str = "off", document_mode: str = "off",
@@ -299,6 +299,11 @@ class PythonCore:
         if browser_time_mode == "edit+files" and files is None:
             raise ValueError("Browser time files require an attachment directory")
         self.browser_time_mode = browser_time_mode
+        if browser_query_mode not in ("off", "edit"):
+            raise ValueError("Invalid browser query mode")
+        self.browser_queries = browser_query_mode == "edit"
+        if self.browser_queries and not self.browser_issues and browser_time_mode == "off":
+            raise ValueError("Browser query editing requires browser issue or time reads")
         self.attachment_write_mode = attachment_write_mode
         self.files = files
         self.uploads = asyncio.Semaphore(2)
@@ -453,10 +458,12 @@ class PythonCore:
         editor = None
         if self.wiki_mode != "off" and self.wiki_write_mode != "off":
             editor = WIKI_EDITOR_PATH.fullmatch(path)
-        query_form = None
-        if ("off" not in (self.query_mode, self.query_write_mode)
-                and (self.issue_mode != "off" or self.time_entry_mode != "off")):
-            query_form = QUERY_FORM_PATH.fullmatch(path)
+        use_query_session = not header_auth and self.browser_queries
+        header_queries = ("off" not in (self.query_mode, self.query_write_mode)
+                          and (self.issue_mode != "off" or self.time_entry_mode != "off"))
+        query_form = QUERY_FORM_PATH.fullmatch(path) if use_query_session or header_queries else None
+        browser_query = use_query_session and query_form is not None
+        browser_editor = browser_query or browser_time
         delete_form = ("off" not in (self.issue_mode, self.issue_delete_mode)
                        and (path == "/issues/bulk_delete" or path == "/issues" and method == "DELETE"))
         menu_watch = path == "/issues/context_menu/watchers" and self.watcher_mode != "off"
@@ -636,7 +643,7 @@ class PythonCore:
             allowed = ("POST", "PATCH") if bulk["save"] else ("GET", "HEAD", "POST")
         elif query_form:
             if not (query_form["new"] or query_form["edit"]):
-                allowed = ("POST", "PATCH", "PUT", "DELETE") if query_form["id"] else ("POST",)
+                allowed = ("POST", "PATCH", "PUT", "DELETE") if query_form["id"] and not browser_query else ("POST",)
         elif browser_form:
             if browser_form["preview"]:
                 allowed = ("POST",)
@@ -746,7 +753,8 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
-            use_browser = browser or browser_route or browser_download or browser_upload or browser_time
+            use_workspace = browser_route or browser_download or browser_upload or browser_editor
+            use_browser = browser or use_workspace
             if use_browser:
                 if ((self.public_scheme or scope.get("scheme")) != "https" or len(credentials) > 1
                         or credentials and credentials[0][0] != b"cookie"):
@@ -903,10 +911,10 @@ class PythonCore:
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
                     session = None
-                    if browser_route or browser_download or browser_upload or browser_time:
+                    if use_workspace:
                         session = workspace_session(
                             self.host, headers, credential, dashboard_enabled, self.browser_schedules,
-                            self.browser_agile_mode, self.browser_issue_files, self.browser_time_mode,
+                            self.browser_agile_mode, self.browser_issue_files, self.browser_time_mode, self.browser_queries,
                         )
                     if browser_upload:
                         if self.uploads.locked():
@@ -1100,7 +1108,8 @@ class PythonCore:
                             handler = partial(time_form, self.database, time_page, language=language, files=storage,
                                               writable=time_writable, session=session,
                                               queries=browser_time or _accepts(self.query_mode, header),
-                                              query_writes=not browser_time and _accepts(self.query_write_mode, header))
+                                              query_writes=session.query_writes if browser_time else
+                                              _accepts(self.query_write_mode, header))
                         elif menu:
                             handler = partial(context_menu, self.database, watching=menu_watch,
                                               can_edit=_accepts(self.issue_update_mode, header),
@@ -1114,9 +1123,13 @@ class PythonCore:
                             handler = partial(bulk_editor, self.database, bulk, language=language,
                                               allow_copy=allow_copy, allow_edit=allow_edit)
                         else:
+                            if browser_query:
+                                credential = None
+                                issues, times = self.browser_issues, session.time_mode != "off"
+                            else:
+                                issues, times = _accepts(self.issue_mode, header), _accepts(self.time_entry_mode, header)
                             handler = partial(query_editor, self.database, query_form,
-                                              issues=_accepts(self.issue_mode, header),
-                                              times=_accepts(self.time_entry_mode, header))
+                                              issues=issues, times=times, session=session)
                         if time_upload:
                             result = await submit_time_files(
                                 handler, self.database, time_page, credential, raw_query, headers, self.host, storage,
@@ -1128,7 +1141,7 @@ class PythonCore:
                             result = await asyncio.to_thread(
                                 handler, method, credential, raw_query, headers, bytes(payload), host=self.host,
                             )
-                        if browser_time:
+                        if browser_editor:
                             return await respond(*browser_response(result))
                         if isinstance(result, WikiDocument):
                             return await respond(result.status, result.content, result.headers())
@@ -1333,7 +1346,7 @@ class PythonCore:
             except LoginRequired:
                 return await respond(401, extra=((b"www-authenticate", b'Basic realm="Redmine API"'),))
             except BrowserRedirect as redirect:
-                if browser_time and method in ("GET", "HEAD"):
+                if browser_editor and method in ("GET", "HEAD"):
                     return await respond(*browser_response(redirect))
                 return await respond(401)
             except InvalidCredential:
@@ -1384,6 +1397,7 @@ def create_app() -> PythonCore:
         account_email_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE", "off"),
         browser_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MODE", "off"),
         browser_dashboard_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE", "off"),
+        browser_query_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_QUERY_MODE", "off"),
         browser_time_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_TIME_MODE", "off"),
         browser_issue_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_MODE", "off"),
         browser_issue_file_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_FILE_MODE", "off"),

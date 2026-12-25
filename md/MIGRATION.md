@@ -440,10 +440,33 @@ filters, including **Reported by me**, between views. You can select saved
 queries, change the displayed dates and open visible issues. Changing the
 display does not update saved queries or preferences.
 
-Neither setting grants access to issue changes, context menus, attachment
-downloads, query edits or saving Gantt defaults. Use the appropriate header
-credentials on a separate origin or Rails for these flows. Do not send a
-cookie together with a credential header.
+Configure issue changes, file transfers and saved query editing separately.
+Keep issue context menus and Gantt defaults on Rails or use header credentials
+on a separate origin. Do not send a cookie together with a credential header.
+
+### Browser saved queries
+
+Enable [browser issue reads](#browser-issue-reads) or [browser time tracking](#browser-time-tracking)
+on a dedicated HTTPS origin. Set `REDMINE_PYTHON_CORE_BROWSER_QUERY_MODE=edit`
+and restart the Python service. The default is `off`. Users can save their
+filters without enabling REST, issue changes or time entry changes.
+
+- Choose **Save query** on an issue or time list. Schedule queries also
+  require `read+schedule`. The issue editor keeps **Reported by me** and
+  up to three supported sort fields from the dashboard. Gantt and calendar
+  queries keep date ranges. Gantt queries also keep drawing options.
+- Enter a name, review the filters, order and columns, then choose **Save**.
+  A private query belongs to its creator. Project managers with
+  `manage_public_queries` can share it with selected roles or everyone.
+  Only administrators can share global queries.
+- Select a saved query and choose **Edit query** to change it or expand
+  **Delete query** to confirm removal. Forms use separate session tokens
+  for each view and action. Reload after a 409 response and review the
+  current definition and role assignments before trying again.
+
+Permissions are checked again when saving. Editing metadata preserves
+advanced definitions that the form cannot represent. Changes to sharing,
+role assignments and affected project defaults commit together.
 
 ### Browser issue changes
 
@@ -510,8 +533,9 @@ The default is `off`. Browser time tracking works with REST disabled.
 
 Use same-origin forms over HTTPS. A POST requires a session token for
 its action. Reload the selection after a revision conflict. If a file
-submission fails validation, select the files again. Keep query editing,
-imports and REST clients on their separately configured routes.
+submission fails validation, select the files again. Enable [saved query
+editing](#browser-saved-queries) separately. Imports and REST clients retain
+their own authentication settings.
 
 ### Browser Kanban and Scrum
 
@@ -559,7 +583,7 @@ Choose **CSV** or **PDF** to export the current filters, sort order and checked 
 
 CSV defaults to UTF-8 with a BOM. Select `encoding=ISO-8859-1` for the Rails English default, which replaces unsupported characters with question marks. Supported field separators are comma, semicolon and period. Other `field_separator` values fall back to comma. Spreadsheet formula prefixes in labels and text cells receive a quoted tab prefix. Use `query_name` to override the saved query's download name. Both formats use English captions and US dates with UTC times. Install `requirements-python-wiki.txt` and suitable fonts for PDF. The offline renderer repeats the ID across groups of seven columns. Use Rails for other locales, advanced columns and plugin formats.
 
-To manage saved issue queries, enable `REDMINE_PYTHON_CORE_QUERY_WRITE_MODE` (`oauth` or `oauth+api-key`, default `off`) together with the issue and query readers for the same credential. The gateway must forward the browser's original HTTPS Origin on write requests. Never fill in a missing Origin. Keep the default Rails route for sessions and plugins.
+To manage saved issue queries, enable `REDMINE_PYTHON_CORE_QUERY_WRITE_MODE` (`oauth` or `oauth+api-key`, default `off`) together with the issue and query readers for the same credential. The gateway must forward the browser's original HTTPS Origin on write requests. Never fill in a missing Origin. For local sessions, see [browser saved queries](#browser-saved-queries). Keep plugin traffic on Rails.
 
 Choose **Save query** from the global or project list, enter a name and save. The form carries the active filters, order and selected columns. A selection matching the site defaults follows future default changes. Choose **Reset columns to site defaults on save** to restore this behavior. Open a saved list and choose **Edit query** to update it or confirm deletion. The forms use `/queries/new`, `/projects/{key}/queries/new` and `/queries/{id}/edit`. They submit URL-encoded forms to the corresponding collection or member. Refresh after a 409 response to review concurrent changes. The owner and project remain fixed.
 
