@@ -6691,6 +6691,49 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native personal defaults match Rails queries and toolbar language preferences' do
+    user = User.find(2)
+    token = Token.create!(:user => user, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    query = IssueQuery.new(:name => 'My open issues', :user_id => user.id)
+    query.column_names = %w(subject priority tracker)
+    query.sort_criteria = [['id', 'asc']]
+    query.save!
+    pref = {:default_issue_query => query.id.to_s, :default_project_query => '11',
+            :toolbar_language_options => 'Ruby,cpp, bar, c, java_script,css'}
+    paths = %w[/my/account.json /issues /projects/ecookbook/issues /projects /issues?without_default=1]
+    writes = [['PUT', {:pref => pref}]] + Array.new(paths.length - 1) {['GET', nil]}
+    results = native_responses(paths, :auth_headers => headers, :writes => writes,
+                               :stored_state => ['SELECT others FROM user_preferences WHERE user_id=2'])
+    assert_equal [204, 200, 200, 200, 200], results.pluck('status')
+    stored = UserPreference.type_for_attribute('others').deserialize(results.first['stored_state'].first.first.first)
+    assert_not_includes results.last['issue_html'], 'name="query_id"'
+    assert_includes results[3]['directory_body'], '<h1>Projects as list</h1>'
+    log_user('jsmith', 'jsmith')
+    User.transaction do
+      user.pref.update!(pref)
+      assert_equal user.pref.others, stored
+      [1, 2].each do |index|
+        get paths[index]
+        assert_response :success
+        assert_select 'h2', :text => query.name
+        expected = css_select('tr.issue').pluck('id')
+        assert_not_empty expected
+        page = Nokogiri::HTML(results[index]['issue_html'])
+        assert_equal expected, page.css('tr.ticket').pluck('id')
+        assert_equal %w(id subject priority tracker), page.css('thead th').pluck('data-column')
+      end
+      get '/projects'
+      assert_response :success
+      assert_select 'h2', :text => ProjectQuery.find(11).name
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    query&.destroy!
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native issue list reads Rails column preferences from the authorized saved query' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}

@@ -229,8 +229,21 @@ Supply only the caller's non-archived membership IDs. An empty list clears
 the selection. The editor also supports first and last names, language unless
 forced, automatic watching, notification preferences, editor font, history tab,
 comment order, the unsaved changes warning and the recent project count.
-Use Rails for login, primary email, credentials, account deletion, custom fields,
-default queries, toolbar languages and unsupported preference documents.
+Choose default issue and project queries from public global queries or your
+own global queries. Use `pref.default_issue_query` and `pref.default_project_query`
+in the API. Pass an ID to select a query or an empty string to clear it.
+Each selector supports 256 choices. A larger set requires Rails. Changes to
+the choices invalidate open forms. An unavailable selection is preserved until
+you explicitly replace or clear it.
+
+Set `pref.toolbar_language_options` to comma-separated code languages. The editor
+removes spaces and ignores unknown names using the Rouge 5.1.0 tags and Redmine
+aliases. An empty value restores the defaults. In the CommonMark Wiki editor,
+select text, choose a language and press **Insert code block** to wrap the
+selection in a fence. This also works at an empty cursor position.
+
+Use Rails for login, primary email, credentials, account deletion, custom fields
+and unsupported preference documents.
 
 ### Authenticated user profiles
 
@@ -279,6 +292,14 @@ Set `REDMINE_PYTHON_CORE_ISSUE_MODE` to `oauth` or `oauth+api-key` to enable GET
 For an authenticated HTML list, open `/issues` or `/projects/{id-or-identifier}/issues` with the same issue read mode. Both routes also accept `.html` and HEAD. Use a trusted same-origin gateway that supplies the credential for navigation and form submissions. The list defaults to open issues, newest first. Search subjects with `q` (up to 128 characters), choose a tracker, priority, status or assignee filter, restrict results to watched issues, select a sort order and page through the results. The smallest configured page size is the default (normally 25), with a maximum of 100. Filters live in the URL. Avoid sensitive search terms.
 
 The list uses the same visibility and saved query checks as the issue API. Enable `REDMINE_PYTHON_CORE_QUERY_MODE` for the same credential to show links to the first 100 visible global and current-project issue queries. Opening a query replaces the manual filters. Saved grouping affects row order only. The list displays timestamps as UTC dates. Creation links require issue creation mode and an eligible project and tracker. The collection POST still submits the new issue form. Session filters remain on Rails.
+
+The standalone HTML list and CSV/PDF exports use the first applicable saved
+issue query from the caller, the current project and the site, in that order.
+Project and site defaults must be public. Personal and site defaults must be
+global. The list rechecks visibility on each request. An explicit query ID,
+manual filter, `set_filter=1` or `without_default=1` skips automatic selection.
+Use **Reset** to bypass defaults. API reads, Calendar and Gantt do not apply
+these defaults automatically. Standalone requests do not use a Rails session.
 
 Open **Columns**, select the fields to display, adjust their order and press **Apply**. Repeated `c[]` parameters preserve the column order through pagination. The ID remains first. Without an explicit selection the list reads the authorized saved query's columns, then the site defaults. Global defaults include the project. Column changes affect the URL until you save a query. Use **Reset** to return to the unfiltered list. A browser without JavaScript can select fields and apply filters.
 

@@ -14,6 +14,7 @@ from python_catalog import MAX_ROWS, MAX_VALUES, LoginRequired, _boolean, docume
 from python_core_auth import Caller
 from python_core_issue_includes import add_includes, issue_includes, issue_prose, relation_item, relations_for
 from python_core_locale import anonymous_name, caller_language
+from python_core_query_defaults import default_issue_query
 from python_core_queries import CONDITIONS, CUSTOM_FIELD, apply_conditions, custom_group, query_page, saved_issue_query
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, add_custom_fields, project_roles,
@@ -603,7 +604,7 @@ def _list_sizes(db):
 def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 origin: str, thumbnails: str, language: bytes = b"",
                 *, credential: tuple[bytes, bytes] | None = None, render_detail=None, render_list=None, exporting=False,
-                issue_ids=(), gantt=False, render_calendar=None):
+                issue_ids=(), gantt=False, render_calendar=None, default_list=None):
     detail = route["id"]
     allowed = {"include"} if detail else PARAMS | {"include"} | CONDITIONS
     params = query_parameters(query, allowed, extra=None if detail else CUSTOM_FIELD,
@@ -652,6 +653,11 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 raise ProjectUnavailable
             if gantt and not gantt_allowed(db, access, project_id):
                 raise ProjectUnavailable
+            if default_list is not None:
+                selected = default_issue_query(db, access, project_id)
+                if selected:
+                    # Carry the authorized ID to column selection, pagination and exports.
+                    default_list["query_id"] = params["query_id"] = selected
             apply_subprojects(project_id, params, settings, clauses, args)
             if issue_ids:
                 clauses.append(f"i.id IN ({_marks(issue_ids)})")

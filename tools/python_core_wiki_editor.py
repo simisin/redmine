@@ -15,6 +15,7 @@ from python_core_content_writes import _content_settings, _uploads
 from python_core_project_tree import permitted
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, query_parameters
 from python_core_resources import resource_permissions
+from python_core_user_preferences import toolbar_languages
 from python_core_wiki import WIKI_ROOT, WIKI_TITLE, WikiRedirect, _content, _page, _redirect, _titleize, bounded_text, MAX_TEXT
 from python_core_wiki_attachments import prepare_images, preview_images
 from python_core_wiki_export import WikiDocument, _render, editable, wiki_format
@@ -223,14 +224,25 @@ def wiki_editor(path, route, method, credential, query, headers, body, language,
                                issue_links, language)
         else:
             draft = _draft(db, caller, access, page, title, params, grants, files is not None)
+            languages = (toolbar_languages(db, caller.uid)
+                         if not route["format"] and draft["formatting"] == "common_mark" else ())
     if route["preview"]:
         return WikiDocument(_render(payload), "html", None, FORM_POLICY + b"; img-src 'self'")
     if route["format"]:
         return WikiDocument(document("wiki_edit", draft, "json"), "json", None)
-    return _editor_html(base, draft)
+    return _editor_html(base, draft, languages)
 
 
-def _editor_html(base, draft):
+def _code_toolbar(languages):
+    if not languages:
+        return ""
+    options = "".join(f'<option>{escape(name)}</option>' for name in languages)
+    return ('<div class="actions"><label for="code_language">Code language</label>'
+            '<select id="code_language" style="width:auto"><option value="">Plain text</option>'
+            f'{options}</select><button type="button" id="insert_code" disabled>Insert code block</button></div>')
+
+
+def _editor_html(base, draft, languages):
     page = base + _path(draft["title"])
     cancel = page if draft["page_id"] else base + "index"
     nonce = secrets.token_urlsafe(24)
@@ -245,6 +257,7 @@ def _editor_html(base, draft):
 <small>Wiki / {context}</small><h1>{_pretty(draft["title"])}</h1>
 <form id="wiki_form" method="post" action="{escape(page)}/edit" data-page="{escape(page)}"
  data-id="{draft["page_id"]}" data-version="{draft["version"]}">
+{_code_toolbar(languages)}
 <div><label for="content_text">Page content</label>
 <textarea id="content_text" name="content[text]" rows="16" accesskey="e">
 {escape(draft["text"])}</textarea></div>

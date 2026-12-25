@@ -18,6 +18,7 @@ from python_core_ranges import range_condition, short_filter
 from python_core_search import _bookmarks
 from python_core_text import text_expression, text_match
 from python_core_time_policy import local_day
+from python_core_user_preferences import stored_option
 from python_core_wiki_render import MAX_OUTPUT
 from python_core_writes import identifier
 
@@ -70,10 +71,9 @@ def _queries(db, caller, params, settings, admin):
         names[str(qid)] = title
     raw = params.get("query_id")
     if not admin and not raw and "set_filter" not in params and not params.get("without_default"):
-        pref = db.execute("SELECT others FROM user_preferences WHERE user_id=?", (caller.uid,)).fetchone()
-        match = re.search(r"^:default_project_query: ['\"]?([1-9][0-9]*)['\"]?$", pref[0] or "", re.M) if pref else None
-        if match and match[1] in names:
-            raw = match[1]
+        personal = stored_option(db, caller.uid, "default_project_query")
+        if personal in names:
+            raw = personal
         else:
             site = settings.get("default_project_query")
             if site in names and db.execute("SELECT 1 FROM queries WHERE id=? AND visibility=2", (site,)).fetchone():

@@ -11,7 +11,7 @@ from python_core_issue_bulk_form import page
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
 from python_core_time_html import _hidden
 from python_core_user_editor import STYLE, _editor, _submission, language_controls, preference_controls
-from python_core_user_preferences import extract_options, save_options
+from python_core_user_preferences import QUERY_KEYS, extract_options, save_options
 from python_core_user_writes import (
     _preferences, _xml_user, load_account, profile_names, profile_settings, save_notifications, user_attributes,
 )
@@ -75,14 +75,14 @@ def _attributes(editor, data):
         if key == "auto_watch_on":
             if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
                 raise InvalidProjectQuery
-        elif key != "hide_mail" and not isinstance(value, str):
+        elif key != "hide_mail" and key not in QUERY_KEYS and not isinstance(value, str):
             raise InvalidProjectQuery
     if "time_zone" in pref:
         if pref["time_zone"] == (editor.pref["time_zone"] or ""):
             del pref["time_zone"]
         elif len(pref["time_zone"]) > 128 or not pref["time_zone"].isascii():
             raise InvalidProjectQuery
-    changes = extract_options(pref, editor.options)
+    changes = extract_options(pref, editor.options, editor.queries)
     attrs, pref, _, _ = user_attributes(data, {})
     return attrs, pref, changes, projects
 

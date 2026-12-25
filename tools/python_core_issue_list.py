@@ -136,7 +136,7 @@ def _controls(db, base, params, limit, group, page_sizes, trackers, available, s
     parts.append('<button type="submit">Apply</button>')
     if save_action:
         parts.append(f'<button type="submit" formaction="{save_action}">Save query</button>')
-    parts.append(f'<a href="{base}">Reset</a>')
+    parts.append(f'<a href="{base}?without_default=1">Reset</a>')
     maximum = export_limit(db)
     if maximum is not None:
         parts.append('<div class="downloads" role="group" aria-label="Download issues">Export results')
@@ -270,23 +270,32 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
                     credential, creation_enabled, queries_enabled, query_writes=False, bulk_enabled=False,
                     delete_enabled=False, downloads=False):
     fmt = route["format"]
-    params = _parameters(query, fmt=fmt)
+    params = _parameters(query, fmt=fmt, extra=("without_default",))
+    bypass = params.pop("without_default", None)
+    reset = params.pop("set_filter", None)
+    if bypass not in (None, "1") or reset not in (None, "1"):
+        raise InvalidProjectQuery
+    selection = FILTERS | {"query_id", "issue_id"}
+    explicit = params.keys() & selection
     csv_options = export.options(params) if fmt == "csv" else None
     title = params.pop("query_name", "").strip()
     if len(title) > 255 or any(not char.isprintable() for char in title):
         raise InvalidProjectQuery
     key, query_bytes, issue_ids = list_query(route, params)
+    defaults = None if explicit or bypass or reset else params
+    if defaults is None and not params.keys() & selection:
+        params["without_default"] = "1"
     if fmt in ("csv", "pdf"):
         table = read_issues(path, {"id": None, "key": key}, query_bytes, False, origin, thumbnails,
                             language, credential=credential, exporting=True, issue_ids=issue_ids,
-                            render_list=partial(export.snapshot, params=params, title=title))
+                            default_list=defaults, render_list=partial(export.snapshot, params=params, title=title))
         return export.document(table, fmt, csv_options)
     # Preserve only user-supplied filters in links, never a saved query's expanded predicates.
     render = partial(_render, params=params, creation_enabled=creation_enabled, queries_enabled=queries_enabled,
                      query_writes=query_writes, bulk_enabled=bulk_enabled, delete_enabled=delete_enabled,
                      thumbnails=thumbnails if downloads else None)
     return read_issues(path, {"id": None, "key": key}, query_bytes, False, origin, thumbnails,
-                       language, credential=credential, render_list=render, issue_ids=issue_ids)
+                       language, credential=credential, render_list=render, issue_ids=issue_ids, default_list=defaults)
 
 
 def list_query(route, params):
