@@ -2361,11 +2361,12 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       assert_equal [200, 302], results.pluck('status')
       browser = browser_form_changes([[*paths, data]], PROJECT_STATE, :login => 'admin').first
       assert_equal 302, browser['status']
-      assert_equal '/projects/directory-test', browser['headers']['location']
+      assert_equal '/projects/directory-test/settings', browser['headers']['location']
       assert_equal results.last['stored_state'], browser['stored_state']
       Project.transaction do
         post '/projects', :params => {:project => attrs}
         assert_response :redirect
+        assert_equal URI(response.location).path, browser['headers']['location']
         assert_equal URI(response.location).path, results.last['headers']['location']
         PROJECT_STATE.zip(results.last.fetch('stored_state')).each do |sql, rows|
           assert_equal Project.connection.select_rows(sql), rows, sql
@@ -3095,6 +3096,50 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
   ensure
     role&.reload&.destroy!
     token&.destroy!
+    User.current = nil
+  end
+
+  test 'native browser project settings and inherited memberships match Rails' do
+    log_user('admin', 'admin')
+    project = Project.generate!
+    child = Project.generate!(:parent => project, :inherit_members => true)
+    User.add_to_project(User.find(2), project, Role.find(2))
+    member = project.members.find_by!(:user_id => 2)
+    url = "/memberships/#{member.id}"
+    base = "/projects/#{project.identifier}/memberships"
+    sql = [
+      'SELECT name,homepage,description,default_assigned_to_id FROM projects WHERE id=1',
+      'SELECT tracker_id FROM projects_trackers WHERE project_id=1 ORDER BY 1',
+      'SELECT name FROM enabled_modules WHERE project_id=1 ORDER BY 1',
+      "SELECT m.project_id,m.user_id,r.role_id,r.inherited_from IS NULL FROM members m " \
+      "JOIN member_roles r ON r.member_id=m.id WHERE m.project_id IN (#{project.id},#{child.id}) ORDER BY 1,2,3,4"
+    ]
+    path = "/projects/#{Project.find(1).identifier}"
+    changes = [
+      ["#{path}/settings/info", path, {'_method' => 'patch', 'tab' => 'info', 'project[description]' => 'Planning',
+                                       'project[enabled_module_names][]' => %w[issue_tracking wiki time_tracking]}],
+      ["#{path}/settings/issues", path, {'_method' => 'patch', 'tab' => 'issues', 'project[tracker_ids][]' => %w[1 2],
+                                         'project[default_assigned_to_id]' => '2'}],
+      ["#{base}/new", base, {'membership[user_ids][]' => %w[7 8], 'membership[role_ids][]' => ['2']}],
+      ["#{url}/edit", url, {'_method' => 'put', 'membership[role_ids][]' => %w[2 3]}],
+      ["#{url}/edit", url, {'_method' => 'delete', 'confirm' => '1'}]
+    ]
+    results = browser_form_changes(changes, sql, :login => 'admin')
+    Project.transaction do
+      changes.zip(results).each do |(_, target, data), result|
+        assert_equal 302, result['status'], target
+        params = Rack::Utils.parse_nested_query(URI.encode_www_form(data.except('_method')))
+        process data.fetch('_method', 'post').to_sym, target, :params => params
+        assert_response :redirect
+        sql.zip(result.fetch('stored_state')).each do |statement, rows|
+          assert_equal Project.connection.select_rows(statement), rows, "#{target} #{statement}"
+        end
+      end
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    child&.destroy!
+    project&.destroy!
     User.current = nil
   end
 
@@ -9414,6 +9459,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            browser_time_mode="edit" if browser else "off",
                            browser_query_mode="edit" if browser else "off",
                            browser_project_mode="read+preferences+create" if browser else "off",
+                           browser_project_settings_mode="edit" if browser else "off",
+                           browser_membership_mode="edit" if browser else "off",
                            browser_issue_actions="menu+watch+delete" if browser else "off",
                            browser_dashboard_mode="edit" if browser else "off",
                            browser_issue_mode="read+schedule" if browser else "off",
@@ -9483,7 +9530,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                               if 'name="_method" value="patch"' in form:
                                   params["_method"] = "patch"
                                   params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
-                          elif "/email_addresses" in path or path in ("/my/page", "/my/add_block", "/my/remove_block", "/my/order_blocks"):
+                          elif ("/email_addresses" in path or "/memberships" in path or
+                                path.startswith("/projects/") and path.count("/") == 2 or
+                                path in ("/my/page", "/my/add_block", "/my/remove_block", "/my/order_blocks")):
                               forms = form.split(f'<form method="post" action="{path}">')[1:]
                               verb = params.get("_method")
                               form = next(part.split("</form>")[0] for part in forms

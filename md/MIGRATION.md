@@ -436,6 +436,29 @@ the current choices again on a conflict (409). Use the directory name
 filter for project lookup. The Rails JavaScript autocomplete, project
 administration and lifecycle actions remain separate. REST can stay off.
 
+### Browser project settings and members
+
+Enable [browser projects](#browser-projects) first. Each option below
+defaults to `off`. Choose `read` or `edit` independently and restart the
+standalone service. REST can remain disabled.
+
+| Option | Read | Additional actions in edit mode |
+| --- | --- | --- |
+| `REDMINE_PYTHON_CORE_BROWSER_PROJECT_SETTINGS_MODE` | Review project information, permitted modules and issue tracking settings | Update details, parent, inheritance, visibility, modules, custom fields, trackers and issue defaults |
+| `REDMINE_PYTHON_CORE_BROWSER_MEMBERSHIP_MODE` | Review project memberships and export CSV with the applicable permissions | Search users and groups, add members, change roles and confirm removals |
+
+Open **Settings** or **Members** from the active project overview. Each
+link requires its own project permission. Disabling issue tracking hides
+the issue settings tab. Check inherited permissions before changing the
+parent or turning off inheritance. Members with inherited or restricted
+roles retain them. Removing an eligible membership also revokes grants
+inherited from that membership.
+
+Changes require a same-origin POST from the appropriate form. Reload
+after a conflict (409) and review the current values. Site-wide user
+and role administration remain separate. Set either option to `off` and
+restart to disable that browser feature.
+
 ### Browser issue reads
 
 After setting up [local browser sign-in](#local-browser-authentication), set

@@ -14,6 +14,8 @@ from python_core_membership_writes import (
     OPERATIONS, GrantChanges, _editable, _form, _validate_batch, apply_roles, bounded_rows,
 )
 from python_core_memberships import PRINCIPALS, membership_items
+from python_core_issues import editor_snapshot
+from python_core_overview import project_action, project_form as action_form
 from python_core_principal_projects import (
     checkboxes, distinct_roles, project_form, project_options, project_tab, role_choices, role_labels, save_projects,
 )
@@ -21,7 +23,6 @@ from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, display_name, project_row, query_parameters, visible_project,
 )
 from python_core_time_columns import CSVTooLarge, csv_document
-from python_core_time_html import _hidden
 from python_core_users import principal_scope
 from python_core_wiki_render import _start
 from python_core_writes import WriteResponse, check_form_request, decode_body, identifier, unique_fields
@@ -38,7 +39,7 @@ def member_methods(route):
     return ("POST", "PUT", "PATCH", "DELETE") if route["mid"] else ("POST",)
 
 
-def _submission(mid, method, query, headers, host, body):
+def _submission(mid, method, query, headers, host, body, session=None):
     if method in READ:
         return method, None, {}, []
     if query:
@@ -46,6 +47,8 @@ def _submission(mid, method, query, headers, host, body):
     check_form_request(headers, host)
     fields = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=list, max_form_fields=4096)
     keys = {"revision", "_method", "confirm"}
+    if session:
+        keys.add("authenticity_token")
     meta = unique_fields([(k, v) for k, v in fields if k in keys])
     pairs = [(k, v) for k, v in fields if k not in keys]
     if "_method" in meta:
@@ -192,7 +195,7 @@ def _save(db, caller, pid, mid, member, method, pairs, editable):
     return None
 
 
-def _form_parts(item, base, back, revision, choices, editable, roles):
+def _form_parts(item, base, back, revision, choices, editable, roles, session):
     selected, protected = set(), set()
     title = "Add members"
     if item:
@@ -201,23 +204,21 @@ def _form_parts(item, base, back, revision, choices, editable, roles):
             selected.add(role["id"])
             if role.get("inherited") or role["id"] not in editable:
                 protected.add(role["id"])
-    parts = [f'<h2>{title}</h2><form method="post" action="{base}">', _hidden("revision", revision)]
-    if item:
-        parts.append(_hidden("_method", "put"))
-    else:
+    parts = [f'<h2>{title}</h2>', action_form(base, revision, session, "put" if item else "post")]
+    if not item:
         parts.append(checkboxes("Users and groups", "user_ids", choices))
     available = {rid: name for rid, name in roles.items() if rid in editable or rid in selected}
     parts.extend([checkboxes("Roles", "role_ids", available, selected, protected, "inherited or restricted"),
                   f'<div class="actions"><button type="submit">Save roles</button><a href="{back}">Cancel</a></div></form>'])
     if item and not protected:
-        parts.extend([f'<form method="post" action="{base}">', _hidden("revision", revision), _hidden("_method", "delete"),
+        parts.extend([action_form(base, revision, session, "delete"),
                       '<label class="check"><input type="checkbox" required name="confirm" value="1">'
                       'Revoke this membership and its inherited grants</label>'
                       '<button class="danger" type="submit">Remove member</button></form>'])
     return parts
 
 
-def member_admin(path, route, method, credential, query, headers, body, *, host, language, writable):
+def member_admin(path, route, method, credential, query, headers, body, *, host, language, writable, session=None):
     if route["settings"] == "settings":
         if query_parameters(query, {"tab"}) != {"tab": "members"}:
             raise ProjectNotFound
@@ -227,8 +228,8 @@ def member_admin(path, route, method, credential, query, headers, body, *, host,
     if not (export or route["settings"] or writable):
         raise ProjectUnavailable
     mid = identifier(route["mid"]) if route["mid"] else None
-    method, operation, meta, pairs = _submission(mid, method, query, headers, host, body)
-    with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
+    method, operation, meta, pairs = _submission(mid, method, query, headers, host, body, session)
+    with editor_snapshot(path, credential, session, operation) as (db, caller):
         key, member = route["key"], None
         if mid:
             member = db.execute("""
@@ -246,7 +247,10 @@ def member_admin(path, route, method, credential, query, headers, body, *, host,
         pid = project["id"]
         base = f"/projects/{key}/memberships"
         back = f"/projects/{key}/settings/members"
-        parts = [_start("Members", STYLE), f'<h1>{escape(project["name"])} · Members</h1>']
+        parts = [_start("Members", STYLE)]
+        if session:
+            parts.extend([session.workspace_nav(), f'<a href="/projects/{key}">Overview</a>'])
+        parts.append(f'<h1>{escape(project["name"])} · Members</h1>')
         if export or route["settings"]:
             count = db.execute("SELECT count(*) FROM members WHERE project_id=?", (pid,)).fetchone()[0]
             if count > MAX_VALUES:
@@ -278,6 +282,11 @@ def member_admin(path, route, method, credential, query, headers, body, *, host,
                     parts.append(f'<a href="/memberships/{item["id"]}/edit">Edit roles</a>')
                 parts.append("</div>")
             return page(parts if items else parts + ["<p>No members.</p>"])
+        if mid:
+            base = f"/memberships/{mid}"
+        if operation and session:
+            action = project_action(base, method.lower(), meta.get("revision", ""))
+            session.check_form_token(action, meta.get("authenticity_token", ""))
         roles = role_choices(db)
         revision = _revision(db, caller, project, mid, (roles, sorted(editable)))
         if operation:
@@ -288,9 +297,8 @@ def member_admin(path, route, method, credential, query, headers, body, *, host,
         if mid:
             if query:
                 raise InvalidProjectQuery
-            base = f"/memberships/{mid}"
             item, = membership_items(db, _identity(project), mid, 0, 1, language, caller.uid)
         else:
             filters, choices = _picker(db, caller, pid, settings, language, query, base + "/new")
             parts.append(filters)
-        return page(parts + _form_parts(item, base, back, revision, choices, editable, roles))
+        return page(parts + _form_parts(item, base, back, revision, choices, editable, roles, session))

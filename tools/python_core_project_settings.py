@@ -8,12 +8,13 @@ from hashlib import sha256
 from html import escape
 
 from python_catalog import MAX_ROWS, WriteOperation
-from python_core_auth import authenticated_snapshot
 from python_core_group_admin import STYLE
-from python_core_issue_bulk_form import page
+from python_core_issue_bulk_form import page, token_input
 from python_core_issue_fields import check_custom, custom_html
 from python_core_issue_list import _select
+from python_core_issues import editor_snapshot
 from python_core_membership_writes import bounded_rows
+from python_core_overview import project_action
 from python_core_project_tree import ProjectTree, permitted
 from python_core_project_writes import DEFAULT_MODULES, LINKS, RESTRICTED, _flag, _parent_allowed, _save
 from python_core_projects import (
@@ -122,7 +123,7 @@ def _issues(db, caller, pid):
     return _defaults(db, caller, pid), {key: item for key, item in lists.items() if item[1]}, {}
 
 
-def project_fields(project, tab, options, lists, controls, selected, confirm=False):
+def project_fields(project, tab, options, lists, controls, selected, confirm=False, *, writable=True):
     parts = []
     if tab in ("info", "new"):
         title = escape(project["name"])
@@ -146,9 +147,10 @@ def project_fields(project, tab, options, lists, controls, selected, confirm=Fal
         if field["multiple"]:
             parts.append(_hidden(f"project[custom_field_values][{fid}][]", ""))
     parts.extend([custom_html(controls, model="project"), "</fieldset>"])
+    disabled = "" if writable else " disabled"
     for key, (text, choices) in lists.items():
         name = f"project[{key}][]"
-        parts.extend([f'<fieldset><legend>{text}</legend><div class="choices">', _hidden(name, "")])
+        parts.extend([f'<fieldset{disabled}><legend>{text}</legend><div class="choices">', _hidden(name, "")])
         for value, label in choices.items():
             check = " checked" if value in selected[key] else ""
             parts.append(f'<label><input type="checkbox" name="{name}" value="{value}"{check}>{escape(label)}</label>')
@@ -156,10 +158,13 @@ def project_fields(project, tab, options, lists, controls, selected, confirm=Fal
     return parts
 
 
-def _render(project, tab, revision, options, lists, controls, selected, tabs, writable, confirm, errors=(), status=200):
+def _render(project, tab, revision, options, lists, controls, selected, tabs, writable, confirm, session, errors=(), status=200):
     path = f'/projects/{project["identifier"]}'
     title = escape(project["name"])
-    parts = [_start("Project settings", STYLE), f'<h1>{title}</h1><nav class="tabs">']
+    parts = [_start("Project settings", STYLE)]
+    if session:
+        parts.extend([session.workspace_nav(), f'<a href="{path}">Overview</a>'])
+    parts.append(f'<h1>{title}</h1><nav class="tabs">')
     for key, text in tabs.items():
         current = ' aria-current="page"' if tab == key else ""
         parts.append(f'<a href="{path}/settings/{key}"{current}>{text}</a>')
@@ -168,14 +173,17 @@ def _render(project, tab, revision, options, lists, controls, selected, tabs, wr
     if writable:
         parts.extend([f'<form method="post" action="{path}">', _hidden("_method", "patch"),
                       _hidden("revision", revision), _hidden("tab", tab)])
+        if session:
+            parts.append(token_input(session, project_action(path, "patch:" + tab, revision)))
     parts.append("<fieldset" + ("" if writable else " disabled") + f"><legend>{tabs[tab]}</legend>")
-    parts.extend(project_fields(project, tab, options, lists, controls, selected, confirm))
+    parts.extend(project_fields(project, tab, options, lists, controls, selected, confirm, writable=writable))
     if writable:
         parts.append('<button type="submit">Save settings</button></form>')
     return page(parts, status)
 
 
-def project_settings(path, route, method, credential, query, headers, body, *, host, language, writable, members, activities=False, roadmap=False):
+def project_settings(path, route, method, credential, query, headers, body, *, host, language, writable, members,
+                     activities=False, roadmap=False, session=None):
     writing = method not in READ
     if writing:
         if not writable:
@@ -185,6 +193,8 @@ def project_settings(path, route, method, credential, query, headers, body, *, h
         check_form_request(headers, host)
         fields = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=list, max_form_fields=4096)
         keys = {"_method", "tab", "revision", "confirm"}
+        if session:
+            keys.add("authenticity_token")
         meta = unique_fields([(k, v) for k, v in fields if k in keys])
         if (method == "POST" and meta.get("_method") not in ("patch", "put")) or (method != "POST" and "_method" in meta):
             raise InvalidProjectQuery
@@ -196,13 +206,18 @@ def project_settings(path, route, method, credential, query, headers, body, *, h
     if tab not in ("info", "issues"):
         raise ProjectNotFound
     operation = WriteOperation.UPDATE_PROJECT if writing else None
-    with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
+    with editor_snapshot(path, credential, session, operation) as (db, caller):
         pid = project_row(db, route["key"], caller)["id"]
         if not permitted(db, caller, pid, "edit_project"):
             raise ProjectUnavailable
         project = dict(db.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone())
         if project["status"] != 1 or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", project["identifier"]):
             raise ProjectUnavailable
+        if writing and session:
+            if meta.get("_method") != "patch":
+                raise InvalidProjectQuery
+            action = project_action(f'/projects/{project["identifier"]}', "patch:" + tab, meta.get("revision", ""))
+            session.check_form_token(action, meta.get("authenticity_token", ""))
         tabs = {"info": "Project"}
         if members and permitted(db, caller, pid, "manage_members"):
             tabs["members"] = "Members"
@@ -232,7 +247,7 @@ def project_settings(path, route, method, credential, query, headers, body, *, h
         revision = sha256(repr(state).encode()).hexdigest()
         confirm = (writable and not caller.admin and "inherit_members" in options
                    and project["parent_id"] and project["inherit_members"])
-        form = (project, tab, revision, options, lists, controls, selected, tabs, writable, confirm)
+        form = (project, tab, revision, options, lists, controls, selected, tabs, writable, confirm, session)
         if not writing:
             return _render(*form)
         if meta.get("revision") != revision:

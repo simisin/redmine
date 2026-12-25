@@ -146,6 +146,7 @@ class PythonCore:
                  browser_issue_write_mode: str = "off", browser_issue_file_mode: str = "off",
                  browser_time_mode: str = "off", browser_query_mode: str = "off",
                  browser_issue_actions: str = "off", browser_project_mode: str = "off",
+                 browser_project_settings_mode: str = "off", browser_membership_mode: str = "off",
                  my_page_mode: str = "off", overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
                  forum_mode: str = "off", forum_write_mode: str = "off",
                  news_mode: str = "off", document_mode: str = "off",
@@ -203,6 +204,13 @@ class PythonCore:
         if browser_project_mode != "off" and self.browser_attempts is None:
             raise ValueError("Browser projects require local browser authentication")
         self.browser_projects = frozenset(browser_project_mode.split("+")) - {"off"}
+        for mode in (browser_project_settings_mode, browser_membership_mode):
+            if mode not in ("off", "read", "edit"):
+                raise ValueError("Invalid browser project settings or membership mode")
+            if mode != "off" and not self.browser_projects:
+                raise ValueError("Browser project settings and memberships require browser projects")
+        self.browser_project_settings_mode = browser_project_settings_mode
+        self.browser_membership_mode = browser_membership_mode
         if browser_issue_mode not in ("off", "read", "read+schedule"):
             raise ValueError("Invalid browser issue mode")
         self.browser_issues = browser_issue_mode != "off"
@@ -385,7 +393,11 @@ class PythonCore:
         group_users = GROUP_USERS_PATH.fullmatch(path) if self.group_write_mode != "off" else None
         user = USER_PATH.fullmatch(path)
         group_page = GROUP_ADMIN.fullmatch(path) if self.group_mode != "off" else None
-        member_page = MEMBER_ADMIN.fullmatch(path) if self.membership_mode != "off" else None
+        header_auth = any(k in (b"authorization", b"x-redmine-api-key") for k, _ in headers)
+        use_projects = bool(self.browser_projects) and not header_auth
+        use_settings = use_projects and self.browser_project_settings_mode != "off"
+        use_members = use_projects and self.browser_membership_mode != "off"
+        member_page = MEMBER_ADMIN.fullmatch(path) if use_members or self.membership_mode != "off" else None
         file_page = PROJECT_FILES.fullmatch(path) if self.file_mode != "off" else None
         content = content_route(path, scope.get("query_string", b""), self.news_mode, self.document_mode)
         forum = forum_route(path, scope.get("query_string", b"")) if self.forum_mode != "off" else None
@@ -398,18 +410,18 @@ class PythonCore:
                 field_page = None
         workflow_page = WORKFLOW_ADMIN.fullmatch(path) if self.workflow_mode != "off" else None
         role_page = ROLE_ADMIN.fullmatch(path) if self.role_mode != "off" else None
-        settings = PROJECT_SETTINGS.fullmatch(path) if self.project_mode != "off" else None
+        settings = PROJECT_SETTINGS.fullmatch(path) if use_settings or self.project_mode != "off" else None
         roadmap = roadmap_route(path, scope.get("query_string", b"")) if self.roadmap_mode != "off" else None
         if field_page or roadmap or forum:
             settings = None
-        if settings and member_page:
+        if member_page and member_page["settings"] == "settings":
             raw_tab = scope.get("query_string", b"")
             if len(raw_tab) <= 2048 and unquote_to_bytes(raw_tab) == b"tab=members":
                 settings = None
+            elif settings or field_page or roadmap or forum or use_members:
+                member_page = None
         if settings and not settings["view"] and method in ("GET", "HEAD"):
             settings = None
-        header_auth = any(k in (b"authorization", b"x-redmine-api-key") for k, _ in headers)
-        use_projects = bool(self.browser_projects) and not header_auth
         directory = DIRECTORY.fullmatch(path) if use_projects or self.directory_mode != "off" else None
         if use_projects and directory and directory["jump"]:
             return await respond(404)
@@ -437,6 +449,8 @@ class PythonCore:
         browser_page = personal and dashboard_enabled and not header_auth
         activity = ACTIVITY.fullmatch(path) if use_projects or self.activity_mode != "off" else None
         browser_project = (directory or overview or activity) if use_projects else None
+        browser_settings = use_settings and settings
+        browser_members = use_members and member_page
         gantt_save = (GANTT_SAVE.fullmatch(path)
                       if "off" not in (self.issue_mode, self.preference_write_mode) else None)
         use_session = not header_auth and self.browser_agile_mode != "off"
@@ -497,7 +511,8 @@ class PythonCore:
                 bulk = BULK_PATH.fullmatch(path)
         menu = (use_actions or self.issue_mode != "off") and (path == "/issues/context_menu" or menu_watch)
         browser_actions = use_actions and bool(menu or delete_form or bulk)
-        browser_editor = browser_query or browser_time or browser_actions or browser_project is not None
+        browser_editor = (browser_query or browser_time or browser_actions or browser_project is not None
+                          or browser_settings or browser_members)
         if session_issues or self.issue_mode != "off":
             if can_update:
                 issue_form = ISSUE_EDITOR_PATH.fullmatch(path)
@@ -594,7 +609,8 @@ class PythonCore:
         if related:
             allowed = ("DELETE",) if related["iid"] and related["format"] else ("POST",)
         elif settings:
-            allowed = ("GET", "HEAD") if settings["view"] else ("POST", "PATCH", "PUT")
+            updates = ("POST",) if browser_settings else ("POST", "PATCH", "PUT")
+            allowed = ("GET", "HEAD") if settings["view"] else updates
         elif deletion:
             allowed = (("POST", "DELETE") if deletion["bulk"] else
                        ("GET", "HEAD", "POST") if deletion["preview"] else ("DELETE",))
@@ -648,6 +664,8 @@ class PythonCore:
             allowed = role_methods(role_page)
         elif member_page:
             allowed = member_methods(member_page)
+            if browser_members and "POST" in allowed:
+                allowed = ("POST",)
         elif group_page:
             allowed = group_methods(group_page, self.group_write_mode != "off")
         elif admin_page:
@@ -951,8 +969,23 @@ class PythonCore:
                         if result is None:
                             return
                         return await respond(result.status, result.body, result.response_headers("json"))
+                    if browser_settings or browser_members:
+                        if browser_settings:
+                            handler = partial(project_settings, members=use_members,
+                                              writable=self.browser_project_settings_mode == "edit")
+                        else:
+                            handler = partial(member_admin, writable=self.browser_membership_mode == "edit")
+                        result = await asyncio.to_thread(
+                            handler, self.database, browser_settings or browser_members, method, None,
+                            raw_query, headers, bytes(payload), host=self.host, language=language, session=session,
+                        )
+                        return await respond(*browser_response(result))
                     if browser_project:
                         enabled = {"directory", "overview", "activity"}
+                        if use_settings:
+                            enabled.add("settings")
+                        if use_members:
+                            enabled.add("members")
                         if "create" in self.browser_projects:
                             enabled.add("creation")
                         if "preferences" in self.browser_projects:
@@ -1448,6 +1481,8 @@ def create_app() -> PythonCore:
         browser_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MODE", "off"),
         browser_dashboard_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE", "off"),
         browser_project_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_MODE", "off"),
+        browser_project_settings_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_SETTINGS_MODE", "off"),
+        browser_membership_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MEMBERSHIP_MODE", "off"),
         browser_issue_actions=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_ACTIONS", "off"),
         browser_query_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_QUERY_MODE", "off"),
         browser_time_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_TIME_MODE", "off"),
