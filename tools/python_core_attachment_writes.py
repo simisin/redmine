@@ -88,17 +88,16 @@ def _check_upload(db, caller, length, filename, media, fmt, language):
     return None
 
 
-def _preflight(path, root, credential, *params):
-    with authenticated_snapshot(path, credential, record_usage=False) as (db, caller):
+def _preflight(path, root, snapshot, *params):
+    with snapshot(None) as (db, caller):
         error = _check_upload(db, caller, *params)
         if not error:
             FileChanges(path, root).check(db)
         return caller.user["id"], error
 
 
-def _store(path, root, credential, uid, data, filename, media, fmt, language):
-    with (FileChanges(path, root) as storage,
-          authenticated_snapshot(path, credential, operation=WriteOperation.UPLOAD) as (db, caller)):
+def _store(path, root, snapshot, uid, data, filename, media, fmt, language):
+    with FileChanges(path, root) as storage, snapshot(WriteOperation.UPLOAD) as (db, caller):
         if caller.user["id"] != uid:
             raise ProjectUnavailable
         error = _check_upload(db, caller, len(data), filename, media, fmt, language)
@@ -121,6 +120,14 @@ def stage_file(db, storage, uid, data, filename, media):
 
 
 async def upload(path, root, route, credential, query, headers, length, language, receive):
+    def snapshot(operation):
+        return authenticated_snapshot(path, credential, operation=operation, record_usage=operation is not None)
+
+    return await receive_and_store(path, root, snapshot, route["format"], query, headers, length, language, receive)
+
+
+async def receive_and_store(path, root, snapshot, fmt, query, headers, length, language, receive):
+    """Authorize before receiving bytes and again inside the storage transaction."""
     types = [v.partition(b";")[0].strip().lower() for k, v in headers if k == b"content-type"]
     if types != [b"application/octet-stream"]:
         return WriteResponse(406)
@@ -132,14 +139,14 @@ async def upload(path, root, route, credential, query, headers, length, language
         media = attachment_type(filename)
     elif len(media) > 255:
         media = None
-    fields = filename, media, route["format"], language
-    uid, error = await asyncio.to_thread(_preflight, path, root, credential, length, *fields)
+    fields = filename, media, fmt, language
+    uid, error = await asyncio.to_thread(_preflight, path, root, snapshot, length, *fields)
     if error:
         return error
     data = await receive_upload(receive, length)
     if not isinstance(data, bytearray):
         return data
-    return await asyncio.to_thread(_store, path, root, credential, uid, data, *fields)
+    return await asyncio.to_thread(_store, path, root, snapshot, uid, data, *fields)
 
 
 async def receive_upload(receive, length):

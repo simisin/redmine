@@ -244,7 +244,10 @@ def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails,
     if issue.get("attachments"):
         parts.append("<section><h2>Files</h2><ul>")
         for file in issue["attachments"]:
-            parts.append(f'<li><a href="{escape(file["content_url"])}">{escape(file["filename"])}</a></li>')
+            if session:
+                parts.append(f'<li>{IssueFile(file["id"], file["filename"]).html(thumbnails)}</li>')
+            else:
+                parts.append(f'<li><a href="{escape(file["content_url"])}">{escape(file["filename"])}</a></li>')
         parts.append("</ul></section>")
     if issue.get("revisions"):
         parts.append('<section><h2>Associated revisions</h2><ul>')
@@ -259,10 +262,14 @@ def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails,
     content = "".join(parts).encode()
     if len(content) > MAX_OUTPUT:
         raise ValueError("Excessive issue output")
-    policy = CSP + b" allow-downloads; img-src 'self'" if downloads else CSP
+    policy = CSP
     if session:
-        # Keep same-origin navigation for Strict cookies while forbidding scripts and forms.
-        policy += b" allow-same-origin; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+        # Keep the sandbox flags together so Strict cookies work on links and images.
+        policy += b" allow-same-origin"
+    if downloads:
+        policy += b" allow-downloads; img-src 'self'"
+    if session:
+        policy += b"; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
     return WikiDocument(content, "html", None, policy)
 
 

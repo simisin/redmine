@@ -1624,6 +1624,33 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     user&.destroy!
   end
 
+  test 'browser issue attachments match Rails uploads and authenticated transfers' do
+    https!
+    set_tmp_attachments_directory
+    user = User.find(2)
+    token = Token.create!(:user => user, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    content = "Browser\u0000file"
+    sql = "SELECT author_id,filename,filesize,digest,content_type FROM attachments WHERE filename='browser.txt'"
+    edit = '/issues/1/edit'
+    result = browser_issue_changes([[edit, "#{edit}/uploads?filename=browser.txt", content]], [sql]).first
+    post '/uploads.json?filename=browser.txt', :params => content,
+         :headers => headers.merge('CONTENT_TYPE' => 'application/octet-stream')
+    assert_response :created
+    assert_equal 201, result['status']
+    assert_equal Digest::SHA256.hexdigest(response.body), result['digest']
+    assert_equal ActiveRecord::Base.connection.select_rows(sql), result['stored_state'].first
+    assert_equal [Digest::SHA256.hexdigest(content)], result['disk_digests']
+    attachment = Attachment.find(response.parsed_body.fetch('upload').fetch('id'))
+    attachment.update!(:container => Issue.find(1))
+    assert_download_parity(headers, attachment, :browser => true)
+  ensure
+    https!(false)
+    attachment&.destroy!
+    set_fixtures_attachments_directory
+    token&.destroy!
+  end
+
   test 'issue attachment changes compare journals notifications and file removal with Rails' do
     https!
     set_tmp_attachments_directory
@@ -8900,7 +8927,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
-  def assert_download_parity(headers, attachment)
+  def assert_download_parity(headers, attachment, browser: false)
     path = "/attachments/download/#{attachment.id}"
     named = "#{path}/#{ERB::Util.url_encode(attachment.filename)}"
     get path, :headers => headers
@@ -8909,7 +8936,13 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     sql = "SELECT downloads FROM attachments WHERE id=#{attachment.id}"
     paths = [named, path, named, path, "#{path}/wrong.txt"]
     requests = [['GET', nil], ['HEAD', nil], ['GET', {'If-None-Match' => etag}], ['GET', {'Range' => 'bytes=1-3'}], ['GET', nil]]
-    native = native_responses(paths, :auth_headers => headers, :writes => requests, :stored_state => [sql])
+    native =
+      if browser
+        login = [['GET', nil], ['POST', {:username => 'jsmith', :password => 'jsmith'}]]
+        native_responses(%w[/login /login] + paths, :writes => login + requests, :stored_state => [sql]).drop(2)
+      else
+        native_responses(paths, :auth_headers => headers, :writes => requests, :stored_state => [sql])
+      end
     compared_headers = %w[Content-Type Content-Disposition Content-Security-Policy ETag]
     paths.zip(requests, native, [200, 200, 304, 200, 404]).each do |target, (method, extra), result, expected|
       public_send(method.downcase, target, :headers => headers.merge(extra || {}))
@@ -9290,7 +9323,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               if project_queue:
                   python_core_project_jobs.initialize(database)
           mode = "oauth+api-key" if credentials else "off"
-          binary = seed or writes and any(path.startswith("/uploads.") for path in sys.argv[7:])
+          issue_uploads = browser and any(path.partition("?")[0].endswith("/uploads") for path in sys.argv[7:])
+          binary = seed or issue_uploads or writes and any(path.startswith("/uploads.") for path in sys.argv[7:])
           downloads = writes and any(path.startswith("/attachments/download/") for path in sys.argv[7:])
           notices = writes and any(path.endswith(("/add_attachment", "/comments")) for path in sys.argv[7:])
           creation = writes and any(method == "POST" and path.split("?")[0].endswith(("/issues.json", "/issues.xml", "/issues"))
@@ -9338,6 +9372,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            browser_issue_mode="read+schedule" if browser else "off",
                            browser_agile_mode="edit" if browser else "off",
                            browser_issue_write_mode="create+update" if browser and (creation or updating) else "off",
+                           browser_issue_file_mode="read+write" if issue_uploads else "read" if browser and downloads else "off",
                            files=files, avatar_server=sys.argv[6], attachment_write_mode=mode if binary else "off",
                            account_mode=mode, account_write_mode="api-key", account_email_mode="api-key", profile_mode=mode,
                            project_mode=mode, issue_mode=mode, watcher_mode=mode,
@@ -9376,13 +9411,17 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   if method in ("GET", "HEAD") and params:
                       request_headers.extend((k.lower().encode(), v.encode()) for k, v in params.items())
                   elif params is not None:
-                      if browser and (path == "/issues/preview" or path.endswith("/issues") or
+                      if browser and (path == "/issues/preview" or path.endswith(("/issues", "/uploads")) or
                                       path.startswith("/issues/") and path.endswith("/edit")):
                           action = "preview" if path == "/issues/preview" else "save"
+                          if path.endswith("/uploads"):
+                              action = "upload"
                           csrf = response.decode().split(f'data-{action}-token="')[1].split('"')[0]
                           request_headers.extend([(b"origin", b"https://www.example.com"), (b"x-csrf-token", csrf.encode())])
-                          media = b"application/json"
-                          body = json.dumps(params).encode()
+                          if action == "upload":
+                              body, media = params.encode(), b"application/octet-stream"
+                          else:
+                              body, media = json.dumps(params).encode(), b"application/json"
                       elif browser:
                           form = response.decode()
                           if "/issues/sprints" in path or "/issues/board/limits/" in path or path.endswith("/sprint"):
@@ -9694,6 +9733,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       result["preview"] = response.decode()
                   if "/wiki/" in path and path.endswith(("/history.json", "/diff.json", "/annotate.json", "/edit.json")) and response:
                       result["data"] = json.loads(response)
+              elif browser and (path.startswith("/attachments/download/") or path.endswith("/uploads")):
+                  result["digest"] = hashlib.sha256(response).hexdigest()
               elif browser and path == "/issues/preview":
                   result["preview"] = response.decode()
               elif browser and (path.endswith(("/issues", "/issues/gantt", "/issues/calendar", "/issues/board", "/issues/backlog")) or

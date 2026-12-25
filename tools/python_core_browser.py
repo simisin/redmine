@@ -210,10 +210,18 @@ def _cookie(headers, credential):
     return secret
 
 
-def browser_issue_request(database, host, route, query, credential, headers, language, dashboard, schedules,
-                          agile_mode, writes, method, body):
-    session = BrowserSession(host, _cookie(headers, credential), dashboard, schedules, agile_mode != "off")
-    args = (database, route, query, False, "https://" + host.decode("ascii"), "none", language)
+def issue_session(host, headers, credential, dashboard, schedules, agile_mode, file_mode):
+    return BrowserSession(host, _cookie(headers, credential), dashboard, schedules, agile_mode != "off", file_mode)
+
+
+def browser_issue_request(database, session, route, query, headers, language, agile_mode, writes, method, body,
+                          files, thumbnails):
+    host = session.host
+    downloads = session.issue_files != "off"
+    if not downloads:
+        thumbnails = "none"
+    storage = files if session.issue_files == "read+write" else None
+    args = (database, route, query, False, "https://" + host.decode("ascii"), thumbnails, language)
     try:
         if route.re is AGILE and session.agile:
             doc = agile_page(database, route, method, None, query, headers, body, host=host,
@@ -222,17 +230,17 @@ def browser_issue_request(database, host, route, query, credential, headers, lan
                 return doc.status, doc.body, doc.response_headers("html")
         elif route.re in (ISSUE_EDITOR_PATH, ISSUE_NEW_PATH):
             doc = issue_editor(database, route, method, None, query, headers, body, language,
-                               host=host, files=None, downloads=False, thumbnails="none", allow_time=False,
+                               host=host, files=storage, downloads=downloads, thumbnails=thumbnails, allow_time=False,
                                wiki_enabled=False, creating=route.re is ISSUE_NEW_PATH, session=session)
             if isinstance(doc, WriteResponse):
                 return doc.status, doc.body, doc.response_headers("json")
         elif route.re is ISSUE_LIST_PATH:
             doc = read_issue_list(*args, credential=None, session=session, creation_enabled="create" in writes,
-                                  queries_enabled=True)
+                                  downloads=downloads, queries_enabled=True)
         elif route.re is ISSUE_VIEW_PATH:
-            doc = read_issue_view(*args, credential=None, session=session, downloads=False,
+            doc = read_issue_view(*args, credential=None, session=session, downloads=downloads,
                                   editor_enabled="update" in writes, creation_enabled="create" in writes)
-        elif schedules and route.re in (GANTT_PATH, CALENDAR_PATH):
+        elif session.schedules and route.re in (GANTT_PATH, CALENDAR_PATH):
             reader = read_gantt if route.re is GANTT_PATH else read_calendar
             doc = reader(*args, credential=None, session=session, queries_enabled=True)
         else:

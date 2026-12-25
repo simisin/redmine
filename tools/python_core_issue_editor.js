@@ -96,7 +96,9 @@
   async function stage(file) {
     if (!staged.has(file)) {
       const query = new URLSearchParams({filename: file.name, content_type: file.type});
-      const result = await send("/uploads.json?" + query, file, "application/octet-stream");
+      const token = form.dataset.uploadToken;
+      const target = token ? form.action + "/uploads" : "/uploads.json";
+      const result = await send(target + "?" + query, file, "application/octet-stream", token);
       staged.set(file, (await result.json()).upload.token);
     }
     return staged.get(file);
@@ -139,6 +141,8 @@
         const response = await send(form.action, JSON.stringify(payload), "application/json", form.dataset.saveToken);
         if (creating) {
           created = true;
+          // Finish the creation response before navigation cancels outstanding fetches.
+          await response.text();
           const target = new URL(response.headers.get("Location"), location.href);
           if (target.origin !== location.origin || !/^\/issues\/[1-9][0-9]*$/.test(target.pathname)) {
             throw new Error("Issue created. Check the project before submitting again.");

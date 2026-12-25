@@ -1006,7 +1006,7 @@ def _authorize(action: int, table: str, column: str, database: str, source: str 
 @contextmanager
 def _snapshot(path: Path, *, anonymous: bool, record_token_use: bool,
               operation: WriteOperation | None = None, delivery: bool = False,
-              browser: bool = False) -> Iterator[sqlite3.Connection]:
+              local: bool = False) -> Iterator[sqlite3.Connection]:
     if any(entry.name != "README" or not entry.is_file() for entry in PLUGIN_DIR.iterdir()):
         raise ValueError("Plugins require the Rails runtime")
     if not _file_guard.acquire(timeout=READ_SECONDS):
@@ -1018,7 +1018,7 @@ def _snapshot(path: Path, *, anonymous: bool, record_token_use: bool,
             raise ValueError("WAL writes require SQLite checkpoint control")
         with _transaction(path, record_token_use, wal_writer, operation) as db:
             _plugin_guard(db)
-            if not delivery and not browser:
+            if not delivery and not local:
                 _api_access(db, anonymous=anonymous)
             yield db
         if _sqlite_file(path) != identity:
@@ -1087,16 +1087,23 @@ def browser_snapshot(path: Path, operation: WriteOperation):
     """Browser sessions authenticate independently of the REST API switch."""
     if operation in (WriteOperation.CREATE_SPRINT, WriteOperation.EDIT_SPRINT, WriteOperation.TRANSITION_SPRINT,
                      WriteOperation.ASSIGN_SPRINT, WriteOperation.SET_BOARD_LIMIT,
-                     WriteOperation.CREATE_ISSUE, WriteOperation.COPY_ISSUE, WriteOperation.UPDATE_ISSUE):
+                     WriteOperation.CREATE_ISSUE, WriteOperation.COPY_ISSUE, WriteOperation.UPDATE_ISSUE,
+                     WriteOperation.UPLOAD):
         # Allow only the selected mutation and the timestamp update for the active session.
-        return _snapshot(path, anonymous=False, record_token_use=True, operation=operation, browser=True)
+        return _snapshot(path, anonymous=False, record_token_use=True, operation=operation, local=True)
     if operation not in (WriteOperation.BROWSER_SESSION, WriteOperation.BROWSER_TOKENS, WriteOperation.BROWSER_KEYS,
                          WriteOperation.BROWSER_LOGIN, WriteOperation.BROWSER_PASSWORD,
                          WriteOperation.BROWSER_ACCOUNT, WriteOperation.BROWSER_DASHBOARD,
                          WriteOperation.BROWSER_ADD_EMAIL,
                          WriteOperation.BROWSER_TOGGLE_EMAIL, WriteOperation.BROWSER_DELETE_EMAIL):
         raise ValueError("Unsupported browser operation")
-    return _snapshot(path, anonymous=False, record_token_use=False, operation=operation, browser=True)
+    return _snapshot(path, anonymous=False, record_token_use=False, operation=operation, local=True)
+
+
+def attachment_cleanup_snapshot(path: Path):
+    """Allow only removal queue cleanup, including after a browser write with REST off."""
+    return _snapshot(path, anonymous=False, record_token_use=False, operation=WriteOperation.CLEAN_ATTACHMENT,
+                     local=True)
 
 
 def public_snapshot(path: Path):
