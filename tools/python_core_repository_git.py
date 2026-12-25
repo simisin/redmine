@@ -15,8 +15,8 @@ PATCH = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--patc
 PAGE = 25
 
 
-def mirror(registry, root, repository):
-    path = worker.read_registry(registry).get(repository.id)
+def mirror(mapping, root, repository):
+    path = mapping.get(repository.id)
     if path is None or str(path) != repository.url:
         raise ProjectNotFound
     worker.MirrorRoot(root).validate(path)

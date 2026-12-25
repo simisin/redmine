@@ -266,7 +266,7 @@ def browser_wiki_request(database, session, route, method, query, headers, body,
 
 
 def browser_issue_request(database, session, route, query, headers, language, agile_mode, writes, method, body,
-                          files, thumbnails):
+                          files, thumbnails, *, repository_enabled=False):
     host = session.host
     downloads = session.issue_files != "off"
     if not downloads:
@@ -292,6 +292,7 @@ def browser_issue_request(database, session, route, query, headers, language, ag
                                   downloads=downloads, queries_enabled=True, query_writes=session.query_writes)
         elif route.re is ISSUE_VIEW_PATH:
             doc = read_issue_view(*args, credential=None, session=session, downloads=downloads,
+                                  repository_enabled=repository_enabled,
                                   time_enabled=session.time_mode != "off", time_writable=session.time_writable,
                                   editor_enabled="update" in writes, creation_enabled="create" in writes)
         elif session.schedules and route.re in (GANTT_PATH, CALENDAR_PATH):

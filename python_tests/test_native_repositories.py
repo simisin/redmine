@@ -14,7 +14,7 @@ from unittest.mock import patch
 from urllib.parse import quote
 
 from python_tests import test_python_core as core
-from python_tests.test_native_git_push import fixture, git
+from python_tests.test_native_git_push import DELIVERY_SCHEMA, fixture, git, native_worker
 import python_core_repositories as pages
 import python_core_repository_git as reader
 
@@ -93,6 +93,235 @@ class RepositoryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(expected, response.status_code, path)
         self.assertNotIn(str(self.mirror).encode(), response.content)
         return response
+
+    def browser_password(self):
+        self.db.executescript("""
+            ALTER TABLE users ADD COLUMN hashed_password TEXT;
+            ALTER TABLE users ADD COLUMN salt TEXT;
+            ALTER TABLE users ADD COLUMN mail_notification TEXT DEFAULT 'only_assigned';
+            UPDATE roles SET permissions=permissions || '- :manage_related_issues\n' WHERE id=9;
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+        """)
+        return self.core._local_password()
+
+    def browser(self, mode="read", *, issues="read", **options):
+        return self.core._browser(browser_project_mode="read", browser_issue_mode=issues,
+                                  browser_repository_mode=mode, registry=self.registry,
+                                  mirror_root=self.mirror.parent, **options)
+
+    async def test_browser_modes_login_and_api_separation(self):
+        password = self.browser_password()
+        with self.assertRaises(ValueError):
+            self.browser("write")
+        with self.assertRaises(ValueError):
+            self.browser("read+links", issues="off")
+        for settings in ({"registry": self.registry, "mirror_root": self.mirror.parent},
+                         {"browser_project_mode": "read", "registry": self.registry}):
+            with self.assertRaises(ValueError):
+                self.core._browser(browser_repository_mode="read", **settings)
+        async with self.browser("off") as client:
+            self.assertEqual(404, (await client.get(self.base)).status_code)
+        async with self.browser(scheme="http") as client:
+            self.assertEqual(403, (await client.get(self.base)).status_code)
+        async with self.browser(repository_mode="oauth+api-key") as client:
+            self.assertEqual("/login", (await client.get(self.base)).headers["location"])
+            await self.core._sign_in(client, password)
+            for headers in (self.oauth, self.key, {"Sec-Fetch-Site": "cross-site"}):
+                self.assertEqual(403, (await client.get(self.base, headers=headers)).status_code)
+            overview = await client.get("/projects/cookbook")
+            self.assertIn(f'href="{self.base}"', overview.text)
+            self.assertNotIn("Link issue", (await client.get(self.detail)).text)
+            self.assertEqual(404, (await client.post(self.endpoint, data={"issue_id": "1"})).status_code)
+            self.db.executescript("UPDATE settings SET value='1' WHERE name='rest_api_enabled'")
+            client.cookies.clear()
+            api = await client.get(self.base, headers=self.key)
+            self.assertEqual(200, api.status_code)
+            self.assertNotIn('aria-label="Workspace"', api.text)
+            self.assertEqual("/login", (await client.get(self.base)).headers["location"])
+
+    async def test_browser_files_history_comparison_and_statistics(self):
+        password = self.browser_password()
+        async with self.browser() as client:
+            await self.core._sign_in(client, password)
+            name = quote(self.name)
+            for path, expected in (("", "original"), ("/1/browse/src", name), ("/1/entry/" + name, "&lt;script&gt;"),
+                                   ("/1/annotate/original", 'id="L1"'), ("/main/revisions", "Compare"),
+                                   ("/1/changes/original", "Initial"), ("/1/statistics", "Commits per month"),
+                                   (f"/1/diff?rev={self.head}&rev_to={self.first}&type=sbs", 'class="split"')):
+                page = await client.get(self.base + path)
+                self.assertEqual(200, page.status_code, path)
+                self.assertIn('aria-label="Workspace"', page.text)
+                self.assertIn('href="/projects/cookbook"', page.text)
+                self.assertIn(expected, page.text)
+                self.assertNotIn(str(self.mirror), page.text)
+                self.assertEqual("same-origin", page.headers["referrer-policy"])
+                self.assertFalse((await client.head(self.base + path)).content)
+            graph = await client.get(self.base + "/1/graph.json?graph=commits_per_author")
+            self.assertEqual(2, sum(graph.json()["commits"]))
+            raw = await client.get(self.detail + "/raw/" + name)
+            self.assertEqual((self.work / self.name).read_bytes(), raw.content)
+            patch_file = await client.get(self.detail + "/diff.diff/original")
+            self.assertIn(b"-one\n+two", patch_file.content)
+            for download in (raw, patch_file):
+                self.assertTrue(download.headers["content-disposition"].startswith("attachment;"))
+                self.assertNotIn(b"Workspace", download.content)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_changesets\n' WHERE id=9")
+            self.assertIn("Initial", (await client.get(self.base)).text)
+            self.assertEqual(403, (await client.get(self.detail + "/raw/original")).status_code)
+
+    def add_repository(self):
+        other = self.mirror.parent / "other.git"
+        git("clone", "--bare", str(self.mirror), str(other), cwd=self.work)
+        with self.db:
+            for rid, pid, label in ((2, 1, "Next & <test>"), (3, 1, "Unregistered"), (4, 2, "Elsewhere")):
+                self.db.execute("""INSERT INTO repositories
+                    (id,project_id,type,identifier,url,is_default,git_host_checkpoint_sha)
+                    VALUES(?,?,'Repository::Git',?,?,0,?)""", (rid, pid, label, str(other), self.head))
+                self.db.execute("INSERT INTO changesets(repository_id,scmid) VALUES(?,?)", (rid, self.head))
+        self.registry.write_text(json.dumps({"version": 1, "repositories": {
+            "1": str(self.mirror), "2": str(other), "4": str(other),
+        }}))
+
+    async def test_browser_switches_only_between_registered_project_repositories(self):
+        self.add_repository()
+        async with self.browser() as client:
+            await self.core._sign_in(client, self.browser_password())
+            initial = await client.get(self.base)
+            self.assertIn(f'href="{self.base}/2">Next &amp; &lt;test&gt;</a>', initial.text)
+            self.assertNotIn("Elsewhere", initial.text)
+            self.assertNotIn("Unregistered", initial.text)
+            self.assertIn(f'href="{self.base}/1">main</a>', (await client.get(self.base + "/2")).text)
+            for rid in ("3", "4"):
+                self.assertEqual(404, (await client.get(self.base + "/" + rid)).status_code)
+            self.db.executescript("UPDATE repositories SET git_host_reference_only=0 WHERE id=2")
+            self.assertNotIn("Switch repository", (await client.get(self.base)).text)
+
+    async def test_browser_without_default_uses_first_repository_before_eligibility(self):
+        self.add_repository()
+        self.db.executescript("UPDATE repositories SET is_default=0")
+        await self.get(expected=404)
+        async with self.browser() as client:
+            await self.core._sign_in(client, self.browser_password())
+            overview = await client.get("/projects/cookbook")
+            self.assertIn(f'href="{self.base}"', overview.text)
+            page = await client.get(self.base)
+            self.assertEqual(200, page.status_code)
+            self.assertIn(f'href="{self.detail}/browse"', page.text)
+            self.db.executescript("UPDATE repositories SET is_default=1 WHERE id=2")
+            self.assertIn(f'href="{self.base}/2/revisions/{self.head}/browse"', (await client.get(self.base)).text)
+            self.db.executescript("UPDATE repositories SET is_default=1 WHERE id=1")
+            self.assertEqual(404, (await client.get(self.base)).status_code)
+            self.db.executescript("""
+                UPDATE repositories SET is_default=0 WHERE id=1;
+                UPDATE repositories SET git_host_reference_only=0 WHERE id=2;
+            """)
+            self.assertEqual(404, (await client.get(self.base)).status_code)
+            self.assertEqual(200, (await client.get(self.base + "/1")).status_code)
+            self.assertNotIn(f'href="{self.base}"', (await client.get("/projects/cookbook")).text)
+
+    async def test_browser_link_unlink_stale_forms_and_visibility(self):
+        password = self.browser_password()
+        origin = {"Origin": "https://redmine.example"}
+        async with self.browser("read+links") as client:
+            await self.core._sign_in(client, password)
+            form = self.core._project_form_fields(await client.get(self.detail)) | {"issue_id": "#1"}
+            self.assertEqual(403, (await client.post(self.endpoint, data=form)).status_code)
+            missing = {"revision": form["revision"], "issue_id": "1"}
+            self.assertEqual(403, (await client.post(self.endpoint, headers=origin, data=missing)).status_code)
+            for suffix in (".json", ".xml"):
+                self.assertEqual(404, (await client.post(self.endpoint + suffix, headers=origin, data=form)).status_code)
+            invalid = await client.post(self.endpoint, headers=origin, data=form | {"issue_id": "999"})
+            self.assertEqual(422, invalid.status_code)
+            self.assertIn("Return to revision", invalid.text)
+            result = await client.post(self.endpoint, headers=origin, data=form)
+            self.assertEqual(self.detail, result.headers["location"])
+            self.assertEqual([(self.change, 1)], self.linked())
+            self.assertEqual(409, (await client.post(self.endpoint, headers=origin, data=form)).status_code)
+            issue = await client.get("/issues/1")
+            self.assertIn(f'href="/projects/1/repository/1/revisions/{self.head}"', issue.text)
+            page = await client.get(self.detail)
+            self.assertIn('href="/issues/1"', page.text)
+            target = self.endpoint + "/1"
+            self.assertEqual(405, (await client.delete(target, headers=origin)).status_code)
+            wrong = self.core._project_form_fields(page, 1) | {"_method": "delete"}
+            self.assertEqual(403, (await client.post(target, headers=origin, data=wrong)).status_code)
+            valid = self.core._project_form_fields(page) | {"_method": "delete"}
+            self.assertEqual(302, (await client.post(target, headers=origin, data=valid)).status_code)
+            self.assertFalse(self.linked())
+            self.db.executescript("UPDATE roles SET issues_visibility='default'")
+            private = await client.post(self.endpoint, headers=origin, data=form | {"issue_id": "2"})
+            self.assertEqual(422, private.status_code)
+            self.assertNotIn("Sensitive issue", private.text)
+        async with self.browser(issues="off") as client:
+            with self.db:
+                self.db.execute("INSERT INTO changesets_issues VALUES (?,1)", (self.change,))
+            await self.core._sign_in(client, password)
+            self.assertNotIn("Related issues", (await client.get(self.detail)).text)
+
+    async def test_browser_rechecks_session_after_git_and_grants_before_link(self):
+        password = self.browser_password()
+        original = reader.Git.run
+
+        def expire(instance, *args, **kwargs):
+            data = original(instance, *args, **kwargs)
+            self.db.executescript("DELETE FROM tokens WHERE action='session'")
+            return data
+
+        def revoke(instance, *args, **kwargs):
+            data = original(instance, *args, **kwargs)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_changesets\n' WHERE id=9")
+            return data
+
+        async with self.browser("read+links") as client:
+            await self.core._sign_in(client, password)
+            with patch.object(reader.Git, "run", expire):
+                result = await client.get(self.detail + "/raw/original")
+                self.assertEqual("/login", result.headers["location"])
+                self.assertFalse(result.content)
+            await self.core._sign_in(client, password)
+            data = self.core._project_form_fields(await client.get(self.detail)) | {"issue_id": "1"}
+            with patch.object(reader.Git, "run", revoke):
+                result = await client.post(self.endpoint, headers={"Origin": "https://redmine.example"}, data=data)
+                self.assertEqual(403, result.status_code)
+            self.assertFalse(self.linked())
+
+    async def test_browser_follows_completed_native_pushes_only(self):
+        password = self.browser_password()
+        self.db.executescript(DELIVERY_SCHEMA + """
+            ALTER TABLE repositories ADD COLUMN root_url TEXT DEFAULT '';
+            ALTER TABLE repositories ADD COLUMN path_encoding TEXT;
+            ALTER TABLE repositories ADD COLUMN extra_info TEXT;
+            INSERT INTO git_host_connections VALUES(41,1,1,1,1,'github','github.com','12345');
+        """)
+        locks = self.core.path.parent / "locks"
+        locks.mkdir(mode=0o700)
+        before = self.head
+        async with self.browser() as client:
+            await self.core._sign_in(client, password)
+            for provider, host in (("github", "github.com"), ("gitlab", "gitlab.com"),
+                                   ("bitbucket", "bitbucket.org"), ("azure_devops", "dev.azure.com")):
+                (self.work / "original").write_text(provider)
+                git("commit", "-am", f"{provider} refs #1", cwd=self.work)
+                git("push", "origin", "main", cwd=self.work)
+                head = git("rev-parse", "HEAD", cwd=self.work)
+                with self.db:
+                    self.db.execute("UPDATE git_host_connections SET provider=?,provider_instance=?", (provider, host))
+                    delivery = self.db.execute("""INSERT INTO git_host_deliveries
+                        (git_host_connection_id,delivery_id,body_sha256,received_at,sync_status,ref,before_sha,after_sha)
+                        VALUES(41,?,?,CURRENT_TIMESTAMP,'pending','refs/heads/main',?,?)""",
+                        (provider, "a" * 64, None if provider == "github" else before, head)).lastrowid
+                detail = self.base + "/1/revisions/" + head
+                self.assertEqual(404, (await client.get(detail)).status_code)
+                self.assertNotEqual(provider, (await client.get(self.base + "/1/raw/original")).text)
+                worker = native_worker(self.core.path, self.registry, locks, self.mirror.parent)
+                outcome = await asyncio.to_thread(worker.run_target, 41, 1, delivery)
+                self.assertEqual(1, outcome["completed"], provider)
+                self.assertEqual(provider, (await client.get(self.base + "/1/raw/original")).text)
+                revision = await client.get(detail)
+                self.assertIn(f"{provider} refs #1", revision.text)
+                self.assertIn('href="/issues/1"', revision.text)
+                self.assertIn(head, (await client.get("/issues/1")).text)
+                before = head
 
     async def test_navigation_tree_and_download(self):
         overview = await self.client.get("/projects/cookbook", headers=self.key)

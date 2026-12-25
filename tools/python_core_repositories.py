@@ -13,7 +13,7 @@ from python_catalog import MAX_ROWS
 from python_core_auth import authenticated_snapshot
 from python_core_downloads import CSP, _disposition
 from python_core_issue_includes import changeset_projects
-from python_core_issues import access_for_projects
+from python_core_issues import access_for_projects, editor_snapshot
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, assignees, query_parameters, visible_project,
 )
@@ -43,10 +43,25 @@ ELIGIBLE = """r.type='Repository::Git' AND r.git_host_reference_only=1
     AND EXISTS (SELECT 1 FROM enabled_modules e WHERE e.project_id=r.project_id AND e.name='repository')"""
 
 
-def has_repository(db, pid, access):
-    return (access.permits(pid, "browse_repository") or access.permits(pid, "view_changesets")) and bool(
-        db.execute(f"SELECT 1 FROM repositories r WHERE r.project_id=? AND r.is_default=1 AND {ELIGIBLE}",
-                   (pid,)).fetchone())
+def _lookup(db, pid, repo, browser):
+    if browser and not repo:
+        # Match Rails' project entry point. Check eligibility only after choosing
+        # the default or first row so an unsupported default cannot be bypassed.
+        choices = db.execute("""SELECT id,is_default FROM repositories WHERE project_id=?
+            ORDER BY is_default DESC,id LIMIT 2""", (pid,)).fetchall()
+        if not choices or len(choices) == 2 and choices[0]["is_default"] and choices[1]["is_default"]:
+            return None
+        repo = str(_id(choices[0]["id"]))
+    column = "is_default" if not repo else "id" if repo.isdigit() else "identifier"
+    rows = db.execute(f"""SELECT id,identifier,url,git_host_checkpoint_ref,git_host_checkpoint_sha
+        FROM repositories r WHERE r.project_id=? AND r.{column}=? AND {ELIGIBLE} LIMIT 2""",
+                      (pid, repo or 1)).fetchall()
+    return rows[0] if len(rows) == 1 else None
+
+
+def has_repository(db, pid, access, *, browser=False):
+    return ((access.permits(pid, "browse_repository") or access.permits(pid, "view_changesets"))
+            and _lookup(db, pid, None, browser) is not None)
 
 
 def valid_path(path):
@@ -82,7 +97,7 @@ class Request:
     graph: str | None
 
 
-def _select(db, caller, route, request):
+def _select(db, caller, route, request, *, browser=False):
     writing = route.re is LINK
     permission = "manage_related_issues" if writing and route["format"] else "view_project"
     project = visible_project(db, route["key"], caller, permission)
@@ -105,14 +120,10 @@ def _select(db, caller, route, request):
         raise ProjectUnavailable
     if action in ("revision", "revisions", "changes") and not history:
         raise ProjectUnavailable
-    repo = route["repo"]
-    column = "is_default" if not repo else "id" if repo.isdigit() else "identifier"
-    rows = db.execute(f"""SELECT id,identifier,url,git_host_checkpoint_ref,git_host_checkpoint_sha
-        FROM repositories r WHERE r.project_id=? AND r.{column}=? AND {ELIGIBLE} LIMIT 2""",
-                      (pid, repo or 1)).fetchall()
-    if len(rows) != 1:
+    row = _lookup(db, pid, route["repo"], browser)
+    if row is None:
         raise ProjectNotFound
-    rid, identifier, url, ref, head = rows[0]
+    rid, identifier, url, ref, head = row
     for sha in (request.rev, request.rev_to):
         if sha and sha != head and not db.execute(
                 "SELECT 1 FROM changesets WHERE repository_id=? AND scmid=?", (rid, sha)).fetchone():
@@ -186,37 +197,60 @@ def _request(route, query):
                    params.get("graph"))
 
 
-def change_repository(database, credential, route, method, query, headers, body, host, language, registry, root):
+def _recheck(database, credential, session):
+    if session:
+        return editor_snapshot(database, credential, session)
+    return authenticated_snapshot(database, credential, record_usage=False)
+
+
+def change_repository(database, credential, route, method, query, headers, body, host, language, registry, root,
+                      *, session=None):
     from python_core_repository_git import Git, mirror, worker
 
     if query:
         raise InvalidProjectQuery
-    submitted = links.submission(route, method, headers, body, host)
+    submitted = links.submission(route, method, headers, body, host, session)
     request = Request("", route["rev"], None, None, "inline", False, None)
-    with authenticated_snapshot(database, credential, record_usage=False) as (db, caller):
+    with _recheck(database, credential, session) as (db, caller):
         repo = _select(db, caller, route, request)
         change = _id(links.changeset(db, repo)["id"])
     try:
-        binding = mirror(registry, root, repo)
+        binding = mirror(worker.read_registry(registry), root, repo)
         git = Git(binding[0], repo.revision, repo.checkpoint)
         git.run("cat-file", "-e", repo.revision + "^{commit}")
-        with authenticated_snapshot(database, credential, operation=submitted[0]) as (db, caller):
+        with editor_snapshot(database, credential, session, submitted[0]) as (db, caller):
             if (repo != _select(db, caller, route, request) or change != links.changeset(db, repo)["id"]
-                    or binding != mirror(registry, root, repo)):
+                    or binding != mirror(worker.read_registry(registry), root, repo)):
                 raise ProjectUnavailable
             return links.update(db, caller, repo, change, route, submitted, language)
     except worker.SyncError as error:
         raise ValueError("Mirror check failed") from error
 
 
-def read_repository(database, credential, route, query, registry, root, overview, *, issues=False, writable=False):
+def _switcher(db, repo, mapping, key):
+    """List only other imported, registered repositories in the authorized project."""
+    rows = db.execute(f"""SELECT id,substr(identifier,1,100),url FROM repositories r
+        WHERE project_id=? AND id<>? AND {ELIGIBLE} ORDER BY is_default DESC,id LIMIT ?""",
+                      (repo.project, repo.id, MAX_ROWS))
+    items = []
+    for rid, name, url in rows:
+        if rid in mapping and str(mapping[rid]) == url:
+            items.append(f'<a href="/projects/{key}/repository/{_id(rid)}">{escape(name or str(rid))}</a>')
+    if not items:
+        return ""
+    return ('<details class="switcher"><summary>Switch repository</summary>'
+            '<nav aria-label="Other repositories">' + "".join(items) + "</nav></details>")
+
+
+def read_repository(database, credential, route, query, registry, root, overview, *, issues=False, writable=False,
+                    session=None):
     # Only this opt-in backend requires the Linux worker's mirror and process primitives.
     from python_core_repository_git import Git, mirror, worker
 
     request = _request(route, query)
     path = request.path
-    with authenticated_snapshot(database, credential) as (db, caller):
-        repo = _select(db, caller, route, request)
+    with editor_snapshot(database, credential, session) as (db, caller):
+        repo = _select(db, caller, route, request, browser=session is not None)
         if repo.action == "revision":
             candidates = _neighbors(db, repo, links.changeset(db, repo))
         elif repo.action == "annotate":
@@ -226,7 +260,7 @@ def read_repository(database, credential, route, query, registry, root, overview
         raise InvalidProjectQuery
     ids, more, content = [], False, None
     try:
-        binding = mirror(registry, root, repo)
+        binding = mirror(worker.read_registry(registry), root, repo)
         git = Git(binding[0], repo.revision, repo.checkpoint)
         if repo.action in ("browse", "show"):
             content = git.tree(path)
@@ -252,16 +286,20 @@ def read_repository(database, credential, route, query, registry, root, overview
             content = git.diff(path, request.rev_to)
         else:
             raise ProjectNotFound
-        if binding != mirror(registry, root, repo):
+        mapping = worker.read_registry(registry)
+        if binding != mirror(mapping, root, repo):
             raise ProjectUnavailable
     except worker.SyncError as error:
         raise ValueError("Mirror read failed") from error
-    with authenticated_snapshot(database, credential, record_usage=False) as (db, caller):
-        if repo != _select(db, caller, route, request):
+    navigation = ""
+    with _recheck(database, credential, session) as (db, caller):
+        if repo != _select(db, caller, route, request, browser=session is not None):
             raise ProjectUnavailable
+        if session and not (request.graph or request.patch or repo.action == "raw"):
+            navigation = session.workspace_nav() + _switcher(db, repo, mapping, route["key"])
         messages = _messages(db, repo.id, ids)
         if repo.action == "revision":
-            content = _detail(db, caller, repo, route["key"], content, issues, writable)
+            content = _detail(db, caller, repo, route["key"], content, issues, writable, session)
         elif repo.action == "annotate":
             _check_annotations(db, repo.id, content)
         elif repo.action in ("statistics", "graph"):
@@ -278,7 +316,7 @@ def read_repository(database, credential, route, query, registry, root, overview
     if request.graph:
         document = WikiDocument(json.dumps(content[request.graph]).encode(), "json", None)
     else:
-        document = _render(route, repo, request, content, messages, ids, more, overview)
+        document = _render(route, repo, request, content, messages, ids, more, overview, navigation)
     return document.content, document.headers()
 
 
@@ -288,6 +326,8 @@ header,nav,.row{display:flex;align-items:center;flex-wrap:wrap;gap:.65rem}
 header{justify-content:space-between}h1{font-size:1.5rem;margin:.5rem 0}
 header span,.type{color:#115b54;background:#dff4ee;padding:.22rem .55rem;border-radius:.5rem;font-weight:600}
 nav{border:none}nav a{font-weight:600}a:focus-visible{outline:3px solid #2671ad;outline-offset:3px}
+.switcher{margin:.4rem 0}.switcher summary{width:fit-content;cursor:pointer;color:#155e9c;font-weight:600}
+.switcher nav{padding:.6rem 1rem;background:#edf4fc;border-radius:.5rem}
 section{background:white;border:1px solid #cbd9e5;border-radius:.75rem;overflow:hidden}
 .row{padding:.65rem 1rem;border-bottom:1px solid #e0e8ef}.row:last-child{border:0}
 .type{font-size:.8rem;text-align:center;width:4rem}.row a{flex:1;min-width:6rem}
@@ -322,7 +362,7 @@ def _directory(entries, path, revision):
     return "".join(rows) or '<div class="row">Empty directory</div>'
 
 
-def _render(route, repo, request, content, messages, ids, more, overview):
+def _render(route, repo, request, content, messages, ids, more, overview, navigation):
     path, page = request.path, request.page or 1
     more = more and page < LAST_PAGE
     project = "/projects/" + route["key"]
@@ -330,7 +370,7 @@ def _render(route, repo, request, content, messages, ids, more, overview):
     revision = f"{base}/revisions/{repo.revision}"
     title = f"{repo.name} / {repo.identifier}"
     branch = repo.ref.removeprefix("refs/heads/")
-    parts = [_start(title, STYLE), f'<header><h1>{escape(title)}</h1>'
+    parts = [_start(title, STYLE), navigation, f'<header><h1>{escape(title)}</h1>'
              f'<span>{escape(branch)} · {repo.revision[:12]}</span></header>', '<nav aria-label="Repository">']
     if overview:
         parts.append(f'<a href="{project}">Overview</a>')
@@ -420,7 +460,7 @@ def _neighbors(db, repo, row):
     return candidates
 
 
-def _detail(db, caller, repo, key, reachable, issues, writable):
+def _detail(db, caller, repo, key, reachable, issues, writable, session):
     row = links.changeset(db, repo)
     change = _id(row["id"])
     base = f"/projects/{key}/repository/{repo.id}/revisions"
@@ -437,7 +477,7 @@ def _detail(db, caller, repo, key, reachable, issues, writable):
             parts.append(f'<a href="{base}/{sha}">{title}</a>')
     parts.append("</nav>")
     if issues:
-        parts.append(links.related(db, caller, repo, change, url, writable))
+        parts.append(links.related(db, caller, repo, change, url, writable, session))
     if repo.browse:
         files = db.execute("""SELECT action,substr(path,1,1025) FROM changes WHERE changeset_id=?
             ORDER BY path LIMIT ?""", (change, MAX_ROWS + 1)).fetchall()
