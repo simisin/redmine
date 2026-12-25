@@ -84,9 +84,11 @@ input,button,select{min-height:2.6rem}.actions select{min-width:6rem}
 """
 
 
-def agile_methods(route, writable):
+def agile_methods(route, writable, *, browser=False):
     read = ("GET", "HEAD")
-    patch = ("POST", "PATCH") if writable else ()
+    patch = ("POST",) if browser else ("POST", "PATCH")
+    if not writable:
+        patch = ()
     if route["status"] or route["issue"] or route["action"] in TRANSITIONS:
         return patch
     if route["new"] or route["action"] == "edit":
@@ -102,11 +104,14 @@ def _name(value):
     return escape(_text(value, required=True))
 
 
-def _page(project, base, title, content, *, current="", manage=False, status=200):
+def _page(project, base, title, content, session, *, current="", manage=False, status=200):
     links = [("", "Issues"), ("/board", "Kanban"), ("/backlog", "Backlog")]
     if manage:
         links.append(("/board/limits", "WIP limits"))
-    parts = [_start(title, STYLE), f'<nav aria-label="Project"><strong>{_name(project["name"])}</strong>']
+    parts = [_start(title, STYLE)]
+    if session:
+        parts.append(session.workspace_nav())
+    parts.append(f'<nav aria-label="Project"><strong>{_name(project["name"])}</strong>')
     for path, label in links:
         active = ' aria-current="page"' if path == current else ""
         parts.append(f'<a href="{base}{path}"{active}>{label}</a>')
@@ -117,10 +122,15 @@ def _page(project, base, title, content, *, current="", manage=False, status=200
     return WikiDocument(body, "html", None, FORM_POLICY, status)
 
 
-def _patch(path, token):
-    return (f'<form class="actions" action="{path}" method="post">'
-            '<input type="hidden" name="_method" value="patch">'
-            f'<input type="hidden" name="revision" value="{token}">')
+def _form(path, session, token=None):
+    opening = (f'<form class="actions" action="{path}" method="post">' if token else
+               f'<form method="post" action="{path}">')
+    if session:
+        opening += f'<input type="hidden" name="authenticity_token" value="{session.form_token(path)}">'
+    if token:
+        opening += ('<input type="hidden" name="_method" value="patch">'
+                    f'<input type="hidden" name="revision" value="{token}">')
+    return opening
 
 
 def _statuses(db, pid):
@@ -177,7 +187,7 @@ def _pager(path, total, page, selected, page_size=PAGE_SIZE):
             f'{"".join(links)}</nav>')
 
 
-def _board(db, project, access, base, sprints, selected, page, manage, editor):
+def _board(db, project, access, base, sprints, selected, page, manage, editor, session):
     pid = project["id"]
     options = {"": "All issues", "unassigned": "Unassigned"}
     options.update({str(sid): s["name"] for sid, s in sprints.items()})
@@ -214,7 +224,7 @@ def _board(db, project, access, base, sprints, selected, page, manage, editor):
                          f'<div class="row"><small>{sprint}</small>{edit}</div></li>')
         parts.append("</ul>" + _notice(count, groups[key]) + "</section>")
     parts.append("</div>" + _pager(base + "/board", total, page, selected))
-    return _page(project, base, "Kanban", "".join(parts), current="/board", manage=manage)
+    return _page(project, base, "Kanban", "".join(parts), session, current="/board", manage=manage)
 
 
 def _notice(count, items):
@@ -225,7 +235,7 @@ def _notice(count, items):
     return ""
 
 
-def _summary(base, sprint, manage, writable, *, history=False):
+def _summary(base, sprint, manage, writable, session, *, history=False):
     sid, state = _id(sprint["id"]), sprint["state"]
     name = _name(sprint["name"])
     path = f"{base}/sprints/{sid}"
@@ -240,12 +250,12 @@ def _summary(base, sprint, manage, writable, *, history=False):
         for action, (expected, _, _) in TRANSITIONS.items():
             if state == expected:
                 label = action.capitalize()
-                parts.append(_patch(path + "/" + action, sprint_revision(sprint)) +
+                parts.append(_form(path + "/" + action, session, sprint_revision(sprint)) +
                              f'<button aria-label="{label} {name}">{label}</button></form>')
     return "".join(parts) + "</div>"
 
 
-def _backlog(db, project, access, base, sprints, page, manage, writable):
+def _backlog(db, project, access, base, sprints, page, manage, writable, session):
     pid = project["id"]
     options = {"": "Unassigned"}
     page_size = PAGE_SIZE
@@ -267,7 +277,7 @@ def _backlog(db, project, access, base, sprints, page, manage, writable):
         parts.append(f'<section class="panel" data-sprint="{key}" aria-labelledby="sprint-{key}">'
                      f'<h2 id="sprint-{key}">{name} <span class="badge">{count}</span></h2>')
         if sprint:
-            parts.append(_summary(base, sprint, manage, writable))
+            parts.append(_summary(base, sprint, manage, writable, session))
         parts.append("<ul>")
         for issue in groups[sid]:
             iid = _id(issue["id"])
@@ -275,15 +285,15 @@ def _backlog(db, project, access, base, sprints, page, manage, writable):
                          f'#{iid} {_name(issue["subject"])}</a><small>{_name(issue["status_name"])}</small></div>')
             if writable and not issue["is_closed"] and issue["sprint_state"] != "closed" and editable(access, issue):
                 select = _select("project_sprint_id", f"Sprint for #{iid} ", options, str(sid or ""))
-                parts.append(_patch(f"{base}/{iid}/sprint", revision(None, pid, iid, sid)) +
+                parts.append(_form(f"{base}/{iid}/sprint", session, revision(None, pid, iid, sid)) +
                              select + f'<button aria-label="Save sprint for #{iid}">Save</button></form>')
             parts.append("</li>")
         parts.append("</ul>" + _notice(count, groups[sid]) + "</section>")
     parts.append(_pager(base + "/backlog", total, page, "", page_size))
-    return _page(project, base, "Scrum backlog", "".join(parts), current="/backlog", manage=manage)
+    return _page(project, base, "Scrum backlog", "".join(parts), session, current="/backlog", manage=manage)
 
 
-def _limits(project, base, statuses, writable, *, invalid=None, submitted="", error=""):
+def _limits(project, base, statuses, writable, session, *, invalid=None, submitted="", error=""):
     parts = ['<div class="narrow"><h1>WIP limits</h1>',
              '<p>Limits apply to the entire project, including private issues. Leave blank for no limit.</p>']
     for status in statuses:
@@ -294,18 +304,18 @@ def _limits(project, base, statuses, writable, *, invalid=None, submitted="", er
         if writable:
             path = f"{base}/board/limits/{key}"
             value = escape(submitted) if key == invalid else str(_id(limit)) if limit is not None else ""
-            parts.append(_patch(path, revision(None, project["id"], key, limit)) +
+            parts.append(_form(path, session, revision(None, project["id"], key, limit)) +
                          f'<label>Maximum issues <input name="maximum_issues" type="number" min="1" max="10000" '
                          f'aria-label="Limit for {name}" value="{value}"></label>'
                          f'<button aria-label="Save limit for {name}">Save</button></form>')
         else:
             parts.append(f'<p>{_id(limit) if limit else "No limit"}</p>')
         parts.append("</section>")
-    return _page(project, base, "WIP limits", "".join(parts) + "</div>", current="/board/limits", manage=True,
-                 status=422 if error else 200)
+    return _page(project, base, "WIP limits", "".join(parts) + "</div>", session, current="/board/limits",
+                 manage=True, status=422 if error else 200)
 
 
-def _edit(project, base, sprint, form, error=""):
+def _edit(project, base, sprint, form, session, error=""):
     if sprint and sprint["state"] == "closed":
         raise ProjectUnavailable
     title = "Edit sprint" if sprint else "New sprint"
@@ -313,8 +323,9 @@ def _edit(project, base, sprint, form, error=""):
     parts = [f'<div class="narrow"><h1>{title}</h1><div class="panel">']
     if error:
         parts.append(f'<p role="alert">{escape(error)}</p>')
-    parts.append(_patch(f'{path}/{_id(sprint["id"])}', sprint_revision(sprint)) if sprint else
-                 f'<form method="post" action="{path}">')
+    if sprint:
+        path += f'/{_id(sprint["id"])}'
+    parts.append(_form(path, session, sprint_revision(sprint) if sprint else None))
     parts.append('<div class="stack">')
     for key, label in (("name", "Sprint name"), ("starts_on", "Start date"), ("ends_on", "End date")):
         field = f"project_sprint[{key}]"
@@ -322,15 +333,15 @@ def _edit(project, base, sprint, form, error=""):
         kind = 'type="text" maxlength="100"' if key == "name" else 'type="date"'
         parts.append(f'<label>{label}<input {kind} required name="{field}" value="{value}"></label>')
     parts.append('<button>Save sprint</button></div></form></div></div>')
-    return _page(project, base, title, "".join(parts), manage=True, status=422 if error else 200)
+    return _page(project, base, title, "".join(parts), session, manage=True, status=422 if error else 200)
 
 
-def _history(db, project, base, sprint, writable):
+def _history(db, project, base, sprint, writable, session):
     sid = sprint["id"]
     title = _text(sprint["name"], required=True)
     count = db.execute("SELECT count(*) FROM project_sprint_events WHERE project_sprint_id=?", (sid,)).fetchone()[0]
     parts = [f'<div class="narrow"><h1>{escape(title)}</h1><section class="panel">',
-             _summary(base, sprint, True, writable, history=True), '</section>',
+             _summary(base, sprint, True, writable, session, history=True), '</section>',
              f'<section class="panel"><h2>Sprint history <span class="badge">{count}</span></h2>']
     if count > PAGE_SIZE:
         parts.append(f'<p>Showing the latest {PAGE_SIZE} events</p>')
@@ -351,15 +362,17 @@ def _history(db, project, base, sprint, writable):
             old, new = (_name(v) if v else "—" for v in pair)
             parts.append(f'<dt>{field.replace("_", " ").capitalize()}</dt><dd>{old} → {new}</dd>')
         parts.append("</dl></li>")
-    return _page(project, base, title, "".join(parts) + "</ol></section></div>", manage=True)
+    return _page(project, base, title, "".join(parts) + "</ol></section></div>", session, manage=True)
 
 
-def agile_page(path, route, method, credential, query, headers, body, *, host, writable, editor):
+def agile_page(path, route, method, credential, query, headers, body, *, host, writable, editor, session=None):
+    if session and (credential is not None or not session.agile):
+        raise ProjectUnavailable
     operation, form = None, {}
     if method not in ("GET", "HEAD"):
         if not writable:
             raise ProjectUnavailable
-        operation, form = submission(route, method, headers, body, host)
+        operation, form = submission(route, method, headers, body, host, session=session)
     listing = route["backlog"] or (route["board"] and not route["limits"])
     if query and not listing:
         raise InvalidProjectQuery
@@ -368,7 +381,8 @@ def agile_page(path, route, method, credential, query, headers, body, *, host, w
     if page > 1_000_000:
         raise InvalidProjectQuery
     try:
-        with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
+        source = session.snapshot(path, operation) if session else authenticated_snapshot(path, credential, operation=operation)
+        with source as (db, caller):
             project = project_row(db, route["key"], caller)
             pid = _id(project["id"])
             access = project_access(db, caller=caller, project_id=pid)
@@ -384,8 +398,8 @@ def agile_page(path, route, method, credential, query, headers, body, *, host, w
                 )}
                 if route["board"]:
                     return _board(db, project, access, base, sprints, params.get("sprint", ""), page,
-                                  manage, active and editor)
-                return _backlog(db, project, access, base, sprints, page, manage, active and writable)
+                                  manage, active and editor, session)
+                return _backlog(db, project, access, base, sprints, page, manage, active and writable, session)
             if route["issue"]:
                 if not active:
                     raise ProjectUnavailable
@@ -395,14 +409,14 @@ def agile_page(path, route, method, credential, query, headers, body, *, host, w
             if route["limits"]:
                 statuses = _statuses(db, pid)
                 if not operation:
-                    return _limits(project, base, statuses, writable)
+                    return _limits(project, base, statuses, writable, session)
                 key = identifier(route["status"])
                 if not any(s["id"] == key for s in statuses):
                     raise ProjectNotFound
                 try:
                     return save_limit(db, pid, key, form, base)
                 except FormError as error:
-                    return _limits(project, base, statuses, writable, invalid=key,
+                    return _limits(project, base, statuses, writable, session, invalid=key,
                                    submitted=form["maximum_issues"], error=str(error))
             sprint = None
             if route["sid"]:
@@ -414,9 +428,9 @@ def agile_page(path, route, method, credential, query, headers, body, *, host, w
                 try:
                     return save_sprint(db, caller, pid, sprint, route["action"], form, base)
                 except FormError as error:
-                    return _edit(project, base, sprint, form, str(error))
+                    return _edit(project, base, sprint, form, session, str(error))
             if route["new"] or route["action"] == "edit":
-                return _edit(project, base, sprint, form)
-            return _history(db, project, base, sprint, writable)
+                return _edit(project, base, sprint, form, session)
+            return _history(db, project, base, sprint, writable, session)
     except StaleField:
         return WriteResponse(409)

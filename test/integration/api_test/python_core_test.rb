@@ -6471,7 +6471,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     base = '/projects/ecookbook/issues'
     paths = ['board', 'board?sprint=unassigned', "board?sprint=#{sprint.id}", 'backlog'].map {|part| "#{base}/#{part}"}
     results = native_responses(paths, :auth_headers => headers)
-    paths.zip(results).each do |path, result|
+    browser = browser_issue_pages(paths)
+    paths.zip(results, browser).each do |path, result, session_page|
       get path
       assert_response :success
       assert_equal 200, result['status'], path
@@ -6481,9 +6482,12 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       else
         links = css_select('.issue-board-card a')
         columns = css_select('.issue-board-column').map {|node| node['aria-labelledby'].split('-').last}
-        assert_equal columns, page.css('.lane').map {|node| node['data-status']}
+        assert_equal columns, page.css('.lane').pluck('data-status')
+        assert_equal columns, session_page.css('.lane').pluck('data-status')
       end
-      assert_equal links.map {|a| a['href'].split('/').last}, page.css('li[data-issue]').map {|li| li['data-issue']}, path
+      expected = links.map {|a| a['href'].split('/').last}
+      assert_equal expected, page.css('li[data-issue]').pluck('data-issue'), path
+      assert_equal expected, session_page.css('li[data-issue]').pluck('data-issue'), path
     end
   ensure
     sprint&.destroy!
@@ -6512,12 +6516,15 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       'SELECT project_id,issue_status_id,maximum_issues FROM issue_board_limits ORDER BY 1,2'
     ]
     results = native_responses(paths, :auth_headers => headers, :writes => writes, :stored_state => state)
-    paths.zip(writes, results).each do |url, (method, params), result|
+    browser = browser_agile_changes(base, sprint, paths, writes, state)
+    paths.zip(writes, results, browser).each do |url, (method, params), result, session_result|
       public_send(method.downcase, url, :params => Rack::Utils.parse_nested_query(URI.encode_www_form(params)))
       assert_response :redirect
-      assert_equal response.status, result['status'], url
-      state.zip(result.fetch('stored_state')).each do |sql, rows|
-        assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, "#{url} #{sql}"
+      [result, session_result].each do |native|
+        assert_equal response.status, native['status'], url
+        state.zip(native.fetch('stored_state')).each do |sql, rows|
+          assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, "#{url} #{sql}"
+        end
       end
     end
   ensure
@@ -9122,6 +9129,29 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  def browser_agile_changes(base, sprint, paths, writes, state)
+    history = "#{base}/sprints/#{sprint.id}"
+    sources = ["#{base}/sprints/new", "#{history}/edit", history, "#{base}/backlog", "#{base}/board/limits",
+               history, history, "#{base}/backlog", "#{base}/board/limits"]
+    targets = %w[/login /login]
+    requests = [['GET', nil], ['POST', {:username => 'jsmith', :password => 'jsmith'}]]
+    sources.zip(paths, writes).each do |source, target, (_, params)|
+      targets.push(source, target)
+      if source.end_with?('/edit')
+        params = params.merge(
+          'project_sprint[starts_on]' => sprint.starts_on.iso8601,
+          'project_sprint[ends_on]' => sprint.ends_on.iso8601
+        )
+      end
+      requests.push(['GET', nil], ['POST', params])
+    end
+    results = native_responses(targets, :writes => requests, :stored_state => state)
+    results.drop(2).each_slice(2).map do |form, response|
+      assert_equal 200, form['status']
+      response
+    end
+  end
+
   def browser_issue_pages(paths)
     results = native_responses(
       %w[/login /login] + paths,
@@ -9277,6 +9307,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            browser_mode="local" if browser else "off",
                            browser_dashboard_mode="edit" if browser else "off",
                            browser_issue_mode="read+schedule" if browser else "off",
+                           browser_agile_mode="edit" if browser else "off",
                            files=files, avatar_server=sys.argv[6], attachment_write_mode=mode if binary else "off",
                            account_mode=mode, account_write_mode="api-key", account_email_mode="api-key", profile_mode=mode,
                            project_mode=mode, issue_mode=mode, watcher_mode=mode,
@@ -9317,7 +9348,12 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   elif params is not None:
                       if browser:
                           form = response.decode()
-                          if "/email_addresses" in path or path in ("/my/page", "/my/add_block", "/my/remove_block", "/my/order_blocks"):
+                          if "/issues/sprints" in path or "/issues/board/limits/" in path or path.endswith("/sprint"):
+                              form = form.split(f'action="{path}"')[1].split("</form>")[0]
+                              if 'name="_method" value="patch"' in form:
+                                  params["_method"] = "patch"
+                                  params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
+                          elif "/email_addresses" in path or path in ("/my/page", "/my/add_block", "/my/remove_block", "/my/order_blocks"):
                               forms = form.split(f'<form method="post" action="{path}">')[1:]
                               verb = params.get("_method")
                               form = next(part.split("</form>")[0] for part in forms
@@ -9621,7 +9657,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       result["preview"] = response.decode()
                   if "/wiki/" in path and path.endswith(("/history.json", "/diff.json", "/annotate.json", "/edit.json")) and response:
                       result["data"] = json.loads(response)
-              elif browser and (path.endswith(("/issues", "/issues/gantt", "/issues/calendar")) or
+              elif browser and (path.endswith(("/issues", "/issues/gantt", "/issues/calendar", "/issues/board", "/issues/backlog")) or
                                 path.startswith("/issues/") and path[8:].isdigit()):
                   result["issue_html"] = response.decode()
               elif not browser:

@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Opt-in browser account flows, separate from Rails cookies and REST credentials."""
 
-import hmac
 import re
 import secrets
 from datetime import UTC, datetime
@@ -9,14 +8,15 @@ from functools import partial
 from html import escape
 
 from python_catalog import WriteOperation, browser_snapshot
+from python_core_agile import AGILE, agile_page
 from python_core_auth import Caller
 from python_core_browser_sessions import (
-    COOKIE_PATTERN, BrowserRedirect, BrowserSession, cookie_header, csrf, end_session, local_user, new_session,
+    COOKIE_PATTERN, BrowserRedirect, BrowserSession, check_token, cookie_header, csrf, end_session, local_user, new_session,
     password_due, rotate_session, session_user, settings,
 )
 from python_core_calendar import CALENDAR_PATH, read_calendar
-from python_core_gantt import GANTT_PATH, read_gantt
 from python_core_email_addresses import address_operation, address_page
+from python_core_gantt import GANTT_PATH, read_gantt
 from python_core_issue_bulk_form import page
 from python_core_issue_list import ISSUE_LIST_PATH, read_issue_list
 from python_core_issue_view import ISSUE_VIEW_PATH, read_issue_view
@@ -29,7 +29,7 @@ from python_core_user_mail import enqueue_changes
 from python_core_user_policy import user_policy
 from python_core_user_writes import _password, _update, load_account
 from python_core_wiki_render import _start
-from python_core_writes import check_form_request, decode_body, identifier, unique_fields, validation_messages
+from python_core_writes import WriteResponse, check_form_request, decode_body, identifier, unique_fields, validation_messages
 
 OPERATIONS = {
     "/login": WriteOperation.BROWSER_LOGIN,
@@ -98,11 +98,6 @@ def _form(path, token, *, status=200, errors=(), due=False):
     return page(parts, status)
 
 
-def _check_token(secret, received, expected):
-    if not secret or not hmac.compare_digest(received.encode(), expected.encode()):
-        raise ProjectUnavailable
-
-
 def _email_fields(headers, host, body, path, aid, secret, form_token):
     check_form_request(headers, host)
     fields = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=unique_fields,
@@ -112,7 +107,7 @@ def _email_fields(headers, host, body, path, aid, secret, form_token):
     if password is None or "\x00" in password:
         raise InvalidProjectQuery
     operation = address_operation("POST", aid, fields)
-    _check_token(secret, received, form_token(path, operation))
+    check_token(secret, received, form_token(path, operation))
     return operation, fields, password
 
 
@@ -122,7 +117,7 @@ def _fields(headers, host, body, path, secret):
     auth = {"authenticity_token", "password"}
     fields = unique_fields([(k, v) for k, v in pairs if k in auth])
     received = fields.pop("authenticity_token", "")
-    _check_token(secret, received, csrf(secret, host, path))
+    check_token(secret, received, csrf(secret, host, path))
     rest = [(k, v) for k, v in pairs if k not in auth]
     if path == "/my/account":
         meta, data = _submission(rest)
@@ -214,11 +209,17 @@ def _cookie(headers, credential):
     return secret
 
 
-def browser_issue_request(database, host, route, query, credential, headers, language, dashboard, schedules):
-    session = BrowserSession(host, _cookie(headers, credential), dashboard, schedules)
+def browser_issue_request(database, host, route, query, credential, headers, language, dashboard, schedules,
+                          agile_mode, method, body):
+    session = BrowserSession(host, _cookie(headers, credential), dashboard, schedules, agile_mode != "off")
     args = (database, route, query, False, "https://" + host.decode("ascii"), "none", language)
     try:
-        if route.re is ISSUE_LIST_PATH:
+        if route.re is AGILE and session.agile:
+            doc = agile_page(database, route, method, None, query, headers, body, host=host,
+                             writable=agile_mode == "edit", editor=False, session=session)
+            if isinstance(doc, WriteResponse):
+                return doc.status, doc.body, doc.response_headers("html")
+        elif route.re is ISSUE_LIST_PATH:
             doc = read_issue_list(*args, credential=None, session=session, creation_enabled=False, queries_enabled=True)
         elif route.re is ISSUE_VIEW_PATH:
             doc = read_issue_view(*args, credential=None, session=session, downloads=False)
@@ -244,7 +245,7 @@ def browser_request(database, host, path, method, credential, headers, body, lan
             if dashboard_mode != "edit":
                 raise ProjectUnavailable
             fields = dashboard_fields(headers, host, body)
-            _check_token(secret, fields.pop("authenticity_token", ""), csrf(secret, host, path))
+            check_token(secret, fields.pop("authenticity_token", ""), csrf(secret, host, path))
             operation = WriteOperation.BROWSER_DASHBOARD
     elif address_route:
         uid = identifier(address_route["uid"])

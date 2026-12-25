@@ -21,9 +21,14 @@ class FormError(ValueError):
     """A correctable input error reported before any mutation."""
 
 
-def submission(route, method, headers, body, host):
+def submission(route, method, headers, body, host, *, session=None):
     check_form_request(headers, host)
-    fields = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=unique_fields, max_form_fields=5)
+    fields = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=unique_fields,
+                         max_form_fields=6 if session else 5)
+    if session:
+        if method != "POST":
+            raise ProjectUnavailable
+        session.check_form_token(route.string, fields.pop("authenticity_token", ""))
     if route["status"]:
         operation, allowed = WriteOperation.SET_BOARD_LIMIT, {"maximum_issues"}
     elif route["issue"]:

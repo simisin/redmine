@@ -5033,8 +5033,176 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("snapshot_required", (await client.post(path, json=data)).json()["error"])
             self.assertEqual("unavailable", (await client.get(self.git_evidence)).json()["evidence_status"])
 
+    def _browser_agile_login(self):
+        credentials = self._browser_schedule_login()
+        self._install_agile()
+        return credentials
+
+    def _agile_form(self, page, path):
+        self.assertIn(page.status_code, (200, 422))
+        form = page.text.split(f'action="{path}"')[1].split("</form>")[0]
+        fields = {"authenticity_token": form.split('name="authenticity_token" value="')[1].split('"')[0]}
+        if 'name="_method" value="patch"' in form:
+            fields.update(_method="patch", revision=form.split('name="revision" value="')[1].split('"')[0])
+        return fields
+
+    async def test_browser_agile_modes_and_visibility(self):
+        password, (oauth, key) = self._browser_agile_login()
+        base = "/projects/1/issues"
+        with self.assertRaises(ValueError):
+            self._browser(browser_agile_mode="edit")
+        with self.assertRaises(ValueError):
+            self._browser(browser_issue_mode="read", browser_agile_mode="write")
+        async with self._browser(browser_issue_mode="read") as client:
+            await self._sign_in(client, password)
+            self.assertNotIn("/board", (await client.get(base)).text)
+            self.assertEqual(404, (await client.get(base + "/board")).status_code)
+        async with self._browser(browser_issue_mode="read", browser_agile_mode="read",
+                                 issue_mode="oauth+api-key", agile_write_mode="oauth+api-key") as client:
+            for headers in (oauth, key):
+                page = await client.get(base + "/backlog", headers=headers)
+                self.assertIn("New sprint", page.text)
+                self.assertNotIn("authenticity_token", page.text)
+            self.assertEqual("/login", (await client.get(base + "/board")).headers["location"])
+            await self._sign_in(client, password)
+            for headers in (oauth, key, {"Sec-Fetch-Site": "cross-site"}):
+                self.assertEqual(403, (await client.get(base + "/backlog", headers=headers)).status_code)
+            self.assertIn('href="/projects/1/issues/board"', (await client.get(base)).text)
+            for suffix in ("/board.html?sprint=unassigned", "/backlog?page=1", "/board/limits", "/sprints/1"):
+                path = base + suffix
+                page = await client.get(path)
+                self.assertEqual(200, page.status_code, path)
+                self.assertIn("no-store", page.headers["cache-control"])
+                self.assertIn('href="/my/account"', page.text)
+                self.assertNotIn('href="/my/page"', page.text)
+                for text in ('method="post"', 'href="/issues/2"', 'href="/issues/1/edit"', "Hidden", "New sprint"):
+                    self.assertNotIn(text, page.text)
+                head = await client.head(path)
+                self.assertEqual((200, b""), (head.status_code, head.content))
+            self.assertEqual(400, (await client.get(base + "/backlog?sprint=1")).status_code)
+            self.assertEqual(404, (await client.get(base + "/board?sprint=2")).status_code)
+            self.assertEqual(404, (await client.get(base + "/sprints/new")).status_code)
+            for path in ("/sprints", "/1/sprint", "/sprints/1/start", "/board/limits/2"):
+                self.assertEqual(404, (await client.post(base + path)).status_code)
+            self.assertEqual(405, (await client.post(base + "/sprints/1")).status_code)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=9")
+            self.assertEqual(403, (await client.get(base + "/board/limits")).status_code)
+            self.assertEqual(403, (await client.get(base + "/sprints/1")).status_code)
+            self.assertNotIn("History", (await client.get(base + "/backlog")).text)
+            self.db.executescript("DELETE FROM enabled_modules WHERE project_id=1 AND name='issue_tracking'")
+            self.assertEqual(403, (await client.get(base + "/board")).status_code)
+
+    async def test_browser_agile_validation_assignment_and_stale_limits(self):
+        password, _ = self._browser_agile_login()
+        self.db.executescript("UPDATE settings SET value='0' WHERE name='rest_api_enabled'")
+        base = "/projects/1/issues"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_issue_mode="read+schedule", browser_agile_mode="edit",
+                                 browser_dashboard_mode="read") as client:
+            await self._sign_in(client, password)
+            path = base + "/sprints"
+            data = {"project_sprint[name]": "Iteration <A>", "project_sprint[starts_on]": "2026-02-03",
+                    "project_sprint[ends_on]": "2026-02-01"}
+            form = self._agile_form(await client.get(path + "/new"), path)
+            invalid = await client.post(path, data=form | data, headers=origin)
+            self.assertEqual(422, invalid.status_code)
+            self.assertIn("Iteration &lt;A&gt;", invalid.text)
+            data["project_sprint[ends_on]"] = "2026-02-10"
+            result = await client.post(path, data=self._agile_form(invalid, path) | data, headers=origin)
+            self.assertEqual(base + "/backlog", result.headers["location"])
+            backlog = await client.get(result.headers["location"])
+            path = base + "/1/sprint"
+            assignment = self._agile_form(backlog, path) | {"project_sprint_id": "3"}
+            self.assertIn('href="/my/page"', backlog.text)
+            self.assertNotIn('action="/projects/1/issues/2/sprint"', backlog.text)
+            self.assertEqual(302, (await client.post(path, data=assignment, headers=origin)).status_code)
+            self.assertEqual(409, (await client.post(path, data=assignment, headers=origin)).status_code)
+            limits = base + "/board/limits"
+            path = limits + "/2"
+            form = self._agile_form(await client.get(limits), path)
+            invalid = await client.post(path, data=form | {"maximum_issues": "0"}, headers=origin)
+            self.assertEqual(422, invalid.status_code)
+            save = self._agile_form(invalid, path) | {"maximum_issues": "4"}
+            self.assertEqual(302, (await client.post(path, data=save, headers=origin)).status_code)
+            self.assertEqual(409, (await client.post(path, data=save, headers=origin)).status_code)
+            board = await client.get(base + "/board?sprint=3")
+            self.assertIn("Project WIP · 1 / 4", board.text)
+            self.assertIn('href="/issues/1"', board.text)
+            self.assertNotIn("Hidden", board.text)
+            self.assertEqual(("created", 21), self.db.execute(
+                "SELECT event_type,actor_id FROM project_sprint_events").fetchone())
+
+    async def test_browser_agile_session_origin_revision_and_permission_checks(self):
+        password, (_, key) = self._browser_agile_login()
+        base = "/projects/1/issues"
+        origin = {"Origin": "https://redmine.example"}
+        path = base + "/sprints/1/start"
+        async with self._browser(browser_issue_mode="read", browser_agile_mode="edit",
+                                 issue_mode="oauth+api-key", agile_write_mode="oauth+api-key") as client:
+            await self._sign_in(client, password)
+            backlog = await client.get(base + "/backlog")
+            data = self._agile_form(backlog, path)
+            self.assertEqual(405, (await client.patch(path, headers=origin, data=data)).status_code)
+            for headers in ({}, key, {"Origin": "null"}, origin | {"Sec-Fetch-Site": "cross-site"}):
+                self.assertEqual(403, (await client.post(path, data=data, headers=headers)).status_code)
+            for field, status in (("revision", 400), ("authenticity_token", 403), ("_method", 400)):
+                partial = {k: v for k, v in data.items() if k != field}
+                self.assertEqual(status, (await client.post(path, headers=origin, data=partial)).status_code)
+            self.assertEqual(403, (await client.post(base + "/sprints/1/close", headers=origin, data=data)).status_code)
+            self.assertEqual(409, (await client.post(path, headers=origin, data=data | {"revision": "old"})).status_code)
+            self.db.executescript("UPDATE users SET must_change_passwd=1 WHERE id=21")
+            self.assertEqual("/my/password", (await client.post(path, headers=origin, data=data)).headers["location"])
+            self.db.executescript("UPDATE users SET must_change_passwd=0 WHERE id=21; UPDATE projects SET status=5 WHERE id=1")
+            self.assertEqual(403, (await client.post(path, headers=origin, data=data)).status_code)
+            self.db.executescript("UPDATE projects SET status=1 WHERE id=1; UPDATE roles SET permissions="
+                                  "'---\n- :view_issues\n' WHERE id=9")
+            for url, fields in ((path, data), (base + "/1/sprint", self._agile_form(backlog, base + "/1/sprint") |
+                                               {"project_sprint_id": "1"})):
+                self.assertEqual(403, (await client.post(url, headers=origin, data=fields)).status_code)
+            self.db.executescript("""
+                UPDATE roles SET permissions=permissions || '- :edit_project\n' WHERE id=9;
+                UPDATE tokens SET created_on=datetime('now','-3 hours'), updated_on=datetime('now','-2 hours')
+                    WHERE action='session';
+            """)
+            self.assertEqual("/login", (await client.post(path, headers=origin, data=data)).headers["location"])
+            await self._sign_in(client, password)
+            fresh = self._agile_form(await client.get(base + "/backlog"), path)
+            self.assertEqual(data["revision"], fresh["revision"])
+            self.assertEqual(403, (await client.post(path, headers=origin, data=data)).status_code)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM project_sprint_events").fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM issue_sprint_assignments").fetchone())
+            self.assertEqual(302, (await client.post(path, headers=origin, data=fresh)).status_code)
+
+    async def test_browser_agile_failed_history_rolls_back_session_and_sprint(self):
+        password, _ = self._browser_agile_login()
+        path = "/projects/1/issues/sprints/1"
+        async with self._browser(browser_issue_mode="read", browser_agile_mode="edit") as client:
+            await self._sign_in(client, password)
+            data = self._agile_form(await client.get(path), path + "/start")
+            self.db.executescript("""
+                UPDATE tokens SET created_on=datetime('now','-5 minutes'), updated_on=datetime('now','-3 minutes')
+                    WHERE action='session';
+                CREATE TRIGGER reject_event BEFORE INSERT ON project_sprint_events
+                    BEGIN SELECT RAISE(ABORT, 'Event rejected'); END;
+            """)
+            stamp = "SELECT updated_on FROM tokens WHERE action='session'"
+            before = self.db.execute(stamp).fetchone()
+            origin = {"Origin": "https://redmine.example"}
+            self.assertEqual(503, (await client.post(path + "/start", data=data, headers=origin)).status_code)
+            self.assertEqual(before, self.db.execute(stamp).fetchone())
+            self.assertEqual(("planned",), self.db.execute("SELECT state FROM project_sprints WHERE id=1").fetchone())
+            self.db.executescript("DROP TRIGGER reject_event")
+            self.assertEqual(302, (await client.post(path + "/start", data=data, headers=origin)).status_code)
+            self.assertNotEqual(before, self.db.execute(stamp).fetchone())
+            self.assertEqual(("active",), self.db.execute("SELECT state FROM project_sprints WHERE id=1").fetchone())
+
     def _agile_credentials(self):
         oauth, key = self._issue_credentials()
+        self._install_agile()
+        origin = {"Origin": "https://redmine.example"}
+        return oauth | origin, key | origin
+
+    def _install_agile(self):
         self.db.executescript("""
             CREATE TABLE project_sprints(id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT, starts_on TEXT,
                 ends_on TEXT, state TEXT, created_at TEXT, updated_at TEXT, UNIQUE(project_id,name));
@@ -5051,8 +5219,6 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 VALUES(1,1,'Sprint <one>','2026-01-01','2026-01-07','planned'),
                       (2,2,'Other','2026-01-01','2026-01-07','active');
         """)
-        origin = {"Origin": "https://redmine.example"}
-        return oauth | origin, key | origin
 
     def _agile_client(self):
         return self._account_client(issue_mode="oauth+api-key", agile_write_mode="oauth+api-key",
