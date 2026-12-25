@@ -18,10 +18,16 @@ jobs:
           # Recheck the full inventory suite and private Puma fallback when changing this runtime.
           python-version: '3.15'
           check-latest: true
+      - name: Prepare isolated renderer build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libjpeg-dev zlib1g-dev libfreetype-dev libraqm-dev libwebp-dev libavif-dev libtiff-dev libopenjp2-7-dev liblcms2-dev
+          python -m venv "$RUNNER_TEMP/redmine-python"
+          echo "$RUNNER_TEMP/redmine-python/bin" >> "$GITHUB_PATH"
       - name: Install Python front controller dependencies
         run: python -m pip install -r requirements-python-front-controller.txt
       - name: Install standalone Wiki renderers
-        run: python -m pip install -r requirements-python-wiki.txt
+        run: python tools/install_python_wiki.py
       - name: Audit Python dependencies
         run: |
           python -m pip install pip-audit==2.10.1

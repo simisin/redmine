@@ -8,6 +8,8 @@ import sys
 from datetime import UTC, date, datetime
 from importlib.metadata import version
 
+from install_python_wiki import BACKPORT
+
 ADVISORY = "GHSA-rr9w-vmjp-9cg9"
 CVE = "CVE-2026-137940"
 EXPIRES = date(2027, 1, 15)
@@ -32,8 +34,12 @@ def inventory(report):
         if name in packages or "skip_reason" in dep or not isinstance(dep.get("vulns"), list):
             raise ValueError("Duplicate or incomplete dependency record")
         packages[name] = dep["version"]
-    if packages.get("pillow") != version("Pillow"):
-        raise ValueError("Audited and installed Pillow versions must match")
+    # The published base stays in both vulnerability feeds. Only our local
+    # build is eligible for the existing time-limited exception on that base.
+    base = packages.get("pillow")
+    expected = BACKPORT if base == "13.0.0" else base
+    if not expected or version("Pillow") != expected:
+        raise ValueError("Install the audited renderer with tools/install_python_wiki.py")
     return packages
 
 
@@ -67,7 +73,7 @@ def main():
             return 1
         # Repeat the full policy. A blanket CVE exclusion would hide a newly available fix.
         previous = packages
-    print(f"::warning::Pillow 13.0.0 still contains {CVE}. Both isolated renderers block ImageMath. "
+    print(f"::warning::Pillow 13.0.0 is affected by {CVE}. Using {BACKPORT} and blocking ImageMath. "
           f"Update as soon as a fix is available. Mitigation expires {EXPIRES} UTC.", flush=True)
     return 0
 
