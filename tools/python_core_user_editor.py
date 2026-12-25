@@ -46,7 +46,7 @@ NOTICES = {"all": "All events", "selected": "Selected projects", "only_my_events
 YES_NO = {"0": "No", "1": "Yes"}
 
 
-def principal_controls(db, uid, today, model, *, visible_roles=None):
+def principal_controls(db, uid, today, model, *, visible_roles=None, personal=False):
     values = defaultdict(list)
     for fid, value in bounded_rows(db, """
         SELECT custom_field_id,value FROM custom_values
@@ -54,9 +54,12 @@ def principal_controls(db, uid, today, model, *, visible_roles=None):
     """, (field_owner(model), uid)):
         if value:
             values[fid].append(value)
-    fields = bounded_rows(db, """
-        SELECT id,name,field_format,multiple,is_required,default_value,regexp,format_store,possible_values,visible
-        FROM custom_fields WHERE type=? ORDER BY position,id
+    # My account uses editability, independent of visibility on public profiles.
+    scope = "AND editable=1" if personal else ""
+    fields = bounded_rows(db, f"""
+        SELECT id,name,field_format,multiple,is_required,default_value,regexp,format_store,possible_values,visible,
+               min_length,max_length
+        FROM custom_fields WHERE type=? {scope} ORDER BY position,id
     """, (model + "CustomField",), MAX_ROWS)
     controls = {}
     count = 0
@@ -106,9 +109,10 @@ def _editor(db, caller, uid, old, address, groups, *, personal=False):
     pref = dict(row) if row else {"time_zone": policy.get("default_users_time_zone", ""),
                                  "hide_mail": policy.get("default_users_hide_mail", "1")}
     options = read_options(row, policy)
-    controls, sources = {}, {}
+    today = local_day(db, caller.uid, datetime.now(UTC)) if not uid else None
+    controls = principal_controls(db, uid, today, "User", personal=personal)
+    sources = {}
     if not personal:
-        controls = principal_controls(db, uid, local_day(db, caller.uid, datetime.now(UTC)), "User")
         sources = {str(_id(k)): v for k, v in bounded_rows(db, "SELECT id,name FROM auth_sources ORDER BY name,id", ())}
     user = dict(old, mail=address["address"] if address else "")
     if not uid:
@@ -224,6 +228,16 @@ def preference_controls(editor, notify=False):
     return parts
 
 
+def user_field_controls(editor):
+    if not editor.controls:
+        return []
+    parts = ["<fieldset><legend>Custom fields</legend>"]
+    parts.extend(_hidden(f"user[custom_field_values][{fid}][]", "")
+                 for fid, (field, _, _, _) in editor.controls.items() if field["multiple"])
+    parts.extend([custom_html(editor.controls, model="user"), "</fieldset>"])
+    return parts
+
+
 def _render(editor, messages=(), notify=False):
     user = editor.user
     title = "Edit user" if editor.uid else "New user"
@@ -274,11 +288,7 @@ def _render(editor, messages=(), notify=False):
     if editor.groups:
         parts.extend(["<fieldset><legend>Groups</legend>", _checks("user[group_ids][]", editor.groups, user["group_ids"]),
                       "</fieldset>"])
-    if editor.controls:
-        parts.append("<fieldset><legend>Custom fields</legend>")
-        parts.extend(_hidden(f"user[custom_field_values][{fid}][]", "")
-                     for fid, (field, _, _, _) in editor.controls.items() if field["multiple"])
-        parts.extend([custom_html(editor.controls, model="user"), "</fieldset>"])
+    parts.extend(user_field_controls(editor))
     parts.append('</div><div class="actions">')
     if editor.uid:
         parts.append('<button type="submit">Save</button>')
@@ -360,10 +370,14 @@ def _save(db, caller, editor, old, address, method, submitted, language):
     editor.pref.update(pref)
     if editor.options is not None:
         editor.options.update(changes)
+    redisplay_fields(editor, attrs)
+    return _render(editor, messages, notify)
+
+
+def redisplay_fields(editor, attrs):
     for fid, raw in _values(attrs).items():
         current = editor.controls[fid][2]
         current[:] = [s for s in (raw if isinstance(raw, list) else [raw]) if s]
-    return _render(editor, messages, notify)
 
 
 def edit_user(path, route, method, credential, query, headers, body, host, language, groups, projects, emails):

@@ -2381,6 +2381,35 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     User.current = nil
   end
 
+  test 'native personal custom fields match Rails on API and form updates' do
+    user = User.find(2)
+    token = Token.create!(:user => user, :action => 'api')
+    headers = {'X-Redmine-API-Key' => token.value}
+    paths = %w[/my/account.json /my/account /my/account /my/account]
+    profile = {:user => {:custom_fields => [{:id => 4, :value => '555-0188'}, {:id => 5, :value => '37.5'}]}}
+    form = {'_method' => 'put', 'user[custom_field_values][4]' => '555-0199'}
+    writes = [['PUT', profile], ['GET', nil], ['POST', form], ['GET', nil]]
+    sql = "SELECT custom_field_id,value FROM custom_values WHERE customized_type='Principal' " \
+          "AND customized_id=2 ORDER BY custom_field_id,id"
+    results = native_responses(paths, :auth_headers => headers, :writes => writes, :stored_state => [sql])
+    assert_equal [204, 200, 302, 200], results.pluck('status')
+    assert_includes results[1]['dashboard_html'], 'value="555-0188"'
+    assert_includes results.last['dashboard_html'], 'value="555-0199"'
+    User.transaction do
+      put paths.first, :params => profile, :headers => headers
+      assert_response :no_content
+      assert_equal '555-0188', user.reload.custom_field_value(4)
+      put paths.first, :params => {:user => {:custom_field_values => {'4' => '555-0199'}}}, :headers => headers
+      assert_response :no_content
+      assert_equal '555-0199', user.reload.custom_field_value(4)
+      assert_equal User.connection.select_rows(sql), results.last['stored_state'].first
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native personal email changes match Rails addresses and login token revocation' do
     user = User.find(2)
     token = Token.create!(:user => user, :action => 'api')

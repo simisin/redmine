@@ -839,6 +839,12 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_DELETE, "tokens", None),
         (sqlite3.SQLITE_INSERT, "python_user_notifications", None),
     }
+    UPDATE_PERSONAL_FIELDS = UPDATE_PERSONAL_ACCOUNT | {
+        (sqlite3.SQLITE_INSERT, "custom_values", None),
+        (sqlite3.SQLITE_UPDATE, "custom_values", "value"),
+        (sqlite3.SQLITE_DELETE, "custom_values", None),
+    }
+    UPDATE_PERSONAL_EMAIL_FIELDS = UPDATE_PERSONAL_EMAIL | UPDATE_PERSONAL_FIELDS
     ADD_EMAIL = frozenset({
         (sqlite3.SQLITE_INSERT, "email_addresses", None),
         (sqlite3.SQLITE_INSERT, "python_user_notifications", None),
