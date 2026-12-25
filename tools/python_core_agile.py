@@ -14,6 +14,7 @@ from python_core_auth import authenticated_snapshot
 from python_core_field_forms import StaleField, revision
 from python_core_issue_includes import _rows
 from python_core_issue_list import _select
+from python_core_issue_form import can_edit
 from python_core_issue_moves import editable
 from python_core_issues import project_access
 from python_core_project_tree import permitted
@@ -218,7 +219,7 @@ def _board(db, project, access, base, sprints, selected, page, manage, editor, s
         for issue in groups[key]:
             iid = _id(issue["id"])
             sprint = _name(issue["sprint_name"]) if issue["sprint_id"] else "Unassigned"
-            edit = f'<a href="/issues/{iid}/edit">Edit issue</a>' if editor and editable(access, issue) else ""
+            edit = f'<a href="/issues/{iid}/edit">Edit issue</a>' if editor and can_edit(access, issue) else ""
             parts.append(f'<li class="card" data-issue="{iid}"><a href="/issues/{iid}">'
                          f'<small>#{iid}</small>{_name(issue["subject"])}</a>'
                          f'<div class="row"><small>{sprint}</small>{edit}</div></li>')

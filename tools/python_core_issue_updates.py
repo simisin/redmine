@@ -5,7 +5,6 @@ from datetime import UTC, datetime
 import re
 
 from python_catalog import WriteOperation
-from python_core_auth import authenticated_snapshot
 from python_core_content_writes import _bind, _content_settings, _text_field, _uploads
 from python_core_field_files import FieldFiles
 from python_core_issue_fields import check_custom, custom_controls
@@ -17,7 +16,7 @@ from python_core_issue_moves import (
 )
 from python_core_issue_policy import CORE_FIELDS, _optional, _rules, board_slots, flag_value, values_for
 from python_core_issue_tree import IssueTree, protect_derived_fields
-from python_core_issues import project_access
+from python_core_issues import editor_snapshot, project_access
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row,
 )
@@ -242,13 +241,13 @@ def visible_source(db, caller, iid):
 
 
 def update_issue(path, route, method, credential, query, headers, body, language, *,
-                 files, allow_time=False, editor=False):
+                 files, allow_time=False, editor=False, session=None):
     if query or method not in ("PUT", "PATCH"):
         raise InvalidProjectQuery
     iid = identifier(route["id"])
     operation = WriteOperation.UPDATE_ISSUE_WITH_TIME if allow_time else WriteOperation.UPDATE_ISSUE
     with (FileChanges(path, files) as storage,
-          authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
+          editor_snapshot(path, credential, session, operation) as (db, caller)):
         project, access, issue = issue_source(db, caller, iid)
         attrs, time = decode_issue_update(headers, body)
         if time and not _logs_time(time):

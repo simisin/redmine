@@ -8,14 +8,13 @@ import sqlite3
 
 import python_core_issue_copy as copying
 from python_catalog import WriteOperation, document
-from python_core_auth import authenticated_snapshot
 from python_core_content_writes import _authorize, _bind, _uploads
 from python_core_field_files import FieldFiles
 from python_core_issue_includes import issue_includes
 from python_core_issue_mail import enqueue as enqueue_mail, enqueue_update, mail_enabled
 from python_core_issue_new import check_creation, creation_settings, source_current
 from python_core_issue_policy import board_slots, values_for, workflow
-from python_core_issues import Access, access_for_projects, issue_item, issue_row
+from python_core_issues import editor_snapshot, Access, access_for_projects, issue_item, issue_row
 from python_core_issue_tree import IssueTree, _visible
 from python_core_journals import auto_watchers
 from python_core_projects import (
@@ -55,7 +54,7 @@ def _insert(db, pid, uid, tracker, status, values, now, version):
     return iid
 
 
-def create_issue(path, route, method, credential, query, headers, body, language, *, files, host, thumbnails, editor=False):
+def create_issue(path, route, method, credential, query, headers, body, language, *, files, host, thumbnails, editor=False, session=None):
     params = query_parameters(query, {"project_id", "include"} | copying.OPTIONS)
     requested = issue_includes(params.get("include", ""), True)
     if method != "POST" or requested - {"watchers", "attachments"}:
@@ -73,7 +72,7 @@ def create_issue(path, route, method, credential, query, headers, body, language
     origin = "https://" + host.decode("ascii")
     operation = WriteOperation.COPY_ISSUE if copying_issue else WriteOperation.CREATE_ISSUE
     with (FileChanges(path, files) as storage,
-          authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
+          editor_snapshot(path, credential, session, operation) as (db, caller)):
         try:
             if not keys:
                 raise ProjectNotFound

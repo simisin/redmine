@@ -18,6 +18,7 @@ from python_core_calendar import CALENDAR_PATH, read_calendar
 from python_core_email_addresses import address_operation, address_page
 from python_core_gantt import GANTT_PATH, read_gantt
 from python_core_issue_bulk_form import page
+from python_core_issue_editor import ISSUE_EDITOR_PATH, ISSUE_NEW_PATH, issue_editor
 from python_core_issue_list import ISSUE_LIST_PATH, read_issue_list
 from python_core_issue_view import ISSUE_VIEW_PATH, read_issue_view
 from python_core_my_page import dashboard_fields, personal_page
@@ -210,25 +211,35 @@ def _cookie(headers, credential):
 
 
 def browser_issue_request(database, host, route, query, credential, headers, language, dashboard, schedules,
-                          agile_mode, method, body):
+                          agile_mode, writes, method, body):
     session = BrowserSession(host, _cookie(headers, credential), dashboard, schedules, agile_mode != "off")
     args = (database, route, query, False, "https://" + host.decode("ascii"), "none", language)
     try:
         if route.re is AGILE and session.agile:
             doc = agile_page(database, route, method, None, query, headers, body, host=host,
-                             writable=agile_mode == "edit", editor=False, session=session)
+                             writable=agile_mode == "edit", editor="update" in writes, session=session)
             if isinstance(doc, WriteResponse):
                 return doc.status, doc.body, doc.response_headers("html")
+        elif route.re in (ISSUE_EDITOR_PATH, ISSUE_NEW_PATH):
+            doc = issue_editor(database, route, method, None, query, headers, body, language,
+                               host=host, files=None, downloads=False, thumbnails="none", allow_time=False,
+                               wiki_enabled=False, creating=route.re is ISSUE_NEW_PATH, session=session)
+            if isinstance(doc, WriteResponse):
+                return doc.status, doc.body, doc.response_headers("json")
         elif route.re is ISSUE_LIST_PATH:
-            doc = read_issue_list(*args, credential=None, session=session, creation_enabled=False, queries_enabled=True)
+            doc = read_issue_list(*args, credential=None, session=session, creation_enabled="create" in writes,
+                                  queries_enabled=True)
         elif route.re is ISSUE_VIEW_PATH:
-            doc = read_issue_view(*args, credential=None, session=session, downloads=False)
+            doc = read_issue_view(*args, credential=None, session=session, downloads=False,
+                                  editor_enabled="update" in writes, creation_enabled="create" in writes)
         elif schedules and route.re in (GANTT_PATH, CALENDAR_PATH):
             reader = read_gantt if route.re is GANTT_PATH else read_calendar
             doc = reader(*args, credential=None, session=session, queries_enabled=True)
         else:
             raise ProjectUnavailable
     except BrowserRedirect as redirect:
+        if method == "POST" and route.re in (ISSUE_EDITOR_PATH, ISSUE_NEW_PATH):
+            return 401, b"", []
         return _redirect(redirect.path, redirect.cookie)
     return _document(doc)
 

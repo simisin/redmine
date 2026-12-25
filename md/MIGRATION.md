@@ -445,6 +445,24 @@ downloads, query edits or saving Gantt defaults. Use the appropriate header
 credentials on a separate origin or Rails for these flows. Do not send a
 cookie together with a credential header.
 
+### Browser issue changes
+
+Prepare the [issue mail and webhook queues](#issue-creation) on a disposable
+SQLite copy first. Leave the header credential switches off for session-only use.
+On the dedicated HTTPS origin, enable [browser issue reads](#browser-issue-reads)
+and set `REDMINE_PYTHON_CORE_BROWSER_ISSUE_WRITE_MODE` to `create` for new
+issues and copies, `update` for edits and notes, or `create+update` for both.
+The default is `off`. Project permissions and workflow rules still apply.
+
+Use **New issue** on an issue list or open an issue to see available actions.
+JavaScript refreshes the fields when the project, tracker or status changes.
+Previews and saves require same-origin JSON POST requests with separate
+session tokens. If a revision conflicts, copy your draft and reload the issue
+before retrying. Normal copy permissions apply to existing attachments.
+
+This option leaves REST access, bulk actions, file transfers and time logging
+disabled for browser sessions.
+
 ### Browser Kanban and Scrum
 
 Enable [browser issue reads](#browser-issue-reads) with either `read` or
@@ -458,7 +476,8 @@ Enable [browser issue reads](#browser-issue-reads) with either `read` or
 - In `edit` mode, project editors can create, rename, reschedule, start,
   close and reopen sprints. Use **WIP limits** to set or clear each status
   limit. Issue editors can change the sprint of eligible work in the backlog.
-  Use the issue editor with separate credentials or Rails for status changes.
+  Enable [browser issue updates](#browser-issue-changes) separately to open
+  **Edit issue** from a card and change status within the workflow and WIP limits.
 - Browser changes require a same-origin POST with a token for the form action.
   Existing records also require the displayed revision. On a conflict, reload
   the page and check for changes before submitting again.

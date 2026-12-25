@@ -6908,12 +6908,19 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     copy = {:copy_from => '1', :issue => {:subject => 'Copied form comparison', :lock_version => Issue.find(1).lock_version}}
     columns = %w(project_id tracker_id status_id author_id subject priority_id category_id fixed_version_id)
     with_settings(:link_copied_issue => 'ask', :copy_attachments_on_issue_copy => 'ask') do
+      state = ["SELECT #{columns.join(',')} FROM issues WHERE subject LIKE '%form comparison' ORDER BY id"]
       results = native_responses(
         ["#{path}/new", "#{path}/1/copy", path, path], :auth_headers => headers,
         :writes => [['GET', nil], ['GET', nil], ['POST', {:issue => attrs}], ['POST', copy]],
-        :stored_state => ["SELECT #{columns.join(',')} FROM issues WHERE subject LIKE '%form comparison' ORDER BY id"]
+        :stored_state => state
       )
       assert_equal [200, 200, 201, 201], results.pluck('status')
+      target = '/projects/1/issues'
+      browser = browser_issue_changes(
+        [["#{path}/new", target, {:issue => attrs}], ["#{path}/1/copy", target, copy]], state
+      )
+      assert_equal [201, 201], browser.pluck('status')
+      assert_equal results.last['stored_state'], browser.last['stored_state']
       ["#{path}/new", "#{path}/1/copy"].each_with_index do |url, index|
         get url
         assert_response :success
@@ -6950,15 +6957,23 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
              :custom_field_values => {'1' => 'Oracle', '2' => 'Updated field'}}
     log_user('jsmith', 'jsmith')
     with_settings(:text_formatting => 'none') do
+      state = ['SELECT subject,lock_version FROM issues WHERE id=1',
+               "SELECT notes FROM journals WHERE journalized_type='Issue' AND journalized_id=1 ORDER BY id",
+               "SELECT custom_field_id,value FROM custom_values WHERE customized_type='Issue' " \
+                 'AND customized_id=1 ORDER BY custom_field_id']
       results = native_responses(
         [path, preview, path, path], :auth_headers => headers,
         :writes => [['GET', nil], ['POST', draft], ['POST', {:issue => attrs}], ['POST', {:issue => attrs}]],
-        :stored_state => ['SELECT subject,lock_version FROM issues WHERE id=1',
-                          "SELECT notes FROM journals WHERE journalized_type='Issue' AND journalized_id=1 ORDER BY id",
-                          "SELECT custom_field_id,value FROM custom_values WHERE customized_type='Issue' " \
-                            'AND customized_id=1 ORDER BY custom_field_id']
+        :stored_state => state
       )
       assert_equal [200, 200, 204, 409], results.pluck('status')
+      browser = browser_issue_changes(
+        [[path, '/issues/preview?issue_id=1', draft], [path, path, {:issue => attrs}], [path, path, {:issue => attrs}]],
+        state
+      )
+      assert_equal [200, 204, 409], browser.pluck('status')
+      assert_includes browser.first['preview'], 'See'
+      assert_equal results.drop(1).pluck('stored_state'), browser.pluck('stored_state')
       get path
       assert_response :success
       form = Nokogiri::HTML(results.first['issue_html']).at_css('#issue-form')
@@ -9152,6 +9167,20 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  def browser_issue_changes(changes, state)
+    targets = %w[/login /login]
+    requests = [['GET', nil], ['POST', {:username => 'jsmith', :password => 'jsmith'}]]
+    changes.each do |source, target, params|
+      targets.push(source, target)
+      requests.push(['GET', nil], ['POST', params])
+    end
+    results = native_responses(targets, :writes => requests, :stored_state => state)
+    results.drop(2).each_slice(2).map do |form, response|
+      assert_equal 200, form['status']
+      response
+    end
+  end
+
   def browser_issue_pages(paths)
     results = native_responses(
       %w[/login /login] + paths,
@@ -9308,6 +9337,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            browser_dashboard_mode="edit" if browser else "off",
                            browser_issue_mode="read+schedule" if browser else "off",
                            browser_agile_mode="edit" if browser else "off",
+                           browser_issue_write_mode="create+update" if browser and (creation or updating) else "off",
                            files=files, avatar_server=sys.argv[6], attachment_write_mode=mode if binary else "off",
                            account_mode=mode, account_write_mode="api-key", account_email_mode="api-key", profile_mode=mode,
                            project_mode=mode, issue_mode=mode, watcher_mode=mode,
@@ -9346,7 +9376,14 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   if method in ("GET", "HEAD") and params:
                       request_headers.extend((k.lower().encode(), v.encode()) for k, v in params.items())
                   elif params is not None:
-                      if browser:
+                      if browser and (path == "/issues/preview" or path.endswith("/issues") or
+                                      path.startswith("/issues/") and path.endswith("/edit")):
+                          action = "preview" if path == "/issues/preview" else "save"
+                          csrf = response.decode().split(f'data-{action}-token="')[1].split('"')[0]
+                          request_headers.extend([(b"origin", b"https://www.example.com"), (b"x-csrf-token", csrf.encode())])
+                          media = b"application/json"
+                          body = json.dumps(params).encode()
+                      elif browser:
                           form = response.decode()
                           if "/issues/sprints" in path or "/issues/board/limits/" in path or path.endswith("/sprint"):
                               form = form.split(f'action="{path}"')[1].split("</form>")[0]
@@ -9657,6 +9694,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       result["preview"] = response.decode()
                   if "/wiki/" in path and path.endswith(("/history.json", "/diff.json", "/annotate.json", "/edit.json")) and response:
                       result["data"] = json.loads(response)
+              elif browser and path == "/issues/preview":
+                  result["preview"] = response.decode()
               elif browser and (path.endswith(("/issues", "/issues/gantt", "/issues/calendar", "/issues/board", "/issues/backlog")) or
                                 path.startswith("/issues/") and path[8:].isdigit()):
                   result["issue_html"] = response.decode()

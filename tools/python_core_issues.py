@@ -11,7 +11,7 @@ from functools import partial
 from pathlib import Path
 
 from python_catalog import MAX_ROWS, MAX_VALUES, LoginRequired, _boolean, document
-from python_core_auth import Caller
+from python_core_auth import Caller, authenticated_snapshot
 from python_core_issue_includes import add_includes, issue_includes, issue_prose, relation_item, relations_for
 from python_core_locale import anonymous_name, caller_language
 from python_core_query_defaults import default_issue_query
@@ -162,6 +162,15 @@ class Access:
         if len(args) > MAX_VALUES:
             raise ValueError("Too many tracker restrictions")
         return "(" + (" OR ".join(clauses) or "0") + ")", args
+
+
+def editor_snapshot(path, credential, session, operation=None):
+    """Authenticate the caller within the same transaction as the form or write."""
+    if session is not None:
+        if credential is not None:
+            raise ProjectUnavailable
+        return session.snapshot(path, operation)
+    return authenticated_snapshot(path, credential, operation=operation)
 
 
 def project_access(db: sqlite3.Connection, *, time_only: bool = False, caller: Caller | None = None,
