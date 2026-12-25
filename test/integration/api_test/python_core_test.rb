@@ -2381,6 +2381,25 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     User.current = nil
   end
 
+  test 'native browser accepts a Rails password and rotates the session after a password change' do
+    password = SecureRandom.hex(16)
+    login = {:username => 'jsmith', :password => 'jsmith'}
+    change = {:password => login[:password], :new_password => password, :new_password_confirmation => password}
+    paths = %w[/login /login /my/account /my/password /my/password /logout /logout /login /login /login /my/account]
+    writes = [
+      ['GET', nil], ['POST', login], ['GET', nil], ['GET', nil], ['POST', change],
+      ['GET', nil], ['POST', {}], ['GET', nil], ['POST', login], ['POST', login.merge(:password => password)],
+      ['GET', nil]
+    ]
+    queries = ["SELECT COUNT(*) FROM tokens WHERE user_id=2 AND action='session'",
+               "SELECT COUNT(*) FROM python_user_notifications WHERE user_id=2 AND kind='password'"]
+    results = native_responses(paths, :writes => writes, :stored_state => queries)
+    assert_equal [200, 302, 200, 200, 302, 200, 302, 200, 401, 302, 200], results.pluck('status')
+    assert_equal '/my/account', results[4]['headers']['location']
+    assert_equal [[[1]], [[1]]], results.last['stored_state']
+    assert User.find(2).check_password?('jsmith')
+  end
+
   test 'native personal custom fields match Rails on API and form updates' do
     user = User.find(2)
     token = Token.create!(:user => user, :action => 'api')
@@ -9132,6 +9151,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
 
       async def run(directory):
           database = Path(sys.argv[2])
+          browser = bool(writes and sys.argv[7] == "/login")
+          cookie = None
           if writes or credentials and "X-Redmine-API-Key" in credentials:
               # Native writes must not change the shared Rails fixture database.
               snapshot = Path(directory).resolve() / "account.sqlite3"
@@ -9140,7 +9161,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       source.backup(target)
                       target.execute("PRAGMA journal_mode=DELETE")
               database = snapshot
-              if writes and any(path.startswith(("/users.", "/users/", "/my/account")) for path in sys.argv[7:]):
+              if browser or writes and any(path.startswith(("/users.", "/users/", "/my/account")) for path in sys.argv[7:]):
                   python_core_user_mail.initialize(database)
               if project_queue:
                   python_core_project_jobs.initialize(database)
@@ -9188,6 +9209,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                               (files / row[0]).mkdir(parents=True, exist_ok=True)
                               shutil.copyfile(Path(sys.argv[5]).joinpath(*row), files.joinpath(*row))
           app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3], download_mode=mode,
+                           browser_mode="local" if browser else "off",
                            files=files, avatar_server=sys.argv[6], attachment_write_mode=mode if binary else "off",
                            account_mode=mode, account_write_mode="api-key", account_email_mode="api-key", profile_mode=mode,
                            project_mode=mode, issue_mode=mode, watcher_mode=mode,
@@ -9218,13 +9240,20 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           for index, target in enumerate(sys.argv[7:]):
               path, _, query = target.partition("?")
               request_headers = headers.copy()
+              if browser and cookie:
+                  request_headers.append((b"cookie", cookie))
               method, body = "GET", b""
               if writes:
                   method, params = writes[index]
                   if method in ("GET", "HEAD") and params:
                       request_headers.extend((k.lower().encode(), v.encode()) for k, v in params.items())
                   elif params is not None:
-                      if path == "/imports":
+                      if browser:
+                          csrf = response.decode().split('name="authenticity_token" value="')[1].split('"')[0]
+                          body = urlencode(dict(params, authenticity_token=csrf)).encode()
+                          media = b"application/x-www-form-urlencoded"
+                          request_headers.append((b"origin", b"https://www.example.com"))
+                      elif path == "/imports":
                           kind = "IssueImport" if isinstance(params, dict) else "TimeEntryImport"
                           if isinstance(params, dict):
                               params = params["issues"]
@@ -9324,12 +9353,15 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   messages.append(event)
               await app({"type": "http", "path": unquote(path), "raw_path": path.encode(),
                          "query_string": query.encode(),
-                         "scheme": "https" if credentials else "http", "method": method,
+                         "scheme": "https" if credentials or browser else "http", "method": method,
                          "headers": request_headers}, receive, send)
               start, *parts = messages
               assert not parts[-1].get("more_body")
               response = b"".join(part["body"] for part in parts)
               result = dict(status=start["status"], headers={k.decode(): v.decode() for k, v in start["headers"]})
+              if browser and "set-cookie" in result["headers"]:
+                  value = result["headers"].pop("set-cookie").encode()
+                  cookie = None if b"Max-Age=0" in value else value.split(b";", 1)[0]
               if (path.startswith(("/news/", "/documents/")) or path.endswith(("/news", "/documents", "/news/new", "/documents/new"))) and b"<!doctype html>" in response:
                   result["content_html"] = response.decode()
                   if 'name="revision" value="' in result["content_html"]:
@@ -9515,7 +9547,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       result["preview"] = response.decode()
                   if "/wiki/" in path and path.endswith(("/history.json", "/diff.json", "/annotate.json", "/edit.json")) and response:
                       result["data"] = json.loads(response)
-              else:
+              elif not browser:
                   result["body"] = response.decode()
               output.append(result)
           print(json.dumps(output))

@@ -16772,6 +16772,268 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(3, self.db.execute("SELECT COUNT(*) FROM tokens").fetchone()[0])
             self.assertEqual(3, self.db.execute("SELECT COUNT(*) FROM python_user_notifications").fetchone()[0])
 
+    def _browser_credentials(self):
+        self.browser_key = self._email_credentials()["X-Redmine-API-Key"]
+        self.db.executescript("""
+            ALTER TABLE users ADD COLUMN twofa_required INTEGER DEFAULT 0;
+            ALTER TABLE tokens ADD COLUMN created_on TEXT;
+            UPDATE users SET twofa_scheme=NULL,auth_source_id=NULL,must_change_passwd=0 WHERE id=21;
+            UPDATE tokens SET value='existingfeed' WHERE action='feeds';
+        """)
+        password = secrets.token_urlsafe(18)
+        with self.db:
+            self.db.execute("UPDATE users SET salt=?,hashed_password=? WHERE id=21", password_hash(password))
+        return password
+
+    def _browser(self, **kwargs):
+        return self._account_client(browser_mode="local", **kwargs)
+
+    async def _browser_post(self, client, path, data, *, form=None, origin="https://redmine.example"):
+        if form is None:
+            form = await client.get(path)
+        self.assertEqual(200, form.status_code)
+        token = form.text.split('name="authenticity_token" value="')[1].split('"')[0]
+        fields = {"authenticity_token": token}
+        if path == "/my/account":
+            fields.update(_method="put", revision=form.text.split('name="revision" value="')[1].split('"')[0])
+        return await client.post(path, data=fields | data, headers={"Origin": origin})
+
+    async def _sign_in(self, client, password, *, target="/my/account"):
+        page = await client.get("/login")
+        challenge = client.cookies.get("__Host-redmine-python")
+        response = await self._browser_post(client, "/login", {"username": " Test ", "password": password}, form=page)
+        self.assertEqual(302, response.status_code)
+        self.assertEqual(target, response.headers["location"])
+        cookie = client.cookies["__Host-redmine-python"]
+        self.assertTrue(cookie != challenge and cookie.startswith("s"))
+        return cookie
+
+    async def test_browser_account_routes_and_origin(self):
+        password = self._browser_credentials()
+        paths = ("/login", "/logout", "/my/account", "/my/password", "/my/api_key", "/my/atom_key")
+        async with self._account_client() as client:
+            for path in paths:
+                self.assertEqual(404, (await client.get(path)).status_code, path)
+        with self.assertRaises(ValueError):
+            self._account_client(browser_mode="other")
+        async with self._browser(scheme="http") as client:
+            self.assertEqual(403, (await client.get("/login")).status_code)
+        async with self._browser() as client:
+            for path in paths:
+                self.assertEqual(405, (await client.put(path)).status_code)
+                self.assertEqual(400, (await client.get(path + "?id=21")).status_code)
+            self.assertEqual(403, (await client.get("/login", headers={"X-Redmine-API-Key": self.browser_key})).status_code)
+            self.assertEqual(403, (await client.get("/login", headers={"Cookie": "_redmine_session=foreign"})).status_code)
+            self.assertEqual(404, (await client.get("/%6cogin")).status_code)
+            self.assertEqual("/login", (await client.get("/my/account")).headers["location"])
+            login = await client.get("/login")
+            self.assertIn("no-store", login.headers["cache-control"])
+            self.assertIn("form-action 'self'", login.headers["content-security-policy"])
+            self.assertEqual("same-origin", login.headers["referrer-policy"])
+            for flag in ("HttpOnly", "Secure", "SameSite=Strict", "Path=/"):
+                self.assertIn(flag, login.headers["set-cookie"])
+            self.assertNotIn("Domain=", login.headers["set-cookie"])
+            data = {"username": "test", "password": password}
+            self.assertEqual(403, (await self._browser_post(client, "/login", data, form=login, origin="https://other.example")).status_code)
+            for change, status in (({"authenticity_token": "bad"}, 403), ({"back_url": "/issues"}, 400)):
+                self.assertEqual(status, (await self._browser_post(client, "/login", data | change, form=login)).status_code)
+            self.assertEqual(403, (await client.post("/login", data=data)).status_code)
+            self.assertEqual(400, (await client.post("/login", data={"password": "a" * 8192})).status_code)
+            cookie = await self._sign_in(client, password)
+            self.assertEqual(403, (await client.get("/my/account.json")).status_code)
+            for name, value in (("X-Redmine-API-Key", self.browser_key), ("Authorization", "Bearer unused"),
+                                ("X-Redmine-Switch-User", "other")):
+                self.assertEqual(403, (await client.get("/my/password", headers={name: value})).status_code)
+            self.assertEqual(403, (await self._browser_post(client, "/logout", {}, form=login)).status_code)
+            stored = self.db.execute("SELECT value FROM tokens WHERE action='session' AND value IS NOT NULL").fetchone()[0]
+            self.assertTrue(len(stored) == 40 and stored not in cookie)
+            self.assertIsNotNone(self.db.execute("SELECT last_login_on FROM users WHERE id=21").fetchone()[0])
+            self.assertEqual(200, (await client.get("/my/account")).status_code)
+            logout = await self._browser_post(client, "/logout", {})
+            self.assertIn("Max-Age=0", logout.headers["set-cookie"])
+            self.assertNotIn("__Host-redmine-python", client.cookies)
+            replay = await client.get("/my/account", headers={"Cookie": "__Host-redmine-python=" + cookie})
+            self.assertEqual("/login", replay.headers["location"])
+
+    async def test_browser_disallows_ineligible_accounts_and_rechecks_policy(self):
+        password = self._browser_credentials()
+        for update in ("status=3", "auth_source_id=1", "twofa_scheme='totp'", "status=2"):
+            self.db.executescript(f"UPDATE users SET {update} WHERE id=21")
+            async with self._browser() as client:
+                r = await self._browser_post(client, "/login", {"username": "test", "password": password})
+                self.assertEqual(401, r.status_code)
+                self.assertNotIn(password, r.text)
+            self.db.executescript("UPDATE users SET status=1,auth_source_id=NULL,twofa_scheme=NULL WHERE id=21")
+        for mode, admin, group in ((2, 0, 0), (3, 1, 0), (1, 0, 1), (3, 0, 1)):
+            self.db.executescript("""
+                DELETE FROM settings WHERE name='twofa';
+                DELETE FROM groups_users WHERE user_id=21;
+                UPDATE users SET admin=0 WHERE id=21;
+            """)
+            async with self._browser() as client:
+                await self._sign_in(client, password)
+                self.db.executescript(f"""
+                    INSERT INTO settings VALUES('twofa','{mode}');
+                    UPDATE users SET admin={admin} WHERE id=21;
+                    UPDATE users SET twofa_required={group} WHERE id=22;
+                    INSERT INTO groups_users VALUES(22,21);
+                """)
+                self.assertEqual("/login", (await client.get("/my/password")).headers["location"])
+                self.assertEqual(401, (await self._browser_post(client, "/login", {"username": "test", "password": password})).status_code)
+
+    async def test_browser_throttling_and_session_limits(self):
+        password = self._browser_credentials()
+        async with self._browser() as client:
+            with patch("python_core_browser_sessions.time", autospec=True) as clock:
+                clock.monotonic.return_value = 100
+                for name in ("Test", "TEST", "test", "Test", "test", "test"):
+                    r = await self._browser_post(client, "/login", {"username": name, "password": "wrong"})
+                    self.assertIn(r.status_code, (401, 429))
+                self.assertEqual(429, r.status_code)
+                self.assertIn("Try again later", r.text)
+                clock.monotonic.return_value = 161
+                first = await self._sign_in(client, password)
+            for _ in range(10):
+                client.cookies.clear()
+                await self._sign_in(client, password)
+            count = self.db.execute("SELECT COUNT(*) FROM tokens WHERE user_id=21 AND action='session'").fetchone()[0]
+            self.assertEqual(10, count)
+            replay = await client.get("/my/account", headers={"Cookie": "__Host-redmine-python=" + first})
+            self.assertEqual("/login", replay.headers["location"])
+            for name, column in (("session_timeout", "updated_on"), ("session_lifetime", "created_on")):
+                await self._sign_in(client, password)
+                self.db.executescript(f"""
+                    INSERT INTO settings VALUES('{name}','2');
+                    UPDATE tokens SET created_on=datetime('now','-10 minutes') WHERE action='session';
+                """)
+                if column == "updated_on":
+                    self.db.executescript("UPDATE tokens SET updated_on=datetime('now','-3 minutes') WHERE action='session'")
+                self.assertEqual("/login", (await client.get("/my/account")).headers["location"])
+
+    async def test_browser_cookie_binding_and_logout_after_lock(self):
+        password = self._browser_credentials()
+        async with self._browser(account_write_mode="api-key") as client:
+            for path in ("/login", "/my/account", "/logout"):
+                result = await client.get(path, headers={"Sec-Fetch-Site": "cross-site"})
+                self.assertEqual(403, result.status_code)
+                self.assertNotIn("set-cookie", result.headers)
+            self.assertNotIn("set-cookie", (await client.get("/my/account")).headers)
+            first = await client.get("/login")
+            await client.get("/login")
+            signed = await self._browser_post(client, "/login", {"username": "test", "password": password}, form=first)
+            self.assertEqual(302, signed.status_code)
+            cookie = client.cookies["__Host-redmine-python"]
+            self.assertEqual(403, (await client.get("/my/account", headers={"X-Redmine-API-Key": self.browser_key})).status_code)
+            other = PythonCore(self.path, "other.example", browser_mode="local")
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=other), base_url="https://other.example") as foreign:
+                result = await foreign.get("/my/account", headers={"Cookie": "__Host-redmine-python=" + cookie})
+                self.assertEqual("/login", result.headers["location"])
+            logout = await client.get("/logout")
+            self.db.executescript("UPDATE users SET status=3 WHERE id=21")
+            self.assertEqual(302, (await self._browser_post(client, "/logout", {}, form=logout)).status_code)
+            self.db.executescript("UPDATE users SET status=1 WHERE id=21")
+            replay = await client.get("/my/account", headers={"Cookie": "__Host-redmine-python=" + cookie})
+            self.assertEqual("/login", replay.headers["location"])
+
+    async def test_browser_reset_rejects_replay_and_preserves_other_sessions(self):
+        password = self._browser_credentials()
+        path = "/my/api_key"
+        async with self._browser() as first, self._browser() as second:
+            original = await self._sign_in(first, password)
+            await self._sign_in(second, password)
+            form = await first.get(path)
+            data = {"password": password, "intent": "reset"}
+            self.assertEqual(400, (await self._browser_post(first, path, data | {"intent": "other"}, form=form)).status_code)
+            result = await self._browser_post(first, path, data, form=form)
+            self.assertEqual(200, result.status_code)
+            self.assertTrue(original != first.cookies["__Host-redmine-python"])
+            self.assertEqual(403, (await self._browser_post(first, path, data, form=form)).status_code)
+            self.assertEqual(200, (await second.get("/my/account")).status_code)
+            self.assertEqual(200, (await first.get("/my/account")).status_code)
+            other_form = await second.get(path)
+            self.db.executescript("UPDATE settings SET value='0' WHERE name='rest_api_enabled'")
+            self.assertEqual(403, (await self._browser_post(second, path, data, form=other_form)).status_code)
+            key = self.db.execute("SELECT value FROM tokens WHERE action='api' AND user_id=21").fetchone()[0]
+            self.assertTrue(key in result.text)
+
+    async def test_browser_password_policy_rotation_and_rollback(self):
+        password = self._browser_credentials()
+        self.db.executescript("""
+            UPDATE users SET must_change_passwd=1 WHERE id=21;
+            INSERT INTO settings VALUES('password_min_length','10');
+        """)
+        async with self._browser() as client:
+            old = await self._sign_in(client, password, target="/my/password")
+            for path in ("/my/account", "/my/api_key", "/my/atom_key"):
+                self.assertEqual("/my/password", (await client.get(path)).headers["location"])
+            path = "/my/password"
+            new = secrets.token_urlsafe(24)
+            data = {"password": password, "new_password": new, "new_password_confirmation": new}
+            for bad in (password, "short", "other@example.test", " " * 15):
+                invalid = data | {"new_password": bad, "new_password_confirmation": bad}
+                response = await self._browser_post(client, path, invalid)
+                self.assertEqual(422, response.status_code)
+                self.assertNotIn(password, response.text)
+            for change, status in (({"password": "invalid"}, 401), ({"new_password_confirmation": "wrong"}, 422),
+                                   ({"id": "23"}, 400)):
+                result = await self._browser_post(client, path, data | change)
+                self.assertEqual(status, result.status_code)
+                self.assertNotIn(new, result.text)
+            self.db.executescript("DROP TABLE python_user_notifications")
+            self.assertEqual(503, (await self._browser_post(client, path, data)).status_code)
+            self.assertEqual(1, self.db.execute("SELECT must_change_passwd FROM users WHERE id=21").fetchone()[0])
+            user_mail.initialize(self.path)
+            self.assertEqual(302, (await self._browser_post(client, path, data)).status_code)
+            self.assertTrue(old != client.cookies["__Host-redmine-python"])
+            self.assertEqual(200, (await client.get("/my/account")).status_code)
+            self.assertEqual([("api",), ("feeds",), ("session",)], self.db.execute(
+                "SELECT action FROM tokens WHERE user_id=21 ORDER BY action").fetchall())
+            self.assertEqual(1, self.db.execute("SELECT COUNT(*) FROM tokens WHERE user_id=23").fetchone()[0])
+            for _ in range(2):
+                message = user_mail.queue.claim(self.path)[1]
+                self.assertNotIn(new, str(message))
+                self.assertNotIn(password, str(message))
+            self.assertIsNone(user_mail.queue.claim(self.path))
+            await self._browser_post(client, "/logout", {})
+            wrong = await self._browser_post(client, "/login", {"username": "test", "password": password})
+            self.assertEqual(401, wrong.status_code)
+            self.db.executescript("""
+                INSERT INTO settings VALUES('password_max_age','1');
+                UPDATE users SET passwd_changed_on=datetime('now','-2 days') WHERE id=21;
+            """)
+            await self._sign_in(client, new, target="/my/password")
+
+    async def test_browser_profile_reauthentication_and_key_isolation(self):
+        password = self._browser_credentials()
+        async with self._browser() as client:
+            old = await self._sign_in(client, password)
+            path = "/my/account"
+            form = await client.get(path)
+            data = {"user[firstname]": "Jamie", "user[mail]": "new@example.test", "password": password}
+            self.assertEqual(401, (await self._browser_post(client, path, data | {"password": "wrong"})).status_code)
+            self.assertEqual(302, (await self._browser_post(client, path, data)).status_code)
+            self.assertTrue(client.cookies["__Host-redmine-python"] != old)
+            self.assertEqual(403, (await self._browser_post(client, path, data, form=form)).status_code)
+            page = await client.get(path)
+            self.assertIn("Jamie", page.text)
+            self.assertIn("new@example.test", page.text)
+            self.assertNotIn(self.browser_key, page.text)
+            for path, action, previous in (("/my/api_key", "api", self.browser_key), ("/my/atom_key", "feeds", "existingfeed")):
+                data = {"password": password, "intent": "show"}
+                self.assertNotIn(previous, (await client.get(path)).text)
+                self.assertEqual(401, (await self._browser_post(client, path, data | {"password": "wrong"})).status_code)
+                shown = await self._browser_post(client, path, data)
+                self.assertTrue(previous in shown.text)
+                self.assertIn("no-store", shown.headers["cache-control"])
+                reset = await self._browser_post(client, path, data | {"intent": "reset"})
+                value = self.db.execute("SELECT value FROM tokens WHERE user_id=21 AND action=?", (action,)).fetchone()[0]
+                self.assertTrue(len(value) == 40 and previous != value and value in reset.text)
+            self.db.executescript("UPDATE settings SET value='0' WHERE name='rest_api_enabled'")
+            self.assertEqual(403, (await client.get("/my/api_key")).status_code)
+            self.assertEqual(200, (await client.get("/my/account")).status_code)
+            await self._browser_post(client, "/logout", {})
+            await self._sign_in(client, password)
+
     def _email_client(self, **options):
         return self._account_client(account_write_mode="api-key", account_email_mode="api-key", **options)
 

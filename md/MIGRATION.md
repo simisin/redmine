@@ -202,6 +202,43 @@ The account route takes no query parameters. Profiles accept `include=membership
 
 The standalone process serializes SQLite snapshots because closing a separate file descriptor during a header check can release process locks. Contention can return 503. WAL key tracking requires Python's SQLite module to expose `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` so the short-lived writer preserves the sidecars. Otherwise key requests return 503 before writing. Use rollback journaling on a disposable copy or use OAuth for read-only testing.
 
+### Local browser authentication
+
+On a dedicated HTTPS origin with a disposable plugin-free SQLite copy, set
+`REDMINE_PYTHON_CORE_BROWSER_MODE=local` to enable browser accounts. The
+default is `off`. Before enabling it, initialize the [user notification
+queue](#user-csv-imports) and run the current worker with a local relay.
+Configure the trusted reverse proxy to enforce HTTPS, preserve Host and Origin,
+rate-limit sign-in and credential checks across all workers, and exclude
+request bodies, cookies and credential responses from logs and caches.
+Each Python process also allows at most five failed checks per login and
+200 total in a rolling minute. Restarting the process clears its counters.
+
+Open `/login` with an active local account. The browser can edit the profile,
+custom fields, primary email and preferences at `/my/account`, change its
+password at `/my/password` and sign out at `/logout`. An expired password or
+mandatory reset restricts access to password change and logout. Enter the
+current password to save account settings or to show or reset a key at
+`/my/api_key` or `/my/atom_key`. Showing a missing key generates it. API key
+management requires the REST API to be enabled. Browser sign-in does not.
+Protect displayed keys and update all clients when rotating them. Resetting a
+key also rotates the current browser cookie without extending its lifetime.
+Reload older forms before submitting them again.
+
+This mode accepts only its own secure host cookie on those six HTML paths.
+Do not combine it with Rails cookies or credential headers. Each form requires
+a matching token and same-origin POST. Python creates a separate session and
+stores a verifier in a Redmine session row. Password or primary email changes
+invalidate existing interactive logins and recovery tokens, then issue a
+fresh session for this browser. The session limit is ten per user. Shorter
+site limits apply within a maximum 24-hour lifetime and 60-minute idle timeout.
+
+Use Rails for external authentication, two-factor authentication (including
+mandatory enrollment), account recovery, account deletion, plugin traffic
+and other session-based pages. Additional addresses still use the separate
+API key flow below. The browser mode does not grant cookie access to REST
+resources, dashboards, projects or issue pages.
+
 ### My account
 
 On a disposable, plugin-free SQLite database, enable both
@@ -242,7 +279,7 @@ aliases. An empty value restores the defaults. In the CommonMark Wiki editor,
 select text, choose a language and press **Insert code block** to wrap the
 selection in a fence. This also works at an empty cursor position.
 
-Use Rails for login, credentials, account deletion and unsupported preference documents.
+See [local browser authentication](#local-browser-authentication) for local login and credential management. Use Rails for account deletion and unsupported preference documents.
 
 #### Personal custom fields
 
@@ -293,7 +330,7 @@ The configured additional address limit defaults to five and is capped at 255.
 
 Changing the primary address or removing an additional address revokes existing
 sessions, automatic logins and password recovery tokens. API keys remain valid.
-No browser session is created. Keep browser login and sudo confirmation on Rails.
+API key requests do not create a browser session. Rails retains its own session and sudo confirmation flows.
 Saving and queuing notices are atomic. The worker checks ownership again before
 delivery. The primary and affected mailboxes receive details. Former primary
 addresses and unrelated notified aliases receive a generic warning. The worker
