@@ -4056,6 +4056,135 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                      news_mode=mode, document_mode=mode, time_entry_mode=mode, activity_mode=mode)
         return self._account_client(**(modes | changes))
 
+    def _dashboard_login(self):
+        headers = self._my_page_credentials()
+        self.db.executescript("""
+            ALTER TABLE users ADD COLUMN hashed_password TEXT;
+            ALTER TABLE users ADD COLUMN salt TEXT;
+            ALTER TABLE users ADD COLUMN mail_notification TEXT DEFAULT 'only_assigned';
+            ALTER TABLE members ADD COLUMN mail_notification INTEGER DEFAULT 0;
+            ALTER TABLE email_addresses ADD COLUMN id INTEGER;
+            UPDATE email_addresses SET id=rowid;
+            UPDATE users SET language='en' WHERE id=21;
+        """)
+        return self._local_password(), headers
+
+    def _dashboard_form(self, page, action):
+        self.assertEqual(200, page.status_code)
+        form = page.text.split(f'<form method="post" action="/my/{action}">')[1].split("</form>")[0]
+        return {k: form.split(f'name="{k}" value="')[1].split('"')[0] for k in ("revision", "authenticity_token")}
+
+    async def _dashboard_post(self, client, action, data, status=302):
+        form = self._dashboard_form(await client.get("/my/page"), action)
+        result = await client.post("/my/" + action, data=form | data, headers={"Origin": "https://redmine.example"})
+        self.assertEqual(status, result.status_code)
+        if status == 302:
+            self.assertEqual("/my/page", result.headers["location"])
+
+    async def test_browser_dashboard_credential_modes(self):
+        password, (oauth, key) = self._dashboard_login()
+        with self.assertRaises(ValueError):
+            self._account_client(browser_dashboard_mode="edit")
+        with self.assertRaises(ValueError):
+            self._browser(browser_dashboard_mode="other")
+        async with self._browser() as client:
+            await self._sign_in(client, password)
+            self.assertEqual(404, (await client.get("/my/page")).status_code)
+            self.assertNotIn('href="/my/page"', (await client.get("/my/account")).text)
+        async with self._my_page_client(browser_mode="local", browser_dashboard_mode="read") as client:
+            for headers in (oauth, key):
+                page = await client.get("/my/page", headers=headers)
+                self.assertEqual(200, page.status_code)
+                self.assertIn('href="/issues/1"', page.text)
+                self.assertNotIn("authenticity_token", page.text)
+            await self._my_page_post(client, key, "add_block", {"block": "news"})
+            self.assertEqual("/login", (await client.get("/my")).headers["location"])
+            await self._sign_in(client, password)
+            for headers in (oauth, key, {"X-Redmine-Switch-User": "other"}):
+                self.assertEqual(403, (await client.get("/my/page", headers=headers)).status_code)
+            self.assertIn('href="/my/page"', (await client.get("/my/account")).text)
+            for url in ("/my", "/my/page"):
+                page = await client.get(url)
+                self.assertEqual(200, page.status_code)
+                self.assertIn("no-store", page.headers["cache-control"])
+                self.assertIn("Release &amp; notes", page.text)
+                self.assertNotIn("<form", page.text)
+                self.assertEqual(200, (await client.head(url)).status_code)
+                self.assertEqual(405, (await client.post(url)).status_code)
+            self.assertEqual(404, (await client.post("/my/remove_block")).status_code)
+        async with self._browser(browser_dashboard_mode="edit") as client:
+            for headers in (oauth, key):
+                self.assertEqual(403, (await client.get("/my/page", headers=headers)).status_code)
+        async with self._my_page_client(browser_mode="local", browser_dashboard_mode="edit",
+                                        preference_write_mode="off") as client:
+            self.assertEqual(404, (await client.post("/my/add_block", headers=key)).status_code)
+            self.assertNotIn("<form", (await client.get("/my/page", headers=key)).text)
+
+    async def test_browser_dashboard_blocks_visibility_and_preferences(self):
+        password, _ = self._dashboard_login()
+        self.db.executescript("UPDATE settings SET value='0' WHERE name='rest_api_enabled'")
+        async with self._browser(mode="off", browser_dashboard_mode="edit") as client:
+            await self._sign_in(client, password)
+            for block in ("issueswatched", "issuesupdatedbyme", "documents", "news", "calendar",
+                          "timelog", "activity", "issuequery", "issuequery__1", "issuequery__2"):
+                await self._dashboard_post(client, "add_block", {"block": block})
+            await self._dashboard_post(client, "page", {"settings[issuequery][query_id]": "2"}, 400)
+            await self._dashboard_post(client, "page", {
+                "settings[issuequery][query_id]": "1", "settings[issuequery__2][query_id]": "4",
+                "settings[timelog][days]": "14", "settings[issueswatched][columns][]": ["subject", "due_date"],
+                "settings[issueswatched][sort]": "due_date:desc",
+            })
+            body = (await client.get("/my")).text
+            self.assertEqual(12, body.count('<section class="mypage-box"'))
+            for text in ("Notes &amp; samples", "Release &amp; notes", "Last 14 days", "Project &amp; public",
+                         "Starts · #1", "My activity", "Global", "Paint &amp; &lt;test&gt;"):
+                self.assertIn(text, body)
+            for text in ("Private query", "Hidden issue", "Unassigned private"):
+                self.assertNotIn(text, body)
+            self.assertEqual(["/my/account", "/logout"], [s.split('"')[0] for s in body.split('href="')[1:]])
+            await self._dashboard_post(client, "order_blocks", {
+                "group": "left", "blocks[]": ["issueswatched", "issuesassignedtome"]})
+            self.assertIn("  left:\n  - issueswatched\n  - issuesassignedtome", self._my_page_raw())
+            self.assertIn("    - subject\n    - due_date", self._my_page_raw())
+            await self._dashboard_post(client, "remove_block", {"block": "issueswatched"})
+            self.assertNotIn("issueswatched", self._my_page_raw())
+            self.assertIn(":comments_sorting: desc\n:gantt_zoom: 3", self._my_page_raw())
+            self.db.executescript("UPDATE queries SET visibility=0 WHERE id=1; UPDATE roles SET permissions='--- []' WHERE id=9")
+            result = await client.get("/my/page")
+            self.assertEqual(200, result.status_code)
+            for text in ("Project &amp; public", "Paint", "Release &amp; notes", "Notes &amp; samples"):
+                self.assertNotIn(text, result.text)
+
+    async def test_browser_dashboard_session_and_stale_forms(self):
+        password, _ = self._dashboard_login()
+        self.db.executescript("DELETE FROM user_preferences")
+        path = "/my/add_block"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_dashboard_mode="edit") as first, self._browser(browser_dashboard_mode="edit") as second:
+            await self._sign_in(first, password)
+            await self._sign_in(second, password)
+            page = await first.get("/my")
+            form = self._dashboard_form(page, "add_block") | {"block": "news"}
+            self.assertEqual(400, (await first.get("/my/page?user_id=23")).status_code)
+            self.assertEqual(403, (await first.post(path, data=form)).status_code)
+            self.assertEqual(403, (await second.post(path, data=form, headers=origin)).status_code)
+            self.assertEqual(403, (await first.post("/my/remove_block", data=form, headers=origin)).status_code)
+            self.assertEqual(400, (await first.post(path, data=form | {"user_id": "23"}, headers=origin)).status_code)
+            self.assertEqual(0, self.db.execute("SELECT COUNT(*) FROM user_preferences").fetchone()[0])
+            await self._dashboard_post(second, "add_block", {"block": "calendar"})
+            self.assertEqual(409, (await first.post(path, data=form, headers=origin)).status_code)
+            self.assertIn("auto_watch_on", self._my_page_raw())
+            self.assertNotIn("news", self._my_page_raw())
+            current = self._dashboard_form(await first.get("/my"), "add_block") | {"block": "news"}
+            self.db.executescript("UPDATE users SET must_change_passwd=1 WHERE id=21")
+            self.assertEqual("/my/password", (await first.post(path, data=current, headers=origin)).headers["location"])
+            self.db.executescript("UPDATE users SET must_change_passwd=0 WHERE id=21")
+            await self._browser_post(first, "/logout", {})
+            self.assertEqual("/login", (await first.get("/my")).headers["location"])
+            await self._sign_in(first, password)
+            self.assertEqual(403, (await first.post(path, data=current, headers=origin)).status_code)
+            self.assertNotIn("news", self._my_page_raw())
+
     def _my_page_raw(self):
         return self.db.execute("SELECT others FROM user_preferences WHERE user_id=21").fetchone()[0]
 
@@ -16774,6 +16903,9 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
 
     def _browser_credentials(self):
         self.browser_key = self._email_credentials()["X-Redmine-API-Key"]
+        return self._local_password()
+
+    def _local_password(self):
         self.db.executescript("""
             ALTER TABLE users ADD COLUMN twofa_required INTEGER DEFAULT 0;
             ALTER TABLE tokens ADD COLUMN created_on TEXT;

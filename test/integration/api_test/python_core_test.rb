@@ -2585,6 +2585,13 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     results = native_responses(paths, :auth_headers => {'X-Redmine-API-Key' => token.value},
                                :writes => writes, :stored_state => ['SELECT others FROM user_preferences WHERE user_id=2'])
     assert_equal [200, 302] * 4 + [200], results.pluck('status')
+    browser = native_responses(
+      %w[/login /login] + paths,
+      :writes => [['GET', nil], ['POST', {:username => 'jsmith', :password => 'jsmith'}]] + writes,
+      :stored_state => ['SELECT others FROM user_preferences WHERE user_id=2']
+    )
+    assert_equal [200, 302] * 5 + [200], browser.pluck('status')
+    assert_equal results.pluck('stored_state'), browser.drop(2).pluck('stored_state')
     pref = user.pref
     pref.add_block('issueswatched')
     pref.update_block_settings('issueswatched', :columns => %w[subject due_date], :sort => 'due_date:desc')
@@ -9238,6 +9245,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                               shutil.copyfile(Path(sys.argv[5]).joinpath(*row), files.joinpath(*row))
           app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3], download_mode=mode,
                            browser_mode="local" if browser else "off",
+                           browser_dashboard_mode="edit" if browser else "off",
                            files=files, avatar_server=sys.argv[6], attachment_write_mode=mode if binary else "off",
                            account_mode=mode, account_write_mode="api-key", account_email_mode="api-key", profile_mode=mode,
                            project_mode=mode, issue_mode=mode, watcher_mode=mode,
@@ -9278,14 +9286,14 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   elif params is not None:
                       if browser:
                           form = response.decode()
-                          if "/email_addresses" in path:
+                          if "/email_addresses" in path or path in ("/my/page", "/my/add_block", "/my/remove_block", "/my/order_blocks"):
                               forms = form.split(f'<form method="post" action="{path}">')[1:]
                               verb = params.get("_method")
                               form = next(part.split("</form>")[0] for part in forms
                                           if not verb or f'name="_method" value="{verb}"' in part.split("</form>")[0])
                               params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
                           csrf = form.split('name="authenticity_token" value="')[1].split('"')[0]
-                          body = urlencode(dict(params, authenticity_token=csrf)).encode()
+                          body = urlencode(dict(params, authenticity_token=csrf), doseq=True).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
                       elif path == "/imports":

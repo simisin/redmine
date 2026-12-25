@@ -5,6 +5,7 @@ import hmac
 import re
 import secrets
 from datetime import UTC, datetime
+from functools import partial
 from html import escape
 
 from python_catalog import WriteOperation, browser_snapshot
@@ -15,6 +16,7 @@ from python_core_browser_sessions import (
 )
 from python_core_email_addresses import address_operation, address_page
 from python_core_issue_bulk_form import page
+from python_core_my_page import dashboard_fields, personal_page
 from python_core_personal_account import BrowserForm, _render, _save
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
 from python_core_time_html import _hidden
@@ -33,6 +35,10 @@ OPERATIONS = {
     "/my/api_key": WriteOperation.BROWSER_KEYS,
     "/my/atom_key": WriteOperation.BROWSER_KEYS,
 }
+DASHBOARD_FEATURES = frozenset({
+    "account", "issues", "queries", "time_entries", "news", "documents", "activity",
+    "repository", "wiki", "files", "messages",
+})
 EMAIL_GRANTS = {
     WriteOperation.ADD_EMAIL: WriteOperation.BROWSER_ADD_EMAIL,
     WriteOperation.TOGGLE_EMAIL: WriteOperation.BROWSER_TOGGLE_EMAIL,
@@ -172,17 +178,17 @@ def _key(db, path, uid, intent, now):
                  '<a href="/my/account">My account</a>'])
 
 
-def _account(db, user, fields, browser, language, host, now):
+def _account(db, user, fields, browser, language, host, now, dashboard):
     caller = Caller(user, None)
     old, address = load_account(db, caller.uid)
     editor = _editor(db, caller, caller.uid, old, address, groups=False, personal=True)
     editor.show_emails = address is not None
     if fields is None:
-        return _document(_render(editor, False, browser=browser))
+        return _document(_render(editor, dashboard, browser=browser))
     if fields["revision"] != editor.revision:
         return _document(page([_start("Account changed", STYLE), '<h1>Account changed</h1>',
                                '<a href="/my/account">Reload the form</a>'], 409))
-    result = _save(db, editor, address, fields["data"], language, "html", False, browser=browser)
+    result = _save(db, editor, address, fields["data"], language, "html", dashboard, browser=browser)
     if result.status != 302:
         return _document(result)
     # A primary email change removes all login tokens, including this one.
@@ -191,7 +197,8 @@ def _account(db, user, fields, browser, language, host, now):
     return _redirect("/my/account")
 
 
-def browser_request(database, host, path, method, credential, headers, body, language, attempts, address_route):
+def browser_request(database, host, path, method, credential, headers, body, language, attempts, address_route,
+                    personal, dashboard_mode):
     # Cross-origin navigation can omit Strict cookies. Do not overwrite an unseen session.
     if any(k == b"sec-fetch-site" and v not in (b"none", b"same-origin") for k, v in headers):
         raise ProjectUnavailable
@@ -204,7 +211,15 @@ def browser_request(database, host, path, method, credential, headers, body, lan
     post = method == "POST"
     operation = WriteOperation.BROWSER_SESSION
     retry = path
-    if address_route:
+    if personal:
+        fields = None
+        if post:
+            if dashboard_mode != "edit":
+                raise ProjectUnavailable
+            fields = dashboard_fields(headers, host, body)
+            _check_token(secret, fields.pop("authenticity_token", ""), csrf(secret, host, path))
+            operation = WriteOperation.BROWSER_DASHBOARD
+    elif address_route:
         uid = identifier(address_route["uid"])
         aid = identifier(address_route["id"]) if address_route["id"] else None
         retry = f"/users/{uid}/email_addresses"
@@ -254,6 +269,13 @@ def browser_request(database, host, path, method, credential, headers, body, lan
         due = password_due(user, policy, now)
         if due and path != "/my/password":
             return _redirect("/my/password")
+        if personal:
+            enabled = DASHBOARD_FEATURES
+            if dashboard_mode == "edit":
+                enabled = enabled | {"preferences"}
+            result = personal_page(db, Caller(user, None), personal, fields, language, enabled,
+                                   form_token=partial(csrf, secret, host))
+            return _redirect("/my/page") if result.status == 302 else _document(result)
         api = policy.get("rest_api_enabled") == "1"
         if path == "/my/api_key" and not api:
             raise ProjectUnavailable
@@ -270,7 +292,7 @@ def browser_request(database, host, path, method, credential, headers, body, lan
             replacement = new_session(db, host, user, now) if change is WriteOperation.DELETE_EMAIL else None
             return _redirect(retry, replacement)
         if path == "/my/account":
-            return _account(db, user, fields, BrowserForm(token, api), language, host, now)
+            return _account(db, user, fields, BrowserForm(token, api), language, host, now, dashboard_mode != "off")
         if not post:
             return _document(_form(path, token, due=due))
         if path == "/my/password":

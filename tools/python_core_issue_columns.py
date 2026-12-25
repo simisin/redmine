@@ -199,13 +199,13 @@ def value_for(name, row, settings, people, extra):
     return _text(row[name + "_name"], required=name == "status")
 
 
-def _cell(name, row, settings, people, extra, thumbnails):
+def _cell(name, row, settings, people, extra, thumbnails, *, links=True):
     if isinstance(extra.get(name), list):
         files = "<br>".join(file.html(thumbnails) for file in extra[name])
         return f'<span class="files">{files}</span>'
     value = value_for(name, row, settings, people, extra)
     text = escape(value or "")
-    if name == "subject":
+    if name == "subject" and links:
         return f'<a class="subject" href="/issues/{_id(row["id"])}">{text}</a>'
     if name == "status":
         return f'<span class="state">{text}</span>'
