@@ -1088,6 +1088,7 @@ def browser_snapshot(path: Path, operation: WriteOperation):
     if operation in (WriteOperation.CREATE_SPRINT, WriteOperation.EDIT_SPRINT, WriteOperation.TRANSITION_SPRINT,
                      WriteOperation.ASSIGN_SPRINT, WriteOperation.SET_BOARD_LIMIT,
                      WriteOperation.CREATE_ISSUE, WriteOperation.COPY_ISSUE, WriteOperation.UPDATE_ISSUE,
+                     WriteOperation.DELETE_ISSUE, WriteOperation.ADD_WATCHER, WriteOperation.REMOVE_WATCHER,
                      WriteOperation.UPDATE_ISSUE_WITH_TIME, WriteOperation.UPLOAD,
                      WriteOperation.CREATE_TIME_ENTRY, WriteOperation.UPDATE_TIME_ENTRY, WriteOperation.DELETE_TIME_ENTRY,
                      WriteOperation.CREATE_TIME_ENTRY_UPLOAD, WriteOperation.UPDATE_TIME_ENTRY_UPLOAD,

@@ -441,8 +441,30 @@ queries, change the displayed dates and open visible issues. Changing the
 display does not update saved queries or preferences.
 
 Configure issue changes, file transfers and saved query editing separately.
-Keep issue context menus and Gantt defaults on Rails or use header credentials
-on a separate origin. Do not send a cookie together with a credential header.
+Keep Gantt defaults on Rails or use header credentials on a separate origin.
+Do not send a cookie together with a credential header.
+
+### Browser issue actions
+
+Enable [browser issue reads](#browser-issue-reads) on a dedicated HTTPS origin.
+Set `REDMINE_PYTHON_CORE_BROWSER_ISSUE_ACTIONS` and restart the Python service.
+The default is `off`. REST can stay disabled.
+
+- `menu` adds **Actions** to issues and selection controls to lists and enabled
+  schedules. Select up to 100 issues. Quick changes and bulk edits require
+  `update` in the browser issue write mode. Copies require `create`. The
+  **Log time** link opens the browser time editor when enabled.
+- `menu+watch` also enables watching, unwatching and adding eligible watchers.
+- `menu+delete` enables permanent deletion after review, including subtasks.
+  Review the attachment counts and choose how to handle logged time.
+  Removing issue files requires browser issue file mode `read+write`.
+  Destroying time entry files requires browser time mode `edit+files`.
+- `menu+watch+delete` enables both optional actions.
+
+Every submission requires a same-origin form and a current session. Project
+permissions are checked again on save. On a conflict (409), reopen the
+selection. On a validation error (422), check which issues succeeded before
+retrying a batch edit or copy.
 
 ### Browser saved queries
 
@@ -484,7 +506,7 @@ session tokens. If a revision conflicts, copy your draft and reload the issue
 before retrying. Normal copy permissions apply to existing attachments.
 
 Browser issue changes do not enable REST, bulk actions, file transfers or
-time logging. Configure file transfers and time tracking separately.
+time logging. Configure [browser issue actions](#browser-issue-actions), file transfers and time tracking separately.
 
 ### Browser issue files
 
@@ -623,7 +645,7 @@ Run the mail worker against a local test relay until it reports an empty queue. 
 python3 tools/python_core_issue_mail.py deliver-next "$DATABASE" --smtp-port "$SMTP_PORT"
 ```
 
-For `issue.created`, use the [shared webhook policy and delivery command](#news-webhooks). Compare the stored payload with Rails for each subscriber. The worker skips stale snapshots when the visible data or access changes. For parent assignments, follow the [subtask checks](#parent-and-child-issues). Keep bulk copies, additional includes, Ruby-only field validation, full mail template rendering and plugin callbacks on Rails. Complex mention syntax and mail formatting still need broader comparisons. This switch does not change default routing.
+For `issue.created`, use the [shared webhook policy and delivery command](#news-webhooks). Compare the stored payload with Rails for each subscriber. The worker skips stale snapshots when the visible data or access changes. For parent assignments, follow the [subtask checks](#parent-and-child-issues). For multiple issues, see [bulk issue copying](#bulk-issue-copying). Keep additional includes, Ruby-only field validation, full mail template rendering and plugin callbacks on Rails. Complex mention syntax and mail formatting still need broader comparisons. This switch does not change default routing.
 
 #### Copying issues
 
@@ -672,7 +694,7 @@ python3 tools/python_core_issue_mail.py deliver-update-next "$DATABASE" --smtp-p
 
 With authenticated issue reads enabled, open **Actions** on the issue list or use the row menu, right-click or Shift+F10. A checked row uses the current selection. An unchecked row starts a new selection. The row link and selection form also work without JavaScript. Use **Filter** to show selected issues across statuses, or copy the link to share a view subject to the recipient's permissions.
 
-GET, HEAD and same-origin form POST to `/issues/context_menu` accept up to 100 distinct `ids[]`. All must be visible. Write actions require the corresponding mode and permissions. Field shortcuts submit the selected IDs and lock versions to the bulk update form. Its validation, partial success and notification rules apply. Deletion opens the review page only from list, calendar or Gantt paths. Subtask creation checks the parent and project before prefilling the form. Time logging uses the issue time entry API.
+With header credentials, GET, HEAD and same-origin form POST to `/issues/context_menu` accept up to 100 distinct `ids[]`. All must be visible. Write actions require the corresponding mode and permissions. Field shortcuts submit the selected IDs and lock versions to the bulk update form. Its validation, partial success and notification rules apply. Deletion opens the review page only from list, calendar or Gantt paths. Subtask creation checks the parent and project before prefilling the form. Time logging uses the issue time entry API with header credentials. With [browser issue actions](#browser-issue-actions), use GET or HEAD to open the menu and follow **Log time** to the time entry form.
 
 Watcher changes require same-origin POST to `/issues/context_menu/watchers`. OAuth self-watch and unwatch require the add and delete watcher scopes respectively. Adding another watcher by ID checks eligibility and the caller's permission across all selected issues before any change. Rails plugin menu hooks remain on Rails.
 

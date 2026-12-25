@@ -145,6 +145,7 @@ class PythonCore:
                  browser_agile_mode: str = "off",
                  browser_issue_write_mode: str = "off", browser_issue_file_mode: str = "off",
                  browser_time_mode: str = "off", browser_query_mode: str = "off",
+                 browser_issue_actions: str = "off",
                  my_page_mode: str = "off", overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
                  forum_mode: str = "off", forum_write_mode: str = "off",
                  news_mode: str = "off", document_mode: str = "off",
@@ -213,6 +214,11 @@ class PythonCore:
         if browser_issue_write_mode != "off" and not self.browser_issues:
             raise ValueError("Browser issue changes require browser issue reads")
         self.browser_writes = frozenset(browser_issue_write_mode.split("+")) - {"off"}
+        if browser_issue_actions not in ("off", "menu", "menu+watch", "menu+delete", "menu+watch+delete"):
+            raise ValueError("Invalid browser issue actions")
+        if browser_issue_actions != "off" and not self.browser_issues:
+            raise ValueError("Browser issue actions require browser issue reads")
+        self.browser_actions = frozenset(browser_issue_actions.split("+")) - {"off"}
         self.account_mode = account_mode
         self.profile_mode = profile_mode
         self.watcher_mode = watcher_mode
@@ -463,18 +469,26 @@ class PythonCore:
                           and (self.issue_mode != "off" or self.time_entry_mode != "off"))
         query_form = QUERY_FORM_PATH.fullmatch(path) if use_query_session or header_queries else None
         browser_query = use_query_session and query_form is not None
-        browser_editor = browser_query or browser_time
-        delete_form = ("off" not in (self.issue_mode, self.issue_delete_mode)
-                       and (path == "/issues/bulk_delete" or path == "/issues" and method == "DELETE"))
-        menu_watch = path == "/issues/context_menu/watchers" and self.watcher_mode != "off"
-        menu = self.issue_mode != "off" and (path == "/issues/context_menu" or menu_watch)
         issue_form = bulk = None
         creating = False
         session_issues = self.browser_issues and not header_auth
         can_update = "update" in self.browser_writes if session_issues else self.issue_update_mode != "off"
         can_create = "create" in self.browser_writes if session_issues else self.issue_write_mode != "off"
-        if self.issue_mode != "off" and (self.issue_update_mode != "off" or self.issue_write_mode != "off"):
-            bulk = BULK_PATH.fullmatch(path)
+        use_actions = session_issues and "menu" in self.browser_actions
+        if use_actions:
+            delete_form = "delete" in self.browser_actions and path == "/issues/bulk_delete"
+            menu_watch = "watch" in self.browser_actions and path == "/issues/context_menu/watchers"
+            if can_update or can_create:
+                bulk = BULK_PATH.fullmatch(path)
+        else:
+            delete_form = ("off" not in (self.issue_mode, self.issue_delete_mode)
+                           and (path == "/issues/bulk_delete" or path == "/issues" and method == "DELETE"))
+            menu_watch = path == "/issues/context_menu/watchers" and self.watcher_mode != "off"
+            if self.issue_mode != "off" and (self.issue_update_mode != "off" or self.issue_write_mode != "off"):
+                bulk = BULK_PATH.fullmatch(path)
+        menu = (use_actions or self.issue_mode != "off") and (path == "/issues/context_menu" or menu_watch)
+        browser_actions = use_actions and bool(menu or delete_form or bulk)
+        browser_editor = browser_query or browser_time or browser_actions
         if session_issues or self.issue_mode != "off":
             if can_update:
                 issue_form = ISSUE_EDITOR_PATH.fullmatch(path)
@@ -636,11 +650,12 @@ class PythonCore:
                 methods = ("GET", "HEAD") if self.browser_time_mode == "read" else ("GET", "HEAD", "POST")
                 allowed = tuple(verb for verb in allowed if verb in methods)
         elif menu:
-            allowed = ("POST",) if menu_watch else ("GET", "HEAD", "POST")
+            allowed = ("POST",) if menu_watch else ("GET", "HEAD") if browser_actions else ("GET", "HEAD", "POST")
         elif delete_form:
             allowed = ("DELETE",) if path == "/issues" else ("GET", "HEAD", "POST")
         elif bulk:
-            allowed = ("POST", "PATCH") if bulk["save"] else ("GET", "HEAD", "POST")
+            save_methods = ("POST",) if browser_actions else ("POST", "PATCH")
+            allowed = save_methods if bulk["save"] else ("GET", "HEAD", "POST")
         elif query_form:
             if not (query_form["new"] or query_form["edit"]):
                 allowed = ("POST", "PATCH", "PUT", "DELETE") if query_form["id"] and not browser_query else ("POST",)
@@ -915,6 +930,7 @@ class PythonCore:
                         session = workspace_session(
                             self.host, headers, credential, dashboard_enabled, self.browser_schedules,
                             self.browser_agile_mode, self.browser_issue_files, self.browser_time_mode, self.browser_queries,
+                            self.browser_actions,
                         )
                     if browser_upload:
                         if self.uploads.locked():
@@ -1038,6 +1054,10 @@ class PythonCore:
                         if isinstance(result, WikiDocument):
                             return await respond(result.status, result.content, result.headers())
                         return await respond(result.status, result.body, result.response_headers("html"))
+                    if browser_actions:
+                        credential = None
+                        allow_copy, allow_edit = can_create, can_update
+                        storage = self.files
                     if query_form or bulk or delete_form or menu or time_page or wizard or admin_page:
                         if settings:
                             handler = partial(project_settings, self.database, settings, language=language,
@@ -1111,17 +1131,21 @@ class PythonCore:
                                               query_writes=session.query_writes if browser_time else
                                               _accepts(self.query_write_mode, header))
                         elif menu:
-                            handler = partial(context_menu, self.database, watching=menu_watch,
-                                              can_edit=_accepts(self.issue_update_mode, header),
-                                              can_create=_accepts(self.issue_write_mode, header),
-                                              can_delete=_accepts(self.issue_delete_mode, header),
-                                              can_watch=_accepts(self.watcher_mode, header),
-                                              can_log=_accepts(self.time_entry_write_mode, header))
+                            if browser_actions:
+                                modes = dict(can_edit=can_update, can_create=can_create, can_log=session.time_writable,
+                                             can_delete="delete" in session.issue_actions, can_watch="watch" in session.issue_actions)
+                            else:
+                                modes = dict(can_edit=_accepts(self.issue_update_mode, header),
+                                             can_create=_accepts(self.issue_write_mode, header),
+                                             can_delete=_accepts(self.issue_delete_mode, header),
+                                             can_watch=_accepts(self.watcher_mode, header),
+                                             can_log=_accepts(self.time_entry_write_mode, header))
+                            handler = partial(context_menu, self.database, watching=menu_watch, session=session, **modes)
                         elif delete_form:
-                            handler = partial(bulk_delete, self.database, files=storage)
+                            handler = partial(bulk_delete, self.database, files=storage, session=session)
                         elif bulk:
                             handler = partial(bulk_editor, self.database, bulk, language=language,
-                                              allow_copy=allow_copy, allow_edit=allow_edit)
+                                              allow_copy=allow_copy, allow_edit=allow_edit, session=session)
                         else:
                             if browser_query:
                                 credential = None
@@ -1397,6 +1421,7 @@ def create_app() -> PythonCore:
         account_email_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE", "off"),
         browser_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MODE", "off"),
         browser_dashboard_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE", "off"),
+        browser_issue_actions=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_ACTIONS", "off"),
         browser_query_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_QUERY_MODE", "off"),
         browser_time_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_TIME_MODE", "off"),
         browser_issue_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_MODE", "off"),

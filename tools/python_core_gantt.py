@@ -492,7 +492,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, sizes, *,
         selected = {}
     cells, details = _issue_details(db, access, rows, ids, selected, settings, resolve, custom)
     saved = all(str(values[key]) == prefs.get(key) for key in ("months", "zoom"))
-    menus = ids and not session
+    menus = ids and (not session or bool(session.issue_actions))
     parts = [_start(title, STYLE + (MENU_STYLE if menus else "")), session.workspace_nav() if session else "",
              f'<header><h1>{escape(title)}</h1>',
              _controls(db, access, pid, base, chart, values, maximum, window,

@@ -219,9 +219,9 @@ def browser_response(result):
     return _document(result)
 
 
-def workspace_session(host, headers, credential, dashboard, schedules, agile_mode, file_mode, time_mode, query_writes):
+def workspace_session(host, headers, credential, dashboard, schedules, agile_mode, file_mode, time_mode, query_writes, issue_actions):
     return BrowserSession(host, _cookie(headers, credential), dashboard, schedules, agile_mode != "off",
-                          file_mode, time_mode, query_writes)
+                          file_mode, time_mode, query_writes, issue_actions)
 
 
 def browser_issue_request(database, session, route, query, headers, language, agile_mode, writes, method, body,
@@ -247,6 +247,7 @@ def browser_issue_request(database, session, route, query, headers, language, ag
                 return doc.status, doc.body, doc.response_headers("json")
         elif route.re is ISSUE_LIST_PATH:
             doc = read_issue_list(*args, credential=None, session=session, creation_enabled="create" in writes,
+                                  bulk_enabled="update" in writes, delete_enabled="delete" in session.issue_actions,
                                   downloads=downloads, queries_enabled=True, query_writes=session.query_writes)
         elif route.re is ISSUE_VIEW_PATH:
             doc = read_issue_view(*args, credential=None, session=session, downloads=downloads,

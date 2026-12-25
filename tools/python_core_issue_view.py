@@ -220,6 +220,8 @@ def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails,
     if type(ratio) is not int or not 0 <= ratio <= 100:
         raise ValueError("Invalid issue progress")
     if session:
+        if session.issue_actions:
+            actions.append((f'/issues/context_menu?ids%5B%5D={issue["id"]}&amp;back_url=/issues', "Actions"))
         actions.extend(session.navigation())
     links = "".join(f'<a href="{url}">{label}</a>' for url, label in actions)
     nav = f'<nav aria-label="Issue actions">{links}</nav>' if links else ""

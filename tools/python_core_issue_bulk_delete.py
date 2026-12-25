@@ -6,13 +6,13 @@ from html import escape
 from urllib.parse import parse_qsl, urlencode
 
 from python_catalog import MAX_VALUES, WriteOperation
-from python_core_auth import authenticated_snapshot
-from python_core_issue_bulk_form import STYLE, page
+from python_core_issue_bulk_form import STYLE, page, token_input
 from python_core_issue_deletion import (
     apply_deletion, dependent_values, issue_required, prepare_deletion, selected_ids, selection, time_options,
 )
 from python_core_issue_includes import _rows
-from python_core_projects import InvalidProjectQuery
+from python_core_issues import editor_snapshot
+from python_core_projects import InvalidProjectQuery, ProjectUnavailable
 from python_core_storage import FileChanges
 from python_core_wiki_render import _start
 from python_core_writes import WriteResponse, check_form_request
@@ -50,8 +50,10 @@ def _revision(db, batch, uid):
     return digest.hexdigest(), (len(attachments) - time_files, time_files)
 
 
-def _review(db, batch, revision, attachments, *, error=False):
-    parts = [_start("Delete issues", DELETE_STYLE), '<a href="/issues">Issues</a><h1>Delete issues</h1>']
+def _review(db, batch, revision, attachments, *, error=False, session=None):
+    token = token_input(session, "/issues/bulk_delete:" + revision)
+    parts = [_start("Delete issues", DELETE_STYLE), session.workspace_nav() if session else "",
+             '<a href="/issues">Issues</a><h1>Delete issues</h1>']
     if error:
         parts.append('<p role="alert">Choose an available time option. A replacement issue must be in this '
                      'project and outside the deletion.</p>')
@@ -59,7 +61,7 @@ def _review(db, batch, revision, attachments, *, error=False):
     parts.append(f'<p class="warning">Issues to delete permanently · {len(batch.ids)}<br>'
                  f'Attachments to remove · {issue_files}<br>All subtasks are included, even in other projects.</p>'
                  '<form action="/issues/bulk_delete" method="post">'
-                 f'<input type="hidden" name="revision" value="{revision}">'
+                 f'<input type="hidden" name="revision" value="{revision}">{token}'
                  f'<h2>Selected issues ({len(batch.selected)})</h2><ul>')
     for issue in batch.selected:
         iid = issue["id"]
@@ -85,7 +87,7 @@ def _review(db, batch, revision, attachments, *, error=False):
     return page(parts, 422 if error else 200)
 
 
-def bulk_delete(path, method, credential, query, headers, body, *, host, files):
+def bulk_delete(path, method, credential, query, headers, body, *, host, files, session=None):
     saving = method in ("POST", "DELETE")
     if saving:
         check_form_request(headers, host)
@@ -93,7 +95,7 @@ def bulk_delete(path, method, credential, query, headers, body, *, host, files):
         raise InvalidProjectQuery
     try:
         pairs = parse_qsl((body if saving else query).decode("ascii"), keep_blank_values=True,
-                          strict_parsing=True, max_num_fields=104, errors="strict")
+                          strict_parsing=True, max_num_fields=105 if session else 104, errors="strict")
     except ValueError as error:
         raise InvalidProjectQuery from error
     params = selection(pairs)
@@ -102,6 +104,10 @@ def bulk_delete(path, method, credential, query, headers, body, *, host, files):
         if params.pop("confirm", None) != "1" or "todo" not in params:
             raise InvalidProjectQuery
         submitted = params.pop("revision", None)
+        if session:
+            if not submitted or not submitted.isascii():
+                raise InvalidProjectQuery
+            session.check_form_token("/issues/bulk_delete:" + submitted, params.pop("authenticity_token", ""))
         if params.get("reassign_to_id") == "":
             del params["reassign_to_id"]
         action, target = time_options(params)
@@ -109,17 +115,20 @@ def bulk_delete(path, method, credential, query, headers, body, *, host, files):
         raise InvalidProjectQuery
     operation = WriteOperation.DELETE_ISSUE if saving else None
     with (FileChanges(path, files) as storage,
-          authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
+          editor_snapshot(path, credential, session, operation) as (db, caller)):
         batch = prepare_deletion(db, caller, ids)
         revision, attachments = _revision(db, batch, caller.user["id"])
         if not saving:
-            return _review(db, batch, revision, attachments)
+            return _review(db, batch, revision, attachments, session=session)
         if submitted != revision:
             query = urlencode({"ids[]": ids}, doseq=True)
             return page([_start("Review changes", DELETE_STYLE), '<h1>Review changes</h1>',
                          '<p role="alert">The issues or their records have changed. Nothing was deleted.</p>',
                          f'<a href="/issues/bulk_delete?{escape(query)}">Review selection again</a>'], 409)
+        if session and ((attachments[0] and session.issue_files != "read+write")
+                        or (attachments[1] and action == "destroy" and session.time_mode != "edit+files")):
+            raise ProjectUnavailable
         if (batch.hours <= 0 and action != "destroy") or not apply_deletion(db, storage, batch, action, target):
-            return _review(db, batch, revision, attachments, error=True)
+            return _review(db, batch, revision, attachments, error=True, session=session)
         destination = f"/projects/{batch.pid}/issues" if batch.pid else "/issues"
         return WriteResponse(302, location=destination.encode())

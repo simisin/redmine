@@ -6338,6 +6338,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     with_settings(:link_copied_issue => 'ask', :copy_attachments_on_issue_copy => 'ask') do
       result = native_responses([path], :auth_headers => headers, :stored_state => state, :writes => [['POST', data]]).first
       assert_equal 302, result['status'], Nokogiri::HTML(result['issue_html']).css('li').text
+      browser = browser_form_changes([['/issues/bulk_edit?ids[]=2&ids[]=1&copy=1', path, data]], state).first
+      assert_equal 302, browser['status']
+      assert_equal result['stored_state'], browser['stored_state']
       post path, :params => options.merge(:ids => ids, :issue => attrs)
       assert_response :redirect
       assert_equal 2, result['stored_state'].first.size
@@ -6392,6 +6395,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       assert_equal css_select(selector).pluck('value').reject(&:blank?).sort,
                    native.css(selector).pluck('value').reject(&:blank?).sort
     end
+    browser = browser_form_changes([[form_path, path, data]], state).first
+    assert_equal 302, browser['status']
+    assert_equal result['stored_state'], browser['stored_state']
     post path, :params => {:ids => ids, :notes => 'Batch review', :issue => {:priority_id => '7', :assigned_to_id => ''}}
     assert_response :redirect
     assert_equal 302, result['status']
@@ -9394,6 +9400,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            browser_mode="local" if browser else "off",
                            browser_time_mode="edit" if browser else "off",
                            browser_query_mode="edit" if browser else "off",
+                           browser_issue_actions="menu+watch+delete" if browser else "off",
                            browser_dashboard_mode="edit" if browser else "off",
                            browser_issue_mode="read+schedule" if browser else "off",
                            browser_agile_mode="edit" if browser else "off",
@@ -9450,7 +9457,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                               body, media = json.dumps(params).encode(), b"application/json"
                       elif browser:
                           form = response.decode()
-                          if "/time_entries" in path or path.endswith("/queries"):
+                          if "/time_entries" in path or path.endswith(("/queries", "/bulk_update")):
                               form = form.split(f'action="{path}"')[1].split("</form>")[0]
                               if 'name="revision"' in form:
                                   params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
