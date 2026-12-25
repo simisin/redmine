@@ -14,7 +14,7 @@ from python_core_issue_fields import check_custom, custom_html
 from python_core_issue_list import _select
 from python_core_issues import editor_snapshot
 from python_core_membership_writes import bounded_rows
-from python_core_overview import project_action
+from python_core_workflow_forms import project_action
 from python_core_project_tree import ProjectTree, permitted
 from python_core_project_writes import DEFAULT_MODULES, LINKS, RESTRICTED, _flag, _parent_allowed, _save
 from python_core_projects import (

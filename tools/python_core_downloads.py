@@ -83,6 +83,8 @@ def _browser_file(db, row, session):
     kind, owner = row["container_type"], row["container_id"]
     if owner is None:
         return kind is None and session.issue_files == "read+write"
+    if kind in ("Project", "Version"):
+        return session.project_files
     if kind == "CustomValue":
         value = db.execute("SELECT customized_type FROM custom_values WHERE id=?", (owner,)).fetchone()
         kind = value[0] if value else None
@@ -136,8 +138,7 @@ def _preview_page(identifier, filename, kind, *, use_thumbnail=False):
 
 def _snapshot(path, credential, session, operation=None):
     if session is not None:
-        # Browser downloads never increment project or version download counters.
-        return session.snapshot(path)
+        return session.snapshot(path, operation if session.project_files else None)
     return authenticated_snapshot(path, credential, operation=operation)
 
 

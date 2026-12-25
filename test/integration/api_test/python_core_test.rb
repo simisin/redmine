@@ -2821,6 +2821,31 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     User.current = nil
   end
 
+  test 'native roadmap downloads match Rails for project and version files' do
+    https!
+    set_tmp_attachments_directory
+    user = User.find(2)
+    token = Token.create!(:user => user, :action => 'api')
+    role = Role.generate!(:permissions => [:view_files])
+    project = Project.generate!(:enabled_module_names => %w[files])
+    User.add_to_project(user, project, role)
+    version = Version.generate!(:project => project)
+    [project, version].each do |owner|
+      file = mock_file_with_options(:original_filename => 'release.txt', :content_type => 'text/plain',
+                                    :content => SecureRandom.hex(16))
+      attachment = Attachment.create!(:author => user, :file => file, :container => owner)
+      assert_download_parity({'X-Redmine-API-Key' => token.value}, attachment, :browser => true)
+    end
+  ensure
+    https!(false)
+    version&.attachments&.destroy_all
+    project&.attachments&.destroy_all
+    project&.reload&.destroy!
+    role&.destroy!
+    token&.destroy!
+    set_fixtures_attachments_directory
+  end
+
   test 'native roadmap embeds release Wiki content and preserves attached versions' do
     set_tmp_attachments_directory
     user = User.find(1)
@@ -2883,6 +2908,13 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     headers = {'X-Redmine-API-Key' => token.value}
     results = native_responses(paths, :auth_headers => headers, :writes => writes, :stored_state => sql)
     assert_equal [200, 302] * steps.size, results.pluck('status')
+    changes = steps.map do |source, method, target, params|
+      data = method == 'POST' ? params : params.merge('_method' => method.downcase)
+      [source, target.sub(project, '/projects/ecookbook'), data]
+    end
+    browser = browser_form_changes(changes, sql, :login => 'admin')
+    assert_equal [302] * steps.size, browser.pluck('status')
+    assert_equal results.each_slice(2).map {|_, write| write['stored_state']}, browser.pluck('stored_state')
     Version.transaction do
       paths.zip(writes, results).each do |path, (method, params), result|
         process method.downcase.to_sym, path, :params => params && Rack::Utils.parse_nested_query(URI.encode_www_form(params))
@@ -9461,6 +9493,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            browser_project_mode="read+preferences+create" if browser else "off",
                            browser_project_settings_mode="edit" if browser else "off",
                            browser_membership_mode="edit" if browser else "off",
+                           browser_roadmap_mode="edit" if browser else "off",
+                           browser_project_file_mode="read" if browser and downloads else "off",
                            browser_issue_actions="menu+watch+delete" if browser else "off",
                            browser_dashboard_mode="edit" if browser else "off",
                            browser_issue_mode="read+schedule" if browser else "off",
@@ -9531,6 +9565,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                                   params["_method"] = "patch"
                                   params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
                           elif ("/email_addresses" in path or "/memberships" in path or
+                                path.startswith(("/versions/", "/issue_categories/")) or
+                                path.endswith(("/versions", "/close_completed", "/issue_categories")) or
                                 path.startswith("/projects/") and path.count("/") == 2 or
                                 path in ("/my/page", "/my/add_block", "/my/remove_block", "/my/order_blocks")):
                               forms = form.split(f'<form method="post" action="{path}">')[1:]

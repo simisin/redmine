@@ -459,6 +459,33 @@ after a conflict (409) and review the current values. Site-wide user
 and role administration remain separate. Set either option to `off` and
 restart to disable that browser feature.
 
+### Browser roadmaps and release files
+
+Enable [browser projects](#browser-projects) first. Set each option to
+`read` or `edit` independently on the local HTTPS service and restart.
+Both default to `off`. Project modules and permissions still apply.
+
+| Option | Read | Additional actions in edit mode |
+| --- | --- | --- |
+| `REDMINE_PYTHON_CORE_BROWSER_ROADMAP_MODE` | Browse roadmaps, filter trackers and subprojects, group issues by status or assignee, export version text and review authorized settings | Create, edit and remove versions and categories, close completed versions and reassign affected issues |
+| `REDMINE_PYTHON_CORE_BROWSER_PROJECT_FILE_MODE` | Sort project and version files and download verified content | Upload files to a project or version and confirm individual removals |
+
+Open **Roadmap** on the project overview. Choose a version to review
+progress, related issues and available release files. Enable browser
+issue reads for issue links. Calendar milestones link to version pages
+when roadmap access is enabled. Use the group selector on the version
+page to change the report. Embedded Wiki content remains available
+through the separate header-authenticated service.
+
+Before enabling project files, pair the SQLite copy and the matching
+`REDMINE_PYTHON_CORE_FILES` directory as described in
+[binary uploads and attachment writes](#binary-uploads-and-attachment-writes).
+Project and version downloads update counters, including HEAD requests
+and cache hits. The file switch grants no access to issue attachments.
+Upload up to 32 files and 64 MiB total within site limits. Remove release
+files explicitly before deleting their version. Reload after a conflict
+(409) and check the latest project data before submitting a new form.
+
 ### Browser issue reads
 
 After setting up [local browser sign-in](#local-browser-authentication), set

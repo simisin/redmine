@@ -147,6 +147,7 @@ class PythonCore:
                  browser_time_mode: str = "off", browser_query_mode: str = "off",
                  browser_issue_actions: str = "off", browser_project_mode: str = "off",
                  browser_project_settings_mode: str = "off", browser_membership_mode: str = "off",
+                 browser_roadmap_mode: str = "off", browser_project_file_mode: str = "off",
                  my_page_mode: str = "off", overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
                  forum_mode: str = "off", forum_write_mode: str = "off",
                  news_mode: str = "off", document_mode: str = "off",
@@ -204,11 +205,15 @@ class PythonCore:
         if browser_project_mode != "off" and self.browser_attempts is None:
             raise ValueError("Browser projects require local browser authentication")
         self.browser_projects = frozenset(browser_project_mode.split("+")) - {"off"}
-        for mode in (browser_project_settings_mode, browser_membership_mode):
+        for mode in (browser_project_settings_mode, browser_membership_mode, browser_roadmap_mode, browser_project_file_mode):
             if mode not in ("off", "read", "edit"):
-                raise ValueError("Invalid browser project settings or membership mode")
+                raise ValueError("Invalid browser project feature mode")
             if mode != "off" and not self.browser_projects:
-                raise ValueError("Browser project settings and memberships require browser projects")
+                raise ValueError("This feature requires browser projects")
+        if browser_project_file_mode != "off" and files is None:
+            raise ValueError("Browser project files require an attachment directory")
+        self.browser_roadmap_mode = browser_roadmap_mode
+        self.browser_project_file_mode = browser_project_file_mode
         self.browser_project_settings_mode = browser_project_settings_mode
         self.browser_membership_mode = browser_membership_mode
         if browser_issue_mode not in ("off", "read", "read+schedule"):
@@ -350,7 +355,8 @@ class PythonCore:
             await send({"type": "websocket.close", "code": 1008})
         elif scope["type"] == "http":
             download = None
-            if self.download_mode != "off" or self.browser_issue_files != "off" or self.browser_time_mode == "edit+files":
+            if (self.download_mode != "off" or self.browser_issue_files != "off"
+                    or self.browser_time_mode == "edit+files" or self.browser_project_file_mode != "off"):
                 download = DOWNLOAD_PATH.fullmatch(scope["path"])
                 if not download and self.thumbnails != "none":
                     download = PREVIEW_PATH.fullmatch(scope["path"])
@@ -398,7 +404,9 @@ class PythonCore:
         use_settings = use_projects and self.browser_project_settings_mode != "off"
         use_members = use_projects and self.browser_membership_mode != "off"
         member_page = MEMBER_ADMIN.fullmatch(path) if use_members or self.membership_mode != "off" else None
-        file_page = PROJECT_FILES.fullmatch(path) if self.file_mode != "off" else None
+        use_roadmap = use_projects and self.browser_roadmap_mode != "off"
+        use_files = use_projects and self.browser_project_file_mode != "off"
+        file_page = PROJECT_FILES.fullmatch(path) if use_files or self.file_mode != "off" else None
         content = content_route(path, scope.get("query_string", b""), self.news_mode, self.document_mode)
         forum = forum_route(path, scope.get("query_string", b"")) if self.forum_mode != "off" else None
         streaming = (binary or forum_upload(forum, method, headers) or content and content["upload"]
@@ -411,7 +419,11 @@ class PythonCore:
         workflow_page = WORKFLOW_ADMIN.fullmatch(path) if self.workflow_mode != "off" else None
         role_page = ROLE_ADMIN.fullmatch(path) if self.role_mode != "off" else None
         settings = PROJECT_SETTINGS.fullmatch(path) if use_settings or self.project_mode != "off" else None
-        roadmap = roadmap_route(path, scope.get("query_string", b"")) if self.roadmap_mode != "off" else None
+        roadmap = roadmap_route(path, scope.get("query_string", b"")) if use_roadmap or self.roadmap_mode != "off" else None
+        browser_roadmap = use_roadmap and roadmap
+        browser_files = use_files and file_page
+        if browser_roadmap and roadmap["view"] == "/status_by":
+            return await respond(404)
         if field_page or roadmap or forum:
             settings = None
         if member_page and member_page["settings"] == "settings":
@@ -438,7 +450,7 @@ class PythonCore:
         dashboard_enabled = self.browser_dashboard_mode != "off"
         personal = MY_PAGE.fullmatch(path) if self.my_page_mode != "off" or dashboard_enabled else None
         browser_download = download and not header_auth and (
-            self.browser_issue_files != "off" or self.browser_time_mode == "edit+files"
+            self.browser_issue_files != "off" or self.browser_time_mode == "edit+files" or use_files
         )
         browser_upload = None
         if not header_auth and self.browser_issue_files == "read+write":
@@ -512,7 +524,7 @@ class PythonCore:
         menu = (use_actions or self.issue_mode != "off") and (path == "/issues/context_menu" or menu_watch)
         browser_actions = use_actions and bool(menu or delete_form or bulk)
         browser_editor = (browser_query or browser_time or browser_actions or browser_project is not None
-                          or browser_settings or browser_members)
+                          or browser_settings or browser_members or browser_roadmap or browser_files)
         if session_issues or self.issue_mode != "off":
             if can_update:
                 issue_form = ISSUE_EDITOR_PATH.fullmatch(path)
@@ -656,6 +668,8 @@ class PythonCore:
                 allowed += ("POST",)
         elif roadmap:
             allowed = roadmap_methods(roadmap)
+            if browser_roadmap:
+                allowed = tuple(verb for verb in allowed if verb in ("GET", "HEAD", "POST"))
         elif field_page:
             allowed = field_methods(field_page)
         elif workflow_page:
@@ -958,7 +972,7 @@ class PythonCore:
                         session = workspace_session(
                             self.host, headers, credential, dashboard_enabled, self.browser_schedules,
                             self.browser_agile_mode, self.browser_issue_files, self.browser_time_mode, self.browser_queries,
-                            self.browser_actions, bool(self.browser_projects),
+                            self.browser_actions, bool(self.browser_projects), use_roadmap, use_files,
                         )
                     if browser_upload:
                         if self.uploads.locked():
@@ -969,14 +983,29 @@ class PythonCore:
                         if result is None:
                             return
                         return await respond(result.status, result.body, result.response_headers("json"))
-                    if browser_settings or browser_members:
-                        if browser_settings:
-                            handler = partial(project_settings, members=use_members,
+                    if browser_files:
+                        result = await project_files(
+                            self.database, None, file_page, method, raw_query, language, headers, self.host,
+                            self.files if self.browser_project_file_mode == "edit" else None,
+                            True, use_roadmap, receive, length, self.uploads, bytes(payload), session=session,
+                        )
+                        if result is None:
+                            return
+                        return await respond(*browser_response(result))
+                    if browser_settings or browser_members or browser_roadmap:
+                        if browser_roadmap:
+                            uploads = self.browser_project_file_mode == "edit"
+                            options = ReleaseOptions(wiki=False, issues=self.browser_issues, files=use_files,
+                                                     upload=uploads, downloads=use_files, thumbnails=self.thumbnails)
+                            handler = partial(roadmap_admin, content=options, writable=self.browser_roadmap_mode == "edit",
+                                              files=self.files if uploads else None)
+                        elif browser_settings:
+                            handler = partial(project_settings, members=use_members, roadmap=use_roadmap,
                                               writable=self.browser_project_settings_mode == "edit")
                         else:
                             handler = partial(member_admin, writable=self.browser_membership_mode == "edit")
                         result = await asyncio.to_thread(
-                            handler, self.database, browser_settings or browser_members, method, None,
+                            handler, self.database, browser_settings or browser_members or browser_roadmap, method, None,
                             raw_query, headers, bytes(payload), host=self.host, language=language, session=session,
                         )
                         return await respond(*browser_response(result))
@@ -986,6 +1015,10 @@ class PythonCore:
                             enabled.add("settings")
                         if use_members:
                             enabled.add("members")
+                        if use_roadmap:
+                            enabled.add("roadmap")
+                        if use_files:
+                            enabled.add("files")
                         if "create" in self.browser_projects:
                             enabled.add("creation")
                         if "preferences" in self.browser_projects:
@@ -1483,6 +1516,8 @@ def create_app() -> PythonCore:
         browser_project_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_MODE", "off"),
         browser_project_settings_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_SETTINGS_MODE", "off"),
         browser_membership_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MEMBERSHIP_MODE", "off"),
+        browser_roadmap_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ROADMAP_MODE", "off"),
+        browser_project_file_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_FILE_MODE", "off"),
         browser_issue_actions=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_ACTIONS", "off"),
         browser_query_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_QUERY_MODE", "off"),
         browser_time_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_TIME_MODE", "off"),

@@ -11,17 +11,17 @@ from python_catalog import MAX_ROWS
 from python_core_activity import base, hours_text, scope
 from python_core_attachments import author_resolver
 from python_core_content_pages import CSS
-from python_core_issue_bulk_form import page, token_input
+from python_core_issue_bulk_form import page
 from python_core_issue_view import issue_markup
 from python_core_issues import _marks, schedule_allowed
 from python_core_membership_writes import bounded_rows
 from python_core_project_lifecycle import controls
 from python_core_project_tree import permitted
 from python_core_repositories import has_repository
-from python_core_projects import InvalidProjectQuery, _visible_trackers, add_custom_fields
+from python_core_projects import _visible_trackers, add_custom_fields
 from python_core_wiki_export import _render
 from python_core_wiki_render import _start
-from python_core_workflow_forms import form
+from python_core_workflow_forms import project_form
 from python_core_writes import WriteResponse
 
 STYLE = CSS + """
@@ -107,19 +107,6 @@ def _statistics(db, access, pid, policy):
     return "".join(parts)
 
 
-def project_action(url, method, revision):
-    if not re.fullmatch("[0-9a-f]{64}", revision):
-        raise InvalidProjectQuery
-    return f"{url}:{method}:{revision}"
-
-
-def project_form(url, revision, session, method="post"):
-    opening = form(url, revision, method)
-    if session:
-        opening += token_input(session, project_action(url, method, revision))
-    return opening
-
-
 def _navigation(db, pid, context, enabled):
     links = {}
     for kind, label, suffix in (
@@ -158,6 +145,11 @@ def overview(db, caller, project, language, enabled, jump, policy, bookmark, ses
             links.pop("settings", None)
         if project["status"] == 1 and "members" in enabled and permitted(db, caller, pid, "manage_members"):
             links["settings/members"] = "Members"
+        if project["status"] == 1 and "roadmap" in enabled and db.execute(
+                "SELECT 1 FROM enabled_modules WHERE project_id=? AND name='issue_tracking'", (pid,)).fetchone():
+            for tab in ("versions", "categories"):
+                if permitted(db, caller, pid, "manage_" + tab):
+                    links["settings/" + tab] = tab.capitalize()
     if session and "issues" in links:
         if session.schedules:
             for module, label in (("gantt", "Gantt"), ("calendar", "Calendar")):

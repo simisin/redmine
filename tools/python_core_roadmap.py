@@ -7,13 +7,12 @@ from datetime import UTC, date, datetime
 from html import escape
 
 from python_catalog import MAX_ROWS, WriteOperation
-from python_core_auth import authenticated_snapshot
 from python_core_categories import OPERATIONS as CATEGORY_OPERATIONS, save_category
 from python_core_field_forms import InvalidField, StaleField, related, revision
 from python_core_issue_bulk_form import page
 from python_core_issue_fields import check_custom, custom_html
 from python_core_issue_list import _select
-from python_core_issues import project_access
+from python_core_issues import editor_snapshot, project_access
 from python_core_membership_writes import bounded_rows
 from python_core_project_settings import READ, assignable_members
 from python_core_project_tree import permitted
@@ -28,7 +27,7 @@ from python_core_user_editor import principal_controls
 from python_core_version_writes import DEFAULTS, OPERATIONS, SHARING, _allowed_sharing, save_version
 from python_core_webhooks import enqueue_version
 from python_core_wiki_render import _start
-from python_core_workflow_forms import confirm, form
+from python_core_workflow_forms import confirm, project_action, project_form
 from python_core_write_fields import _form
 from python_core_writes import WriteResponse, check_form_request, decode_body, unique_fields
 
@@ -67,7 +66,7 @@ def roadmap_methods(route):
     return READ + (("POST",) if route["resource"] else ("POST", "PATCH", "PUT", "DELETE"))
 
 
-def _request(route, method, headers, host, body, query, writable):
+def _request(route, method, headers, host, body, query, writable, session):
     if method in READ:
         return method, {}, []
     grouping = route["view"] == "/status_by"
@@ -83,6 +82,8 @@ def _request(route, method, headers, host, body, query, writable):
             raise InvalidProjectQuery
         return "GET", values, []
     keys = {"revision", "_method", "confirm", "todo", "reassign_to_id"}
+    if session:
+        keys.add("authenticity_token")
     meta = unique_fields([(k, v) for k, v in pairs if k in keys])
     if method == "POST" and "_method" in meta:
         method = meta.pop("_method").upper()
@@ -123,7 +124,7 @@ def _close(db, project, caller, now, today, meta, pairs):
             enqueue_version(db, project, vid, "version.updated")
 
 
-def _settings(db, caller, project, tab, query, writable, today):
+def _settings(db, caller, project, tab, query, writable, today, session):
     is_version = tab == "versions"
     params = query_parameters(query, {"tab", "version_name", "version_status"} if is_version else {"tab"})
     if params.get("tab", tab) != tab:
@@ -131,7 +132,10 @@ def _settings(db, caller, project, tab, query, writable, today):
     pid = project["id"]
     base = f'/projects/{project["identifier"]}'
     resource = "versions" if is_version else "issue_categories"
-    parts = [_start(tab.capitalize(), CSS), f'<small>{escape(project["name"])}</small><header><h1>{tab.capitalize()}</h1>']
+    parts = [_start(tab.capitalize(), CSS)]
+    if session:
+        parts.extend([session.workspace_nav(), f'<a href="{base}">Overview</a>'])
+    parts.append(f'<small>{escape(project["name"])}</small><header><h1>{tab.capitalize()}</h1>')
     if writable:
         label = "version" if is_version else "category"
         parts.append(f'<a href="{base}/{resource}/new">New {label}</a>')
@@ -171,7 +175,7 @@ def _settings(db, caller, project, tab, query, writable, today):
             parts.append("</div>")
         if writable:
             digest, _ = _close_state(db, pid, caller, today, None)
-            parts.extend([form(base + "/versions/close_completed", digest, "put"),
+            parts.extend([project_form(base + "/versions/close_completed", digest, session, "put"),
                           confirm("Close all local open or locked versions past due with no open issues."),
                           "<button>Close completed versions</button></form>"])
     else:
@@ -189,14 +193,20 @@ def _categories(db, pid):
                         (pid,), MAX_ROWS)
 
 
-def _editor(project, item, is_version, current, digest, choices, controls, targets):
-    resource, model, label = ("versions", "version", "version") if is_version else ("issue_categories", "issue_category", "category")
+def _target(project, item, is_version):
+    resource = "versions" if is_version else "issue_categories"
+    return f'/{resource}/{item}' if item else f'/projects/{project["identifier"]}/{resource}'
+
+
+def _editor(project, item, is_version, current, digest, choices, controls, targets, session):
+    model, label = ("version", "version") if is_version else ("issue_category", "category")
     tab = "versions" if is_version else "categories"
     base = f'/projects/{project["identifier"]}'
-    url = f'/{resource}/{item}' if item else f'{base}/{resource}'
+    url = _target(project, item, is_version)
     title = ("Edit " if item else "New ") + label
-    parts = [_start(title, CSS), f'<nav><a href="{base}/settings/{tab}">{tab.capitalize()}</a></nav>',
-             f'<h1>{title}</h1>', form(url, digest, "patch" if item else "post"),
+    parts = [_start(title, CSS), session.workspace_nav() if session else "",
+             f'<nav><a href="{base}/settings/{tab}">{tab.capitalize()}</a></nav>',
+             f'<h1>{title}</h1>', project_form(url, digest, session, "patch" if item else "post"),
              f'<label>Name<input name="{model}[name]" required maxlength="60" value="{escape(current["name"])}"></label>']
     if is_version:
         parts.extend([_select("version[status]", "Status", STATUSES, current["status"]),
@@ -216,7 +226,7 @@ def _editor(project, item, is_version, current, digest, choices, controls, targe
         parts.append(_select("issue_category[assigned_to_id]", "Assignee", choices, str(current["assigned_to_id"] or "")))
     parts.append(f'<button>Save {label}</button></form>')
     if item:
-        parts.extend(['<details><summary>Delete</summary>', form(url, digest, "delete")])
+        parts.extend(['<details><summary>Delete</summary>', project_form(url, digest, session, "delete")])
         if targets:
             parts.extend([_select("todo", "Related issues", {"nullify": "Clear category", "reassign": "Reassign"}, "nullify"),
                           _select("reassign_to_id", "Replacement", {"": "Choose a category", **targets}, "")])
@@ -224,7 +234,7 @@ def _editor(project, item, is_version, current, digest, choices, controls, targe
     return page(parts)
 
 
-def _change(db, caller, access, is_version, item, today, method, meta, pairs, language, host, storage):
+def _change(db, caller, access, is_version, item, today, method, meta, pairs, language, host, storage, session):
     project, roles, modules, grants = access
     pid = project["id"]
     controls, choices, targets = {}, {}, {}
@@ -249,7 +259,7 @@ def _change(db, caller, access, is_version, item, today, method, meta, pairs, la
     token = None if method in READ else meta.get("revision", "")
     digest = revision(token, caller.uid, pid, is_version, item, current, choices, state)
     if method in READ:
-        return _editor(project, item, is_version, current, digest, choices, controls, targets)
+        return _editor(project, item, is_version, current, digest, choices, controls, targets, session)
     if method == "DELETE":
         if pairs or (is_version and meta.keys() - {"revision", "confirm"}):
             raise InvalidProjectQuery
@@ -292,8 +302,9 @@ def _change(db, caller, access, is_version, item, today, method, meta, pairs, la
         raise ProjectUnavailable
 
 
-def roadmap_admin(path, route, method, credential, query, headers, body, *, host, language, writable, content, files=None):
-    method, meta, pairs = _request(route, method, headers, host, body, query, writable)
+def roadmap_admin(path, route, method, credential, query, headers, body, *, host, language, writable, content,
+                  files=None, session=None):
+    method, meta, pairs = _request(route, method, headers, host, body, query, writable, session)
     writing = method not in READ
     is_version = not (route["category"] or route["resource"] == "issue_categories" or route["tab"] == "categories")
     closing = route["action"] == "/close_completed"
@@ -305,7 +316,7 @@ def roadmap_admin(path, route, method, credential, query, headers, body, *, host
         operation = WriteOperation.CLOSE_VERSIONS if closing else (OPERATIONS if is_version else CATEGORY_OPERATIONS)[method]
     try:
         with (FileChanges(path, files) as storage,
-              authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
+              editor_snapshot(path, credential, session, operation) as (db, caller)):
             manager = writing or editing or route["settings"] or not is_version
             access = issue_resource_access(db, route, caller, versions=is_version, write=bool(manager))
             project, roles, _, _ = access
@@ -316,24 +327,31 @@ def roadmap_admin(path, route, method, credential, query, headers, body, *, host
             item = int(route["version"] or route["category"] or 0) or None
             tab = "versions" if is_version else "categories"
             if route["settings"]:
-                return _settings(db, caller, project, tab, query, writable, today)
+                return _settings(db, caller, project, tab, query, writable, today, session)
             if (writing or editing or not is_version) and query:
                 raise InvalidProjectQuery
+            if writing and session:
+                target = _target(project, item, is_version)
+                if closing:
+                    target += "/close_completed"
+                action = project_action(target, method.lower(), meta.get("revision", ""))
+                session.check_form_token(action, meta.pop("authenticity_token", ""))
             if closing:
                 _close(db, project, caller, now, today, meta, pairs)
             elif writing or editing:
-                result = _change(db, caller, access, is_version, item, today, method, meta, pairs, language, host, storage)
+                result = _change(db, caller, access, is_version, item, today, method, meta, pairs, language, host,
+                                 storage, session)
                 if result:
                     return result
             elif is_version:
                 manage = project["status"] == 1 and permitted(db, caller, project["id"], "manage_versions")
                 if not item:
-                    report = roadmap(db, caller, project, query, today.isoformat(), manage, content, language)
+                    report = roadmap(db, caller, project, query, today.isoformat(), manage, content, language, session)
                 else:
                     text = route["view"] == ".txt"
                     params = meta or query_parameters(query, set() if text else {"status_by"})
                     report = detail(db, caller, project, item, params.get("status_by", "tracker"), today.isoformat(),
-                                    language, text=text, manage=manage and writable, content=content)
+                                    language, text=text, manage=manage and writable, content=content, session=session)
             if writing or not is_version:
                 return WriteResponse(302, location=f'/projects/{project["identifier"]}/settings/{tab}'.encode())
         return report if route["view"] == ".txt" else report.render()

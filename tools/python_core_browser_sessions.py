@@ -184,6 +184,8 @@ class BrowserSession:
     query_writes: bool = False
     issue_actions: frozenset[str] = frozenset()
     project_links: bool = False
+    roadmap: bool = False
+    project_files: bool = False
 
     @property
     def time_writable(self):

@@ -9599,8 +9599,11 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return credentials
 
-    def _browser_project_login(self, *, activity=False, admin=False):
-        credentials = self._dashboard_credentials() if activity else self._directory_credentials()
+    def _browser_project_login(self, *, activity=False, admin=False, release=False):
+        if release:
+            credentials = self._release_credentials()
+        else:
+            credentials = self._dashboard_credentials() if activity else self._directory_credentials()
         self.db.executescript("""
             ALTER TABLE users ADD COLUMN hashed_password TEXT;
             ALTER TABLE users ADD COLUMN salt TEXT;
@@ -10632,6 +10635,194 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         modes = dict.fromkeys(("wiki_mode", "file_mode", "file_write_mode", "attachment_write_mode",
                                "version_write_mode", "download_mode"), "oauth+api-key")
         return self._roadmap_client(files=root, **(modes | options))
+
+    async def test_browser_roadmap_calendar_links_follow_browser_mode(self):
+        password, _ = self._browser_schedule_login()
+        path = "/projects/1/issues/calendar?year=2024&month=2&status_id=*"
+        for mode in ("off", "read"):
+            async with self._browser(browser_issue_mode="read+schedule", browser_project_mode="read",
+                                     browser_roadmap_mode=mode, roadmap_mode="oauth+api-key") as client:
+                await self._sign_in(client, password)
+                calendar = await client.get(path)
+                self.assertIn('data-version="9"', calendar.text)
+                self.assertEqual(mode == "read", 'href="/versions/9"' in calendar.text)
+
+    async def test_browser_roadmap_modes_and_visibility(self):
+        password, (oauth, key, root) = self._browser_project_login(release=True)
+        base = "/projects/cookbook"
+        with self.assertRaises(ValueError):
+            self._browser(browser_roadmap_mode="read")
+        with self.assertRaises(ValueError):
+            self._browser(browser_project_mode="read", browser_project_file_mode="edit")
+        async with self._browser(browser_project_mode="read") as client:
+            for path in (base + "/roadmap", base + "/files", "/versions/9"):
+                self.assertEqual(404, (await client.get(path)).status_code)
+        async with self._browser(browser_project_mode="read", browser_roadmap_mode="read",
+                                 browser_project_file_mode="read", files=root,
+                                 roadmap_mode="oauth+api-key", file_mode="oauth+api-key") as client:
+            for path in (base + "/roadmap", base + "/files", "/versions/9.txt"):
+                self.assertEqual("/login", (await client.get(path)).headers["location"])
+            await self._sign_in(client, password)
+            for path in (base + "/roadmap", base + "/files"):
+                for headers in (oauth, key, {"Sec-Fetch-Site": "cross-site"}):
+                    self.assertEqual(403, (await client.get(path, headers=headers)).status_code)
+            overview = await client.get(base)
+            self.assertIn(f'href="{base}/roadmap"', overview.text)
+            self.assertIn(f'href="{base}/files"', overview.text)
+            for tab in ("versions", "categories"):
+                self.assertNotIn(f'href="{base}/settings/{tab}"', overview.text)
+                self.assertEqual(403, (await client.get(base + "/settings/" + tab)).status_code)
+            for path in (base + "/roadmap", base + "/versions", "/versions/9?status_by=category", "/versions/9.txt"):
+                response = await client.get(path)
+                self.assertEqual(200, response.status_code)
+                self.assertIn("Child issue", response.text)
+                for value in ("Hidden issue", "External issue", "Add release files", 'href="/issues/', "Edit version"):
+                    self.assertNotIn(value, response.text)
+                self.assertEqual(b"", (await client.head(path)).content)
+            self.assertEqual(403, (await client.get("/versions/10")).status_code)
+            self.assertEqual(403, (await client.get("/attachments/download/1")).status_code)
+            self.assertEqual(403, (await client.get("/versions/9/edit")).status_code)
+            self.assertEqual(403, (await client.get(base + "/files/new")).status_code)
+            self.assertEqual(403, (await client.post(base + "/versions", data={"revision": "x"})).status_code)
+            self.assertEqual(405, (await client.delete("/versions/9")).status_code)
+            self.assertEqual(404, (await client.post("/versions/9/status_by", data={"status_by": "author"})).status_code)
+            filtered = await client.get(base + "/roadmap?tracker_ids=1&with_subprojects=0")
+            self.assertIn("First &lt;issue&gt;", filtered.text)
+            self.assertNotIn("Child issue", filtered.text)
+            self.db.executescript("DELETE FROM enabled_modules WHERE project_id=1 AND name IN ('files','issue_tracking');")
+            self.assertEqual(403, (await client.get(base + "/files")).status_code)
+            self.assertEqual(403, (await client.get(base + "/roadmap")).status_code)
+
+    async def test_browser_roadmap_versions_closure_and_deletion(self):
+        password, _ = self._browser_project_login(release=True, admin=True)
+        base = "/projects/cookbook"
+        versions = base + "/versions"
+        settings = base + "/settings/versions"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_project_mode="read", browser_roadmap_mode="edit", browser_issue_mode="read",
+                                 browser_project_settings_mode="read", browser_membership_mode="read") as client:
+            await self._sign_in(client, password)
+            for page in (base, base + "/settings"):
+                response = await client.get(page)
+                self.assertIn(f'href="{settings}"', response.text)
+                self.assertIn(f'href="{base}/settings/categories"', response.text)
+            self.assertIn('href="/issues/1"', (await client.get("/versions/9")).text)
+            form = await client.get(versions + "/new")
+            values = self._project_form_fields(form) | {"version[name]": "Release", "version[effective_date]": "2000-01-01",
+                                                        "version[default_project_version]": "1"}
+            self.assertEqual(403, (await client.post(versions, data=values)).status_code)
+            invalid = values | {"authenticity_token": ""}
+            self.assertEqual(403, (await client.post(versions, headers=origin, data=invalid)).status_code)
+            self.assertEqual(302, (await client.post(versions, headers=origin, data=values)).status_code)
+            vid, = self.db.execute("SELECT default_version_id FROM projects WHERE id=1").fetchone()
+            url = f"/versions/{vid}"
+            fields = self._project_form_fields(await client.get(url + "/edit"))
+            delete = {"_method": "delete", "confirm": "1"}
+            self.assertEqual(403, (await client.post(url, headers=origin, data=fields | delete)).status_code)
+            update = fields | {"_method": "patch", "version[status]": "locked"}
+            self.assertEqual(302, (await client.post(url, headers=origin, data=update)).status_code)
+            self.assertEqual(409, (await client.post(url, headers=origin, data=update)).status_code)
+            close = versions + "/close_completed"
+            fields = self._project_form_fields(await client.get(base + "/settings?tab=versions&version_status=locked"))
+            data = fields | {"_method": "put"}
+            self.assertEqual(422, (await client.post(close, headers=origin, data=data)).status_code)
+            self.db.executescript("UPDATE versions SET effective_date='1999-01-01' WHERE id=9;")
+            data["confirm"] = "1"
+            self.assertEqual(409, (await client.post(close, headers=origin, data=data)).status_code)
+            data.update(self._project_form_fields(await client.get(settings)))
+            self.assertEqual(302, (await client.post(close, headers=origin, data=data)).status_code)
+            self.assertEqual([(vid,)], self.db.execute("SELECT id FROM versions WHERE status='closed'").fetchall())
+            fields = self._project_form_fields(await client.get(url + "/edit"), index=1)
+            self.assertEqual(302, (await client.post(url, headers=origin, data=fields | delete)).status_code)
+            self.assertEqual(404, (await client.get(url)).status_code)
+
+    async def test_browser_roadmap_category_reassignment_and_permission_changes(self):
+        password, _ = self._browser_project_login(release=True)
+        base = "/projects/cookbook"
+        url = base + "/issue_categories"
+        origin = {"Origin": "https://redmine.example"}
+        self.db.executescript("UPDATE roles SET permissions=permissions || '- :manage_categories\n' WHERE id=9;")
+        async with self._browser(browser_project_mode="read", browser_roadmap_mode="edit") as client:
+            await self._sign_in(client, password)
+            self.assertEqual(403, (await client.get(base + "/versions/new")).status_code)
+            fields = self._project_form_fields(await client.get(url + "/new"))
+            data = fields | {"issue_category[name]": "Planning", "issue_category[assigned_to_id]": "21"}
+            self.assertEqual(302, (await client.post(url, headers=origin, data=data)).status_code)
+            self.assertIn("Planning", (await client.get(base + "/settings?tab=categories")).text)
+            item = "/issue_categories/1"
+            fields = self._project_form_fields(await client.get(item + "/edit"), index=1)
+            delete = {"_method": "delete", "todo": "reassign", "reassign_to_id": "3", "confirm": "1"}
+            self.db.executescript("UPDATE issues SET lock_version=2 WHERE id=5;")
+            self.assertEqual(409, (await client.post(item, headers=origin, data=fields | delete)).status_code)
+            fields = self._project_form_fields(await client.get(item + "/edit"), index=1)
+            self.assertEqual(302, (await client.post(item, headers=origin, data=fields | delete)).status_code)
+            self.assertEqual((3, 3), self.db.execute("SELECT category_id,lock_version FROM issues WHERE id=5").fetchone())
+            self.db.executescript("UPDATE roles SET permissions='--- []' WHERE id=9;")
+            self.assertEqual(403, (await client.post(url, headers=origin, data=data)).status_code)
+
+    async def test_browser_release_file_transfers_and_removal(self):
+        password, (_, _, root) = self._browser_project_login(release=True)
+        path = "/projects/cookbook/files"
+        origin = {"Origin": "https://redmine.example"}
+        files = {"files[]": ("build.txt", b"Binary release")}
+        async with self._browser(browser_project_mode="read", browser_roadmap_mode="read",
+                                 browser_project_file_mode="edit", files=root) as client:
+            await self._sign_in(client, password)
+            url = "/projects/1/files/new?version_id=9"
+            self.assertIn(f'href="{url}"', (await client.get("/versions/9")).text)
+            data = self._project_form_fields(await client.get(url)) | {"version_id": "9"}
+            invalid = data | {"authenticity_token": ""}
+            self.assertEqual(403, (await client.post(path, headers=origin, files=files, data=invalid)).status_code)
+            self.assertEqual(400, (await client.post(path, headers=origin, files=files, data=data | {"version_id": "10"})).status_code)
+            with patch("python_core_project_files.bind_files", side_effect=ValueError("Unavailable")):
+                self.assertEqual(503, (await client.post(path, headers=origin, files=files, data=data)).status_code)
+            self.assertFalse(list(root.rglob("*.txt")))
+            self.assertEqual(302, (await client.post(path, headers=origin, files=files, data=data)).status_code)
+            aid, = self.db.execute("SELECT id FROM attachments WHERE container_type='Version'").fetchone()
+            disk = self._disk_file(root, aid)
+            listing = await client.get(path)
+            self.assertIn('href="/versions/9"', listing.text)
+            self.assertIn("build.txt", (await client.get("/versions/9")).text)
+            download = f"/attachments/download/{aid}/build.txt"
+            self.assertEqual(b"Binary release", (await client.get(download)).content)
+            self.assertEqual(200, (await client.head(download)).status_code)
+            self.assertEqual((2,), self.db.execute("SELECT downloads FROM attachments WHERE id=?", (aid,)).fetchone())
+            delete = f"{path}/{aid}/delete"
+            remove = self._project_form_fields(listing) | {"confirm": "1"}
+            wrong = remove | {"authenticity_token": data["authenticity_token"]}
+            self.assertEqual(403, (await client.post(delete, headers=origin, data=wrong)).status_code)
+            self.db.executescript("UPDATE attachments SET description='Changed' WHERE container_type='Version';")
+            self.assertEqual(409, (await client.post(delete, headers=origin, data=remove)).status_code)
+            remove.update(self._project_form_fields(await client.get(path)))
+            async with self._browser(browser_issue_mode="read", browser_issue_file_mode="read", files=root) as issues:
+                await self._sign_in(issues, password)
+                self.assertEqual(403, (await issues.get(download)).status_code)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=9;")
+            self.assertEqual(403, (await client.get(download)).status_code)
+            self.assertEqual(403, (await client.post(delete, headers=origin, data=remove)).status_code)
+            self.assertTrue(disk.exists())
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_files\n- :manage_files\n' WHERE id=9;")
+            self.assertEqual(302, (await client.post(delete, headers=origin, data=remove)).status_code)
+            self.assertFalse(disk.exists())
+
+    async def test_browser_release_upload_rechecks_session_after_receive(self):
+        password, (_, _, root) = self._browser_project_login(release=True)
+        path = "/projects/cookbook/files"
+        async with self._browser(browser_project_mode="read", browser_project_file_mode="edit", files=root) as client:
+            await self._sign_in(client, password)
+            fields = self._project_form_fields(await client.get(path + "/new"))
+            request = client.build_request("POST", path, data=fields, headers={"Origin": "https://redmine.example"},
+                                           files={"files[]": ("build.txt", b"test")})
+            payload = await request.aread()
+
+            async def revoke():
+                yield payload[:50]
+                self.db.executescript("DELETE FROM tokens WHERE action='session'")
+                yield payload[50:]
+
+            headers = {key: request.headers[key] for key in ("content-type", "content-length", "origin")}
+            self.assertEqual(401, (await client.post(path, headers=headers, content=revoke())).status_code)
+            self.assertEqual([root / storage.MARKER], [p for p in root.rglob("*") if p.is_file()])
 
     async def test_roadmap_wiki_visibility_redirects_and_headings(self):
         oauth, key, root = self._release_credentials()

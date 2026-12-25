@@ -13,7 +13,8 @@ from python_core_activity import DEFAULT, LABELS, author_filter, base, events, s
 from python_core_field_forms import StaleField, revision
 from python_core_issue_bulk_form import page
 from python_core_issues import editor_snapshot
-from python_core_overview import STYLE, overview, project_action, project_form, render_overview
+from python_core_overview import STYLE, overview, render_overview
+from python_core_workflow_forms import project_action, project_form
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable, query_parameters, visible_project
 from python_core_search import PROJECT_KEY, _bookmarks
 from python_core_time_html import _hidden

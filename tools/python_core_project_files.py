@@ -15,15 +15,16 @@ from python_core_content_writes import _content_settings, bind_files
 from python_core_documents import _file_order, _files
 from python_core_field_forms import StaleField, revision
 from python_core_group_admin import STYLE
-from python_core_issue_bulk_form import page
+from python_core_issue_bulk_form import page, token_input
 from python_core_issue_list import _select
+from python_core_issues import editor_snapshot
 from python_core_membership_writes import bounded_rows
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row, query_parameters
 from python_core_resources import resource_permissions
 from python_core_storage import FileChanges, MAX_UPLOAD
 from python_core_time_html import _hidden
 from python_core_wiki_render import _start
-from python_core_workflow_forms import confirm, form
+from python_core_workflow_forms import confirm, project_action, project_form
 from python_core_writes import WriteResponse, check_form_request, decode_body, identifier, unique_fields
 
 PROJECT_FILES = re.compile(r"/projects/(?P<key>[a-zA-Z0-9_-]{1,100})/files(?:(?P<new>/new)|/(?P<id>[1-9][0-9]{0,18})/delete)?")
@@ -61,16 +62,18 @@ def _versions(db, project):
     return {str(vid): name for vid, name in rows}
 
 
-def _new(db, project, caller, query):
+def _new(db, project, caller, query, session):
     version = query_parameters(query, {"version_id"}).get("version_id", "")
     choices = {"": "Project", **_versions(db, project)}
     if version not in choices:
         raise InvalidProjectQuery
     base = _base(project)
-    return page([_start("Add files", CSS), f'<nav><a href="{base}">Files</a></nav>',
+    digest = revision(None, caller.uid, project["id"], choices)
+    return page([_start("Add files", CSS), session.workspace_nav() if session else "",
+                 f'<nav><a href="{base}">Files</a></nav>',
                  f'<small>{escape(project["name"])}</small><h1>Add files</h1>',
                  f'<form method="post" action="{base}" enctype="multipart/form-data">',
-                 _hidden("revision", revision(None, caller.uid, project["id"], choices)),
+                 _hidden("revision", digest), token_input(session, project_action(base, "post", digest)),
                  _select("version_id", "Version", choices, version),
                  '<label>Files<input type="file" name="files[]" required multiple></label>',
                  '<small>Choose up to 32 files, 64 MiB total. Site limits also apply.</small>',
@@ -83,11 +86,14 @@ def _token(caller, pid, file):
                     file["digest"], file["description"], file["filesize"], file["created_on"])
 
 
-def _list(db, project, caller, query, language, downloads, writable, roadmap):
+def _list(db, project, caller, query, language, downloads, writable, roadmap, session):
     sort = query_parameters(query, {"sort"}).get("sort", "filename")
     rows = _files(db, project["id"], _file_order(sort), "", "none", language, caller)
     base = _base(project)
-    parts = [_start("Files", CSS), f'<small>{escape(project["name"])}</small><header><h1>Files</h1>']
+    parts = [_start("Files", CSS)]
+    if session:
+        parts.extend([session.workspace_nav(), f'<a href="/projects/{project["id"]}">Overview</a>'])
+    parts.append(f'<small>{escape(project["name"])}</small><header><h1>Files</h1>')
     if writable:
         parts.append(f'<a href="{base}/new">Add files</a>')
     parts.append('</header><form method="get" class="sort">')
@@ -120,7 +126,7 @@ def _list(db, project, caller, query, language, downloads, writable, roadmap):
             parts.append(f'<details><summary>Digest</summary><code>{escape(file["digest"])}</code></details>')
         if writable:
             parts.extend(['<details><summary class="remove">Delete</summary>',
-                          form(f"{base}/{aid}/delete", _token(caller, project["id"], file)),
+                          project_form(f"{base}/{aid}/delete", _token(caller, project["id"], file), session),
                           confirm("Delete this file"), '<button class="danger">Delete file</button></form></details>'])
         parts.append("</article>")
     return page(parts)
@@ -152,8 +158,10 @@ def multipart_parts(headers, data, max_parts):
             raise InvalidProjectQuery from exc
 
 
-def multipart_files(headers, data, *, form_names=None):
+def multipart_files(headers, data, *, form_names=None, browser=False):
     names = form_names if form_names is not None else {"revision", "version_id", "description"}
+    if browser:
+        names = names | {"authenticity_token"}
     fields, uploads = {}, []
     for key, filename, raw in multipart_parts(headers, data, MAX_FILES + len(names)):
         if (key == "files[]") != (filename is not None):
@@ -177,25 +185,30 @@ def multipart_files(headers, data, *, form_names=None):
     return fields, uploads
 
 
-def _preflight(path, credential, key, root):
-    with authenticated_snapshot(path, credential, record_usage=False) as (db, caller):
+def _preflight(path, credential, key, root, session):
+    snapshot = (editor_snapshot(path, credential, session) if session else
+                authenticated_snapshot(path, credential, record_usage=False))
+    with snapshot as (db, caller):
         project, _ = _access(db, caller, key, True)
         FileChanges(path, root).check(db)
         return caller.uid, project["id"]
 
 
-def _create(path, credential, key, root, identity, headers, data, language):
-    fields, uploads = multipart_files(headers, data)
+def _create(path, credential, key, root, identity, headers, data, language, session):
+    fields, uploads = multipart_files(headers, data, browser=session is not None)
     description = fields.get("description", "").strip()
     if len(description) > 255 or any(ord(c) < 32 for c in description):
         raise InvalidProjectQuery
     with (ExitStack() as stack,
-          authenticated_snapshot(path, credential, operation=WriteOperation.UPLOAD_FILES) as (db, caller)):
+          editor_snapshot(path, credential, session, WriteOperation.UPLOAD_FILES) as (db, caller)):
         project, _ = _access(db, caller, key, True)
         if identity != (caller.uid, project["id"]):
             raise ProjectUnavailable
         choices = {"": "Project", **_versions(db, project)}
-        revision(fields.get("revision", ""), caller.uid, project["id"], choices)
+        digest = fields.get("revision", "")
+        if session:
+            session.check_form_token(project_action(_base(project), "post", digest), fields.get("authenticity_token", ""))
+        revision(digest, caller.uid, project["id"], choices)
         version = fields.get("version_id", "")
         if version not in choices:
             raise InvalidProjectQuery
@@ -217,14 +230,18 @@ def _create(path, credential, key, root, identity, headers, data, language):
         return WriteResponse(302, location=_base(project).encode())
 
 
-def _remove(path, credential, route, root, language, headers, body):
+def _remove(path, credential, route, root, language, headers, body, session):
     fields = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=unique_fields)
+    if session:
+        csrf = fields.pop("authenticity_token", "")
     if set(fields) != {"revision", "confirm"} or fields["confirm"] != "1":
         raise InvalidProjectQuery
     aid = identifier(route["id"])
     with (FileChanges(path, root) as storage,
-          authenticated_snapshot(path, credential, operation=WriteOperation.REMOVE_FILE) as (db, caller)):
+          editor_snapshot(path, credential, session, WriteOperation.REMOVE_FILE) as (db, caller)):
         project, _ = _access(db, caller, route["key"], True)
+        if session:
+            session.check_form_token(project_action(f"{_base(project)}/{aid}/delete", "post", fields["revision"]), csrf)
         rows = _files(db, project["id"], _file_order("filename"), "", "none", language, caller)
         file = next((r for r in rows if r["id"] == aid), None)
         if not file:
@@ -235,44 +252,46 @@ def _remove(path, credential, route, root, language, headers, body):
         return WriteResponse(302, location=_base(project).encode())
 
 
-def _read(path, credential, route, query, language, downloads, writable, roadmap):
-    with authenticated_snapshot(path, credential) as (db, caller):
+def _read(path, credential, route, query, language, downloads, writable, roadmap, session):
+    with editor_snapshot(path, credential, session) as (db, caller):
         project, manager = _access(db, caller, route["key"], bool(route["new"]))
         if route["new"]:
             if not writable:
                 raise ProjectUnavailable
-            return _new(db, project, caller, query)
+            return _new(db, project, caller, query, session)
         if roadmap:
             try:
                 resource_permissions(db, project, "issue_tracking", caller)
             except ProjectUnavailable:
                 roadmap = False
         return _list(db, project, caller, query, language, downloads and caller.permits_scope("view_project"),
-                     manager and writable, roadmap)
+                     manager and writable, roadmap, session)
 
 
 async def project_files(path, credential, route, method, query, language, headers, host, root,
-                        downloads, roadmap, receive, length, slots, body):
+                        downloads, roadmap, receive, length, slots, body, *, session=None):
     try:
         if method in ("GET", "HEAD"):
-            return await asyncio.to_thread(_read, path, credential, route, query, language, downloads, root is not None, roadmap)
+            return await asyncio.to_thread(_read, path, credential, route, query, language, downloads,
+                                           root is not None, roadmap, session)
         if root is None:
             raise ProjectUnavailable
         if query:
             raise InvalidProjectQuery
         if route["id"]:
             check_form_request(headers, host)
-            return await asyncio.to_thread(_remove, path, credential, route, root, language, headers, body)
+            return await asyncio.to_thread(_remove, path, credential, route, root, language, headers, body, session)
         check_form_request(headers, host, content_type=b"multipart/form-data")
         if length > MAX_REQUEST:
             return WriteResponse(413)
         if slots.locked():
             return WriteResponse(503)
         async with slots:
-            identity = await asyncio.to_thread(_preflight, path, credential, route["key"], root)
+            identity = await asyncio.to_thread(_preflight, path, credential, route["key"], root, session)
             data = await receive_upload(receive, length)
             if not isinstance(data, bytearray):
                 return data
-            return await asyncio.to_thread(_create, path, credential, route["key"], root, identity, headers, data, language)
+            return await asyncio.to_thread(_create, path, credential, route["key"], root, identity, headers, data,
+                                           language, session)
     except StaleField:
         return page([_start("Changes detected", CSS), "<h1>Reload the file list before continuing.</h1>"], 409)
