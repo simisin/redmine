@@ -145,7 +145,7 @@ class PythonCore:
                  browser_agile_mode: str = "off",
                  browser_issue_write_mode: str = "off", browser_issue_file_mode: str = "off",
                  browser_time_mode: str = "off", browser_query_mode: str = "off",
-                 browser_issue_actions: str = "off",
+                 browser_issue_actions: str = "off", browser_project_mode: str = "off",
                  my_page_mode: str = "off", overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
                  forum_mode: str = "off", forum_write_mode: str = "off",
                  news_mode: str = "off", document_mode: str = "off",
@@ -198,6 +198,11 @@ class PythonCore:
         if browser_dashboard_mode != "off" and self.browser_attempts is None:
             raise ValueError("The browser dashboard requires local browser authentication")
         self.browser_dashboard_mode = browser_dashboard_mode
+        if browser_project_mode not in ("off", "read", "read+create", "read+preferences", "read+preferences+create"):
+            raise ValueError("Invalid browser project mode")
+        if browser_project_mode != "off" and self.browser_attempts is None:
+            raise ValueError("Browser projects require local browser authentication")
+        self.browser_projects = frozenset(browser_project_mode.split("+")) - {"off"}
         if browser_issue_mode not in ("off", "read", "read+schedule"):
             raise ValueError("Invalid browser issue mode")
         self.browser_issues = browser_issue_mode != "off"
@@ -403,7 +408,11 @@ class PythonCore:
                 settings = None
         if settings and not settings["view"] and method in ("GET", "HEAD"):
             settings = None
-        directory = DIRECTORY.fullmatch(path) if self.directory_mode != "off" else None
+        header_auth = any(k in (b"authorization", b"x-redmine-api-key") for k, _ in headers)
+        use_projects = bool(self.browser_projects) and not header_auth
+        directory = DIRECTORY.fullmatch(path) if use_projects or self.directory_mode != "off" else None
+        if use_projects and directory and directory["jump"]:
+            return await respond(404)
         management = MANAGEMENT.fullmatch(path) if self.project_admin_mode != "off" else None
         deletion = deletion_route(path, method) if self.project_delete_mode != "off" else None
         if directory or management or deletion:
@@ -411,12 +420,11 @@ class PythonCore:
         repository = REPOSITORY.fullmatch(path) if self.repository_mode != "off" else None
         related = (CHANGESET_LINK.fullmatch(path) if self.repository_mode != "off"
                    and self.repository_write_mode != "off" and self.issue_mode != "off" else None)
-        overview = OVERVIEW.fullmatch(path) if self.overview_mode != "off" else None
+        overview = OVERVIEW.fullmatch(path) if use_projects or self.overview_mode != "off" else None
         if overview and not overview["bookmark"] and method not in ("GET", "HEAD"):
             overview = None
         dashboard_enabled = self.browser_dashboard_mode != "off"
         personal = MY_PAGE.fullmatch(path) if self.my_page_mode != "off" or dashboard_enabled else None
-        header_auth = any(k in (b"authorization", b"x-redmine-api-key") for k, _ in headers)
         browser_download = download and not header_auth and (
             self.browser_issue_files != "off" or self.browser_time_mode == "edit+files"
         )
@@ -427,7 +435,8 @@ class PythonCore:
                 return await respond(404)
             streaming = streaming or browser_upload
         browser_page = personal and dashboard_enabled and not header_auth
-        activity = ACTIVITY.fullmatch(path) if self.activity_mode != "off" else None
+        activity = ACTIVITY.fullmatch(path) if use_projects or self.activity_mode != "off" else None
+        browser_project = (directory or overview or activity) if use_projects else None
         gantt_save = (GANTT_SAVE.fullmatch(path)
                       if "off" not in (self.issue_mode, self.preference_write_mode) else None)
         use_session = not header_auth and self.browser_agile_mode != "off"
@@ -488,7 +497,7 @@ class PythonCore:
                 bulk = BULK_PATH.fullmatch(path)
         menu = (use_actions or self.issue_mode != "off") and (path == "/issues/context_menu" or menu_watch)
         browser_actions = use_actions and bool(menu or delete_form or bulk)
-        browser_editor = browser_query or browser_time or browser_actions
+        browser_editor = browser_query or browser_time or browser_actions or browser_project is not None
         if session_issues or self.issue_mode != "off":
             if can_update:
                 issue_form = ISSUE_EDITOR_PATH.fullmatch(path)
@@ -597,7 +606,8 @@ class PythonCore:
         elif directory:
             allowed = directory_methods(directory)
         elif overview:
-            allowed = ("POST", "DELETE") if overview["bookmark"] else ("GET", "HEAD")
+            bookmark_methods = ("POST",) if browser_project else ("POST", "DELETE")
+            allowed = bookmark_methods if overview["bookmark"] else ("GET", "HEAD")
         elif agile:
             writable = self.browser_agile_mode == "edit" if browser_agile else self.agile_write_mode != "off"
             allowed = agile_methods(agile, writable, browser=bool(browser_agile))
@@ -930,7 +940,7 @@ class PythonCore:
                         session = workspace_session(
                             self.host, headers, credential, dashboard_enabled, self.browser_schedules,
                             self.browser_agile_mode, self.browser_issue_files, self.browser_time_mode, self.browser_queries,
-                            self.browser_actions,
+                            self.browser_actions, bool(self.browser_projects),
                         )
                     if browser_upload:
                         if self.uploads.locked():
@@ -941,6 +951,22 @@ class PythonCore:
                         if result is None:
                             return
                         return await respond(result.status, result.body, result.response_headers("json"))
+                    if browser_project:
+                        enabled = {"directory", "overview", "activity"}
+                        if "create" in self.browser_projects:
+                            enabled.add("creation")
+                        if "preferences" in self.browser_projects:
+                            enabled.add("preferences")
+                        if self.browser_issues:
+                            enabled.add("issues")
+                        if session.time_mode != "off":
+                            enabled.add("time_entries")
+                        result = await asyncio.to_thread(
+                            project_directory if directory else dashboard,
+                            self.database, None, browser_project, method, raw_query, language, headers, self.host,
+                            bytes(payload), enabled, session=session,
+                        )
+                        return await respond(*browser_response(result))
                     if browser_route:
                         status, content, extra = await asyncio.to_thread(
                             browser_issue_request, self.database, session, browser_route, raw_query, headers, language,
@@ -951,7 +977,7 @@ class PythonCore:
                         status, content, extra = await asyncio.to_thread(
                             browser_request, self.database, self.host, path, method, credential, headers, bytes(payload),
                             language, self.browser_attempts, address_route, personal, self.browser_dashboard_mode,
-                            self.browser_issues, self.browser_time_mode != "off",
+                            self.browser_issues, self.browser_time_mode != "off", bool(self.browser_projects),
                         )
                         return await respond(status, content, extra)
                     storage = self.files if credential and _accepts(self.attachment_write_mode, credential[0]) else None
@@ -1421,6 +1447,7 @@ def create_app() -> PythonCore:
         account_email_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE", "off"),
         browser_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MODE", "off"),
         browser_dashboard_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE", "off"),
+        browser_project_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_MODE", "off"),
         browser_issue_actions=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_ACTIONS", "off"),
         browser_query_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_QUERY_MODE", "off"),
         browser_time_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_TIME_MODE", "off"),

@@ -10,10 +10,10 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 
 from python_catalog import MAX_ROWS, MAX_VALUES, WriteOperation
 from python_core_activity import DEFAULT, LABELS, author_filter, base, events, scope, window
-from python_core_auth import authenticated_snapshot
 from python_core_field_forms import StaleField, revision
 from python_core_issue_bulk_form import page
-from python_core_overview import overview, render_overview, STYLE
+from python_core_issues import editor_snapshot
+from python_core_overview import STYLE, overview, project_action, project_form, render_overview
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable, query_parameters, visible_project
 from python_core_search import PROJECT_KEY, _bookmarks
 from python_core_time_html import _hidden
@@ -21,7 +21,6 @@ from python_core_user_preferences import _sections, save_options
 from python_core_user_writes import _preferences
 from python_core_wiki_export import WikiDocument
 from python_core_wiki_render import MAX_OUTPUT, _start
-from python_core_workflow_forms import form
 from python_core_writes import WriteResponse, check_form_request, decode_body, unique_fields
 from python_tracker_xml_route import _text
 
@@ -92,7 +91,7 @@ def atom_feed(origin, target, tail, title, items):
     return WikiDocument(content, "atom", None)
 
 
-def _timeline(items, zone, pid, *, links=True, issue_links=False):
+def _timeline(items, zone, pid, *, links=True, issue_links=False, time_links=False):
     groups = defaultdict(lambda: defaultdict(list))
     for event in items:
         when = datetime.fromisoformat(event["datetime"]).astimezone(zone)
@@ -105,7 +104,8 @@ def _timeline(items, zone, pid, *, links=True, issue_links=False):
                 prefix = escape(project["name"]) + " · " if pid != project["id"] else ""
                 css = event["type"] + (" related" if index else "")
                 title = escape(event["title"])
-                if links or (issue_links and event["url"].startswith("/issues/")):
+                if (links or (issue_links and event["url"].startswith("/issues/"))
+                        or (time_links and event["type"] == "time-entry")):
                     title = f'<a href="{escape(event["url"])}">{title}</a>'
                 yield (f'<article class="{css}"><small><time datetime="{event["datetime"]}">{when:%H:%M}</time> '
                        f'{escape(event["author"])}</small><h3>{prefix}{title}</h3>')
@@ -114,7 +114,7 @@ def _timeline(items, zone, pid, *, links=True, issue_links=False):
                 yield "</article>"
 
 
-def _filters(target, available, selected, end, author, children, token):
+def _filters(target, available, selected, end, author, children, token, session):
     parts = [f'<form class="filters" method="get" action="{target}">',
              f'<label>Through<input name="from" type="date" value="{end}"></label>',
              f'<label>Author ID<input name="user_id" type="number" min="1" value="{author or ""}"></label>']
@@ -129,14 +129,14 @@ def _filters(target, available, selected, end, author, children, token):
                      f'{LABELS[kind]}</label>')
     parts.append("<button>Apply</button></form>")
     if token and selected:
-        parts.append(form(target, token))
+        parts.append(project_form(target, token, session))
         parts.extend(_hidden("show_" + kind, "1") for kind in selected)
         parts.extend([_hidden("from", end), _hidden("user_id", author or ""),
                       _hidden("with_subprojects", int(children)), "<button>Save event types</button></form>"])
     return "".join(parts)
 
 
-def _activity(db, caller, policy, project, params, raw, language, enabled, atom, submit, host):
+def _activity(db, caller, policy, project, params, raw, language, enabled, atom, submit, host, session):
     pid = project["id"] if project else None
     children = params.get("with_subprojects", policy.get("display_subprojects_issues", "1")) == "1"
     context = scope(db, caller, pid, children)
@@ -173,11 +173,11 @@ def _activity(db, caller, policy, project, params, raw, language, enabled, atom,
     if atom:
         label = name or (LABELS[selected[0]] if len(selected) == 1 else "Activity")
         return atom_feed("https://" + host.decode("ascii"), target, tail, f"{title}: {label}", items)
-    parts = [_start(title + " · Activity", TIMELINE_STYLE), "<nav>"]
+    parts = [_start(title + " · Activity", TIMELINE_STYLE), session.workspace_nav() if session else "", "<nav>"]
     if pid and "overview" in enabled:
         parts.append(f'<a href="{base(project)}">Overview</a>')
     parts += [f'<a href="{target}.atom{escape(tail)}">Atom</a></nav>', f'<h1>{escape(title)} · Activity</h1>',
-              _filters(target, available, selected, end, author, children, token),
+              _filters(target, available, selected, end, author, children, token, session),
               f'<p>{start} – {end} {escape(name)}</p>', '<nav aria-label="Activity dates">']
     for label, day in (("Previous", start - timedelta(days=1)), ("Next", min(today, end + (stop-start)))):
         if label == "Previous" or end < today:
@@ -187,11 +187,12 @@ def _activity(db, caller, policy, project, params, raw, language, enabled, atom,
         parts.append("<p>No activity in this period.</p>")
     if truncated:
         parts.append(f"<p>Showing the latest {limit} events. Narrow the filters to see earlier entries.</p>")
-    parts.extend(_timeline(items, zone, pid))
+    parts.extend(_timeline(items, zone, pid, links=session is None, issue_links="issues" in enabled,
+                           time_links="time_entries" in enabled))
     return page(parts)
 
 
-def dashboard(path, credential, route, method, query, language, headers, host, body, enabled):
+def dashboard(path, credential, route, method, query, language, headers, host, body, enabled, *, session=None):
     submit = method in ("POST", "DELETE")
     activity = route.re is ACTIVITY
     if submit:
@@ -199,15 +200,21 @@ def dashboard(path, credential, route, method, query, language, headers, host, b
             raise ProjectUnavailable
         check_form_request(headers, host)
         params = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=unique_fields, max_form_fields=16)
+        if session:
+            csrf = params.pop("authenticity_token", "")
         if query or activity and params.keys() - FILTERS - {"revision"}:
             raise InvalidProjectQuery
     else:
         params = query_parameters(query, FILTERS | {"submit"} if activity else {"jump"}, max_fields=16)
     op = WriteOperation.SAVE_PROJECT_PREFERENCES if submit else None
-    with authenticated_snapshot(path, credential, operation=op) as (db, caller):
+    with editor_snapshot(path, credential, session, op) as (db, caller):
         if not caller.permits_scope("view_project"):
             raise ProjectUnavailable
         project = visible_project(db, route["key"], caller) if route["key"] else None
+        if session and submit:
+            target = base(project) + ("/activity" if activity else "/bookmark")
+            action = "delete" if "_method" in params else "post"
+            session.check_form_token(project_action(target, action, params.get("revision", "")), csrf)
         policy = dict(db.execute("""SELECT name,value FROM settings WHERE name IN (
             'activity_days_default','display_subprojects_issues','feeds_limit','app_title','timespan_format',
             'default_users_time_zone',
@@ -218,7 +225,7 @@ def dashboard(path, credential, route, method, query, language, headers, host, b
         raw = prefs[0][0] if prefs else None
         try:
             if activity:
-                return _activity(db, caller, policy, project, params, raw, language, enabled, route["atom"], submit, host)
+                return _activity(db, caller, policy, project, params, raw, language, enabled, route["atom"], submit, host, session)
             bookmark = None
             if "preferences" in enabled:
                 bookmark = _bookmark(db, caller, policy, project, method, params if submit else {}, raw)
@@ -226,5 +233,5 @@ def dashboard(path, credential, route, method, query, language, headers, host, b
                     return bookmark
         except StaleField:
             return page([_start("Preferences changed", STYLE), "<h1>Preferences changed. Reload and try again.</h1>"], 409)
-        result = overview(db, caller, project, language, enabled, params.get("jump"), policy, bookmark)
+        result = overview(db, caller, project, language, enabled, params.get("jump"), policy, bookmark, session)
     return render_overview(result)

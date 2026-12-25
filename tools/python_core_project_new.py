@@ -6,11 +6,11 @@ from html import escape
 import json
 
 from python_catalog import WriteOperation
-from python_core_auth import authenticated_snapshot
 from python_core_field_forms import revision
 from python_core_issue_bulk_form import page
 from python_core_issue_fields import check_custom
-from python_core_overview import STYLE
+from python_core_issues import editor_snapshot
+from python_core_overview import STYLE, project_action, project_form
 from python_core_project_settings import parent_choices, project_fields
 from python_core_project_tree import ProjectTree, permitted
 from python_core_project_writes import DEFAULT_MODULES, RESTRICTED, _defaults, _safe_attributes, _save
@@ -18,7 +18,6 @@ from python_core_projects import InvalidProjectQuery, ProjectUnavailable, global
 from python_core_time_policy import local_day
 from python_core_user_editor import principal_controls
 from python_core_wiki_render import _start
-from python_core_workflow_forms import form
 from python_core_write_fields import _form, _values
 from python_core_writes import WriteResponse, check_form_request, decode_body, unique_fields
 
@@ -32,10 +31,16 @@ def can_create(db, caller):
     return global_permission(db, caller, "add_project") or global_permission(db, caller, "add_subprojects")
 
 
-def _input(headers, host, body):
+def _input(headers, host, body, session):
     check_form_request(headers, host)
     pairs = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=list, max_form_fields=4096)
-    meta = unique_fields([(k, v) for k, v in pairs if k in ("revision", "continue")])
+    keys = {"revision", "continue"}
+    if session:
+        keys.add("authenticity_token")
+    meta = unique_fields([(k, v) for k, v in pairs if k in keys])
+    if session:
+        session.check_form_token(project_action("/projects", "post", meta.get("revision", "")),
+                                 meta.get("authenticity_token", ""))
     attrs = _form([(k, v) for k, v in pairs if k not in meta], "project", multiple_custom=True)
     return meta, attrs
 
@@ -67,16 +72,17 @@ def _new(db, caller, tree, now, params):
     return token, attrs, options, lists, controls, defaults
 
 
-def _render(state, submitted=None, errors=(), status=200):
+def _render(state, submitted=None, errors=(), status=200, *, session=None):
     token, values, options, lists, controls, defaults = state
     if submitted:
         values.update(submitted)
         for fid, raw in _values(submitted).items():
             controls[fid][2][:] = [v for v in raw if v] if isinstance(raw, list) else [raw]
     selected = {key: values.get(key, defaults[key]) for key in lists}
-    parts = [_start("New project", FORM_STYLE), '<nav><a href="/projects">Projects</a></nav><h1>New project</h1>']
+    nav = session.workspace_nav() if session else '<nav><a href="/projects">Projects</a></nav>'
+    parts = [_start("New project", FORM_STYLE), nav, "<h1>New project</h1>"]
     parts.extend(f'<p role="alert">{escape(error)}</p>' for error in errors)
-    parts += [form("/projects", token), "<fieldset><legend>Project</legend>"]
+    parts += [project_form("/projects", token, session), "<fieldset><legend>Project</legend>"]
     parts.extend(project_fields(values, "new", options, lists, controls, selected))
     parts.append('<nav><button>Create</button><button name="continue" value="1">Create and continue</button>'
                  '<a href="/projects">Cancel</a></nav></form>')
@@ -99,27 +105,28 @@ def validate_choices(state, attrs):
             raise InvalidProjectQuery
 
 
-def new_project(path, credential, method, query, language, headers, host, body, enabled):
+def new_project(path, credential, method, query, language, headers, host, body, enabled, *, session=None):
     if "creation" not in enabled:
         raise ProjectUnavailable
     writing = method == "POST"
     params = query_parameters(query, set() if writing else {"parent_id"})
     if writing:
-        meta, attrs = _input(headers, host, body)
+        meta, attrs = _input(headers, host, body, session)
     op = WriteOperation.CREATE_PROJECT if writing else None
-    with authenticated_snapshot(path, credential, operation=op) as (db, caller):
+    with editor_snapshot(path, credential, session, op) as (db, caller):
         if not caller.permits_scope("view_project") or not can_create(db, caller):
             raise ProjectUnavailable
         now, tree = datetime.now(UTC), ProjectTree(db)
         state = _new(db, caller, tree, now, params)
         if not writing:
-            return _render(state)
+            return _render(state, session=session)
         if meta.get("revision") != state[0]:
-            return _render(state, errors=["Project choices changed. Review them before creating a project."], status=409)
+            return _render(state, errors=["Project choices changed. Review them before creating a project."], status=409,
+                           session=session)
         validate_choices(state, attrs)
         result = _save(db, tree, None, caller, attrs, language, "json", host, now)
         if result.status == 422:
-            return _render(state, attrs, json.loads(result.body)["errors"], 422)
+            return _render(state, attrs, json.loads(result.body)["errors"], 422, session=session)
         project = json.loads(result.body)["project"]
         if "continue" in meta:
             parent = attrs.get("parent_id")

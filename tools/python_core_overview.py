@@ -11,14 +11,14 @@ from python_catalog import MAX_ROWS
 from python_core_activity import base, hours_text, scope
 from python_core_attachments import author_resolver
 from python_core_content_pages import CSS
-from python_core_issue_bulk_form import page
+from python_core_issue_bulk_form import page, token_input
 from python_core_issue_view import issue_markup
-from python_core_issues import _marks
+from python_core_issues import _marks, schedule_allowed
 from python_core_membership_writes import bounded_rows
 from python_core_project_lifecycle import controls
 from python_core_project_tree import permitted
 from python_core_repositories import has_repository
-from python_core_projects import _visible_trackers, add_custom_fields
+from python_core_projects import InvalidProjectQuery, _visible_trackers, add_custom_fields
 from python_core_wiki_export import _render
 from python_core_wiki_render import _start
 from python_core_workflow_forms import form
@@ -107,6 +107,19 @@ def _statistics(db, access, pid, policy):
     return "".join(parts)
 
 
+def project_action(url, method, revision):
+    if not re.fullmatch("[0-9a-f]{64}", revision):
+        raise InvalidProjectQuery
+    return f"{url}:{method}:{revision}"
+
+
+def project_form(url, revision, session, method="post"):
+    opening = form(url, revision, method)
+    if session:
+        opening += token_input(session, project_action(url, method, revision))
+    return opening
+
+
 def _navigation(db, pid, context, enabled):
     links = {}
     for kind, label, suffix in (
@@ -134,24 +147,32 @@ def _navigation(db, pid, context, enabled):
     return links
 
 
-def overview(db, caller, project, language, enabled, jump, policy, bookmark):
+def overview(db, caller, project, language, enabled, jump, policy, bookmark, session=None):
     pid = project["id"]
     url = base(project)
     tree = scope(db, caller, pid, True)
     context = tree if policy.get("display_subprojects_issues", "1") == "1" else scope(db, caller, pid, False)
     links = _navigation(db, pid, context, enabled)
+    if session and "issues" in links:
+        if session.schedules:
+            for module, label in (("gantt", "Gantt"), ("calendar", "Calendar")):
+                if schedule_allowed(db, context.access, pid, module):
+                    links["issues/" + module] = label
+        if session.agile:
+            links.update({"issues/board": "Kanban", "issues/backlog": "Backlog"})
     if jump in links:
         return WriteResponse(302, location=f"{url}/{jump}".encode())
-    parts = [_start(project["name"], STYLE), '<header>', f'<h1>{escape(project["name"])}</h1>']
+    parts = [_start(project["name"], STYLE), session.workspace_nav() if session else "", '<header>', f'<h1>{escape(project["name"])}</h1>']
     if project["status"] == 5:
         parts.append("<strong>Closed</strong>")
     if bookmark:
         token, saved = bookmark
-        parts.append(form(url + "/bookmark", token, "delete" if saved else "post")
+        parts.append(project_form(url + "/bookmark", token, session, "delete" if saved else "post")
                      + ("<button>Remove bookmark</button>" if saved else "<button>Bookmark</button>") + "</form>")
     parts.extend(["</header>", controls(db, caller, project, enabled), '<nav aria-label="Project">'])
     if "directory" in enabled:
-        parts.append('<a href="/projects">Projects</a>')
+        if not session:
+            parts.append('<a href="/projects">Projects</a>')
         if "creation" in enabled and project["status"] == 1 and permitted(db, caller, pid, "add_subprojects"):
             parts.append(f'<a href="/projects/new?parent_id={pid}">New subproject</a>')
     parts.extend(f'<a href="{url}/{suffix}">{label}</a>' for suffix, label in links.items())
