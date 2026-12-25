@@ -1633,7 +1633,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     content = "Browser\u0000file"
     sql = "SELECT author_id,filename,filesize,digest,content_type FROM attachments WHERE filename='browser.txt'"
     edit = '/issues/1/edit'
-    result = browser_issue_changes([[edit, "#{edit}/uploads?filename=browser.txt", content]], [sql]).first
+    result = browser_form_changes([[edit, "#{edit}/uploads?filename=browser.txt", content]], [sql]).first
     post '/uploads.json?filename=browser.txt', :params => content,
          :headers => headers.merge('CONTENT_TYPE' => 'application/octet-stream')
     assert_response :created
@@ -6169,6 +6169,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
             'time_entry[spent_on]' => '2021-01-01', 'continue' => '1'}
     result = native_responses(['/issues/1/time_entries'], :auth_headers => headers, :writes => [['POST', data]]).first
     assert_equal 302, result['status']
+    browser = browser_form_changes([[paths.last, '/issues/1/time_entries', data]]).first
+    assert_equal 302, browser['status']
+    assert_equal result.fetch('entries'), browser.fetch('entries')
     post '/issues/1/time_entries', :params => {:time_entry => {:activity_id => '9', :hours => '1:30',
                                                              :comments => 'Planning', :spent_on => '2021-01-01'},
                                              :continue => '1'}
@@ -6193,7 +6196,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       '/time_entries/report.csv?columns=year&criteria[]=activity&criteria[]=project'
     ]
     results = native_responses(paths, :auth_headers => headers)
-    paths.zip(results).each do |path, result|
+    paths.zip(results, browser_reads(paths)).each do |path, result, browser|
+      assert_equal 200, browser['status'], path
+      assert_equal result.fetch('time_csv'), browser.fetch('time_csv'), path
       assert_equal 200, result['status'], path
       get path
       assert_response :success
@@ -6235,6 +6240,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     path = '/time_entries/bulk_update'
     result = native_responses([path], :auth_headers => headers, :writes => [['POST', data]]).first
     assert_equal 302, result['status']
+    browser = browser_form_changes([[paths[1], path, data.except('revision')]]).first
+    assert_equal 302, browser['status']
+    assert_equal result.fetch('entries'), browser.fetch('entries')
+    assert_equal result.fetch('values'), browser.fetch('values')
     post path, :params => {:ids => ids, :time_entry => {:custom_field_values => {field.id.to_s => 'Build'},
                                                        :activity_id => '10', :hours => '1:15', :comments => 'Review'}}
     assert_response :redirect
@@ -6256,6 +6265,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     data = {'ids[]' => ids, 'revision' => revision, 'confirm' => '1'}
     result = native_responses([path], :auth_headers => headers, :writes => [['DELETE', data]]).first
     assert_equal 302, result['status']
+    browser = browser_form_changes([["#{path}?#{ids.to_query('ids')}", path, data.except('revision')]]).first
+    assert_equal 302, browser['status']
+    assert_equal result.fetch('entries'), browser.fetch('entries')
     delete path, :params => {:ids => ids}
     assert_response :redirect
     assert_equal TimeEntry.order(:id).ids, result['entries'].map(&:first)
@@ -6943,7 +6955,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       )
       assert_equal [200, 200, 201, 201], results.pluck('status')
       target = '/projects/1/issues'
-      browser = browser_issue_changes(
+      browser = browser_form_changes(
         [["#{path}/new", target, {:issue => attrs}], ["#{path}/1/copy", target, copy]], state
       )
       assert_equal [201, 201], browser.pluck('status')
@@ -6994,7 +7006,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
         :stored_state => state
       )
       assert_equal [200, 200, 204, 409], results.pluck('status')
-      browser = browser_issue_changes(
+      browser = browser_form_changes(
         [[path, '/issues/preview?issue_id=1', draft], [path, path, {:issue => attrs}], [path, path, {:issue => attrs}]],
         state
       )
@@ -9200,7 +9212,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
-  def browser_issue_changes(changes, state)
+  def browser_form_changes(changes, state = nil)
     targets = %w[/login /login]
     requests = [['GET', nil], ['POST', {:username => 'jsmith', :password => 'jsmith'}]]
     changes.each do |source, target, params|
@@ -9214,13 +9226,16 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
-  def browser_issue_pages(paths)
-    results = native_responses(
+  def browser_reads(paths)
+    native_responses(
       %w[/login /login] + paths,
       :writes => [['GET', nil], ['POST', {:username => 'jsmith', :password => 'jsmith'}]] +
         Array.new(paths.length) {['GET', nil]}
     ).drop(2)
-    paths.zip(results).map do |path, result|
+  end
+
+  def browser_issue_pages(paths)
+    paths.zip(browser_reads(paths)).map do |path, result|
       assert_equal 200, result['status'], path
       Nokogiri::HTML(result['issue_html'])
     end
@@ -9368,6 +9383,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                               shutil.copyfile(Path(sys.argv[5]).joinpath(*row), files.joinpath(*row))
           app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3], download_mode=mode,
                            browser_mode="local" if browser else "off",
+                           browser_time_mode="edit" if browser else "off",
                            browser_dashboard_mode="edit" if browser else "off",
                            browser_issue_mode="read+schedule" if browser else "off",
                            browser_agile_mode="edit" if browser else "off",
@@ -9424,7 +9440,11 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                               body, media = json.dumps(params).encode(), b"application/json"
                       elif browser:
                           form = response.decode()
-                          if "/issues/sprints" in path or "/issues/board/limits/" in path or path.endswith("/sprint"):
+                          if "/time_entries" in path:
+                              form = form.split(f'action="{path}"')[1].split("</form>")[0]
+                              if 'name="revision"' in form:
+                                  params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
+                          elif "/issues/sprints" in path or "/issues/board/limits/" in path or path.endswith("/sprint"):
                               form = form.split(f'action="{path}"')[1].split("</form>")[0]
                               if 'name="_method" value="patch"' in form:
                                   params["_method"] = "patch"
@@ -9702,7 +9722,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           result["watchers"] = db.execute(
                               "SELECT watchable_id,user_id FROM watchers WHERE watchable_type='Issue' ORDER BY 1,2"
                           ).fetchall()
-              if credentials:
+              if credentials or browser and "/time_entries" in path:
                   result["digest"] = hashlib.sha256(response).hexdigest()
                   if path in ("/projects", "/projects.csv", "/projects.atom", "/projects/new", "/admin/projects", "/projects/autocomplete.js", "/projects/ecookbook/copy"):
                       result["directory_body"] = response.decode()

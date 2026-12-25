@@ -461,7 +461,7 @@ session tokens. If a revision conflicts, copy your draft and reload the issue
 before retrying. Normal copy permissions apply to existing attachments.
 
 Browser issue changes do not enable REST, bulk actions, file transfers or
-time logging. Configure file transfers separately.
+time logging. Configure file transfers and time tracking separately.
 
 ### Browser issue files
 
@@ -489,6 +489,29 @@ Use the same [storage limits and removal procedures](#binary-uploads-and-attachm
 as for other attachment writes. Automatic removal, rollback and the local
 `clean-next` command also work when REST is disabled. Keep legacy digests
 and unsupported files on Rails until the stored files have been verified.
+
+### Browser time tracking
+
+Enable [local browser authentication](#local-browser-authentication), set
+`REDMINE_PYTHON_CORE_BROWSER_TIME_MODE` and restart the Python service.
+The default is `off`. Browser time tracking works with REST disabled.
+
+- `read` adds **Spent time** to My account, My page and issue details
+  when those pages are enabled. Open `/time_entries` to filter visible
+  entries, read saved queries, group reports or export CSV and Atom.
+- `edit` also enables **Log time**, activity shortcuts, single and bulk
+  edits, destination review and confirmed deletion. With [browser issue
+  updates](#browser-issue-changes), an issue edit and its hours commit
+  together. Project permissions and entry visibility still apply.
+- `edit+files` also enables uploads, downloads, replacement and removal
+  for visible attachment fields on individual time entries. First bind
+  the [private file store](#binary-uploads-and-attachment-writes) to the
+  disposable database. Issue file access has a separate switch.
+
+Use same-origin forms over HTTPS. A POST requires a session token for
+its action. Reload the selection after a revision conflict. If a file
+submission fails validation, select the files again. Keep query editing,
+imports and REST clients on their separately configured routes.
 
 ### Browser Kanban and Scrum
 

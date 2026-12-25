@@ -3,6 +3,7 @@
 
 import re
 from collections import defaultdict
+from urllib.parse import parse_qsl
 
 from python_catalog import MAX_VALUES
 from python_core_attachment_writes import can_upload
@@ -14,6 +15,22 @@ from python_core_time_policy import activities
 from python_core_writes import identifier
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
+
+
+def form_pairs(raw, session, action):
+    try:
+        pairs = parse_qsl(raw.decode("ascii"), keep_blank_values=True, strict_parsing=True,
+                          max_num_fields=600, errors="strict")
+    except ValueError as error:
+        raise InvalidProjectQuery from error
+    if session is not None:
+        tokens = [value for key, value in pairs if key == "authenticity_token"]
+        if len(tokens) != 1:
+            raise ProjectUnavailable
+        session.check_form_token(action, tokens[0])
+        pairs = [(key, value) for key, value in pairs if key != "authenticity_token"]
+    return pairs
+
 
 CUSTOM = re.compile(r"time_entry\[custom_field_values\]\[([1-9][0-9]{0,18})\](\[\])?")
 SCALAR = re.compile(r"time_entry\[(project_id|issue_id|spent_on|hours|activity_id|comments|user_id)\]")

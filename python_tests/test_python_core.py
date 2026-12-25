@@ -2163,8 +2163,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(302, (await client.post("/issues/bulk_update", headers=headers, data=data)).status_code)
             self.assertEqual((2, 2), self.db.execute("SELECT project_id,tracker_id FROM issues WHERE id=1").fetchone())
 
-    def _browser_editor_login(self, *, copy=False, move=False):
-        oauth, key, _ = (self._copy_credentials() if copy else
+    def _browser_editor_login(self, *, copy=False, move=False, time=False):
+        oauth, key, _ = (self._time_file_credentials() if time else self._copy_credentials() if copy else
                          self._move_credentials() if move else self._update_credentials())
         self.db.executescript("""
             ALTER TABLE users ADD COLUMN hashed_password TEXT;
@@ -2179,6 +2179,227 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.db.executescript("DROP TABLE issue_board_limits;")
             self._install_agile()
         return self._local_password(), (oauth, key)
+
+    def _browser_time_login(self):
+        auth = self._browser_editor_login(time=True)
+        self.db.executescript("""
+            INSERT INTO queries_roles VALUES(5,9);
+            UPDATE queries SET filters='--- {}\n' WHERE id=6;
+            UPDATE time_entries SET tyear=2025, tmonth=1, tweek=1;
+            UPDATE user_preferences SET hide_mail=1 WHERE user_id=21;
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+        """)
+        return auth
+
+    def _time_token(self, page, action):
+        self.assertEqual(200, page.status_code)
+        form = page.text.split(f'action="{action}"')[1].split("</form>")[0]
+        return form.split('name="authenticity_token" value="')[1].split('"')[0]
+
+    async def test_browser_time_visibility_and_isolation(self):
+        password, (oauth, key) = self._browser_time_login()
+        root = "/time_entries"
+        with self.assertRaises(ValueError):
+            self._account_client(browser_time_mode="read")
+        for mode in ("edit+files", "write"):
+            with self.assertRaises(ValueError):
+                self._browser(browser_time_mode=mode)
+        async with self._browser() as client:
+            self.assertEqual(404, (await client.get(root)).status_code)
+        async with self._browser(browser_time_mode="read", browser_issue_mode="read",
+                                 time_entry_mode="oauth+api-key", time_entry_write_mode="oauth+api-key") as client:
+            self.assertEqual("/login", (await client.get(root)).headers["location"])
+            await self._sign_in(client, password)
+            for mixed in (oauth, key, {"Sec-Fetch-Site": "cross-site"}):
+                self.assertEqual(403, (await client.get(root, headers=mixed)).status_code)
+            self.assertEqual(403, (await client.get(root + ".json")).status_code)
+            self.assertEqual(405, (await client.post(root, data={"a": "b"})).status_code)
+            self.assertEqual(403, (await client.get(root + "/new")).status_code)
+            self.assertEqual(403, (await client.get(root + "/1/edit")).status_code)
+            self.assertEqual(404, (await client.get(root + "/2/edit")).status_code)
+            self.assertIn("read-only", (await client.get(root + "/context_menu?ids[]=1")).text)
+            self.assertIn('href="/time_entries"', (await client.get("/my/account")).text)
+            issue = await client.get("/issues/1")
+            self.assertIn("/projects/1/time_entries?issue_id=1", issue.text)
+            self.assertNotIn("Log time", issue.text)
+            self.assertEqual(404, (await client.get(root + "?query_id=6")).status_code)
+            saved = await client.get("/projects/1/time_entries?query_id=6")
+            self.assertEqual(200, saved.status_code)
+            self.assertIn("<h2>Time</h2>", saved.text)
+            self.assertNotIn("Edit query", saved.text)
+            for suffix in ("", "?issue_id=1", ".atom", ".csv",
+                           "/report?criteria[]=activity", "/report.csv?criteria[]=activity"):
+                response = await client.get(root + suffix)
+                self.assertEqual(200, response.status_code, suffix)
+                self.assertEqual("same-origin", response.headers["referrer-policy"])
+                self.assertIn("no-store", response.headers["cache-control"])
+                if suffix == ".atom":
+                    feed = ElementTree.fromstring(response.content)
+                    self.assertTrue(feed.findall("{*}entry"))
+                    self.assertFalse(feed.findall(".//{*}email"))
+                self.assertNotIn("Follow up", response.text)
+                self.assertNotIn("Log time", response.text)
+                self.assertNotIn("Import CSV", response.text)
+            self.assertIn('id="time-report"', (await client.get(root + "/report?criteria[]=user")).text)
+            self.assertIn("Test &amp; verify", (await client.get(root)).text)
+            self.assertEqual(b"", (await client.head(root)).content)
+
+    async def test_browser_time_dashboard_link(self):
+        password, _ = self._dashboard_login()
+        for mode in ("off", "read"):
+            async with self._browser(browser_dashboard_mode="read", browser_time_mode=mode) as client:
+                await self._sign_in(client, password)
+                page = await client.get("/my/page")
+                self.assertEqual(200, page.status_code)
+                self.assertEqual(mode == "read", 'href="/time_entries"' in page.text)
+
+    async def test_browser_time_creation_guards_and_revocation(self):
+        password, _ = self._browser_time_login()
+        path = "/issues/1/time_entries"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_time_mode="edit", browser_issue_mode="read") as client:
+            await self._sign_in(client, password)
+            self.assertIn(path + "/new", (await client.get("/issues/1")).text)
+            form = await client.get(path + "/new")
+            self.assertNotIn('type="file"', form.text)
+            token = self._time_token(form, path)
+            data = {"time_entry[hours]": "20m", "authenticity_token": token}
+            for headers, target, fields in (
+                ({}, path, data), ({"Origin": "https://other.example"}, path, data),
+                (origin, path, {"time_entry[hours]": "1"}),
+                (origin, path, data | {"authenticity_token": [token, token]}),
+                (origin, "/projects/1/time_entries", data),
+            ):
+                self.assertEqual(403, (await client.post(target, headers=headers, data=fields)).status_code)
+            retry = await client.post(path, headers=origin, data=data | {"time_entry[hours]": "-1"})
+            self.assertEqual(422, retry.status_code)
+            self.assertIn(token, retry.text)
+            self.assertEqual(302, (await client.post(path, headers=origin, data=data)).status_code)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_time_entries\n' WHERE id=9;")
+            self.assertEqual(403, (await client.post(path, headers=origin, data=data)).status_code)
+            self.db.executescript("DELETE FROM tokens WHERE action='session';")
+            self.assertEqual(401, (await client.post(path, headers=origin, data=data)).status_code)
+            self.assertEqual("/login", (await client.get(path + "/new")).headers["location"])
+            self.assertEqual([(21, 1, 20)], self.db.execute(
+                "SELECT user_id,issue_id,round(hours*60) FROM time_entries WHERE id>6").fetchall())
+
+    async def test_browser_time_bulk_revision_move_and_delete(self):
+        password, _ = self._browser_time_login()
+        self.db.executescript("UPDATE member_roles SET role_id=9 WHERE member_id=5;")
+        origin = {"Origin": "https://redmine.example"}
+        edit, update, delete = ("/time_entries/" + action for action in ("bulk_edit", "bulk_update", "destroy"))
+        async with self._browser(browser_time_mode="edit") as client:
+            await self._sign_in(client, password)
+            page = await client.get("/time_entries/1/edit")
+            data = {"ids[]": "1", "revision": self._time_revision(page), "time_entry[project_id]": "2",
+                    "authenticity_token": self._time_token(page, edit)}
+            self.assertEqual(403, (await client.post(update, data=data, headers=origin)).status_code)
+            preview = await client.post(edit, data=data, headers=origin)
+            data.update({"authenticity_token": self._time_token(preview, update), "time_entry[activity_id]": "1",
+                         "time_entry[issue_id]": "3", "time_entry[spent_on]": "2021-01-01", "time_entry[hours]": "1:15"})
+            self.assertEqual(302, (await client.post(update, headers=origin, data=data)).status_code)
+            self.assertEqual((2, 3, 1.25), self.db.execute(
+                "SELECT project_id,issue_id,hours FROM time_entries WHERE id=1").fetchone())
+            self.assertEqual(409, (await client.post(update, headers=origin, data=data)).status_code)
+            selected = "?ids[]=1&ids[]=5"
+            menu = await client.get("/time_entries/context_menu" + selected)
+            data = {"ids[]": ["1", "5"], "revision": self._time_revision(menu),
+                    "authenticity_token": self._time_token(menu, update), "time_entry[comments]": "Reviewed"}
+            self.assertEqual(302, (await client.post(update, headers=origin, data=data)).status_code)
+            self.assertEqual((2,), self.db.execute("SELECT count(*) FROM time_entries WHERE comments='Reviewed'").fetchone())
+            review = await client.get(delete + selected)
+            data = {"ids[]": ["1", "5"], "revision": self._time_revision(review), "confirm": "1",
+                    "authenticity_token": self._time_token(review, delete)}
+            self.assertEqual(405, (await client.delete(delete)).status_code)
+            self.assertEqual(302, (await client.post(delete, headers=origin, data=data)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM time_entries WHERE id IN (1,5)").fetchall())
+
+    async def test_browser_time_issue_transaction_and_webhook(self):
+        password, _ = self._browser_time_login()
+        path = "/issues/1/edit"
+        data = {"issue": {"lock_version": 0, "subject": "Combined"}, "time_entry": {"hours": "30m"}}
+        for mode in ("read", "edit"):
+            async with self._browser(browser_time_mode=mode, browser_issue_mode="read",
+                                     browser_issue_write_mode="update") as client:
+                await self._sign_in(client, password)
+                page = await client.get(path)
+                self.assertEqual(mode == "edit", 'id="time_entry_hours"' in page.text)
+                save = self._editor_headers(page)
+                if mode == "read":
+                    self.assertEqual(400, (await client.post(path, headers=save, json=data)).status_code)
+                    continue
+                invalid = data | {"time_entry": {"hours": "3"}}
+                self.assertEqual(422, (await client.post(path, headers=save, json=invalid)).status_code)
+                self.assertEqual((0,), self.db.execute("SELECT lock_version FROM issues WHERE id=1").fetchone())
+                self.assertEqual(204, (await client.post(path, headers=save, json=data)).status_code)
+        self.assertEqual(("Combined", 0.5), self.db.execute(
+            "SELECT i.subject,t.hours FROM issues i JOIN time_entries t ON i.id=t.issue_id WHERE t.id=7").fetchone())
+        self.assertEqual((1,), self.db.execute(
+            "SELECT count(*) FROM python_webhook_deliveries WHERE event='time_entry.created'").fetchone())
+
+    async def test_browser_time_files_recheck_session_before_commit(self):
+        password, _ = self._browser_time_login()
+        root = self.path.parent / "files"
+        path = "/projects/1/time_entries"
+        async with self._browser(browser_time_mode="edit+files", files=root) as client:
+            await self._sign_in(client, password)
+            form = await client.get(path + "/new")
+            request = client.build_request(
+                "POST", path, headers={"Origin": "https://redmine.example"},
+                data={"authenticity_token": self._time_token(form, path), "time_entry[hours]": "10m"},
+                files={"time_entry[custom_field_values][180]": ("receipt.txt", b"receipt")},
+            )
+            payload = await request.aread()
+
+            async def revoke():
+                yield payload[:50]
+                self.db.executescript("DELETE FROM tokens WHERE action='session'")
+                yield payload[50:]
+
+            headers = {key: request.headers[key] for key in ("content-type", "content-length", "origin")}
+            self.assertEqual(401, (await client.post(path, headers=headers, content=revoke())).status_code)
+            self.assertEqual((6,), self.db.execute("SELECT count(*) FROM time_entries").fetchone())
+            self.assertEqual([root / storage.MARKER], [p for p in root.rglob("*") if p.is_file()])
+
+    async def test_browser_time_files_scope_rollback_and_clear(self):
+        password, _ = self._browser_time_login()
+        path, edit, update = "/issues/1/time_entries", "/time_entries/7/edit", "/time_entries/bulk_update"
+        root = self.path.parent / "files"
+        origin = {"Origin": "https://redmine.example"}
+        field = "time_entry[custom_field_values][180]"
+        files = {field: ("a&b.txt", b"original")}
+        async with self._browser(browser_time_mode="edit+files", files=root) as client:
+            await self._sign_in(client, password)
+            page = await client.get(path + "/new")
+            data = {"time_entry[hours]": "10m"}
+            self.assertEqual(403, (await client.post(path, headers=origin, data=data, files=files)).status_code)
+            data["authenticity_token"] = self._time_token(page, path)
+            before = {p for p in root.rglob("*") if p.is_file()}
+            invalid = data | {"time_entry[hours]": "-1"}
+            self.assertEqual(422, (await client.post(path, headers=origin, data=invalid, files=files)).status_code)
+            self.assertEqual(before, {p for p in root.rglob("*") if p.is_file()})
+            self.assertEqual((0,), self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone())
+            self.assertEqual(302, (await client.post(path, headers=origin, data=data, files=files)).status_code)
+            page = await client.get(edit)
+            self.assertIn("Download a&amp;b.txt", page.text)
+            link = "/attachments/download/" + page.text.split("/attachments/download/")[1].split('"')[0]
+            self.assertEqual(b"original", (await client.get(link)).content)
+            async with self._browser_files() as issues:
+                await self._sign_in(issues, password)
+                self.assertEqual(403, (await issues.get(link)).status_code)
+                draft = await self._browser_upload(issues, await issues.get("/issues/1/edit"), b"issue")
+                self.assertEqual(403, (await client.get(f'/attachments/download/{draft["id"]}')).status_code)
+            data = {"ids[]": "7", "revision": self._time_revision(page),
+                    "authenticity_token": self._time_token(page, update)}
+            files = {field: ("replacement.txt", b"new")}
+            self.assertEqual(302, (await client.post(update, headers=origin, data=data, files=files)).status_code)
+            self.assertEqual(404, (await client.get(link)).status_code)
+            self.assertEqual(409, (await client.post(update, headers=origin, data=data, files=files)).status_code)
+            page = await client.get(edit)
+            data["revision"] = self._time_revision(page)
+            clear = {"clear_file_180": (None, "on")}
+            self.assertEqual(302, (await client.post(update, headers=origin, data=data, files=clear)).status_code)
+            self.assertNotIn("replacement.txt", (await client.get(edit)).text)
 
     def _editor_headers(self, page, action="save"):
         self.assertEqual(200, page.status_code)

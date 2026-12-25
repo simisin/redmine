@@ -50,8 +50,13 @@ def _hidden(key, value):
     return f'<input type="hidden" name="{escape(key)}" value="{escape(str(value))}">'
 
 
-def _home(title):
-    return [_start(title, TIME_STYLE), '<a href="/time_entries">Spent time</a>', f"<h1>{escape(title)}</h1>"]
+def _csrf(session, action):
+    return _hidden("authenticity_token", session.form_token(action)) if session else ""
+
+
+def _home(title, session=None):
+    return [_start(title, TIME_STYLE), session.workspace_nav() if session else "",
+            '<a href="/time_entries">Spent time</a>', f"<h1>{escape(title)}</h1>"]
 
 
 def _count(size):
@@ -59,9 +64,11 @@ def _count(size):
 
 
 def listing(db, access, pid, items, params, metadata, available, selected, saved, headings, *,
-            writable, queries, query_writes):
+            writable, queries, query_writes, session=None):
     base = f"/projects/{pid}/time_entries" if pid else "/time_entries"
     parts = [_start("Spent time", TIME_STYLE)]
+    if session:
+        parts.append(session.workspace_nav())
     if pid:
         parts.append('<a href="/time_entries">All projects</a>')
         project = db.execute("SELECT name FROM projects WHERE id=?", (pid,)).fetchone()[0]
@@ -83,7 +90,7 @@ def listing(db, access, pid, items, params, metadata, available, selected, saved
         parts.append(f'<a href="/queries/{saved["id"]}/edit">Edit query</a>')
     if writable and (_loggable(db, access, pid) if pid else log_projects(db, access)):
         parts.append(f'<a href="{base}/new">Log time</a>')
-        if global_permission(db, access.caller, "import_time_entries"):
+        if not session and global_permission(db, access.caller, "import_time_entries"):
             suffix = f"?project_id={pid}" if pid else ""
             parts.append(f'<a href="/time_entries/imports/new{suffix}">Import CSV</a>')
     parts.append("</nav>")
@@ -156,7 +163,7 @@ def selection_inputs(ids, revision):
     return "".join(_hidden("ids[]", tid) for tid in ids) + _hidden("revision", revision)
 
 
-def menu(ids, revision, editable, activities, fields, current):
+def menu(ids, revision, editable, activities, fields, current, session=None):
     single = len(ids) == 1
     title = f"Time entry #{ids[0]}" if single else f"{len(ids)} time entries"
     parts = [_start(title, TIME_STYLE), '<a href="/time_entries">Spent time</a>',
@@ -167,7 +174,8 @@ def menu(ids, revision, editable, activities, fields, current):
     link = f"/time_entries/{ids[0]}/edit" if single else f"/time_entries/bulk_edit?{query}"
     parts.append(f'<nav><a href="{link}">{"Edit" if single else "Bulk edit"}</a>'
                  f'<a class="delete" href="/time_entries/destroy?{query}">Delete…</a></nav>')
-    parts.append('<form method="post" action="/time_entries/bulk_update">' + selection_inputs(ids, revision))
+    parts.append('<form method="post" action="/time_entries/bulk_update">')
+    parts.extend([_csrf(session, "/time_entries/bulk_update"), selection_inputs(ids, revision)])
     if activities:
         parts.append(choice_buttons("time_entry[activity_id]", "Activity", activities,
                                     str(current["activity_id"]) if single else None))
@@ -205,26 +213,29 @@ def _summary(rows):
     return "".join(parts) + "</ul>"
 
 
-def review(rows, ids, revision):
-    parts = _home("Delete time entries")
+def review(rows, ids, revision, session=None):
+    parts = _home("Delete time entries", session)
     parts.extend([_summary(rows), '<p>This permanently deletes the selected entries and their custom values.</p>',
-                  '<form method="post" action="/time_entries/destroy">', selection_inputs(ids, revision),
+                  '<form method="post" action="/time_entries/destroy">', _csrf(session, "/time_entries/destroy"),
+                  selection_inputs(ids, revision),
                   '<div class="actions"><button type="submit" name="confirm" value="1" class="danger">'
                   'Permanently delete</button><a href="/time_entries">Cancel</a></div></form>'])
     return page(parts)
 
 
-def time_editor_form(action, fields):
+def time_editor_form(action, fields, session=None):
     files = any(field["field_format"] == "attachment" for field, _, _ in fields.values())
     encoding = ' enctype="multipart/form-data"' if files else ""
-    return f'<form id="time-form" action="{escape(action)}" method="post"{encoding}>'
+    return f'<form id="time-form" action="{escape(action)}" method="post"{encoding}>' + _csrf(session, action)
 
 
-def custom_inputs(parts, fields, single, *, creating=False):
+def custom_inputs(parts, fields, single, *, creating=False, session=None):
     for fid, (field, choices, values) in fields.items():
         name = f"time_entry[custom_field_values][{fid}]"
         label = field["name"]
         if field["field_format"] == "attachment":
+            if session and field["filename"]:
+                parts.append(f'<a href="/attachments/download/{int(values[0])}">Download {escape(field["filename"])}</a>')
             controls = {fid: (field, choices, values, field["is_required"])}
             parts.append(custom_html(controls, model="time_entry"))
         elif choices is not None:
@@ -248,16 +259,17 @@ def custom_inputs(parts, fields, single, *, creating=False):
             parts.append("</div>")
 
 
-def editor(rows, ids, revision, projects, target, activities, fields, assign):
+def editor(rows, ids, revision, projects, target, activities, fields, assign, session=None):
     single = len(rows) == 1
-    parts = _home(f"Edit time entry #{ids[0]}" if single else "Bulk edit time entries")
+    parts = _home(f"Edit time entry #{ids[0]}" if single else "Bulk edit time entries", session)
     hidden = selection_inputs(ids, revision)
     parts.append(_summary(rows))
     if projects:
-        parts.extend(['<form method="post" action="/time_entries/bulk_edit">', hidden,
+        parts.extend(['<form method="post" action="/time_entries/bulk_edit">',
+                      _csrf(session, "/time_entries/bulk_edit"), hidden,
                       _select("time_entry[project_id]", "Project", projects, target),
                       '<button type="submit">Review destination</button></form>'])
-    parts.extend([time_editor_form("/time_entries/bulk_update", fields), hidden])
+    parts.extend([time_editor_form("/time_entries/bulk_update", fields, session), hidden])
     if target:
         parts.extend([_hidden("time_entry[project_id]", target), f'<strong>Project · {escape(projects[int(target)])}</strong>'])
     if not single:
@@ -280,7 +292,7 @@ def editor(rows, ids, revision, projects, target, activities, fields, assign):
         parts.append("</div>")
     if activities:
         parts.append(_select("time_entry[activity_id]", "Activity", activities, str(current.get("activity_id"))))
-    custom_inputs(parts, fields, single)
+    custom_inputs(parts, fields, single, session=session)
     parts.append('</div><div class="actions"><button type="submit">Save changes</button>'
                  '<a href="/time_entries">Cancel</a></div></form>')
     return page(parts)

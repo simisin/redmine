@@ -210,8 +210,17 @@ def _cookie(headers, credential):
     return secret
 
 
-def issue_session(host, headers, credential, dashboard, schedules, agile_mode, file_mode):
-    return BrowserSession(host, _cookie(headers, credential), dashboard, schedules, agile_mode != "off", file_mode)
+def browser_response(result):
+    """Apply local browser headers to shared HTML handlers and their redirects."""
+    if isinstance(result, BrowserRedirect):
+        return _redirect(result.path, result.cookie)
+    if isinstance(result, WriteResponse):
+        return result.status, result.body, (*result.response_headers("html"), (b"referrer-policy", b"same-origin"))
+    return _document(result)
+
+
+def workspace_session(host, headers, credential, dashboard, schedules, agile_mode, file_mode, time_mode):
+    return BrowserSession(host, _cookie(headers, credential), dashboard, schedules, agile_mode != "off", file_mode, time_mode)
 
 
 def browser_issue_request(database, session, route, query, headers, language, agile_mode, writes, method, body,
@@ -230,7 +239,8 @@ def browser_issue_request(database, session, route, query, headers, language, ag
                 return doc.status, doc.body, doc.response_headers("html")
         elif route.re in (ISSUE_EDITOR_PATH, ISSUE_NEW_PATH):
             doc = issue_editor(database, route, method, None, query, headers, body, language,
-                               host=host, files=storage, downloads=downloads, thumbnails=thumbnails, allow_time=False,
+                               host=host, files=storage, downloads=downloads, thumbnails=thumbnails,
+                               allow_time=session.time_writable,
                                wiki_enabled=False, creating=route.re is ISSUE_NEW_PATH, session=session)
             if isinstance(doc, WriteResponse):
                 return doc.status, doc.body, doc.response_headers("json")
@@ -239,6 +249,7 @@ def browser_issue_request(database, session, route, query, headers, language, ag
                                   downloads=downloads, queries_enabled=True)
         elif route.re is ISSUE_VIEW_PATH:
             doc = read_issue_view(*args, credential=None, session=session, downloads=downloads,
+                                  time_enabled=session.time_mode != "off", time_writable=session.time_writable,
                                   editor_enabled="update" in writes, creation_enabled="create" in writes)
         elif session.schedules and route.re in (GANTT_PATH, CALENDAR_PATH):
             reader = read_gantt if route.re is GANTT_PATH else read_calendar
@@ -253,7 +264,7 @@ def browser_issue_request(database, session, route, query, headers, language, ag
 
 
 def browser_request(database, host, path, method, credential, headers, body, language, attempts, address_route,
-                    personal, dashboard_mode, issue_links):
+                    personal, dashboard_mode, issue_links, time_links):
     secret = _cookie(headers, credential)
     post = method == "POST"
     operation = WriteOperation.BROWSER_SESSION
@@ -318,6 +329,8 @@ def browser_request(database, host, path, method, credential, headers, body, lan
             return _redirect("/my/password")
         if personal:
             enabled = DASHBOARD_FEATURES | {"issue_links"} if issue_links else DASHBOARD_FEATURES
+            if time_links:
+                enabled = enabled | {"time_links"}
             if dashboard_mode == "edit":
                 enabled = enabled | {"preferences"}
             result = personal_page(db, Caller(user, None), personal, fields, language, enabled,
@@ -339,7 +352,7 @@ def browser_request(database, host, path, method, credential, headers, body, lan
             replacement = new_session(db, host, user, now) if change is WriteOperation.DELETE_EMAIL else None
             return _redirect(retry, replacement)
         if path == "/my/account":
-            return _account(db, user, fields, BrowserForm(token, api, issue_links), language, host, now,
+            return _account(db, user, fields, BrowserForm(token, api, issue_links, time_links=time_links), language, host, now,
                             dashboard_mode != "off")
         if not post:
             return _document(_form(path, token, due=due))

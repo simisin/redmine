@@ -5,11 +5,10 @@ import re
 from collections import defaultdict
 from datetime import UTC, datetime
 from hashlib import sha256
-from urllib.parse import parse_qsl
 
 import python_core_time_html as html
 from python_catalog import MAX_VALUES, WriteOperation
-from python_core_auth import authenticated_snapshot
+from python_core_issues import editor_snapshot
 from python_core_content_writes import _content_settings
 from python_core_field_files import FieldFiles
 from python_core_issue_deletion import selected_ids
@@ -19,7 +18,7 @@ from python_core_locale import language_settings
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable
 from python_core_storage import FileChanges
 from python_core_time_list import time_list
-from python_core_time_form import CUSTOM, SCALAR, activity_options, form_attributes, log_projects, time_fields
+from python_core_time_form import CUSTOM, SCALAR, activity_options, form_attributes, form_pairs, log_projects, time_fields
 from python_core_time_new import new_time
 from python_core_time_policy import rounded_minutes
 from python_core_time_report import time_report
@@ -53,12 +52,8 @@ def time_methods(route):
     return ("GET", "HEAD")
 
 
-def _parse(route, raw):
-    try:
-        pairs = parse_qsl(raw.decode("ascii"), keep_blank_values=True, strict_parsing=True,
-                          max_num_fields=600, errors="strict")
-    except ValueError as error:
-        raise InvalidProjectQuery from error
+def _parse(route, raw, session):
+    pairs = form_pairs(raw, session, route.string)
     if route["id"]:
         if pairs:
             raise InvalidProjectQuery
@@ -141,25 +136,25 @@ def _save(db, access, rows, attrs, language, storage, *, deleting=False, field_f
 
 
 def time_form(path, route, method, credential, query, headers, body, *, host, language, writable, queries,
-              query_writes, files=None, submission=None):
+              query_writes, files=None, submission=None, session=None):
     action = route["action"]
     if not action and not route["id"]:
         if route["suffix"] == "/new" or method == "POST":
             if not writable:
                 raise ProjectUnavailable
-            return new_time(path, route, method, credential, query, headers, body, host, language, files, submission)
+            return new_time(path, route, method, credential, query, headers, body, host, language, files, submission, session)
         if route["issue"]:
             raise ProjectNotFound
         if (route["suffix"] or "").startswith("/report"):
-            return time_report(path, route, query, language, credential)
+            return time_report(path, route, query, language, credential, session)
         return time_list(path, route, query, language, credential, host=host, writable=writable,
-                         queries=queries, query_writes=queries and query_writes)
+                         queries=queries, query_writes=queries and query_writes, session=session)
     submit = method in ("POST", "DELETE")
     if submit and submission is None:
         check_form_request(headers, host)
     if (submit and query) or len(query) > 8192:
         raise InvalidProjectQuery
-    ids, params, pairs = _parse(route, body if submit else query)
+    ids, params, pairs = _parse(route, body if submit else query, session if submit else None)
     if submission and len(ids) != 1:
         raise InvalidProjectQuery
     deleting = action == "destroy"
@@ -170,7 +165,7 @@ def time_form(path, route, method, credential, query, headers, body, *, host, la
         if submission:
             operation = WriteOperation.UPDATE_TIME_ENTRY_UPLOAD
     with (FileChanges(path, files) as storage,
-          authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
+          editor_snapshot(path, credential, session, operation) as (db, caller)):
         access = project_access(db, caller=caller)
         rows, stored, revision = _load(db, access, ids, "delete" if deleting else "edit")
         editable = writable and all(editable_time(db, access, row) for row in rows)
@@ -179,7 +174,7 @@ def time_form(path, route, method, credential, query, headers, body, *, host, la
             if params:
                 raise InvalidProjectQuery
             if not editable:
-                return html.menu(ids, revision, False, {}, {}, rows[0])
+                return html.menu(ids, revision, False, {}, {}, rows[0], session)
         elif not editable:
             raise ProjectUnavailable
         if saving or submit and action == "bulk_edit":
@@ -190,7 +185,7 @@ def time_form(path, route, method, credential, query, headers, body, *, host, la
                 raise InvalidProjectQuery
             if saving:
                 return _save(db, access, rows, {}, language, storage, deleting=True)
-            return html.review(list(_describe(db, access, rows, language)), ids, revision)
+            return html.review(list(_describe(db, access, rows, language)), ids, revision, session)
 
         projects = {row["project_id"] for row in rows}
         target = params.pop("time_entry[project_id]", "") if submit and action == "bulk_edit" else ""
@@ -212,7 +207,7 @@ def time_form(path, route, method, credential, query, headers, body, *, host, la
         fields = time_fields(db, access, projects | selected, stored,
                              files=single and files is not None and action != "context_menu", entry_id=ids[0])
         if action == "context_menu":
-            return html.menu(ids, revision, True, available, fields, rows[0])
+            return html.menu(ids, revision, True, available, fields, rows[0], session)
         assign = single and all(access.permits(pid, "log_time_for_other_users") for pid in selected)
         if saving:
             changing = submission and (submission.clear or any(submission.uploads.values()))
@@ -225,4 +220,4 @@ def time_form(path, route, method, credential, query, headers, body, *, host, la
                 raise Rejected(response)
             return response
         return html.editor(list(_describe(db, access, rows, language)), ids, revision, destinations,
-                           target, available, fields, assign)
+                           target, available, fields, assign, session)

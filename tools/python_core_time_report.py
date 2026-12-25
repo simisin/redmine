@@ -24,7 +24,7 @@ CRITERIA = {
 PERIODS = {"year": "Year", "month": "Month", "week": "Week", "day": "Day"}
 
 
-def time_report(path, route, query, language, credential):
+def time_report(path, route, query, language, credential, session=None):
     if len(query) > 8192:
         raise InvalidProjectQuery
     try:
@@ -39,8 +39,9 @@ def time_report(path, route, query, language, credential):
     if encoding and encoding not in ENCODINGS or filters.pop("set_filter", "1") != "1":
         raise InvalidProjectQuery
     render = partial(_report, requested=criteria, columns=columns if columns in PERIODS else "month",
-                     csv=route["suffix"].endswith(".csv"), encoding=encoding, language=language)
-    return read_time_entries(path, route, urlencode(filters).encode(), False, language, credential, report=render)
+                     csv=route["suffix"].endswith(".csv"), encoding=encoding, language=language, session=session)
+    return read_time_entries(path, route, urlencode(filters).encode(), False, language, credential,
+                             report=render, session=session)
 
 
 def _period(day, columns):
@@ -123,7 +124,7 @@ def _lines(totals, periods, levels, total, none, number):
         yield ("total" if not keys else "last-level" if len(keys) == levels else "subtotal"), cells
 
 
-def _report(db, access, pid, params, settings, where, args, *, requested, columns, csv, encoding, language):
+def _report(db, access, pid, params, settings, where, args, *, requested, columns, csv, encoding, language, session):
     locale = anonymous_locale(caller_language(db, access.uid, settings), language)
     fields = custom_fields(db, access, pid, report=True)
     choices = {k: label(locale, key) for k, key in CRITERIA.items()}
@@ -133,7 +134,7 @@ def _report(db, access, pid, params, settings, where, args, *, requested, column
         raise InvalidProjectQuery
     base = f"/projects/{pid}/time_entries" if pid else "/time_entries"
     filters = {k: v for k, v in params.items() if k not in ("project_id", "page", "offset", "limit")}
-    parts = _home("Spent time report")
+    parts = _home("Spent time report", session)
     parts.append(f'<a href="{base}?{escape(urlencode(filters))}">Details</a>')
     parts.append(f'<form method="get" class="filters" action="{base}/report">')
     if "query_id" not in filters:

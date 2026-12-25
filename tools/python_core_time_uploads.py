@@ -99,9 +99,10 @@ class Submission:
             del attrs["custom_field_values"]
 
 
-def _preflight(path, credential, root, creating):
+def _preflight(path, credential, root, creating, session):
     grants = ("log_time",) if creating else ("edit_own_time_entries", "edit_time_entries")
-    with authenticated_snapshot(path, credential, record_usage=False) as (db, caller):
+    source = session.snapshot(path) if session else authenticated_snapshot(path, credential, record_usage=False)
+    with source as (db, caller):
         if not can_upload(db, caller) or not any(global_permission(db, caller, grant) for grant in grants):
             raise ProjectUnavailable
         FileChanges(path, root).check(db)
@@ -118,7 +119,8 @@ def _submit(handler, uid, credential, headers, host, data):
         return error.args[0]
 
 
-async def submit_files(handler, path, route, credential, query, headers, host, root, writable, receive, length, slots):
+async def submit_files(handler, path, route, credential, query, headers, host, root, writable, receive, length, slots,
+                       *, session=None):
     check_form_request(headers, host, content_type=b"multipart/form-data")
     if query or root is None or not writable:
         raise ProjectUnavailable
@@ -127,7 +129,7 @@ async def submit_files(handler, path, route, credential, query, headers, host, r
     if slots.locked():
         return WriteResponse(503)
     async with slots:
-        uid = await asyncio.to_thread(_preflight, path, credential, root, not route["action"])
+        uid = await asyncio.to_thread(_preflight, path, credential, root, not route["action"], session)
         data = await receive_upload(receive, length)
         if not isinstance(data, bytearray):
             return data

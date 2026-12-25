@@ -16,7 +16,9 @@ from urllib.parse import quote, unquote_to_bytes, urlsplit
 
 from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired, catalog_document
 from python_core_account import ACCOUNT_PATH, read_account
-from python_core_browser import OPERATIONS as BROWSER_PATHS, browser_issue_request, browser_request, issue_session
+from python_core_browser import (
+    OPERATIONS as BROWSER_PATHS, browser_issue_request, browser_request, browser_response, workspace_session,
+)
 from python_core_browser_sessions import BrowserRedirect, LoginAttempts
 from python_core_personal_account import personal_account
 from python_core_email_addresses import EMAIL_ADDRESSES, email_addresses
@@ -142,6 +144,7 @@ class PythonCore:
                  browser_dashboard_mode: str = "off", browser_issue_mode: str = "off",
                  browser_agile_mode: str = "off",
                  browser_issue_write_mode: str = "off", browser_issue_file_mode: str = "off",
+                 browser_time_mode: str = "off",
                  my_page_mode: str = "off", overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
                  forum_mode: str = "off", forum_write_mode: str = "off",
                  news_mode: str = "off", document_mode: str = "off",
@@ -289,6 +292,13 @@ class PythonCore:
         if browser_issue_file_mode == "read+write" and not self.browser_writes:
             raise ValueError("Browser issue uploads require an issue editor")
         self.browser_issue_files = browser_issue_file_mode
+        if browser_time_mode not in ("off", "read", "edit", "edit+files"):
+            raise ValueError("Invalid browser time mode")
+        if browser_time_mode != "off" and self.browser_attempts is None:
+            raise ValueError("Browser time tracking requires browser authentication")
+        if browser_time_mode == "edit+files" and files is None:
+            raise ValueError("Browser time files require an attachment directory")
+        self.browser_time_mode = browser_time_mode
         self.attachment_write_mode = attachment_write_mode
         self.files = files
         self.uploads = asyncio.Semaphore(2)
@@ -316,7 +326,7 @@ class PythonCore:
             await send({"type": "websocket.close", "code": 1008})
         elif scope["type"] == "http":
             download = None
-            if self.download_mode != "off" or self.browser_issue_files != "off":
+            if self.download_mode != "off" or self.browser_issue_files != "off" or self.browser_time_mode == "edit+files":
                 download = DOWNLOAD_PATH.fullmatch(scope["path"])
                 if not download and self.thumbnails != "none":
                     download = PREVIEW_PATH.fullmatch(scope["path"])
@@ -396,7 +406,9 @@ class PythonCore:
         dashboard_enabled = self.browser_dashboard_mode != "off"
         personal = MY_PAGE.fullmatch(path) if self.my_page_mode != "off" or dashboard_enabled else None
         header_auth = any(k in (b"authorization", b"x-redmine-api-key") for k, _ in headers)
-        browser_download = download and not header_auth and self.browser_issue_files != "off"
+        browser_download = download and not header_auth and (
+            self.browser_issue_files != "off" or self.browser_time_mode == "edit+files"
+        )
         browser_upload = None
         if not header_auth and self.browser_issue_files == "read+write":
             browser_upload = ISSUE_UPLOAD_PATH.fullmatch(path)
@@ -427,7 +439,9 @@ class PythonCore:
         watcher = WATCHER_PATH.fullmatch(path) if self.watcher_mode != "off" else None
         imports = (self.issue_mode, self.time_entry_mode, self.user_import_mode)
         wizard = IMPORT_PATH.fullmatch(path) if any(mode != "off" for mode in imports) else None
-        time_page = TIME_FORM.fullmatch(path) if self.time_entry_mode != "off" else None
+        use_time_session = not header_auth and self.browser_time_mode != "off"
+        time_page = TIME_FORM.fullmatch(path) if use_time_session or self.time_entry_mode != "off" else None
+        browser_time = use_time_session and time_page is not None
         time_upload = time_multipart(time_page, method, headers)
         streaming = streaming or time_upload
         time_entry = TIME_PATH.fullmatch(path)
@@ -611,6 +625,9 @@ class PythonCore:
             allowed = import_methods(wizard)
         elif time_page:
             allowed = time_methods(time_page)
+            if browser_time:
+                methods = ("GET", "HEAD") if self.browser_time_mode == "read" else ("GET", "HEAD", "POST")
+                allowed = tuple(verb for verb in allowed if verb in methods)
         elif menu:
             allowed = ("POST",) if menu_watch else ("GET", "HEAD", "POST")
         elif delete_form:
@@ -729,7 +746,7 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
-            use_browser = browser or browser_route or browser_download or browser_upload
+            use_browser = browser or browser_route or browser_download or browser_upload or browser_time
             if use_browser:
                 if ((self.public_scheme or scope.get("scheme")) != "https" or len(credentials) > 1
                         or credentials and credentials[0][0] != b"cookie"):
@@ -886,9 +903,11 @@ class PythonCore:
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
                     session = None
-                    if browser_route or browser_download or browser_upload:
-                        session = issue_session(self.host, headers, credential, dashboard_enabled, self.browser_schedules,
-                                                self.browser_agile_mode, self.browser_issue_files)
+                    if browser_route or browser_download or browser_upload or browser_time:
+                        session = workspace_session(
+                            self.host, headers, credential, dashboard_enabled, self.browser_schedules,
+                            self.browser_agile_mode, self.browser_issue_files, self.browser_time_mode,
+                        )
                     if browser_upload:
                         if self.uploads.locked():
                             return await respond(503)
@@ -908,7 +927,7 @@ class PythonCore:
                         status, content, extra = await asyncio.to_thread(
                             browser_request, self.database, self.host, path, method, credential, headers, bytes(payload),
                             language, self.browser_attempts, address_route, personal, self.browser_dashboard_mode,
-                            self.browser_issues,
+                            self.browser_issues, self.browser_time_mode != "off",
                         )
                         return await respond(status, content, extra)
                     storage = self.files if credential and _accepts(self.attachment_write_mode, credential[0]) else None
@@ -1072,10 +1091,16 @@ class PythonCore:
                                               versions=_accepts(self.version_write_mode, header),
                                               categories=_accepts(self.category_write_mode, header))
                         elif time_page:
+                            if browser_time:
+                                credential = None
+                                storage = self.files if session.time_mode == "edit+files" else None
+                                time_writable = session.time_writable
+                            else:
+                                time_writable = _accepts(self.time_entry_write_mode, header)
                             handler = partial(time_form, self.database, time_page, language=language, files=storage,
-                                              writable=_accepts(self.time_entry_write_mode, header),
-                                              queries=_accepts(self.query_mode, header),
-                                              query_writes=_accepts(self.query_write_mode, header))
+                                              writable=time_writable, session=session,
+                                              queries=browser_time or _accepts(self.query_mode, header),
+                                              query_writes=not browser_time and _accepts(self.query_write_mode, header))
                         elif menu:
                             handler = partial(context_menu, self.database, watching=menu_watch,
                                               can_edit=_accepts(self.issue_update_mode, header),
@@ -1095,7 +1120,7 @@ class PythonCore:
                         if time_upload:
                             result = await submit_time_files(
                                 handler, self.database, time_page, credential, raw_query, headers, self.host, storage,
-                                _accepts(self.time_entry_write_mode, header), receive, length, self.uploads,
+                                time_writable, receive, length, self.uploads, session=session,
                             )
                             if result is None:
                                 return
@@ -1103,6 +1128,8 @@ class PythonCore:
                             result = await asyncio.to_thread(
                                 handler, method, credential, raw_query, headers, bytes(payload), host=self.host,
                             )
+                        if browser_time:
+                            return await respond(*browser_response(result))
                         if isinstance(result, WikiDocument):
                             return await respond(result.status, result.content, result.headers())
                         return await respond(result.status, result.body, result.response_headers("html"))
@@ -1305,7 +1332,11 @@ class PythonCore:
                 return await respond(403)
             except LoginRequired:
                 return await respond(401, extra=((b"www-authenticate", b'Basic realm="Redmine API"'),))
-            except (InvalidCredential, BrowserRedirect):
+            except BrowserRedirect as redirect:
+                if browser_time and method in ("GET", "HEAD"):
+                    return await respond(*browser_response(redirect))
+                return await respond(401)
+            except InvalidCredential:
                 return await respond(401)
             except ApiDisabled:
                 return await respond(403)
@@ -1353,6 +1384,7 @@ def create_app() -> PythonCore:
         account_email_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE", "off"),
         browser_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MODE", "off"),
         browser_dashboard_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE", "off"),
+        browser_time_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_TIME_MODE", "off"),
         browser_issue_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_MODE", "off"),
         browser_issue_file_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_FILE_MODE", "off"),
         browser_issue_write_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_WRITE_MODE", "off"),

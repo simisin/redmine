@@ -180,6 +180,11 @@ class BrowserSession:
     schedules: bool
     agile: bool
     issue_files: str = "off"
+    time_mode: str = "off"
+
+    @property
+    def time_writable(self):
+        return self.time_mode in ("edit", "edit+files")
 
     def form_token(self, action):
         return csrf(self.secret, self.host, action)
