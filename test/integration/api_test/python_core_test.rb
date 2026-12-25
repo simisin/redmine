@@ -5942,6 +5942,31 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native time creation follows the user across local midnight' do
+    user = User.find(2)
+    original_zone = user.pref.time_zone
+    user.pref.update_column(:time_zone, 'Tokyo')
+    token = Token.create!(:user => user, :action => 'api')
+    path = '/projects/ecookbook/time_entries/new'
+    selector = "input[name='time_entry[spent_on]']"
+    midnight = Time.utc(2024, 2, 29, 15)
+    travel_to(midnight - 1) { log_user('jsmith', 'jsmith') }
+    [[midnight - 1, '2024-02-29'], [midnight, '2024-03-01']].each do |instant, expected|
+      travel_to instant do
+        get path
+        assert_response :success
+        assert_equal expected, css_select(selector).first['value']
+        native = native_responses([path], :auth_headers => {'X-Redmine-API-Key' => token.value}).first
+        assert_equal 200, native['status']
+        assert_equal expected, Nokogiri::HTML(native.fetch('time_html')).at_css(selector)['value']
+      end
+    end
+  ensure
+    token&.destroy!
+    user.pref.update_column(:time_zone, original_zone) if user
+    User.current = nil
+  end
+
   test 'native time creation matches Rails defaults and stored values' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -8909,6 +8934,15 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       import python_core_project_writes
       import python_core_project_jobs
       import python_core_project_mail
+      import python_core_activity
+      import python_core_calendar
+      import python_core_gantt
+      import python_core_my_blocks
+      import python_core_queries
+      import python_core_time_entries
+      import python_core_time_menu
+      import python_core_time_new
+      import python_core_time_report
       import python_core_time_writes
       import python_core_user_query
       import python_core_user_mail
@@ -8922,8 +8956,13 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           def now(cls, tz=None):
               return datetime.fromtimestamp(rails_time, tz)
 
-      # The Rails suite freezes time before loading fixtures. A separate
-      # process can already be in the next week by the time queries run.
+      class QueryDate(python_core_queries.date):
+          @classmethod
+          def today(cls):
+              return cls.fromtimestamp(rails_time)
+
+      # Rails freezes time before loading fixtures. Share that instant with
+      # form defaults, calendars and query filters even if CI crosses midnight.
       credentials, writes, rails_time, stored_state, run_deletion, project_queue, hooks, seed, version_callbacks = json.load(sys.stdin)
       python_core_project_writes.datetime = QueryClock
       python_core_content_writes.datetime = QueryClock
@@ -8936,6 +8975,15 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       python_core_relation_writes.datetime = QueryClock
       python_core_user_query.datetime = QueryClock
       python_core_user_writes.datetime = QueryClock
+      python_core_activity.datetime = QueryClock
+      python_core_calendar.datetime = QueryClock
+      python_core_gantt.datetime = QueryClock
+      python_core_my_blocks.datetime = QueryClock
+      python_core_queries.date = QueryDate
+      python_core_time_entries.date = QueryDate
+      python_core_time_menu.datetime = QueryClock
+      python_core_time_new.datetime = QueryClock
+      python_core_time_report.datetime = QueryClock
       python_core_time_writes.datetime = QueryClock
       python_core_version_writes.datetime = QueryClock
       python_core_wiki_writes.datetime = QueryClock
