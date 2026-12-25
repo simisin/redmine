@@ -78,14 +78,17 @@ def _interval(method, headers, size, tag):
     return 206, start, stop
 
 
-def _issue_file(db, row, session):
-    """Restrict the browser to issue files before applying the normal visibility and author checks."""
+def _browser_file(db, row, session):
+    """Check each browser file mode before applying visibility and author checks."""
     kind, owner = row["container_type"], row["container_id"]
     if owner is None:
         return kind is None and session.issue_files == "read+write"
     if kind == "CustomValue":
-        return db.execute("SELECT 1 FROM custom_values WHERE id=? AND customized_type='Issue'", (owner,)).fetchone()
-    return kind == "Issue"
+        value = db.execute("SELECT customized_type FROM custom_values WHERE id=?", (owner,)).fetchone()
+        kind = value[0] if value else None
+        if kind == "TimeEntry":
+            return session.time_mode == "edit+files"
+    return kind == "Issue" and session.issue_files != "off"
 
 
 def _attachment(db, caller, identifier, filename=None, *, session=None):
@@ -98,7 +101,7 @@ def _attachment(db, caller, identifier, filename=None, *, session=None):
     """, (identifier,)).fetchone()
     if row is None or filename and filename != row["filename"]:
         raise ProjectNotFound
-    if session is not None and not _issue_file(db, row, session):
+    if session is not None and not _browser_file(db, row, session):
         raise ProjectUnavailable
     authorize_attachment(db, row, caller)
     size = row["filesize"]
@@ -133,7 +136,7 @@ def _preview_page(identifier, filename, kind, *, use_thumbnail=False):
 
 def _snapshot(path, credential, session, operation=None):
     if session is not None:
-        # Issue downloads never increment the project or version download counters.
+        # Browser downloads never increment project or version download counters.
         return session.snapshot(path)
     return authenticated_snapshot(path, credential, operation=operation)
 

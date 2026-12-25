@@ -4,17 +4,17 @@
 from collections import defaultdict
 from datetime import UTC, datetime
 from html import escape
-from urllib.parse import parse_qsl, urlencode
+from urllib.parse import urlencode
 
 from python_catalog import WriteOperation
-from python_core_auth import authenticated_snapshot
+from python_core_issues import editor_snapshot
 from python_core_content_writes import _content_settings
 from python_core_field_files import FieldFiles
 from python_core_issue_includes import _rows
 from python_core_issues import project_access
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable, assignees
 from python_core_storage import FileChanges
-from python_core_time_form import CUSTOM, SCALAR, activity_options, form_attributes, log_projects, time_fields
+from python_core_time_form import CUSTOM, SCALAR, activity_options, form_attributes, form_pairs, log_projects, time_fields
 from python_core_time_html import _hidden, _home, _select, custom_inputs, page, time_editor_form
 from python_core_time_policy import assignable, default_activity, local_day
 from python_core_time_uploads import Rejected
@@ -24,12 +24,8 @@ from python_core_write_fields import field_default
 from python_core_writes import WriteResponse, check_form_request, identifier, validation_messages
 
 
-def _parse(raw, saving):
-    try:
-        pairs = parse_qsl(raw.decode("ascii"), keep_blank_values=True, strict_parsing=True,
-                          max_num_fields=600, errors="strict")
-    except ValueError as error:
-        raise InvalidProjectQuery from error
+def _parse(raw, saving, session, action):
+    pairs = form_pairs(raw, session, action)
     changes = []
     again = False
     project = None
@@ -56,12 +52,12 @@ def _workers(db, access, pid):
     return {uid: people[uid]["name"] for uid in sorted(ids, key=lambda uid: people[uid]["name"])}
 
 
-def _form(base, project, workers, available, fields, values, today, messages):
-    parts = _home("Log time")
+def _form(base, project, workers, available, fields, values, today, messages, session):
+    parts = _home("Log time", session)
     parts.append(f'<h2>{escape(project)}</h2>')
     if messages:
         parts.append('<ul role="alert">' + "".join(f"<li>{escape(m)}</li>" for m in messages) + "</ul>")
-    parts.append(time_editor_form(base, fields))
+    parts.append(time_editor_form(base, fields, session))
     parts.append(_hidden("time_entry[project_id]", values["project_id"]))
     parts.append('<div class="grid">')
     if workers:
@@ -87,19 +83,19 @@ def _form(base, project, workers, available, fields, values, today, messages):
     return page(parts, status=422 if messages else 200)
 
 
-def new_time(path, route, method, credential, query, headers, body, host, language, files, submission):
+def new_time(path, route, method, credential, query, headers, body, host, language, files, submission, session=None):
     submit = method == "POST"
     saving = submit and route["suffix"] != "/new"
     if submit and submission is None:
         check_form_request(headers, host)
     if submit and query or len(query) > 8192:
         raise InvalidProjectQuery
-    pairs, selected, again = _parse(body if submit else query, saving)
+    pairs, selected, again = _parse(body if submit else query, saving, session if submit else None, route.string)
     operation = WriteOperation.CREATE_TIME_ENTRY if saving else None
     if submission:
         operation = WriteOperation.CREATE_TIME_ENTRY_UPLOAD
     with (FileChanges(path, files) as storage,
-          authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
+          editor_snapshot(path, credential, session, operation) as (db, caller)):
         access = project_access(db, caller=caller)
         initial = initial_time(db, route, access)
         if isinstance(initial, WriteResponse):
@@ -109,7 +105,7 @@ def new_time(path, route, method, credential, query, headers, body, host, langua
         if not pid and not saving and projects:
             if pairs and pairs != [("time_entry[project_id]", "")]:
                 raise InvalidProjectQuery
-            return page(_home("Log time") + ['<form action="/time_entries/new" method="get">',
+            return page(_home("Log time", session) + ['<form action="/time_entries/new" method="get">',
                         _select("time_entry[project_id]", "Project", projects, blank="Choose a project"),
                         '<button type="submit">Continue</button></form>'])
         if pid not in projects or selected and selected != pid:
@@ -157,7 +153,7 @@ def new_time(path, route, method, credential, query, headers, body, host, langua
         messages = validation_messages(db, access.uid, language, errors) if errors else []
         if submission and any(submission.uploads.values()):
             messages.append("Select your files again before saving.")
-        response = _form(base, projects[pid], workers, available, fields, values, today, messages)
+        response = _form(base, projects[pid], workers, available, fields, values, today, messages, session)
         if submission:
             raise Rejected(response)
         return response

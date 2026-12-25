@@ -36,6 +36,7 @@ class BrowserForm:
     api_enabled: bool
     issue_links: bool
     primary_changed: bool = False
+    time_links: bool = False
 
 
 def _render(editor, dashboard, messages=(), *, browser=None):
@@ -45,6 +46,8 @@ def _render(editor, dashboard, messages=(), *, browser=None):
         parts.append('<nav><a href="/my/page">My page</a></nav>')
     if browser:
         parts.append('<nav><a href="/my/password">Change password</a> ')
+        if browser.time_links:
+            parts.append('<a href="/time_entries">Spent time</a> ')
         if browser.issue_links:
             parts.append('<a href="/issues">Issues</a> ')
         if browser.api_enabled:

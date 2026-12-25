@@ -226,14 +226,14 @@ def time_items(db, rows, access: Access, settings: dict, language: bytes) -> dic
 
 
 def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bool, language: bytes,
-                      credential: tuple[bytes, bytes] | None = None, *, render_list=None, report=None):
+                      credential: tuple[bytes, bytes] | None = None, *, render_list=None, report=None, session=None):
     detail = route["id"]
     allowed = PARAMS | {"group_by"} if render_list else PARAMS
     params = query_parameters(query, set() if detail else allowed, max_fields=20 if render_list or report else 8)
     if "group_by" in params and (params["group_by"] not in GROUPS or "query_id" in params):
         raise InvalidProjectQuery
     if render_list or report:
-        if not credential:
+        if not credential and session is None:
             raise LoginRequired
         if "nometa" in params:
             raise InvalidProjectQuery
@@ -246,7 +246,8 @@ def read_time_entries(path: Path, route: re.Match[str], query: bytes, nometa: bo
     if "query_id" in params and params.keys() & DIRECT:
         raise InvalidProjectQuery
     metadata = {}
-    with resource_snapshot(path, credential) as (db, caller):
+    source = session.snapshot(path) if session else resource_snapshot(path, credential)
+    with source as (db, caller):
         policy = db.execute(
             "SELECT name,value FROM settings WHERE name IN ('default_language','user_format',"
             "'force_default_language_for_anonymous','display_subprojects_issues') LIMIT 5"

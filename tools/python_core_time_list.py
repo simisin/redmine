@@ -20,7 +20,7 @@ from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
 
-def time_list(path, route, query, language, credential, *, host, **modes):
+def time_list(path, route, query, language, credential, *, host, session=None, **modes):
     csv = route["suffix"] == ".csv"
     params = _parameters(query, fmt="csv" if csv else None, extra=DIRECT | {"offset", "group_by"})
     filename = params.pop("query_name", "").strip()
@@ -42,10 +42,11 @@ def time_list(path, route, query, language, credential, *, host, **modes):
         target = f"/projects/{route['key']}/time_entries" if route["key"] else "/time_entries"
         origin = "https://" + host.decode("ascii")
         return read_time_entries(path, route, urlencode(params).encode(), False, language, credential,
-                                 report=partial(feed, origin, target, language))
+                                 report=partial(feed, origin, target, language), session=session)
     render = partial(_table, language=language, csv=csv, options=options, filename=filename,
-                     columns=columns, modes=modes)
-    return read_time_entries(path, route, urlencode(params).encode(), False, language, credential, render_list=render)
+                     columns=columns, modes=dict(modes, session=session))
+    return read_time_entries(path, route, urlencode(params).encode(), False, language, credential,
+                             render_list=render, session=session)
 
 
 def _parents(db, access, rows):

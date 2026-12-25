@@ -1088,7 +1088,9 @@ def browser_snapshot(path: Path, operation: WriteOperation):
     if operation in (WriteOperation.CREATE_SPRINT, WriteOperation.EDIT_SPRINT, WriteOperation.TRANSITION_SPRINT,
                      WriteOperation.ASSIGN_SPRINT, WriteOperation.SET_BOARD_LIMIT,
                      WriteOperation.CREATE_ISSUE, WriteOperation.COPY_ISSUE, WriteOperation.UPDATE_ISSUE,
-                     WriteOperation.UPLOAD):
+                     WriteOperation.UPDATE_ISSUE_WITH_TIME, WriteOperation.UPLOAD,
+                     WriteOperation.CREATE_TIME_ENTRY, WriteOperation.UPDATE_TIME_ENTRY, WriteOperation.DELETE_TIME_ENTRY,
+                     WriteOperation.CREATE_TIME_ENTRY_UPLOAD, WriteOperation.UPDATE_TIME_ENTRY_UPLOAD):
         # Allow only the selected mutation and the timestamp update for the active session.
         return _snapshot(path, anonymous=False, record_token_use=True, operation=operation, local=True)
     if operation not in (WriteOperation.BROWSER_SESSION, WriteOperation.BROWSER_TOKENS, WriteOperation.BROWSER_KEYS,
