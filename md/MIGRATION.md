@@ -425,10 +425,25 @@ The personal dashboard carries filters such as `author_id=me` and up to three
 sort fields into the list. Issue details include visible subtasks and history.
 Each request rechecks the session and current permissions before reading data.
 
-The browser cookie does not authorize issue changes, context menus, attachment
-downloads, query edits, boards, Gantt or calendar pages. Keep using the
-appropriate header credentials on a separate origin or Rails for these flows.
-Do not send a cookie together with a credential header.
+### Browser Gantt and calendar
+
+Set `REDMINE_PYTHON_CORE_BROWSER_ISSUE_MODE=read+schedule` to add schedule
+pages to [browser issue reads](#browser-issue-reads). The `read` setting
+keeps schedules disabled. Open **Gantt** or **Calendar** from the issue list.
+Use GET or HEAD on `/issues/gantt` and `/issues/calendar`, optionally prefixed
+with `/projects/{id-or-identifier}`. Both support the `.html` suffix. Gantt
+also supports `.pdf` and `.png`.
+
+The browser rechecks issue visibility, the corresponding schedule permission,
+and the project module for project pages. Calendar and Gantt links carry
+filters, including **Reported by me**, between views. You can select saved
+queries, change the displayed dates and open visible issues. Changing the
+display does not update saved queries or preferences.
+
+Neither browser mode authorizes issue changes, context menus, attachment
+downloads, query edits, saving Gantt defaults or boards. Use the appropriate
+header credentials on a separate origin or Rails for these flows. Do not
+send a cookie together with a credential header.
 
 ### Authenticated issue reads
 

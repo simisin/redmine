@@ -125,20 +125,22 @@ def _issue(row, pid, people, start, due, day, repeated, base):
         if value and not (row["disabled"] & (1 << CORE_FIELDS.index(field))):
             details.append(f"{caption} · {escape(_text(value, required=True))}")
     closed = ' class="closed"' if row["is_closed"] else ""
+    content = (f'<article class="event {kind}" data-issue="{iid}"><small>{_project(row, pid)}{text}</small>'
+               f'<a{closed} href="/issues/{iid}">{tracker} #{iid}</a> {subject}'
+               f'<details><summary>{status}</summary>{"<br>".join(details)}</details>')
+    if base is None:
+        return content + "</article>"
     # One successful control per issue, including when JavaScript is disabled.
     if repeated:
         checkbox = f'<label class="repeat" for="select-{iid}">Select #{iid}</label>'
     else:
         checkbox = (f'<input type="checkbox" id="select-{iid}" name="ids[]" value="{iid}" '
                     f'aria-label="Select issue #{iid}" data-actions="menu">')
-    return (f'<article class="event {kind}" data-issue="{iid}"><small>{_project(row, pid)}{text}</small>'
-            f'<a{closed} href="/issues/{iid}">{tracker} #{iid}</a> {subject}'
-            f'<details><summary>{status}</summary>{"<br>".join(details)}</details>'
-            f'{checkbox} <a class="open-menu" aria-label="Actions for issue #{iid}" '
+    return (f'{content}{checkbox} <a class="open-menu" aria-label="Actions for issue #{iid}" '
             f'href="/issues/context_menu?ids%5B%5D={iid}&amp;back_url={base}/calendar">⋯</a></article>')
 
 
-def _events(db, access, pid, settings, clauses, args, days, language, roadmap_enabled):
+def _events(db, access, pid, settings, clauses, args, days, language, roadmap_enabled, menu_base):
     first, last = days[0].isoformat(), days[-1].isoformat()
     events = defaultdict(list)
     size = 0
@@ -153,7 +155,6 @@ def _events(db, access, pid, settings, clauses, args, days, language, roadmap_en
     # Rails lists due issues first, then versions, then the remaining starts.
     starts = defaultdict(list)
     resolve = access.resolve_names(db, settings, language)
-    base = f"/projects/{pid}/issues" if pid else "/issues"
     sql = """SELECT i.id, i.project_id, p.name AS project_name, tr.name AS tracker_name,
                     i.start_date, i.due_date, i.subject, i.assigned_to_id, s.name AS status_name,
                     s.is_closed, pr.name AS priority_name, coalesce(tr.fields_bits,0) AS disabled"""
@@ -167,7 +168,7 @@ def _events(db, access, pid, settings, clauses, args, days, language, roadmap_en
             start, due = _date(row["start_date"]), _date(row["due_date"])
             dates = sorted({day for day in (start, due) if day and first <= day <= last})
             for index, day in enumerate(dates):
-                item = _issue(row, pid, people, start, due, day, index > 0, base)
+                item = _issue(row, pid, people, start, due, day, index > 0, menu_base)
                 add(events if day == due else starts, day, item)
             count += 1
 
@@ -264,10 +265,12 @@ def _controls(db, access, pid, base, current, params, ranges, query, queries_ena
 
 
 def _render(db, access, pid, settings, clauses, args, language, *, params, ranges, options,
-            queries_enabled, query_writes, roadmap_enabled):
+            queries_enabled, query_writes, roadmap_enabled, session):
     current, today, days, off = _month(db, access, settings, language, options)
-    events, count = _events(db, access, pid, settings, clauses, args, days, language, roadmap_enabled)
     base = f"/projects/{pid}/issues" if pid else "/issues"
+    events, count = _events(db, access, pid, settings, clauses, args, days, language, roadmap_enabled,
+                            None if session else base)
+    menus = count and not session
     title = "Calendar"
     query = None
     if "query_id" in params:
@@ -278,17 +281,18 @@ def _render(db, access, pid, settings, clauses, args, language, *, params, range
     elif pid:
         name = db.execute("SELECT name FROM projects WHERE id=?", (pid,)).fetchone()[0]
         title += " · " + _text(name, required=True)
-    parts = [_start(title, STYLE + (MENU_STYLE if count else "")), f'<header><h1>{escape(title)}</h1>',
+    parts = [_start(title, STYLE + (MENU_STYLE if menus else "")), session.workspace_nav() if session else "",
+             f'<header><h1>{escape(title)}</h1>',
              _controls(db, access, pid, base, current, params, ranges, query, queries_enabled, query_writes)]
     policy = FORM_POLICY
     if not events:
         parts.append("<p>No issues or milestones in these weeks.</p>")
-    if count:
+    if menus:
         parts.append('<form class="batch" action="/issues/context_menu" method="get">'
                      f'<footer><button data-action="menu" name="back_url" value="{base}/calendar">Actions</button>'
                      '<output aria-live="polite">Select up to 100 issues</output></footer>')
     parts.append(_grid(current, today, days, off, events))
-    if count:
+    if menus:
         nonce = secrets.token_urlsafe(24)
         parts.append(f'</form><script nonce="{nonce}">{MENU_SCRIPT.read_text(encoding="utf-8")}</script>')
         policy += f"; connect-src 'self'; script-src 'nonce-{nonce}'".encode()
@@ -299,8 +303,9 @@ def _render(db, access, pid, settings, clauses, args, language, *, params, range
 
 
 def read_calendar(path, route, query, nometa, origin, thumbnails, language, *, credential, queries_enabled,
-                  query_writes=False, roadmap_enabled=False):
-    params = _parameters(query, extra=("year", "month", "calendar", *RANGE_INPUTS))
+                  query_writes=False, roadmap_enabled=False, session=None):
+    extra = ("year", "month", "calendar", *RANGE_INPUTS)
+    params = _parameters(query, extra=extra + ("author_id",) if session else extra)
     if params.pop("calendar", "1") != "1" or params.pop("set_filter", "1") != "1":
         raise InvalidProjectQuery
     if params.keys() & {"page", "limit", "per_page", "sort", "c[]"}:
@@ -313,6 +318,6 @@ def read_calendar(path, route, query, nometa, origin, thumbnails, language, *, c
     ranges = extract_ranges(params)
     key, filters, ids = list_query(route, params)
     render = partial(_render, params=params, ranges=ranges, options=options, queries_enabled=queries_enabled,
-                     query_writes=query_writes, roadmap_enabled=roadmap_enabled)
+                     query_writes=query_writes, roadmap_enabled=roadmap_enabled, session=session)
     return read_issues(path, {"id": None, "key": key}, with_ranges(filters, ranges), False, origin, thumbnails,
-                       language, credential=credential, issue_ids=ids, render_calendar=render)
+                       language, credential=credential, issue_ids=ids, render_calendar=render, session=session)

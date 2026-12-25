@@ -4237,6 +4237,126 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("GET, HEAD", (await client.post("/issues")).headers["allow"])
             self.assertNotIn("context_menu", (await client.get("/issues")).text)
 
+    def _browser_schedule_login(self):
+        credentials = self._browser_issue_login()
+        self.db.executescript("""
+            INSERT INTO enabled_modules(project_id,name) VALUES(1,'calendar');
+            UPDATE roles SET permissions=permissions || '- :view_calendar\n' WHERE id=9;
+            UPDATE issues SET start_date='2024-02-02',due_date='2024-02-29' WHERE id IN (1,2);
+            UPDATE versions SET effective_date='2024-02-29' WHERE id=9;
+        """)
+        return credentials
+
+    async def test_browser_schedules_require_explicit_access_and_an_active_session(self):
+        password, (oauth, key) = self._browser_schedule_login()
+        mode = "read+schedule"
+        with self.assertRaises(ValueError):
+            self._account_client(browser_issue_mode=mode)
+        routes = ["/issues/calendar", "/projects/1/issues/gantt", "/issues/gantt.png", "/issues/gantt.pdf"]
+        async with self._browser(browser_issue_mode="read") as client:
+            await self._sign_in(client, password)
+            for path in routes:
+                self.assertEqual(404, (await client.get(path)).status_code)
+        async with self._browser(browser_issue_mode=mode, issue_mode="oauth+api-key") as client:
+            for path in routes:
+                self.assertEqual("/login", (await client.get(path)).headers["location"])
+            for path in routes[:2]:
+                self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+                page = await client.get(path + "?year=2024&month=2", headers=key)
+                self.assertEqual(200, page.status_code)
+                self.assertIn("/issues/context_menu", page.text)
+                self.assertNotIn('href="/logout"', page.text)
+                self.assertEqual(400, (await client.get(path + "?author_id=me", headers=key)).status_code)
+            await self._sign_in(client, password)
+            for path in routes:
+                for headers in (oauth, key, {"Sec-Fetch-Site": "cross-site"}):
+                    self.assertEqual(403, (await client.get(path, headers=headers)).status_code)
+                self.assertEqual(405, (await client.post(path)).status_code)
+            self.assertIn((await client.post("/issues/gantt/preferences")).status_code, (403, 404))
+            self.db.executescript("UPDATE users SET must_change_passwd=1 WHERE id=21")
+            for path in routes:
+                self.assertEqual("/my/password", (await client.get(path)).headers["location"])
+            self.db.executescript("DELETE FROM tokens WHERE action='session'")
+            for path in routes:
+                self.assertEqual("/login", (await client.get(path)).headers["location"])
+
+    async def test_browser_schedule_navigation_visibility_and_filters(self):
+        password, _ = self._browser_schedule_login()
+        self.db.executescript("UPDATE settings SET value='0' WHERE name='rest_api_enabled'")
+        async with self._browser(browser_issue_mode="read+schedule", browser_dashboard_mode="read") as client:
+            await self._sign_in(client, password)
+            filters = "author_id=me&assigned_to_id=me&watcher_id=me&tracker_id=1&priority_id=8&status_id=*&q=Paint"
+            ranges = "start_date_min=2024-02-01&due_date_max=2024-02-29&done_ratio_min=20&estimated_hours_max=4"
+            base = "/projects/1/issues"
+            page = await client.get(f"{base}?{filters}")
+            for kind, other in (("gantt", "calendar"), ("calendar", "gantt")):
+                path = f"{base}/{kind}"
+                link = html.unescape(page.text.split(f'href="{path}?')[1].split('"')[0])
+                self.assertIn("author_id=me", link)
+                response = await client.get(f"{path}?{link}&{ranges}&year=2024&month=2")
+                self.assertEqual(200, response.status_code, path)
+                self.assertIn("private, no-store", response.headers["cache-control"])
+                self.assertNotIn("connect-src", response.headers["content-security-policy"])
+                for text in ('href="/my/page"', 'href="/my/account"', 'href="/logout"', 'href="/issues/1"',
+                             'name="author_id" value="me" checked', "Paint &amp; &lt;test&gt;"):
+                    self.assertIn(text, response.text)
+                for text in ("context_menu", 'name="ids[]"', "Save query", "Save as defaults", "Hidden issue",
+                             "/versions/", "/issues/2", "Visible child", 'method="post"'):
+                    self.assertNotIn(text, response.text)
+                target = f"{base}/{other}?"
+                carried = html.unescape(response.text.split(f'href="{target}')[1].split('"')[0])
+                self.assertIn("due_date_max=2024-02-29", carried)
+                self.assertIn("author_id=me", carried)
+                self.assertIn('href="/issues/1"', (await client.get(target + carried)).text)
+                for suffix in ("?author_id=23", "?query_id=1&author_id=me", "?year=2024&year=2024"):
+                    self.assertEqual(400, (await client.get(path + suffix)).status_code)
+                for url in (f"/issues/{kind}", f"/projects/cookbook/issues/{kind}.html"):
+                    head = await client.head(url)
+                    self.assertEqual((200, b""), (head.status_code, head.content))
+                    visible = await client.get(url + "?year=2024&month=2&status_id=*")
+                    self.assertIn('href="/issues/1"', visible.text)
+                    self.assertNotIn("Hidden issue", visible.text)
+                    self.assertNotIn('href="/issues/2"', visible.text)
+                saved = await client.get(path + "?query_id=1&year=2024&month=2")
+                self.assertIn('name="query_id" value="1"', saved.text)
+                self.assertNotIn("Edit query", saved.text)
+
+    async def test_browser_schedule_exports_and_permission_changes(self):
+        password, _ = self._browser_schedule_login()
+        async with self._browser(browser_issue_mode="read+schedule") as client:
+            await self._sign_in(client, password)
+            base = "/projects/cookbook/issues/"
+            routes = ("calendar", "gantt", "gantt.pdf", "gantt.png")
+            for fmt, signature in (("pdf", b"%PDF-"), ("png", b"\x89PNG\r\n\x1a\n")):
+                path = base + "gantt." + fmt + "?year=2024&month=2&query_id=1"
+                export = await client.get(path)
+                self.assertEqual(200, export.status_code)
+                self.assertTrue(export.content.startswith(signature))
+                self.assertIn("cookbook-gantt." + fmt, export.headers["content-disposition"])
+                self.assertEqual("private, no-store", export.headers["cache-control"])
+                head = await client.head(path)
+                self.assertEqual((200, b""), (head.status_code, head.content))
+            with patch("python_core_gantt.render_document") as worker:
+                self.db.executescript("UPDATE queries SET visibility=0 WHERE id=1")
+                for route in routes:
+                    self.assertEqual(403, (await client.get(base + route + "?query_id=1")).status_code)
+                self.db.executescript("DELETE FROM enabled_modules WHERE name='calendar'")
+                self.assertEqual(403, (await client.get(base + "calendar")).status_code)
+                chart = await client.get(base + "gantt")
+                self.assertEqual(200, chart.status_code)
+                self.assertNotIn(">Calendar</a>", chart.text)
+                self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=9")
+                for route in routes:
+                    for prefix in (base, "/issues/"):
+                        result = await client.get(prefix + route)
+                        self.assertEqual(403, result.status_code)
+                        self.assertNotIn("content-disposition", result.headers)
+                listing = await client.get("/projects/1/issues")
+                self.assertEqual(200, listing.status_code)
+                self.assertNotIn(">Gantt</a>", listing.text)
+                self.assertNotIn(">Calendar</a>", listing.text)
+                worker.assert_not_called()
+
     def _dashboard_form(self, page, action):
         self.assertEqual(200, page.status_code)
         form = page.text.split(f'<form method="post" action="/my/{action}">')[1].split("</form>")[0]

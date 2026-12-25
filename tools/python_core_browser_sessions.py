@@ -171,12 +171,17 @@ class BrowserSession:
     host: bytes
     secret: bytes = field(repr=False)
     dashboard: bool
+    schedules: bool
 
     def navigation(self):
         links = [("/my/account", "My account"), ("/logout", "Sign out")]
         if self.dashboard:
             links.insert(0, ("/my/page", "My page"))
         return links
+
+    def workspace_nav(self):
+        links = "".join(f'<a href="{url}">{label}</a>' for url, label in self.navigation())
+        return f'<nav aria-label="Workspace">{links}</nav>'
 
     @contextmanager
     def snapshot(self, path):

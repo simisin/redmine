@@ -14,10 +14,12 @@ from python_core_browser_sessions import (
     COOKIE_PATTERN, BrowserRedirect, BrowserSession, cookie_header, csrf, end_session, local_user, new_session,
     password_due, rotate_session, session_user, settings,
 )
+from python_core_calendar import CALENDAR_PATH, read_calendar
+from python_core_gantt import GANTT_PATH, read_gantt
 from python_core_email_addresses import address_operation, address_page
 from python_core_issue_bulk_form import page
 from python_core_issue_list import ISSUE_LIST_PATH, read_issue_list
-from python_core_issue_view import read_issue_view
+from python_core_issue_view import ISSUE_VIEW_PATH, read_issue_view
 from python_core_my_page import dashboard_fields, personal_page
 from python_core_personal_account import BrowserForm, _render, _save
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
@@ -212,14 +214,19 @@ def _cookie(headers, credential):
     return secret
 
 
-def browser_issue_request(database, host, route, query, credential, headers, language, dashboard):
-    session = BrowserSession(host, _cookie(headers, credential), dashboard)
+def browser_issue_request(database, host, route, query, credential, headers, language, dashboard, schedules):
+    session = BrowserSession(host, _cookie(headers, credential), dashboard, schedules)
     args = (database, route, query, False, "https://" + host.decode("ascii"), "none", language)
     try:
         if route.re is ISSUE_LIST_PATH:
             doc = read_issue_list(*args, credential=None, session=session, creation_enabled=False, queries_enabled=True)
-        else:
+        elif route.re is ISSUE_VIEW_PATH:
             doc = read_issue_view(*args, credential=None, session=session, downloads=False)
+        elif schedules and route.re in (GANTT_PATH, CALENDAR_PATH):
+            reader = read_gantt if route.re is GANTT_PATH else read_calendar
+            doc = reader(*args, credential=None, session=session, queries_enabled=True)
+        else:
+            raise ProjectUnavailable
     except BrowserRedirect as redirect:
         return _redirect(redirect.path, redirect.cookie)
     return _document(doc)
