@@ -440,10 +440,31 @@ filters, including **Reported by me**, between views. You can select saved
 queries, change the displayed dates and open visible issues. Changing the
 display does not update saved queries or preferences.
 
-Neither browser mode authorizes issue changes, context menus, attachment
-downloads, query edits, saving Gantt defaults or boards. Use the appropriate
-header credentials on a separate origin or Rails for these flows. Do not
-send a cookie together with a credential header.
+Neither setting grants access to issue changes, context menus, attachment
+downloads, query edits or saving Gantt defaults. Use the appropriate header
+credentials on a separate origin or Rails for these flows. Do not send a
+cookie together with a credential header.
+
+### Browser Kanban and Scrum
+
+Enable [browser issue reads](#browser-issue-reads) with either `read` or
+`read+schedule`. On that same dedicated HTTPS origin, set
+`REDMINE_PYTHON_CORE_BROWSER_AGILE_MODE` to `read` or `edit`. It defaults to
+`off` independently of the header-based agile write setting.
+
+- Open a project issue list and choose **Kanban** or **Backlog**. Filter
+  cards by sprint or unassigned work. Users with project editing rights can
+  inspect sprint history and WIP limits on active projects.
+- In `edit` mode, project editors can create, rename, reschedule, start,
+  close and reopen sprints. Use **WIP limits** to set or clear each status
+  limit. Issue editors can change the sprint of eligible work in the backlog.
+  Use the issue editor with separate credentials or Rails for status changes.
+- Browser changes require a same-origin POST with a token for the form action.
+  Existing records also require the displayed revision. On a conflict, reload
+  the page and check for changes before submitting again.
+
+See [standalone Kanban and Scrum](#standalone-kanban-and-scrum) for paging,
+permission and WIP counting rules.
 
 ### Authenticated issue reads
 
@@ -1487,7 +1508,7 @@ sprint or unassigned work. WIP counts
 span visible work across all sprints. Existing issue writes enforce limits against the
 whole project. Status changes use the issue editor with its own write switch and workflow.
 
-Set `REDMINE_PYTHON_CORE_AGILE_WRITE_MODE` to the required credential mode for form writes
+For header credentials, set `REDMINE_PYTHON_CORE_AGILE_WRITE_MODE` to the required mode for form writes
 (default `off`). Project editors can configure WIP limits, create and edit sprints, start,
 close or reopen them and inspect the latest 100 events. Issue editors can assign open
 work to planned or active sprints. Reopen a closed sprint before moving its work.

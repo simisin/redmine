@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 
 from python_catalog import WriteOperation, _boolean, browser_snapshot
 from python_core_auth import Caller, _utc
+from python_core_projects import ProjectUnavailable
 from python_core_user_policy import password_digest
 from python_trackers_route import _id
 
@@ -27,6 +28,11 @@ def cookie_header(secret):
 
 def csrf(secret, host, path):
     return hmac.new(secret, b"form:" + host + path.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+def check_token(secret, received, expected):
+    if not secret or not hmac.compare_digest(received.encode(), expected.encode()):
+        raise ProjectUnavailable
 
 
 def _verifier(secret, host):
@@ -172,6 +178,13 @@ class BrowserSession:
     secret: bytes = field(repr=False)
     dashboard: bool
     schedules: bool
+    agile: bool
+
+    def form_token(self, action):
+        return csrf(self.secret, self.host, action)
+
+    def check_form_token(self, action, received):
+        check_token(self.secret, received, self.form_token(action))
 
     def navigation(self):
         links = [("/my/account", "My account"), ("/logout", "Sign out")]
@@ -184,9 +197,9 @@ class BrowserSession:
         return f'<nav aria-label="Workspace">{links}</nav>'
 
     @contextmanager
-    def snapshot(self, path):
+    def snapshot(self, path, operation=None):
         """Authenticate inside the reader's transaction, with no public fallback."""
-        with browser_snapshot(path, WriteOperation.BROWSER_SESSION) as db:
+        with browser_snapshot(path, operation or WriteOperation.BROWSER_SESSION) as db:
             now = datetime.now(UTC)
             policy = settings(db)
             user = session_user(db, self.host, self.secret, policy, now)

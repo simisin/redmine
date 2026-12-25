@@ -138,6 +138,7 @@ class PythonCore:
                  repository_mode: str = "off", repository_write_mode: str = "off",
                  registry: Path | None = None, mirror_root: Path | None = None,
                  browser_dashboard_mode: str = "off", browser_issue_mode: str = "off",
+                 browser_agile_mode: str = "off",
                  my_page_mode: str = "off", overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
                  forum_mode: str = "off", forum_write_mode: str = "off",
                  news_mode: str = "off", document_mode: str = "off",
@@ -196,6 +197,11 @@ class PythonCore:
         self.browser_schedules = browser_issue_mode == "read+schedule"
         if self.browser_issues and self.browser_attempts is None:
             raise ValueError("Browser issue reads require local browser authentication")
+        if browser_agile_mode not in ("off", "read", "edit"):
+            raise ValueError("Invalid browser agile mode")
+        if browser_agile_mode != "off" and not self.browser_issues:
+            raise ValueError("Browser agile pages require browser issue reads")
+        self.browser_agile_mode = browser_agile_mode
         self.account_mode = account_mode
         self.profile_mode = profile_mode
         self.watcher_mode = watcher_mode
@@ -379,7 +385,9 @@ class PythonCore:
         activity = ACTIVITY.fullmatch(path) if self.activity_mode != "off" else None
         gantt_save = (GANTT_SAVE.fullmatch(path)
                       if "off" not in (self.issue_mode, self.preference_write_mode) else None)
-        agile = AGILE.fullmatch(path) if self.issue_mode != "off" else None
+        use_session = not header_auth and self.browser_agile_mode != "off"
+        agile = AGILE.fullmatch(path) if use_session or self.issue_mode != "off" else None
+        browser_agile = agile if use_session else None
         admin_page = (settings or deletion or management or directory or overview or activity or personal or gantt_save or agile
                       or forum or content or file_page or roadmap
                       or field_page or workflow_page or role_page or member_page or group_page
@@ -462,6 +470,7 @@ class PythonCore:
         browser_issue = self.browser_issues and not header_auth and issue_view and (
             self.browser_schedules or reader in (read_issue_list, read_issue_view)
         )
+        browser_route = browser_agile or (linked if browser_issue else None)
         if browser_issue and method not in ("GET", "HEAD"):
             return await respond(405, extra=((b"allow", b"GET, HEAD"),))
         if issue_view and not browser_issue and self.issue_mode == "off":
@@ -529,7 +538,8 @@ class PythonCore:
         elif overview:
             allowed = ("POST", "DELETE") if overview["bookmark"] else ("GET", "HEAD")
         elif agile:
-            allowed = agile_methods(agile, self.agile_write_mode != "off")
+            writable = self.browser_agile_mode == "edit" if browser_agile else self.agile_write_mode != "off"
+            allowed = agile_methods(agile, writable, browser=bool(browser_agile))
             if not allowed:
                 return await respond(404)
         elif browser_account:
@@ -642,7 +652,7 @@ class PythonCore:
                 return await respond(400)
             length = int(lengths[0])
             limit = WORKFLOW_LIMIT if workflow_page or field_page else EDIT_LIMIT if editing else WRITE_LIMIT
-            if browser and path != "/my/account" or emails or account and method == "PUT":
+            if browser_agile or browser and path != "/my/account" or emails or account and method == "PUT":
                 limit = WRITE_LIMIT
             if not streaming and (length > limit
                                or not length and not (optional_body or admin_page)):
@@ -686,7 +696,7 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
-            if browser or browser_issue:
+            if browser or browser_route:
                 if ((self.public_scheme or scope.get("scheme")) != "https" or len(credentials) > 1
                         or credentials and credentials[0][0] != b"cookie"):
                     return await respond(403)
@@ -694,7 +704,7 @@ class PythonCore:
                     group_page and profile_request(group_page, method)):
                 return await respond(401)
             allow_other = False
-            if credentials and not (browser or browser_issue):
+            if credentials and not (browser or browser_route):
                 if (self.public_scheme or scope.get("scheme")) != "https" or len(credentials) != 1:
                     return await respond(403)
                 header = credentials[0][0]
@@ -841,10 +851,10 @@ class PythonCore:
                     nometa = any(k == b"x-redmine-nometa" for k, _ in headers)
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
-                    if browser_issue:
+                    if browser_route:
                         status, content, extra = await asyncio.to_thread(
-                            browser_issue_request, self.database, self.host, linked, raw_query, credential, headers,
-                            language, dashboard_enabled, self.browser_schedules,
+                            browser_issue_request, self.database, self.host, browser_route, raw_query, credential, headers,
+                            language, dashboard_enabled, self.browser_schedules, self.browser_agile_mode, method, bytes(payload),
                         )
                         return await respond(status, content, extra)
                     if browser:
@@ -1296,6 +1306,7 @@ def create_app() -> PythonCore:
         browser_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MODE", "off"),
         browser_dashboard_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE", "off"),
         browser_issue_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_MODE", "off"),
+        browser_agile_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_AGILE_MODE", "off"),
         profile_mode=os.environ.get("REDMINE_PYTHON_CORE_PROFILE_MODE", "off"),
         watcher_mode=os.environ.get("REDMINE_PYTHON_CORE_WATCHER_MODE", "off"),
         project_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_MODE", "off"),

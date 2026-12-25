@@ -186,7 +186,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     if pid:
         parts.append('<a href="/issues">All projects</a>')
     parts.append(f'<header><h1>{escape(title)}</h1>')
-    if pid and not session:
+    if pid and (not session or session.agile):
         parts.append(f'<a href="{base}/board">Kanban</a><a href="{base}/backlog">Backlog</a>')
     schedules = session.schedules if session else "author_id" not in params
     if schedules and ("query_id" not in params or queries_enabled):
