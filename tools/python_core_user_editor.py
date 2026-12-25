@@ -19,8 +19,10 @@ from python_core_membership_writes import bounded_rows
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, field_owner, query_parameters
 from python_core_time_html import TIME_STYLE, _hidden
 from python_core_time_policy import ZONES, local_day
+from python_core_query_defaults import query_choices
+from python_core_toolbar import supported_languages
 from python_core_user_policy import user_policy
-from python_core_user_preferences import OPTIONS, WATCH, extract_options, read_options, save_options
+from python_core_user_preferences import OPTIONS, TOOLBAR, WATCH, extract_options, read_options, save_options
 from python_core_user_writes import _form_user, load_account, save_account, user_attributes
 from python_core_wiki_render import _start
 from python_core_write_fields import _values, field_default
@@ -89,6 +91,7 @@ class Editor:
     sources: dict
     groups: dict
     projects: dict
+    queries: dict
     revision: str
     forced: bool
     show_memberships: bool = False
@@ -129,10 +132,11 @@ def _editor(db, caller, uid, old, address, groups, *, personal=False):
             projects[str(_id(pid))] = name
             if enabled:
                 user["notified_project_ids"].append(str(pid))
-    state = (caller.uid, uid, user, pref, controls, group_names, projects, sources, policy, bool(forced))
+    queries = query_choices(db, uid) if options is not None else {}
+    state = (caller.uid, uid, user, pref, controls, group_names, projects, queries, sources, policy, bool(forced))
     revision = sha256(repr(state).encode()).hexdigest()
     return Editor(uid, uid == caller.uid, user, pref, options, policy, controls, sources,
-                  group_names, projects, revision, bool(forced))
+                  group_names, projects, queries, revision, bool(forced))
 
 
 def _choice(name, title, choices, current):
@@ -153,6 +157,35 @@ def language_controls(editor):
     if not editor.forced:
         languages = {"": "Default", **{p.stem: p.stem for p in LOCALES.values()}}
         parts.append(_choice("user[language]", "Language", languages, editor.user.get("language")))
+    return parts
+
+
+def _default_controls(editor):
+    parts = []
+    for key, label in (("default_issue_query", "Default issue query"), ("default_project_query", "Default project query")):
+        if key not in editor.queries:
+            parts.append(f"<p>{label} has too many choices. Edit it in Rails.</p>")
+            continue
+        choices = editor.queries[key]
+        current = editor.options[key]
+        parts.append(f'<label>{label}<select name="pref[{key}]">')
+        if current and current not in choices:
+            # Disabled options are not submitted. Preserve the old ID until a replacement is chosen.
+            parts.append('<option disabled selected>Unavailable</option>')
+        parts.append('<option value="">None</option>')
+        for public, group in ((True, "For all users"), (False, "My queries" if editor.own else "For this user")):
+            items = [f'<option value="{qid}"{" selected" if qid == current else ""}>{escape(name)}</option>'
+                     for qid, (name, shared) in choices.items() if shared == public]
+            if items:
+                parts.extend([f'<optgroup label="{group}">', *items, "</optgroup>"])
+        parts.append("</select></label>")
+    languages = editor.options[TOOLBAR]
+    if len(languages) <= 4096 and supported_languages(languages) == languages:
+        parts.append('<label>Code block languages<input type="text" maxlength="4096" '
+                     f'name="pref[toolbar_language_options]" value="{escape(languages)}"></label>'
+                     '<p>Separate languages with commas. Leave blank to use the defaults.</p>')
+    else:
+        parts.append("<p>Edit the current code block languages in Rails.</p>")
     return parts
 
 
@@ -179,6 +212,7 @@ def preference_controls(editor, notify=False):
     zones = {"": "Default", "UTC": "UTC", **dict(sorted((zone, zone) for zone in ZONES))}
     parts.append(_choice("pref[time_zone]", "Time zone", zones, pref["time_zone"]))
     if options is not None:
+        parts.extend(_default_controls(editor))
         for key in ("comments_sorting", "textarea_font", "history_default_tab", "warn_on_leaving_unsaved"):
             parts.append(_choice(f"pref[{key}]", *OPTIONS[key], options[key]))
         parts.append('<label>Recently used projects<input type="number" min="0" max="999999999" required '
@@ -287,7 +321,7 @@ def _save(db, caller, editor, old, address, method, submitted, language):
             data["user"].pop("language", None)
         if data["pref"].get("time_zone") == editor.pref["time_zone"]:
             data["pref"].pop("time_zone", None)
-    changes = extract_options(data["pref"], editor.options)
+    changes = extract_options(data["pref"], editor.options, editor.queries)
     attrs, pref, notify, _ = user_attributes(data, {})
     if editor.own and ({"admin", "status"} & attrs.keys() or notify):
         raise ProjectUnavailable

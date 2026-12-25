@@ -6,6 +6,10 @@ import sqlite3
 
 from python_core_custom_fields import _list_values
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
+from python_core_toolbar import DEFAULT_LANGUAGES, supported_languages
+
+QUERY_KEYS = {"default_issue_query": "IssueQuery", "default_project_query": "ProjectQuery"}
+TOOLBAR = "toolbar_language_options"
 
 WATCH = {"issue_created": "Issues I create", "issue_contributed_to": "Issues I contribute to",
          "issue_assigned_to_me": "Issues assigned to me"}
@@ -42,6 +46,36 @@ def _sections(raw):
     return {key: "".join(lines) for key, lines in sections.items()}
 
 
+def _scalar(sections, key):
+    if key not in sections:
+        return ""
+    value = sections[key][len(key) + 2:].strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        value = value[1:-1]
+    return value
+
+
+def stored_option(db, uid, key):
+    rows = db.execute("SELECT others FROM user_preferences WHERE user_id=? LIMIT 2", (uid,)).fetchall()
+    if len(rows) > 1:
+        raise ValueError("Ambiguous user preferences")
+    raw = rows[0][0] if rows else None
+    # Older Rails exports use a trailing space on the document marker.
+    # Only normalize for reads. Do not rewrite an unsupported preference document.
+    if isinstance(raw, str) and raw.startswith("--- \n"):
+        raw = "---\n" + raw[5:]
+    try:
+        return _scalar(_sections(raw), key)
+    except ValueError:
+        return ""
+
+
+def toolbar_languages(db, uid):
+    raw = stored_option(db, uid, TOOLBAR)
+    value = supported_languages(raw) if len(raw) <= 4096 else ""
+    return (value or DEFAULT_LANGUAGES).split(",")
+
+
 def _value(key, raw):
     if key == "auto_watch_on":
         if raw == "[]":
@@ -72,18 +106,24 @@ def read_options(row, policy):
                                      if "default_users_auto_watch_on" in policy else list(WATCH)[:2])
         if not set(defaults["auto_watch_on"]) <= WATCH.keys():
             raise ValueError("Unknown default watch event")
+        defaults.update(dict.fromkeys(QUERY_KEYS, ""))
+        defaults[TOOLBAR] = DEFAULT_LANGUAGES
         return defaults
     defaults["no_self_notified"] = "0"
     try:
-        for key, section in _sections(row["others"]).items():
+        sections = _sections(row["others"])
+        for key, section in sections.items():
             if key in defaults:
                 defaults[key] = _value(key, section[len(key) + 2:].strip())
     except ValueError:
         return None
+    for key in QUERY_KEYS:
+        defaults[key] = _scalar(sections, key)
+    defaults[TOOLBAR] = _scalar(sections, TOOLBAR) or DEFAULT_LANGUAGES
     return defaults
 
 
-def extract_options(pref, current):
+def extract_options(pref, current, queries):
     changes = {}
     for key in list(pref):
         if key in ("hide_mail", "time_zone"):
@@ -93,7 +133,18 @@ def extract_options(pref, current):
         if key not in current:
             raise InvalidProjectQuery
         value = pref.pop(key)
-        if key == "auto_watch_on":
+        if key in QUERY_KEYS:
+            if type(value) is int:
+                value = str(value)
+            if not isinstance(value, str):
+                raise InvalidProjectQuery
+            if value and value not in queries.get(key, {}):
+                raise ProjectUnavailable
+        elif key == TOOLBAR:
+            if not isinstance(value, str) or len(value) > 4096:
+                raise InvalidProjectQuery
+            value = supported_languages(value)
+        elif key == "auto_watch_on":
             if not isinstance(value, list) or any(event and event not in WATCH for event in value):
                 raise InvalidProjectQuery
             value = list(dict.fromkeys(filter(None, value)))
@@ -118,6 +169,9 @@ def save_options(db, uid, changes):
     for key, value in changes.items():
         if key in ("auto_watch_on", "activity_scope"):
             body = "".join(f"\n- {item}" for item in value) or " []"
+        elif key in QUERY_KEYS or key == TOOLBAR:
+            # IDs and language tags were validated against the selectable values.
+            body = " '" + value + "'"
         elif key in ("bookmarked_project_ids", "recently_used_project_ids"):
             body = " '" + ",".join(str(i) for i in value) + "'"
         elif key in ("recently_used_projects", "gantt_months", "gantt_zoom"):

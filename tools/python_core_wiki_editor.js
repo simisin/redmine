@@ -20,6 +20,30 @@
   refresh();
   form.addEventListener("input", refresh);
 
+  const insert = document.getElementById("insert_code");
+  if (insert) {
+    insert.disabled = false;
+    insert.addEventListener("click", () => {
+      const start = text.selectionStart;
+      const end = text.selectionEnd;
+      const selected = text.value.slice(start, end);
+      let width = 3;
+      for (const run of selected.matchAll(/`+/g)) {
+        width = Math.max(width, run[0].length + 1);
+      }
+      const fence = "`".repeat(width);
+      const language = document.getElementById("code_language").value;
+      const before = start && text.value[start - 1] !== "\n" ? "\n" : "";
+      const after = end < text.value.length && text.value[end] !== "\n" ? "\n" : "";
+      const opening = before + fence + language + "\n";
+      const closing = (selected.endsWith("\n") ? "" : "\n") + fence + after;
+      text.setRangeText(opening + selected + closing, start, end);
+      text.setSelectionRange(start + opening.length, end + opening.length);
+      text.focus();
+      text.dispatchEvent(new Event("input", {bubbles: true}));
+    });
+  }
+
   async function send(path, content, type = "application/json") {
     const response = await fetch(path, {
       method: "POST", mode: "same-origin", credentials: "same-origin", redirect: "error",

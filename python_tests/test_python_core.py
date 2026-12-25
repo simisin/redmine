@@ -103,7 +103,7 @@ CREATE TABLE member_roles(member_id INTEGER,role_id INTEGER);
 CREATE TABLE projects(
     id INTEGER PRIMARY KEY,identifier TEXT,name TEXT,is_public INTEGER,status INTEGER,
     parent_id INTEGER,lft INTEGER,inherit_members INTEGER DEFAULT 0,homepage TEXT,description TEXT,
-    default_version_id INTEGER,default_assigned_to_id INTEGER,
+    default_version_id INTEGER,default_assigned_to_id INTEGER,default_issue_query_id INTEGER,
     created_on TEXT DEFAULT '2023-01-01 10:11:12.111',updated_on TEXT DEFAULT '2025-12-31 23:59:59'
 );
 INSERT INTO projects(id,identifier,name,is_public,status,parent_id,lft) VALUES
@@ -3796,7 +3796,6 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
     def _query_editor_credentials(self):
         oauth, key, _ = self._creation_credentials()
         self.db.executescript("""
-            ALTER TABLE projects ADD COLUMN default_issue_query_id INTEGER;
             ALTER TABLE queries ADD COLUMN description TEXT;
             ALTER TABLE queries ADD COLUMN options TEXT;
             CREATE TABLE queries_roles(query_id INTEGER,role_id INTEGER,UNIQUE(query_id,role_id));
@@ -5738,6 +5737,152 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("13.25", export.text)
                 self.assertIn('data-label="Estimated hours">2.50', page.text)
                 self.assertNotIn("13.25", page.text)
+
+    async def test_issue_list_default_query_precedence_exports_and_bypass(self):
+        oauth, key = self._query_editor_credentials()
+        self.db.executescript("""
+            INSERT INTO settings VALUES('default_issue_query','4');
+            UPDATE projects SET default_issue_query_id=1 WHERE id=1;
+            UPDATE queries SET name='My closed',visibility=0,user_id=21,
+                column_names='---\n- :subject\n',filters='---\nstatus_id:\n  :operator: c\n  :values:\n  - ""\n' WHERE id=2;
+            UPDATE user_preferences SET others=others || ':default_issue_query: 2\n';
+        """)
+        url = "/projects/1/issues"
+        async with self._query_editor_client() as client:
+            for auth in (oauth, key):
+                for path in ("/issues", url, url + ".html"):
+                    result = await client.get(path, headers=auth)
+                    self.assertEqual(200, result.status_code)
+                    self.assertIn('name="query_id" value="2"', result.text)
+                    self.assertIn('href="/issues/5"', result.text)
+                    self.assertNotIn('href="/issues/1"', result.text)
+                    self.assertIn('href="' + path.removesuffix(".html") + '?without_default=1"', result.text)
+            csv = await client.get(url + ".csv", headers=key)
+            self.assertIn("my_closed.csv", csv.headers["content-disposition"])
+            self.assertTrue(csv.content.decode("utf-8-sig").startswith("#,Subject\n5,"))
+            pdf = await client.get(url + ".pdf", headers=key)
+            self.assertIn("my_closed.pdf", pdf.headers["content-disposition"])
+            self.assertTrue(pdf.content.startswith(b"%PDF-"))
+            for query in ("without_default=1", "set_filter=1", "set_filter=1&without_default=1",
+                          "status_id=open", "q=Lunch", "set_filter=1&issue_id=1"):
+                plain = await client.get(url + "?" + query, headers=key)
+                self.assertIn('id="issue-1"', plain.text, query)
+                self.assertNotIn('name="query_id"', plain.text)
+            bypass = await client.get(url + "?without_default=1&per_page=1", headers=key)
+            self.assertIn("without_default=1&amp;page=2", bypass.text)
+            self.assertEqual(400, (await client.get(url + "?without_default=2", headers=key)).status_code)
+            explicit = await client.get(url + "?query_id=1", headers=key)
+            self.assertIn('name="query_id" value="1"', explicit.text)
+            for fmt in ("json", "xml"):
+                api = await client.get(url + "." + fmt, headers=key)
+                self.assertIn("Lunch", api.text)
+            self.db.executescript("UPDATE queries SET user_id=23 WHERE id=2;")
+            self.assertIn('name="query_id" value="1"', (await client.get(url, headers=key)).text)
+            self.assertIn('name="query_id" value="4"', (await client.get("/issues", headers=key)).text)
+            self.db.executescript("UPDATE queries SET visibility=0 WHERE id=1;")
+            self.assertIn('name="query_id" value="4"', (await client.get(url, headers=key)).text)
+            self.db.executescript("UPDATE queries SET visibility=0 WHERE id=4;")
+            self.assertNotIn('name="query_id"', (await client.get(url, headers=key)).text)
+
+    async def test_issue_list_default_query_role_revocation_and_scope(self):
+        _, key = self._query_editor_credentials()
+        self.db.executescript("""
+            UPDATE queries SET project_id=NULL,filters='--- {}\n' WHERE id=5;
+            INSERT INTO queries_roles VALUES(5,9);
+            UPDATE user_preferences SET others=others || ':default_issue_query: "5"\n';
+        """)
+        async with self._query_editor_client() as client:
+            self.assertIn('name="query_id" value="5"', (await client.get("/issues", headers=key)).text)
+            for sql in ("DELETE FROM queries_roles", "UPDATE queries SET visibility=2,project_id=1 WHERE id=5",
+                        "UPDATE queries SET type='ProjectQuery',project_id=NULL WHERE id=5", "DELETE FROM queries"):
+                self.db.executescript(sql + ";")
+                result = await client.get("/issues", headers=key)
+                self.assertEqual(200, result.status_code)
+                self.assertNotIn('name="query_id"', result.text)
+
+    async def test_personal_account_default_query_choices_and_stale_permissions(self):
+        _, key = self._query_editor_credentials()
+        self.db.executescript("""
+            UPDATE queries SET name='Global <plan>' WHERE id=4;
+            INSERT INTO queries(id,type,name,user_id,visibility) VALUES
+                (11,'ProjectQuery','My projects',21,0),(12,'ProjectQuery','Confidential',23,0);
+        """)
+        async with self._account_client(account_write_mode="api-key", issue_mode="oauth+api-key") as client:
+            form = await client.get("/my/account", headers=key)
+            self.assertIn("Global &lt;plan&gt;", form.text)
+            self.assertIn("My projects", form.text)
+            for excluded in ("Private query", "Project &amp; public", "Confidential"):
+                self.assertNotIn(excluded, form.text)
+            for field, value in (("default_issue_query", 2), ("default_issue_query", "1"),
+                                 ("default_issue_query", 11), ("default_project_query", "12"),
+                                 ("default_project_query", 4), ("default_issue_query", "999")):
+                data = {"user": {"firstname": "Changed"}, "pref": {field: value}}
+                result = await client.put("/my/account.json", headers=key, json=data)
+                self.assertEqual(403, result.status_code, field)
+            self.assertEqual("Test", self.db.execute("SELECT firstname FROM users WHERE id=21").fetchone()[0])
+            save = {"_method": "put", "revision": form.text.split('name="revision" value="')[1].split('"')[0],
+                    "pref[default_issue_query]": "4", "pref[default_project_query]": "11"}
+            self.db.executescript("UPDATE queries SET visibility=0 WHERE id=4;")
+            self.assertEqual(409, (await client.post("/my/account", headers=key, data=save)).status_code)
+            self.db.executescript("UPDATE queries SET visibility=2 WHERE id=4;")
+            self.assertEqual(302, (await client.post("/my/account", headers=key, data=save)).status_code)
+            self.assertIn(":default_project_query: '11'\n", self._my_page_raw())
+            self.assertIn(":default_issue_query: '4'\n", self._my_page_raw())
+            self.assertIn('name="query_id" value="4"', (await client.get("/issues", headers=key)).text)
+            self.db.executescript("DELETE FROM queries WHERE id=11;")
+            self.assertIn("disabled selected>Unavailable", (await client.get("/my/account", headers=key)).text)
+            data = {"pref": {"default_issue_query": ""}}
+            self.assertEqual(204, (await client.put("/my/account.json", headers=key, json=data)).status_code)
+            self.assertIn(":default_project_query: '11'\n", self._my_page_raw())
+            self.assertNotIn('name="query_id"', (await client.get("/issues", headers=key)).text)
+
+    async def test_personal_account_default_query_overflow_preserves_other_settings(self):
+        _, key = self._query_editor_credentials()
+        original = "---\n:toolbar_language_options: ruby,custom_lexer\n:default_issue_query: '4'\n"
+        with self.db:
+            self.db.execute("UPDATE user_preferences SET others=? WHERE user_id=21", (original,))
+            self.db.executemany("INSERT INTO queries(type,name,visibility) VALUES('IssueQuery',?,2)",
+                                [(str(i),) for i in range(256)])
+        async with self._account_client(account_write_mode="api-key") as client:
+            form = await client.get("/my/account", headers=key)
+            self.assertEqual(200, form.status_code)
+            self.assertNotIn('name="pref[default_issue_query]"', form.text)
+            self.assertNotIn('name="pref[toolbar_language_options]"', form.text)
+            self.assertIn('name="pref[default_project_query]"', form.text)
+            data = {"pref": {"recently_used_projects": "6"}}
+            self.assertEqual(204, (await client.put("/my/account.json", headers=key, json=data)).status_code)
+            self.assertTrue(self._my_page_raw().startswith(original))
+            self.assertIn(":recently_used_projects: 6\n", self._my_page_raw())
+
+    async def test_personal_account_default_query_project_directory(self):
+        _, key = self._directory_credentials()
+        self.db.executescript("ALTER TABLE users ADD COLUMN mail_notification TEXT DEFAULT 'none';")
+        async with self._account_client(account_write_mode="api-key", directory_mode="oauth+api-key") as client:
+            data = {"pref": {"default_project_query": 30}}
+            self.assertEqual(204, (await client.put("/my/account.json", headers=key, json=data)).status_code)
+            result = await client.get("/projects", headers=key)
+            self.assertIn("<h1>Favorite projects</h1>", result.text)
+            clear = {"pref": {"default_project_query": ""}}
+            self.assertEqual(204, (await client.put("/my/account.json", headers=key, json=clear)).status_code)
+            self.assertNotIn("<h1>Favorite projects</h1>", (await client.get("/projects", headers=key)).text)
+
+    async def test_wiki_editor_uses_personal_account_toolbar_languages(self):
+        _, key, _ = self._wiki_credentials()
+        url = "/projects/1/wiki/abc/edit"
+        async with self._editor_client(account_write_mode="api-key") as client:
+            data = {"pref": {"toolbar_language_options": "Ruby, cpp,bar, c, <script>,java_script"}}
+            result = await client.put("/my/account.json", headers=key, json=data)
+            self.assertEqual(204, result.status_code)
+            self.assertIn(":toolbar_language_options: 'Ruby,cpp,c,java_script'\n", self._my_page_raw())
+            page = await client.get(url, headers=key)
+            self.assertIn("<option>Ruby</option><option>cpp</option><option>c</option><option>java_script</option>", page.text)
+            self.assertNotIn("<option>python</option>", page.text)
+            self.assertNotIn("toolbar_language_options", (await client.get(url + ".json", headers=key)).text)
+            clear = {"pref": {"toolbar_language_options": ""}}
+            self.assertEqual(204, (await client.put("/my/account.json", headers=key, json=clear)).status_code)
+            self.assertIn("<option>python</option>", (await client.get(url, headers=key)).text)
+            self.db.executescript("INSERT INTO settings VALUES('text_formatting','textile');")
+            self.assertNotIn('id="code_language"', (await client.get(url, headers=key)).text)
 
     async def test_issue_list_saved_queries_revalidate_visibility(self):
         oauth, key = self._issue_credentials()
@@ -8350,6 +8495,9 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             """)
             personal = await client.get("/projects", headers=oauth)
             self.assertIn("<h1>Team projects</h1>", personal.text)
+            self.db.executescript("UPDATE user_preferences SET others=replace(others,'---\n','--- \n');")
+            legacy = await client.get("/projects", headers=oauth)
+            self.assertIn("<h1>Team projects</h1>", legacy.text)
             self.assertIn("Cookbook", personal.text)
             self.assertNotIn("Child", personal.text)
             self.db.executescript("DELETE FROM queries_roles;")
@@ -8498,7 +8646,6 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self._membership_write_schema()
         self._field_schema()
         self.db.executescript("""
-            ALTER TABLE projects ADD COLUMN default_issue_query_id INTEGER;
             ALTER TABLE issues ADD COLUMN lock_version INTEGER DEFAULT 0;
             ALTER TABLE user_preferences ADD COLUMN time_zone TEXT;
             UPDATE projects SET lft=CASE id WHEN 1 THEN 1 WHEN 6 THEN 2 WHEN 2 THEN 5 WHEN 3 THEN 6
@@ -14055,7 +14202,6 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.db.executescript("""
             ALTER TABLE queries ADD COLUMN description TEXT;
             ALTER TABLE queries ADD COLUMN options TEXT;
-            ALTER TABLE projects ADD COLUMN default_issue_query_id INTEGER;
             UPDATE projects SET default_issue_query_id=1 WHERE id=1;
             UPDATE roles SET permissions=permissions || '- :save_queries\n- :manage_public_queries\n' WHERE id=9;
             UPDATE oauth_access_tokens SET scopes='view_time_entries save_queries';
