@@ -242,8 +242,34 @@ aliases. An empty value restores the defaults. In the CommonMark Wiki editor,
 select text, choose a language and press **Insert code block** to wrap the
 selection in a fence. This also works at an empty cursor position.
 
-Use Rails for login, credentials, account deletion, custom fields and unsupported
-preference documents.
+Use Rails for login, credentials, account deletion and unsupported preference documents.
+
+#### Personal custom fields
+
+**My account** shows supported user fields marked editable, including private
+fields the owner can change. Public profile visibility is independent. Read-only
+fields cannot be changed here, even by administrators. Use the administrator
+user editor to manage those fields.
+
+Submit `user.custom_fields` as an array of ID and value pairs or
+`user.custom_field_values` as an object keyed by field ID. Use strings for
+scalar values and arrays of strings for multiple choices. For example, if field
+4 is a phone number and field 12 allows multiple choices, this update changes
+the number and clears the choices.
+
+```json
+{"user": {"custom_field_values": {"4": "555-0199", "12": []}}}
+```
+
+Field changes are saved with profile and preference updates in one transaction.
+A stale form returns 409. Reload to see updated choices or permissions. Text,
+numbers, dates, links, booleans (`"1"` or `"0"`), progress, lists and
+enumerations use the shared field checks. Floating-point fields accept the
+decimal separator of the current request language. The editor supports up to
+256 editable definitions and 2,048 stored principal values per user.
+Use Rails for fields with Ruby
+regular expressions, attachments, user or version references, and multiple
+values without a choice list.
 
 #### Personal email addresses
 

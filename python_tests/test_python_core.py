@@ -16604,6 +16604,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
 
     def _personal_account_credentials(self):
         oauth, key = self._account_credentials()
+        self._field_schema()
         self._membership_write_schema()
         self.db.executescript("""
             ALTER TABLE users ADD COLUMN mail_notification TEXT DEFAULT 'only_assigned';
@@ -16614,6 +16615,162 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             UPDATE oauth_access_tokens SET scopes='admin view_project';
         """)
         return oauth, key
+
+    def _personal_field_credentials(self):
+        key = self._email_credentials()
+        self.db.executescript("""
+            UPDATE custom_fields SET name='Team <code>',max_length=12,is_required=1 WHERE id=42;
+            INSERT INTO custom_fields(id,type,name,field_format,position,visible,multiple,editable) VALUES
+                (201,'UserCustomField','Payroll','string',3,1,0,0),
+                (202,'UserCustomField','On call','bool',4,1,0,1),
+                (203,'UserCustomField','Biography','text',5,1,0,1),
+                (204,'UserCustomField','Start day','date',6,1,0,1),
+                (205,'UserCustomField','Document','attachment',7,1,0,1),
+                (206,'UserCustomField','Ruby format','string',8,1,0,1);
+            UPDATE custom_fields SET regexp='[a-z]+' WHERE id=206;
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value) VALUES
+                ('Principal',21,201,'protected value'),('Principal',23,42,'different owner');
+        """)
+        return key
+
+    def _personal_values(self, uid=21):
+        return self.db.execute("""
+            SELECT custom_field_id,value FROM custom_values
+            WHERE customized_type='Principal' AND customized_id=? ORDER BY custom_field_id,id
+        """, (uid,)).fetchall()
+
+    async def test_personal_account_field_permissions_and_validation(self):
+        key = self._personal_field_credentials()
+        original = self._personal_values()
+        async with self._email_client() as client:
+            page = await client.get("/my/account", headers=key)
+            self.assertEqual(200, page.status_code)
+            self.assertIn("Team &lt;code&gt;", page.text)
+            self.assertIn('value="hidden item"', page.text)
+            for text in ("Payroll", "protected value", "different owner", "Ruby format", 'data-custom-id="205"'):
+                self.assertNotIn(text, page.text)
+            for fields, status in [
+                ({"42": ""}, 422), ({"42": "x" * 13}, 422), ({"204": "2025-02-29"}, 422),
+                ({"201": "forbidden"}, 403), ({"205": "10"}, 403), ({"206": "abc"}, 403),
+                ({"10": "other model"}, 403), ({"999": "missing"}, 403), ({"41": ["Red", "Unknown"]}, 403),
+                ({"202": "true"}, 403), ({"42": ["not scalar"]}, 400), ({"42": {"key": "nested"}}, 400),
+            ]:
+                user = {"firstname": "Changed", "mail": "new@example.test", "custom_field_values": fields}
+                result = await client.put("/my/account.json", json={"user": user}, headers=key)
+                self.assertEqual(status, result.status_code, fields)
+            duplicate = {"id": 42, "value": "dup"}
+            for attrs in ({"custom_fields": [duplicate, duplicate]},
+                          {"custom_fields": [duplicate], "custom_field_values": {"42": "mix"}}):
+                result = await client.put("/my/account.json", json={"user": attrs}, headers=key)
+                self.assertEqual(400, result.status_code)
+            self.assertEqual(original, self._personal_values())
+            self.assertEqual("Test", self.db.execute("SELECT firstname FROM users WHERE id=21").fetchone()[0])
+            self.assertIsNone(user_mail.queue.claim(self.path))
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21")
+            denied = {"user": {"custom_fields": [{"id": 201, "value": "changed"}]}}
+            self.assertEqual(403, (await client.put("/my/account.json", json=denied, headers=key)).status_code)
+            self.assertEqual(original, self._personal_values())
+
+    async def test_personal_account_field_updates_json_xml_and_clear(self):
+        key = self._personal_field_credentials()
+        stamp = "SELECT updated_on FROM users WHERE id=21"
+        before = self.db.execute(stamp).fetchone()
+        async with self._email_client() as client:
+            fields = [{"id": 41, "value": ["A", "Blue", "Blue"]}, {"id": "42", "value": "HQ"},
+                      {"id": 202, "value": "0"}, {"id": 203, "value": "first\nsecond"}]
+            result = await client.put("/my/account.json", headers=key, json={"user": {"custom_fields": fields}})
+            self.assertEqual(204, result.status_code)
+            self.assertNotEqual(before, self.db.execute(stamp).fetchone())
+            self.assertEqual((81,), self.db.execute("SELECT id FROM custom_values WHERE id=81 AND value='A'").fetchone())
+            self.assertEqual([(41, "A"), (41, "Blue"), (42, "HQ"), (201, "protected value"), (202, "0"),
+                              (203, "first\nsecond"), (204, None)], self._personal_values())
+            xml = ('<user><custom_fields type="array"><custom_field id="41"><value type="array">'
+                   '<value>Red</value><value>Blue</value></value></custom_field>'
+                   '<custom_field id="204"><value>2024-02-29</value></custom_field></custom_fields></user>')
+            result = await client.put("/my/account.xml", content=xml, headers=key | {"Content-Type": "application/xml"})
+            self.assertEqual(204, result.status_code)
+            self.assertEqual([(41, "Blue"), (41, "Red")], self._personal_values()[:2])
+            self.assertIn((204, "2024-02-29"), self._personal_values())
+            data = {"user": {"custom_field_values": {"41": []}}}
+            self.assertEqual(204, (await client.put("/my/account.json", headers=key, json=data)).status_code)
+            self.assertEqual([(41, ""), (42, "HQ")], self._personal_values()[:2])
+            self.assertEqual([(42, "different owner")], self._personal_values(23))
+            self.assertEqual(("unrelated",), self.db.execute("SELECT value FROM custom_values WHERE id=84").fetchone())
+
+    async def test_personal_account_field_form_errors_and_revisions(self):
+        key = self._personal_field_credentials()
+        async with self._email_client() as client:
+            async def form():
+                page = await client.get("/my/account", headers=key)
+                revision = page.text.split('name="revision" value="')[1].split('"')[0]
+                return {"_method": "put", "revision": revision, "user[custom_field_values][42]": "Owner",
+                        "user[custom_field_values][41][]": ["", "Red"]}
+
+            data = await form()
+            invalid = data | {"user[custom_field_values][42]": "<invalid long value>"}
+            result = await client.post("/my/account", data=invalid, headers=key)
+            self.assertEqual(422, result.status_code)
+            self.assertIn("&lt;invalid long value&gt;", result.text)
+            self.assertIn('value="Red" selected', result.text)
+            self.assertNotIn("protected value", result.text)
+            for sql in ("UPDATE custom_fields SET max_length=10 WHERE id=42",
+                        "UPDATE custom_values SET value='HQ' WHERE id=83",
+                        "UPDATE custom_fields SET editable=0 WHERE id=42"):
+                data = await form()
+                self.db.executescript(sql)
+                self.assertEqual(409, (await client.post("/my/account", data=data, headers=key)).status_code)
+            self.assertEqual(403, (await client.post("/my/account", data=await form(), headers=key)).status_code)
+            self.assertIn((42, "HQ"), self._personal_values())
+
+    async def test_personal_account_field_float_locale_and_obsolete_zone(self):
+        key = self._personal_field_credentials()
+        self.db.executescript("""
+            UPDATE users SET language='fr' WHERE id=21;
+            INSERT INTO user_preferences(user_id,time_zone) VALUES(21,'Legacy/Zone');
+            INSERT INTO custom_fields(id,type,name,field_format,position,visible,multiple,editable)
+            VALUES(207,'UserCustomField','Rate','float',9,1,0,1);
+        """)
+        async with self._email_client() as client:
+            page = await client.get("/my/account", headers=key)
+            self.assertEqual(200, page.status_code)
+            self.assertIn("Legacy/Zone", page.text)
+            data = {"user": {"custom_fields": [{"id": 207, "value": "37,5"}]}, "pref": {"time_zone": "Tokyo"}}
+            result = await client.put("/my/account.json", headers=key, json=data)
+            self.assertEqual(204, result.status_code)
+            self.assertIn((207, "37.5"), self._personal_values())
+            self.assertEqual(("Tokyo",), self.db.execute("SELECT time_zone FROM user_preferences WHERE user_id=21").fetchone())
+            self.db.executescript("UPDATE users SET language='en' WHERE id=21")
+            self.assertEqual(422, (await client.put("/my/account.json", headers=key, json=data)).status_code)
+
+    async def test_personal_account_field_growth_preserves_readability(self):
+        key = self._personal_field_credentials()
+        with self.db:
+            self.db.executemany("""
+                INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value)
+                VALUES('Principal',21,999,?)
+            """, [(str(i),) for i in range(2044)])
+        original = self._personal_values()
+        self.assertEqual(2048, len(original))
+        async with self._email_client() as client:
+            data = {"user": {"custom_field_values": {"202": "1"}}}
+            self.assertEqual(503, (await client.put("/my/account.json", headers=key, json=data)).status_code)
+            self.assertEqual(original, self._personal_values())
+            self.assertEqual(200, (await client.get("/my/account", headers=key)).status_code)
+
+    async def test_personal_account_field_and_email_atomicity(self):
+        key = self._personal_field_credentials()
+        original = self._personal_values()
+        self.db.executescript("ALTER TABLE python_user_notifications DROP COLUMN event_address")
+        data = {"user": {"mail": "new@example.test", "custom_field_values": {"42": "North", "41": ["Red"]}}}
+        async with self._email_client() as client:
+            self.assertEqual(503, (await client.put("/my/account.json", headers=key, json=data)).status_code)
+            self.assertEqual(original, self._personal_values())
+            self.assertEqual(6, self.db.execute("SELECT COUNT(*) FROM tokens").fetchone()[0])
+            user_mail.initialize(self.path)
+            self.assertEqual(204, (await client.put("/my/account.json", headers=key, json=data)).status_code)
+            self.assertEqual([(41, "Red"), (42, "North")], self._personal_values()[:2])
+            self.assertEqual(3, self.db.execute("SELECT COUNT(*) FROM tokens").fetchone()[0])
+            self.assertEqual(3, self.db.execute("SELECT COUNT(*) FROM python_user_notifications").fetchone()[0])
 
     def _email_client(self, **options):
         return self._account_client(account_write_mode="api-key", account_email_mode="api-key", **options)
