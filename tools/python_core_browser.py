@@ -11,11 +11,13 @@ from html import escape
 from python_catalog import WriteOperation, browser_snapshot
 from python_core_auth import Caller
 from python_core_browser_sessions import (
-    COOKIE_PATTERN, cookie_header, csrf, end_session, local_user, new_session, password_due, rotate_session,
-    session_user, settings,
+    COOKIE_PATTERN, BrowserRedirect, BrowserSession, cookie_header, csrf, end_session, local_user, new_session,
+    password_due, rotate_session, session_user, settings,
 )
 from python_core_email_addresses import address_operation, address_page
 from python_core_issue_bulk_form import page
+from python_core_issue_list import ISSUE_LIST_PATH, read_issue_list
+from python_core_issue_view import read_issue_view
 from python_core_my_page import dashboard_fields, personal_page
 from python_core_personal_account import BrowserForm, _render, _save
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
@@ -197,8 +199,7 @@ def _account(db, user, fields, browser, language, host, now, dashboard):
     return _redirect("/my/account")
 
 
-def browser_request(database, host, path, method, credential, headers, body, language, attempts, address_route,
-                    personal, dashboard_mode):
+def _cookie(headers, credential):
     # Cross-origin navigation can omit Strict cookies. Do not overwrite an unseen session.
     if any(k == b"sec-fetch-site" and v not in (b"none", b"same-origin") for k, v in headers):
         raise ProjectUnavailable
@@ -208,6 +209,25 @@ def browser_request(database, host, path, method, credential, headers, body, lan
         if not match:
             raise ProjectUnavailable
         secret = match[1]
+    return secret
+
+
+def browser_issue_request(database, host, route, query, credential, headers, language, dashboard):
+    session = BrowserSession(host, _cookie(headers, credential), dashboard)
+    args = (database, route, query, False, "https://" + host.decode("ascii"), "none", language)
+    try:
+        if route.re is ISSUE_LIST_PATH:
+            doc = read_issue_list(*args, credential=None, session=session, creation_enabled=False, queries_enabled=True)
+        else:
+            doc = read_issue_view(*args, credential=None, session=session, downloads=False)
+    except BrowserRedirect as redirect:
+        return _redirect(redirect.path, redirect.cookie)
+    return _document(doc)
+
+
+def browser_request(database, host, path, method, credential, headers, body, language, attempts, address_route,
+                    personal, dashboard_mode, issue_links):
+    secret = _cookie(headers, credential)
     post = method == "POST"
     operation = WriteOperation.BROWSER_SESSION
     retry = path
@@ -270,7 +290,7 @@ def browser_request(database, host, path, method, credential, headers, body, lan
         if due and path != "/my/password":
             return _redirect("/my/password")
         if personal:
-            enabled = DASHBOARD_FEATURES
+            enabled = DASHBOARD_FEATURES | {"issue_links"} if issue_links else DASHBOARD_FEATURES
             if dashboard_mode == "edit":
                 enabled = enabled | {"preferences"}
             result = personal_page(db, Caller(user, None), personal, fields, language, enabled,
@@ -292,7 +312,8 @@ def browser_request(database, host, path, method, credential, headers, body, lan
             replacement = new_session(db, host, user, now) if change is WriteOperation.DELETE_EMAIL else None
             return _redirect(retry, replacement)
         if path == "/my/account":
-            return _account(db, user, fields, BrowserForm(token, api), language, host, now, dashboard_mode != "off")
+            return _account(db, user, fields, BrowserForm(token, api, issue_links), language, host, now,
+                            dashboard_mode != "off")
         if not post:
             return _document(_form(path, token, due=due))
         if path == "/my/password":

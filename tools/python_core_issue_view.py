@@ -212,13 +212,15 @@ def markup_files(files, thumbnails):
     return dict(images=image_index(files, thumbnails), attachments=attachments)
 
 
-def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails):
+def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails, *, session=None):
     reference = f'{issue["tracker"]["name"]} #{issue["id"]}'
     subject = escape(issue["subject"])
     badge = " · Private" if issue["is_private"] else ""
     ratio = issue["done_ratio"]
     if type(ratio) is not int or not 0 <= ratio <= 100:
         raise ValueError("Invalid issue progress")
+    if session:
+        actions.extend(session.navigation())
     links = "".join(f'<a href="{url}">{label}</a>' for url, label in actions)
     nav = f'<nav aria-label="Issue actions">{links}</nav>' if links else ""
     parts = [
@@ -258,12 +260,15 @@ def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails)
     if len(content) > MAX_OUTPUT:
         raise ValueError("Excessive issue output")
     policy = CSP + b" allow-downloads; img-src 'self'" if downloads else CSP
+    if session:
+        # Keep same-origin navigation for Strict cookies while forbidding scripts and forms.
+        policy += b" allow-same-origin; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
     return WikiDocument(content, "html", None, policy)
 
 
 def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
                     credential, downloads, wiki_enabled=False, editor_enabled=False, creation_enabled=False,
-                    time_enabled=False, time_writable=False, repository_enabled=False):
+                    time_enabled=False, time_writable=False, repository_enabled=False, session=None):
     if query:
         raise InvalidProjectQuery
     includes = b"include=children,journals" + (b",attachments" if downloads else b"")
@@ -271,8 +276,8 @@ def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
                       editor_enabled=editor_enabled, creation_enabled=creation_enabled,
                       time_enabled=time_enabled, time_writable=time_writable, repository_enabled=repository_enabled)
     issue, statuses, payload, actions, custom = read_issues(
-        path, route, includes, nometa, origin, thumbnails, language, credential=credential, render_detail=prepare,
+        path, route, includes, nometa, origin, thumbnails, language, credential=credential, render_detail=prepare, session=session,
     )
     # Release the snapshot before starting the isolated formatter.
     fragments = json.loads(_render(payload)) if payload else {}
-    return _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails)
+    return _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails, session=session)

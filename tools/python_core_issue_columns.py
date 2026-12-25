@@ -219,7 +219,7 @@ def _cell(name, row, settings, people, extra, thumbnails, *, links=True):
 
 
 def table(db, access, rows, settings, resolve, selected, custom, *, base, bulk_enabled=False, copy_enabled=False,
-          delete_enabled=False, thumbnails=None):
+          delete_enabled=False, thumbnails=None, menus=True):
     people, extras = _extras(db, access, rows, selected, resolve, custom)
     parts = ['<div class="results" tabindex="0" role="region" aria-label="Issues">'
              '<table><thead><tr><th scope="col" data-column="id">#</th>']
@@ -232,7 +232,7 @@ def table(db, access, rows, settings, resolve, selected, custom, *, base, bulk_e
         closed = " closed" if row["is_closed"] else ""
         private = '<span class="private">Private</span>' if row["is_private"] else ""
         checkbox = ""
-        if row["project_status"] == 1:
+        if menus and row["project_status"] == 1:
             available = ["menu"]
             if bulk_enabled and editable(access, row):
                 available.append("edit")
@@ -244,9 +244,11 @@ def table(db, access, rows, settings, resolve, selected, custom, *, base, bulk_e
             checkbox = (f'<input type="checkbox" name="ids[]" value="{iid}" aria-label="Select issue #{iid}" '
                         f'data-actions="{" ".join(available)}">')
         parts.append(f'<tr id="issue-{iid}" class="ticket{closed}"><th scope="row">'
-                     f'{checkbox}<a href="/issues/{iid}">#{iid}</a>{private} '
-                     f'<a class="open-menu" aria-label="Actions for issue #{iid}" '
-                     f'href="/issues/context_menu?ids%5B%5D={iid}&amp;back_url={base}">⋯</a></th>')
+                     f'{checkbox}<a href="/issues/{iid}">#{iid}</a>{private}')
+        if menus:
+            parts.append(f' <a class="open-menu" aria-label="Actions for issue #{iid}" '
+                         f'href="/issues/context_menu?ids%5B%5D={iid}&amp;back_url={base}">⋯</a>')
+        parts.append("</th>")
         for name, label in selected.items():
             content = _cell(name, row, settings, people, extras[iid], thumbnails)
             parts.append(f'<td data-column="{name}" data-label="{escape(label)}">{content}</td>')

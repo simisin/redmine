@@ -4069,6 +4069,174 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return self._local_password(), headers
 
+    def _browser_issue_login(self):
+        credentials = self._dashboard_login()
+        self.db.executescript("""
+            ALTER TABLE enumerations ADD COLUMN position_name TEXT DEFAULT 'default';
+            DELETE FROM settings WHERE name='text_formatting';
+            INSERT INTO settings VALUES('text_formatting','none');
+            UPDATE issues SET description='Read #5 or #2',rgt=6 WHERE id=1;
+            UPDATE issues SET root_id=1,parent_id=1,lft=2,rgt=3 WHERE id=2;
+            UPDATE issues SET root_id=1,parent_id=1,lft=4,rgt=5,subject='Visible child' WHERE id=5;
+            INSERT INTO journals VALUES(5,'Issue',1,23,'Restricted note','2025-01-06','2025-01-06',NULL,1);
+        """)
+        return credentials
+
+    async def test_browser_issue_routes_and_session_expiration(self):
+        password, (oauth, key) = self._browser_issue_login()
+        path = "/issues"
+        with self.assertRaises(ValueError):
+            self._account_client(browser_issue_mode="read")
+        with self.assertRaises(ValueError):
+            self._browser(browser_issue_mode="edit")
+        async with self._browser() as client:
+            await self._sign_in(client, password)
+            self.assertEqual(404, (await client.get(path)).status_code)
+        async with self._browser(browser_issue_mode="read", scheme="http") as client:
+            self.assertEqual(403, (await client.get(path)).status_code)
+        async with self._browser(browser_issue_mode="read") as client:
+            for url in (path, "/issues/1", "/issues.csv", "/projects/1/issues.pdf"):
+                self.assertEqual("/login", (await client.get(url)).headers["location"])
+            for headers in (key, oauth):
+                self.assertEqual(404, (await client.get(path, headers=headers)).status_code)
+            await self._sign_in(client, password)
+            self.assertIn('href="/issues"', (await client.get("/my/account")).text)
+            self.assertEqual(403, (await client.get(path, headers={"Sec-Fetch-Site": "cross-site"})).status_code)
+            for url in ("/issues.json", "/issues/1.xml", "/issues/1/edit", "/issues/gantt", "/issues/context_menu"):
+                self.assertIn((await client.get(url)).status_code, (403, 404))
+            for url in (path, "/issues/1", "/projects/1/issues", "/issues.csv"):
+                self.assertEqual(405, (await client.post(url)).status_code)
+            self.assertEqual(404, (await client.get("/%69ssues")).status_code)
+            self.assertEqual(400, (await client.get("/issues/1?include=children")).status_code)
+            self.assertEqual(404, (await client.get("/issues/999")).status_code)
+            self.db.executescript("UPDATE users SET must_change_passwd=1 WHERE id=21")
+            for url in (path, "/issues/1", "/issues.csv"):
+                self.assertEqual("/my/password", (await client.get(url)).headers["location"])
+            self.db.executescript("UPDATE users SET must_change_passwd=0,twofa_scheme='totp' WHERE id=21")
+            denied = await client.get("/issues/1")
+            self.assertEqual("/login", denied.headers["location"])
+            self.assertIn("Max-Age=0", denied.headers["set-cookie"])
+            self.db.executescript("UPDATE users SET twofa_scheme=NULL WHERE id=21")
+            await self._sign_in(client, password)
+            self.db.executescript("UPDATE tokens SET updated_on=datetime('now','-2 hours'), "
+                                  "created_on=datetime('now','-3 hours') WHERE action='session'")
+            self.assertEqual("/login", (await client.get(path)).headers["location"])
+
+    async def test_browser_issue_navigation_filters_and_history(self):
+        password, _ = self._browser_issue_login()
+        self.db.executescript("UPDATE settings SET value='0' WHERE name='rest_api_enabled'")
+        async with self._browser(mode="off", browser_dashboard_mode="read", browser_issue_mode="read") as client:
+            await self._sign_in(client, password)
+            dashboard = await client.get("/my/page")
+            self.assertIn('href="/issues"', dashboard.text)
+            self.assertIn('href="/issues/1"', dashboard.text)
+            for name in ("issuesassignedtome", "issuesreportedbyme"):
+                block = dashboard.text.split(f'id="block-{name}"')[1].split("</section>")[0]
+                link = html.unescape(block.split('href="')[1].split('"')[0])
+                listing = await client.get(link)
+                self.assertEqual(200, listing.status_code)
+                self.assertIn('id="issue-1"', listing.text)
+                self.assertNotIn('id="issue-2"', listing.text)
+                if name == "issuesreportedbyme":
+                    self.assertIn('name="author_id" value="me" checked', listing.text)
+                else:
+                    self.assertIn('value="priority:desc,updated_on:desc" selected', listing.text)
+            for url in ("/issues.html", "/projects/1/issues", "/issues?watcher_id=me",
+                        "/issues?q=Paint&c[]=subject&c[]=status", "/issues?assigned_to_id=me&sort=subject:asc"):
+                page = await client.get(url)
+                self.assertEqual(200, page.status_code, url)
+                self.assertIn('href="/issues/1"', page.text)
+                self.assertIn("private, no-store", page.headers["cache-control"])
+                for label in ("Hidden issue", "context_menu", "/board", "New issue", "Save query", "/gantt"):
+                    self.assertNotIn(label, page.text)
+            for query in ("author_id=23", "author_id=me&query_id=1", "sort=id:asc,id,id,id", "sort=unknown",
+                          "key=123", "assigned_to_id=me&assigned_to_id=me", "include=attachments"):
+                self.assertEqual(400, (await client.get("/issues?" + query)).status_code, query)
+            page = await client.get("/projects/1/issues?status_id=*&sort=id&per_page=1")
+            self.assertIn('rel="next"', page.text)
+            self.assertNotIn('id="issue-5"', page.text)
+            detail = await client.get("/issues/1.html")
+            self.assertEqual(200, detail.status_code)
+            for text in ("Paint &amp; &lt;test&gt;", "Visible child", "Public", 'href="/projects/1/issues"',
+                         'href="/my/page"', 'href="/issues/5"', 'href="/logout"'):
+                self.assertIn(text, detail.text)
+            for text in ("Hidden issue", "Restricted note", "Restricted change", "/attachments/", "/edit", 'href="/issues/2"'):
+                self.assertNotIn(text, detail.text)
+            policy = detail.headers["content-security-policy"]
+            self.assertIn("sandbox allow-same-origin", policy)
+            self.assertNotIn("allow-scripts", policy)
+            for url in ("/issues", "/issues/1"):
+                head = await client.head(url)
+                self.assertEqual((200, b""), (head.status_code, head.content))
+            self.assertEqual(403, (await client.get("/issues/2")).status_code)
+
+    async def test_browser_issue_activity_and_saved_query_links(self):
+        password, _ = self._browser_issue_login()
+        async with self._browser(browser_dashboard_mode="edit", browser_issue_mode="read") as client:
+            await self._sign_in(client, password)
+            for block in ("activity", "issuequery"):
+                await self._dashboard_post(client, "add_block", {"block": block})
+            await self._dashboard_post(client, "page", {
+                "settings[issuequery][query_id]": "1", "settings[issuequery][sort]": "subject:asc",
+            })
+            page = await client.get("/my/page")
+            self.assertEqual(200, page.status_code)
+            activity = page.text.split('id="block-activity"')[1].split("</section>")[0]
+            self.assertIn('href="/issues/1#change-1"', activity)
+            self.assertIn('class="time-entry', activity)
+            self.assertNotIn('href="/projects/', activity)
+            self.assertIn('id="change-1"', (await client.get("/issues/1")).text)
+            query = page.text.split('id="block-issuequery"')[1].split("</section>")[0]
+            link = html.unescape(query.split('href="')[1].split('"')[0])
+            self.assertEqual("/projects/1/issues?query_id=1&sort=subject%3Aasc", link)
+            result = await client.get(link)
+            self.assertEqual(200, result.status_code)
+            self.assertIn('value="subject:asc" selected', result.text)
+            self.assertIn('id="issue-1"', result.text)
+
+    async def test_browser_issue_exports_and_live_permission_changes(self):
+        password, _ = self._browser_issue_login()
+        self.db.executescript("UPDATE settings SET value='0' WHERE name='rest_api_enabled'")
+        async with self._browser(browser_issue_mode="read") as client:
+            await self._sign_in(client, password)
+            query = "/projects/1/issues"
+            csv = await client.get(query + ".csv?author_id=me&c[]=subject")
+            self.assertEqual(200, csv.status_code)
+            self.assertEqual("#,Subject\n1,Paint & <test>\n", csv.content.decode("utf-8-sig"))
+            self.assertIn("attachment", csv.headers["content-disposition"])
+            self.assertIn("no-store", csv.headers["cache-control"])
+            pdf = await client.get(query + ".pdf?query_id=1")
+            self.assertEqual(200, pdf.status_code)
+            self.assertTrue(pdf.content.startswith(b"%PDF-"))
+            self.assertIn("Project &amp; public", (await client.get(query)).text)
+            self.db.executescript("UPDATE queries SET visibility=0 WHERE id=1")
+            for suffix in ("", ".csv", ".pdf"):
+                denied = await client.get(query + suffix + "?query_id=1")
+                self.assertEqual(403, denied.status_code)
+                self.assertNotIn("content-disposition", denied.headers)
+            self.db.executescript("UPDATE roles SET permissions='--- []' WHERE id=9")
+            self.assertEqual(403, (await client.get("/issues/1")).status_code)
+            for url in ("/issues", "/issues.csv"):
+                result = await client.get(url)
+                self.assertNotIn("Paint", result.text)
+
+    async def test_browser_issue_headers_preserve_separate_permissions(self):
+        password, (oauth, key) = self._browser_issue_login()
+        async with self._browser(browser_issue_mode="read", issue_mode="oauth+api-key",
+                                 issue_write_mode="oauth+api-key", issue_update_mode="oauth+api-key") as client:
+            for headers in (oauth, key):
+                page = await client.get("/issues", headers=headers)
+                self.assertEqual(200, page.status_code)
+                self.assertIn("context_menu", page.text)
+                self.assertNotIn('href="/logout"', page.text)
+                rejected = await client.delete("/issues", headers=headers)
+                self.assertEqual("GET, HEAD, POST", rejected.headers["allow"])
+            await self._sign_in(client, password)
+            for headers in (oauth, key, {"X-Redmine-Switch-User": "other"}):
+                self.assertEqual(403, (await client.get("/issues", headers=headers)).status_code)
+            self.assertEqual("GET, HEAD", (await client.post("/issues")).headers["allow"])
+            self.assertNotIn("context_menu", (await client.get("/issues")).text)
+
     def _dashboard_form(self, page, action):
         self.assertEqual(200, page.status_code)
         form = page.text.split(f'<form method="post" action="/my/{action}">')[1].split("</form>")[0]

@@ -92,7 +92,7 @@ def atom_feed(origin, target, tail, title, items):
     return WikiDocument(content, "atom", None)
 
 
-def _timeline(items, zone, pid, *, links=True):
+def _timeline(items, zone, pid, *, links=True, issue_links=False):
     groups = defaultdict(lambda: defaultdict(list))
     for event in items:
         when = datetime.fromisoformat(event["datetime"]).astimezone(zone)
@@ -105,7 +105,7 @@ def _timeline(items, zone, pid, *, links=True):
                 prefix = escape(project["name"]) + " · " if pid != project["id"] else ""
                 css = event["type"] + (" related" if index else "")
                 title = escape(event["title"])
-                if links:
+                if links or (issue_links and event["url"].startswith("/issues/")):
                     title = f'<a href="{escape(event["url"])}">{title}</a>'
                 yield (f'<article class="{css}"><small><time datetime="{event["datetime"]}">{when:%H:%M}</time> '
                        f'{escape(event["author"])}</small><h3>{prefix}{title}</h3>')

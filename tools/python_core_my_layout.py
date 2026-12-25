@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 
 from python_core_issue_columns import LABELS
-from python_core_issues import SORTS
+from python_core_issues import valid_issue_order
 from python_core_projects import InvalidProjectQuery
 from python_core_user_preferences import _sections, write_sections
 from python_core_user_writes import _preferences
@@ -37,9 +37,7 @@ def _valid(block, key, value):
     if key == "columns":
         return value and len(value) == len(set(value)) and set(value) <= COLUMNS.keys()
     if key == "sort":
-        terms = value.split(",")
-        return 1 <= len(terms) <= 3 and all(
-            term.split(":")[0] in SORTS and re.fullmatch("[a-z_]+(?::asc|:desc)?", term) for term in terms)
+        return valid_issue_order(value)
     return False
 
 

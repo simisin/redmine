@@ -14,7 +14,7 @@ from python_core_issue_deletion import selected_ids
 from python_core_issue_form import destination_choices
 from python_core_issue_includes import _rows
 from python_core_issue_menu import MENU_SCRIPT, MENU_STYLE
-from python_core_issues import export_limit, gantt_allowed, read_issues, schedule_allowed
+from python_core_issues import export_limit, gantt_allowed, read_issues, schedule_allowed, valid_issue_order
 from python_core_projects import InvalidProjectQuery
 from python_core_queries import query_page
 from python_core_query_writes import rights
@@ -127,9 +127,13 @@ def _controls(db, base, params, limit, group, page_sizes, trackers, available, s
         sorts = {"": "Saved order", **SORT}
     else:
         parts.append(filter_controls(db, params, trackers))
+        if "author_id" in params:
+            parts.append('<label class="watch"><input type="checkbox" name="author_id" value="me" checked>Reported by me</label>')
         sorts = SORT
     sizes = {str(n): str(n) for n in sorted({*page_sizes, limit})}
     sort = params.get("sort", "" if "query_id" in params else "id:desc")
+    if sort not in sorts:
+        sorts = {sort: sort, **sorts}
     parts.append(_select("sort", "Sort within groups" if group else "Sort by", sorts, sort))
     parts.append(_select("per_page", "Per page", sizes, str(limit)))
     parts.append(_column_picker(available, selected))
@@ -170,19 +174,22 @@ def saved_links(db, access, pid, target, *, suffix="", css=""):
 
 
 def _render(db, access, pid, rows, settings, resolve, metadata, group, page_sizes, *,
-            params, creation_enabled, queries_enabled, query_writes, bulk_enabled, delete_enabled, thumbnails):
+            params, creation_enabled, queries_enabled, query_writes, bulk_enabled, delete_enabled, thumbnails, session):
     base = f"/projects/{pid}/issues" if pid else "/issues"
     title = "Issues"
     if pid:
         name = db.execute("SELECT name FROM projects WHERE id=?", (pid,)).fetchone()[0]
         title = _text(name, required=True) + " · Issues"
-    parts = [_start(title, STYLE + MENU_STYLE)]
+    parts = [_start(title, STYLE if session else STYLE + MENU_STYLE)]
+    if session:
+        links = "".join(f'<a href="{url}">{label}</a>' for url, label in session.navigation())
+        parts.append(f'<nav aria-label="Workspace">{links}</nav>')
     if pid:
         parts.append('<a href="/issues">All projects</a>')
     parts.append(f'<header><h1>{escape(title)}</h1>')
-    if pid:
+    if pid and not session:
         parts.append(f'<a href="{base}/board">Kanban</a><a href="{base}/backlog">Backlog</a>')
-    if "query_id" not in params or queries_enabled:
+    if not session and "author_id" not in params and ("query_id" not in params or queries_enabled):
         filters = {k: v for k, v in params.items() if k in FILTERS | {"query_id", "issue_id"}}
         if schedule_allowed(db, access, pid, "calendar"):
             suffix = "?" + escape(urlencode(filters)) if filters else ""
@@ -207,7 +214,8 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
                              (params["query_id"],)).fetchone()
             if rights(db, access, row["project_id"], row)[0]:
                 parts.append(f'<a href="/queries/{params["query_id"]}/edit">Edit query</a>')
-        elif "issue_id" not in params and rights(db, access, pid)[0]:
+        elif ("issue_id" not in params and "author_id" not in params and params.get("sort", "id") in SORT
+              and rights(db, access, pid)[0]):
             save_action = f"/projects/{pid}/queries/new" if pid else "/queries/new"
     parts.append("</header>")
     if queries_enabled:
@@ -218,12 +226,15 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     parts.append(_navigation(base, params, **metadata))
     if rows:
         parts.append(table(db, access, rows, settings, resolve, selected, custom, base=base, bulk_enabled=bulk_enabled,
-                           copy_enabled=bool(projects), delete_enabled=delete_enabled, thumbnails=thumbnails))
+                           copy_enabled=bool(projects), delete_enabled=delete_enabled, thumbnails=thumbnails,
+                           menus=session is None))
     else:
         parts.append("<p>No issues on this page.</p>")
     nonce = secrets.token_urlsafe(24)
-    parts.append(f'<script nonce="{nonce}">{SCRIPT.read_text(encoding="utf-8")}</script>'
-                 f'<script nonce="{nonce}">{MENU_SCRIPT.read_text(encoding="utf-8")}</script></main></body></html>')
+    parts.append(f'<script nonce="{nonce}">{SCRIPT.read_text(encoding="utf-8")}</script>')
+    if not session:
+        parts.append(f'<script nonce="{nonce}">{MENU_SCRIPT.read_text(encoding="utf-8")}</script>')
+    parts.append("</main></body></html>")
     content = "".join(parts).encode()
     if len(content) > MAX_OUTPUT:
         raise ValueError("Excessive issue list output")
@@ -268,37 +279,38 @@ def _parameters(query, *, form=False, fmt=None, extra=()):
 
 def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
                     credential, creation_enabled, queries_enabled, query_writes=False, bulk_enabled=False,
-                    delete_enabled=False, downloads=False):
+                    delete_enabled=False, downloads=False, session=None):
     fmt = route["format"]
-    params = _parameters(query, fmt=fmt, extra=("without_default",))
+    params = _parameters(query, fmt=fmt, extra=("without_default", "author_id"))
     bypass = params.pop("without_default", None)
     reset = params.pop("set_filter", None)
     if bypass not in (None, "1") or reset not in (None, "1"):
         raise InvalidProjectQuery
-    selection = FILTERS | {"query_id", "issue_id"}
+    selection = FILTERS | {"query_id", "issue_id", "author_id"}
     explicit = params.keys() & selection
     csv_options = export.options(params) if fmt == "csv" else None
     title = params.pop("query_name", "").strip()
     if len(title) > 255 or any(not char.isprintable() for char in title):
         raise InvalidProjectQuery
-    key, query_bytes, issue_ids = list_query(route, params)
+    key, query_bytes, issue_ids = list_query(route, params, dashboard=True)
     defaults = None if explicit or bypass or reset else params
     if defaults is None and not params.keys() & selection:
         params["without_default"] = "1"
     if fmt in ("csv", "pdf"):
         table = read_issues(path, {"id": None, "key": key}, query_bytes, False, origin, thumbnails,
-                            language, credential=credential, exporting=True, issue_ids=issue_ids,
+                            language, credential=credential, session=session, exporting=True, issue_ids=issue_ids,
                             default_list=defaults, render_list=partial(export.snapshot, params=params, title=title))
         return export.document(table, fmt, csv_options)
     # Preserve only user-supplied filters in links, never a saved query's expanded predicates.
     render = partial(_render, params=params, creation_enabled=creation_enabled, queries_enabled=queries_enabled,
                      query_writes=query_writes, bulk_enabled=bulk_enabled, delete_enabled=delete_enabled,
-                     thumbnails=thumbnails if downloads else None)
+                     thumbnails=thumbnails if downloads else None, session=session)
     return read_issues(path, {"id": None, "key": key}, query_bytes, False, origin, thumbnails,
-                       language, credential=credential, render_list=render, issue_ids=issue_ids, default_list=defaults)
+                       language, credential=credential, render_list=render, issue_ids=issue_ids, default_list=defaults,
+                       session=session)
 
 
-def list_query(route, params):
+def list_query(route, params, *, dashboard=False):
     if route["key"] and "project_id" in params:
         raise InvalidProjectQuery
     key = params.pop("project_id", route["key"])
@@ -310,12 +322,14 @@ def list_query(route, params):
         params["limit"] = params.pop("per_page")
     if "set_filter" in params and (params.pop("set_filter") != "1" or "issue_id" not in params):
         raise InvalidProjectQuery
-    if "query_id" in params and params.keys() & (FILTERS | {"issue_id"}):
+    if "query_id" in params and params.keys() & (FILTERS | {"issue_id", "author_id"}):
         raise InvalidProjectQuery
     for name in ("assigned_to_id", "q", "sort", "priority_id", "tracker_id"):
         if params.get(name) == "":
             del params[name]
-    if (params.get("sort", "id:desc") not in SORT or params.get("watcher_id", "me") != "me"
+    sort = params.get("sort", "id:desc")
+    if (sort not in SORT and not (dashboard and valid_issue_order(sort))
+            or params.get("author_id", "me") != "me" or params.get("watcher_id", "me") != "me"
             or params.get("assigned_to_id", "me") not in ("me", "*", "!*")
             or len(params.get("q", "")) > 128):
         raise InvalidProjectQuery

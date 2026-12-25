@@ -128,7 +128,7 @@ def _render(db, context, policy, language, enabled, layout, token, allowed, quer
     for feature, path, label in (("directory", "projects", "Projects"), ("issues", "issues", "Issues"),
                                  ("activity", "activity", "Activity"), ("time_entries", "time_entries", "Spent time"),
                                  ("account", "my/account", "My account")):
-        if feature in enabled and (not form_token or feature == "account"):
+        if feature in enabled and (not form_token or feature == "account" or feature == "issues" and "issue_links" in enabled):
             parts.append(f'<a href="/{path}">{label}</a>')
     if form_token:
         parts.append('<a href="/logout">Sign out</a>')
