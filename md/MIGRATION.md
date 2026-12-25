@@ -569,6 +569,32 @@ Before enabling writes, prepare [content notifications](#news-and-document-notif
 as applicable. Local edits can enqueue events with REST disabled. Check
 worker requirements and verify delivery separately before relying on it.
 
+### Browser Git repositories
+
+Enable [browser projects](#browser-projects) on a plugin-free SQLite copy
+and configure the [standalone Git mirror registry](#standalone-repository-browser)
+on Linux. Set `REDMINE_PYTHON_CORE_BROWSER_REPOSITORY_MODE=read` and restart.
+The default is `off`. This local HTTPS session mode works with REST disabled.
+Header clients still need separate repository and issue settings.
+
+Open **Repository** to view the default mirror. When no default is set,
+the browser selects the first repository by ID. The selected repository
+must be eligible for synchronized browsing. Use **Switch repository** to select another registered mirror in the same
+project. The list checks up to 256 other imported repositories. Open a
+revision to compare files, inspect changes, download patches or follow
+the history. Source access and changeset access use distinct project
+permissions. The browser follows the last completed import even if the
+mirror already contains newer commits. It never starts a fetch.
+
+Enable [browser issue reads](#browser-issue-reads) for links in both
+directions. To let users with `manage_related_issues` add or remove
+references on an active project, select `read+links`. Open **Commit**,
+enter a visible issue number and select **Link issue**. A stale list
+returns 409. Reload the revision before resubmitting. Local forms require
+same-origin POSTs and an action-specific token. The JSON and XML write
+routes remain header-only. Restore `read` to disable manual changes or
+`off` to disable browser repository access, then restart.
+
 ### Browser issue reads
 
 After setting up [local browser sign-in](#local-browser-authentication), set
@@ -2064,6 +2090,8 @@ Pull or merge requests require their own normalized, versioned model and periodi
 The current safe subset accepts a verified GitHub, GitLab, Bitbucket Cloud, or Azure DevOps push. First sync activation binds a fresh repository with no existing Changesets. A deleted connection can be replaced before its first import while the repository remains empty; after imported history exists, replacement requires a valid checkpoint and matching Changeset. Only one enabled connection may bind that repository, and receipt-only connections cannot be promoted through validation-skipping saves. The repository row stores a durable ref/SHA checkpoint that survives connection replacement; the private bridge advances it atomically with verified delivery completion. A previously imported delivery may be satisfied from an existing Changeset without advancing the checkpoint. Worker and Rails mirror validation reject grafts, shallow repositories, alternate object stores, and replacement refs; Git replacement objects and lazy object fetches are disabled for worker checks and the isolated Rails bridge process. Provision a complete local mirror, not a partial clone. The mirror must have one local head matching the verified ref/SHA. GitLab, Bitbucket Cloud, and Azure DevOps additionally require a before SHA: a nonzero value must be an ancestor of that exact head, and an all-zero value denotes branch creation. The operator updater and worker take the same mirror-directory lock. Force pushes, branch deletion, automatic missed-event reconciliation, automatic fetching, and multi-host workers remain outside this subset.
 
 ### Standalone repository browser
+
+For local sessions, see [browser Git repositories](#browser-git-repositories).
 
 On Linux, set `REDMINE_PYTHON_CORE_REPOSITORY_MODE` to `oauth` or `oauth+api-key`
 on the HTTPS application. It defaults to `off`. Supply the worker's

@@ -107,7 +107,7 @@ def _statistics(db, access, pid, policy):
     return "".join(parts)
 
 
-def _navigation(db, pid, context, enabled):
+def _navigation(db, pid, context, enabled, *, browser):
     links = {}
     for kind, label, suffix in (
         ("activity", "Activity", "activity"), ("issues", "Issues", "issues"),
@@ -123,7 +123,7 @@ def _navigation(db, pid, context, enabled):
                     "SELECT 1 FROM enabled_modules WHERE project_id=? AND name='wiki'", (pid,)).fetchone():
                 continue
         elif kind == "repository":
-            if not has_repository(db, pid, context.access):
+            if not has_repository(db, pid, context.access, browser=browser):
                 continue
         elif kind == "settings":
             if not context.access.permits(pid, "edit_project"):
@@ -139,7 +139,7 @@ def overview(db, caller, project, language, enabled, jump, policy, bookmark, ses
     url = base(project)
     tree = scope(db, caller, pid, True)
     context = tree if policy.get("display_subprojects_issues", "1") == "1" else scope(db, caller, pid, False)
-    links = _navigation(db, pid, context, enabled)
+    links = _navigation(db, pid, context, enabled, browser=session is not None)
     if session:
         if "settings" in links and (project["status"] != 1 or not permitted(db, caller, pid, "edit_project")):
             links.pop("settings", None)

@@ -17,6 +17,13 @@ from tools import git_host_rails_broker_client as broker
 from python_core_git_sync import NativeSync
 from python_core_git_changesets import _heads, _parse, history
 
+DELIVERY_SCHEMA = """
+CREATE TABLE git_host_connections(id,project_id,repository_id,active,sync_enabled,provider,
+    provider_instance,external_repository_id);
+CREATE TABLE git_host_deliveries(id INTEGER PRIMARY KEY,git_host_connection_id,delivery_id,body_sha256,received_at,
+    sync_status,ref,before_sha,after_sha,attempt_count INTEGER DEFAULT 0,next_retry_at,processed_at,last_error_code);
+"""
+
 SCHEMA = """
 CREATE TABLE settings(name,value);
 CREATE TABLE schema_migrations(version);
@@ -27,10 +34,7 @@ CREATE TABLE email_addresses(user_id,address);
 CREATE TABLE issues(id,project_id,status_id);
 CREATE TABLE repositories(id,project_id,type,url,root_url,path_encoding,extra_info,
     git_host_reference_only,git_host_checkpoint_ref,git_host_checkpoint_sha);
-CREATE TABLE git_host_connections(id,project_id,repository_id,active,sync_enabled,provider,
-    provider_instance,external_repository_id);
-CREATE TABLE git_host_deliveries(id INTEGER PRIMARY KEY,git_host_connection_id,delivery_id,body_sha256,received_at,
-    sync_status,ref,before_sha,after_sha,attempt_count INTEGER DEFAULT 0,next_retry_at,processed_at,last_error_code);
+""" + DELIVERY_SCHEMA + """
 CREATE TABLE changesets(id INTEGER PRIMARY KEY,repository_id,revision,scmid,committer,committed_on,
     commit_date,comments,user_id,UNIQUE(repository_id,revision));
 CREATE TABLE changeset_parents(changeset_id,parent_id);

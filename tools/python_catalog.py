@@ -1099,6 +1099,7 @@ def browser_snapshot(path: Path, operation: WriteOperation):
                      WriteOperation.CREATE_VERSION, WriteOperation.UPDATE_VERSION, WriteOperation.DELETE_VERSION,
                      WriteOperation.CLOSE_VERSIONS, WriteOperation.CREATE_CATEGORY, WriteOperation.UPDATE_CATEGORY,
                      WriteOperation.DELETE_CATEGORY, WriteOperation.UPLOAD_FILES, WriteOperation.REMOVE_FILE,
+                     WriteOperation.LINK_CHANGESET, WriteOperation.UNLINK_CHANGESET,
                      WriteOperation.CREATE_NEWS, WriteOperation.UPDATE_NEWS, WriteOperation.DELETE_NEWS,
                      WriteOperation.CREATE_NEWS_COMMENT, WriteOperation.DELETE_NEWS_COMMENT, WriteOperation.UPLOAD_NEWS,
                      WriteOperation.CREATE_DOCUMENT, WriteOperation.UPDATE_DOCUMENT, WriteOperation.DELETE_DOCUMENT,

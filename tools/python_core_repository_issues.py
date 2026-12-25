@@ -10,7 +10,7 @@ from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUn
 from python_core_wiki_editor import FORM_POLICY
 from python_core_wiki_export import WikiDocument
 from python_core_wiki_render import _start
-from python_core_workflow_forms import form
+from python_core_workflow_forms import project_action, project_form
 from python_core_writes import (
     FieldError, WriteResponse, check_form_request, decode_body, identifier, unique_fields, validation_errors,
 )
@@ -76,7 +76,7 @@ def _version(repo, change, issues):
                     tuple(_id(row["id"]) for row in issues))
 
 
-def related(db, caller, repo, change, url, writable):
+def related(db, caller, repo, change, url, writable, session=None):
     issues = _issues(db, caller, change=change)
     manage = writable and repo.manage and caller.permits_scope("view_issues")
     if not issues and not manage:
@@ -88,14 +88,14 @@ def related(db, caller, repo, change, url, writable):
         parts.append(f'<li id="related-issue-{iid}"><a href="/issues/{iid}">'
                      f'{escape(row["tracker"])} #{iid} · {escape(row["subject"])}</a>')
         if manage:
-            parts.append(form(f"{url}/issues/{iid}", token, "delete")
+            parts.append(project_form(f"{url}/issues/{iid}", token, session, "delete")
                          + f'<button aria-label="Unlink issue {iid}">Unlink</button></form>')
         parts.append("</li>")
     parts.append("</ul>")
     if len(issues) > MAX_ROWS:
         parts.append(f"<p>Showing the first {MAX_ROWS} related issues.</p>")
     if manage:
-        parts.append(form(url + "/issues", token)
+        parts.append(project_form(url + "/issues", token, session)
                      + '<label for="issue-id">Issue number</label>'
                      '<input id="issue-id" name="issue_id" placeholder="#123" required maxlength="20" '
                      'pattern="#?[1-9][0-9]{0,18}"><button>Link issue</button></form>')
@@ -111,9 +111,11 @@ def _xml(root):
     return _xml(root[0])
 
 
-def submission(route, method, headers, body, host):
+def submission(route, method, headers, body, host, session=None):
     api = route["format"]
     remove = route["iid"]
+    if session and (api or method != "POST"):
+        raise ProjectUnavailable
     if not api:
         check_form_request(headers, host)
     elif any((k == b"origin" and v.lower() != b"https://" + host)
@@ -125,7 +127,7 @@ def submission(route, method, headers, body, host):
             raise InvalidProjectQuery
         return operation, identifier(remove), None
     params = decode_body(headers, body, json_fields=lambda data: data, xml_fields=_xml,
-                         form_fields=unique_fields, max_form_fields=2)
+                         form_fields=unique_fields, max_form_fields=3 if session else 2)
     if not isinstance(params, dict):
         raise InvalidProjectQuery
     token = None
@@ -133,6 +135,9 @@ def submission(route, method, headers, body, host):
         token = params.pop("revision", None)
         if not token:
             raise InvalidProjectQuery
+        if session:
+            action = project_action(route[0], "delete" if remove else "post", token)
+            session.check_form_token(action, params.pop("authenticity_token", ""))
     if remove:
         if params != {"_method": "delete"}:
             raise InvalidProjectQuery

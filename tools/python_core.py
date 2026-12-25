@@ -141,7 +141,7 @@ class PythonCore:
                  relation_mode: str = "off", category_mode: str = "off", version_mode: str = "off",
                  wiki_mode: str = "off", wiki_write_mode: str = "off", wiki_action_mode: str = "off",
                  directory_mode: str = "off", project_admin_mode: str = "off", project_delete_mode: str = "off",
-                 repository_mode: str = "off", repository_write_mode: str = "off",
+                 repository_mode: str = "off", repository_write_mode: str = "off", browser_repository_mode: str = "off",
                  registry: Path | None = None, mirror_root: Path | None = None,
                  browser_dashboard_mode: str = "off", browser_issue_mode: str = "off",
                  browser_agile_mode: str = "off",
@@ -305,7 +305,14 @@ class PythonCore:
         self.directory_mode = directory_mode
         self.project_admin_mode = project_admin_mode
         self.project_delete_mode = project_delete_mode
-        if repository_mode != "off" and (not registry or not mirror_root):
+        if browser_repository_mode not in ("off", "read", "read+links"):
+            raise ValueError("Invalid browser repository mode")
+        if browser_repository_mode != "off" and not self.browser_projects:
+            raise ValueError("Browser repositories require browser projects")
+        if browser_repository_mode == "read+links" and not self.browser_issues:
+            raise ValueError("Browser revision links require browser issue reads")
+        self.browser_repository_mode = browser_repository_mode
+        if (repository_mode != "off" or browser_repository_mode != "off") and (not registry or not mirror_root):
             raise ValueError("The repository browser requires a registry and a mirror root")
         self.repository_mode = repository_mode
         self.repository_write_mode = repository_write_mode
@@ -474,9 +481,14 @@ class PythonCore:
         deletion = deletion_route(path, method) if self.project_delete_mode != "off" else None
         if directory or management or deletion:
             settings = None
-        repository = REPOSITORY.fullmatch(path) if self.repository_mode != "off" else None
-        related = (CHANGESET_LINK.fullmatch(path) if self.repository_mode != "off"
-                   and self.repository_write_mode != "off" and self.issue_mode != "off" else None)
+        use_repository = use_projects and self.browser_repository_mode != "off"
+        use_links = use_repository and self.browser_repository_mode == "read+links"
+        repository = REPOSITORY.fullmatch(path) if use_repository or self.repository_mode != "off" else None
+        api_links = "off" not in (self.repository_mode, self.repository_write_mode, self.issue_mode)
+        related = CHANGESET_LINK.fullmatch(path) if use_links or api_links else None
+        browser_link = related and use_links and not related["format"]
+        if not browser_link and not api_links:
+            related = None
         overview = OVERVIEW.fullmatch(path) if use_projects or self.overview_mode != "off" else None
         if overview and not overview["bookmark"] and method not in ("GET", "HEAD"):
             overview = None
@@ -618,7 +630,7 @@ class PythonCore:
             browser_wiki = editor
         elif use_wiki and wiki_view and (reader is read_wiki_view or not linked["format"]):
             browser_wiki = linked
-        browser_editor = browser_editor or browser_wiki
+        browser_editor = browser_editor or browser_wiki or browser_link or (use_repository and repository)
         if wiki_view and not browser_wiki and self.wiki_mode == "off":
             return await respond(404)
         wiki_route = wiki_stream or editor or wiki_admin or wiki_action or (linked if reader is read_wiki or wiki_view else None)
@@ -1098,6 +1110,8 @@ class PythonCore:
                             enabled.add("wiki")
                         if use_files:
                             enabled.add("files")
+                        if use_repository:
+                            enabled.add("repository")
                         if "create" in self.browser_projects:
                             enabled.add("creation")
                         if "preferences" in self.browser_projects:
@@ -1116,6 +1130,7 @@ class PythonCore:
                         status, content, extra = await asyncio.to_thread(
                             browser_issue_request, self.database, session, browser_route, raw_query, headers, language,
                             self.browser_agile_mode, self.browser_writes, method, bytes(payload), self.files, self.thumbnails,
+                            repository_enabled=use_repository,
                         )
                         return await respond(status, content, extra)
                     if browser:
@@ -1145,18 +1160,24 @@ class PythonCore:
                         return await respond(result.status, result.body, result.response_headers(fmt))
                     if related:
                         result = await asyncio.to_thread(
-                            change_repository, self.database, credential, related, method, raw_query, headers, bytes(payload),
-                            self.host, language, self.registry, self.mirror_root,
+                            change_repository, self.database, None if session else credential, related, method,
+                            raw_query, headers, bytes(payload), self.host, language, self.registry, self.mirror_root,
+                            session=session,
                         )
+                        if session:
+                            return await respond(*browser_response(result, workspace=session))
                         if isinstance(result, WikiDocument):
                             return await respond(result.status, result.content, result.headers())
                         return await respond(result.status, result.body, result.response_headers(related["format"]))
                     if repository:
                         body, extra = await asyncio.to_thread(
-                            read_repository, self.database, credential, repository, raw_query,
-                            self.registry, self.mirror_root, _accepts(self.overview_mode, header),
-                            issues=_accepts(self.issue_mode, header), writable=_accepts(self.repository_write_mode, header),
+                            read_repository, self.database, None if session else credential, repository, raw_query,
+                            self.registry, self.mirror_root, True if session else _accepts(self.overview_mode, header),
+                            issues=self.browser_issues if session else _accepts(self.issue_mode, header),
+                            writable=use_links if session else _accepts(self.repository_write_mode, header), session=session,
                         )
+                        if session:
+                            extra.append((b"referrer-policy", b"same-origin"))
                         return await respond(200, body, extra)
                     if file_page or roadmap:
                         file_writes = (self.files is not None and _accepts(self.file_write_mode, header)
@@ -1651,6 +1672,7 @@ def create_app() -> PythonCore:
         project_delete_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_DELETE_MODE", "off"),
         project_admin_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_ADMIN_MODE", "off"),
         directory_mode=os.environ.get("REDMINE_PYTHON_CORE_DIRECTORY_MODE", "off"),
+        browser_repository_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_REPOSITORY_MODE", "off"),
         repository_mode=os.environ.get("REDMINE_PYTHON_CORE_REPOSITORY_MODE", "off"),
         repository_write_mode=os.environ.get("REDMINE_PYTHON_CORE_REPOSITORY_WRITE_MODE", "off"),
         registry=Path(registry) if (registry := os.environ.get("REDMINE_GIT_SYNC_REGISTRY")) else None,
