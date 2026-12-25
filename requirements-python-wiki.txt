@@ -1,5 +1,5 @@
 # Optional standalone Wiki rendering and authenticated thumbnails.
 Pillow==13.0.0
 markdown-it-py==4.4.0
-textile==4.0.5
+textile==4.0.6
 weasyprint==70.0
