@@ -9,7 +9,6 @@ from pathlib import Path
 
 from python_catalog import MAX_ROWS
 from python_core_attachments import thumbnail_kind
-from python_core_auth import authenticated_snapshot
 from python_core_content_writes import _authorize, _content_settings, _uploads
 from python_core_issue_fields import custom_controls, custom_html
 from python_core_issue_form import can_edit, controls, parent_value, transfer_choices
@@ -18,14 +17,14 @@ from python_core_issue_new import CONTEXT, draft
 from python_core_issue_updates import editor_context, issue_source, update_issue, visible_source
 from python_core_issue_view import issue_markup
 from python_core_issue_writes import create_issue
-from python_core_issues import project_access
+from python_core_issues import editor_snapshot, project_access
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable, query_parameters
 from python_core_time_policy import default_activity
 from python_core_wiki_editor import EDITOR_STYLE, FORM_POLICY
 from python_core_wiki_export import WikiDocument, _render, wiki_format
 from python_core_wiki_render import MAX_OUTPUT, _start
 from python_core_write_fields import decode_creation
-from python_core_writes import WriteResponse, decode_body, identifier, unique_fields
+from python_core_writes import WriteResponse, check_form_request, decode_body, identifier, unique_fields
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
@@ -36,7 +35,7 @@ ISSUE_NEW_PATH = re.compile(
 )
 SCRIPT = Path(__file__).with_suffix(".js")
 STYLE = """
-main{box-shadow:0 2px 12px #162f4712}header{border-bottom:1px solid #dbe4ec;margin-bottom:1.5rem}
+nav{display:flex;flex-wrap:wrap;gap:1rem;margin-bottom:1rem}main{box-shadow:0 2px 12px #162f4712}header{border-bottom:1px solid #dbe4ec;margin-bottom:1.5rem}
 header h1{font-size:1.55rem;margin:.45rem 0 1rem}header a{font-weight:600}
 fieldset{border-radius:.65rem;padding:1rem;margin:0}legend{font-weight:700;color:#224f73;padding:0 .35rem}
 .grid{display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(min(15rem,100%),1fr))}
@@ -118,7 +117,7 @@ def new_preview(query):
     return "issue_id" not in params and "project_id" in params
 
 
-def _new_form(path, route, credential, query, method, headers, body, files):
+def _new_form(path, route, credential, query, method, headers, body, files, session):
     params = query_parameters(query, {*CONTEXT, "copy_from", "lock_version", "issue[tracker_id]",
                                       "issue[status_id]", "issue[parent_issue_id]"})
     parent = params.pop("issue[parent_issue_id]", None)
@@ -144,7 +143,7 @@ def _new_form(path, route, credential, query, method, headers, body, files):
         raise InvalidProjectQuery
     if route["key"] and route["key"] != str(key):
         raise InvalidProjectQuery
-    with authenticated_snapshot(path, credential) as (db, caller):
+    with editor_snapshot(path, credential, session) as (db, caller):
         result = draft(db, caller, str(key) if key is not None else None, params, files is not None)
         if result is None:
             return WriteResponse(409)
@@ -155,19 +154,26 @@ def _new_form(path, route, credential, query, method, headers, body, files):
                     or source["was_closed"]):
                 raise ProjectUnavailable
             issue["parent_issue_id"] = str(source["id"])
-        return _form(project, issue, fields, wiki_format(db), None, custom, selection)
+        return _form(project, issue, fields, wiki_format(db), None, custom, selection, session)
 
 
 def issue_editor(path, route, method, credential, query, headers, body, language, *,
-                 host, files, downloads, thumbnails, allow_time, wiki_enabled, creating=False):
+                 host, files, downloads, thumbnails, allow_time, wiki_enabled, creating=False, session=None):
     origins = [value.lower() for name, value in headers if name == b"origin"]
     if origins and origins != [b"https://" + host]:
         raise ProjectUnavailable
+    if session is not None and method == "POST":
+        check_form_request(headers, host, content_type=b"application/json")
+        tokens = [value for name, value in headers if name == b"x-csrf-token"]
+        if len(tokens) != 1 or not tokens[0].isascii() or not query.isascii():
+            raise ProjectUnavailable
+        action = route.string + ("?" + query.decode("ascii") if route["preview"] else "")
+        session.check_form_token(action, tokens[0].decode("ascii"))
     if creating and not route["preview"]:
         if route["new"] or route["copy"]:
-            return _new_form(path, route, credential, query, method, headers, body, files)
+            return _new_form(path, route, credential, query, method, headers, body, files, session)
         return create_issue(path, {"key": route["key"], "format": "json"}, method, credential, query, headers,
-                            body, language, files=files, host=host, thumbnails=thumbnails, editor=True)
+                            body, language, files=files, host=host, thumbnails=thumbnails, editor=True, session=session)
     if route["preview"]:
         params = query_parameters(query, {"issue_id", "project_id"})
         iid = None if creating else identifier(params.get("issue_id"))
@@ -175,8 +181,8 @@ def issue_editor(path, route, method, credential, query, headers, body, language
         iid = identifier(route["id"])
         if method == "POST":
             return update_issue(path, {"id": iid, "format": "json"}, "PATCH", credential, query, headers,
-                                body, language, files=files, allow_time=allow_time, editor=True)
-    with authenticated_snapshot(path, credential) as (db, caller):
+                                body, language, files=files, allow_time=allow_time, editor=True, session=session)
+    with editor_snapshot(path, credential, session) as (db, caller):
         if creating:
             project, _ = _authorize(db, caller, params["project_id"], "issue_tracking", "add_issues")
             access = project_access(db, caller=caller, project_id=project["id"])
@@ -211,7 +217,7 @@ def issue_editor(path, route, method, credential, query, headers, body, language
                 selection["tracker_id"] = target["tracker_id"]
             if "status_id" in params and (selection or status["id"] != issue["status_id"]):
                 selection["status_id"] = status["id"]
-            return _form(target_project, target, fields, wiki_format(db), activity, custom, selection)
+            return _form(target_project, target, fields, wiki_format(db), activity, custom, selection, session)
     fragment = json.loads(_render(payload))["preview"] if payload else ""
     content = fragment.encode() or b'<p class="empty-preview">Nothing to preview</p>'
     return WikiDocument(content, "html", None, FORM_POLICY + b"; img-src 'self'")
@@ -239,7 +245,7 @@ def _textarea(field, label, text, rows):
 <section id="preview_{field}" class="preview wiki" aria-label="{label} preview" hidden></section></div>"""
 
 
-def _form(project, issue, fields, formatting, activity, custom, selection):
+def _form(project, issue, fields, formatting, activity, custom, selection, session):
     creating = issue["id"] is None
     iid = "" if creating else _id(issue["id"])
     source = fields.get("copy_from")
@@ -264,11 +270,19 @@ def _form(project, issue, fields, formatting, activity, custom, selection):
         cancel = "Cancel"
         caption = f"{name} / #{iid}"
         save = "Save changes"
-    parts = [_start(heading, EDITOR_STYLE + STYLE), f"""
+    tokens = nav = ""
+    if session is not None:
+        if creating and not source:
+            back, cancel = action, "Cancel"
+        target = f'project_id={_id(project["id"])}' if creating else f"issue_id={iid}"
+        preview = session.form_token("/issues/preview?" + target)
+        tokens = f' data-save-token="{session.form_token(action)}" data-preview-token="{preview}"'
+        nav = session.workspace_nav()
+    parts = [_start(heading, EDITOR_STYLE + STYLE), nav, f"""
 <header><a href="{back}">{caption}</a>
 <h1>{heading}</h1><p>{title}</p></header>
 <form id="issue-form" action="{action}" method="post" data-issue="{iid}" data-copy-from="{source or ''}"
-      data-selection="{escape(json.dumps(selection))}">"""]
+      data-selection="{escape(json.dumps(selection))}"{tokens}>"""]
     if version is not None:
         parts.append(f'<input type="hidden" id="issue_lock_version" name="issue[lock_version]" value="{version}">')
     parts.append("<noscript>Enable JavaScript to preview and save changes.</noscript>")

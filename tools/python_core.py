@@ -139,6 +139,7 @@ class PythonCore:
                  registry: Path | None = None, mirror_root: Path | None = None,
                  browser_dashboard_mode: str = "off", browser_issue_mode: str = "off",
                  browser_agile_mode: str = "off",
+                 browser_issue_write_mode: str = "off",
                  my_page_mode: str = "off", overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
                  forum_mode: str = "off", forum_write_mode: str = "off",
                  news_mode: str = "off", document_mode: str = "off",
@@ -202,6 +203,11 @@ class PythonCore:
         if browser_agile_mode != "off" and not self.browser_issues:
             raise ValueError("Browser agile pages require browser issue reads")
         self.browser_agile_mode = browser_agile_mode
+        if browser_issue_write_mode not in ("off", "create", "update", "create+update"):
+            raise ValueError("Invalid browser issue write mode")
+        if browser_issue_write_mode != "off" and not self.browser_issues:
+            raise ValueError("Browser issue changes require browser issue reads")
+        self.browser_writes = frozenset(browser_issue_write_mode.split("+")) - {"off"}
         self.account_mode = account_mode
         self.profile_mode = profile_mode
         self.watcher_mode = watcher_mode
@@ -427,12 +433,15 @@ class PythonCore:
         menu = self.issue_mode != "off" and (path == "/issues/context_menu" or menu_watch)
         issue_form = bulk = None
         creating = False
-        if self.issue_mode != "off":
-            if self.issue_update_mode != "off":
+        session_issues = self.browser_issues and not header_auth
+        can_update = "update" in self.browser_writes if session_issues else self.issue_update_mode != "off"
+        can_create = "create" in self.browser_writes if session_issues else self.issue_write_mode != "off"
+        if self.issue_mode != "off" and (self.issue_update_mode != "off" or self.issue_write_mode != "off"):
+            bulk = BULK_PATH.fullmatch(path)
+        if session_issues or self.issue_mode != "off":
+            if can_update:
                 issue_form = ISSUE_EDITOR_PATH.fullmatch(path)
-            if self.issue_update_mode != "off" or self.issue_write_mode != "off":
-                bulk = BULK_PATH.fullmatch(path)
-            if not delete_form and self.issue_write_mode != "off" and (not issue_form or issue_form["preview"]):
+            if not delete_form and can_create and (not issue_form or issue_form["preview"]):
                 candidate = ISSUE_NEW_PATH.fullmatch(path)
                 if candidate and (not candidate["preview"] or
                                   not candidate["key"] and new_preview(scope.get("query_string", b""))):
@@ -467,11 +476,12 @@ class PythonCore:
         raw = scope.get("raw_path", expected)
         wiki_view = linked and reader in (read_wiki_history, read_wiki_view)
         issue_view = linked and reader in (read_issue_view, read_issue_list, read_gantt, read_calendar)
-        browser_issue = self.browser_issues and not header_auth and issue_view and (
+        browser_issue = session_issues and issue_view and (
             self.browser_schedules or reader in (read_issue_list, read_issue_view)
         )
-        browser_route = browser_agile or (linked if browser_issue else None)
-        if browser_issue and method not in ("GET", "HEAD"):
+        browser_form = issue_form if session_issues and path != "/issues" else None
+        browser_route = browser_agile or browser_form or (linked if browser_issue else None)
+        if browser_issue and not browser_form and method not in ("GET", "HEAD"):
             return await respond(405, extra=((b"allow", b"GET, HEAD"),))
         if issue_view and not browser_issue and self.issue_mode == "off":
             return await respond(404)
@@ -594,6 +604,13 @@ class PythonCore:
         elif query_form:
             if not (query_form["new"] or query_form["edit"]):
                 allowed = ("POST", "PATCH", "PUT", "DELETE") if query_form["id"] else ("POST",)
+        elif browser_form:
+            if browser_form["preview"]:
+                allowed = ("POST",)
+            elif not creating:
+                allowed += ("POST",)
+            elif not (browser_form["new"] or browser_form["copy"]):
+                allowed = ("POST",)
         elif creating and not (issue_form["preview"] or issue_form["new"] or issue_form["copy"]):
             allowed += ("POST",)
         elif creating and issue_form["copy"]:
@@ -854,7 +871,8 @@ class PythonCore:
                     if browser_route:
                         status, content, extra = await asyncio.to_thread(
                             browser_issue_request, self.database, self.host, browser_route, raw_query, credential, headers,
-                            language, dashboard_enabled, self.browser_schedules, self.browser_agile_mode, method, bytes(payload),
+                            language, dashboard_enabled, self.browser_schedules, self.browser_agile_mode,
+                            self.browser_writes, method, bytes(payload),
                         )
                         return await respond(status, content, extra)
                     if browser:
@@ -1306,6 +1324,7 @@ def create_app() -> PythonCore:
         browser_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MODE", "off"),
         browser_dashboard_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE", "off"),
         browser_issue_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_MODE", "off"),
+        browser_issue_write_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_WRITE_MODE", "off"),
         browser_agile_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_AGILE_MODE", "off"),
         profile_mode=os.environ.get("REDMINE_PYTHON_CORE_PROFILE_MODE", "off"),
         watcher_mode=os.environ.get("REDMINE_PYTHON_CORE_WATCHER_MODE", "off"),

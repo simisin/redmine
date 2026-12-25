@@ -1086,7 +1086,8 @@ def delivery_snapshot(path: Path, *, writing=False):
 def browser_snapshot(path: Path, operation: WriteOperation):
     """Browser sessions authenticate independently of the REST API switch."""
     if operation in (WriteOperation.CREATE_SPRINT, WriteOperation.EDIT_SPRINT, WriteOperation.TRANSITION_SPRINT,
-                     WriteOperation.ASSIGN_SPRINT, WriteOperation.SET_BOARD_LIMIT):
+                     WriteOperation.ASSIGN_SPRINT, WriteOperation.SET_BOARD_LIMIT,
+                     WriteOperation.CREATE_ISSUE, WriteOperation.COPY_ISSUE, WriteOperation.UPDATE_ISSUE):
         # Allow only the selected mutation and the timestamp update for the active session.
         return _snapshot(path, anonymous=False, record_token_use=True, operation=operation, browser=True)
     if operation not in (WriteOperation.BROWSER_SESSION, WriteOperation.BROWSER_TOKENS, WriteOperation.BROWSER_KEYS,

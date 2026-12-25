@@ -17,10 +17,12 @@
   const changed = control => JSON.stringify(initial.get(control)) !== JSON.stringify(value(control));
   const elements = node => Array.from(node.elements).filter(control => control.tagName !== "FIELDSET");
 
-  async function send(path, body, type = "application/json") {
+  async function send(path, body, type = "application/json", token) {
+    const headers = {"Content-Type": type};
+    if (token) headers["X-CSRF-Token"] = token;
     const response = await fetch(path, {
       mode: "same-origin", credentials: "same-origin", redirect: "error",
-      ...(body === undefined ? {} : {method: "POST", headers: {"Content-Type": type}, body})
+      ...(body === undefined ? {} : {method: "POST", headers, body})
     });
     if (response.ok) return response;
     if (response.status === 422) {
@@ -126,7 +128,7 @@
       if (uploads.length) attrs.uploads = uploads.map(file => ({token: staged.get(file)}));
       if (field) {
         const target = creating ? "project_id=" + JSON.parse(form.dataset.selection).project_id : "issue_id=" + form.dataset.issue;
-        const response = await send("/issues/preview?" + target, JSON.stringify(payload));
+        const response = await send("/issues/preview?" + target, JSON.stringify(payload), "application/json", form.dataset.previewToken);
         const preview = form.querySelector("#preview_" + field);
         clearPreviews();
         preview.innerHTML = await response.text();
@@ -134,7 +136,7 @@
         preview.scrollIntoView({block: "nearest"});
         message.textContent = "Preview ready. Changes are unsaved.";
       } else {
-        const response = await send(form.action, JSON.stringify(payload));
+        const response = await send(form.action, JSON.stringify(payload), "application/json", form.dataset.saveToken);
         if (creating) {
           created = true;
           const target = new URL(response.headers.get("Location"), location.href);

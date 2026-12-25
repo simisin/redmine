@@ -204,7 +204,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
         projects, _, creation_access = destination_choices(db, access.caller)
         if projects and (not pid or pid in projects):
             parts.append(f'<a href="{base}/new">New issue</a>')
-            if any(creation_access.permits(p, "import_issues") for p in ([pid] if pid else projects)):
+            if not session and any(creation_access.permits(p, "import_issues") for p in ([pid] if pid else projects)):
                 suffix = f"?project_id={pid}" if pid else ""
                 parts.append(f'<a href="/issues/imports/new{suffix}">Import CSV</a>')
     save_action = None

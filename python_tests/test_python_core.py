@@ -2163,6 +2163,191 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(302, (await client.post("/issues/bulk_update", headers=headers, data=data)).status_code)
             self.assertEqual((2, 2), self.db.execute("SELECT project_id,tracker_id FROM issues WHERE id=1").fetchone())
 
+    def _browser_editor_login(self, *, copy=False, move=False):
+        oauth, key, _ = (self._copy_credentials() if copy else
+                         self._move_credentials() if move else self._update_credentials())
+        self.db.executescript("""
+            ALTER TABLE users ADD COLUMN hashed_password TEXT;
+            ALTER TABLE users ADD COLUMN salt TEXT;
+            CREATE TABLE queries_roles(query_id INTEGER,role_id INTEGER);
+            ALTER TABLE enumerations ADD COLUMN position_name TEXT DEFAULT 'default';
+            UPDATE users SET language='en' WHERE id=21;
+            DELETE FROM settings WHERE name='text_formatting';
+            INSERT INTO settings VALUES('text_formatting','none');
+        """)
+        if not move:
+            self.db.executescript("DROP TABLE issue_board_limits;")
+            self._install_agile()
+        return self._local_password(), (oauth, key)
+
+    def _editor_headers(self, page, action="save"):
+        self.assertEqual(200, page.status_code)
+        token = page.text.split(f'data-{action}-token="')[1].split('"')[0]
+        return {"Origin": "https://redmine.example", "X-CSRF-Token": token}
+
+    async def test_browser_editor_modes_and_routes(self):
+        password, (oauth, key) = self._browser_editor_login()
+        base = "/projects/1/issues"
+        edit = "/issues/1/edit"
+        with self.assertRaises(ValueError):
+            self._browser(browser_issue_write_mode="create")
+        with self.assertRaises(ValueError):
+            self._browser(browser_issue_mode="read", browser_issue_write_mode="write")
+        for mode in ("off", "create", "update", "create+update"):
+            async with self._browser(browser_issue_mode="read", browser_issue_write_mode=mode,
+                                     browser_agile_mode="read") as client:
+                await self._sign_in(client, password)
+                for path in (base, "/issues"):
+                    self.assertEqual(200, (await client.head(path)).status_code)
+                    page = await client.get(path)
+                    self.assertEqual(200, page.status_code)
+                    self.assertEqual("create" in mode, ">New issue</a>" in page.text)
+                    self.assertNotIn("Import CSV", page.text)
+                for path in ("/issues/1", base + "/board"):
+                    page = await client.get(path)
+                    self.assertEqual(200, page.status_code)
+                    self.assertEqual("update" in mode, f'href="{edit}"' in page.text)
+                for path, option in ((edit, "update"), (base + "/new", "create")):
+                    self.assertEqual(200 if option in mode else 404, (await client.get(path)).status_code)
+                self.assertEqual(405, (await client.post("/issues", json={})).status_code)
+                self.assertEqual(403 if "create" in mode else 405, (await client.post(base, json={})).status_code)
+        async with self._browser(browser_issue_mode="read", browser_issue_write_mode="create+update",
+                                 issue_mode="oauth+api-key", issue_update_mode="oauth+api-key") as client:
+            for headers in (oauth, key):
+                page = await client.get(edit, headers=headers)
+                self.assertEqual(200, page.status_code)
+                self.assertNotIn("data-save-token", page.text)
+            self.assertEqual("/login", (await client.get(edit)).headers["location"])
+            await self._sign_in(client, password)
+            for headers in (oauth, key, {"Sec-Fetch-Site": "cross-site"}):
+                self.assertEqual(403, (await client.get(edit, headers=headers)).status_code)
+            self.assertEqual(403, (await client.patch("/issues/1.json", json={})).status_code)
+            self.assertEqual(403, (await client.get("/issues/2/edit")).status_code)
+            for path in (base + "/new", base + "/1/copy", edit, "/issues/preview?issue_id=1"):
+                self.assertEqual(405, (await client.patch(path, json={})).status_code)
+            self.assertEqual(405, (await client.post(base + "/new", json={})).status_code)
+
+    async def test_browser_editor_preview_and_save_isolation(self):
+        password, _ = self._browser_editor_login()
+        path = "/issues/1/edit"
+        preview = "/issues/preview?issue_id=1"
+        data = {"issue": {"lock_version": 0, "notes": "Reviewed"}}
+        async with self._browser(browser_issue_mode="read", browser_issue_write_mode="create+update") as client:
+            await self._sign_in(client, password)
+            page = await client.get(path)
+            self.assertIn("no-store", page.headers["cache-control"])
+            self.assertIn("script-src 'nonce-", page.headers["content-security-policy"])
+            self.assertNotIn('type="file"', page.text)
+            save = self._editor_headers(page)
+            render = self._editor_headers(page, "preview")
+            for invalid in ({}, {"Origin": save["Origin"]}, render, {"X-CSRF-Token": save["X-CSRF-Token"]},
+                            save | {"Origin": "https://other.example"}, save | {"Sec-Fetch-Site": "cross-site"},
+                            [*save.items(), ("X-CSRF-Token", save["X-CSRF-Token"])]):
+                self.assertEqual(403, (await client.post(path, headers=invalid, json=data)).status_code)
+            self.assertEqual(400, (await client.post(path, headers=save, data={"notes": "Test"})).status_code)
+            for target in ("/issues/5/edit", "/projects/1/issues", preview):
+                self.assertEqual(403, (await client.post(target, headers=save, json=data)).status_code)
+            for target in ("/issues/preview?issue_id=5", "/issues/preview?project_id=1"):
+                self.assertEqual(403, (await client.post(target, headers=render, json={"text": "Test"})).status_code)
+            result = await client.post(preview, headers=render, json={"text": "Draft <script>"})
+            self.assertEqual(200, result.status_code)
+            self.assertIn("Draft &lt;script&gt;", result.text)
+            self.db.executescript("DELETE FROM tokens WHERE action='session';")
+            self.assertEqual(401, (await client.post(path, headers=save, json=data)).status_code)
+            await self._sign_in(client, password)
+            self.assertEqual(403, (await client.post(path, headers=save, json=data)).status_code)
+            current = self._editor_headers(await client.get(path))
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=9;")
+            self.assertEqual(403, (await client.post(path, headers=current, json=data)).status_code)
+            self.assertEqual((0,), self.db.execute("SELECT lock_version FROM issues WHERE id=1").fetchone())
+
+    async def test_browser_editor_create_and_copy_with_rest_disabled(self):
+        password, _ = self._browser_editor_login(copy=True)
+        self.db.executescript("UPDATE settings SET value='0' WHERE name='rest_api_enabled';")
+        base = "/projects/1/issues"
+        async with self._browser(browser_issue_mode="read", browser_issue_write_mode="create") as client:
+            await self._sign_in(client, password)
+            page = await client.get(base + "/new")
+            render = self._editor_headers(page, "preview")
+            result = await client.post("/issues/preview?project_id=1", headers=render, json={"text": "Draft"})
+            self.assertEqual(200, result.status_code)
+            headers = self._editor_headers(page)
+            created = await client.post(base, headers=headers, json={"issue": {"subject": "Browser issue"}})
+            self.assertEqual(201, created.status_code)
+            self.assertEqual("https://redmine.example/issues/6", created.headers["location"])
+            copy_path = base + "/1/copy"
+            self.assertIn(f'href="{copy_path}"', (await client.get("/issues/1")).text)
+            headers = self._editor_headers(await client.get(copy_path))
+            data = {"copy_from": "1", "issue": {"subject": "Browser copy", "lock_version": 2}}
+            self.assertEqual(409, (await client.post(base, json=data, headers=headers)).status_code)
+            data["issue"]["lock_version"] = 3
+            self.assertEqual(201, (await client.post(base, json=data, headers=headers)).status_code)
+            self.assertEqual([("Browser issue", 21), ("Browser copy", 21)], self.db.execute(
+                "SELECT subject,author_id FROM issues WHERE id>5 ORDER BY id").fetchall())
+            self.assertEqual((2,), self.db.execute(
+                "SELECT count(*) FROM python_webhook_deliveries WHERE event='issue.created'").fetchone())
+
+    async def test_browser_editor_draft_refresh_binds_project(self):
+        password, _ = self._browser_editor_login(move=True)
+        async with self._browser(browser_issue_mode="read", browser_issue_write_mode="create") as client:
+            await self._sign_in(client, password)
+            previous = await client.get("/issues/new?project_id=1")
+            current = await client.get("/issues/new?project_id=2")
+            data = {"issue": {"subject": "Moved draft"}}
+            for page, expected in ((previous, 403), (current, 201)):
+                headers = self._editor_headers(page)
+                response = await client.post("/projects/2/issues", headers=headers, json=data)
+                self.assertEqual(expected, response.status_code)
+            self.assertEqual([(2,)], self.db.execute("SELECT project_id FROM issues WHERE id>5").fetchall())
+
+    async def test_browser_editor_notes_only_from_board(self):
+        password, _ = self._browser_editor_login()
+        self.db.executescript("""
+            UPDATE roles SET permissions='---\n- :view_issues\n- :add_issue_notes\n- :set_notes_private\n' WHERE id=9;
+        """)
+        path = "/issues/1/edit"
+        async with self._browser(browser_issue_mode="read", browser_agile_mode="read",
+                                 browser_issue_write_mode="update") as client:
+            await self._sign_in(client, password)
+            self.assertIn(f'href="{path}"', (await client.get("/projects/1/issues/board")).text)
+            page = await client.get(path)
+            self.assertNotIn('id="issue_subject"', page.text)
+            self.assertIn('id="issue_private_notes"', page.text)
+            headers = self._editor_headers(page)
+            data = {"issue": {"lock_version": 0, "private_notes": True, "notes": "Private review"}}
+            self.assertEqual(204, (await client.post(path, headers=headers, json=data)).status_code)
+            self.assertEqual((1,), self.db.execute("SELECT private_notes FROM journals WHERE notes='Private review'").fetchone())
+
+    async def test_browser_editor_wip_conflict_and_atomic_notifications(self):
+        password, _ = self._browser_editor_login()
+        self.db.executescript("INSERT INTO issue_board_limits(project_id,issue_status_id,maximum_issues) VALUES(1,1,1);")
+        path = "/issues/1/edit"
+        data = {"issue": {"lock_version": 0, "status_id": 1, "notes": "Reviewed"}}
+        async with self._browser(browser_issue_mode="read", browser_issue_write_mode="update") as client:
+            await self._sign_in(client, password)
+            headers = self._editor_headers(await client.get(path + "?lock_version=0&status_id=1"))
+            self.assertEqual(422, (await client.post(path, json=data, headers=headers)).status_code)
+            self.db.executescript("""
+                DELETE FROM issue_board_limits;
+                UPDATE tokens SET created_on=datetime('now','-5 minutes'),updated_on=datetime('now','-3 minutes')
+                    WHERE action='session';
+                CREATE TRIGGER reject_notice BEFORE INSERT ON python_webhook_deliveries
+                    BEGIN SELECT RAISE(ABORT, 'Queue unavailable'); END;
+            """)
+            stamp = "SELECT updated_on FROM tokens WHERE action='session'"
+            before = self.db.execute(stamp).fetchone()
+            self.assertEqual(503, (await client.post(path, json=data, headers=headers)).status_code)
+            self.assertEqual(before, self.db.execute(stamp).fetchone())
+            self.assertEqual((2, 0), self.db.execute("SELECT status_id,lock_version FROM issues WHERE id=1").fetchone())
+            self.db.executescript("DROP TRIGGER reject_notice;")
+            self.assertEqual(204, (await client.post(path, json=data, headers=headers)).status_code)
+            self.assertNotEqual(before, self.db.execute(stamp).fetchone())
+            self.assertEqual(409, (await client.post(path, json=data, headers=headers)).status_code)
+            self.assertEqual((1, 1), self.db.execute("SELECT status_id,lock_version FROM issues WHERE id=1").fetchone())
+            self.assertEqual((1,), self.db.execute("SELECT count(*) FROM journals WHERE notes='Reviewed'").fetchone())
+            self.assertEqual((1,), self.db.execute(
+                "SELECT count(*) FROM python_webhook_deliveries WHERE event='issue.updated'").fetchone())
+
     async def test_issue_editor_routes_permissions_and_draft(self):
         oauth, key, root = self._update_credentials()
         path = "/issues/1/edit"
