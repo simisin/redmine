@@ -214,8 +214,8 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
                              (params["query_id"],)).fetchone()
             if rights(db, access, row["project_id"], row)[0]:
                 parts.append(f'<a href="/queries/{params["query_id"]}/edit">Edit query</a>')
-        elif ("issue_id" not in params and "author_id" not in params and params.get("sort", "id") in SORT
-              and rights(db, access, pid)[0]):
+        elif ("issue_id" not in params and rights(db, access, pid)[0]
+              and (session or "author_id" not in params and params.get("sort", "id") in SORT)):
             save_action = f"/projects/{pid}/queries/new" if pid else "/queries/new"
     parts.append("</header>")
     if queries_enabled:

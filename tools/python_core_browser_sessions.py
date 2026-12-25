@@ -181,6 +181,7 @@ class BrowserSession:
     agile: bool
     issue_files: str = "off"
     time_mode: str = "off"
+    query_writes: bool = False
 
     @property
     def time_writable(self):

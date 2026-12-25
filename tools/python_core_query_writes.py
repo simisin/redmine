@@ -53,7 +53,7 @@ def current(db, access, raw_id, *, issues, times):
     return row, roles, revision, share
 
 
-def read_definition(row, *, schedule=None):
+def read_definition(row, *, schedule=None, browser=False):
     """Return None when the form cannot represent the complete saved definition."""
     try:
         params = {"status_id": "*", "group_by": row["group_by"] or ""}
@@ -72,7 +72,7 @@ def read_definition(row, *, schedule=None):
                 params[name] = operator
             elif name == "subject" and operator == "~" and value and value == value.strip():
                 params["q"] = value
-            elif name in ("assigned_to_id", "watcher_id") and operator == "=" and value == "me":
+            elif (name in ("assigned_to_id", "watcher_id") or browser and name == "author_id") and operator == "=" and value == "me":
                 params[name] = value
             elif name in ("status_id", "tracker_id", "priority_id") and operator == "=" and value.isdecimal():
                 params[name] = value
@@ -80,7 +80,7 @@ def read_definition(row, *, schedule=None):
                 return None
         params["sort"] = saved_sort(row["sort_criteria"], "id:desc").removesuffix(":asc")
         columns = _preferences(row["column_names"])
-        if schedule and ("all_inline" in columns or len(set(columns)) != len(columns)):
+        if "all_inline" in columns or len(set(columns)) != len(columns):
             # The checkbox picker cannot preserve dynamic or repeated columns.
             return None
         if columns:
@@ -95,7 +95,7 @@ def definition(params, selected, *, use_defaults, schedule=None):
     status = params.get("status_id", "open")
     operator = {"open": "o", "closed": "c", "*": "*"}.get(status, "=")
     filters = {"status_id": (operator, status if operator == "=" else "")}
-    for key in ("tracker_id", "priority_id", "assigned_to_id", "watcher_id"):
+    for key in ("tracker_id", "priority_id", "assigned_to_id", "author_id", "watcher_id"):
         value = params.get(key)
         if value:
             filters[key] = (value, "") if value in ("*", "!*") else ("=", value)
@@ -108,8 +108,10 @@ def definition(params, selected, *, use_defaults, schedule=None):
     for key, (operation, values) in conditions.items():
         text += f"{key}:\n  :operator: {json.dumps(operation)}\n  :values:\n"
         text += "".join(f"  - {json.dumps(value, ensure_ascii=False)}\n" for value in values)
-    name, _, direction = params.get("sort", "id:desc").partition(":")
-    sort = f"---\n- - {name}\n  - {direction or 'asc'}\n"
+    sort = "---\n"
+    for term in params.get("sort", "id:desc").split(","):
+        name, _, direction = term.partition(":")
+        sort += f"- - {name}\n  - {direction or 'asc'}\n"
     columns = None
     if "c[]" in params and "default_columns" not in params and not use_defaults:
         columns = "---\n" + "".join(f"- :{key}\n" for key in (selected or ["id"]))

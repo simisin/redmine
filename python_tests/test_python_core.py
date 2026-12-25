@@ -4413,6 +4413,222 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
     def _new_issue_client(self, **options):
         return self._account_client(issue_mode="oauth+api-key", issue_write_mode="oauth+api-key", **options)
 
+    def _browser_query_login(self):
+        auth = self._browser_schedule_login()
+        self.db.executescript("""
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+            UPDATE roles SET permissions=permissions || '- :save_queries\n- :manage_public_queries\n',
+                time_entries_visibility='own' WHERE id=9;
+            UPDATE queries SET filters='--- {}\n' WHERE id=6;
+        """)
+        return auth
+
+    def _browser_queries(self, issues="read+schedule", times="read", **kwargs):
+        return self._browser(browser_issue_mode=issues, browser_time_mode=times, browser_query_mode="edit", **kwargs)
+
+    def _query_form_fields(self, page, *, delete=False):
+        self.assertIn(page.status_code, (200, 422))
+        form = page.text.split('<form method="post"')[2 if delete else 1].split("</form>")[0]
+        fields = {"authenticity_token": form.split('name="authenticity_token" value="')[1].split('"')[0]}
+        for key in ("revision", "type", "gantt", "calendar", "_method", "keep_definition"):
+            marker = f'name="{key}" value="'
+            if marker in form:
+                fields[key] = form.split(marker)[1].split('"')[0]
+        return fields
+
+    async def test_browser_queries_modes_and_credential_boundaries(self):
+        password, (oauth, key) = self._browser_query_login()
+        path = "/projects/1/queries/new"
+        for options in ({"browser_query_mode": "edit"}, {"browser_query_mode": "other", "browser_issue_mode": "read"}):
+            with self.assertRaises(ValueError):
+                self._browser(**options)
+        async with self._browser(browser_issue_mode="read", browser_time_mode="read") as client:
+            await self._sign_in(client, password)
+            self.assertEqual(404, (await client.get(path)).status_code)
+            for target in ("/issues", "/time_entries"):
+                self.assertNotIn("Save query", (await client.get(target)).text)
+        async with self._browser_queries(issues="read", times="off", issue_mode="oauth+api-key",
+                                         query_mode="oauth+api-key", query_write_mode="oauth+api-key") as client:
+            self.assertEqual("/login", (await client.get(path)).headers["location"])
+            await self._sign_in(client, password)
+            for headers in (oauth, key, {"Sec-Fetch-Site": "cross-site"}):
+                self.assertEqual(403, (await client.get(path, headers=headers)).status_code)
+            self.assertEqual(403, (await client.get("/queries.json")).status_code)
+            self.assertEqual(200, (await client.get(path)).status_code)
+            self.assertEqual(b"", (await client.head(path)).content)
+            for suffix in ("?gantt=1", "?calendar=1", "?type=TimeEntryQuery"):
+                self.assertEqual(404, (await client.get(path + suffix)).status_code)
+            self.assertEqual(404, (await client.get("/queries/6/edit")).status_code)
+            self.assertEqual(403, (await client.get("/queries/2/edit")).status_code)
+            for method in ("PUT", "PATCH", "DELETE"):
+                self.assertEqual(405, (await client.request(method, "/queries/1")).status_code)
+        async with self._browser_queries(issues="off") as client:
+            await self._sign_in(client, password)
+            self.assertEqual(404, (await client.get(path)).status_code)
+            self.assertEqual(404, (await client.get("/queries/1/edit")).status_code)
+            self.assertEqual(200, (await client.get(path + "?type=TimeEntryQuery")).status_code)
+
+    async def test_browser_queries_origin_tokens_expiry_and_permissions(self):
+        password, _ = self._browser_query_login()
+        path = "/projects/1/queries"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser_queries() as client, self._browser_queries() as other:
+            await self._sign_in(client, password)
+            await self._sign_in(other, password)
+            page = await client.get(path + "/new")
+            self.assertEqual("same-origin", page.headers["referrer-policy"])
+            self.assertIn("no-store", page.headers["cache-control"])
+            fields = self._query_form_fields(page)
+            data = fields | {"query[name]": "Test"}
+            for headers, target, params, status in (
+                ({}, path, data, 403), ({"Origin": "https://other.example"}, path, data, 403),
+                (origin, path, {"query[name]": "Test"}, 403),
+                (origin, path, data | {"authenticity_token": [fields["authenticity_token"]] * 2}, 400),
+                (origin, path, data | {"type": "TimeEntryQuery"}, 403),
+                (origin, path, data | {"calendar": "1"}, 403),
+                (origin, "/queries", data, 403), (origin, "/queries/1", data, 403),
+                (origin, path, data | {"sort": "priority:desc,unknown"}, 400),
+                (origin, path, data | {"author_id": "23"}, 400),
+            ):
+                self.assertEqual(status, (await client.post(target, headers=headers, data=params)).status_code)
+            self.assertEqual(403, (await other.post(path, headers=origin, data=data)).status_code)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=9;")
+            self.assertEqual(403, (await client.post(path, headers=origin, data=data)).status_code)
+            self.db.executescript("DELETE FROM tokens WHERE action='session';")
+            self.assertEqual(401, (await client.post(path, headers=origin, data=data)).status_code)
+            self.assertEqual("/login", (await client.get(path + "/new")).headers["location"])
+            self.assertEqual((8,), self.db.execute("SELECT count(*) FROM queries").fetchone())
+
+    async def test_browser_queries_personal_filters_and_sort_order(self):
+        password, _ = self._browser_query_login()
+        path = "/queries"
+        order = "priority:desc,updated_on:desc,id:asc"
+        selection = "?author_id=me&sort=" + order
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            listing = await client.get("/issues" + selection)
+            self.assertIn('formaction="/queries/new"', listing.text)
+            form = await client.get(path + "/new" + selection)
+            self.assertIn('name="author_id" value="me" checked', form.text)
+            data = self._query_form_fields(form) | {"author_id": "me", "sort": order, "query[name]": "Mine & more"}
+            denied = await client.post(path, headers=origin, data=data | {"query[visibility]": "2"})
+            self.assertEqual(403, denied.status_code)
+            result = await client.post(path, headers=origin, data=data)
+            self.assertEqual(302, result.status_code)
+            saved = await client.get(result.headers["location"])
+            self.assertIn("Mine &amp; more", saved.text)
+            self.assertIn('id="issue-1"', saved.text)
+            self.assertNotIn('id="issue-5"', saved.text)
+            self.assertIn('href="/queries/9/edit"', saved.text)
+            edit = await client.get("/queries/9/edit")
+            self.assertIn('name="author_id" value="me" checked', edit.text)
+            self.assertIn('value="priority:desc,updated_on:desc,id" selected', edit.text)
+            self.assertEqual((21, 0, None), self.db.execute(
+                "SELECT user_id,visibility,project_id FROM queries WHERE id=9").fetchone())
+
+    async def test_browser_queries_roles_defaults_rollback_and_delete(self):
+        password, _ = self._browser_query_login()
+        path = "/projects/1/queries"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            form = await client.get(path + "/new")
+            data = {"query[name]": "Team", "query[visibility]": "1", "status_id": "open", "sort": "id"}
+            retry = await client.post(path, headers=origin, data=data | self._query_form_fields(form))
+            self.assertEqual(422, retry.status_code)
+            create = data | self._query_form_fields(retry) | {"query[visibility]": "2"}
+            self.assertEqual(302, (await client.post(path, headers=origin, data=create)).status_code)
+            member = "/queries/9"
+            edit = await client.get(member + "/edit")
+            self.db.executescript("""
+                UPDATE projects SET default_issue_query_id=9 WHERE id=1;
+                CREATE TRIGGER reject BEFORE INSERT ON queries_roles BEGIN UPDATE projects SET name='Unexpected'; END;
+            """)
+            change = self._query_form_fields(edit) | data | {"query[role_ids][]": ["8", "9"]}
+            self.assertEqual(503, (await client.post(member, headers=origin, data=change)).status_code)
+            state = ("SELECT visibility,default_issue_query_id FROM queries JOIN projects ON projects.id=queries.project_id "
+                     "WHERE queries.id=9")
+            self.assertEqual((2, 9), self.db.execute(state).fetchone())
+            self.db.executescript("DROP TRIGGER reject;")
+            self.assertEqual(302, (await client.post(member, headers=origin, data=change)).status_code)
+            self.assertEqual((1, None), self.db.execute(state).fetchone())
+            self.assertEqual(409, (await client.post(member, headers=origin, data=change)).status_code)
+            page = await client.get(member + "/edit")
+            wrong = self._query_form_fields(page) | {"_method": "delete"}
+            self.assertEqual(403, (await client.post(member, headers=origin, data=wrong)).status_code)
+            confirm = self._query_form_fields(page, delete=True)
+            self.db.executescript("DELETE FROM queries_roles WHERE query_id=9 AND role_id=8")
+            self.assertEqual(409, (await client.post(member, headers=origin, data=confirm)).status_code)
+            confirm = self._query_form_fields(await client.get(member + "/edit"), delete=True)
+            deleted = await client.post(member, headers=origin, data=confirm)
+            self.assertEqual("/projects/1/issues", deleted.headers["location"])
+            for table, key in (("queries", "id"), ("queries_roles", "query_id")):
+                self.assertFalse(self.db.execute(f"SELECT 1 FROM {table} WHERE {key}=9").fetchall())
+
+    async def test_browser_queries_schedule_flags_ranges_and_edit(self):
+        password, _ = self._browser_query_login()
+        path = "/projects/1/queries"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            for schedule in ("gantt", "calendar"):
+                base = "/projects/1/issues/" + schedule
+                self.assertIn("Save query", (await client.get(base)).text)
+                form = await client.get(f"{path}/new?{schedule}=1&author_id=me")
+                data = {"query[name]": schedule, "author_id": "me", "sort": "id", "status_id": "*",
+                        "start_date_min": "2024-02-01"}
+                if schedule == "gantt":
+                    data.update(draw_relations="0", draw_progress_line="1", draw_selected_columns="1")
+                result = await client.post(path, headers=origin, data=data | self._query_form_fields(form))
+                self.assertEqual(302, result.status_code)
+                url = result.headers["location"]
+                self.assertTrue(url.startswith(base + "?query_id="))
+                member = "/queries/" + url.split("=")[1]
+                listing = await client.get(url + "&year=2024&month=2")
+                self.assertIn(f'href="{member}/edit?{schedule}=1"', listing.text)
+                edit = await client.get(f"{member}/edit?{schedule}=1")
+                self.assertIn('name="start_date_min" value="2024-02-01"', edit.text)
+                self.assertIn('name="author_id" value="me" checked', edit.text)
+                data["start_date_min"] = "2024-02-02"
+                if schedule == "gantt":
+                    data["draw_relations"] = "1"
+                changed = await client.post(member, headers=origin, data=data | self._query_form_fields(edit))
+                self.assertEqual(302, changed.status_code)
+                updated = await client.get(f"{member}/edit?{schedule}=1")
+                self.assertIn('name="start_date_min" value="2024-02-02"', updated.text)
+                self.assertEqual(schedule == "gantt", 'name="draw_relations"' in updated.text)
+
+    async def test_browser_queries_time_round_trip_and_advanced_columns(self):
+        password, _ = self._browser_query_login()
+        path = "/projects/1/queries"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser_queries() as client:
+            await self._sign_in(client, password)
+            listing = await client.get("/projects/1/time_entries")
+            self.assertIn("Save query", listing.text)
+            form = await client.get(path + "/new?type=TimeEntryQuery&issue_id=1")
+            data = {"query[name]": "Hours", "author_id": "me", "sort": "hours:desc", "group_by": "activity",
+                    "issue_id": "1", "c[]": ["hours", "comments"]}
+            result = await client.post(path, headers=origin, data=data | self._query_form_fields(form))
+            self.assertEqual(302, result.status_code)
+            page = await client.get(result.headers["location"])
+            self.assertIn("Test &amp; verify", page.text)
+            self.assertIn('href="/queries/9/edit"', page.text)
+            edit = await client.get("/queries/9/edit")
+            fields = self._query_form_fields(edit)
+            data["query[name]"] = "Updated hours"
+            self.assertEqual(302, (await client.post("/queries/9", headers=origin, data=data | fields)).status_code)
+            delete = self._query_form_fields(await client.get("/queries/9/edit"), delete=True)
+            self.assertEqual(302, (await client.post("/queries/9", headers=origin, data=delete)).status_code)
+            self.db.executescript("UPDATE queries SET column_names='---\n- :all_inline\n' WHERE id=1")
+            advanced = self._query_form_fields(await client.get("/queries/1/edit"))
+            self.assertEqual("1", advanced["keep_definition"])
+            renamed = await client.post("/queries/1", headers=origin, data=advanced | {"query[name]": "Advanced"})
+            self.assertEqual(302, renamed.status_code)
+            self.assertEqual(("Advanced", "---\n- :all_inline\n"), self.db.execute(
+                "SELECT name,column_names FROM queries WHERE id=1").fetchone())
+
     def _query_editor_credentials(self):
         oauth, key, _ = self._creation_credentials()
         self.db.executescript("""

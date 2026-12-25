@@ -5588,6 +5588,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
              "SELECT role_id FROM queries_roles WHERE query_id=(SELECT id FROM queries WHERE name='Recipe issues') ORDER BY role_id"]
     result = native_responses([path], :auth_headers => headers, :writes => [['POST', data]], :stored_state => state).first
     assert_equal 302, result['status']
+    browser = browser_form_changes([["#{path}/new", '/projects/1/queries', data]], state).first
+    assert_equal 302, browser['status']
+    assert_equal result.fetch('stored_state'), browser.fetch('stored_state')
     stored, assignments = result['stored_state']
     assert_equal 1, stored.size
     native = IssueQuery.instantiate(fields.zip(stored.first).to_h)
@@ -6055,6 +6058,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
              "SELECT role_id FROM queries_roles WHERE query_id=(SELECT id FROM queries WHERE name='Hours by activity') ORDER BY role_id"]
     result = native_responses([path], :auth_headers => headers, :writes => [['POST', data]], :stored_state => state).first
     assert_equal 302, result['status']
+    browser = browser_form_changes([["#{path}/new?type=TimeEntryQuery", '/projects/1/queries', data]], state).first
+    assert_equal 302, browser['status']
+    assert_equal result.fetch('stored_state'), browser.fetch('stored_state')
     stored, assignments = result['stored_state']
     assert_equal 1, stored.size
     native = TimeEntryQuery.instantiate(fields.zip(stored.first).to_h)
@@ -6715,6 +6721,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     state = ["SELECT #{fields.join(',')} FROM queries WHERE name='Two day Gantt'"]
     result = native_responses([path], :auth_headers => headers, :writes => [['POST', data]], :stored_state => state).first
     assert_equal 302, result['status']
+    browser = browser_form_changes([["#{path}/new?gantt=1", '/projects/1/queries', data]], state).first
+    assert_equal 302, browser['status']
+    assert_equal result.fetch('stored_state'), browser.fetch('stored_state')
     native = IssueQuery.instantiate(fields.zip(result['stored_state'].first.first).to_h)
     assert native.valid?, native.errors.full_messages.join(', ')
     post path, :params => {
@@ -9384,6 +9393,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
           app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3], download_mode=mode,
                            browser_mode="local" if browser else "off",
                            browser_time_mode="edit" if browser else "off",
+                           browser_query_mode="edit" if browser else "off",
                            browser_dashboard_mode="edit" if browser else "off",
                            browser_issue_mode="read+schedule" if browser else "off",
                            browser_agile_mode="edit" if browser else "off",
@@ -9440,7 +9450,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                               body, media = json.dumps(params).encode(), b"application/json"
                       elif browser:
                           form = response.decode()
-                          if "/time_entries" in path:
+                          if "/time_entries" in path or path.endswith("/queries"):
                               form = form.split(f'action="{path}"')[1].split("</form>")[0]
                               if 'name="revision"' in form:
                                   params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
