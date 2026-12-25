@@ -44,10 +44,12 @@
     });
   }
 
-  async function send(path, content, type = "application/json") {
+  async function send(path, content, token, type = "application/json") {
+    const headers = {"Content-Type": type};
+    if (token) headers["X-CSRF-Token"] = token;
     const response = await fetch(path, {
       method: "POST", mode: "same-origin", credentials: "same-origin", redirect: "error",
-      headers: {"Content-Type": type}, body: content
+      headers, body: content
     });
     if (!response.ok) {
       const details = {
@@ -90,13 +92,17 @@
       for (const file of uploads) {
         if (!staged.has(file)) {
           const query = new URLSearchParams({filename: file.name, content_type: file.type});
-          const result = await send("/uploads.json?" + query, file, "application/octet-stream");
+          const endpoint = form.dataset.uploadToken ? page + "/uploads" : "/uploads.json";
+          const result = await send(endpoint + "?" + query, file, form.dataset.uploadToken, "application/octet-stream");
           staged.set(file, (await result.json()).upload.token);
         }
       }
       if (uploads.length) attrs.uploads = uploads.map(file => ({token: staged.get(file)}));
-      const result = await send(page + (save ? "/edit" : "/preview"), JSON.stringify(payload));
+      const token = save ? form.dataset.saveToken : form.dataset.previewToken;
+      const result = await send(page + (save ? "/edit" : "/preview"), JSON.stringify(payload), token);
       if (save) {
+        // Finish reading the creation response before navigating away.
+        await result.arrayBuffer();
         window.location.assign(page + (payload.section ? "#section-" + payload.section : ""));
       } else {
         preview.innerHTML = await result.text();

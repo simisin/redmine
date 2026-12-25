@@ -14,6 +14,7 @@ from python_core_attachments import add_attachments, author_resolver
 from python_core_auth import authenticated_snapshot
 from python_core_content_writes import _authorize, _bind, _content_settings, _text_field, _uploads
 from python_core_custom_fields import _list_values
+from python_core_issues import editor_snapshot
 from python_core_project_tree import permitted
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, permissions_for, query_parameters, timestamp,
@@ -516,7 +517,7 @@ def _editor_submission(db, caller, source, page, title, attrs, params, files):
 
 
 def change_wiki(path, route, method, credential, query, headers, body, language, *, host, files, thumbnails,
-                editor=False):
+                editor=False, session=None):
     delete = method == "DELETE"
     options = {"todo", "reassign_to_id"} if delete else {"include", "section", "section_hash"}
     params = query_parameters(query, options)
@@ -526,7 +527,7 @@ def change_wiki(path, route, method, credential, query, headers, body, language,
     operation = WriteOperation.DELETE_WIKI if delete else WriteOperation.SAVE_WIKI
     permission = "delete_wiki_pages" if delete else "edit_wiki_pages"
     with (FileChanges(path, files) as storage,
-          authenticated_snapshot(path, credential, operation=operation) as (db, caller)):
+          editor_snapshot(path, credential, session, operation) as (db, caller)):
         source = _access(db, caller, route["key"], permission)
         uid = caller.user["id"]
         title = _titleize(route["title"] if route["title"].strip() else source.wiki["start_page"])

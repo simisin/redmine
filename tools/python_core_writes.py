@@ -42,6 +42,14 @@ def check_form_request(headers, host, *, content_type=b"application/x-www-form-u
         raise InvalidProjectQuery
 
 
+def check_editor_post(session, headers, action, media):
+    check_form_request(headers, session.host, content_type=media)
+    tokens = [value for name, value in headers if name == b"x-csrf-token"]
+    if len(tokens) != 1 or not tokens[0].isascii():
+        raise ProjectUnavailable
+    session.check_form_token(action, tokens[0].decode("ascii"))
+
+
 def decode_body(headers: list, body: bytes, *, json_fields, xml_fields, form_fields, max_form_fields=100):
     types = [v.lower() for k, v in headers if k == b"content-type"]
     if len(types) != 1:

@@ -5,17 +5,20 @@ from __future__ import annotations
 
 import re
 import secrets
+from contextlib import contextmanager
 from html import escape
 from pathlib import Path
 from urllib.parse import quote
 
 from python_catalog import MAX_ROWS, document
-from python_core_auth import authenticated_snapshot
+from python_core_attachment_writes import receive_and_store
 from python_core_content_writes import _content_settings, _uploads
+from python_core_issues import editor_snapshot
 from python_core_project_tree import permitted
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, query_parameters
 from python_core_resources import resource_permissions
 from python_core_user_preferences import toolbar_languages
+from python_core_wiki import encoded_wiki_path
 from python_core_wiki import WIKI_ROOT, WIKI_TITLE, WikiRedirect, _content, _page, _redirect, _titleize, bounded_text, MAX_TEXT
 from python_core_wiki_attachments import prepare_images, preview_images
 from python_core_wiki_export import WikiDocument, _render, editable, wiki_format
@@ -26,11 +29,12 @@ from python_core_wiki_render import _path, _pretty, _start
 from python_core_wiki_sections import extract_sections, section_hash
 from python_core_wiki_writes import _access, change_wiki, editor_text, has_wiki_alias
 from python_core_write_fields import decode_wiki
-from python_core_writes import decode_body, identifier, unique_fields
+from python_core_writes import check_editor_post, check_form_request, decode_body, identifier, unique_fields
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
 EDIT_LIMIT = 128 * 1024
+WIKI_UPLOAD_PATH = re.compile(WIKI_ROOT + "/" + WIKI_TITLE + "/uploads")
 WIKI_EDITOR_PATH = re.compile(
     WIKI_ROOT + r"/(?:(?P<new>new)|" + WIKI_TITLE + r"/(?:edit(?:\.(?P<format>json))?|(?P<preview>preview)))"
 )
@@ -48,13 +52,38 @@ button[type=submit]{background:#145992;border-color:#145992;color:white}button:d
 """
 
 
-def _new_page(db, access, caller, grants, base, method, query, headers, body):
+async def wiki_upload(path, root, route, session, query, headers, length, language, receive):
+    check_editor_post(session, headers, encoded_wiki_path(route).decode("ascii"), b"application/octet-stream")
+
+    @contextmanager
+    def snapshot(operation):
+        with session.snapshot(path, operation) as (db, caller):
+            access = _access(db, caller, route["key"], "edit_wiki_pages")
+            grants = resource_permissions(db, access.project, "wiki", caller)
+            title = _titleize(route["title"])
+            if not route["title"].strip() or not re.fullmatch(WIKI_TITLE, title):
+                raise InvalidProjectQuery
+            page = _page(db, access.wid, title)
+            if not page and has_wiki_alias(db, access.wid, title):
+                raise ProjectNotFound
+            if not editable(db, caller, grants, page, title):
+                raise ProjectUnavailable
+            yield db, caller
+
+    return await receive_and_store(path, root, snapshot, "json", query, headers, length, language, receive)
+
+
+def _new_page(db, access, caller, grants, base, method, query, headers, body, session):
     params = query_parameters(query, {"parent", "title"})
     if method == "POST":
         def reject(_):
             raise InvalidProjectQuery
 
+        if session:
+            check_form_request(headers, session.host)
         fields = decode_body(headers, body, json_fields=lambda data: data, xml_fields=reject, form_fields=unique_fields)
+        if session:
+            session.check_form_token(base + "new", fields.pop("authenticity_token", ""))
         if not isinstance(fields, dict) or fields.keys() - {"parent", "title"} or params.keys() & fields.keys():
             raise InvalidProjectQuery
         params.update(fields)
@@ -74,9 +103,11 @@ def _new_page(db, access, caller, grants, base, method, query, headers, body):
             if parent:
                 url += "?parent=" + quote(parent, safe="")
             return WikiRedirect(url.encode("ascii"))
+    token = (f'<input type="hidden" name="authenticity_token" value="{session.form_token(base + "new")}">'
+             if session else "")
     html = _start("New Wiki page") + f"""
 <style>{EDITOR_STYLE}</style><h1>New Wiki page</h1>
-<form method="post" action="{base}new">
+<form method="post" action="{base}new">{token}
 <div role="alert">{error}</div>
 <label>Page title<input name="title" maxlength="255" value="{escape(title)}" required autofocus></label>
 <input type="hidden" name="parent" value="{escape(parent)}">
@@ -190,19 +221,21 @@ def _draft(db, caller, access, page, title, params, grants, uploads):
 
 
 def wiki_editor(path, route, method, credential, query, headers, body, language,
-                *, host, files, thumbnails, downloads, issue_links=False):
+                *, host, files, thumbnails, downloads, issue_links=False, session=None):
+    if session and method == "POST" and not route["new"]:
+        check_editor_post(session, headers, encoded_wiki_path(route).decode("ascii"), b"application/json")
     if method == "POST" and not route["new"] and not route["preview"]:
         if query:
             raise InvalidProjectQuery
         target = {"key": route["key"], "title": route["title"], "format": "json"}
         return change_wiki(path, target, method, credential, query, headers, body, language,
-                           host=host, files=files, thumbnails=thumbnails, editor=True)
-    with authenticated_snapshot(path, credential) as (db, caller):
+                           host=host, files=files, thumbnails=thumbnails, editor=True, session=session)
+    with editor_snapshot(path, credential, session) as (db, caller):
         access = _access(db, caller, route["key"], "edit_wiki_pages")
         grants = resource_permissions(db, access.project, "wiki", caller)
         base = wiki_base(access.project)
         if route["new"]:
-            return _new_page(db, access, caller, grants, base, method, query, headers, body)
+            return _new_page(db, access, caller, grants, base, method, query, headers, body, session)
         params = query_parameters(query, set() if route["preview"] else {"parent", "version", "section"})
         title = _titleize(route["title"])
         if not route["title"].strip() or not re.fullmatch(WIKI_TITLE, title):
@@ -230,7 +263,7 @@ def wiki_editor(path, route, method, credential, query, headers, body, language,
         return WikiDocument(_render(payload), "html", None, FORM_POLICY + b"; img-src 'self'")
     if route["format"]:
         return WikiDocument(document("wiki_edit", draft, "json"), "json", None)
-    return _editor_html(base, draft, languages)
+    return _editor_html(base, draft, languages, session)
 
 
 def _code_toolbar(languages):
@@ -242,7 +275,7 @@ def _code_toolbar(languages):
             f'{options}</select><button type="button" id="insert_code" disabled>Insert code block</button></div>')
 
 
-def _editor_html(base, draft, languages):
+def _editor_html(base, draft, languages, session):
     page = base + _path(draft["title"])
     cancel = page if draft["page_id"] else base + "index"
     nonce = secrets.token_urlsafe(24)
@@ -252,11 +285,17 @@ def _editor_html(base, draft, languages):
         context += f' · Restoring version {draft["source_version"]}'
     if "section" in draft:
         context += f' · Section {draft["section"]}'
-    parts = [_start("Edit " + draft["title"]), f"""
+    tokens = ""
+    if session:
+        tokens = (f' data-save-token="{session.form_token(page + "/edit")}"'
+                  f' data-preview-token="{session.form_token(page + "/preview")}"')
+        if draft["uploads"]:
+            tokens += f' data-upload-token="{session.form_token(page + "/uploads")}"'
+    parts = [_start("Edit " + draft["title"]), session.workspace_nav() if session else "", f"""
 <style>{EDITOR_STYLE}</style>
 <small>Wiki / {context}</small><h1>{_pretty(draft["title"])}</h1>
 <form id="wiki_form" method="post" action="{escape(page)}/edit" data-page="{escape(page)}"
- data-id="{draft["page_id"]}" data-version="{draft["version"]}">
+ data-id="{draft["page_id"]}" data-version="{draft["version"]}"{tokens}>
 {_code_toolbar(languages)}
 <div><label for="content_text">Page content</label>
 <textarea id="content_text" name="content[text]" rows="16" accesskey="e">

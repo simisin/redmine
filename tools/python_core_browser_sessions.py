@@ -186,6 +186,7 @@ class BrowserSession:
     project_links: bool = False
     roadmap: bool = False
     project_files: bool = False
+    wiki_mode: str = "off"
 
     @property
     def time_writable(self):

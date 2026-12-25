@@ -29,6 +29,7 @@ class ReleaseOptions:
     upload: bool
     downloads: bool
     thumbnails: str
+    wiki_downloads: bool
 
 
 @dataclass
@@ -96,7 +97,7 @@ def _wiki_payload(db, caller, entries, extras, options, language):
         remaining -= sum(len(p["text"].encode()) for p in includes.values())
         if remaining < 0:
             raise ValueError("Excessive release Wiki content")
-        if options.downloads:
+        if options.wiki_downloads:
             prepare_images(db, {}, pages | includes, storage=None, thumbnails=options.thumbnails)
             for page_id in pages.keys() & includes.keys():
                 pages[page_id]["images"] = includes[page_id]["images"]

@@ -114,10 +114,10 @@ def _revisions(db, ids, version):
 
 
 def read_wiki_history(path: Path, route: re.Match[str], query: bytes, nometa: bool,
-                      origin: str, thumbnails: str, language: bytes, credential=None) -> bytes | WikiRedirect:
+                      origin: str, thumbnails: str, language: bytes, credential=None, *, session=None) -> bytes | WikiRedirect:
     params = _parameters(route, query)
     operation, number = route["operation"], route["version"]
-    with resource_snapshot(path, credential) as (db, caller):
+    with (session.snapshot(path) if session else resource_snapshot(path, credential)) as (db, caller):
         if caller is None:
             raise LoginRequired
         project = project_row(db, route["key"], caller)
@@ -127,7 +127,7 @@ def read_wiki_history(path: Path, route: re.Match[str], query: bytes, nometa: bo
         page = _page(db, wiki, route["title"])
         if page is None:
             action = f"{number}/{operation}" if number else operation
-            redirect = _redirect(db, wiki, route["title"], origin, action, caller)
+            redirect = _redirect(db, wiki, route["title"], origin, action, caller, check_wiki=session is not None)
             if redirect:
                 return redirect
             raise ProjectNotFound
@@ -152,10 +152,10 @@ def read_wiki_history(path: Path, route: re.Match[str], query: bytes, nometa: bo
         data["title"] = _text(page["title"], required=True)
         if route["format"]:
             return document("wiki_" + operation, data, route["format"])
-        return _encode(_html(operation, data, number))
+        return _encode(_html(operation, data, number, browser=session is not None))
 
 
-def _html(operation, data, number):
+def _html(operation, data, number, *, browser=False):
     title = escape(data["title"].replace("_", " "))
     label = {"history": "History", "diff": "Changes", "annotate": "Line authors"}[operation]
     yield f"""<!doctype html><html lang="en"><meta charset="utf-8">
@@ -188,6 +188,8 @@ thead{{background:#eff4fa}} pre,code{{white-space:pre-wrap}} pre{{padding:1rem;b
         for index, revision in enumerate(data["revisions"], offset):
             version = revision["version"]
             yield f'<tr><th scope="row"><a href="{version}/annotate">v{version}</a>'
+            if browser:
+                yield f' · <a href="{version}">View v{version}</a>'
             if index + 1 < count:
                 yield f' · <a href="{version}/diff">Changes</a>'
             author = escape(revision.get("author", {}).get("name", "Unknown"))

@@ -7506,6 +7506,34 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native browser wiki matches Rails editor revisions with REST disabled' do
+    log_user('jsmith', 'jsmith')
+    page = WikiPage.find(1)
+    path = "/projects/ecookbook/wiki/#{page.title}"
+    edit = "#{path}/edit"
+    attrs = {:version => page.content.version, :text => 'Edited in a browser', :comments => 'Compare revisions'}
+    with_settings(:rest_api_enabled => '0', :notified_events => [], :wiki_compression => 'gzip') do
+      paths = [path, "#{path}/history", "#{path}/2", "#{path}/2/diff", "#{path}/2/annotate", edit]
+      paths.zip(browser_reads(paths)).each do |url, result|
+        get url
+        assert_equal 200, response.status, url
+        assert_equal 200, result['status'], url
+      end
+      changes = [[edit, edit, {:wiki_page => attrs.merge(:page_id => page.id)}]]
+      result = browser_form_changes(changes, WIKI_STATE).first
+      assert_equal 204, result['status']
+      assert_equal 0, result['wiki_notices']
+      WikiPage.transaction do
+        put path, :params => {:content => attrs}
+        assert_response :redirect
+        WIKI_STATE.zip(result.fetch('stored_state')).each do |sql, rows|
+          assert_equal ActiveRecord::Base.connection.select_rows(sql), rows, sql
+        end
+        raise ActiveRecord::Rollback
+      end
+    end
+  end
+
   test 'native wiki editor matches Rails section tokens, new headings and restore locks' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -9494,6 +9522,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            browser_project_settings_mode="edit" if browser else "off",
                            browser_membership_mode="edit" if browser else "off",
                            browser_roadmap_mode="edit" if browser else "off",
+                           browser_wiki_mode="edit" if browser and wiki else "off",
                            browser_project_file_mode="read" if browser and downloads else "off",
                            browser_issue_actions="menu+watch+delete" if browser else "off",
                            browser_dashboard_mode="edit" if browser else "off",
@@ -9540,8 +9569,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       request_headers.extend((k.lower().encode(), v.encode()) for k, v in params.items())
                   elif params is not None:
                       if browser and (path == "/issues/preview" or path.endswith(("/issues", "/uploads")) or
+                                      "/wiki/" in path and path.endswith(("/edit", "/preview")) or
                                       path.startswith("/issues/") and path.endswith("/edit")):
-                          action = "preview" if path == "/issues/preview" else "save"
+                          action = "preview" if path.endswith("/preview") else "save"
                           if path.endswith("/uploads"):
                               action = "upload"
                           csrf = response.decode().split(f'data-{action}-token="')[1].split('"')[0]
@@ -9712,7 +9742,11 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       result["user_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
               if "/memberships" in path and path.endswith(("/new", "/edit")) and result["status"] == 200:
                   result["member_revision"] = response.decode().split('name="revision" value="')[1].split('"')[0]
-              if creation or updating or wiki:
+              if browser and wiki:
+                  # Inspect the queue without starting a delivery worker when REST is disabled.
+                  with closing(sqlite3.connect(database)) as db:
+                      result["wiki_notices"] = db.execute("SELECT COUNT(*) FROM python_wiki_notifications").fetchone()[0]
+              elif creation or updating or wiki:
                   result["notification_mail"] = []
                   queues = (python_core_wiki_mail.queue,) if wiki else (python_core_issue_mail.updates, python_core_issue_mail.queue)
                   for queue in queues:

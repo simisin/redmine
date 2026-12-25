@@ -82,7 +82,9 @@ def _browser_file(db, row, session):
     """Check each browser file mode before applying visibility and author checks."""
     kind, owner = row["container_type"], row["container_id"]
     if owner is None:
-        return kind is None and session.issue_files == "read+write"
+        return kind is None and (session.issue_files == "read+write" or session.wiki_mode == "edit+files")
+    if kind == "WikiPage":
+        return session.wiki_mode.endswith("+files")
     if kind in ("Project", "Version"):
         return session.project_files
     if kind == "CustomValue":

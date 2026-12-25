@@ -474,8 +474,8 @@ Open **Roadmap** on the project overview. Choose a version to review
 progress, related issues and available release files. Enable browser
 issue reads for issue links. Calendar milestones link to version pages
 when roadmap access is enabled. Use the group selector on the version
-page to change the report. Embedded Wiki content remains available
-through the separate header-authenticated service.
+page to change the report. Enable [browser Wiki](#browser-wiki) to show authorized Wiki
+content on roadmap and version pages.
 
 Before enabling project files, pair the SQLite copy and the matching
 `REDMINE_PYTHON_CORE_FILES` directory as described in
@@ -485,6 +485,37 @@ and cache hits. The file switch grants no access to issue attachments.
 Upload up to 32 files and 64 MiB total within site limits. Remove release
 files explicitly before deleting their version. Reload after a conflict
 (409) and check the latest project data before submitting a new form.
+
+### Browser Wiki
+
+Enable [browser projects](#browser-projects) and install the
+[Wiki renderer](#wiki-navigation-and-exports) on a disposable, plugin-free
+SQLite copy. Set `REDMINE_PYTHON_CORE_BROWSER_WIKI_MODE` and restart the
+local HTTPS service. The default is `off`. Browser sessions work with
+the REST API disabled.
+
+| Mode | Available actions |
+| --- | --- |
+| `read` | Open **Wiki** from a project, browse by title or date, review versions, compare changes, inspect line authors and export pages |
+| `edit` | Also create pages, select parents, preview changes, edit sections and restore a previous version |
+| `read+files` | Read pages and download Wiki attachments |
+| `edit+files` | Edit pages, upload and preview files and remove permitted attachments |
+
+Project, module, protected page, history and export permissions apply.
+Enable browser issue reads for issue references. For either file mode,
+pair the database and the matching [file store](#binary-uploads-and-attachment-writes).
+Project files have a separate switch. Before enabling edits, follow
+[Wiki page writes](#wiki-page-writes) for notification and webhook setup.
+The standalone mail and webhook workers require REST access to deliver
+queued events. Browser edits can still queue events when REST is disabled.
+Deploy `tools/python_core_wiki_editor.js` with the service. Preview and
+save require JavaScript. On conflict, copy the draft and reopen the
+latest page before retrying. To restore an older revision, select
+**History**, **View v…** and **Restore this version**, then save.
+
+JSON and XML endpoints, page renames, protection changes and page or
+revision deletion retain their separate authentication requirements.
+Set the browser Wiki mode to `off` and restart to disable browser access.
 
 ### Browser issue reads
 
@@ -992,7 +1023,7 @@ For create and update, send a UTF-8 JSON object such as `{"issue_category":{"nam
 
 ### Wiki editor and preview
 
-Use the [Wiki renderer](#wiki-navigation-and-exports) and enable both `REDMINE_PYTHON_CORE_WIKI_MODE` and `REDMINE_PYTHON_CORE_WIKI_WRITE_MODE` on a disposable SQLite copy. Follow [Wiki page writes](#wiki-page-writes) for notifications, webhooks and upload storage. Require HTTPS and the same accepted credential on every request, including browser navigation and fetches. The editor never stores credentials. Deploy `tools/python_core_wiki_editor.js` alongside the Python modules and enable JavaScript for preview and save. Keep session-based traffic on Rails. Turning off the Wiki write mode disables editing and preview while retaining configured reads.
+Use the [Wiki renderer](#wiki-navigation-and-exports) and enable both `REDMINE_PYTHON_CORE_WIKI_MODE` and `REDMINE_PYTHON_CORE_WIKI_WRITE_MODE` on a disposable SQLite copy. Follow [Wiki page writes](#wiki-page-writes) for notifications, webhooks and upload storage. Require HTTPS and the same accepted credential on every request, including browser navigation and fetches. The editor never stores credentials. Deploy `tools/python_core_wiki_editor.js` alongside the Python modules and enable JavaScript for preview and save. For local sessions, see [browser Wiki](#browser-wiki). Turning off the Wiki write mode disables editing and preview while retaining configured reads.
 
 - Open `/projects/{project}/wiki/new` or post `title` and optional `parent` there to open a new draft. No page is created until save.
 - Open `/projects/{project}/wiki/{title}/edit` or `/edit.json` for a draft. Use `?section=2` on a current CommonMark or Textile page, or `?version=2` to restore an earlier snapshot with the current version lock. Require page and edit access, plus history permission for restoration and protection permission for protected pages. Following an old title requires `view_project` for OAuth. Parent and attachment lists each support up to 256 entries.
@@ -1097,7 +1128,7 @@ Each render accepts up to 256 distinct project and page pairs and 32 linked proj
 
 ### Wiki history
 
-For a plugin-free SQLite copy, enable `REDMINE_PYTHON_CORE_WIKI_MODE=oauth` or `oauth+api-key`. Use HTTPS and require both `view_wiki_pages` and `view_wiki_edits`. Send a credential header on every request, including navigation. Keep session-based browsing on Rails. Set the mode back to `off` and restart to disable these routes and authenticated Wiki reads.
+For a plugin-free SQLite copy, enable `REDMINE_PYTHON_CORE_WIKI_MODE=oauth` or `oauth+api-key`. Use HTTPS and require both `view_wiki_pages` and `view_wiki_edits`. Send a credential header on every request, including navigation. For local sessions, see [browser Wiki](#browser-wiki). Set the mode back to `off` and restart to disable these routes and authenticated Wiki reads.
 
 Use GET or HEAD under `/projects/{project}/wiki/{title}/`. The standalone service returns HTML by default. Append `.json` or `.xml` for the Python representations of these Rails browser actions.
 

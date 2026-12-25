@@ -17,7 +17,8 @@ from urllib.parse import quote, unquote_to_bytes, urlsplit
 from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired, catalog_document
 from python_core_account import ACCOUNT_PATH, read_account
 from python_core_browser import (
-    OPERATIONS as BROWSER_PATHS, browser_issue_request, browser_request, browser_response, workspace_session,
+    OPERATIONS as BROWSER_PATHS, browser_issue_request, browser_request, browser_response,
+    browser_wiki_request, workspace_session,
 )
 from python_core_browser_sessions import BrowserRedirect, LoginAttempts
 from python_core_personal_account import personal_account
@@ -95,7 +96,7 @@ from python_core_watchers import WATCHER_PATH, change_watchers
 from python_core_writes import MAX_BODY as WRITE_LIMIT
 from python_core_wiki_writes import change_wiki, change_wiki_action
 from python_core_wiki import WIKI_ACTION_PATH, WIKI_PATH, WikiRedirect, encoded_wiki_path, read_wiki
-from python_core_wiki_editor import EDIT_LIMIT, WIKI_EDITOR_PATH, wiki_editor
+from python_core_wiki_editor import EDIT_LIMIT, WIKI_EDITOR_PATH, WIKI_UPLOAD_PATH, wiki_editor, wiki_upload
 from python_core_wiki_export import WIKI_VIEW_PATH, WikiDocument, read_wiki_view
 from python_core_wiki_history import WIKI_HISTORY_PATH, read_wiki_history
 
@@ -148,6 +149,7 @@ class PythonCore:
                  browser_issue_actions: str = "off", browser_project_mode: str = "off",
                  browser_project_settings_mode: str = "off", browser_membership_mode: str = "off",
                  browser_roadmap_mode: str = "off", browser_project_file_mode: str = "off",
+                 browser_wiki_mode: str = "off",
                  my_page_mode: str = "off", overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
                  forum_mode: str = "off", forum_write_mode: str = "off",
                  news_mode: str = "off", document_mode: str = "off",
@@ -212,6 +214,14 @@ class PythonCore:
                 raise ValueError("This feature requires browser projects")
         if browser_project_file_mode != "off" and files is None:
             raise ValueError("Browser project files require an attachment directory")
+        if browser_wiki_mode not in ("off", "read", "edit", "read+files", "edit+files"):
+            raise ValueError("Invalid browser Wiki mode")
+        if browser_wiki_mode != "off" and not self.browser_projects:
+            raise ValueError("Browser Wiki requires browser projects")
+        self.browser_wiki_mode = browser_wiki_mode
+        self.browser_wiki_files = browser_wiki_mode.endswith("+files")
+        if self.browser_wiki_files and files is None:
+            raise ValueError("Browser Wiki files require an attachment directory")
         self.browser_roadmap_mode = browser_roadmap_mode
         self.browser_project_file_mode = browser_project_file_mode
         self.browser_project_settings_mode = browser_project_settings_mode
@@ -356,7 +366,8 @@ class PythonCore:
         elif scope["type"] == "http":
             download = None
             if (self.download_mode != "off" or self.browser_issue_files != "off"
-                    or self.browser_time_mode == "edit+files" or self.browser_project_file_mode != "off"):
+                    or self.browser_time_mode == "edit+files" or self.browser_project_file_mode != "off"
+                    or self.browser_wiki_files):
                 download = DOWNLOAD_PATH.fullmatch(scope["path"])
                 if not download and self.thumbnails != "none":
                     download = PREVIEW_PATH.fullmatch(scope["path"])
@@ -404,6 +415,8 @@ class PythonCore:
         use_settings = use_projects and self.browser_project_settings_mode != "off"
         use_members = use_projects and self.browser_membership_mode != "off"
         member_page = MEMBER_ADMIN.fullmatch(path) if use_members or self.membership_mode != "off" else None
+        use_wiki = use_projects and self.browser_wiki_mode != "off"
+        wiki_edits = use_wiki and self.browser_wiki_mode.startswith("edit")
         use_roadmap = use_projects and self.browser_roadmap_mode != "off"
         use_files = use_projects and self.browser_project_file_mode != "off"
         file_page = PROJECT_FILES.fullmatch(path) if use_files or self.file_mode != "off" else None
@@ -450,7 +463,7 @@ class PythonCore:
         dashboard_enabled = self.browser_dashboard_mode != "off"
         personal = MY_PAGE.fullmatch(path) if self.my_page_mode != "off" or dashboard_enabled else None
         browser_download = download and not header_auth and (
-            self.browser_issue_files != "off" or self.browser_time_mode == "edit+files" or use_files
+            self.browser_issue_files != "off" or self.browser_time_mode == "edit+files" or use_files or self.browser_wiki_files
         )
         browser_upload = None
         if not header_auth and self.browser_issue_files == "read+write":
@@ -458,6 +471,10 @@ class PythonCore:
             if browser_upload and ("create" if browser_upload["project"] else "update") not in self.browser_writes:
                 return await respond(404)
             streaming = streaming or browser_upload
+        wiki_stream = None
+        if use_wiki and self.browser_wiki_mode == "edit+files":
+            wiki_stream = WIKI_UPLOAD_PATH.fullmatch(path)
+            streaming = streaming or wiki_stream
         browser_page = personal and dashboard_enabled and not header_auth
         activity = ACTIVITY.fullmatch(path) if use_projects or self.activity_mode != "off" else None
         browser_project = (directory or overview or activity) if use_projects else None
@@ -497,8 +514,10 @@ class PythonCore:
         if content:
             document_upload = comment = None
         editor = None
-        if self.wiki_mode != "off" and self.wiki_write_mode != "off":
+        if wiki_edits or self.wiki_mode != "off" and self.wiki_write_mode != "off":
             editor = WIKI_EDITOR_PATH.fullmatch(path)
+            if wiki_edits and editor and editor["format"] and "off" in (self.wiki_mode, self.wiki_write_mode):
+                return await respond(404)
         use_query_session = not header_auth and self.browser_queries
         header_queries = ("off" not in (self.query_mode, self.query_write_mode)
                           and (self.issue_mode != "off" or self.time_entry_mode != "off"))
@@ -553,7 +572,7 @@ class PythonCore:
         if linked and reader is read_issue_list and method in ("GET", "HEAD"):
             issue_form = None
             creating = False
-        dynamic = (browser or browser_upload or related or repository or project or action or resource or queries or time_entry or time_issue or linked or relation or membership
+        dynamic = (browser or browser_upload or wiki_stream or related or repository or project or action or resource or queries or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or account_form or emails or fields or watcher or binary or download
                    or document_upload or comment or wiki_action or editor or issue_form or query_form
                    or bulk or delete_form or menu or time_page or wizard or admin_page)
@@ -572,9 +591,15 @@ class PythonCore:
             return await respond(405, extra=((b"allow", b"GET, HEAD"),))
         if issue_view and not browser_issue and self.issue_mode == "off":
             return await respond(404)
-        if wiki_view and self.wiki_mode == "off":
+        browser_wiki = None
+        if wiki_edits and editor and not editor["format"]:
+            browser_wiki = editor
+        elif use_wiki and wiki_view and (reader is read_wiki_view or not linked["format"]):
+            browser_wiki = linked
+        browser_editor = browser_editor or browser_wiki
+        if wiki_view and not browser_wiki and self.wiki_mode == "off":
             return await respond(404)
-        wiki_route = editor or wiki_action or (linked if reader is read_wiki or wiki_view else None)
+        wiki_route = wiki_stream or editor or wiki_action or (linked if reader is read_wiki or wiki_view else None)
         if (scope.get("root_path") or path not in CATALOG and path not in HEALTH and not dynamic
                 or raw != expected and not (wiki_route and raw == encoded_wiki_path(wiki_route))):
             return await respond(404)
@@ -712,6 +737,9 @@ class PythonCore:
             allowed += ("POST",)
         elif creating and issue_form["copy"]:
             allowed = ("GET", "HEAD")
+        elif browser_wiki:
+            if editor:
+                allowed = ("POST",) if editor["preview"] else ("GET", "HEAD", "POST")
         elif editor or issue_form:
             allowed = ("POST", "PUT", "PATCH") if (editor or issue_form)["preview"] else ("GET", "HEAD", "POST")
         elif wiki_action:
@@ -724,7 +752,7 @@ class PythonCore:
             allowed = ("DELETE",) if watcher["user"] else ("POST",)
         elif comment:
             allowed = ("DELETE",) if comment["comment_id"] else ("POST",)
-        elif time_issue or binary or browser_upload or document_upload:
+        elif time_issue or binary or browser_upload or wiki_stream or document_upload:
             allowed = ("POST",)
         elif group_users:
             allowed = ("DELETE",) if group_users["user"] else ("POST", "DELETE")
@@ -810,7 +838,7 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
-            use_workspace = browser_route or browser_download or browser_upload or browser_editor
+            use_workspace = browser_route or browser_download or browser_upload or wiki_stream or browser_editor
             use_browser = browser or use_workspace
             if use_browser:
                 if ((self.public_scheme or scope.get("scheme")) != "https" or len(credentials) > 1
@@ -973,16 +1001,25 @@ class PythonCore:
                             self.host, headers, credential, dashboard_enabled, self.browser_schedules,
                             self.browser_agile_mode, self.browser_issue_files, self.browser_time_mode, self.browser_queries,
                             self.browser_actions, bool(self.browser_projects), use_roadmap, use_files,
+                            self.browser_wiki_mode,
                         )
-                    if browser_upload:
+                    if browser_upload or wiki_stream:
                         if self.uploads.locked():
                             return await respond(503)
                         async with self.uploads:
-                            result = await issue_upload(self.database, self.files, browser_upload, session,
-                                                        raw_query, headers, length, language, receive)
+                            handler = wiki_upload if wiki_stream else issue_upload
+                            result = await handler(self.database, self.files, wiki_stream or browser_upload, session,
+                                                   raw_query, headers, length, language, receive)
                         if result is None:
                             return
                         return await respond(result.status, result.body, result.response_headers("json"))
+                    if browser_wiki:
+                        result = await asyncio.to_thread(
+                            browser_wiki_request, self.database, session, browser_wiki, method, raw_query, headers,
+                            bytes(payload), language, self.thumbnails, self.browser_issues, wiki_edits,
+                            self.files if self.browser_wiki_files else None,
+                        )
+                        return await respond(*result)
                     if browser_files:
                         result = await project_files(
                             self.database, None, file_page, method, raw_query, language, headers, self.host,
@@ -995,8 +1032,9 @@ class PythonCore:
                     if browser_settings or browser_members or browser_roadmap:
                         if browser_roadmap:
                             uploads = self.browser_project_file_mode == "edit"
-                            options = ReleaseOptions(wiki=False, issues=self.browser_issues, files=use_files,
-                                                     upload=uploads, downloads=use_files, thumbnails=self.thumbnails)
+                            options = ReleaseOptions(wiki=use_wiki, issues=self.browser_issues, files=use_files,
+                                                     upload=uploads, downloads=use_files, thumbnails=self.thumbnails,
+                                                     wiki_downloads=self.browser_wiki_files)
                             handler = partial(roadmap_admin, content=options, writable=self.browser_roadmap_mode == "edit",
                                               files=self.files if uploads else None)
                         elif browser_settings:
@@ -1017,6 +1055,8 @@ class PythonCore:
                             enabled.add("members")
                         if use_roadmap:
                             enabled.add("roadmap")
+                        if use_wiki:
+                            enabled.add("wiki")
                         if use_files:
                             enabled.add("files")
                         if "create" in self.browser_projects:
@@ -1158,10 +1198,11 @@ class PythonCore:
                                               activities=_accepts(self.field_admin_mode, header),
                                               members=_accepts(self.membership_mode, header))
                         elif roadmap:
+                            downloads = self.files is not None and _accepts(self.download_mode, header)
                             content = ReleaseOptions(
                                 wiki=_accepts(self.wiki_mode, header), issues=_accepts(self.issue_mode, header),
                                 files=_accepts(self.file_mode, header), upload=file_writes, thumbnails=self.thumbnails,
-                                downloads=self.files is not None and _accepts(self.download_mode, header),
+                                downloads=downloads, wiki_downloads=downloads,
                             )
                             handler = partial(roadmap_admin, self.database, roadmap, language=language, files=storage,
                                               writable=_accepts(self.roadmap_write_mode, header), content=content)
@@ -1516,6 +1557,7 @@ def create_app() -> PythonCore:
         browser_project_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_MODE", "off"),
         browser_project_settings_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_SETTINGS_MODE", "off"),
         browser_membership_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MEMBERSHIP_MODE", "off"),
+        browser_wiki_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_WIKI_MODE", "off"),
         browser_roadmap_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ROADMAP_MODE", "off"),
         browser_project_file_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_PROJECT_FILE_MODE", "off"),
         browser_issue_actions=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_ACTIONS", "off"),
