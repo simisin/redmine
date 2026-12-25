@@ -833,6 +833,26 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_UPDATE, "user_preferences", "hide_mail"),
         (sqlite3.SQLITE_UPDATE, "members", "mail_notification"),
     }
+    UPDATE_PERSONAL_EMAIL = UPDATE_PERSONAL_ACCOUNT | {
+        (sqlite3.SQLITE_UPDATE, "email_addresses", "address"),
+        (sqlite3.SQLITE_UPDATE, "email_addresses", "updated_on"),
+        (sqlite3.SQLITE_DELETE, "tokens", None),
+        (sqlite3.SQLITE_INSERT, "python_user_notifications", None),
+    }
+    ADD_EMAIL = frozenset({
+        (sqlite3.SQLITE_INSERT, "email_addresses", None),
+        (sqlite3.SQLITE_INSERT, "python_user_notifications", None),
+    })
+    TOGGLE_EMAIL = frozenset({
+        (sqlite3.SQLITE_UPDATE, "email_addresses", "notify"),
+        (sqlite3.SQLITE_UPDATE, "email_addresses", "updated_on"),
+        (sqlite3.SQLITE_INSERT, "python_user_notifications", None),
+    })
+    DELETE_EMAIL = frozenset({
+        (sqlite3.SQLITE_DELETE, "email_addresses", None),
+        (sqlite3.SQLITE_DELETE, "tokens", None),
+        (sqlite3.SQLITE_INSERT, "python_user_notifications", None),
+    })
     CREATE_USER_FORM = CREATE_USER | {(sqlite3.SQLITE_UPDATE, "user_preferences", "others")}
     UPDATE_USER_FORM = UPDATE_USER | {(sqlite3.SQLITE_UPDATE, "user_preferences", "others")}
     CREATE_GROUP = frozenset({

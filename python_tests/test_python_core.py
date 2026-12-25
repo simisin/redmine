@@ -16615,6 +16615,194 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return oauth, key
 
+    def _email_client(self, **options):
+        return self._account_client(account_write_mode="api-key", account_email_mode="api-key", **options)
+
+    def _email_credentials(self):
+        _, key = self._user_write_credentials()
+        self.db.executescript("""
+            UPDATE tokens SET user_id=21;
+            UPDATE users SET language='en',mail_notification='only_assigned' WHERE id=21;
+            INSERT INTO tokens(action,user_id) VALUES('session',21),('autologin',21),('recovery',21),
+                   ('feeds',21),('session',23);
+        """)
+        return key
+
+    async def _address_revision(self, client, key):
+        page = await client.get("/users/21/email_addresses", headers=key)
+        self.assertEqual(200, page.status_code)
+        return page.text.split('name="revision" value="')[1].split('"')[0]
+
+    async def test_account_email_access(self):
+        oauth, key = self._user_write_credentials()
+        path = "/users/21/email_addresses"
+        own = "/users/23/email_addresses"
+        mode = "oauth+api-key"
+        with self.assertRaises(ValueError):
+            self._account_client(account_email_mode="oauth")
+        for options in ({"account_write_mode": "api-key"}, {"account_email_mode": "api-key"}):
+            async with self._account_client(**options) as client:
+                self.assertEqual(404, (await client.get(own, headers=key)).status_code)
+        async with self._email_client(scheme="http") as client:
+            self.assertEqual(403, (await client.get(own, headers=key)).status_code)
+        async with self._email_client(user_index_mode=mode) as client:
+            self.assertEqual(403, (await client.get(path, headers=key)).status_code)
+            self.assertEqual(200, (await client.head(own, headers=key)).status_code)
+            for headers, status in (({}, 401), (oauth, 403), (oauth | key, 403),
+                                    (key | {"Cookie": "session=x"}, 403), (key | {"X-Redmine-Switch-User": "test"}, 403)):
+                self.assertEqual(status, (await client.get(own, headers=headers)).status_code)
+        async with self._email_client(user_index_mode=mode, user_write_mode=mode) as client:
+            self.assertIn(path, (await client.get("/users/21/edit", headers=key)).text)
+            self.db.executescript("UPDATE email_addresses SET is_default=0 WHERE user_id=21")
+            editor = await client.get("/users/21/edit", headers=key)
+            self.assertEqual(200, editor.status_code)
+            self.assertNotIn(path, editor.text)
+            self.assertEqual(404, (await client.get(path, headers=key)).status_code)
+            self.db.executescript("UPDATE email_addresses SET is_default=1 WHERE address='Test@example.test'")
+            revision = await self._address_revision(client, key)
+            fields = {"revision": revision, "email_address[address]": "new@example.test"}
+            self.assertEqual(302, (await client.post(path, headers=key, data=fields)).status_code)
+            self.db.executescript("UPDATE tokens SET user_id=21")
+            self.assertEqual(403, (await client.get(own, headers=key)).status_code)
+            self.assertEqual(403, (await client.post(own, headers=key, data=fields)).status_code)
+            self.assertEqual(409, (await client.post(path, headers=key, data=fields)).status_code)
+
+    async def test_account_email_primary_and_security_notices(self):
+        key = self._email_credentials()
+        url = "/my/account.json"
+        sql = "SELECT action,user_id FROM tokens ORDER BY id"
+        async with self._email_client() as client:
+            data = {"user": {"mail": "Test@EXAMPLE.TEST"}}
+            self.assertEqual(204, (await client.put(url, headers=key, json=data)).status_code)
+            self.assertEqual(6, len(self.db.execute(sql).fetchall()))
+            self.assertIsNone(user_mail.queue.claim(self.path))
+            data = {"user": {"mail": "New@bücher.TEST "}}
+            self.assertEqual(204, (await client.put(url, headers=key, json=data)).status_code)
+            self.assertEqual(200, (await client.get("/my/account", headers=key)).status_code)
+        self.assertEqual([("api", 21), ("feeds", 21), ("session", 23)], self.db.execute(sql).fetchall())
+        self.assertEqual(1, self.db.execute("SELECT count(*) FROM oauth_access_tokens").fetchone()[0])
+        received = []
+
+        async def receiver(reader, writer):
+            writer.write(b"220 localhost\r\n")
+            while line := await reader.readline():
+                if line == b"data\r\n":
+                    writer.write(b"354 send mail\r\n")
+                    received.append(await reader.readuntil(b"\r\n.\r\n"))
+                    writer.write(b"250 accepted\r\n")
+                else:
+                    writer.write(b"250 OK\r\n")
+            writer.close()
+            await writer.wait_closed()
+
+        async with await asyncio.start_server(receiver, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            for _ in range(3):
+                self.assertTrue(await asyncio.to_thread(user_mail.queue.deliver_next, self.path, port))
+            self.assertFalse(await asyncio.to_thread(user_mail.queue.deliver_next, self.path, port))
+        new = "New@xn--bcher-kva.test"
+        messages = [email.message_from_bytes(raw, policy=email.policy.default) for raw in received]
+        self.assertCountEqual([new, "Test@example.test", "other@example.test"], [str(m["To"]) for m in messages])
+        for message in messages:
+            body = message.get_body(preferencelist=("plain",)).get_content()
+            self.assertEqual(message["To"] == new, new in body)
+            self.assertIn("/my/account", body)
+            self.assertNotIn(key["X-Redmine-API-Key"], str(message))
+
+    async def test_account_email_skip_unrepresentable_legacy_recipient(self):
+        key = self._email_credentials()
+        self.db.executescript("UPDATE email_addresses SET address='a..b@example.test' WHERE is_default=0")
+        async with self._email_client() as client:
+            data = {"user": {"mail": "replacement@example.test"}}
+            self.assertEqual(204, (await client.put("/my/account.json", headers=key, json=data)).status_code)
+        messages = [user_mail.queue.claim(self.path)[1] for _ in range(3)]
+        self.assertCountEqual(["replacement@example.test", "Test@example.test"], [str(m["To"]) for m in messages if m])
+        state = self.db.execute("SELECT state FROM python_user_notifications WHERE address='a..b@example.test'")
+        self.assertEqual(("skipped",), state.fetchone())
+
+    async def test_account_email_rollback_and_queue_upgrade(self):
+        key = self._email_credentials()
+        self.db.executescript("""
+            INSERT INTO settings VALUES('email_domains_denied','blocked.test');
+            ALTER TABLE python_user_notifications DROP COLUMN event_address;
+        """)
+        async with self._email_client() as client:
+            for address in ("", "invalid", "other@EXAMPLE.TEST", "OWNER@example.test", "new@blocked.test",
+                            "a..b@example.test", "a" * 250 + "@example.test", "a\nb@example.test", "ok@example.test"):
+                data = {"user": {"mail": address, "lastname": "Changed"}}
+                response = await client.put("/my/account.json", headers=key, json=data)
+                self.assertEqual(503 if address == "ok@example.test" else 422, response.status_code, address)
+            state = self.db.execute("""
+                SELECT lastname,address FROM users JOIN email_addresses ON users.id=user_id
+                WHERE user_id=21 AND is_default=1
+            """).fetchone()
+            self.assertEqual(("User", "Test@example.test"), state)
+            self.assertEqual(6, self.db.execute("SELECT COUNT(*) FROM tokens").fetchone()[0])
+            user_mail.initialize(self.path)
+            user_mail.initialize(self.path)
+            xml = "<user><mail>ok@example.test</mail></user>"
+            response = await client.put("/my/account.xml", headers=key | {"Content-Type": "application/xml"}, content=xml)
+            self.assertEqual(204, response.status_code)
+            self.db.executescript("""
+                INSERT INTO email_addresses(user_id,address,is_default,notify) VALUES(23,'test@example.test',0,1);
+                UPDATE email_addresses SET notify=0 WHERE address='other@example.test';
+            """)
+            messages = [user_mail.queue.claim(self.path)[1] for _ in range(3)]
+            self.assertEqual(["ok@example.test"], [str(m["To"]) for m in messages if m])
+
+    async def test_account_email_add_limit_and_stale_address_forms(self):
+        key = self._email_credentials()
+        path = "/users/21/email_addresses"
+        self.db.executescript("INSERT INTO settings VALUES('max_additional_emails','2')")
+        async with self._email_client() as client:
+            revision = await self._address_revision(client, key)
+            field = "email_address[address]"
+            fields = {"revision": revision, field: "first@example.test"}
+            foreign = key | {"Origin": "https://elsewhere.example"}
+            self.assertEqual(403, (await client.post(path, headers=foreign, data=fields)).status_code)
+            self.assertEqual(400, (await client.post(path, headers=key, data=fields | {"user_id": "23"})).status_code)
+            for address in ("test@example.test", "owner@example.test", "<bad>"):
+                result = await client.post(path, headers=key, data=fields | {field: address})
+                self.assertEqual(422, result.status_code)
+                self.assertNotIn("<bad>", result.text)
+            results = await asyncio.gather(client.post(path, headers=key, data=fields),
+                                           client.post(path, headers=key, data=fields | {field: "second@example.test"}))
+            self.assertCountEqual([302, 409], [r.status_code for r in results])
+            page = await client.get(path, headers=key)
+            self.assertNotIn('name="email_address[address]"', page.text)
+            fields["revision"] = await self._address_revision(client, key)
+            self.assertEqual(422, (await client.post(path, headers=key, data=fields)).status_code)
+            self.assertEqual(6, self.db.execute("SELECT COUNT(*) FROM tokens").fetchone()[0])
+            self.assertEqual(3, self.db.execute("SELECT COUNT(*) FROM python_user_notifications").fetchone()[0])
+
+    async def test_account_email_toggle_delete_and_reassignment(self):
+        key = self._email_credentials()
+        path = "/users/21/email_addresses"
+        ids = dict(self.db.execute("SELECT address,id FROM email_addresses"))
+        alias = f"{path}/{ids['other@example.test']}"
+        async with self._email_client() as client:
+            fields = {"revision": await self._address_revision(client, key), "notify": "0"}
+            for name in ("Test@example.test", "owner@example.test"):
+                url = f"{path}/{ids[name]}"
+                self.assertEqual(404, (await client.patch(url, headers=key, data=fields)).status_code)
+            self.assertEqual(302, (await client.patch(alias, headers=key, data=fields)).status_code)
+            self.assertEqual(409, (await client.put(alias, headers=key, data=fields)).status_code)
+            messages = [user_mail.queue.claim(self.path)[1] for _ in range(2)]
+            for message in messages:
+                self.assertIn("other@example.test no longer receives", message.get_body(preferencelist=("plain",)).get_content())
+            fields["revision"] = await self._address_revision(client, key)
+            self.assertEqual(302, (await client.put(alias, headers=key, data=fields)).status_code)
+            self.assertIsNone(user_mail.queue.claim(self.path))
+            self.assertEqual(6, self.db.execute("SELECT COUNT(*) FROM tokens").fetchone()[0])
+            result = await client.request("DELETE", alias, headers=key, data={"revision": fields["revision"]})
+            self.assertEqual(302, result.status_code)
+            self.assertEqual(3, self.db.execute("SELECT COUNT(*) FROM tokens").fetchone()[0])
+            self.db.executescript("""
+                INSERT INTO email_addresses(user_id,address,is_default,notify) VALUES(23,'other@example.test',0,1);
+            """)
+            self.assertEqual("Test@example.test", user_mail.queue.claim(self.path)[1]["To"])
+            self.assertIsNone(user_mail.queue.claim(self.path)[1])
+
     async def test_personal_account_opt_in_and_credentials(self):
         oauth, key = self._personal_account_credentials()
         path = "/my/account"

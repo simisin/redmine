@@ -5,6 +5,8 @@ import argparse
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
+from email.errors import HeaderParseError
+from email.headerregistry import Address
 from email.utils import make_msgid
 from html import escape
 from pathlib import Path
@@ -27,6 +29,8 @@ def initialize(path):
                 message_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
                 created_on TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, sent_on TEXT)
         """)
+        if "event_address" not in {row[1] for row in db.execute("PRAGMA table_info(python_user_notifications)")}:
+            db.execute("ALTER TABLE python_user_notifications ADD COLUMN event_address TEXT")
         db.execute("""
             CREATE INDEX IF NOT EXISTS python_user_pending ON python_user_notifications(id)
             WHERE state='pending'
@@ -77,29 +81,90 @@ def enqueue_changes(db, actor, uid, old, values, address, email, password, notif
         _store(db, actor, login, [("email", uid, address["id"], address["address"])])
 
 
+ADDRESS_EVENTS = {
+    "primary_changed": "change_to", "alias_added": "add", "alias_removed": "remove",
+    "alias_enabled": "notify_enabled", "alias_disabled": "notify_disabled",
+}
+
+
+def enqueue_address(db, actor, uid, login, kind, affected, *, former=None):
+    """Queue individual notices, including a disabled or removed mailbox itself."""
+    rows = db.execute("""
+        SELECT id,address FROM email_addresses
+        WHERE user_id=? AND (is_default=1 OR notify=1 OR address=?) ORDER BY id LIMIT ?
+    """, (uid, affected, MAX_ROWS + 1)).fetchall()
+    if len(rows) > MAX_ROWS:
+        raise ValueError("Too many address recipients")
+    recipients = [(kind, aid, address) for aid, address in rows]
+    if former:
+        recipients.append(("email" if kind == "primary_changed" else "former_alias",
+                           former["id"], former["address"]))
+    db.executemany("""
+        INSERT INTO python_user_notifications(
+            kind,actor_login,subject_login,user_id,address_id,address,message_id,event_address
+        ) VALUES(?,?,?,?,?,?,?,?)
+    """, [(event, actor, login, uid, aid, address, make_msgid(domain="redmine.local"),
+           None if event == "email" else affected)
+          for event, aid, address in recipients if address != "admin@dummy.invalid"])
+
+
+def _address_notice(db, row):
+    kind = row["kind"]
+    if kind == "former_alias":
+        # A deleted address no longer has a row. Never follow a reassignment.
+        owner = db.execute("""
+            SELECT 0 AS is_default FROM users WHERE id=:user_id AND type='User'
+            AND NOT EXISTS (SELECT 1 FROM email_addresses WHERE address=:address COLLATE NOCASE)
+        """, dict(row)).fetchone()
+    else:
+        owner = db.execute("""
+            SELECT e.is_default FROM email_addresses e JOIN users u ON u.id=e.user_id
+            WHERE u.type='User' AND u.id=:user_id AND e.id=:address_id AND e.address=:address
+            AND (e.is_default=1 OR e.notify=1 OR (:kind='alias_disabled' AND e.address=:event_address))
+        """, dict(row)).fetchone()
+    if not owner:
+        return None
+    translate = translator(db, row["user_id"])
+    event = "remove" if kind == "former_alias" else ADDRESS_EVENTS[kind]
+    # Additional mailboxes receive no details about other addresses.
+    if not owner["is_default"] and row["event_address"] != row["address"]:
+        event = "change"
+    return (translate("mail_body_security_notification_" + event)
+            .replace("%{field}", translate("field_mail")).replace("%{value}", row["event_address"]))
+
+
+def valid_recipient(address):
+    try:
+        Address(addr_spec=address)
+    except (HeaderParseError, ValueError):
+        return False
+    return True
+
+
 def _message(db, row):
+    # Some legacy Rails addresses cannot be represented by the SMTP worker.
+    if not valid_recipient(row["address"]):
+        return None
     kind = row["kind"]
     account = kind == "account"
-    user = db.execute("""
-        SELECT u.auth_source_id,s.name FROM users u
-        JOIN email_addresses e ON e.id=:address_id AND e.user_id=u.id
-        LEFT JOIN auth_sources s ON s.id=u.auth_source_id
-        WHERE u.id=:user_id AND u.type='User' AND (
-            (:kind='email' AND e.is_default=1 AND NOT EXISTS (
-                SELECT 1 FROM email_addresses WHERE address=:address COLLATE NOCASE))
-            OR (e.address=:address AND (
-                (:kind='account' AND u.login=:subject_login AND e.is_default=1 AND u.status IN (1,2))
-                OR (:kind='activated' AND e.is_default=1 AND u.status=1)
-                OR (:kind='password' AND (e.is_default=1 OR e.notify=1))
-                OR (:kind IN ('admin','removed') AND u.status=1 AND u.admin=1 AND (e.is_default=1 OR e.notify=1)))))
-    """, dict(row)).fetchone()
-    if not user:
-        return None
+    address_event = kind in ADDRESS_EVENTS or kind == "former_alias"
+    if address_event:
+        notice = _address_notice(db, row)
+        if not notice:
+            return None
+    else:
+        user = _recipient(db, row)
+        if not user:
+            return None
     settings, origin = mail_settings(db)
     translate = translator(db, row["user_id"])
     title = settings.get("app_title", "Redmine")
     login = row["subject_login"]
-    if account:
+    if address_event:
+        url = origin + "/my/account"
+        subject = f"[{title}] {translate('mail_subject_security_notification')}"
+        lines = [notice, url]
+    elif account:
         url = origin + "/login"
         subject = translate("mail_subject_register").replace("%{value}", title)
         lines = [translate("mail_body_account_information"), f"{translate('field_login')}: {login}"]
@@ -127,6 +192,27 @@ def _message(db, row):
         key = "mail_body_security_notification_remove" if kind == "removed" else "mail_body_security_notification_add"
         notice = translate(key).replace("%{field}", translate("field_admin"))
         lines = [notice.replace("%{value}", login), f"{translate('field_user')}: {row['actor_login']}", url]
+    return _format_message(row, settings, url, subject, lines)
+
+
+def _recipient(db, row):
+    return db.execute("""
+        SELECT u.auth_source_id,s.name FROM users u
+        JOIN email_addresses e ON e.id=:address_id AND e.user_id=u.id
+        LEFT JOIN auth_sources s ON s.id=u.auth_source_id
+        WHERE u.id=:user_id AND u.type='User' AND (
+            (:kind='email' AND e.is_default=1 AND NOT EXISTS (
+                SELECT 1 FROM email_addresses WHERE address=:address COLLATE NOCASE))
+            OR (e.address=:address AND (
+                (:kind='account' AND u.login=:subject_login AND e.is_default=1 AND u.status IN (1,2))
+                OR (:kind='activated' AND e.is_default=1 AND u.status=1)
+                OR (:kind='password' AND (e.is_default=1 OR e.notify=1))
+                OR (:kind IN ('admin','removed') AND u.status=1 AND u.admin=1 AND (e.is_default=1 OR e.notify=1)))))
+    """, dict(row)).fetchone()
+
+
+def _format_message(row, settings, url, subject, lines):
+    kind = row["kind"]
     stamp = datetime.fromisoformat(row["created_on"]).replace(tzinfo=UTC)
     message = envelope(settings, row, url, stamp, subject, row["actor_login"])
     if kind not in ("admin", "removed"):

@@ -242,8 +242,37 @@ aliases. An empty value restores the defaults. In the CommonMark Wiki editor,
 select text, choose a language and press **Insert code block** to wrap the
 selection in a fence. This also works at an empty cursor position.
 
-Use Rails for login, primary email, credentials, account deletion, custom fields
-and unsupported preference documents.
+Use Rails for login, credentials, account deletion, custom fields and unsupported
+preference documents.
+
+#### Personal email addresses
+
+On a disposable plugin-free SQLite copy, stop old workers and initialize or
+upgrade the [user notification queue](#user-csv-imports) before enabling edits.
+
+```sh
+python3 tools/python_core_user_mail.py init "$REDMINE_PYTHON_CORE_SQLITE_DB"
+```
+
+Start the updated worker with the local SMTP relay. In addition to the personal
+account settings above, set `REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE=api-key`.
+The default is off. With a single API key over HTTPS, change the primary address
+in **My account** or submit `user.mail` to `PUT /my/account.json` or its XML
+equivalent. Open **Additional email addresses** to add, mute, enable or remove
+addresses at `/users/{user_id}/email_addresses`. Administrators editing another
+account also need both `REDMINE_PYTHON_CORE_USER_INDEX_MODE` and
+`REDMINE_PYTHON_CORE_USER_WRITE_MODE` set to `oauth+api-key`. These forms
+require the current revision and a same-origin request. Reload after HTTP 409.
+The configured additional address limit defaults to five and is capped at 255.
+
+Changing the primary address or removing an additional address revokes existing
+sessions, automatic logins and password recovery tokens. API keys remain valid.
+No browser session is created. Keep browser login and sudo confirmation on Rails.
+Saving and queuing notices are atomic. The worker checks ownership again before
+delivery. The primary and affected mailboxes receive details. Former primary
+addresses and unrelated notified aliases receive a generic warning. The worker
+skips reassigned recipients and legacy addresses it cannot encode as mail headers.
+New addresses must be representable as mail headers.
 
 ### Authenticated user profiles
 

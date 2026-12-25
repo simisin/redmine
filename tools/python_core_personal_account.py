@@ -5,15 +5,17 @@ from datetime import UTC, datetime
 from html import escape
 
 from python_catalog import WriteOperation
-from python_core_auth import authenticated_snapshot
+from python_core_auth import authenticated_snapshot, revoke_login_tokens
 from python_core_group_writes import _ids
 from python_core_issue_bulk_form import page
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
 from python_core_time_html import _hidden
 from python_core_user_editor import STYLE, _editor, _submission, language_controls, preference_controls
+from python_core_user_mail import enqueue_address
 from python_core_user_preferences import QUERY_KEYS, extract_options, save_options
 from python_core_user_writes import (
     _preferences, _xml_user, load_account, profile_names, profile_settings, save_notifications, user_attributes,
+    validate_email,
 )
 from python_core_wiki_render import _start
 from python_core_writes import WriteResponse, check_form_request, decode_body, validation_errors, validation_messages
@@ -33,8 +35,14 @@ def _render(editor, dashboard, messages=()):
         parts.append('</ul>')
     parts.extend(['<form action="/my/account" method="post">', _hidden("revision", editor.revision),
                   _hidden("_method", "put"), '<div class="panels"><fieldset><legend>Profile</legend>',
-                  f'<p>Login<br><strong>{escape(user["login"])}</strong></p>',
-                  f'<p>Email<br>{escape(user["mail"])}</p>'])
+                  f'<p>Login<br><strong>{escape(user["login"])}</strong></p>'])
+    if editor.show_emails:
+        parts.append(f'<label>Primary email<input type="email" name="user[mail]" value="{escape(user["mail"])}" '
+                     'maxlength="254" autocomplete="email" required></label>'
+                     '<p>Changing this address signs you out of existing sessions.</p>'
+                     f'<a href="/users/{editor.uid}/email_addresses">Additional email addresses</a>')
+    else:
+        parts.append(f'<p>Email<br>{escape(user["mail"])}</p>')
     for key, label, limit in (("firstname", "First name", 30), ("lastname", "Last name", 255)):
         parts.append(f'<label>{label}<input name="user[{key}]" value="{escape(user[key])}" '
                      f'maxlength="{limit}" required></label>')
@@ -49,7 +57,8 @@ def _attributes(editor, data):
     if not isinstance(data, dict) or data.keys() - {"user", "pref"}:
         raise InvalidProjectQuery
     attrs, pref = data.setdefault("user", {}), data.setdefault("pref", {})
-    if (not isinstance(attrs, dict) or attrs.keys() - PROFILE or not isinstance(pref, dict)
+    allowed = PROFILE | {"mail"} if editor.show_emails else PROFILE
+    if (not isinstance(attrs, dict) or attrs.keys() - allowed or not isinstance(pref, dict)
             or not (attrs or pref)):
         raise InvalidProjectQuery
     if any(not isinstance(value, str) for key, value in attrs.items() if key != "notified_project_ids"):
@@ -87,11 +96,14 @@ def _attributes(editor, data):
     return attrs, pref, changes, projects
 
 
-def _save(db, editor, data, language, fmt, dashboard):
+def _save(db, editor, address, data, language, fmt, dashboard):
     attrs, pref, changes, projects = _attributes(editor, data)
     uid, errors = editor.uid, []
     values = profile_names(attrs, editor.user, errors)
     profile_settings(attrs, editor.user, editor.policy, values, errors)
+    email = None
+    if "mail" in attrs:
+        email = validate_email(db, attrs["mail"], address, editor.policy, errors)
     if errors:
         if fmt != "html":
             return validation_errors(db, uid, language, errors, fmt)
@@ -106,6 +118,15 @@ def _save(db, editor, data, language, fmt, dashboard):
             UPDATE users SET firstname=:firstname,lastname=:lastname,language=:language,
                 mail_notification=:mail_notification,updated_on=:now WHERE id=:uid AND type='User'
         """, dict(values, uid=uid, now=datetime.now(UTC).replace(tzinfo=None).isoformat(" ")))
+    if email is not None and email != address["address"]:
+        updated = db.execute("""
+            UPDATE email_addresses SET address=?,updated_on=? WHERE id=? AND user_id=? AND is_default=1
+        """, (email, datetime.now(UTC).replace(tzinfo=None).isoformat(" "), address["id"], uid))
+        if updated.rowcount != 1:
+            raise ValueError("Missing primary address")
+        revoke_login_tokens(db, uid)
+        login = editor.user["login"]
+        enqueue_address(db, login, uid, login, "primary_changed", email, former=address)
     if projects is not None:
         save_notifications(db, uid, values["mail_notification"], projects)
     _preferences(db, uid, pref, editor.policy)
@@ -114,7 +135,7 @@ def _save(db, editor, data, language, fmt, dashboard):
     return WriteResponse(302, location=b"/my/account") if fmt == "html" else WriteResponse(204)
 
 
-def personal_account(path, credential, fmt, method, query, headers, body, host, language, dashboard):
+def personal_account(path, credential, fmt, method, query, headers, body, host, language, dashboard, emails):
     if credential[0] != b"x-redmine-api-key":
         raise ProjectUnavailable
     if query:
@@ -129,16 +150,21 @@ def personal_account(path, credential, fmt, method, query, headers, body, host, 
                 raise InvalidProjectQuery
         else:
             data = decode_body(headers, body, json_fields=lambda item: item, xml_fields=_xml_user, form_fields=_form)
-    operation = WriteOperation.UPDATE_PERSONAL_ACCOUNT if submit else None
+    operation = None
+    if submit:
+        user = data.get("user") if isinstance(data, dict) else None
+        change_email = emails and isinstance(user, dict) and "mail" in user
+        operation = WriteOperation.UPDATE_PERSONAL_EMAIL if change_email else WriteOperation.UPDATE_PERSONAL_ACCOUNT
     with authenticated_snapshot(path, credential, operation=operation) as (db, caller):
         old, address = load_account(db, caller.uid)
         editor = _editor(db, caller, caller.uid, old, address, groups=False, personal=True)
+        editor.show_emails = emails and address is not None
         if not submit:
             return _render(editor, dashboard)
         if fmt == "html" and meta.get("revision") != editor.revision:
             return page([_start("Account changed", STYLE), '<h1>Account changed</h1>',
                          '<p>Nothing was saved. <a href="/my/account">Reload the form</a>.</p>'], 409)
-        return _save(db, editor, data, language, fmt, dashboard)
+        return _save(db, editor, address, data, language, fmt, dashboard)
 
 
 def _form(pairs):

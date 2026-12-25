@@ -95,6 +95,7 @@ class Editor:
     revision: str
     forced: bool
     show_memberships: bool = False
+    show_emails: bool = False
 
 
 def _editor(db, caller, uid, old, address, groups, *, personal=False):
@@ -228,6 +229,8 @@ def _render(editor, messages=(), notify=False):
     title = "Edit user" if editor.uid else "New user"
     action = f"/users/{editor.uid}" if editor.uid else "/users"
     parts = [_start(title, STYLE), '<a href="/users">Users</a>', f'<h1>{title}</h1>']
+    if editor.uid and editor.show_emails:
+        parts.append(f'<nav><a href="{action}/email_addresses">Additional email addresses</a></nav>')
     if editor.uid and editor.show_memberships:
         parts.append(f'<nav><a href="{action}/edit?tab=memberships">Projects</a></nav>')
     if messages:
@@ -363,7 +366,7 @@ def _save(db, caller, editor, old, address, method, submitted, language):
     return _render(editor, messages, notify)
 
 
-def edit_user(path, route, method, credential, query, headers, body, host, language, groups, projects):
+def edit_user(path, route, method, credential, query, headers, body, host, language, groups, projects, emails):
     uid = identifier(route["id"]) if route["id"] else None
     operation = None
     params = query_parameters(query, {"user[generate_password]"} if route["new"] else set())
@@ -380,6 +383,7 @@ def edit_user(path, route, method, credential, query, headers, body, host, langu
             raise ProjectNotFound
         editor = _editor(db, caller, uid, old, address, groups)
         editor.show_memberships = projects
+        editor.show_emails = emails and address is not None
         if operation:
             return _save(db, caller, editor, old, address, method, submitted, language)
         generate = params.get("user[generate_password]", "0")

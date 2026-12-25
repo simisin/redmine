@@ -13,7 +13,7 @@ from python_core_locale import LOCALES
 from python_core_membership_writes import bounded_rows
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, query_parameters
 from python_core_time_policy import ZONES, local_day
-from python_core_user_mail import enqueue, enqueue_changes
+from python_core_user_mail import enqueue, enqueue_changes, valid_recipient
 from python_core_user_policy import (
     InvalidUser, generate_password, insert_user, normalize_email, password_errors, password_hash, user_policy,
 )
@@ -144,7 +144,12 @@ def _identity(db, uid, attrs, old, address, policy, errors):
         errors.append(FieldError("login", "invalid"))
     if login and db.execute("SELECT 1 FROM users WHERE login=? COLLATE NOCASE AND id IS NOT ?", (login, uid)).fetchone():
         errors.append(FieldError("login", "taken"))
-    email = attrs["mail"].strip() if "mail" in attrs else (address["address"] if address else "")
+    email = attrs["mail"] if "mail" in attrs else (address["address"] if address else "")
+    return values, validate_email(db, email, address, policy, errors)
+
+
+def validate_email(db, raw, address, policy, errors):
+    email = raw.strip()
     if not email:
         errors.append(FieldError("mail", "blank"))
     elif not address or email != address["address"]:
@@ -152,10 +157,13 @@ def _identity(db, uid, attrs, old, address, policy, errors):
             email = normalize_email(email, policy)
         except InvalidUser:
             errors.append(FieldError("mail", "invalid"))
+        else:
+            if not valid_recipient(email):
+                errors.append(FieldError("mail", "invalid"))
         if db.execute("SELECT 1 FROM email_addresses WHERE address=? COLLATE NOCASE AND id IS NOT ?",
                       (email, address["id"] if address else None)).fetchone():
             errors.append(FieldError("mail", "taken"))
-    return values, email
+    return email
 
 
 def _account(db, attrs, old, policy, values, errors):
