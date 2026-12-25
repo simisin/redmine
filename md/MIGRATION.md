@@ -460,8 +460,35 @@ Previews and saves require same-origin JSON POST requests with separate
 session tokens. If a revision conflicts, copy your draft and reload the issue
 before retrying. Normal copy permissions apply to existing attachments.
 
-This option leaves REST access, bulk actions, file transfers and time logging
-disabled for browser sessions.
+Browser issue changes do not enable REST, bulk actions, file transfers or
+time logging. Configure file transfers separately.
+
+### Browser issue files
+
+Enable [browser issue reads](#browser-issue-reads) on a dedicated HTTPS
+origin. Follow step 1 of [binary uploads and attachment writes](#binary-uploads-and-attachment-writes)
+to bind a private disposable file store to its SQLite copy. Keep the REST
+switches off for browser-only use. Set `REDMINE_PYTHON_CORE_BROWSER_ISSUE_FILE_MODE`
+to one of the following values and restart the Python service.
+
+- `off` is the default.
+- `read` enables downloads on visible issues and their visible file fields.
+  For image and PDF previews, install the [thumbnail dependencies](#authenticated-thumbnails)
+  and set `REDMINE_PYTHON_CORE_THUMBNAILS` to `images` or `images_and_pdf`.
+- `read+write` also requires [browser issue changes](#browser-issue-changes).
+  Attach files to a new issue or edit, replace file fields or select files to
+  remove when permitted. A user with permission to add notes can attach files
+  to a note. Removing existing issue files requires permission to edit fields.
+
+The editor stages a file when you preview or save the draft. Each binary
+POST uses a separate token for that project or issue. The service checks
+permissions before receiving the file and again before storing it. Only the
+author can preview an unbound upload in write mode. Saving binds the staged
+files in the issue transaction. Abandoned drafts can leave unbound uploads.
+Use the same [storage limits and removal procedures](#binary-uploads-and-attachment-writes)
+as for other attachment writes. Automatic removal, rollback and the local
+`clean-next` command also work when REST is disabled. Keep legacy digests
+and unsupported files on Rails until the stored files have been verified.
 
 ### Browser Kanban and Scrum
 

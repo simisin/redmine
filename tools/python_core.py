@@ -16,8 +16,8 @@ from urllib.parse import quote, unquote_to_bytes, urlsplit
 
 from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired, catalog_document
 from python_core_account import ACCOUNT_PATH, read_account
-from python_core_browser import OPERATIONS as BROWSER_PATHS, browser_issue_request, browser_request
-from python_core_browser_sessions import LoginAttempts
+from python_core_browser import OPERATIONS as BROWSER_PATHS, browser_issue_request, browser_request, issue_session
+from python_core_browser_sessions import BrowserRedirect, LoginAttempts
 from python_core_personal_account import personal_account
 from python_core_email_addresses import EMAIL_ADDRESSES, email_addresses
 from python_core_my_page import MY_PAGE, methods as my_methods, my_page
@@ -53,7 +53,9 @@ from python_core_resources import RESOURCE_PATH, read_resource
 from python_core_issue_deletion import delete_issue
 from python_core_issue_bulk import BULK_PATH, bulk_editor
 from python_core_issue_bulk_delete import bulk_delete
-from python_core_issue_editor import ISSUE_EDITOR_PATH, ISSUE_NEW_PATH, issue_editor, new_preview
+from python_core_issue_editor import (
+    ISSUE_EDITOR_PATH, ISSUE_NEW_PATH, ISSUE_UPLOAD_PATH, issue_editor, issue_upload, new_preview,
+)
 from python_core_issue_updates import update_issue
 from python_core_issue_writes import create_issue
 from python_core_query_editor import QUERY_FORM_PATH, query_editor
@@ -139,7 +141,7 @@ class PythonCore:
                  registry: Path | None = None, mirror_root: Path | None = None,
                  browser_dashboard_mode: str = "off", browser_issue_mode: str = "off",
                  browser_agile_mode: str = "off",
-                 browser_issue_write_mode: str = "off",
+                 browser_issue_write_mode: str = "off", browser_issue_file_mode: str = "off",
                  my_page_mode: str = "off", overview_mode: str = "off", activity_mode: str = "off", preference_write_mode: str = "off",
                  forum_mode: str = "off", forum_write_mode: str = "off",
                  news_mode: str = "off", document_mode: str = "off",
@@ -280,6 +282,13 @@ class PythonCore:
         self.thumbnails = thumbnails
         if files is not None and (not files.is_absolute() or ".." in files.parts or files == files.parent):
             raise ValueError("An absolute attachment directory is required")
+        if browser_issue_file_mode not in ("off", "read", "read+write"):
+            raise ValueError("Invalid browser issue file mode")
+        if browser_issue_file_mode != "off" and (not self.browser_issues or files is None):
+            raise ValueError("Browser issue files require issue reads and an attachment directory")
+        if browser_issue_file_mode == "read+write" and not self.browser_writes:
+            raise ValueError("Browser issue uploads require an issue editor")
+        self.browser_issue_files = browser_issue_file_mode
         self.attachment_write_mode = attachment_write_mode
         self.files = files
         self.uploads = asyncio.Semaphore(2)
@@ -307,7 +316,7 @@ class PythonCore:
             await send({"type": "websocket.close", "code": 1008})
         elif scope["type"] == "http":
             download = None
-            if self.download_mode != "off":
+            if self.download_mode != "off" or self.browser_issue_files != "off":
                 download = DOWNLOAD_PATH.fullmatch(scope["path"])
                 if not download and self.thumbnails != "none":
                     download = PREVIEW_PATH.fullmatch(scope["path"])
@@ -387,6 +396,13 @@ class PythonCore:
         dashboard_enabled = self.browser_dashboard_mode != "off"
         personal = MY_PAGE.fullmatch(path) if self.my_page_mode != "off" or dashboard_enabled else None
         header_auth = any(k in (b"authorization", b"x-redmine-api-key") for k, _ in headers)
+        browser_download = download and not header_auth and self.browser_issue_files != "off"
+        browser_upload = None
+        if not header_auth and self.browser_issue_files == "read+write":
+            browser_upload = ISSUE_UPLOAD_PATH.fullmatch(path)
+            if browser_upload and ("create" if browser_upload["project"] else "update") not in self.browser_writes:
+                return await respond(404)
+            streaming = streaming or browser_upload
         browser_page = personal and dashboard_enabled and not header_auth
         activity = ACTIVITY.fullmatch(path) if self.activity_mode != "off" else None
         gantt_save = (GANTT_SAVE.fullmatch(path)
@@ -466,7 +482,7 @@ class PythonCore:
         if linked and reader is read_issue_list and method in ("GET", "HEAD"):
             issue_form = None
             creating = False
-        dynamic = (browser or related or repository or project or action or resource or queries or time_entry or time_issue or linked or relation or membership
+        dynamic = (browser or browser_upload or related or repository or project or action or resource or queries or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or account_form or emails or fields or watcher or binary or download
                    or document_upload or comment or wiki_action or editor or issue_form or query_form
                    or bulk or delete_form or menu or time_page or wizard or admin_page)
@@ -627,7 +643,7 @@ class PythonCore:
             allowed = ("DELETE",) if watcher["user"] else ("POST",)
         elif comment:
             allowed = ("DELETE",) if comment["comment_id"] else ("POST",)
-        elif time_issue or binary or document_upload:
+        elif time_issue or binary or browser_upload or document_upload:
             allowed = ("POST",)
         elif group_users:
             allowed = ("DELETE",) if group_users["user"] else ("POST", "DELETE")
@@ -713,7 +729,8 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
-            if browser or browser_route:
+            use_browser = browser or browser_route or browser_download or browser_upload
+            if use_browser:
                 if ((self.public_scheme or scope.get("scheme")) != "https" or len(credentials) > 1
                         or credentials and credentials[0][0] != b"cookie"):
                     return await respond(403)
@@ -721,7 +738,7 @@ class PythonCore:
                     group_page and profile_request(group_page, method)):
                 return await respond(401)
             allow_other = False
-            if credentials and not (browser or browser_route):
+            if credentials and not use_browser:
                 if (self.public_scheme or scope.get("scheme")) != "https" or len(credentials) != 1:
                     return await respond(403)
                 header = credentials[0][0]
@@ -868,11 +885,23 @@ class PythonCore:
                     nometa = any(k == b"x-redmine-nometa" for k, _ in headers)
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
+                    session = None
+                    if browser_route or browser_download or browser_upload:
+                        session = issue_session(self.host, headers, credential, dashboard_enabled, self.browser_schedules,
+                                                self.browser_agile_mode, self.browser_issue_files)
+                    if browser_upload:
+                        if self.uploads.locked():
+                            return await respond(503)
+                        async with self.uploads:
+                            result = await issue_upload(self.database, self.files, browser_upload, session,
+                                                        raw_query, headers, length, language, receive)
+                        if result is None:
+                            return
+                        return await respond(result.status, result.body, result.response_headers("json"))
                     if browser_route:
                         status, content, extra = await asyncio.to_thread(
-                            browser_issue_request, self.database, self.host, browser_route, raw_query, credential, headers,
-                            language, dashboard_enabled, self.browser_schedules, self.browser_agile_mode,
-                            self.browser_writes, method, bytes(payload),
+                            browser_issue_request, self.database, session, browser_route, raw_query, headers, language,
+                            self.browser_agile_mode, self.browser_writes, method, bytes(payload), self.files, self.thumbnails,
                         )
                         return await respond(status, content, extra)
                     if browser:
@@ -1104,10 +1133,11 @@ class PythonCore:
                     if download and download.re is PREVIEW_PATH:
                         return await asyncio.to_thread(
                             prepare_preview, self.database, self.files, download, method, credential, headers, self.thumbnails,
+                            session=session,
                         )
                     if download:
                         return await asyncio.to_thread(
-                            prepare_download, self.database, self.files, download, method, credential, headers,
+                            prepare_download, self.database, self.files, download, method, credential, headers, session=session,
                         )
                     if watcher:
                         status = await asyncio.to_thread(
@@ -1275,7 +1305,7 @@ class PythonCore:
                 return await respond(403)
             except LoginRequired:
                 return await respond(401, extra=((b"www-authenticate", b'Basic realm="Redmine API"'),))
-            except InvalidCredential:
+            except (InvalidCredential, BrowserRedirect):
                 return await respond(401)
             except ApiDisabled:
                 return await respond(403)
@@ -1324,6 +1354,7 @@ def create_app() -> PythonCore:
         browser_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MODE", "off"),
         browser_dashboard_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_DASHBOARD_MODE", "off"),
         browser_issue_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_MODE", "off"),
+        browser_issue_file_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_FILE_MODE", "off"),
         browser_issue_write_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_WRITE_MODE", "off"),
         browser_agile_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_AGILE_MODE", "off"),
         profile_mode=os.environ.get("REDMINE_PYTHON_CORE_PROFILE_MODE", "off"),

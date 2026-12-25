@@ -2185,6 +2185,220 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         token = page.text.split(f'data-{action}-token="')[1].split('"')[0]
         return {"Origin": "https://redmine.example", "X-CSRF-Token": token}
 
+    def _browser_files(self, *, mode="read+write", editor="create+update", **kwargs):
+        return self._browser(files=self.path.parent / "files", browser_issue_mode="read",
+                             browser_issue_write_mode=editor, browser_issue_file_mode=mode, **kwargs)
+
+    async def _browser_upload(self, client, page, content, name="draft.txt", expected=201):
+        action = page.text.split('id="issue-form" action="')[1].split('"')[0]
+        headers = self._editor_headers(page, "upload") | {"Content-Type": "application/octet-stream"}
+        response = await client.post(action + "/uploads", headers=headers, params={"filename": name}, content=content)
+        self.assertEqual(expected, response.status_code)
+        if expected == 201:
+            return response.json()["upload"]
+
+    async def test_browser_issue_files_modes_and_credential_separation(self):
+        password, (oauth, key) = self._browser_editor_login()
+        root = self.path.parent / "files"
+        for options in ({"browser_issue_mode": "read"}, {"files": root},
+                        {"files": root, "browser_issue_mode": "read"}):
+            with self.assertRaises(ValueError):
+                self._browser(browser_issue_file_mode="read+write", **options)
+        with self.assertRaises(ValueError):
+            self._browser_files(mode="write")
+        edit = "/issues/1/edit"
+        path = edit + "/uploads"
+        for mode in ("off", "read"):
+            async with self._browser_files(mode=mode) as client:
+                await self._sign_in(client, password)
+                page = await client.get(edit)
+                self.assertNotIn("data-upload-token", page.text)
+                self.assertNotIn('id="files"', page.text)
+                self.assertEqual(404, (await client.post(path, content=b"text")).status_code)
+        async with self._browser_files(editor="create") as client:
+            self.assertEqual(404, (await client.post(path, content=b"text")).status_code)
+        async with self._browser_files(editor="update", attachment_write_mode="oauth+api-key",
+                                       download_mode="oauth+api-key") as client:
+            upload = await self._binary(client, key, b"from API")
+            url = f'/attachments/download/{upload["id"]}'
+            self.assertEqual(b"from API", (await client.get(url, headers=key)).content)
+            self.assertEqual(401, (await client.get(url)).status_code)
+            await self._sign_in(client, password)
+            self.assertEqual(404, (await client.post("/projects/1/issues/uploads", content=b"text")).status_code)
+            self.assertEqual(405, (await client.get(path)).status_code)
+            self.assertEqual(403, (await client.post("/uploads.json", content=b"text")).status_code)
+            for headers in (oauth, key, {"Sec-Fetch-Site": "cross-site"}):
+                self.assertEqual(403, (await client.get(url, headers=headers)).status_code)
+            page = await client.get(edit)
+            auth = self._editor_headers(page, "upload")
+            for headers in (self._editor_headers(page), self._editor_headers(page, "preview"),
+                            auth | {"Origin": "https://other.example"}, auth | {"Sec-Fetch-Site": "cross-site"},
+                            {"Origin": auth["Origin"]}, {"X-CSRF-Token": auth["X-CSRF-Token"]}):
+                result = await client.post(path, content=b"text", headers=headers | {"Content-Type": "application/octet-stream"})
+                self.assertEqual(403, result.status_code)
+            self.assertEqual(400, (await client.post(path, headers=auth, json={})).status_code)
+            headers = auth | {"Content-Type": "application/octet-stream"}
+            self.assertEqual(403, (await client.post("/issues/5/edit/uploads", content=b"text", headers=headers)).status_code)
+
+    async def test_browser_issue_files_create_preview_download_and_remove(self):
+        password, _ = self._browser_editor_login()
+        self.db.executescript("UPDATE settings SET value='0' WHERE name='rest_api_enabled';")
+        png = (Path(__file__).resolve().parents[1] / "test/fixtures/files/2010/11/101123161450_testfile_1.png").read_bytes()
+        base = "/projects/1/issues"
+        async with self._browser_files(thumbnails="images") as client:
+            await self._sign_in(client, password)
+            page = await client.get(base + "/new")
+            upload = await self._browser_upload(client, page, png, "guide 1.png")
+            aid = upload["id"]
+            token = {"token": upload["token"]}
+            url = f"/attachments/download/{aid}"
+            self.assertEqual(png, (await client.get(url)).content)
+            data = {"issue": {"subject": "Guide", "uploads": [token]}}
+            result = await client.post(base, headers=self._editor_headers(page), json=data)
+            self.assertEqual(201, result.status_code)
+            issue = result.headers["location"]
+            detail = await client.get(issue)
+            self.assertIn(f'href="{url}/guide%201.png"', detail.text)
+            self.assertIn(f'href="/attachments/{aid}"', detail.text)
+            self.assertIn("sandbox allow-same-origin allow-downloads;", detail.headers["content-security-policy"])
+            preview = await client.get(f"/attachments/{aid}")
+            self.assertIn(f'src="/attachments/thumbnail/{aid}/800"', preview.text)
+            thumb = await client.get(f"/attachments/thumbnail/{aid}/800")
+            self.assertEqual(200, thumb.status_code)
+            self.assertEqual("image/png", thumb.headers["content-type"])
+            response = await client.get(url + "/guide%201.png")
+            self.assertEqual(png, response.content)
+            self.assertIn("Cookie", response.headers["vary"])
+            self.assertEqual("private, no-store", response.headers["cache-control"])
+            self.assertNotIn("allow-same-origin", response.headers["content-security-policy"])
+            self.assertEqual(b"", (await client.head(url)).content)
+            partial = await client.get(url, headers={"Range": "bytes=2-7"})
+            self.assertEqual((206, png[2:8]), (partial.status_code, partial.content))
+            self.assertEqual(304, (await client.get(url, headers={"If-None-Match": response.headers["etag"]})).status_code)
+            edit = issue + "/edit"
+            page = await client.get(edit)
+            disk = self._disk_file(self.path.parent / "files", aid)
+            self.assertIn("Remove guide 1.png", page.text)
+            headers = self._editor_headers(page)
+            data = {"issue": {"lock_version": 99, "deleted_attachment_ids": [aid]}}
+            self.assertEqual(409, (await client.post(edit, json=data, headers=headers)).status_code)
+            self.assertEqual(png, (await client.get(url)).content)
+            data["issue"]["lock_version"] = page.text.split('name="issue[lock_version]" value="')[1].split('"')[0]
+            self.assertEqual(204, (await client.post(edit, json=data, headers=headers)).status_code)
+            self.assertEqual(404, (await client.get(url)).status_code)
+            self.assertFalse(disk.exists())
+            self.assertFalse(storage.clean_one(self.path, self.path.parent / "files"))
+            self.assertEqual(404, (await client.get(f"/attachments/thumbnail/{aid}")).status_code)
+            self.assertNotIn(f'href="{url}/guide%201.png"', (await client.get(issue)).text)
+
+    async def test_browser_issue_files_cleanup_scope_and_retry(self):
+        password, (_, key) = self._browser_editor_login()
+        root = self.path.parent / "files"
+        self.db.executescript("UPDATE settings SET value='0' WHERE name='rest_api_enabled';")
+        with storage.attachment_cleanup_snapshot(self.path) as db:
+            for sql in ("DELETE FROM attachments", "UPDATE tokens SET updated_on=NULL", "DELETE FROM issues"):
+                with self.assertRaises(sqlite3.DatabaseError):
+                    db.execute(sql)
+        async with self._browser_files(download_mode="oauth+api-key") as client:
+            self.assertEqual(403, (await client.get("/attachments/download/1", headers=key)).status_code)
+            await self._sign_in(client, password)
+            edit = "/issues/1/edit"
+            page = await client.get(edit)
+            item = await self._browser_upload(client, page, b"cleanup")
+            disk = self._disk_file(root, item["id"])
+            data = {"issue": {"lock_version": 0, "uploads": [{"token": item["token"]}]}}
+            headers = self._editor_headers(page)
+            self.assertEqual(204, (await client.post(edit, headers=headers, json=data)).status_code)
+            data = {"issue": {"lock_version": 1, "deleted_attachment_ids": [item["id"]]}}
+            with patch.object(storage, "clean_one", side_effect=OSError), self.assertLogs(storage.LOG, "WARNING"):
+                self.assertEqual(204, (await client.post(edit, headers=headers, json=data)).status_code)
+            self.assertTrue(disk.exists())
+            self.assertTrue(storage.clean_one(self.path, root))
+            self.assertFalse(disk.exists())
+
+    async def test_browser_issue_files_visibility_and_integrity(self):
+        password, _ = self._browser_editor_login()
+        root = self.path.parent / "files"
+        async with self._browser_files() as client:
+            await self._sign_in(client, password)
+            upload = await self._browser_upload(client, await client.get("/issues/1/edit"), b"private")
+            aid = upload["id"]
+            url = f"/attachments/download/{aid}"
+            self.db.executescript("UPDATE attachments SET author_id=23 WHERE id>21;")
+            self.assertEqual(403, (await client.get(url)).status_code)
+            self.db.executescript("UPDATE attachments SET author_id=21 WHERE id>21;")
+        async with self._browser_files(mode="read", editor="off") as client:
+            await self._sign_in(client, password)
+            self.assertEqual(403, (await client.get(url)).status_code)
+            for kind, owner in (("Project", 1), ("Document", 1), ("Issue", 2), ("Issue", 1)):
+                with self.db:
+                    self.db.execute("UPDATE attachments SET container_type=?,container_id=? WHERE id=?", (kind, owner, aid))
+                result = await client.get(url)
+                self.assertEqual(200 if (kind, owner) == ("Issue", 1) else 403, result.status_code)
+            self.assertEqual(b"private", result.content)
+            self._disk_file(root, aid).write_bytes(b"privatE")
+            self.assertEqual(503, (await client.get(url, headers={"Range": "bytes=0-1"})).status_code)
+            self.db.executescript("DELETE FROM tokens WHERE action='session';")
+            self.assertEqual(401, (await client.get(url)).status_code)
+
+    async def test_browser_issue_files_custom_field_authorization(self):
+        password, _ = self._browser_editor_login()
+        self.db.executescript("""
+            INSERT INTO custom_fields(id,type,position,name,field_format,is_for_all,visible,multiple)
+                VALUES(180,'IssueCustomField',4,'Evidence','attachment',1,1,0);
+            INSERT INTO custom_fields_trackers VALUES(180,1);
+        """)
+        path = "/issues/1/edit"
+        async with self._browser_files() as client:
+            await self._sign_in(client, password)
+            page = await client.get(path)
+            upload = await self._browser_upload(client, page, b"evidence", "proof.txt")
+            data = {"issue": {"lock_version": 0, "custom_field_values": {"180": {"token": upload["token"]}}}}
+            saved = await client.post(path, headers=self._editor_headers(page), json=data)
+            self.assertEqual(204, saved.status_code)
+            url = f'/attachments/download/{upload["id"]}/proof.txt'
+            for target in ("/issues/1", "/issues?c[]=cf_180"):
+                self.assertIn(f'href="{url}"', (await client.get(target)).text)
+            self.assertEqual(b"evidence", (await client.get(url)).content)
+            self.db.executescript("UPDATE custom_fields SET visible=0 WHERE id=180;")
+            self.assertEqual(403, (await client.get(url)).status_code)
+            self._field_file(self.path.parent / "files", "Project", 1, 500)
+            self.assertEqual(403, (await client.get("/attachments/download/500")).status_code)
+
+    async def test_browser_issue_files_rollback_and_recheck_during_upload(self):
+        password, _ = self._browser_editor_login()
+        root = self.path.parent / "files"
+        async with self._browser_files() as client:
+            await self._sign_in(client, password)
+            edit = await client.get("/issues/1/edit")
+            new = await client.get("/projects/1/issues/new")
+            self.db.executescript("""
+                UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+                INSERT INTO settings VALUES('attachment_extensions_denied','exe');
+                CREATE TRIGGER reject_file BEFORE INSERT ON attachments BEGIN SELECT RAISE(ABORT, 'Failed'); END;
+            """)
+            await self._browser_upload(client, edit, b"data", "blocked.exe", expected=422)
+            await self._browser_upload(client, edit, b"data", expected=503)
+            self.db.executescript("DROP TRIGGER reject_file;")
+            for page, path, sql, expected in (
+                (new, "/projects/1/issues/uploads", "UPDATE projects SET status=5 WHERE id=1", 403),
+                (edit, "/issues/1/edit/uploads", "UPDATE roles SET permissions='---\n- :view_issues\n' WHERE id=9", 403),
+                (edit, "/issues/1/edit/uploads", "DELETE FROM tokens WHERE action='session'", 401),
+            ):
+                async def revoked():
+                    yield b"da"
+                    self.db.executescript(sql)
+                    yield b"ta"
+
+                headers = self._editor_headers(page, "upload") | {"Content-Type": "application/octet-stream",
+                                                                 "Content-Length": "4"}
+                result = await client.post(path, headers=headers, content=revoked())
+                self.assertEqual(expected, result.status_code)
+                self.db.executescript("UPDATE projects SET status=1 WHERE id=1;"
+                                      "UPDATE roles SET permissions=permissions || '- :edit_issues\n' WHERE id=9;")
+            self.assertEqual([root / storage.MARKER], [p for p in root.rglob("*") if p.is_file()])
+            self.assertEqual((21,), self.db.execute("SELECT max(id) FROM attachments").fetchone())
+
     async def test_browser_editor_modes_and_routes(self):
         password, (oauth, key) = self._browser_editor_login()
         base = "/projects/1/issues"

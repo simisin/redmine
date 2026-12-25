@@ -14,7 +14,7 @@ from python_catalog import WriteOperation
 from python_core_attachment_detail import authorize_attachment
 from python_core_attachments import attachment_type, encoded_filename, thumbnail_kind
 from python_core_auth import authenticated_snapshot
-from python_core_projects import ProjectNotFound
+from python_core_projects import ProjectNotFound, ProjectUnavailable
 from python_core_storage import FileChanges, MAX_UPLOAD
 from python_core_thumbnail import render_thumbnail, thumbnail_size
 from python_tracker_xml_route import _text
@@ -78,7 +78,17 @@ def _interval(method, headers, size, tag):
     return 206, start, stop
 
 
-def _attachment(db, caller, identifier, filename=None):
+def _issue_file(db, row, session):
+    """Restrict the browser to issue files before applying the normal visibility and author checks."""
+    kind, owner = row["container_type"], row["container_id"]
+    if owner is None:
+        return kind is None and session.issue_files == "read+write"
+    if kind == "CustomValue":
+        return db.execute("SELECT 1 FROM custom_values WHERE id=? AND customized_type='Issue'", (owner,)).fetchone()
+    return kind == "Issue"
+
+
+def _attachment(db, caller, identifier, filename=None, *, session=None):
     if not 0 < identifier <= 2**63 - 1:
         raise ProjectNotFound
     row = db.execute("""
@@ -88,6 +98,8 @@ def _attachment(db, caller, identifier, filename=None):
     """, (identifier,)).fetchone()
     if row is None or filename and filename != row["filename"]:
         raise ProjectNotFound
+    if session is not None and not _issue_file(db, row, session):
+        raise ProjectUnavailable
     authorize_attachment(db, row, caller)
     size = row["filesize"]
     if type(size) is not int or not 0 <= size <= MAX_UPLOAD:
@@ -106,10 +118,10 @@ def _preview_size(db, requested):
     return thumbnail_size(0, int(value) if value and re.fullmatch(r"[0-9]{1,19}", value) else 100)
 
 
-def _preview_page(identifier, filename, kind):
+def _preview_page(identifier, filename, kind, *, use_thumbnail=False):
     name = escape(filename)
     download = f"/attachments/download/{identifier}"
-    src = download if kind == "image" else f"/attachments/thumbnail/{identifier}/800"
+    src = download if kind == "image" and not use_thumbnail else f"/attachments/thumbnail/{identifier}/800"
     return (f'<!doctype html><html lang="en"><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{name}</title>'
             '<style>body{max-width:70rem;margin:2rem auto;padding:0 1rem;color:#172d42;font:1rem/1.5 system-ui}'
@@ -119,11 +131,23 @@ def _preview_page(identifier, filename, kind):
             f'<img src="{src}" alt="{name}"></main></html>').encode()
 
 
-def prepare_preview(path, files, route, method, credential, headers, thumbnails) -> Download:
+def _snapshot(path, credential, session, operation=None):
+    if session is not None:
+        # Issue downloads never increment the project or version download counters.
+        return session.snapshot(path)
+    return authenticated_snapshot(path, credential, operation=operation)
+
+
+def _private_headers(session):
+    vary = b"Authorization, X-Redmine-API-Key" + (b", Cookie" if session else b"")
+    return [(b"cache-control", b"private, no-store"), (b"vary", vary)]
+
+
+def prepare_preview(path, files, route, method, credential, headers, thumbnails, *, session=None) -> Download:
     identifier = int(route["id"])
     thumbnail = bool(route["thumbnail"])
-    with authenticated_snapshot(path, credential) as (db, caller):
-        row = _attachment(db, caller, identifier)
+    with _snapshot(path, credential, session) as (db, caller):
+        row = _attachment(db, caller, identifier, session=session)
         name = _text(row["filename"], required=True)
         kind = thumbnail_kind(name, thumbnails)
         if not kind or "/" in name or "\\" in name or not name.isprintable():
@@ -134,7 +158,7 @@ def prepare_preview(path, files, route, method, credential, headers, thumbnails)
             raise ProjectNotFound
 
     # Release the snapshot before decoding. Previews never count as downloads.
-    result = [(b"cache-control", b"private, no-store"), (b"vary", b"Authorization, X-Redmine-API-Key")]
+    result = _private_headers(session)
     if thumbnail:
         body = render_thumbnail(b"".join(chunks), size, kind)
         if not body:
@@ -147,18 +171,18 @@ def prepare_preview(path, files, route, method, credential, headers, thumbnails)
         result.extend([(b"content-type", b"image/png"), (b"content-disposition", _disposition(filename, "image/png"))])
         policy = CSP
     else:
-        body = _preview_page(identifier, name, kind)
+        body = _preview_page(identifier, name, kind, use_thumbnail=session is not None)
         result.append((b"content-type", b"text/html; charset=utf-8"))
-        policy = CSP + b" allow-downloads; img-src 'self'"
+        policy = CSP + (b" allow-same-origin" if session else b"") + b" allow-downloads; img-src 'self'"
     result.extend([(b"content-security-policy", policy), (b"x-content-type-options", b"nosniff"),
                    (b"content-length", str(len(body)).encode())])
     return Download(200, result, [] if method == "HEAD" else [body])
 
 
-def prepare_download(path, files, route, method, credential, headers) -> Download:
-    with authenticated_snapshot(path, credential, operation=WriteOperation.DOWNLOAD) as (db, caller):
+def prepare_download(path, files, route, method, credential, headers, *, session=None) -> Download:
+    with _snapshot(path, credential, session, WriteOperation.DOWNLOAD) as (db, caller):
         identifier = int(route["id"])
-        row = _attachment(db, caller, identifier, route["filename"])
+        row = _attachment(db, caller, identifier, route["filename"], session=session)
         size = row["filesize"]
         digest = _text(row["digest"], required=True)
         # Rails uses a weak cache validator derived from the stored digest.
@@ -170,8 +194,7 @@ def prepare_download(path, files, route, method, credential, headers) -> Downloa
         if status == 416:
             return Download(status, [(b"content-range", f"bytes */{size}".encode()), (b"content-length", b"0"),
                                      (b"cache-control", b"no-store")], [])
-        result = [(b"etag", tag), (b"cache-control", b"private, no-store"),
-                  (b"vary", b"Authorization, X-Redmine-API-Key")]
+        result = [(b"etag", tag), *_private_headers(session)]
         if status != 304:
             name = _text(row["filename"], required=True)
             if name in (".", "..") or "/" in name or "\\" in name or not name.isprintable():

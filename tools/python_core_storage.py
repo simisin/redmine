@@ -13,7 +13,7 @@ import stat
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
-from python_catalog import ApiDisabled, MAX_VALUES, WriteOperation, account_snapshot
+from python_catalog import MAX_VALUES, attachment_cleanup_snapshot
 from python_project_route import _sqlite_file
 
 MAX_UPLOAD = 64 * 1024 * 1024
@@ -167,7 +167,7 @@ def _referenced(db, name):
 
 def clean_one(path, root, job_id=None):
     """Recheck the file under a writer lock. Leave changed files pending for manual review."""
-    with account_snapshot(path, record_token_use=False, operation=WriteOperation.CLEAN_ATTACHMENT) as db:
+    with attachment_cleanup_snapshot(path) as db:
         expected = _check_binding(db, path, root)
         if job_id is None:
             job = db.execute("SELECT * FROM python_attachment_removals ORDER BY id LIMIT 1").fetchone()
@@ -221,13 +221,13 @@ class FileChanges:
         for job in self.jobs:
             try:
                 clean_one(self.path, self.root, job)
-            except (ApiDisabled, OSError, sqlite3.Error, ValueError):
+            except (OSError, sqlite3.Error, ValueError):
                 LOG.warning("Attachment cleanup job %d needs a retry", job)
 
     def _rollback(self):
         directory, name, identity = self.created
         # The database commit might have succeeded before the caller saw an exception.
-        with account_snapshot(self.path, record_token_use=False, operation=WriteOperation.CLEAN_ATTACHMENT) as db:
+        with attachment_cleanup_snapshot(self.path) as db:
             expected = _check_binding(db, self.path, self.root)
             if not _referenced(db, name):
                 with _directory(self.root, expected, directory) as parent:

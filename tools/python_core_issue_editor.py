@@ -4,14 +4,16 @@
 import json
 import re
 import secrets
+from contextlib import contextmanager
 from html import escape
 from pathlib import Path
 
 from python_catalog import MAX_ROWS
+from python_core_attachment_writes import receive_and_store
 from python_core_attachments import thumbnail_kind
 from python_core_content_writes import _authorize, _content_settings, _uploads
 from python_core_issue_fields import custom_controls, custom_html
-from python_core_issue_form import can_edit, controls, parent_value, transfer_choices
+from python_core_issue_form import can_edit, controls, destination_choices, parent_value, transfer_choices
 from python_core_issue_includes import _rows, issue_prose
 from python_core_issue_new import CONTEXT, draft
 from python_core_issue_updates import editor_context, issue_source, update_issue, visible_source
@@ -28,6 +30,9 @@ from python_core_writes import WriteResponse, check_form_request, decode_body, i
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
+ISSUE_UPLOAD_PATH = re.compile(
+    r"(?:/projects/(?P<project>[1-9][0-9]{0,18})/issues|/issues/(?P<issue>[1-9][0-9]{0,18})/edit)/uploads"
+)
 ISSUE_EDITOR_PATH = re.compile(r"/issues/(?:(?P<id>[1-9][0-9]{0,18})/edit|(?P<preview>preview))")
 ISSUE_NEW_PATH = re.compile(
     r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100}))?/issues"
@@ -47,6 +52,33 @@ fieldset{border-radius:.65rem;padding:1rem;margin:0}legend{font-weight:700;color
 :focus-visible{outline:3px solid #155e9c;outline-offset:2px}
 @media(max-width:35rem){body{margin:.5rem auto;padding:0 .4rem}fieldset{padding:.7rem}}
 """
+
+
+def _check_post(session, headers, action, media):
+    check_form_request(headers, session.host, content_type=media)
+    tokens = [value for name, value in headers if name == b"x-csrf-token"]
+    if len(tokens) != 1 or not tokens[0].isascii():
+        raise ProjectUnavailable
+    session.check_form_token(action, tokens[0].decode("ascii"))
+
+
+async def issue_upload(path, root, route, session, query, headers, length, language, receive):
+    _check_post(session, headers, route.string, b"application/octet-stream")
+
+    @contextmanager
+    def snapshot(operation):
+        with session.snapshot(path, operation) as (db, caller):
+            if route["project"]:
+                projects, _, _ = destination_choices(db, caller)
+                if identifier(route["project"]) not in projects:
+                    raise ProjectUnavailable
+            else:
+                _, access, issue = issue_source(db, caller, identifier(route["issue"]))
+                if not can_edit(access, issue):
+                    raise ProjectUnavailable
+            yield db, caller
+
+    return await receive_and_store(path, root, snapshot, "json", query, headers, length, language, receive)
 
 
 def _preview_files(db, access, issue, data, files, downloads, thumbnails):
@@ -163,12 +195,10 @@ def issue_editor(path, route, method, credential, query, headers, body, language
     if origins and origins != [b"https://" + host]:
         raise ProjectUnavailable
     if session is not None and method == "POST":
-        check_form_request(headers, host, content_type=b"application/json")
-        tokens = [value for name, value in headers if name == b"x-csrf-token"]
-        if len(tokens) != 1 or not tokens[0].isascii() or not query.isascii():
+        if not query.isascii():
             raise ProjectUnavailable
         action = route.string + ("?" + query.decode("ascii") if route["preview"] else "")
-        session.check_form_token(action, tokens[0].decode("ascii"))
+        _check_post(session, headers, action, b"application/json")
     if creating and not route["preview"]:
         if route["new"] or route["copy"]:
             return _new_form(path, route, credential, query, method, headers, body, files, session)
@@ -277,6 +307,9 @@ def _form(project, issue, fields, formatting, activity, custom, selection, sessi
         target = f'project_id={_id(project["id"])}' if creating else f"issue_id={iid}"
         preview = session.form_token("/issues/preview?" + target)
         tokens = f' data-save-token="{session.form_token(action)}" data-preview-token="{preview}"'
+        if "uploads" in fields:
+            upload = session.form_token(action + "/uploads")
+            tokens += f' data-upload-token="{upload}"'
         nav = session.workspace_nav()
     parts = [_start(heading, EDITOR_STYLE + STYLE), nav, f"""
 <header><a href="{back}">{caption}</a>

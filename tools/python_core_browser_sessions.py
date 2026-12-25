@@ -179,6 +179,7 @@ class BrowserSession:
     dashboard: bool
     schedules: bool
     agile: bool
+    issue_files: str = "off"
 
     def form_token(self, action):
         return csrf(self.secret, self.host, action)
