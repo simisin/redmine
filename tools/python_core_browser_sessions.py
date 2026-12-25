@@ -183,6 +183,7 @@ class BrowserSession:
     time_mode: str = "off"
     query_writes: bool = False
     issue_actions: frozenset[str] = frozenset()
+    project_links: bool = False
 
     @property
     def time_writable(self):
@@ -198,6 +199,8 @@ class BrowserSession:
         links = [("/my/account", "My account"), ("/logout", "Sign out")]
         if self.dashboard:
             links.insert(0, ("/my/page", "My page"))
+        if self.project_links:
+            links.insert(0, ("/projects", "Projects"))
         return links
 
     def workspace_nav(self):

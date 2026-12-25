@@ -410,6 +410,32 @@ An ordinary OAuth caller needs `view_project`. Without it the list is empty and 
 
 Project responses never include the key. Redmine tracks a valid key even when project access returns 403 or 404. The Python reader commits that timestamp at most once per minute and rolls back on rendering errors. For an unknown well-formed key or an inactive owner, reopen a read-only anonymous snapshot and recheck public access. This matches Rails when login is optional. Required login returns 401. A revoked OAuth token returns 401.
 
+### Browser projects
+
+Enable [local browser authentication](#local-browser-authentication) on a
+dedicated HTTPS origin, set `REDMINE_PYTHON_CORE_BROWSER_PROJECT_MODE` and
+restart the standalone Python service. The default is `off`.
+
+| Mode | Available actions |
+| --- | --- |
+| `read` | Browse the project directory, overviews, activity and exports |
+| `read+preferences` | Also add or remove bookmarks and save activity event types |
+| `read+create` | Also create projects and subprojects |
+| `read+preferences+create` | Enable all of the above |
+
+Open **Projects** from **My account** or **My page**. Filter by name,
+membership or bookmarks, open saved project queries, switch between
+board and list views, or export CSV or Atom. Select a project for its
+overview and activity. The overview links to enabled issue, schedule,
+agile and time pages when project access allows them.
+
+Use **New project** or **New subproject** to review the parent, visibility,
+module and custom field choices. Creation and preference changes require
+a same-origin form, an active session and current permissions. Review
+the current choices again on a conflict (409). Use the directory name
+filter for project lookup. The Rails JavaScript autocomplete, project
+administration and lifecycle actions remain separate. REST can stay off.
+
 ### Browser issue reads
 
 After setting up [local browser sign-in](#local-browser-authentication), set

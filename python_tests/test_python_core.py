@@ -9599,6 +9599,171 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return credentials
 
+    def _browser_project_login(self, *, activity=False, admin=False):
+        credentials = self._dashboard_credentials() if activity else self._directory_credentials()
+        self.db.executescript("""
+            ALTER TABLE users ADD COLUMN hashed_password TEXT;
+            ALTER TABLE users ADD COLUMN salt TEXT;
+            ALTER TABLE users ADD COLUMN mail_notification TEXT DEFAULT 'only_assigned';
+            UPDATE users SET language='en' WHERE id=21;
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+        """)
+        if not activity:
+            self.db.executescript("ALTER TABLE news ADD COLUMN created_on TEXT;")
+        if admin:
+            self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
+        return self._local_password(), credentials
+
+    def _project_form_fields(self, page):
+        self.assertIn(page.status_code, (200, 409, 422))
+        return {key: page.text.split(f'name="{key}" value="')[1].split('"')[0]
+                for key in ("revision", "authenticity_token")}
+
+    async def test_browser_project_directory_visibility_exports_and_modes(self):
+        password, (oauth, key) = self._browser_project_login()
+        with self.assertRaises(ValueError):
+            self._account_client(browser_project_mode="read")
+        with self.assertRaises(ValueError):
+            self._browser(browser_project_mode="create")
+        async with self._browser() as client:
+            for path in ("/projects", "/projects/1", "/activity"):
+                self.assertEqual(404, (await client.get(path)).status_code)
+        async with self._browser(browser_project_mode="read", scheme="http") as client:
+            self.assertEqual(403, (await client.get("/projects")).status_code)
+        async with self._browser(browser_project_mode="read", directory_mode="oauth+api-key",
+                                 project_mode="oauth+api-key", project_write_mode="oauth+api-key",
+                                 preference_write_mode="oauth+api-key") as client:
+            for path in ("/projects", "/projects.csv", "/projects.atom", "/activity"):
+                self.assertEqual("/login", (await client.get(path)).headers["location"])
+            await self._sign_in(client, password)
+            for headers in (oauth, key, {"Sec-Fetch-Site": "cross-site"}):
+                self.assertEqual(403, (await client.get("/projects", headers=headers)).status_code)
+            self.assertEqual(404, (await client.get("/projects/autocomplete.js")).status_code)
+            self.assertEqual(403, (await client.get("/projects/new")).status_code)
+            self.assertEqual(403, (await client.post("/projects", data={"name": "No"})).status_code)
+            self.assertEqual(403, (await client.post("/projects/1/bookmark", data={"revision": "x"})).status_code)
+            self.assertEqual(405, (await client.delete("/projects/1/bookmark")).status_code)
+            self.assertEqual(403, (await client.get("/projects?query_id=31")).status_code)
+            board = await client.get("/projects")
+            self.assertEqual(200, board.status_code)
+            self.assertIn('href="/projects/cookbook"', board.text)
+            self.assertIn("<strong>Recipe</strong>", board.text)
+            self.assertIn('href="/activity"', board.text)
+            for label in ("Internal", "Manage projects", "New project", "Restricted query"):
+                self.assertNotIn(label, board.text)
+            saved = await client.get("/projects?query_id=30")
+            self.assertIn("<table>", saved.text)
+            self.assertIn("Child", saved.text)
+            self.assertNotIn("Cookbook", saved.text)
+            for path in ("/projects.csv?c[]=name", "/projects.atom"):
+                page = await client.get(path)
+                self.assertEqual(200, page.status_code)
+                self.assertEqual("private, no-store", page.headers["cache-control"])
+                self.assertNotIn("Internal", page.text)
+                self.assertEqual(b"", (await client.head(path)).content)
+            self.assertEqual(403, (await client.get("/projects/archive")).status_code)
+
+    async def test_browser_project_dashboard_and_navigation(self):
+        password, _ = self._browser_schedule_login()
+        async with self._browser(browser_project_mode="read", browser_dashboard_mode="read",
+                                 browser_issue_mode="read+schedule", browser_agile_mode="read",
+                                 browser_time_mode="read") as client:
+            await self._sign_in(client, password)
+            for path in ("/my/account", "/my/page", "/issues", "/projects/cookbook"):
+                page = await client.get(path)
+                self.assertEqual(200, page.status_code, path)
+                self.assertIn('href="/projects"', page.text, path)
+            for suffix in ("activity", "issues", "issues/board", "issues/backlog", "issues/gantt",
+                           "issues/calendar", "time_entries"):
+                self.assertIn(f'href="/projects/cookbook/{suffix}"', page.text)
+            for label in ("Bookmark", "New subproject", "/settings", "/destroy", 'href="/news/'):
+                self.assertNotIn(label, page.text)
+            jump = await client.get("/projects/1?jump=issues")
+            self.assertEqual("/projects/cookbook/issues", jump.headers["location"])
+
+    async def test_browser_project_activity_bookmark_tokens_and_conflicts(self):
+        password, _ = self._browser_project_login(activity=True)
+        origin = {"Origin": "https://redmine.example"}
+        path = "/projects/cookbook"
+        bookmark = path + "/bookmark"
+        activity = path + "/activity"
+        query = "?from=2025-06-01&show_news=1&show_issues=1"
+        async with self._browser(browser_project_mode="read+preferences", browser_issue_mode="read") as client:
+            await self._sign_in(client, password)
+            menu = await client.get("/projects/1")
+            self.assertEqual(200, menu.status_code)
+            self.assertNotIn('href="/projects/cookbook/time_entries"', menu.text)
+            fields = self._project_form_fields(menu)
+            timeline = await client.get(activity + query)
+            self.assertIn("/issues/1#change-1", timeline.text)
+            self.assertIn("Release &amp; notes", timeline.text)
+            for label in ("Private note", "Sensitive issue", "Restricted change", 'href="/news/'):
+                self.assertNotIn(label, timeline.text)
+            feed = await client.get(activity + ".atom?show_news=1")
+            self.assertEqual(200, feed.status_code)
+            self.assertTrue(ElementTree.fromstring(feed.content).findall("{*}entry"))
+            filters = {**self._project_form_fields(timeline), "show_news": "1"}
+            before = list(self.db.iterdump())
+            self.assertEqual(403, (await client.post(bookmark, data=fields)).status_code)
+            for change in ({"_method": "delete"}, {"authenticity_token": ""}, {"authenticity_token": filters["authenticity_token"]}):
+                self.assertEqual(403, (await client.post(bookmark, headers=origin, data=fields | change)).status_code)
+            duplicate = fields | {"authenticity_token": [fields["authenticity_token"]] * 2}
+            self.assertEqual(400, (await client.post(bookmark, headers=origin, data=duplicate)).status_code)
+            self.assertEqual(403, (await client.post("/activity", headers=origin, data=filters)).status_code)
+            self.assertEqual(before, list(self.db.iterdump()))
+            self.assertEqual(302, (await client.post(bookmark, headers=origin, data=fields)).status_code)
+            self.assertEqual(409, (await client.post(activity, headers=origin, data=filters)).status_code)
+            saved = await client.get(path)
+            self.assertIn("Remove bookmark", saved.text)
+            remove = self._project_form_fields(saved) | {"_method": "delete"}
+            self.assertEqual(302, (await client.post(bookmark, headers=origin, data=remove)).status_code)
+            filters.update(self._project_form_fields(await client.get(activity + query)))
+            self.assertEqual(302, (await client.post(activity, headers=origin, data=filters)).status_code)
+            prefs = self.db.execute("SELECT others FROM user_preferences WHERE user_id=21").fetchone()[0]
+            self.assertIn(":activity_scope:\n- news\n", prefs)
+            self.db.executescript("DELETE FROM tokens WHERE action='session';")
+            self.assertEqual(401, (await client.post(activity, headers=origin, data=filters)).status_code)
+            self.assertEqual("/login", (await client.get(path)).headers["location"])
+
+    async def test_browser_project_create_subproject_validation_and_permissions(self):
+        password, _ = self._browser_project_login(admin=True)
+        path = "/projects/new?parent_id=1"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_project_mode="read+create") as client:
+            await self._sign_in(client, password)
+            page = await client.get("/projects/1")
+            self.assertIn('href="/projects/new?parent_id=1"', page.text)
+            self.assertNotIn("Bookmark", page.text)
+            fields = self._project_form_fields(await client.get(path))
+            data = {"project[name]": "Browser <project>", "project[identifier]": "new", "project[parent_id]": "1",
+                    "project[inherit_members]": "1", "project[is_public]": "0",
+                    "project[enabled_module_names][]": ["", "wiki", "issue_tracking", "news"]}
+            self.assertEqual(403, (await client.post("/projects", data=data | fields)).status_code)
+            self.assertEqual(403, (await client.post("/projects", headers=origin,
+                                                       data=data | {"revision": fields["revision"]})).status_code)
+            invalid = await client.post("/projects", data=data | fields, headers=origin)
+            self.assertEqual(422, invalid.status_code)
+            self.assertIn("Browser &lt;project&gt;", invalid.text)
+            data["project[identifier]"] = "browser-release"
+            self.db.executescript("UPDATE projects SET name='Renamed' WHERE id=1;")
+            stale = await client.post("/projects", data=data | fields, headers=origin)
+            self.assertEqual(409, stale.status_code)
+            data.update(self._project_form_fields(stale))
+            result = await client.post("/projects", data=data, headers=origin)
+            self.assertEqual(302, result.status_code)
+            self.assertEqual("/projects/browser-release", result.headers["location"])
+            overview = await client.get(result.headers["location"])
+            self.assertEqual(200, overview.status_code)
+            self.assertIn("Browser &lt;project&gt;", overview.text)
+            self.assertEqual((1, 1, 0), self.db.execute(
+                "SELECT parent_id,inherit_members,is_public FROM projects WHERE identifier='browser-release'").fetchone())
+            self.assertEqual(("Wiki",), self.db.execute("SELECT start_page FROM wikis WHERE project_id=7").fetchone())
+            data.update(self._project_form_fields(await client.get(path)))
+            data["project[identifier]"] = "another-release"
+            self.db.executescript("UPDATE users SET admin=0 WHERE id=21; UPDATE roles SET permissions='--- []';")
+            self.assertEqual(403, (await client.post("/projects", data=data, headers=origin)).status_code)
+            self.assertEqual((7,), self.db.execute("SELECT count(*) FROM projects").fetchone())
+
     def _directory_client(self, writes="oauth+api-key"):
         return self._account_client(directory_mode="oauth+api-key", project_mode="oauth+api-key",
                                     overview_mode="oauth+api-key", project_write_mode=writes)

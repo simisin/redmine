@@ -10,10 +10,10 @@ from urllib.parse import urlencode
 
 from python_catalog import MAX_ROWS
 from python_core_activity import base, last_activity
-from python_core_auth import authenticated_snapshot
 from python_core_issue_bulk_form import page
 from python_core_issue_export import document, options
 from python_core_issue_list import _column_picker, _select
+from python_core_issues import editor_snapshot
 from python_core_overview import STYLE
 from python_core_project_jump import autocomplete
 from python_core_project_new import can_create, new_project
@@ -242,9 +242,11 @@ def _navigation(result, params, path="/projects"):
     return "".join([*parts, "</nav>"])
 
 
-def _html(result, params, enabled, create, table, payload):
+def _html(result, params, enabled, create, table, payload, session):
     title = result.saved["name"] if result.saved else "Projects"
-    parts = [_start(title, CSS), f'<header><h1>{escape(title)}</h1><span class="count">{result.total} projects</span>']
+    parts = [_start(title, CSS), session.workspace_nav() if session else "", f'<header><h1>{escape(title)}</h1><span class="count">{result.total} projects</span>']
+    if session:
+        parts.append('<a href="/activity">Activity</a>')
     if "management" in enabled:
         parts.append('<a href="/admin/projects">Manage projects</a>')
     if create:
@@ -276,18 +278,20 @@ def _html(result, params, enabled, create, table, payload):
     return page(parts)
 
 
-def project_directory(path, credential, route, method, query, language, headers, host, body, enabled):
+def project_directory(path, credential, route, method, query, language, headers, host, body, enabled, *, session=None):
     if route["new"] or method == "POST":
-        return new_project(path, credential, method, query, language, headers, host, body, enabled)
+        return new_project(path, credential, method, query, language, headers, host, body, enabled, session=session)
     if route["jump"]:
-        with authenticated_snapshot(path, credential) as (db, caller):
+        if session:
+            raise ProjectUnavailable
+        with editor_snapshot(path, credential, session) as (db, caller):
             if not caller.permits_scope("view_project"):
                 raise ProjectUnavailable
             return autocomplete(db, caller, query)
     fmt = route["format"]
     params = parameters(query, fmt == "csv")
     csv = options(params) if fmt == "csv" else None
-    with authenticated_snapshot(path, credential) as (db, caller):
+    with editor_snapshot(path, credential, session) as (db, caller):
         if not caller.permits_scope("view_project"):
             raise ProjectUnavailable
         if not caller.admin:
@@ -319,4 +323,4 @@ def project_directory(path, credential, route, method, query, language, headers,
             if blocks:
                 payload = dict(blocks=blocks, formatting=wiki_format(db), links={}, images={}, attachments={},
                                includes={}, issues={}, recent={})
-    return _html(result, params, enabled, create, table, payload)
+    return _html(result, params, enabled, create, table, payload, session)

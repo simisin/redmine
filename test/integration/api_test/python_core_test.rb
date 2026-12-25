@@ -2359,6 +2359,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       results = native_responses(paths, :auth_headers => {'X-Redmine-API-Key' => token.value},
                                  :writes => [['GET', nil], ['POST', data]], :stored_state => PROJECT_STATE)
       assert_equal [200, 302], results.pluck('status')
+      browser = browser_form_changes([[*paths, data]], PROJECT_STATE, :login => 'admin').first
+      assert_equal 302, browser['status']
+      assert_equal '/projects/directory-test', browser['headers']['location']
+      assert_equal results.last['stored_state'], browser['stored_state']
       Project.transaction do
         post '/projects', :params => {:project => attrs}
         assert_response :redirect
@@ -2636,6 +2640,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
 
   test 'native dashboard bookmarks and activity filters round trip through Rails preferences' do
     log_user('admin', 'admin')
+    user = User.find(1)
+    user.pref[:bookmarked_project_ids] = '5'
+    user.pref.save!
     token = Token.create!(:user => User.find(1), :action => 'api')
     paths = %w[/projects/1 /projects/1/bookmark /activity /activity /projects/1 /projects/1/bookmark]
     writes = [['GET', nil], ['POST', {}], ['GET', nil], ['POST', {'show_news' => '1'}], ['GET', nil], ['DELETE', {}]]
@@ -2644,6 +2651,12 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
       results = native_responses(paths, :auth_headers => {'X-Redmine-API-Key' => token.value},
                                  :writes => writes, :stored_state => sql)
       assert_equal [200, 302] * 3, results.pluck('status')
+      changes = [['/projects/1', '/projects/ecookbook/bookmark', {}],
+                 ['/activity', '/activity', {'show_news' => '1'}],
+                 ['/projects/1', '/projects/ecookbook/bookmark', {'_method' => 'delete'}]]
+      browser = browser_form_changes(changes, sql, :login => 'admin')
+      assert_equal [302] * 3, browser.pluck('status')
+      assert_equal results.values_at(1, 3, 5).pluck('stored_state'), browser.pluck('stored_state')
       UserPreference.transaction do
         post '/projects/1/bookmark'
         assert_response :redirect
@@ -9227,9 +9240,9 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
-  def browser_form_changes(changes, state = nil)
+  def browser_form_changes(changes, state = nil, login: 'jsmith')
     targets = %w[/login /login]
-    requests = [['GET', nil], ['POST', {:username => 'jsmith', :password => 'jsmith'}]]
+    requests = [['GET', nil], ['POST', {:username => login, :password => login}]]
     changes.each do |source, target, params|
       targets.push(source, target)
       requests.push(['GET', nil], ['POST', params])
@@ -9400,6 +9413,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            browser_mode="local" if browser else "off",
                            browser_time_mode="edit" if browser else "off",
                            browser_query_mode="edit" if browser else "off",
+                           browser_project_mode="read+preferences+create" if browser else "off",
                            browser_issue_actions="menu+watch+delete" if browser else "off",
                            browser_dashboard_mode="edit" if browser else "off",
                            browser_issue_mode="read+schedule" if browser else "off",
@@ -9457,7 +9471,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                               body, media = json.dumps(params).encode(), b"application/json"
                       elif browser:
                           form = response.decode()
-                          if "/time_entries" in path or path.endswith(("/queries", "/bulk_update")):
+                          if path == "/projects" or path.endswith(("/bookmark", "/activity")):
+                              form = form.split(f'<form method="post" action="{path}">')[1].split("</form>")[0]
+                              params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
+                          elif "/time_entries" in path or path.endswith(("/queries", "/bulk_update")):
                               form = form.split(f'action="{path}"')[1].split("</form>")[0]
                               if 'name="revision"' in form:
                                   params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
