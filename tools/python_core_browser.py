@@ -31,6 +31,7 @@ from python_core_user_mail import enqueue_changes
 from python_core_user_policy import user_policy
 from python_core_user_writes import _password, _update, load_account
 from python_core_wiki import WikiRedirect
+from python_core_wiki_admin import WIKI_ADMIN_PATH, wiki_admin
 from python_core_wiki_editor import WIKI_EDITOR_PATH, wiki_editor
 from python_core_wiki_export import WikiDocument, read_wiki_view
 from python_core_wiki_history import WIKI_HISTORY_PATH, read_wiki_history
@@ -225,15 +226,18 @@ def browser_response(result):
 
 
 def workspace_session(host, headers, credential, dashboard, schedules, agile_mode, file_mode, time_mode, query_writes,
-                      issue_actions, project_links, roadmap, project_files, wiki_mode):
+                      issue_actions, project_links, roadmap, project_files, wiki_mode, wiki_admin_enabled):
     return BrowserSession(host, _cookie(headers, credential), dashboard, schedules, agile_mode != "off",
-                          file_mode, time_mode, query_writes, issue_actions, project_links, roadmap, project_files, wiki_mode)
+                          file_mode, time_mode, query_writes, issue_actions, project_links, roadmap, project_files, wiki_mode,
+                          wiki_admin_enabled)
 
 
 def browser_wiki_request(database, session, route, method, query, headers, body, language, thumbnails,
                          issues, writable, files):
     origin = "https://" + session.host.decode("ascii")
-    if route.re is WIKI_EDITOR_PATH:
+    if route.re is WIKI_ADMIN_PATH:
+        result = wiki_admin(database, session, route, method, query, headers, body, files)
+    elif route.re is WIKI_EDITOR_PATH:
         result = wiki_editor(database, route, method, None, query, headers, body, language, host=session.host,
                              files=files, thumbnails=thumbnails, downloads=files is not None,
                              issue_links=issues, session=session)

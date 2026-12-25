@@ -16,8 +16,11 @@ from python_core_projects import (
 from python_core_resources import project_wiki, resource_permissions
 from python_core_wiki import (
     MAX_TEXT, WIKI_ROOT, WIKI_TITLE, WIKI_VERSION, WikiRedirect, _content, _one, _page, _redirect, _revision_text,
+    page_actions,
 )
 from python_core_wiki_diff import annotate, diff_html
+from python_core_wiki_links import wiki_base
+from python_core_wiki_render import _path
 from python_news_detail_xml_route import _text as bounded_text
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
@@ -141,6 +144,8 @@ def read_wiki_history(path: Path, route: re.Match[str], query: bytes, nometa: bo
             raise ProjectNotFound
         if operation == "history":
             data = _history(db, ids, params, author_resolver(db, language, caller))
+            if "delete" in page_actions(db, caller, project, page, session):
+                data["delete"] = True
             if nometa and route["format"]:
                 data = {"revisions": data["revisions"]}
         elif operation == "diff":
@@ -152,10 +157,10 @@ def read_wiki_history(path: Path, route: re.Match[str], query: bytes, nometa: bo
         data["title"] = _text(page["title"], required=True)
         if route["format"]:
             return document("wiki_" + operation, data, route["format"])
-        return _encode(_html(operation, data, number, browser=session is not None))
+        return _encode(_html(operation, data, number, base=wiki_base(project) if session else None))
 
 
-def _html(operation, data, number, *, browser=False):
+def _html(operation, data, number, *, base=None):
     title = escape(data["title"].replace("_", " "))
     label = {"history": "History", "diff": "Changes", "annotate": "Line authors"}[operation]
     yield f"""<!doctype html><html lang="en"><meta charset="utf-8">
@@ -169,6 +174,8 @@ thead{{background:#eff4fa}} pre,code{{white-space:pre-wrap}} pre{{padding:1rem;b
 .diff_in{{background:#ccf4db;text-decoration:underline}} .diff_out{{background:#ffe2de;text-decoration:line-through}}
 @media(max-width:36rem){{th,td{{padding:.25rem;font-size:.875rem}}}}
 </style><main><h1>{title}</h1>"""
+    if base:
+        yield f'<a href="{escape(base + _path(data["title"]))}">Current page</a> '
     if operation != "history":
         yield '<a href="' + ("../" if number else "") + 'history">History</a>'
     if operation == "diff":
@@ -188,10 +195,12 @@ thead{{background:#eff4fa}} pre,code{{white-space:pre-wrap}} pre{{padding:1rem;b
         for index, revision in enumerate(data["revisions"], offset):
             version = revision["version"]
             yield f'<tr><th scope="row"><a href="{version}/annotate">v{version}</a>'
-            if browser:
+            if base:
                 yield f' · <a href="{version}">View v{version}</a>'
             if index + 1 < count:
                 yield f' · <a href="{version}/diff">Changes</a>'
+            if data.get("delete"):
+                yield f' · <a href="{version}/delete">Delete v{version}</a>'
             author = escape(revision.get("author", {}).get("name", "Unknown"))
             yield (f'</th><td>{escape(revision["updated_on"] or "")}</td><td>{author}</td>'
                    f'<td>{escape(revision["comments"] or "")}</td></tr>')

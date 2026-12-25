@@ -325,6 +325,23 @@ def _attach_to_page(db, storage, caller, page, headers, body, settings):
         _bind(db, uid, "WikiPage", page["id"], uploads)
 
 
+def _protect(db, source, page, flag, hooks):
+    db.execute("UPDATE wiki_pages SET protected=? WHERE id=?", (flag, page["id"]))
+    if hooks:
+        enqueue_wiki(db, source.project, page, "wiki_page.updated")
+
+
+def _rename(db, storage, caller, source, page, protected, attrs, hooks):
+    target, title, parent = _placement(db, caller, source, page, page["title"], attrs)
+    if not _valid_placement(db, target.wid, page["id"], title, parent):
+        return None
+    stamp = datetime.now(UTC).replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
+    saved, moved = _persist_page(db, storage, caller, source, target, page, title, parent, protected, stamp, attrs)
+    if hooks:
+        _page_events(db, target, saved, moved, "wiki_page.updated")
+    return target, saved
+
+
 def change_wiki_action(path, route, method, credential, query, headers, body, language, *, host, files):
     """Apply Wiki browser actions using standalone credentials."""
     action = route["action"] or "destroy_version"
@@ -360,22 +377,17 @@ def change_wiki_action(path, route, method, credential, query, headers, body, la
             _delete_revision(db, storage, source, page, number, hooks, protect)
             suffix = "history"
         elif action == "protect":
-            db.execute("UPDATE wiki_pages SET protected=? WHERE id=?", (flag, page["id"]))
-            if hooks:
-                enqueue_wiki(db, source.project, page, "wiki_page.updated")
+            _protect(db, source, page, flag, hooks)
         elif action == "add_attachment":
             _attach_to_page(db, storage, caller, page, headers, body, settings)
         elif action == "rename":
             attrs = decode_record("wiki_page", headers, body)
             if not attrs or attrs.keys() - PAGE_FIELDS:
                 raise InvalidProjectQuery
-            target, title, parent = _placement(db, caller, source, page, title, attrs)
-            if not _valid_placement(db, target.wid, page["id"], title, parent):
+            result = _rename(db, storage, caller, source, page, protected, attrs, hooks)
+            if not result:
                 return WriteResponse(422)
-            stamp = datetime.now(UTC).replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
-            page, moved = _persist_page(db, storage, caller, source, target, page, title, parent, protected, stamp, attrs)
-            if hooks:
-                _page_events(db, target, page, moved, "wiki_page.updated")
+            target, page = result
         location = wiki_location(origin, target.pid, target.project["identifier"], page, suffix)
         return WriteResponse(302, location=location)
 

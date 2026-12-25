@@ -25,7 +25,7 @@ from python_core_projects import (
 from python_core_resources import project_wiki, resource_permissions, wiki_page_rows
 from python_core_storage import FileChanges
 from python_core_wiki import (
-    MAX_TEXT, WIKI_ROOT, WIKI_TITLE, WIKI_VERSION, WikiRedirect, _content, _one, _page, _redirect, user_zone,
+    MAX_TEXT, WIKI_ROOT, WIKI_TITLE, WIKI_VERSION, WikiRedirect, _content, _one, _page, _redirect, page_actions, user_zone,
 )
 from python_core_wiki_attachments import prepare_images
 from python_core_wiki_issues import resolve_issues
@@ -205,6 +205,8 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 filename = title + "." + fmt
             elif create and editable(db, caller, grants, page, title):
                 pages[pid]["edit"] = True
+            if not download and not version and session:
+                pages[pid]["actions"] = page_actions(db, caller, project, page, session)
         if fmt == "zip":
             zone = user_zone(db, caller.user["id"])
         elif not listing and fmt in ("html", "pdf"):

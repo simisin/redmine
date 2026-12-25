@@ -1099,7 +1099,8 @@ def browser_snapshot(path: Path, operation: WriteOperation):
                      WriteOperation.CREATE_VERSION, WriteOperation.UPDATE_VERSION, WriteOperation.DELETE_VERSION,
                      WriteOperation.CLOSE_VERSIONS, WriteOperation.CREATE_CATEGORY, WriteOperation.UPDATE_CATEGORY,
                      WriteOperation.DELETE_CATEGORY, WriteOperation.UPLOAD_FILES, WriteOperation.REMOVE_FILE,
-                     WriteOperation.SAVE_WIKI, WriteOperation.DOWNLOAD):
+                     WriteOperation.SAVE_WIKI, WriteOperation.RENAME_WIKI, WriteOperation.PROTECT_WIKI,
+                     WriteOperation.DELETE_WIKI, WriteOperation.DELETE_WIKI_REVISION, WriteOperation.DOWNLOAD):
         # Allow only the selected mutation and the timestamp update for the active session.
         return _snapshot(path, anonymous=False, record_token_use=True, operation=operation, local=True)
     if operation not in (WriteOperation.BROWSER_SESSION, WriteOperation.BROWSER_TOKENS, WriteOperation.BROWSER_KEYS,

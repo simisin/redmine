@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from python_catalog import LoginRequired, _identity, document
 from python_core_auth import Caller
 from python_core_attachments import add_attachments, author_resolver
+from python_core_project_tree import permitted
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row, project_visibility,
     query_parameters, resource_snapshot, timestamp,
@@ -72,6 +73,26 @@ def _page(db: sqlite3.Connection, wiki: int, title: str) -> sqlite3.Row | None:
         LEFT JOIN wiki_pages parent ON parent.id=p.parent_id AND parent.wiki_id=p.wiki_id
         WHERE p.wiki_id=? AND lower(p.title)=lower(?) LIMIT 2
     """, (wiki, _titleize(title))).fetchall())
+
+
+def page_actions(db, caller, project, page, session):
+    """Return only management links that the current browser user can follow."""
+    if not session or not session.wiki_admin or project["status"] != 1:
+        return {}
+    pid = project["id"]
+    protected = db.execute("SELECT protected FROM wiki_pages WHERE id=?", (page["id"],)).fetchone()[0]
+    actions = {}
+    if permitted(db, caller, pid, "protect_wiki_pages"):
+        actions["protect"] = "Unprotect" if protected else "Protect"
+    elif protected:
+        return actions
+    if permitted(db, caller, pid, "rename_wiki_pages"):
+        actions["rename"] = "Rename or move"
+    elif permitted(db, caller, pid, "manage_wiki"):
+        actions["rename"] = "Start page"
+    if permitted(db, caller, pid, "delete_wiki_pages"):
+        actions["delete"] = "Delete page"
+    return actions
 
 
 def _redirect(db: sqlite3.Connection, wiki: int, title: str, origin: str, action: str | None,
