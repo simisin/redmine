@@ -59,8 +59,7 @@ def _render(editor, dashboard, messages=(), *, browser=None):
         parts.append(f'<label>Primary email<input type="email" name="user[mail]" value="{escape(user["mail"])}" '
                      'maxlength="254" autocomplete="email" required></label>'
                      '<p>Changing this address signs you out of existing sessions.</p>')
-        if not browser:
-            parts.append(f'<a href="/users/{editor.uid}/email_addresses">Additional email addresses</a>')
+        parts.append(f'<a href="/users/{editor.uid}/email_addresses">Additional email addresses</a>')
     else:
         parts.append(f'<p>Email<br>{escape(user["mail"])}</p>')
     for key, label, limit in (("firstname", "First name", 30), ("lastname", "Last name", 255)):

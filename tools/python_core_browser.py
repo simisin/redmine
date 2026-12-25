@@ -13,6 +13,7 @@ from python_core_browser_sessions import (
     COOKIE_PATTERN, cookie_header, csrf, end_session, local_user, new_session, password_due, rotate_session,
     session_user, settings,
 )
+from python_core_email_addresses import address_operation, address_page
 from python_core_issue_bulk_form import page
 from python_core_personal_account import BrowserForm, _render, _save
 from python_core_projects import InvalidProjectQuery, ProjectUnavailable
@@ -22,7 +23,7 @@ from python_core_user_mail import enqueue_changes
 from python_core_user_policy import user_policy
 from python_core_user_writes import _password, _update, load_account
 from python_core_wiki_render import _start
-from python_core_writes import check_form_request, decode_body, unique_fields, validation_messages
+from python_core_writes import check_form_request, decode_body, identifier, unique_fields, validation_messages
 
 OPERATIONS = {
     "/login": WriteOperation.BROWSER_LOGIN,
@@ -31,6 +32,11 @@ OPERATIONS = {
     "/my/password": WriteOperation.BROWSER_PASSWORD,
     "/my/api_key": WriteOperation.BROWSER_KEYS,
     "/my/atom_key": WriteOperation.BROWSER_KEYS,
+}
+EMAIL_GRANTS = {
+    WriteOperation.ADD_EMAIL: WriteOperation.BROWSER_ADD_EMAIL,
+    WriteOperation.TOGGLE_EMAIL: WriteOperation.BROWSER_TOGGLE_EMAIL,
+    WriteOperation.DELETE_EMAIL: WriteOperation.BROWSER_DELETE_EMAIL,
 }
 KEYS = {"/my/api_key": ("api", "API key"), "/my/atom_key": ("feeds", "Feeds key")}
 TITLES = {"/login": "Sign in", "/logout": "Sign out", "/my/password": "Change password"}
@@ -82,14 +88,31 @@ def _form(path, token, *, status=200, errors=(), due=False):
     return page(parts, status)
 
 
+def _check_token(secret, received, expected):
+    if not secret or not hmac.compare_digest(received.encode(), expected.encode()):
+        raise ProjectUnavailable
+
+
+def _email_fields(headers, host, body, path, aid, secret, form_token):
+    check_form_request(headers, host)
+    fields = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=unique_fields,
+                         max_form_fields=5)
+    received = fields.pop("authenticity_token", "")
+    password = fields.pop("password", None)
+    if password is None or "\x00" in password:
+        raise InvalidProjectQuery
+    operation = address_operation("POST", aid, fields)
+    _check_token(secret, received, form_token(path, operation))
+    return operation, fields, password
+
+
 def _fields(headers, host, body, path, secret):
     check_form_request(headers, host)
     pairs = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=list, max_form_fields=4096)
     auth = {"authenticity_token", "password"}
     fields = unique_fields([(k, v) for k, v in pairs if k in auth])
     received = fields.pop("authenticity_token", "")
-    if not secret or not hmac.compare_digest(received.encode(), csrf(secret, host, path).encode()):
-        raise ProjectUnavailable
+    _check_token(secret, received, csrf(secret, host, path))
     rest = [(k, v) for k, v in pairs if k not in auth]
     if path == "/my/account":
         meta, data = _submission(rest)
@@ -168,7 +191,7 @@ def _account(db, user, fields, browser, language, host, now):
     return _redirect("/my/account")
 
 
-def browser_request(database, host, path, method, credential, headers, body, language, attempts):
+def browser_request(database, host, path, method, credential, headers, body, language, attempts, address_route):
     # Cross-origin navigation can omit Strict cookies. Do not overwrite an unseen session.
     if any(k == b"sec-fetch-site" and v not in (b"none", b"same-origin") for k, v in headers):
         raise ProjectUnavailable
@@ -179,8 +202,25 @@ def browser_request(database, host, path, method, credential, headers, body, lan
             raise ProjectUnavailable
         secret = match[1]
     post = method == "POST"
-    fields = _fields(headers, host, body, path, secret) if post else None
-    operation = OPERATIONS[path] if post else WriteOperation.BROWSER_SESSION
+    operation = WriteOperation.BROWSER_SESSION
+    retry = path
+    if address_route:
+        uid = identifier(address_route["uid"])
+        aid = identifier(address_route["id"]) if address_route["id"] else None
+        retry = f"/users/{uid}/email_addresses"
+
+        def form_token(action, change):
+            return csrf(secret, host, action + ":" + change.name)
+
+        change, fields = None, {}
+        if post:
+            change, fields, password = _email_fields(headers, host, body, path, aid, secret, form_token)
+            operation = EMAIL_GRANTS[change]
+    else:
+        fields = _fields(headers, host, body, path, secret) if post else None
+        if post:
+            operation = OPERATIONS[path]
+            password = fields.get("password")
     with browser_snapshot(database, operation) as db:
         now = datetime.now(UTC)
         if path == "/logout" and post:
@@ -218,11 +258,17 @@ def browser_request(database, host, path, method, credential, headers, body, lan
         if path == "/my/api_key" and not api:
             raise ProjectUnavailable
         if post:
-            status = attempts.verify(user["login"], fields["password"], user)
+            status = attempts.verify(user["login"], password, user)
             if status != 200:
                 message = "Try again later." if status == 429 else "Check your current password."
                 return _document(page([_start("Verification failed", FORM_STYLE), f'<p role="alert">{message}</p>',
-                                       f'<a href="{path}">Try again</a>'], status))
+                                       f'<a href="{retry}">Try again</a>'], status))
+        if address_route:
+            result = address_page(db, Caller(user, None), uid, aid, change, fields, language, form_token=form_token)
+            if result.status != 302:
+                return _document(result)
+            replacement = new_session(db, host, user, now) if change is WriteOperation.DELETE_EMAIL else None
+            return _redirect(retry, replacement)
         if path == "/my/account":
             return _account(db, user, fields, BrowserForm(token, api), language, host, now)
         if not post:

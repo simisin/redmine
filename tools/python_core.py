@@ -370,9 +370,10 @@ class PythonCore:
                       or field_page or workflow_page or role_page or member_page or group_page
                       or (USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None))
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
-        emails = EMAIL_ADDRESSES.fullmatch(path) if self.email_edits else None
-        browser = self.browser_attempts is not None and path in BROWSER_PATHS and (
-            path != "/my/account" or not any(k == b"x-redmine-api-key" for k, _ in headers)
+        address_route = EMAIL_ADDRESSES.fullmatch(path) if self.email_edits or self.browser_attempts else None
+        emails = address_route if self.email_edits else None
+        browser = self.browser_attempts is not None and (path in BROWSER_PATHS or address_route) and (
+            (path != "/my/account" and not emails) or not any(k == b"x-redmine-api-key" for k, _ in headers)
         )
         account_form = self.account_edits and path == "/my/account"
         account_edit = account_form or (account and method == "PUT" and self.account_edits)
@@ -511,7 +512,7 @@ class PythonCore:
             if not allowed:
                 return await respond(404)
         elif browser:
-            allowed += ("POST",)
+            allowed = ("POST",) if address_route and address_route["id"] else ("GET", "HEAD", "POST")
         elif emails:
             allowed = ("POST", "PUT", "PATCH", "DELETE") if emails["id"] else ("GET", "HEAD", "POST")
         elif account_form:
@@ -821,7 +822,7 @@ class PythonCore:
                     if browser:
                         status, content, extra = await asyncio.to_thread(
                             browser_request, self.database, self.host, path, method, credential, headers, bytes(payload),
-                            language, self.browser_attempts,
+                            language, self.browser_attempts, address_route,
                         )
                         return await respond(status, content, extra)
                     storage = self.files if credential and _accepts(self.attachment_write_mode, credential[0]) else None
