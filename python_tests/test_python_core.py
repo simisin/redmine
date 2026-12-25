@@ -13000,6 +13000,150 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         wiki_mail.initialize(self.path)
         return credentials
 
+    def _browser_wiki_login(self):
+        oauth, key, root = self._wiki_credentials()
+        self.db.executescript("""
+            ALTER TABLE users ADD COLUMN hashed_password TEXT;
+            ALTER TABLE users ADD COLUMN salt TEXT;
+            UPDATE users SET language='en' WHERE id=21;
+            UPDATE roles SET permissions=permissions || '- :export_wiki_pages\n- :view_project\n' WHERE id=9;
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+            UPDATE wiki_contents SET updated_on='2025-01-01 18:01:03' WHERE page_id=1;
+        """)
+        return self._local_password(), (oauth, key, root)
+
+    async def test_browser_wiki_modes_navigation_and_export_isolation(self):
+        password, (oauth, key, _) = self._browser_wiki_login()
+        root = "/projects/cookbook/wiki"
+        for options in ({"browser_wiki_mode": "edit"}, {"browser_project_mode": "read", "browser_wiki_mode": "read+files"},
+                        {"browser_project_mode": "read", "browser_wiki_mode": "write"}):
+            with self.assertRaises(ValueError):
+                self._browser(**options)
+        async with self._browser(browser_project_mode="read") as client:
+            self.assertEqual(404, (await client.get(root)).status_code)
+        async with self._browser(browser_project_mode="read", browser_wiki_mode="read") as client:
+            self.assertEqual("/login", (await client.get(root)).headers["location"])
+            await self._sign_in(client, password)
+            for headers in (oauth, key):
+                self.assertEqual(404, (await client.get(root, headers=headers)).status_code)
+            cross_site = await client.get(root, headers={"Sec-Fetch-Site": "cross-site"})
+            self.assertEqual(403, cross_site.status_code)
+            for suffix in ("", "/index", "/date_index", "/abc/2", "/abc/history", "/abc/3/diff", "/abc/3/annotate"):
+                response = await client.get(root + suffix)
+                self.assertEqual(200, response.status_code, suffix)
+                self.assertIn('aria-label="Workspace"', response.text)
+                self.assertIn("sandbox allow-same-origin", response.headers["content-security-policy"])
+                self.assertNotIn("/edit", response.text)
+                self.assertNotIn(">New page</a>", response.text)
+            self.assertIn('href="2"', (await client.get(root + "/abc/history")).text)
+            for suffix in ("/abc/edit", "/new", "/abc/history.json", "/abc/edit.json"):
+                self.assertEqual(404, (await client.get(root + suffix)).status_code)
+            self.assertEqual(403, (await client.get(root + "/abc.json")).status_code)
+            self.assertEqual(405, (await client.delete(root + "/abc/2")).status_code)
+            self.assertEqual(302, (await client.get(root + "/Old")).status_code)
+            self.assertEqual("Previous", (await client.get(root + "/abc/2.txt")).text)
+            for suffix in ("/abc.html", "/export.html", "/export.zip"):
+                response = await client.get(root + suffix)
+                self.assertEqual(200, response.status_code, suffix)
+                self.assertIn("attachment", response.headers["content-disposition"])
+                self.assertNotIn("allow-same-origin", response.headers["content-security-policy"])
+                self.assertNotIn(b"Workspace", response.content)
+                self.assertNotIn(b"data-save-token", response.content)
+            self.db.executescript("DELETE FROM enabled_modules WHERE name='wiki';")
+            self.assertEqual(403, (await client.get(root)).status_code)
+
+    async def test_browser_wiki_editor_tokens_and_permissions(self):
+        password, (_, key, _) = self._browser_wiki_login()
+        base = "/projects/cookbook/wiki/"
+        path = base + "abc"
+        async with self._browser(browser_project_mode="read", browser_wiki_mode="edit",
+                                 wiki_mode="oauth+api-key", wiki_write_mode="oauth+api-key",
+                                 wiki_action_mode="oauth+api-key") as client:
+            await self._sign_in(client, password)
+            for suffix in (".xml", "/history.json", "/edit.json"):
+                self.assertEqual(403, (await client.get(path + suffix)).status_code)
+            self.assertEqual(403, (await client.get(path + "/edit", headers=key)).status_code)
+            self.assertEqual(403, (await client.post(path + "/protect", data={"protected": "1"})).status_code)
+            missing = await client.post(base + "new", data={"title": "Guide"}, headers={"Origin": "https://redmine.example"})
+            self.assertEqual(403, missing.status_code)
+            new = await self._browser_post(client, base + "new", {"title": "New guide", "parent": "abc"})
+            self.assertEqual(base + "New_guide/edit?parent=abc", new.headers["location"])
+            draft = await client.get(new.headers["location"])
+            create = {"wiki_page": {"text": "First", "page_id": 0, "version": 0, "parent_id": 2}}
+            created = await client.post(base + "New_guide/edit", json=create, headers=self._editor_headers(draft))
+            self.assertEqual(201, created.status_code)
+            edit = path + "/edit"
+            form = await client.get(edit + "?version=2")
+            self.assertIn("Previous", form.text)
+            self.assertIn('data-version="3"', form.text)
+            self.assertNotIn("data-upload-token", form.text)
+            save = self._editor_headers(form)
+            preview = self._editor_headers(form, "preview")
+            attrs = {"page_id": 2, "version": 3, "text": "Previous"}
+            for headers in ({}, preview, self._editor_headers(draft), save | {"Origin": "https://other.example"}):
+                result = await client.post(edit, headers=headers, json={"wiki_page": attrs})
+                self.assertEqual(403, result.status_code)
+            result = await client.post(path + "/preview", headers=preview, json={"text": "**Preview**"})
+            self.assertIn("<strong>Preview</strong>", result.text)
+            remove = {"wiki_page": dict(attrs, deleted_attachment_ids=[3])}
+            self.assertEqual(403, (await client.post(edit, headers=save, json=remove)).status_code)
+            for status in (204, 409):
+                self.assertEqual(status, (await client.post(edit, headers=save, json={"wiki_page": attrs})).status_code)
+            self.db.executescript("UPDATE wiki_pages SET protected=1 WHERE id=2;")
+            self.assertEqual(403, (await client.post(edit, headers=save, json={"wiki_page": attrs})).status_code)
+            self.db.executescript("DELETE FROM tokens WHERE action='session';")
+            self.assertEqual(401, (await client.post(edit, headers=save, json={"wiki_page": attrs})).status_code)
+            self.assertEqual("/login", (await client.get(edit)).headers["location"])
+
+    async def test_browser_wiki_file_ownership_and_stream_checks(self):
+        password, (_, _, root) = self._browser_wiki_login()
+        path = "/projects/cookbook/wiki/abc"
+        async with self._browser(browser_project_mode="read", browser_wiki_mode="edit+files", files=root) as client:
+            await self._sign_in(client, password)
+            form = await client.get(path + "/edit")
+            url = path + "/uploads?filename=notes.txt"
+            media = {"Content-Type": "application/octet-stream"}
+            headers = self._editor_headers(form, "upload") | media
+            for invalid in (media, headers | {"Origin": "https://other.example"}, self._editor_headers(form) | media):
+                self.assertEqual(403, (await client.post(url, headers=invalid, content=b"draft")).status_code)
+            response = await client.post(url, headers=headers, content=b"draft")
+            self.assertEqual(201, response.status_code)
+            upload = response.json()["upload"]
+            download = f'/attachments/download/{upload["id"]}'
+            self.assertEqual(b"draft", (await client.get(download)).content)
+            for aid in (4, 5, 7, 21):
+                self.assertEqual(403, (await client.get(f"/attachments/download/{aid}")).status_code)
+            attrs = {"page_id": 2, "version": 3, "text": "With file", "uploads": [{"token": upload["token"]}]}
+            saved = await client.post(path + "/edit", headers=self._editor_headers(form), json={"wiki_page": attrs})
+            self.assertEqual(204, saved.status_code)
+            self.assertEqual(("WikiPage", 2), self.db.execute(
+                "SELECT container_type,container_id FROM attachments WHERE id=?", (upload["id"],)).fetchone())
+            self.db.executescript("UPDATE wiki_pages SET protected=1 WHERE id=2;")
+            self.assertEqual(403, (await client.post(url, headers=headers, content=b"draft")).status_code)
+        async with self._browser(browser_project_mode="read", browser_project_file_mode="read", files=root) as client:
+            await self._sign_in(client, password)
+            self.assertEqual(403, (await client.get(download)).status_code)
+        async with self._browser(browser_project_mode="read", browser_wiki_mode="read+files", files=root) as client:
+            await self._sign_in(client, password)
+            self.assertEqual(b"draft", (await client.get(download)).content)
+            self.assertIn("notes.txt", (await client.get(path)).text)
+            self.assertEqual(404, (await client.post(url, headers=headers, content=b"draft")).status_code)
+            self.db.executescript("DELETE FROM enabled_modules WHERE name='wiki';")
+            self.assertEqual(403, (await client.get(download)).status_code)
+
+    async def test_browser_wiki_links_from_overview_and_roadmap(self):
+        password, _ = self._browser_project_login(release=True)
+        for mode in ("off", "read"):
+            async with self._browser(browser_project_mode="read", browser_roadmap_mode="read", browser_wiki_mode=mode) as client:
+                await self._sign_in(client, password)
+                overview = await client.get("/projects/cookbook")
+                self.assertEqual(200, overview.status_code)
+                self.assertEqual(mode == "read", 'href="/projects/cookbook/wiki"' in overview.text)
+                release = await client.get("/versions/9")
+                self.assertEqual(200, release.status_code)
+                self.assertEqual(mode == "read", "Visible guide" in release.text)
+                self.assertNotIn("Private roadmap", release.text)
+
     def _editor_client(self, **options):
         return self._account_client(wiki_mode="oauth+api-key", wiki_write_mode="oauth+api-key", **options)
 

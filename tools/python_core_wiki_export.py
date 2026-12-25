@@ -141,7 +141,7 @@ def editable(db, caller, grants, page, title):
 
 def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool, origin: str,
                    thumbnails: str, language: bytes, credential=None, *, editor_enabled=False, issue_links=False,
-                   files: Path | None = None) -> WikiDocument | WikiRedirect:
+                   files: Path | None = None, session=None) -> WikiDocument | WikiRedirect:
     index, fmt = route["index"], route["format"] or "html"
     listing = index in ("index", "date_index")
     if (listing and fmt != "html") or (index == "export" and fmt == "txt") or (not index and fmt == "zip"):
@@ -157,7 +157,7 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
         raise InvalidProjectQuery
     download = index == "export" or (not index and route["format"] is not None)
     filename = None
-    with resource_snapshot(path, credential) as (db, caller):
+    with (session.snapshot(path) if session else resource_snapshot(path, credential)) as (db, caller):
         if caller is None:
             raise LoginRequired
         project = project_row(db, route["key"], caller)

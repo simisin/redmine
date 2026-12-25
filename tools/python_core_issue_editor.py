@@ -26,7 +26,7 @@ from python_core_wiki_editor import EDITOR_STYLE, FORM_POLICY
 from python_core_wiki_export import WikiDocument, _render, wiki_format
 from python_core_wiki_render import MAX_OUTPUT, _start
 from python_core_write_fields import decode_creation
-from python_core_writes import WriteResponse, check_form_request, decode_body, identifier, unique_fields
+from python_core_writes import WriteResponse, check_editor_post, decode_body, identifier, unique_fields
 from python_tracker_xml_route import _text
 from python_trackers_route import _id
 
@@ -54,16 +54,8 @@ fieldset{border-radius:.65rem;padding:1rem;margin:0}legend{font-weight:700;color
 """
 
 
-def _check_post(session, headers, action, media):
-    check_form_request(headers, session.host, content_type=media)
-    tokens = [value for name, value in headers if name == b"x-csrf-token"]
-    if len(tokens) != 1 or not tokens[0].isascii():
-        raise ProjectUnavailable
-    session.check_form_token(action, tokens[0].decode("ascii"))
-
-
 async def issue_upload(path, root, route, session, query, headers, length, language, receive):
-    _check_post(session, headers, route.string, b"application/octet-stream")
+    check_editor_post(session, headers, route.string, b"application/octet-stream")
 
     @contextmanager
     def snapshot(operation):
@@ -198,7 +190,7 @@ def issue_editor(path, route, method, credential, query, headers, body, language
         if not query.isascii():
             raise ProjectUnavailable
         action = route.string + ("?" + query.decode("ascii") if route["preview"] else "")
-        _check_post(session, headers, action, b"application/json")
+        check_editor_post(session, headers, action, b"application/json")
     if creating and not route["preview"]:
         if route["new"] or route["copy"]:
             return _new_form(path, route, credential, query, method, headers, body, files, session)

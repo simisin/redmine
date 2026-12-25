@@ -3,6 +3,7 @@
 
 import re
 import secrets
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from html import escape
@@ -29,6 +30,10 @@ from python_core_user_editor import STYLE, _editor, _submission
 from python_core_user_mail import enqueue_changes
 from python_core_user_policy import user_policy
 from python_core_user_writes import _password, _update, load_account
+from python_core_wiki import WikiRedirect
+from python_core_wiki_editor import WIKI_EDITOR_PATH, wiki_editor
+from python_core_wiki_export import WikiDocument, read_wiki_view
+from python_core_wiki_history import WIKI_HISTORY_PATH, read_wiki_history
 from python_core_wiki_render import _start
 from python_core_writes import WriteResponse, check_form_request, decode_body, identifier, unique_fields, validation_messages
 
@@ -220,9 +225,37 @@ def browser_response(result):
 
 
 def workspace_session(host, headers, credential, dashboard, schedules, agile_mode, file_mode, time_mode, query_writes,
-                      issue_actions, project_links, roadmap, project_files):
+                      issue_actions, project_links, roadmap, project_files, wiki_mode):
     return BrowserSession(host, _cookie(headers, credential), dashboard, schedules, agile_mode != "off",
-                          file_mode, time_mode, query_writes, issue_actions, project_links, roadmap, project_files)
+                          file_mode, time_mode, query_writes, issue_actions, project_links, roadmap, project_files, wiki_mode)
+
+
+def browser_wiki_request(database, session, route, method, query, headers, body, language, thumbnails,
+                         issues, writable, files):
+    origin = "https://" + session.host.decode("ascii")
+    if route.re is WIKI_EDITOR_PATH:
+        result = wiki_editor(database, route, method, None, query, headers, body, language, host=session.host,
+                             files=files, thumbnails=thumbnails, downloads=files is not None,
+                             issue_links=issues, session=session)
+        if isinstance(result, WriteResponse):
+            return result.status, result.body, result.response_headers("json")
+    else:
+        if route.re is WIKI_HISTORY_PATH:
+            result = read_wiki_history(database, route, query, False, origin, thumbnails, language, session=session)
+            if isinstance(result, bytes):
+                result = WikiDocument(result, "html", None)
+        else:
+            result = read_wiki_view(database, route, query, False, origin, thumbnails, language, session=session,
+                                    editor_enabled=writable, issue_links=issues, files=files)
+        if isinstance(result, WikiDocument) and not result.filename:
+            # Strict cookies need a same-origin initiator for links and inline images.
+            # Keep the opaque sandbox on downloaded HTML, and disable scripts on both.
+            policy = result.policy.replace(b"; sandbox", b"; sandbox allow-same-origin")
+            nav = b"<main>" + session.workspace_nav().encode()
+            result = replace(result, content=result.content.replace(b"<main>", nav, 1), policy=policy)
+    if isinstance(result, WikiRedirect):
+        return _redirect(result.location.decode("ascii"))
+    return _document(result)
 
 
 def browser_issue_request(database, session, route, query, headers, language, agile_mode, writes, method, body,
