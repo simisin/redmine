@@ -845,6 +845,20 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_DELETE, "custom_values", None),
     }
     UPDATE_PERSONAL_EMAIL_FIELDS = UPDATE_PERSONAL_EMAIL | UPDATE_PERSONAL_FIELDS
+    BROWSER_SESSION = frozenset({
+        (sqlite3.SQLITE_UPDATE, "tokens", "updated_on"),
+    })
+    BROWSER_TOKENS = BROWSER_SESSION | {
+        (sqlite3.SQLITE_INSERT, "tokens", None),
+        (sqlite3.SQLITE_DELETE, "tokens", None),
+    }
+    BROWSER_KEYS = BROWSER_TOKENS | {(sqlite3.SQLITE_UPDATE, "tokens", "value")}
+    BROWSER_LOGIN = BROWSER_TOKENS | {(sqlite3.SQLITE_UPDATE, "users", "last_login_on")}
+    BROWSER_ACCOUNT = BROWSER_TOKENS | UPDATE_PERSONAL_EMAIL_FIELDS
+    BROWSER_PASSWORD = BROWSER_TOKENS | {
+        (sqlite3.SQLITE_UPDATE, "users", column)
+        for column in ("hashed_password", "salt", "must_change_passwd", "passwd_changed_on", "updated_on")
+    } | {(sqlite3.SQLITE_INSERT, "python_user_notifications", None)}
     ADD_EMAIL = frozenset({
         (sqlite3.SQLITE_INSERT, "email_addresses", None),
         (sqlite3.SQLITE_INSERT, "python_user_notifications", None),
@@ -987,7 +1001,8 @@ def _authorize(action: int, table: str, column: str, database: str, source: str 
 
 @contextmanager
 def _snapshot(path: Path, *, anonymous: bool, record_token_use: bool,
-              operation: WriteOperation | None = None, delivery: bool = False) -> Iterator[sqlite3.Connection]:
+              operation: WriteOperation | None = None, delivery: bool = False,
+              browser: bool = False) -> Iterator[sqlite3.Connection]:
     if any(entry.name != "README" or not entry.is_file() for entry in PLUGIN_DIR.iterdir()):
         raise ValueError("Plugins require the Rails runtime")
     if not _file_guard.acquire(timeout=READ_SECONDS):
@@ -999,7 +1014,7 @@ def _snapshot(path: Path, *, anonymous: bool, record_token_use: bool,
             raise ValueError("WAL writes require SQLite checkpoint control")
         with _transaction(path, record_token_use, wal_writer, operation) as db:
             _plugin_guard(db)
-            if not delivery:
+            if not delivery and not browser:
                 _api_access(db, anonymous=anonymous)
             yield db
         if _sqlite_file(path) != identity:
@@ -1062,6 +1077,15 @@ def delivery_snapshot(path: Path, *, writing=False):
     """Provider-authenticated deliveries are independent of the project REST API."""
     operation = WriteOperation.RECEIVE_GIT_DELIVERY if writing else None
     return _snapshot(path, anonymous=False, record_token_use=False, operation=operation, delivery=True)
+
+
+def browser_snapshot(path: Path, operation: WriteOperation):
+    """Browser sessions authenticate independently of the REST API switch."""
+    if operation not in (WriteOperation.BROWSER_SESSION, WriteOperation.BROWSER_TOKENS, WriteOperation.BROWSER_KEYS,
+                         WriteOperation.BROWSER_LOGIN, WriteOperation.BROWSER_PASSWORD,
+                         WriteOperation.BROWSER_ACCOUNT):
+        raise ValueError("Unsupported browser operation")
+    return _snapshot(path, anonymous=False, record_token_use=False, operation=operation, browser=True)
 
 
 def public_snapshot(path: Path):

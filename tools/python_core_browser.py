@@ -1,0 +1,237 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Opt-in browser account flows, separate from Rails cookies and REST credentials."""
+
+import hmac
+import re
+import secrets
+from datetime import UTC, datetime
+from html import escape
+
+from python_catalog import WriteOperation, browser_snapshot
+from python_core_auth import Caller
+from python_core_browser_sessions import (
+    COOKIE_PATTERN, cookie_header, csrf, end_session, local_user, new_session, password_due, rotate_session,
+    session_user, settings,
+)
+from python_core_issue_bulk_form import page
+from python_core_personal_account import BrowserForm, _render, _save
+from python_core_projects import InvalidProjectQuery, ProjectUnavailable
+from python_core_time_html import _hidden
+from python_core_user_editor import STYLE, _editor, _submission
+from python_core_user_mail import enqueue_changes
+from python_core_user_policy import user_policy
+from python_core_user_writes import _password, _update, load_account
+from python_core_wiki_render import _start
+from python_core_writes import check_form_request, decode_body, unique_fields, validation_messages
+
+OPERATIONS = {
+    "/login": WriteOperation.BROWSER_LOGIN,
+    "/logout": WriteOperation.BROWSER_TOKENS,
+    "/my/account": WriteOperation.BROWSER_ACCOUNT,
+    "/my/password": WriteOperation.BROWSER_PASSWORD,
+    "/my/api_key": WriteOperation.BROWSER_KEYS,
+    "/my/atom_key": WriteOperation.BROWSER_KEYS,
+}
+KEYS = {"/my/api_key": ("api", "API key"), "/my/atom_key": ("feeds", "Feeds key")}
+TITLES = {"/login": "Sign in", "/logout": "Sign out", "/my/password": "Change password"}
+FORM_STYLE = STYLE + """
+main{max-width:32rem;margin:6vh auto}form{display:grid;gap:1rem}code{overflow-wrap:anywhere}
+nav{display:flex;flex-wrap:wrap;gap:1rem}input{box-sizing:border-box;width:100%}
+"""
+CURRENT = '<input type="password" name="password" autocomplete="current-password" required>'
+
+
+def _document(doc, cookie=None):
+    headers = doc.headers() + [(b"referrer-policy", b"same-origin")]
+    if cookie is not None:
+        headers.append(cookie_header(cookie))
+    return doc.status, doc.content, headers
+
+
+def _redirect(path, cookie=None):
+    headers = [(b"location", path.encode("ascii")), (b"referrer-policy", b"same-origin")]
+    if cookie is not None:
+        headers.append(cookie_header(cookie))
+    return 302, b"", headers
+
+
+def _form(path, token, *, status=200, errors=(), due=False):
+    title = KEYS[path][1] if path in KEYS else TITLES[path]
+    parts = [_start(title, FORM_STYLE), f"<h1>{title}</h1>"]
+    parts.extend(f'<p role="alert">{escape(error)}</p>' for error in errors)
+    if due:
+        parts.append("<p>Please change your password before continuing.</p>")
+    parts.extend([f'<form action="{path}" method="post">', _hidden("authenticity_token", token)])
+    if path == "/login":
+        parts.extend(['<label>Login<input name="username" autocomplete="username" required></label>',
+                      f"<label>Password{CURRENT}</label>"])
+    elif path != "/logout":
+        parts.append(f"<label>Current password{CURRENT}</label>")
+    if path == "/my/password":
+        for name, caption in (("new_password", "New password"), ("new_password_confirmation", "Confirm password")):
+            parts.append(f'<label>{caption}<input type="password" name="{name}" autocomplete="new-password" required></label>')
+    if path in KEYS:
+        parts.extend(['<button name="intent" value="show">Show key</button>',
+                      '<p>Resetting this key stops clients using the previous key.</p>',
+                      '<button name="intent" value="reset">Reset key</button>'])
+    else:
+        parts.append(f"<button>{title}</button>")
+    parts.append("</form>")
+    if path != "/login":
+        parts.append('<nav><a href="/my/account">My account</a> <a href="/logout">Sign out</a></nav>')
+    return page(parts, status)
+
+
+def _fields(headers, host, body, path, secret):
+    check_form_request(headers, host)
+    pairs = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=list, max_form_fields=4096)
+    auth = {"authenticity_token", "password"}
+    fields = unique_fields([(k, v) for k, v in pairs if k in auth])
+    received = fields.pop("authenticity_token", "")
+    if not secret or not hmac.compare_digest(received.encode(), csrf(secret, host, path).encode()):
+        raise ProjectUnavailable
+    rest = [(k, v) for k, v in pairs if k not in auth]
+    if path == "/my/account":
+        meta, data = _submission(rest)
+        if set(meta) != {"revision", "_method"} or meta["_method"] != "put":
+            raise InvalidProjectQuery
+        fields.update(revision=meta["revision"], data=data)
+    else:
+        fields.update(unique_fields(rest))
+    expected = {
+        "/login": {"username", "password"}, "/logout": set(), "/my/account": {"revision", "data", "password"},
+        "/my/password": {"password", "new_password", "new_password_confirmation"},
+    }
+    if fields.keys() != expected.get(path, {"password", "intent"}):
+        raise InvalidProjectQuery
+    if any("\x00" in fields.get(k, "") for k in ("username", "password", "new_password", "new_password_confirmation")):
+        raise InvalidProjectQuery
+    if path in KEYS and fields["intent"] not in ("show", "reset"):
+        raise InvalidProjectQuery
+    return fields
+
+
+def _change_password(db, user, fields, token, language, now):
+    old, address = load_account(db, user["id"])
+    if address is None:
+        raise ProjectUnavailable
+    new = fields["new_password"]
+    if not new.strip() or new == fields["password"]:
+        return _form("/my/password", token, status=422, errors=["Choose a different, nonblank password."])
+    values = dict(old, must_change_passwd=0)
+    attrs = {"password": new, "password_confirmation": fields["new_password_confirmation"]}
+    errors = []
+    _password(db, user["id"], attrs, old, values, address["address"], user_policy(db), errors)
+    if errors:
+        messages = validation_messages(db, user["id"], language, errors)
+        return _form("/my/password", token, status=422, errors=messages)
+    _update(db, user["id"], old, values, new, address, address["address"], now)
+    enqueue_changes(db, user["login"], user["id"], old, values, address, address["address"], True, False)
+    return None
+
+
+def _key(db, path, uid, intent, now):
+    action, title = KEYS[path]
+    rows = db.execute("SELECT value FROM tokens WHERE user_id=? AND action=? LIMIT 2", (uid, action)).fetchall()
+    if len(rows) > 1:
+        raise ValueError("Ambiguous access key")
+    if intent == "reset" or not rows:
+        db.execute("DELETE FROM tokens WHERE user_id=? AND action=?", (uid, action))
+        value = secrets.token_hex(20)
+        stamp = now.replace(tzinfo=None).isoformat(" ")
+        db.execute("INSERT INTO tokens(user_id,action,value,created_on,updated_on) VALUES(?,?,?,?,?)",
+                   (uid, action, value, stamp, stamp))
+    else:
+        value = rows[0][0]
+    if not isinstance(value, str) or not re.fullmatch("[A-Za-z0-9]{1,255}", value):
+        raise ValueError("Invalid access key")
+    return page([_start(title, FORM_STYLE), f"<h1>{title}</h1>", f"<p><code>{value}</code></p>",
+                 '<a href="/my/account">My account</a>'])
+
+
+def _account(db, user, fields, browser, language, host, now):
+    caller = Caller(user, None)
+    old, address = load_account(db, caller.uid)
+    editor = _editor(db, caller, caller.uid, old, address, groups=False, personal=True)
+    editor.show_emails = address is not None
+    if fields is None:
+        return _document(_render(editor, False, browser=browser))
+    if fields["revision"] != editor.revision:
+        return _document(page([_start("Account changed", STYLE), '<h1>Account changed</h1>',
+                               '<a href="/my/account">Reload the form</a>'], 409))
+    result = _save(db, editor, address, fields["data"], language, "html", False, browser=browser)
+    if result.status != 302:
+        return _document(result)
+    # A primary email change removes all login tokens, including this one.
+    if browser.primary_changed:
+        return _redirect("/my/account", new_session(db, host, user, now))
+    return _redirect("/my/account")
+
+
+def browser_request(database, host, path, method, credential, headers, body, language, attempts):
+    # Cross-origin navigation can omit Strict cookies. Do not overwrite an unseen session.
+    if any(k == b"sec-fetch-site" and v not in (b"none", b"same-origin") for k, v in headers):
+        raise ProjectUnavailable
+    secret = b""
+    if credential:
+        match = COOKIE_PATTERN.fullmatch(credential[1]) if credential[0] == b"cookie" else None
+        if not match:
+            raise ProjectUnavailable
+        secret = match[1]
+    post = method == "POST"
+    fields = _fields(headers, host, body, path, secret) if post else None
+    operation = OPERATIONS[path] if post else WriteOperation.BROWSER_SESSION
+    with browser_snapshot(database, operation) as db:
+        now = datetime.now(UTC)
+        if path == "/logout" and post:
+            end_session(db, host, secret)
+            return _redirect("/login", b"")
+        policy = settings(db)
+        user = session_user(db, host, secret, policy, now)
+        if path == "/login":
+            if user:
+                return _redirect("/my/password" if password_due(user, policy, now) else "/my/account")
+            if not post:
+                challenge = secret if secret.startswith(b"p") else b"p" + secrets.token_hex(32).encode()
+                return _document(_form(path, csrf(challenge, host, path)), challenge)
+            if not secret.startswith(b"p"):
+                raise ProjectUnavailable
+            login = fields["username"].strip()
+            if not 1 <= len(login) <= 255:
+                raise InvalidProjectQuery
+            user = local_user(db, policy, login=login)
+            status = attempts.verify(login, fields["password"], user)
+            if status != 200:
+                message = "Try again later." if status == 429 else "Unable to sign in."
+                return _document(_form(path, csrf(secret, host, path), status=status, errors=[message]))
+            target = "/my/password" if password_due(user, policy, now) else "/my/account"
+            return _redirect(target, new_session(db, host, user, now, login=True))
+        if not user:
+            return _redirect("/login", b"" if secret.startswith(b"s") else None)
+        token = csrf(secret, host, path)
+        if path == "/logout":
+            return _document(_form(path, token))
+        due = password_due(user, policy, now)
+        if due and path != "/my/password":
+            return _redirect("/my/password")
+        api = policy.get("rest_api_enabled") == "1"
+        if path == "/my/api_key" and not api:
+            raise ProjectUnavailable
+        if post:
+            status = attempts.verify(user["login"], fields["password"], user)
+            if status != 200:
+                message = "Try again later." if status == 429 else "Check your current password."
+                return _document(page([_start("Verification failed", FORM_STYLE), f'<p role="alert">{message}</p>',
+                                       f'<a href="{path}">Try again</a>'], status))
+        if path == "/my/account":
+            return _account(db, user, fields, BrowserForm(token, api), language, host, now)
+        if not post:
+            return _document(_form(path, token, due=due))
+        if path == "/my/password":
+            failure = _change_password(db, user, fields, token, language, now)
+            if failure:
+                return _document(failure)
+            return _redirect("/my/account", new_session(db, host, user, now))
+        document = _key(db, path, user["id"], fields["intent"], now)
+        replacement = rotate_session(db, host, secret, user["id"]) if fields["intent"] == "reset" else None
+        return _document(document, replacement)

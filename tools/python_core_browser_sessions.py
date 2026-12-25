@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Local browser credentials and Redmine session rows on standalone SQLite."""
+
+import hashlib
+import hmac
+import re
+import secrets
+import time
+from collections import deque
+from datetime import timedelta
+
+from python_catalog import _boolean
+from python_core_auth import _utc
+from python_core_user_policy import password_digest
+from python_trackers_route import _id
+
+COOKIE = b"__Host-redmine-python"
+COOKIE_PATTERN = re.compile(re.escape(COOKIE) + rb"=([ps][a-f0-9]{64})")
+COOKIE_FLAGS = b"; Path=/; Secure; HttpOnly; SameSite=Strict"
+
+
+def cookie_header(secret):
+    return (b"set-cookie", COOKIE + b"=" + (secret or b"; Max-Age=0") + COOKIE_FLAGS)
+
+
+def csrf(secret, host, path):
+    return hmac.new(secret, b"form:" + host + path.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+def _verifier(secret, host):
+    # Fit the Redmine token column without making its value a usable browser cookie.
+    return hashlib.sha256(b"session:" + host + b":" + secret).hexdigest()[:40]
+
+
+class LoginAttempts:
+    """Bound failed checks per application process. Called under the SQLite writer lock."""
+
+    def __init__(self):
+        self.failures = deque()
+
+    def verify(self, login, password, user):
+        now = time.monotonic()
+        while self.failures and self.failures[0][0] <= now - 60:
+            self.failures.popleft()
+        identity = login.casefold()
+        if len(self.failures) >= 200 or sum(name == identity for _, name in self.failures) >= 5:
+            return 429
+        expected = user["hashed_password"] if user else ""
+        salt = user["salt"] if user else ""
+        digest = password_digest(password, salt or "")
+        matches = hmac.compare_digest(digest.encode(), (expected or "").encode())
+        if not password or not user or not matches:
+            self.failures.append((now, identity))
+            return 401
+        return 200
+
+
+def settings(db):
+    rows = db.execute("""
+        SELECT name,value FROM settings WHERE name IN
+          ('twofa','session_lifetime','session_timeout','password_max_age','rest_api_enabled') LIMIT 6
+    """).fetchall()
+    policy = dict(rows)
+    if len(policy) != len(rows) or policy.get("twofa", "1") not in ("0", "1", "2", "3"):
+        raise ValueError("Unsupported browser settings")
+    for key, ceiling in (("session_lifetime", 1440), ("session_timeout", 60), ("password_max_age", 999999)):
+        raw = policy.get(key, "0")
+        if not isinstance(raw, str) or not re.fullmatch("[0-9]{1,6}", raw):
+            raise ValueError("Unsupported session duration")
+        value = int(raw)
+        policy[key] = value if key == "password_max_age" else min(value or ceiling, ceiling)
+    return policy
+
+
+def local_user(db, policy, *, login=None, uid=None):
+    condition = "login=? COLLATE NOCASE" if login is not None else "id=?"
+    rows = db.execute(f"""
+        SELECT id,login,admin,auth_source_id,status,twofa_scheme,salt,hashed_password,
+               last_login_on,must_change_passwd,passwd_changed_on
+        FROM users WHERE type='User' AND {condition} LIMIT 2
+    """, (login if login is not None else uid,)).fetchall()
+    if len(rows) != 1:
+        return None
+    user = rows[0]
+    uid = _id(user["id"])
+    if (user["status"] != 1 or user["auth_source_id"] is not None or user["twofa_scheme"]
+            or not user["hashed_password"] or policy.get("twofa") == "2"
+            or policy.get("twofa") == "3" and _boolean(user["admin"])):
+        return None
+    if db.execute("""
+        SELECT 1 FROM groups_users g JOIN users u ON u.id=g.group_id
+        WHERE g.user_id=? AND u.twofa_required=1 LIMIT 1
+    """, (uid,)).fetchone():
+        return None
+    return user
+
+
+def password_due(user, policy, now):
+    age = policy["password_max_age"]
+    changed = user["passwd_changed_on"]
+    return _boolean(user["must_change_passwd"]) or bool(age and (
+        not changed or _utc(changed) < now - timedelta(days=age)
+    ))
+
+
+def _stamp(now):
+    return now.replace(tzinfo=None).isoformat(" ")
+
+
+def new_session(db, host, user, now, *, login=False):
+    uid = user["id"]
+    stamp = _stamp(now)
+    if login and (not user["last_login_on"] or _utc(user["last_login_on"]) <= now - timedelta(minutes=1)):
+        db.execute("UPDATE users SET last_login_on=? WHERE id=?", (stamp, uid))
+    db.execute("""
+        DELETE FROM tokens WHERE user_id=? AND action='session' AND id NOT IN (
+            SELECT id FROM tokens WHERE user_id=? AND action='session' ORDER BY updated_on DESC,id DESC LIMIT 9
+        )
+    """, (uid, uid))
+    secret = b"s" + secrets.token_hex(32).encode()
+    db.execute("""
+        INSERT INTO tokens(user_id,action,value,created_on,updated_on) VALUES(?,'session',?,?,?)
+    """, (uid, _verifier(secret, host), stamp, stamp))
+    return secret
+
+
+def rotate_session(db, host, secret, uid):
+    """Invalidate submitted key forms without extending the session's original lifetime."""
+    replacement = b"s" + secrets.token_hex(32).encode()
+    result = db.execute("""
+        UPDATE tokens SET value=? WHERE action='session' AND value=? AND user_id=?
+    """, (_verifier(replacement, host), _verifier(secret, host), uid))
+    if result.rowcount != 1:
+        raise ValueError("Missing browser session")
+    return replacement
+
+
+def end_session(db, host, secret):
+    db.execute("DELETE FROM tokens WHERE action='session' AND value=?", (_verifier(secret, host),))
+
+
+def session_user(db, host, secret, policy, now):
+    if not secret.startswith(b"s"):
+        return None
+    rows = db.execute("""
+        SELECT id,user_id,created_on,updated_on FROM tokens WHERE action='session' AND value=? LIMIT 2
+    """, (_verifier(secret, host),)).fetchall()
+    if len(rows) != 1:
+        return None
+    token = rows[0]
+    born, used = _utc(token["created_on"]), _utc(token["updated_on"])
+    if (not born <= used <= now or born <= now - timedelta(minutes=policy["session_lifetime"])
+            or used <= now - timedelta(minutes=policy["session_timeout"])):
+        return None
+    user = local_user(db, policy, uid=_id(token["user_id"]))
+    if user and used <= now - timedelta(minutes=1):
+        db.execute("UPDATE tokens SET updated_on=? WHERE id=? AND action='session'", (_stamp(now), token["id"]))
+    return user

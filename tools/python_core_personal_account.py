@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Edit the API key owner's profile and notifications without administrator grants."""
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from html import escape
 
@@ -29,11 +30,23 @@ CUSTOM = {"custom_fields", "custom_field_values"}
 PROFILE = {"firstname", "lastname", "language", "mail_notification", "notified_project_ids"} | CUSTOM
 
 
-def _render(editor, dashboard, messages=()):
+@dataclass
+class BrowserForm:
+    csrf: str
+    api_enabled: bool
+    primary_changed: bool = False
+
+
+def _render(editor, dashboard, messages=(), *, browser=None):
     user = editor.user
     parts = [_start("My account", STYLE)]
     if dashboard:
         parts.append('<nav><a href="/my/page">My page</a></nav>')
+    if browser:
+        parts.append('<nav><a href="/my/password">Change password</a> ')
+        if browser.api_enabled:
+            parts.append('<a href="/my/api_key">API key</a> ')
+        parts.append('<a href="/my/atom_key">Feeds key</a> <a href="/logout">Sign out</a></nav>')
     parts.append('<h1>My account</h1>')
     if messages:
         parts.append('<ul role="alert">')
@@ -45,8 +58,9 @@ def _render(editor, dashboard, messages=()):
     if editor.show_emails:
         parts.append(f'<label>Primary email<input type="email" name="user[mail]" value="{escape(user["mail"])}" '
                      'maxlength="254" autocomplete="email" required></label>'
-                     '<p>Changing this address signs you out of existing sessions.</p>'
-                     f'<a href="/users/{editor.uid}/email_addresses">Additional email addresses</a>')
+                     '<p>Changing this address signs you out of existing sessions.</p>')
+        if not browser:
+            parts.append(f'<a href="/users/{editor.uid}/email_addresses">Additional email addresses</a>')
     else:
         parts.append(f'<p>Email<br>{escape(user["mail"])}</p>')
     for key, label, limit in (("firstname", "First name", 30), ("lastname", "Last name", 255)):
@@ -56,7 +70,12 @@ def _render(editor, dashboard, messages=()):
     parts.append("</fieldset>")
     parts.extend(user_field_controls(editor))
     parts.extend(preference_controls(editor))
-    parts.append('</div><div class="actions"><button type="submit">Save changes</button></div></form>')
+    parts.append("</div>")
+    if browser:
+        parts.extend([_hidden("authenticity_token", browser.csrf),
+                      '<label>Current password<input type="password" name="password" '
+                      'autocomplete="current-password" required></label>'])
+    parts.append('<div class="actions"><button type="submit">Save changes</button></div></form>')
     return page(parts, 422 if messages else 200)
 
 
@@ -119,7 +138,7 @@ def _field_input(db, editor, attrs, language):
     return {"custom_field_values": values}
 
 
-def _save(db, editor, address, data, language, fmt, dashboard):
+def _save(db, editor, address, data, language, fmt, dashboard, *, browser=None):
     attrs, pref, changes, projects = _attributes(editor, data)
     uid, errors = editor.uid, []
     values = profile_names(attrs, editor.user, errors)
@@ -141,7 +160,7 @@ def _save(db, editor, address, data, language, fmt, dashboard):
         editor.pref.update(pref)
         if editor.options is not None:
             editor.options.update(changes)
-        return _render(editor, dashboard, validation_messages(db, uid, language, errors))
+        return _render(editor, dashboard, validation_messages(db, uid, language, errors), browser=browser)
 
     if fields:
         save_fields(db, "User", uid, fields)
@@ -157,6 +176,8 @@ def _save(db, editor, address, data, language, fmt, dashboard):
         if updated.rowcount != 1:
             raise ValueError("Missing primary address")
         revoke_login_tokens(db, uid)
+        if browser:
+            browser.primary_changed = True
         login = editor.user["login"]
         enqueue_address(db, login, uid, login, "primary_changed", email, former=address)
     if projects is not None:

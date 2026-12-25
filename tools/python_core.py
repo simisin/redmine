@@ -16,6 +16,8 @@ from urllib.parse import quote, unquote_to_bytes, urlsplit
 
 from python_catalog import ApiDisabled, ENUMERATIONS, ITEM_NAMES, LoginRequired, catalog_document
 from python_core_account import ACCOUNT_PATH, read_account
+from python_core_browser import OPERATIONS as BROWSER_PATHS, browser_request
+from python_core_browser_sessions import LoginAttempts
 from python_core_personal_account import personal_account
 from python_core_email_addresses import EMAIL_ADDRESSES, email_addresses
 from python_core_my_page import MY_PAGE, methods as my_methods, my_page
@@ -122,7 +124,7 @@ class PythonCore:
     def __init__(self, database: Path, public_host: str, *, thumbnails: str = "none",
                  public_scheme: str | None = None, files: Path | None = None,
                  avatar_server: str = DEFAULT_AVATAR_SERVER, account_mode: str = "off",
-                 account_write_mode: str = "off", account_email_mode: str = "off",
+                 account_write_mode: str = "off", account_email_mode: str = "off", browser_mode: str = "off",
                  project_mode: str = "off", issue_mode: str = "off", agile_write_mode: str = "off",
                  issue_write_mode: str = "off", issue_update_mode: str = "off", issue_delete_mode: str = "off",
                  time_entry_mode: str = "off", query_mode: str = "off", query_write_mode: str = "off",
@@ -179,6 +181,9 @@ class PythonCore:
             raise ValueError("Invalid account write mode")
         self.account_edits = account_write_mode == "api-key" and account_mode == "oauth+api-key"
         self.email_edits = self.account_edits and account_email_mode == "api-key"
+        if browser_mode not in ("off", "local"):
+            raise ValueError("Invalid browser authentication mode")
+        self.browser_attempts = LoginAttempts() if browser_mode == "local" else None
         self.account_mode = account_mode
         self.profile_mode = profile_mode
         self.watcher_mode = watcher_mode
@@ -366,6 +371,9 @@ class PythonCore:
                       or (USER_ADMIN.fullmatch(path) if self.user_index_mode != "off" else None))
         account = ACCOUNT_PATH.fullmatch(path) if self.account_mode != "off" else None
         emails = EMAIL_ADDRESSES.fullmatch(path) if self.email_edits else None
+        browser = self.browser_attempts is not None and path in BROWSER_PATHS and (
+            path != "/my/account" or not any(k == b"x-redmine-api-key" for k, _ in headers)
+        )
         account_form = self.account_edits and path == "/my/account"
         account_edit = account_form or (account and method == "PUT" and self.account_edits)
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
@@ -424,7 +432,7 @@ class PythonCore:
         if linked and reader is read_issue_list and method in ("GET", "HEAD"):
             issue_form = None
             creating = False
-        dynamic = (related or repository or project or action or resource or queries or time_entry or time_issue or linked or relation or membership
+        dynamic = (browser or related or repository or project or action or resource or queries or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or account_form or emails or fields or watcher or binary or download
                    or document_upload or comment or wiki_action or editor or issue_form or query_form
                    or bulk or delete_form or menu or time_page or wizard or admin_page)
@@ -502,6 +510,8 @@ class PythonCore:
             allowed = agile_methods(agile, self.agile_write_mode != "off")
             if not allowed:
                 return await respond(404)
+        elif browser:
+            allowed += ("POST",)
         elif emails:
             allowed = ("POST", "PUT", "PATCH", "DELETE") if emails["id"] else ("GET", "HEAD", "POST")
         elif account_form:
@@ -602,19 +612,19 @@ class PythonCore:
         length = 0
         lengths = [v for k, v in headers if k == b"content-length"]
         optional_body = action or wiki_action or (method == "DELETE" and not (emails or query_form or delete_form or time_page or admin_page))
-        editing = emails or account_edit or editor or issue_form or query_form or bulk or delete_form or menu or time_page or wizard or admin_page
+        editing = browser or emails or account_edit or editor or issue_form or query_form or bulk or delete_form or menu or time_page or wizard or admin_page
         if (not optional_body and method in ("POST", "PUT", "PATCH", "DELETE")) or resource_write and lengths:
             digits = 9 if streaming else 6 if editing else 4
             if len(lengths) != 1 or not 1 <= len(lengths[0]) <= digits or not lengths[0].isdigit():
                 return await respond(400)
             length = int(lengths[0])
             limit = WORKFLOW_LIMIT if workflow_page or field_page else EDIT_LIMIT if editing else WRITE_LIMIT
-            if emails or account and method == "PUT":
+            if browser and path != "/my/account" or emails or account and method == "PUT":
                 limit = WRITE_LIMIT
             if not streaming and (length > limit
                                or not length and not (optional_body or admin_page)):
                 return await respond(400)
-        if (scope.get("query_string") and (not dynamic or fields or watcher or download)) or any(
+        if (scope.get("query_string") and (browser or not dynamic or fields or watcher or download)) or any(
             key == b"transfer-encoding" or key == b"content-length" and value != str(length).encode()
             for key, value in headers
         ):
@@ -653,11 +663,15 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
-            if (related or repository or watcher or resource_write or download or wiki_view or issue_view or editing) and not credentials and not (
+            if browser:
+                if ((self.public_scheme or scope.get("scheme")) != "https" or len(credentials) > 1
+                        or credentials and credentials[0][0] != b"cookie"):
+                    return await respond(403)
+            elif (related or repository or watcher or resource_write or download or wiki_view or issue_view or editing) and not credentials and not (
                     group_page and profile_request(group_page, method)):
                 return await respond(401)
             allow_other = False
-            if credentials:
+            if credentials and not browser:
                 if (self.public_scheme or scope.get("scheme")) != "https" or len(credentials) != 1:
                     return await respond(403)
                 header = credentials[0][0]
@@ -804,6 +818,12 @@ class PythonCore:
                     nometa = any(k == b"x-redmine-nometa" for k, _ in headers)
                     language = b",".join(v for k, v in headers if k == b"accept-language")
                     credential = credentials[0] if credentials else None
+                    if browser:
+                        status, content, extra = await asyncio.to_thread(
+                            browser_request, self.database, self.host, path, method, credential, headers, bytes(payload),
+                            language, self.browser_attempts,
+                        )
+                        return await respond(status, content, extra)
                     storage = self.files if credential and _accepts(self.attachment_write_mode, credential[0]) else None
                     if emails:
                         result = await asyncio.to_thread(
@@ -1243,6 +1263,7 @@ def create_app() -> PythonCore:
         account_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_MODE", "off"),
         account_write_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_WRITE_MODE", "off"),
         account_email_mode=os.environ.get("REDMINE_PYTHON_CORE_ACCOUNT_EMAIL_MODE", "off"),
+        browser_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_MODE", "off"),
         profile_mode=os.environ.get("REDMINE_PYTHON_CORE_PROFILE_MODE", "off"),
         watcher_mode=os.environ.get("REDMINE_PYTHON_CORE_WATCHER_MODE", "off"),
         project_mode=os.environ.get("REDMINE_PYTHON_CORE_PROJECT_MODE", "off"),
