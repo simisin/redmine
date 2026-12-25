@@ -2381,6 +2381,38 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     User.current = nil
   end
 
+  test 'native personal email changes match Rails addresses and login token revocation' do
+    user = User.find(2)
+    token = Token.create!(:user => user, :action => 'api')
+    extras = %w[session recovery autologin].map {|action| Token.create!(:user => user, :action => action)}
+    headers = {'X-Redmine-API-Key' => token.value}
+    paths = %w[/my/account.json /users/2/email_addresses /users/2/email_addresses]
+    profile = {:user => {:mail => 'new@example.test'}}
+    additional = 'extra@example.test'
+    writes = [['PUT', profile], ['GET', nil], ['POST', {'email_address[address]' => additional}]]
+    queries = ['SELECT address,is_default,notify FROM email_addresses WHERE user_id=2 ORDER BY id',
+               'SELECT action FROM tokens WHERE user_id=2 ORDER BY action',
+               'SELECT kind,address FROM python_user_notifications WHERE user_id=2 ORDER BY id']
+    results = native_responses(paths, :auth_headers => headers, :writes => writes, :stored_state => queries)
+    assert_equal [204, 200, 302], results.pluck('status')
+    stored = results.last['stored_state']
+    assert_equal [['primary_changed', 'new@example.test'], ['email', 'jsmith@somenet.foo'],
+                  ['alias_added', 'new@example.test'], ['alias_added', additional]], stored.last
+    User.transaction do
+      put paths.first, :params => profile, :headers => headers
+      assert_response :no_content
+      user.reload.email_addresses.create!(:address => additional)
+      queries.first(2).each_with_index do |sql, index|
+        assert_equal User.connection.select_rows(sql), stored[index]
+      end
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    extras&.each(&:destroy!)
+    token&.destroy!
+    User.current = nil
+  end
+
   test 'native personal account updates match Rails profile notifications and typed preferences' do
     user = User.find(2)
     token = Token.create!(:user => user, :action => 'api')
@@ -9079,7 +9111,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       source.backup(target)
                       target.execute("PRAGMA journal_mode=DELETE")
               database = snapshot
-              if writes and any(path.startswith(("/users.", "/users/")) for path in sys.argv[7:]):
+              if writes and any(path.startswith(("/users.", "/users/", "/my/account")) for path in sys.argv[7:]):
                   python_core_user_mail.initialize(database)
               if project_queue:
                   python_core_project_jobs.initialize(database)
@@ -9128,7 +9160,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                               shutil.copyfile(Path(sys.argv[5]).joinpath(*row), files.joinpath(*row))
           app = PythonCore(database, "www.example.com", thumbnails=sys.argv[3], download_mode=mode,
                            files=files, avatar_server=sys.argv[6], attachment_write_mode=mode if binary else "off",
-                           account_mode=mode, account_write_mode="api-key", profile_mode=mode,
+                           account_mode=mode, account_write_mode="api-key", account_email_mode="api-key", profile_mode=mode,
                            project_mode=mode, issue_mode=mode, watcher_mode=mode,
                            time_entry_mode=mode, time_entry_write_mode=mode, query_mode=mode, query_write_mode=mode,
                            membership_mode=mode,
@@ -9206,7 +9238,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           body = urlencode(dict(params, revision=output[-1]["directory_revision"]), doseq=True).encode()
                           media = b"application/x-www-form-urlencoded"
                           request_headers.append((b"origin", b"https://www.example.com"))
-                      elif output and path in ("/my/account", "/my/page", "/my/add_block", "/my/order_blocks", "/my/remove_block"):
+                      elif output and ("/email_addresses" in path or path in ("/my/account", "/my/page", "/my/add_block", "/my/order_blocks", "/my/remove_block")):
                           revision = output[-1]["dashboard_html"].split('name="revision" value="')[1].split('"')[0]
                           body = urlencode(dict(params, revision=revision), doseq=True).encode()
                           media = b"application/x-www-form-urlencoded"
@@ -9427,7 +9459,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                   result["digest"] = hashlib.sha256(response).hexdigest()
                   if path in ("/projects", "/projects.csv", "/projects.atom", "/projects/new", "/admin/projects", "/projects/autocomplete.js", "/projects/ecookbook/copy"):
                       result["directory_body"] = response.decode()
-                  if path in ("/my", "/my/account", "/my/page", "/projects/ecookbook") or path.endswith(("/activity", "/activity.atom")):
+                  if "/email_addresses" in path or path in ("/my", "/my/account", "/my/page", "/projects/ecookbook") or path.endswith(("/activity", "/activity.atom")):
                       result["dashboard_html"] = response.decode()
                   if (path.startswith("/issues/") and path[8:].isdigit() or path == "/issues/1/edit" or
                           path.endswith(("/issues", "/issues/board", "/issues/backlog", "/issues/gantt", "/issues/calendar", "/issues/new", "/copy", "/bulk_edit", "/bulk_update", "/context_menu"))):

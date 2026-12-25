@@ -255,7 +255,7 @@ def _review(rows, revision, yes, status, error):
 
 
 def user_admin(path, route, method, credential, query, headers, body, *, host, language, status, remove, imports,
-               files, writable, groups, directory, projects, grants):
+               files, writable, groups, directory, projects, grants, emails):
     if route["roles"] or (route["edit"] and query_parameters(query, {"tab"}).get("tab") == "memberships"):
         if not projects:
             raise ProjectUnavailable
@@ -264,7 +264,7 @@ def user_admin(path, route, method, credential, query, headers, body, *, host, l
     if route["new"] or route["id"] or not action and method == "POST":
         if not writable:
             raise ProjectUnavailable
-        return edit_user(path, route, method, credential, query, headers, body, host, language, groups, projects)
+        return edit_user(path, route, method, credential, query, headers, body, host, language, groups, projects, emails)
     operation = None
     if action:
         if not (remove if action == "destroy" else status):
