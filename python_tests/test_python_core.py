@@ -9614,10 +9614,168 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.db.executescript("UPDATE users SET admin=1 WHERE id=21;")
         return self._local_password(), credentials
 
-    def _project_form_fields(self, page):
+    def _project_form_fields(self, page, index=0):
         self.assertIn(page.status_code, (200, 409, 422))
-        return {key: page.text.split(f'name="{key}" value="')[1].split('"')[0]
+        return {key: page.text.split(f'name="{key}" value="')[index + 1].split('"')[0]
                 for key in ("revision", "authenticity_token")}
+
+    async def test_browser_project_settings_read_modes_and_member_route(self):
+        password, (oauth, key) = self._browser_project_login(admin=True)
+        path = "/projects/cookbook"
+        for option in ("browser_project_settings_mode", "browser_membership_mode"):
+            with self.assertRaises(ValueError):
+                self._browser(**{option: "read"})
+            with self.assertRaises(ValueError):
+                self._browser(browser_project_mode="read", **{option: "write"})
+        async with self._browser(browser_project_mode="read", browser_project_settings_mode="read",
+                                 browser_membership_mode="read", project_mode="oauth+api-key",
+                                 project_write_mode="oauth+api-key", membership_mode="oauth+api-key",
+                                 membership_write_mode="oauth+api-key") as client:
+            for url in (path + "/settings", path + "/settings/members"):
+                self.assertEqual("/login", (await client.get(url)).headers["location"])
+            await self._sign_in(client, password)
+            overview = await client.get(path)
+            for suffix in ("/settings", "/settings/members"):
+                self.assertIn(f'href="{path}{suffix}"', overview.text)
+                for headers in (oauth, key, {"Sec-Fetch-Site": "cross-site"}):
+                    self.assertEqual(403, (await client.get(path + suffix, headers=headers)).status_code)
+            for suffix in ("/settings", "/edit", "/settings?tab=info", "/settings/issues"):
+                response = await client.get(path + suffix)
+                self.assertEqual(200, response.status_code)
+                legend = "Trackers" if suffix == "/settings/issues" else "Modules"
+                self.assertIn(f"<fieldset disabled><legend>{legend}</legend>", response.text)
+                self.assertNotIn("Save settings", response.text)
+            for suffix in ("/settings/members", "/settings?tab=%6Dembers"):
+                members = await client.get(path + suffix)
+                self.assertIn("Download CSV", members.text)
+                self.assertNotIn("Edit roles", members.text)
+                self.assertNotIn("Add members", members.text)
+            self.assertEqual(403, (await client.get(path + "/memberships/new")).status_code)
+            self.assertEqual(403, (await client.get("/memberships/1/edit")).status_code)
+            for url in (path, path + "/memberships", "/memberships/2"):
+                self.assertEqual(403, (await client.post(url, data={"revision": "0"})).status_code)
+            self.assertEqual(405, (await client.patch(path, data={"project[name]": "No"})).status_code)
+            self.assertEqual(405, (await client.delete("/memberships/2")).status_code)
+            for url in (path + ".json", path + "/memberships.json"):
+                self.assertEqual(403, (await client.get(url)).status_code)
+            closed = await client.get("/projects/4")
+            self.assertNotIn("/settings", closed.text)
+            self.assertEqual(403, (await client.get("/projects/4/settings")).status_code)
+
+    async def test_browser_project_settings_modules_issue_defaults_and_conflicts(self):
+        password, _ = self._browser_project_login(admin=True)
+        path = "/projects/cookbook"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_project_mode="read", browser_project_settings_mode="edit",
+                                 browser_issue_mode="read") as client:
+            await self._sign_in(client, password)
+            info = await client.get(path + "/settings")
+            self.assertIn("<fieldset><legend>Modules</legend>", info.text)
+            self.assertNotIn("/settings/members", info.text)
+            self.assertEqual(404, (await client.get(path + "/settings/members")).status_code)
+            fields = self._project_form_fields(info) | {"_method": "patch", "tab": "info", "project[name]": "New <project>"}
+            for change in ({"authenticity_token": ""}, {"tab": "issues"}):
+                self.assertEqual(403, (await client.post(path, headers=origin, data=fields | change)).status_code)
+            self.assertEqual(403, (await client.post(path, data=fields, headers={"Origin": "https://other.example"})).status_code)
+            invalid = await client.post(path, headers=origin, data=fields | {"project[name]": ""})
+            self.assertEqual(422, invalid.status_code)
+            self.assertEqual(self._project_form_fields(info), self._project_form_fields(invalid))
+            response = await client.post(path, headers=origin, data=fields)
+            self.assertEqual(302, response.status_code)
+            self.assertEqual(path + "/settings/info", response.headers["location"])
+            stale = await client.post(path, headers=origin, data=fields)
+            self.assertEqual(409, stale.status_code)
+            self.assertIn("New &lt;project&gt;", stale.text)
+            issues = await client.get("/projects/1/settings?tab=issues")
+            data = self._project_form_fields(issues) | {"_method": "patch", "tab": "issues", "project[tracker_ids][]": "2",
+                                                       "project[default_assigned_to_id]": "21", "project[default_version_id]": "9"}
+            saved = await client.post(path, headers=origin, data=data)
+            self.assertEqual(path + "/settings/issues", saved.headers["location"])
+            self.assertEqual([(2,)], self.db.execute("SELECT tracker_id FROM projects_trackers WHERE project_id=1").fetchall())
+            self.assertEqual((21, 9), self.db.execute(
+                "SELECT default_assigned_to_id,default_version_id FROM projects WHERE id=1").fetchone())
+            data = self._project_form_fields(await client.get(path + "/edit"))
+            data.update({"_method": "patch", "tab": "info", "project[enabled_module_names][]": ["", "wiki", "time_tracking"]})
+            self.assertEqual(302, (await client.post(path, headers=origin, data=data)).status_code)
+            self.assertEqual(403, (await client.get(path + "/settings/issues")).status_code)
+            self.assertNotIn("/settings/issues", (await client.get(path + "/settings")).text)
+            self.assertNotIn(f'href="{path}/issues"', (await client.get(path)).text)
+
+    async def test_browser_project_settings_recheck_permissions(self):
+        password, _ = self._browser_project_login()
+        path = "/projects/cookbook"
+        async with self._browser(browser_project_mode="read", browser_project_settings_mode="edit",
+                                 browser_membership_mode="read") as client:
+            await self._sign_in(client, password)
+            overview = await client.get(path)
+            self.assertNotIn(f'href="{path}/settings"', overview.text)
+            self.assertIn(f'href="{path}/settings/members"', overview.text)
+            self.assertEqual(403, (await client.get(path + "/settings")).status_code)
+            self.db.executescript("UPDATE roles SET permissions=permissions || '- :edit_project\n' WHERE id=9;")
+            info = await client.get(path + "/settings")
+            self.assertIn("/settings/members", info.text)
+            self.assertNotIn("Modules", info.text)
+            fields = self._project_form_fields(info) | {"_method": "patch", "tab": "info"}
+            origin = {"Origin": "https://redmine.example"}
+            data = fields | {"project[enabled_module_names][]": "wiki"}
+            self.assertEqual(403, (await client.post(path, headers=origin, data=data)).status_code)
+            self.db.executescript("UPDATE roles SET permissions='--- []' WHERE id=9;")
+            data = fields | {"project[name]": "Rejected"}
+            self.assertEqual(403, (await client.post(path, headers=origin, data=data)).status_code)
+            self.assertEqual(("Cookbook",), self.db.execute("SELECT name FROM projects WHERE id=1").fetchone())
+
+    async def test_browser_membership_search_add_export_change_remove(self):
+        password, _ = self._browser_project_login(admin=True)
+        path = "/projects/cookbook"
+        base = path + "/memberships"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_project_mode="read", browser_membership_mode="edit") as client:
+            await self._sign_in(client, password)
+            self.assertEqual(404, (await client.get(path + "/settings")).status_code)
+            self.assertIn("Add members", (await client.get(path + "/settings?tab=members")).text)
+            picker = await client.get(base + "/new?q=Other")
+            self.assertIn("Other User", picker.text)
+            data = self._project_form_fields(picker) | {"membership[user_ids][]": "23", "membership[role_ids][]": "8"}
+            self.assertEqual(403, (await client.post(base, headers=origin, data=data | {"authenticity_token": ""})).status_code)
+            created = await client.post(base, headers=origin, data=data)
+            self.assertEqual(path + "/settings/members", created.headers["location"])
+            self.assertEqual(409, (await client.post(base, headers=origin, data=data)).status_code)
+            export = await client.get(base + ".csv?encoding=utf-8")
+            self.assertIn("cookbook-members.csv", export.headers["content-disposition"])
+            self.assertIn("Other User,User,Reviewer & editor,Cookbook", export.content.decode("utf-8-sig"))
+            mid, = self.db.execute("SELECT id FROM members WHERE user_id=23 AND project_id=1").fetchone()
+            url = f"/memberships/{mid}"
+            edit = self._project_form_fields(await client.get(url + "/edit"))
+            delete = {"_method": "delete", "confirm": "1"}
+            self.assertEqual(403, (await client.post(url, headers=origin, data=edit | delete)).status_code)
+            change = edit | {"_method": "put", "membership[role_ids][]": "9"}
+            self.assertEqual(302, (await client.post(url, headers=origin, data=change)).status_code)
+            self.assertEqual([(9,)], self.db.execute("SELECT role_id FROM member_roles WHERE member_id=?", (mid,)).fetchall())
+            updated = await client.get(url + "/edit")
+            removal = self._project_form_fields(updated, index=1) | {"_method": "delete"}
+            self.assertEqual(422, (await client.post(url, headers=origin, data=removal)).status_code)
+            self.assertEqual(302, (await client.post(url, headers=origin, data=removal | delete)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM members WHERE id=?", (mid,)).fetchone())
+
+    async def test_browser_membership_role_limits_and_revocation(self):
+        password, _ = self._browser_project_login()
+        self.db.executescript("""
+            UPDATE roles SET all_roles_managed=0;
+            INSERT INTO roles_managed_roles VALUES(9,8);
+        """)
+        base = "/projects/1/memberships"
+        async with self._browser(browser_project_mode="read", browser_membership_mode="edit") as client:
+            await self._sign_in(client, password)
+            self.assertNotIn("Remove member", (await client.get("/memberships/1/edit")).text)
+            form = await client.get(base + "/new")
+            self.assertNotIn("Manager", form.text)
+            data = self._project_form_fields(form) | {"membership[user_ids][]": "23", "membership[role_ids][]": "9"}
+            origin = {"Origin": "https://redmine.example"}
+            self.assertEqual(403, (await client.post(base, headers=origin, data=data)).status_code)
+            self.db.executescript("UPDATE roles SET permissions='--- []' WHERE id=9;")
+            data["membership[role_ids][]"] = "8"
+            self.assertEqual(403, (await client.post(base, headers=origin, data=data)).status_code)
+            self.assertFalse(self.db.execute("SELECT 1 FROM members WHERE user_id=23 AND project_id=1").fetchone())
 
     async def test_browser_project_directory_visibility_exports_and_modes(self):
         password, (oauth, key) = self._browser_project_login()
