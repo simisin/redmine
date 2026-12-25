@@ -220,9 +220,9 @@ def browser_response(result):
 
 
 def workspace_session(host, headers, credential, dashboard, schedules, agile_mode, file_mode, time_mode, query_writes,
-                      issue_actions, project_links):
+                      issue_actions, project_links, roadmap, project_files):
     return BrowserSession(host, _cookie(headers, credential), dashboard, schedules, agile_mode != "off",
-                          file_mode, time_mode, query_writes, issue_actions, project_links)
+                          file_mode, time_mode, query_writes, issue_actions, project_links, roadmap, project_files)
 
 
 def browser_issue_request(database, session, route, query, headers, language, agile_mode, writes, method, body,
@@ -255,8 +255,11 @@ def browser_issue_request(database, session, route, query, headers, language, ag
                                   time_enabled=session.time_mode != "off", time_writable=session.time_writable,
                                   editor_enabled="update" in writes, creation_enabled="create" in writes)
         elif session.schedules and route.re in (GANTT_PATH, CALENDAR_PATH):
-            reader = read_gantt if route.re is GANTT_PATH else read_calendar
-            doc = reader(*args, credential=None, session=session, queries_enabled=True, query_writes=session.query_writes)
+            options = dict(credential=None, session=session, queries_enabled=True, query_writes=session.query_writes)
+            if route.re is GANTT_PATH:
+                doc = read_gantt(*args, **options)
+            else:
+                doc = read_calendar(*args, roadmap_enabled=session.roadmap, **options)
         else:
             raise ProjectUnavailable
     except BrowserRedirect as redirect:

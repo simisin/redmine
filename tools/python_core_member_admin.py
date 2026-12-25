@@ -15,7 +15,7 @@ from python_core_membership_writes import (
 )
 from python_core_memberships import PRINCIPALS, membership_items
 from python_core_issues import editor_snapshot
-from python_core_overview import project_action, project_form as action_form
+from python_core_workflow_forms import project_action, project_form as action_form
 from python_core_principal_projects import (
     checkboxes, distinct_roles, project_form, project_options, project_tab, role_choices, role_labels, save_projects,
 )

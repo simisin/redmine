@@ -10,7 +10,8 @@ from python_core_field_forms import revision
 from python_core_issue_bulk_form import page
 from python_core_issue_fields import check_custom
 from python_core_issues import editor_snapshot
-from python_core_overview import STYLE, project_action, project_form
+from python_core_overview import STYLE
+from python_core_workflow_forms import project_action, project_form
 from python_core_project_settings import parent_choices, project_fields
 from python_core_project_tree import ProjectTree, permitted
 from python_core_project_writes import DEFAULT_MODULES, RESTRICTED, _defaults, _safe_attributes, _save

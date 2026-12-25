@@ -2,8 +2,9 @@
 """Shared standalone workflow administration form controls."""
 
 from html import escape
+import re
 
-from python_core_issue_bulk_form import page
+from python_core_issue_bulk_form import page, token_input
 from python_core_projects import InvalidProjectQuery
 from python_core_role_admin import STYLE, _check
 from python_core_time_html import _hidden
@@ -35,6 +36,19 @@ def failure(message, status=422):
 def form(url, revision, method="post"):
     return (f'<form method="post" action="{url}">' + _hidden("revision", revision)
             + (_hidden("_method", method) if method != "post" else ""))
+
+
+def project_action(url, method, revision):
+    if not re.fullmatch("[0-9a-f]{64}", revision):
+        raise InvalidProjectQuery
+    return f"{url}:{method}:{revision}"
+
+
+def project_form(url, revision, session, method="post"):
+    opening = form(url, revision, method)
+    if session:
+        opening += token_input(session, project_action(url, method, revision))
+    return opening
 
 
 def confirm(message):

@@ -79,11 +79,13 @@ def _summary(version, rows, today):
             f'<small>{percent}% complete · {count} open · {len(rows) - count} closed</small>')
 
 
-def _links(rows):
+def _links(rows, enabled):
     items = []
     for row in rows:
         name = f'{escape(row["tracker"])} #{row["id"]}'
-        link = f'<a href="/issues/{row["id"]}">{name}</a> {escape(row["subject"])}'
+        if enabled:
+            name = f'<a href="/issues/{row["id"]}">{name}</a>'
+        link = f'{name} {escape(row["subject"])}'
         if row["is_closed"]:
             link = f"<del>{link}</del>"
         items.append(f'<li>{link} <small>{escape(row["status"])}</small></li>')
@@ -118,7 +120,7 @@ def _filters(db, pid, query):
     return trackers, selected, subs, "completed" in params
 
 
-def roadmap(db, caller, project, query, today, manage, content, language):
+def roadmap(db, caller, project, query, today, manage, content, language, session=None):
     pid = project["id"]
     trackers, selected, subs, completed = _filters(db, pid, query)
     access = project_access(db, caller=caller)
@@ -131,7 +133,10 @@ def roadmap(db, caller, project, query, today, manage, content, language):
     entries = versions(db, pid, access.trackers, subs == "1")
     grouped = _issues(db, access, [v["id"] for v in entries])
     base = f'/projects/{project["identifier"]}'
-    parts = [_start("Roadmap", CSS), f'<small>{escape(project["name"])}</small><header><h1>Roadmap</h1>']
+    parts = [_start("Roadmap", CSS)]
+    if session:
+        parts.extend([session.workspace_nav(), f'<a href="{base}">Overview</a>'])
+    parts.append(f'<small>{escape(project["name"])}</small><header><h1>Roadmap</h1>')
     if manage:
         parts.append(f'<a href="{base}/settings/versions">Manage versions</a>')
     parts.extend(['</header><form class="filters" method="get"><div class="options">', _hidden("tracker_ids[]", "")])
@@ -157,7 +162,7 @@ def roadmap(db, caller, project, query, today, manage, content, language):
             continue
         shown[vid] = version
         parts.extend([f'<section class="release" id="version-{vid}"><h2>{title}</h2>', _summary(version, rows, today), vid,
-                      _links(links), "</section>"])
+                      _links(links, session is None or content.issues), "</section>"])
     if past:
         parts.extend(["<details><summary>Completed versions</summary><ul>", *reversed(past), "</ul></details>"])
     if not shown and not past:
@@ -180,7 +185,7 @@ def _groups(db, rows, access, group, language):
     return "".join(result)
 
 
-def detail(db, caller, project, vid, group, today, language, *, text, manage, content):
+def detail(db, caller, project, vid, group, today, language, *, text, manage, content, session=None):
     if group not in GROUPS:
         raise InvalidProjectQuery
     pid = project["id"]
@@ -199,7 +204,8 @@ def detail(db, caller, project, vid, group, today, language, *, text, manage, co
             raise ValueError("Excessive version export")
         filename = version["name"].replace("/", "_").replace("\\", "_") + ".txt"
         return WikiDocument(data, "txt", filename)
-    parts = [_start(version["name"], CSS), f'<nav><a href="/projects/{project["identifier"]}/roadmap">Roadmap</a>',
+    parts = [_start(version["name"], CSS), session.workspace_nav() if session else "",
+             f'<nav><a href="/projects/{project["identifier"]}/roadmap">Roadmap</a>',
              f'<a href="/versions/{vid}.txt">Export text</a>']
     if manage:
         parts.append(f'<a href="/versions/{vid}/edit">Edit version</a>')
@@ -218,5 +224,6 @@ def detail(db, caller, project, vid, group, today, language, *, text, manage, co
         parts.append(f'<p>{spent:g} h spent</p>')
     parts.extend([f'<form class="options" action="/versions/{vid}" method="get">',
                   _select("status_by", "Group by", GROUPS, group), '<button>Group</button></form>',
-                  _groups(db, rows, access, group, language), "<h2>Related issues</h2>", _links(rows), "</section>"])
+                  _groups(db, rows, access, group, language), "<h2>Related issues</h2>",
+                  _links(rows, session is None or content.issues), "</section>"])
     return release_page(db, caller, access, {vid: version}, parts, content, language)
