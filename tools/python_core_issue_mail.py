@@ -141,7 +141,7 @@ def _event(db, issue, actor, jid):
     setting = db.execute("SELECT value FROM settings WHERE name='notified_events'").fetchone()
     enabled = set(_list_values(setting[0])) if setting else {"issue_updated"}
     journal = db.execute("""
-        SELECT notes,private_notes,created_on FROM journals WHERE id=? AND user_id=?
+        SELECT notes,private_notes,created_on,updated_on FROM journals WHERE id=? AND user_id=?
         AND journalized_type='Issue' AND journalized_id=?
     """, (jid, actor.user["id"], issue["id"])).fetchone()
     if not journal:
@@ -167,7 +167,7 @@ def _event(db, issue, actor, jid):
         mentions.update(_mentions(db, new, actor) - _mentions(db, old, actor))
     previous = changes.get("assigned_to_id", (None, None))[0]
     return dict(id=jid, previous=int(previous) if previous else None, mentioned=mentions,
-                private=journal["private_notes"], stamp=journal["created_on"], status="status_id" in changes)
+                private=journal["private_notes"], stamp=journal["updated_on"] or journal["created_on"], status="status_id" in changes)
 
 
 def enqueue_update(db, iid, actor, jid):

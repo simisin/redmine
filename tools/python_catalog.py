@@ -518,6 +518,8 @@ class WriteOperation(Enum):
         (sqlite3.SQLITE_DELETE, "queries_roles", None), (sqlite3.SQLITE_DELETE, "queries", None),
         (sqlite3.SQLITE_UPDATE, "projects", "default_issue_query_id"),
     })
+    UPDATE_JOURNAL = frozenset((sqlite3.SQLITE_UPDATE, "journals", column)
+                               for column in ("notes", "private_notes", "updated_on", "updated_by_id"))
     ADD_WATCHER = frozenset({(sqlite3.SQLITE_INSERT, "watchers", None)})
     REMOVE_WATCHER = frozenset({(sqlite3.SQLITE_DELETE, "watchers", None)})
     UPLOAD = frozenset({(sqlite3.SQLITE_INSERT, "attachments", None)})
@@ -1088,7 +1090,8 @@ def browser_snapshot(path: Path, operation: WriteOperation):
     if operation in (WriteOperation.CREATE_SPRINT, WriteOperation.EDIT_SPRINT, WriteOperation.TRANSITION_SPRINT,
                      WriteOperation.ASSIGN_SPRINT, WriteOperation.SET_BOARD_LIMIT,
                      WriteOperation.CREATE_ISSUE, WriteOperation.COPY_ISSUE, WriteOperation.UPDATE_ISSUE,
-                     WriteOperation.DELETE_ISSUE, WriteOperation.ADD_WATCHER, WriteOperation.REMOVE_WATCHER,
+                     WriteOperation.UPDATE_JOURNAL, WriteOperation.DELETE_ISSUE,
+                     WriteOperation.ADD_WATCHER, WriteOperation.REMOVE_WATCHER,
                      WriteOperation.UPDATE_ISSUE_WITH_TIME, WriteOperation.UPLOAD,
                      WriteOperation.CREATE_TIME_ENTRY, WriteOperation.UPDATE_TIME_ENTRY, WriteOperation.DELETE_TIME_ENTRY,
                      WriteOperation.CREATE_TIME_ENTRY_UPLOAD, WriteOperation.UPDATE_TIME_ENTRY_UPLOAD,

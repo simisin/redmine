@@ -17,6 +17,7 @@ from python_core_issue_includes import _rows
 from python_core_issue_moves import allowed
 from python_core_issue_updates import issue_source
 from python_core_issues import project_access, read_issues
+from python_core_journal_editor import can_edit_note
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row
 from python_core_resources import project_wiki, resource_permissions
 from python_core_time_writes import _loggable
@@ -115,6 +116,11 @@ def _history(issue, statuses, fragments, file_labels):
         if entry["private_notes"]:
             parts.append(' <span class="private">Private</span>')
         parts.append(f'<time datetime="{stamp}">{date}</time>')
+        if entry.get("editable") and (entry["notes"] or "").strip():
+            parts.append(f'<a href="/journals/{entry["id"]}/edit">Edit note</a>')
+        if entry.get("updated_by"):
+            editor = escape(entry["updated_by"]["name"])
+            parts.append(f'<small>Edited by {editor} · {escape(entry["updated_on"] or "")}</small>')
         if entry["details"]:
             parts.append(_changes(entry["details"], fields, statuses, file_labels))
         name = f'journal-{entry["id"]}-notes'
@@ -138,8 +144,12 @@ def _wiki_context(db, caller, pid, texts, downloads, thumbnails):
     return links, includes, resolve_recent(db, caller, project, sources)
 
 
-def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode, query, wiki_enabled, downloads, thumbnails,
-             editor_enabled, creation_enabled, time_enabled, time_writable, repository_enabled):
+def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode, journal_edits, query,
+             wiki_enabled, downloads, thumbnails, editor_enabled, creation_enabled, time_enabled, time_writable, repository_enabled):
+    pid = issue["project"]["id"]
+    if journal_edits and db.execute("SELECT 1 FROM projects WHERE id=? AND status=1", (pid,)).fetchone():
+        for entry in issue["journals"]:
+            entry["editable"] = can_edit_note(access, pid, entry.get("user", {}).get("id"))
     if watcher_mode != "off":
         issue["watcher_panel"] = watcher_panel(db, access, issue, watcher_mode, query)
     if relation_mode != "off":
@@ -167,7 +177,6 @@ def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode
     payload = issue_markup(db, caller, issue["project"]["id"], blocks, issue.get("attachments", []),
                            language, wiki_enabled, downloads, thumbnails, history_size)
     iid = issue["id"]
-    pid = issue["project"]["id"]
     actions = [(f"/projects/{pid}/issues", "Issues")]
     if time_enabled:
         access = project_access(db, caller=caller, project_id=pid)
@@ -288,12 +297,12 @@ def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails,
 def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
                     credential, downloads, wiki_enabled=False, editor_enabled=False, creation_enabled=False,
                     time_enabled=False, time_writable=False, repository_enabled=False, relation_mode="off",
-                    watcher_mode="off", session=None):
+                    watcher_mode="off", journal_edits=False, session=None):
     if query and (not session or watcher_mode == "off"):
         raise InvalidProjectQuery
     includes = b"include=children,journals" + (b",attachments" if downloads else b"")
-    prepare = partial(_prepare, relation_mode=relation_mode, watcher_mode=watcher_mode, query=query, wiki_enabled=wiki_enabled,
-                      downloads=downloads, thumbnails=thumbnails,
+    prepare = partial(_prepare, journal_edits=journal_edits, relation_mode=relation_mode, watcher_mode=watcher_mode,
+                      query=query, wiki_enabled=wiki_enabled, downloads=downloads, thumbnails=thumbnails,
                       editor_enabled=editor_enabled, creation_enabled=creation_enabled,
                       time_enabled=time_enabled, time_writable=time_writable, repository_enabled=repository_enabled)
     issue, statuses, payload, actions, custom = read_issues(

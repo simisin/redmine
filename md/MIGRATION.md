@@ -732,6 +732,31 @@ the current session, issue visibility and permissions. A batch with an
 ineligible selection is rejected in full. The existing REST watcher API
 continues to skip ineligible entries.
 
+### Editing issue notes
+
+Enable [browser issue reads](#browser-issue-reads) and set
+`REDMINE_PYTHON_CORE_BROWSER_JOURNAL_MODE=edit` to show **Edit note**
+in issue history. Open `/journals/{id}/edit` to edit a visible entry
+on an active project. Select **Private** or **Issue readers** if you
+can change visibility. Reload after a conflict (HTTP 409). Clearing
+the text keeps the journal ID, author and change details.
+
+For independent API access set `REDMINE_PYTHON_CORE_JOURNAL_WRITE_MODE`
+to `oauth` or `oauth+api-key`. Both settings default to `off`. Restart
+the Python service after changing them. PUT or PATCH
+`/journals/{id}.json` or `/journals/{id}.xml` with a `journal` object
+containing `notes`, `private_notes` or both. A successful update returns
+HTTP 204. Notes are limited to 48 KiB of UTF-8. The 292 KiB request limit allows
+for encoded text and browser line endings.
+
+Issue visibility and **Edit notes** or **Edit own notes** are required.
+Other authors' private notes require **View private notes**. Without
+**Set notes private**, the API preserves the current visibility even
+if a flag is supplied. OAuth scopes must also allow these operations.
+Editing leaves the issue version unchanged and sends no new notification.
+The mail worker skips pending notifications for an earlier note revision.
+These settings apply to plugin-free SQLite. Plugin hooks still require Rails.
+
 ### Browser issue actions
 
 Enable [browser issue reads](#browser-issue-reads) on a dedicated HTTPS origin.
