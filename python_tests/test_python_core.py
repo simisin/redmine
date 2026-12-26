@@ -13260,6 +13260,141 @@ Last & final' WHERE id=1;
             self.assertEqual(1, self.db.execute("SELECT count(*) FROM python_issue_updates").fetchone()[0])
             self.assertEqual(1, self.db.execute("SELECT count(*) FROM python_webhook_deliveries").fetchone()[0])
 
+    def _reaction_login(self):
+        credentials = self._browser_issue_login()
+        self.db.executescript("""
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+            CREATE TABLE reactions(id INTEGER PRIMARY KEY AUTOINCREMENT,reactable_type TEXT,reactable_id INTEGER,
+                user_id INTEGER,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,UNIQUE(reactable_type,reactable_id,user_id));
+            INSERT INTO users(id,type,status,admin,firstname,lastname,login)
+                VALUES(24,'User',3,0,'Locked','Person','locked');
+            INSERT INTO reactions(reactable_type,reactable_id,user_id)
+                VALUES('Issue',1,23),('Issue',1,24),('Journal',1,21),('Journal',5,21),('News',1,21);
+            INSERT INTO journals VALUES(6,'Issue',5,21,'Other','2025-01-05','2025-01-05',NULL,0);
+        """)
+        return credentials
+
+    async def test_browser_reaction_modes_and_visibility(self):
+        password, (oauth, key) = self._reaction_login()
+        url = "/issues/1/reaction"
+        with self.assertRaises(ValueError):
+            self._browser(browser_reaction_mode="read")
+        with self.assertRaises(ValueError):
+            self._browser(browser_issue_mode="read", browser_reaction_mode="on")
+        for mode in ("off", "read", "edit"):
+            async with self._browser(browser_issue_mode="read", browser_reaction_mode=mode) as client:
+                if mode == "edit":
+                    self.assertEqual("/login", (await client.get(url)).headers["location"])
+                await self._sign_in(client, password)
+                detail = await client.get("/issues/1")
+                self.assertEqual(200, detail.status_code)
+                self.assertIn("form-action 'none'", detail.headers["content-security-policy"])
+                self.assertEqual(mode != "off", "Liked · 1" in detail.text)
+                self.assertEqual(mode == "edit", url in detail.text)
+                if mode != "edit":
+                    self.assertEqual(404, (await client.get(url)).status_code)
+                    self.assertEqual(404, (await client.post(url)).status_code)
+                    continue
+                self.assertIn('title="Other User">Like · 1', detail.text)
+                self.assertNotIn("Locked Person", detail.text)
+                self.assertNotIn("/journals/5/reaction", detail.text)
+                for auth in (oauth, key):
+                    self.assertEqual(404, (await client.get(url, headers=auth)).status_code)
+                self.assertEqual(405, (await client.delete(url)).status_code)
+                self.assertEqual(200, (await client.head(url)).status_code)
+                for jid in (3, 5, 6):
+                    self.assertEqual(404, (await client.get(f"/issues/1/journals/{jid}/reaction")).status_code)
+                for jid in (1, 2, 4):
+                    self.assertEqual(200, (await client.get(f"/issues/1/journals/{jid}/reaction")).status_code)
+                self.assertEqual(403, (await client.get("/issues/2/reaction")).status_code)
+                self.db.executescript("""
+                    UPDATE roles SET users_visibility='members_of_visible_projects' WHERE id IN (8,9);
+                    DELETE FROM members WHERE user_id=23;
+                """)
+                detail = await client.get("/issues/1")
+                self.assertIn(f'href="{url}">Like · 0', detail.text)
+                self.db.executescript("UPDATE projects SET status=5 WHERE id=1")
+                self.assertEqual(403, (await client.get(url)).status_code)
+                detail = await client.get("/issues/1")
+                self.assertIn("Liked · 1", detail.text)
+                self.assertNotIn("/reaction", detail.text)
+
+    async def test_browser_reaction_latest_ten_and_older_own_reaction(self):
+        password, _ = self._reaction_login()
+        for uid in range(30, 42):
+            self.db.execute("""INSERT INTO users(id,type,status,admin,firstname,lastname,login)
+                            VALUES(?,'User',1,0,'<A>',?,?)""", (uid, str(uid), f"user{uid}"))
+            self.db.execute("INSERT INTO reactions(reactable_type,reactable_id,user_id) VALUES('Journal',1,?)", (uid,))
+        self.db.commit()
+        async with self._browser(browser_issue_mode="read", browser_reaction_mode="edit") as client:
+            await self._sign_in(client, password)
+            detail = await client.get("/issues/1")
+            newest = ", ".join(f"&lt;A&gt; {uid}" for uid in range(41, 31, -1))
+            self.assertIn(f'title="{newest}, and 3 more">Liked · 13', detail.text)
+
+    async def test_browser_reaction_round_trip_and_stale_removal(self):
+        password, _ = self._reaction_login()
+        origin = {"Origin": "https://redmine.example"}
+        async with self._browser(browser_issue_mode="read", browser_reaction_mode="edit") as client:
+            await self._sign_in(client, password)
+            original = self.db.execute("SELECT * FROM reactions ORDER BY id").fetchall()
+            for url, back in [("/issues/1/reaction", "/issues/1"),
+                              ("/issues/1/journals/2/reaction", "/issues/1#change-2")]:
+                add = self._issue_action_form(await client.get(url), url)
+                self.assertNotIn("_method", add)
+                result = await client.post(url, headers=origin, data=add)
+                self.assertEqual(302, result.status_code)
+                self.assertEqual(back, result.headers["location"])
+                self.assertEqual(409, (await client.post(url, headers=origin, data=add)).status_code)
+                remove = self._issue_action_form(await client.get(url), url)
+                self.assertEqual("delete", remove["_method"])
+                self.assertEqual(302, (await client.post(url, headers=origin, data=remove)).status_code)
+                fresh = self._issue_action_form(await client.get(url), url)
+                self.assertEqual(302, (await client.post(url, headers=origin, data=fresh)).status_code)
+                self.assertEqual(409, (await client.post(url, headers=origin, data=remove)).status_code)
+                current = self._issue_action_form(await client.get(url), url)
+                self.assertEqual(302, (await client.post(url, headers=origin, data=current)).status_code)
+                self.assertEqual(original, self.db.execute("SELECT * FROM reactions ORDER BY id").fetchall())
+
+    async def test_browser_reaction_write_guards_and_revalidation(self):
+        password, _ = self._reaction_login()
+        origin = {"Origin": "https://redmine.example"}
+        url = "/issues/1/journals/1/reaction"
+        async with self._browser(browser_issue_mode="read", browser_reaction_mode="edit") as client:
+            await self._sign_in(client, password)
+            original = self.db.execute("SELECT * FROM reactions ORDER BY id").fetchall()
+            data = self._issue_action_form(await client.get(url), url)
+            self.assertEqual(403, (await client.post(url, data=data)).status_code)
+            self.assertEqual(403, (await client.post("/issues/1/reaction", data=data, headers=origin)).status_code)
+            for change, code in [({"authenticity_token": ""}, 403), ({"user_id": "23"}, 400),
+                                 ({"revision": ["a", "b"]}, 400), ({"_method": "put"}, 400)]:
+                self.assertEqual(code, (await client.post(url, data=data | change, headers=origin)).status_code)
+            self.assertEqual(400, (await client.post(url + "?x=1", data=data, headers=origin)).status_code)
+            self.db.executescript("""
+                INSERT INTO settings VALUES('reactions_enabled','2');
+                UPDATE journals SET notes='<Updated>' WHERE id=1;
+            """)
+            self.assertEqual(409, (await client.post(url, data=data, headers=origin)).status_code)
+            editor = await client.get(url)
+            self.assertIn("<blockquote>&lt;Updated&gt;</blockquote>", editor.text)
+            data = self._issue_action_form(editor, url)
+            self.db.executescript("UPDATE journals SET private_notes=1,user_id=23 WHERE id=1")
+            self.assertEqual(404, (await client.post(url, data=data, headers=origin)).status_code)
+            self.db.executescript("UPDATE journals SET private_notes=0,user_id=21 WHERE id=1; UPDATE projects SET status=5 WHERE id=1")
+            self.assertEqual(403, (await client.post(url, data=data, headers=origin)).status_code)
+            self.db.executescript("UPDATE projects SET status=1; UPDATE settings SET value='0' WHERE name='reactions_enabled'")
+            self.assertEqual(403, (await client.post(url, data=data, headers=origin)).status_code)
+            self.assertNotIn("/reaction", (await client.get("/issues/1")).text)
+            self.db.executescript("""
+                UPDATE settings SET value='1' WHERE name='reactions_enabled';
+                CREATE TRIGGER deny AFTER DELETE ON reactions BEGIN DELETE FROM users; END;
+            """)
+            self.assertEqual(503, (await client.post(url, data=data, headers=origin)).status_code)
+            self.db.executescript("DROP TRIGGER deny; DELETE FROM tokens WHERE action='session'")
+            self.assertEqual("/login", (await client.post(url, data=data, headers=origin)).headers["location"])
+            self.assertEqual(original, self.db.execute("SELECT * FROM reactions ORDER BY id").fetchall())
+
     def _browser_watcher_login(self):
         credentials = self._browser_issue_login()
         self.db.executescript("""
