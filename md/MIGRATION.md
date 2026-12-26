@@ -243,8 +243,9 @@ Open `/` for the home page. Local browser mode enables GET and HEAD on
 policy before enabling local mode.** With `login_required=0`, visitors can
 read the site title and formatted welcome text. Enabling browser news also
 shows each visitor the latest five items their project roles allow them
-to read. Sign in to follow links to workspace pages and visible issue
-references. The global news link requires access to the index. A missing
+to read. Follow the article or project news links as a guest. Sign in for
+workspace pages and visible issue references. The global news link requires
+access to the index. A missing
 login policy requires sign-in. Crawler rules always use anonymous visibility
 and disallow all paths on a private site. They do not enforce access control.
 
@@ -573,6 +574,15 @@ permission-checked changes. Use `read+files` or `edit+files` with
 downloads belonging to that area. Uploads and deletion of records with
 attached files require `edit+files`. Wiki inclusions follow the separate
 [browser Wiki](#browser-wiki) setting.
+
+**Public news** is available with browser news enabled and an explicit
+`login_required=0`, even with REST disabled. Anonymous readers can open
+project lists, articles and comments where they have `view_news`. The
+global list also requires the built-in anonymous role to grant that
+permission. Guest pages omit editing controls, issue links and Wiki
+expansions. Both news modes ending in `+files` also expose attachments
+of readable news to guests. The server checks the parent on each request.
+Documents, forums and unassigned uploads still require sign-in.
 
 Open a project overview and follow **News**, **Documents** or **Forums**.
 Forms use same-origin HTTPS POSTs and session tokens bound to the action
@@ -1752,7 +1762,9 @@ On a standalone SQLite copy, enable `REDMINE_PYTHON_CORE_NEWS_MODE` or `REDMINE_
 
 Enable the corresponding `NEWS_WRITE_MODE` or `DOCUMENT_WRITE_MODE` under the same prefix for record forms. The separate `NEWS_COMMENT_MODE` controls comments. Each form requires the same HTTPS origin and a current revision. The comment and attachment forms use `?form=1` to preserve the existing API paths. The standalone editor covers supported document custom fields and uses the API validation limits, including 8 KiB per submitted text value.
 
-Save a record before adding files. Enable `ATTACHMENT_WRITE_MODE` and configure the bound file store. News uploads require news write access, while document uploads use `DOCUMENT_ATTACHMENT_MODE`. Each submission accepts up to 32 files and 64 MiB total, subject to the site limits. Use `DOWNLOAD_MODE` for file links. The attachment API handles individual removals. Check [notifications](#news-and-document-notifications) and [webhooks](#news-webhooks) before enabling writes. Keep Rails for anonymous access, feeds, previews, plugin callbacks and unsupported field formats.
+Save a record before adding files. Enable `ATTACHMENT_WRITE_MODE` and configure the bound file store. News uploads require news write access, while document uploads use `DOCUMENT_ATTACHMENT_MODE`. Each submission accepts up to 32 files and 64 MiB total, subject to the site limits. Use `DOWNLOAD_MODE` for file links. The attachment API handles individual removals. Check [notifications](#news-and-document-notifications) and [webhooks](#news-webhooks) before enabling writes. Keep Rails for anonymous document pages, plugin callbacks and unsupported field formats.
+
+Choose **Preview** on a news or comment form to view formatted text in a separate tab without saving. The original draft stays open. The standalone endpoint accepts same-origin HTTPS POSTs to `/news/preview?project_id={number}`. Include `id` for an existing article. Submit the current `revision` with `news[description]` or `comment[comments]`. Header clients may also use `text` for articles. Local forms add a separate preview token bound to the action and revision. The server checks permission to edit or comment again and returns 409 for a stale draft.
 
 ### Project and version files in HTML
 

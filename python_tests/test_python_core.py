@@ -9410,6 +9410,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_browser_content_modes_and_authentication(self):
         password, (oauth, key, _) = self._browser_content_login()
+        self.db.executescript("UPDATE settings SET value='1' WHERE name='login_required'")
         for switch in ("browser_news_mode", "browser_document_mode", "browser_forum_mode"):
             for settings in ({switch: "read"}, {switch: "write", "browser_project_mode": "read"},
                              {switch: "read+files", "browser_project_mode": "read"}):
@@ -9473,11 +9474,25 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Studio &amp; Co: ニュース", guest.text)
             self.assertIn("Cookbook - Release &amp; notes", guest.text)
             self.assertNotRegex(guest.text, "Private|Disabled|Archived|<email>|/issues/|<nav|existingfeed")
-            self.assertEqual(401, (await client.get("/projects/private/news.atom")).status_code)
+            for url in ("/news", "/projects/cookbook/news"):
+                index = await client.get(url)
+                self.assertEqual(200, index.status_code)
+                self.assertIn('href="/news/1"', index.text)
+                self.assertNotRegex(index.text, "Private|Disabled|Archived|New news")
+            article = await client.get("/news/1")
+            self.assertEqual(200, article.status_code)
+            self.assertIn('href="/login"', article.text)
+            self.assertIn("<strong>Release</strong>", article.text)
+            self.assertLess(article.text.index("First &amp; best"), article.text.index("Second"))
+            self.assertNotRegex(article.text, "<script>|<form|/issues/|/my/account|/logout|/edit|authenticity_token")
+            self.assertEqual(200, (await client.head("/news/1")).status_code)
+            for url in ("/news/3", "/projects/private/news", "/projects/private/news.atom"):
+                self.assertEqual(401, (await client.get(url)).status_code, url)
             self.assertEqual(403, (await client.get(path, headers={"Cookie": "other=1"})).status_code)
             self.assertEqual(403, (await client.get(path, headers={"Sec-Fetch-Site": "cross-site"})).status_code)
             self.db.executescript("UPDATE settings SET value='1' WHERE name='login_required'")
-            self.assertEqual("/login", (await client.get(path)).headers["location"])
+            for url in (path, "/news/1", "/news"):
+                self.assertEqual("/login", (await client.get(url)).headers["location"])
             cookie = await self._sign_in(client, password)
             home = await client.get("/")
             self.assertIn('href="/activity.atom"', home.text)
@@ -9624,7 +9639,9 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Studio &amp; Co", public.text)
             self.assertIn("<strong>Hello</strong>", public.text)
             self.assertNotIn("allow-scripts", public.headers["content-security-policy"])
-            for hidden in ("<script>", "Internal", "Private", "Disabled", "Archived", '<a href="/news', 'href="/issues'):
+            for href in ("/news", "/news/1", "/projects/1/news"):
+                self.assertIn(f'<a href="{href}"', public.text)
+            for hidden in ("<script>", "Internal", "Private", "Disabled", "Archived", 'href="/projects/1"', 'href="/issues'):
                 self.assertNotIn(hidden, public.text)
             cookie = await self._sign_in(client, password)
             member = await client.get("/")
@@ -9671,6 +9688,10 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(f"({label})", home.text)
                 self.assertIn("Release &amp; notes", home.text)
                 self.assertNotIn("Nested", home.text)
+                self.assertNotIn('href="/news"', home.text)
+                self.assertIn('href="/news/1"', home.text)
+                self.assertEqual(200, (await client.get("/news/1")).status_code)
+                self.assertEqual(401, (await client.get("/news")).status_code)
             self.db.executescript("DELETE FROM member_roles WHERE member_id=3; DELETE FROM members WHERE id=3;")
             self.assertNotIn("Latest news", (await client.get("/")).text)
 
@@ -9696,6 +9717,95 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 UPDATE projects SET identifier='a'||char(10)||'Allow: /' WHERE id=1;
             """)
             self.assertEqual(503, (await client.get("/robots.txt")).status_code)
+
+    async def test_browser_news_guest_read_only_in_edit_mode(self):
+        password, _ = self._content_reaction_login()
+        self.db.executescript("""
+            UPDATE settings SET value='0' WHERE name='login_required';
+            UPDATE roles SET permissions=permissions || '- :manage_news\n' WHERE id=9;
+        """)
+        async with self._content_reaction_client(browser_news_mode="edit") as client:
+            for path in ("/news/new", "/news/1/edit", "/boards/1/topics/1"):
+                self.assertEqual("/login", (await client.get(path)).headers["location"])
+            await client.get("/login")
+            page = await client.get("/news/1")
+            self.assertEqual(200, page.status_code)
+            self.assertIn('title="Other User"', page.text)
+            self.assertNotRegex(page.text, "/reaction|<form|/edit|Sign out")
+            self.assertNotIn("New news", (await client.get("/news")).text)
+            await self._sign_in(client, password)
+            editor = await client.get("/news/1/edit")
+            values = self._project_form_fields(editor) | {"news[description]": "Denied", "_method": "patch"}
+            preview = editor.text.split('name="preview_token" value="')[1].split('"')[0]
+            self.db.executescript("DELETE FROM tokens WHERE action='session'")
+            self.assertEqual("/login", (await client.get("/news/1")).headers["location"])
+            client.cookies.clear()
+            origin = {"Origin": "https://redmine.example"}
+            url = "/news/preview?project_id=1&id=1"
+            denied = await client.post(url, headers=origin, data=values | {"preview_token": preview})
+            self.assertEqual(403, denied.status_code)
+            denied = await client.post("/news/1", headers=origin, data=values)
+            self.assertEqual(401, denied.status_code)
+            self.assertNotIn("Denied", (await client.get("/news/1")).text)
+
+    async def test_browser_news_preview_preserves_draft_and_checks_action(self):
+        password, _ = self._browser_content_login()
+        origin = {"Origin": "https://redmine.example"}
+        target = "/news/preview?project_id=1"
+        draft = {"news[title]": "Draft", "news[description]": "**Ready** <script>bad()</script>"}
+        async with self._browser(browser_project_mode="read", browser_news_mode="edit") as client:
+            await self._sign_in(client, password)
+            self.assertEqual(405, (await client.get(target)).status_code)
+            before = self.db.execute("SELECT * FROM news ORDER BY id").fetchall()
+            comments = self.db.execute("SELECT * FROM comments ORDER BY id").fetchall()
+            for path, suffix, values in (
+                ("/projects/cookbook/news/new", "", draft),
+                ("/news/1/edit", "&id=1", draft | {"_method": "patch"}),
+                ("/news/1", "&id=1", {"comment[comments]": "**Ready**"}),
+            ):
+                page = await client.get(path)
+                url = target + suffix
+                self.assertIn(f'formaction="{url.replace("&", "&amp;")}"', page.text)
+                fields = self._project_form_fields(page) | values
+                self.assertEqual(403, (await client.post(url, headers=origin, data=fields)).status_code)
+                token = page.text.split('name="preview_token" value="')[1].split('"')[0]
+                data = fields | {"preview_token": token}
+                self.assertEqual(403, (await client.post(url, data=data)).status_code)
+                wrong = url.replace("project_id=1", "project_id=2")
+                self.assertEqual(403, (await client.post(wrong, headers=origin, data=data)).status_code)
+                result = await client.post(url, headers=origin, data=data)
+                self.assertEqual(200, result.status_code)
+                self.assertIn("<strong>Ready</strong>", result.text)
+                self.assertNotIn("<script>", result.text)
+                if path.endswith("/edit"):
+                    edit_token = token
+                elif path.endswith("/new"):
+                    create = fields
+            wrong = data | {"preview_token": edit_token}
+            self.assertEqual(403, (await client.post(url, headers=origin, data=wrong)).status_code)
+            self.assertEqual(before, self.db.execute("SELECT * FROM news ORDER BY id").fetchall())
+            self.assertEqual(comments, self.db.execute("SELECT * FROM comments ORDER BY id").fetchall())
+            self.assertEqual(302, (await client.post("/projects/cookbook/news", headers=origin, data=create)).status_code)
+            self.db.executescript("UPDATE news SET title='Changed' WHERE id=1")
+            self.assertEqual(409, (await client.post(url, headers=origin, data=data)).status_code)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_news\n' WHERE id=9")
+            self.assertEqual(403, (await client.post(url, headers=origin, data=data)).status_code)
+
+    async def test_news_preview_header_scope_and_validation(self):
+        oauth, key, root = self._page_credentials()
+        url = "/news/preview?project_id=1&id=1"
+        origin = {"Origin": "https://redmine.example"}
+        async with self._page_client(root) as client:
+            revision = await self._group_revision(client, key, "/news/1/edit")
+            data = {"text": "  ", "revision": revision}
+            result = await client.post(url, headers=key | origin, data=data)
+            self.assertEqual(200, result.status_code)
+            self.assertIn("Nothing to preview", result.text)
+            self.assertEqual(403, (await client.post(url, headers=oauth | origin, data=data)).status_code)
+            for bad in (data | {"news[description]": "extra"}, data | {"_method": "delete"}):
+                self.assertEqual(400, (await client.post(url, headers=key | origin, data=bad)).status_code)
+            other = url.replace("project_id=1", "project_id=2")
+            self.assertEqual(403, (await client.post(other, headers=key | origin, data=data)).status_code)
 
     async def test_browser_news_comments_revision_origin_and_revocation(self):
         password, _ = self._browser_content_login()
@@ -9743,6 +9853,15 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 downloads[path] = page.text.split('">notes.txt</a>')[0].rsplit('href="', 1)[1]
                 self.assertEqual(path.encode(), (await client.get(downloads[path])).content)
             self.assertEqual(403, (await client.get("/attachments/download/20/plan.txt")).status_code)
+            client.cookies.clear()
+            self.db.executescript("UPDATE settings SET value='0' WHERE name='login_required'")
+            self.assertEqual(b"/news/2", (await client.get(downloads["/news/2"])).content)
+            self.assertNotIn("Add attachments", (await client.get("/news/2")).text)
+            for url in (downloads["/documents/1"], "/attachments/download/20/plan.txt"):
+                self.assertEqual(404, (await client.get(url)).status_code)
+            self.db.executescript("UPDATE projects SET is_public=0 WHERE id=1")
+            self.assertEqual(401, (await client.get(downloads["/news/2"])).status_code)
+            self.db.executescript("UPDATE projects SET is_public=1 WHERE id=1")
         async with self._browser(browser_project_mode="read", browser_news_mode="read+files",
                                  browser_document_mode="edit", files=root) as client:
             await self._sign_in(client, password)

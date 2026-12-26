@@ -66,7 +66,7 @@ def _buttons(db, caller, visibility, kind, ids, parent, editable):
             WHERE r.reactable_type=? AND r.reactable_id IN ({marks})
               AND u.type='User' AND (? OR u.status=1) AND ({scope})
         ) WHERE position<=10 ORDER BY reactable_id,position
-    """, (caller.uid, kind, *ids, caller.admin, *args)).fetchall()
+    """, (caller.uid if caller else None, kind, *ids, bool(caller and caller.admin), *args)).fetchall()
     names = assignees(db, {r["user_id"] for r in rows})
     by_id = defaultdict(list)
     for row in rows:
@@ -111,7 +111,7 @@ def _attach(db, caller, visibility, kind, items, parent, editable):
 def news_reactions(db, caller, mode, project, rid, comments):
     if mode == "off" or not _enabled(db):
         return ""
-    editable = mode == "edit" and project["status"] == 1
+    editable = caller is not None and mode == "edit" and project["status"] == 1
     visibility = principal_scope(db, caller)
     _attach(db, caller, visibility, "Comment", comments, f"/news/{rid}/comments", editable)
     return _buttons(db, caller, visibility, "News", [rid], "/news", editable)[rid]

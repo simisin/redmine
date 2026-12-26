@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Authenticated news and document pages for standalone SQLite sites."""
+"""Permission-checked news and document pages for standalone SQLite sites."""
 
 import asyncio
 from contextlib import ExitStack
@@ -16,7 +16,7 @@ from python_core_attachment_writes import _check_upload, receive_upload, stage_f
 from python_core_attachments import add_attachments, attachment_type, author_resolver
 from python_core_auth import authenticated_snapshot
 from python_core_browser_sessions import BrowserSession
-from python_core_content_writes import OPERATIONS, _authorize, attach_documents, save_comment, save_content
+from python_core_content_writes import OPERATIONS, _authorize, _text_field, attach_documents, save_comment, save_content
 from python_core_field_forms import StaleField, related, revision
 from python_core_group_admin import STYLE
 from python_core_issue_bulk_form import page, token_input
@@ -24,6 +24,7 @@ from python_core_issues import editor_snapshot
 from python_core_issue_fields import check_custom, custom_html
 from python_core_issue_list import _select
 from python_core_issue_view import issue_markup
+from python_core_locale import anonymous_locale, caller_language, label, language_settings
 from python_core_membership_writes import bounded_rows
 from python_core_news import _comments, _projects, browser_news
 from python_core_news_atom import news_feed
@@ -46,7 +47,7 @@ from python_core_writes import WriteResponse, check_form_request, decode_body, i
 
 CONTENT = re.compile(
     r"(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100}))?/(?P<module>news|documents)"
-    r"(?:(?P<atom>\.atom)|(?P<new>/new)|/(?P<id>[1-9][0-9]{0,18})(?:(?P<edit>/edit)|(?P<upload>/add_attachment)"
+    r"(?:(?P<atom>\.atom)|(?P<preview>/preview)|(?P<new>/new)|/(?P<id>[1-9][0-9]{0,18})(?:(?P<edit>/edit)|(?P<upload>/add_attachment)"
     r"|(?P<comment>/comments)(?:/(?P<cid>[1-9][0-9]{0,18}))?)?)?"
 )
 CSS = STYLE + REACTION_STYLE + """
@@ -77,6 +78,8 @@ def content_route(path, query, news_mode, document_mode):
     if not route:
         return None
     news = route["module"] == "news"
+    if route["preview"] and (not news or route["key"]):
+        return None
     if route["atom"] and not news:
         return None
     if (news_mode if news else document_mode) == "off":
@@ -90,7 +93,7 @@ def content_route(path, query, news_mode, document_mode):
 
 
 def content_methods(route):
-    if route["comment"] or route["upload"]:
+    if route["preview"] or route["comment"] or route["upload"]:
         return ("POST",)
     if route["atom"] or route["new"] or route["edit"] or not (route["key"] or route["id"]):
         return ("GET", "HEAD")
@@ -150,6 +153,69 @@ def _state(db, caller, project, route, row, token=None):
     return current, choices
 
 
+def _preview_target(pid, rid):
+    return f"/news/preview?project_id={pid}" + (f"&id={rid}" if rid else "")
+
+
+def _preview_button(pid, row, token, session, *, comment=False):
+    target = _preview_target(pid, row["id"] if row else None)
+    field = ""
+    if session:
+        action = project_action(target, "comment" if comment else "news", token)
+        field = f' name="preview_token" value="{session.form_token(action)}"'
+    return (f'<button formaction="{escape(target)}"{field} formtarget="_blank" '
+            'formnovalidate>Preview</button>')
+
+
+def _preview(path, credential, route, query, fields, options, language):
+    params = query_parameters(query, {"project_id", "id"})
+    pid = identifier(params.get("project_id"))
+    rid = identifier(params["id"]) if "id" in params else None
+    comment = "comment[comments]" in fields
+    if comment and not rid:
+        raise InvalidProjectQuery
+    if not (options.comments if comment else options.writable):
+        raise ProjectUnavailable
+    token = fields.pop("revision", "")
+    if options.session:
+        target = _preview_target(pid, rid)
+        action = project_action(target, "comment" if comment else "news", token)
+        options.session.check_form_token(action, fields.pop("preview_token", ""))
+        # The save button and preview button share the same draft form.
+        fields.pop("authenticity_token", None)
+    if rid and not comment and fields.pop("_method", "patch") != "patch":
+        raise InvalidProjectQuery
+    field = "comment[comments]" if comment else "news[description]"
+    text = fields.pop(field, None)
+    if text is None and not options.session:
+        text = fields.pop("text", None)
+    if text is None or fields.keys() - (set() if comment else {"news[title]", "news[summary]"}):
+        raise InvalidProjectQuery
+    text = _text_field(text)
+    with editor_snapshot(path, credential, options.session) as (db, caller):
+        if rid:
+            project, _, row = browser_news(db, caller, rid)
+            if project["id"] != pid:
+                raise ProjectUnavailable
+        else:
+            project, row = project_row(db, str(pid), caller), None
+            resource_permissions(db, project, "news", caller)
+        _authorize(db, caller, str(pid), "news", "comment_news" if comment else "manage_news")
+        _state(db, caller, project, route, row, token)
+        parts = [_start("Preview", CSS), "<h1>Preview</h1>"]
+        if not text.strip():
+            locale = anonymous_locale(caller_language(db, caller.uid, language_settings(db)), language)
+            return page(parts + [f'<p class="empty-preview">{escape(label(locale, "label_nothing_to_preview"))}</p>'])
+        downloads = options.downloads and caller.permits_scope("view_project")
+        item = {}
+        if rid and downloads:
+            add_attachments(db, "News", {rid: item}, "", options.thumbnails, author_resolver(db, language, caller))
+        payload = issue_markup(db, caller, pid, {"preview": text}, item.get("attachments", []), language,
+                               options.wiki, options.session.wiki_mode.endswith("+files") if options.session else downloads,
+                               options.thumbnails, issue_links=options.issues)
+    return _render_page(parts + [("preview",)], payload)
+
+
 def _editor(db, caller, route, project, row, options):
     module = route["module"]
     news = module == "news"
@@ -173,7 +239,10 @@ def _editor(db, caller, route, project, row, options):
         parts.append(_select("document[category_id]", "Category", categories, str(values.get("category_id", default))))
         parts.append(custom_html(controls, model=name))
     parts.extend([f'<label>Description<textarea rows="10" name="{name}[description]"{" required" if news else ""}>\n',
-                  escape(values.get("description") or ""), "</textarea></label><button>Save</button></form>"])
+                  escape(values.get("description") or ""), "</textarea></label><button>Save</button>"])
+    if news:
+        parts.append(_preview_button(project["id"], row, token, options.session))
+    parts.append("</form>")
     return page(parts)
 
 
@@ -297,11 +366,12 @@ def _detail(db, caller, project, grants, route, row, options, language):
     model = "News" if news else "Document"
     pid, rid = project["id"], row["id"]
     active = project["status"] == 1
-    manage = news and active and permitted(db, caller, pid, "manage_news")
+    manage = news and active and caller is not None and permitted(db, caller, pid, "manage_news")
     edit = manage if news else active and (caller.admin or "edit_documents" in grants)
     delete = manage if news else active and (caller.admin or "delete_documents" in grants)
     upload = manage if news else edit or active and "add_documents" in grants
-    token, (categories, _, controls) = _state(db, caller, project, route, row)
+    if caller:
+        token, (categories, _, controls) = _state(db, caller, project, route, row)
     url = f"/{module}/{rid}"
     parts = [_start(row["title"], CSS), f'<nav><a href="{_base(project, module)}">{module.title()}</a>',
              f'<small>{escape(project["name"])}</small>']
@@ -325,7 +395,7 @@ def _detail(db, caller, project, grants, route, row, options, language):
     item = {}
     add_attachments(db, model, {rid: item}, "", options.thumbnails, resolve)
     files = item["attachments"]
-    downloads = options.downloads and caller.permits_scope("view_project")
+    downloads = options.downloads and (caller is None or caller.permits_scope("view_project"))
     if files:
         parts.append("<h2>Attachments</h2><ul>")
         for file in files:
@@ -344,7 +414,7 @@ def _detail(db, caller, project, grants, route, row, options, language):
     if news:
         comments = _comments(db, rid, resolve)
         parts.append(news_reactions(db, caller, options.reaction_mode, project, rid, comments))
-        pref = db.execute("SELECT others FROM user_preferences WHERE user_id=?", (caller.uid,)).fetchone()
+        pref = caller and db.execute("SELECT others FROM user_preferences WHERE user_id=?", (caller.uid,)).fetchone()
         if pref and re.search(r"^:comments_sorting: desc$", pref[0] or "", re.M):
             comments.reverse()
         parts.append(f"<h2>Comments ({len(comments)})</h2>")
@@ -358,10 +428,11 @@ def _detail(db, caller, project, grants, route, row, options, language):
             if manage and options.comments:
                 parts.append(_delete_form(f"{url}/comments/{cid}?form=1", token, "comment", options.session))
             parts.append("</article>")
-        if active and options.comments and (caller.admin or "comment_news" in grants):
+        if caller and active and options.comments and (caller.admin or "comment_news" in grants):
             parts.extend([project_form(f"{url}/comments?form=1", token, options.session),
                           '<label>Comment<textarea name="comment[comments]" required></textarea></label>',
-                          "<button>Add comment</button></form>"])
+                          "<button>Add comment</button>", _preview_button(pid, row, token, options.session, comment=True),
+                          "</form>"])
     if delete and options.writable and (not files or options.storage):
         parts.append(_delete_form(url, token, model.lower(), options.session))
     payload = issue_markup(db, caller, pid, blocks, files if downloads else [], language,
@@ -371,7 +442,11 @@ def _detail(db, caller, project, grants, route, row, options, language):
 
 
 def _read(path, credential, route, query, language, options):
-    with editor_snapshot(path, credential, options.session) as (db, caller):
+    public = options.session and route["module"] == "news" and not (route["new"] or route["edit"])
+    snapshot = options.session.public_read(path) if public else editor_snapshot(path, credential, options.session)
+    with snapshot as (db, caller):
+        if caller is None:
+            options = replace(options, writable=False, comments=False, upload=False, storage=None, issues=False, wiki=False)
         if not route["key"] and not route["id"]:
             if route["new"]:
                 return _picker(db, caller, query, options.writable)
@@ -389,6 +464,10 @@ def _read(path, credential, route, query, language, options):
                 return _news_list(db, caller, project, query, language,
                                   writable and permitted(db, caller, project["id"], "manage_news"))
             return _documents(db, caller, project, query, language, writable and (caller.admin or "add_documents" in grants))
+    return _render_page(parts, payload)
+
+
+def _render_page(parts, payload):
     # Render untrusted text outside the database transaction, in the bounded formatter process.
     fragments = json.loads(_render(payload))
     document = page([part if isinstance(part, str) else f'<div class="wiki">{fragments[part[0]]}</div>' for part in parts])
@@ -517,6 +596,11 @@ def _upload(path, credential, route, options, identity, headers, body, language)
 
 async def content_page(path, credential, route, method, query, language, headers, host, options, receive, length, slots, body):
     try:
+        if route["preview"]:
+            check_form_request(headers, host)
+            fields = decode_body(headers, body, json_fields=None, xml_fields=None, form_fields=unique_fields,
+                                 max_form_fields=8)
+            return await asyncio.to_thread(_preview, path, credential, route, query, fields, options, language)
         if route["atom"]:
             return await asyncio.to_thread(news_feed, path, credential, route, query, language, host, options)
         if method in ("GET", "HEAD"):
