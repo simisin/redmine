@@ -32,6 +32,8 @@ ISSUE_LIST_PATH = re.compile(
 )
 SCRIPT = Path(__file__).with_suffix(".js")
 FILTERS = {"q", "status_id", "assigned_to_id", "watcher_id", "tracker_id", "priority_id"}
+REPORT_FILTERS = {"category_id": "Category", "fixed_version_id": "Version", "subproject_id": "Subprojects"}
+LIST_EXTRA = ("without_default", "author_id", *REPORT_FILTERS)
 SORT = {"id:desc": "Newest first", "id": "Oldest first", "updated_on:desc": "Recently updated",
         "priority:desc": "Highest priority", "subject": "Subject A–Z", "status": "Status",
         "due_date": "Due date", "done_ratio:desc": "Most complete"}
@@ -122,9 +124,15 @@ def filter_controls(db, params, trackers, *, editor=False):
         if value and value not in values:
             raise InvalidProjectQuery
         parts.append(_select(name, label, {"": "Any", **values}, value))
-    parts.append(_select("assigned_to_id", "Assignee", {"": "Anyone", "me": "Me", "!*": "Unassigned",
-                                                        "*": "Assigned"}, params.get("assigned_to_id", "")))
-    if "author_id" in params:
+    assignees = {"": "Anyone", "me": "Me", "!*": "Unassigned", "*": "Assigned"}
+    assigned = params.get("assigned_to_id", "")
+    if assigned.isdigit():
+        assignees[assigned] = f"#{assigned}"
+    parts.append(_select("assigned_to_id", "Assignee", assignees, assigned))
+    if params.get("author_id", "").isdigit():
+        author = params["author_id"]
+        parts.append(_select("author_id", "Author", {"": "Anyone", author: f"#{author}"}, author))
+    elif "author_id" in params:
         parts.append('<label class="watch"><input type="checkbox" name="author_id" value="me" checked>Reported by me</label>')
     checked = " checked" if "watcher_id" in params else ""
     parts.append(f'<label class="watch"><input type="checkbox" name="watcher_id" value="me"{checked}>Watching</label>')
@@ -142,6 +150,11 @@ def _controls(db, base, params, limit, group, page_sizes, trackers, available, s
         sorts = {"": "Saved order", **SORT}
     else:
         parts.append(filter_controls(db, params, trackers))
+        for field, label in REPORT_FILTERS.items():
+            if field in params:
+                value = params[field]
+                choice = ("Excluded" if field == "subproject_id" else "None") if value == "!*" else f"#{value}"
+                parts.append(_select(field, label, {"": "Any", value: choice}, value))
         sorts = SORT
     sizes = {str(n): str(n) for n in sorted({*page_sizes, limit})}
     sort = params.get("sort", "" if "query_id" in params else "id:desc")
@@ -200,13 +213,18 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     if pid:
         parts.append('<a href="/issues">All projects</a>')
     parts.append(f'<header><h1>{escape(title)}</h1>')
+    if pid:
+        parts.append(f'<a href="{base}/report">Reports</a>')
+    report_filters = bool(REPORT_FILTERS.keys() & params.keys()) or any(
+        params.get(field, "").isdigit() for field in ("author_id", "assigned_to_id")
+    )
     for changes, caption in ((False, "Issues Atom"), (True, "Changes Atom")):
         url = atom.feed_path(pid, params, changes)
         parts.append(f'<a href="{escape(url)}" type="application/atom+xml">{caption}</a>')
     if pid and (not session or session.agile):
         parts.append(f'<a href="{base}/board">Kanban</a><a href="{base}/backlog">Backlog</a>')
     schedules = session.schedules if session else "author_id" not in params
-    if schedules and ("query_id" not in params or queries_enabled):
+    if schedules and not report_filters and ("query_id" not in params or queries_enabled):
         filters = {k: v for k, v in params.items() if k in FILTERS | search_filters.FIELDS | {"query_id", "issue_id", "author_id"}}
         if schedule_allowed(db, access, pid, "calendar"):
             suffix = "?" + escape(urlencode(filters)) if filters else ""
@@ -225,7 +243,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
                 suffix = f"?project_id={pid}" if pid else ""
                 parts.append(f'<a href="/issues/imports/new{suffix}">Import CSV</a>')
     save_action = None
-    if queries_enabled and query_writes:
+    if queries_enabled and query_writes and not report_filters:
         if "query_id" in params:
             row = db.execute("SELECT project_id,user_id,visibility FROM queries WHERE id=?",
                              (params["query_id"],)).fetchone()
@@ -306,12 +324,15 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
                     credential, creation_enabled, queries_enabled, query_writes=False, bulk_enabled=False,
                     delete_enabled=False, downloads=False, session=None, navigation=None):
     fmt = route["format"]
-    params = _parameters(query, fmt=fmt, extra=("without_default", "author_id"), search=session and session.search)
+    params = _parameters(query, fmt=fmt, extra=LIST_EXTRA, search=session and session.search)
+    for name in (*REPORT_FILTERS, "author_id"):
+        if params.get(name) == "":
+            del params[name]
     bypass = params.pop("without_default", None)
     reset = params.pop("set_filter", None)
     if bypass not in (None, "1") or reset not in (None, "1"):
         raise InvalidProjectQuery
-    selection = FILTERS | search_filters.FIELDS | {"query_id", "issue_id", "author_id"}
+    selection = FILTERS | search_filters.FIELDS | REPORT_FILTERS.keys() | {"query_id", "issue_id", "author_id"}
     explicit = params.keys() & selection
     csv_options = export.options(params) if fmt == "csv" else None
     title = params.pop("query_name", "").strip()
@@ -360,15 +381,24 @@ def list_query(route, params, *, dashboard=False):
         params["limit"] = params.pop("per_page")
     if "set_filter" in params and (params.pop("set_filter") != "1" or "issue_id" not in params):
         raise InvalidProjectQuery
-    if "query_id" in params and params.keys() & (FILTERS | {"issue_id", "author_id"}):
+    if "query_id" in params and params.keys() & (FILTERS | REPORT_FILTERS.keys() | {"issue_id", "author_id"}):
         raise InvalidProjectQuery
     for name in ("assigned_to_id", "q", "sort", "priority_id", "tracker_id"):
         if params.get(name) == "":
             del params[name]
+    for name in REPORT_FILTERS.keys() & params.keys():
+        if (not key or not dashboard or "search_field" in params
+                or params[name] != "!*" and (name == "subproject_id" or not re.fullmatch("[1-9][0-9]{0,17}", params[name]))):
+            raise InvalidProjectQuery
+
+    def project_user(name):
+        return key and dashboard and re.fullmatch("[1-9][0-9]{0,17}", params.get(name, ""))
+
     sort = params.get("sort", "id:desc")
     if (sort not in SORT and not (dashboard and valid_issue_order(sort))
-            or params.get("author_id", "me") != "me" or params.get("watcher_id", "me") != "me"
-            or params.get("assigned_to_id", "me") not in ("me", "*", "!*")
+            or params.get("watcher_id", "me") != "me"
+            or params.get("author_id", "me") != "me" and not project_user("author_id")
+            or params.get("assigned_to_id", "me") not in ("me", "*", "!*") and not project_user("assigned_to_id")
             or len(params.get("q", "")) > (256 if "search_field" in params else 128)):
         raise InvalidProjectQuery
     api = params.copy()

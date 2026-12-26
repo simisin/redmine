@@ -26,6 +26,7 @@ from python_core_gantt import GANTT_PATH, GANTT_SAVE, read_gantt, save_gantt
 from python_core_issue_bulk_form import page
 from python_core_issue_editor import ISSUE_EDITOR_PATH, ISSUE_NEW_PATH, issue_editor
 from python_core_issue_list import ISSUE_LIST_PATH, read_issue_list
+from python_core_issue_reports import REPORT_PATH, read_issue_report
 from python_core_issue_view import ISSUE_VIEW_PATH, read_issue_view
 from python_core_my_page import dashboard_fields, personal_page
 from python_core_personal_account import BrowserForm, _render, _save
@@ -296,6 +297,8 @@ def browser_issue_request(database, session, route, query, headers, language, ag
                 if navigation and route.re is ISSUE_EDITOR_PATH and route["id"] and method == "POST" and doc.status == 204:
                     navigation.edited(session, int(route["id"]))
                 return doc.status, doc.body, doc.response_headers("json")
+        elif route.re is REPORT_PATH:
+            doc = read_issue_report(*args, credential=None, session=session)
         elif route.re is ISSUE_LIST_PATH:
             doc = read_issue_list(*args, credential=None, session=session, creation_enabled="create" in writes,
                                   navigation=navigation if method == "GET" else None,

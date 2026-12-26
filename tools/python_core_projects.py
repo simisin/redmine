@@ -248,6 +248,10 @@ def display_name(person: sqlite3.Row, fmt: str, anonymous: str | None = None) ->
     if person["type"] != "User":
         raise ValueError("Unsupported project assignee")
     first = _text(person["firstname"]) or ""
+    return {"id": identifier, "name": _text(format_user_name(first, last, person["login"], fmt), required=True)}
+
+
+def format_user_name(first, last, login, fmt):
     formats = {
         "firstname_lastname": f"{first} {last}",
         "firstname_lastinitial": f"{first} {last[:1]}.",
@@ -257,11 +261,11 @@ def display_name(person: sqlite3.Row, fmt: str, anonymous: str | None = None) ->
         "lastnamefirstname": last + first,
         "lastname_comma_firstname": f"{last}, {first}",
         "lastname": last,
-        "username": person["login"],
+        "username": login,
     }
     if fmt not in formats:
         raise ValueError("Unsupported user format")
-    return {"id": identifier, "name": _text(formats[fmt], required=True)}
+    return formats[fmt]
 
 
 # Project#shared_versions applies these sharing modes to a destination project.

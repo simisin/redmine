@@ -7098,6 +7098,28 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     role&.destroy!
   end
 
+  test 'issue reports match Rails project rows statuses and exports' do
+    log_user('jsmith', 'jsmith')
+    root = '/projects/ecookbook/issues/report'
+    dimensions = %w[tracker priority assigned_to author version subproject category]
+    paths = dimensions.map {|dimension| "#{root}/#{dimension}.csv?encoding=UTF-8"}
+    %w[0 1].each do |children|
+      with_settings(:display_subprojects_issues => children, :issue_group_assignment => children) do
+        results = browser_reads([root] + paths)
+        overview = results.shift
+        assert_equal 200, overview['status']
+        page = Nokogiri::HTML(overview['issue_html'])
+        assert_equal dimensions.sort, page.css('section[id]').map {|s| s['id'].delete_prefix('report-')}.sort
+        paths.zip(results).each do |path, result|
+          get path
+          assert_response :success
+          assert_equal 200, result['status'], path
+          assert_equal response.body.b, Base64.strict_decode64(result['issue_csv']), path
+        end
+      end
+    end
+  end
+
   test 'native issue list exports match Rails CSV cells for filtered and saved queries' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -10615,9 +10637,11 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       result["data"] = json.loads(response)
               elif browser and (path.startswith("/attachments/download/") or path.endswith("/uploads")):
                   result["digest"] = hashlib.sha256(response).hexdigest()
+              elif browser and "/issues/report/" in path and path.endswith(".csv"):
+                  result["issue_csv"] = base64.b64encode(response).decode()
               elif browser and path == "/issues/preview":
                   result["preview"] = response.decode()
-              elif browser and (path.endswith(("/quoted", "/diff", "/issues", "/issues/gantt", "/issues/calendar", "/issues/board", "/issues/backlog")) or
+              elif browser and (path.endswith(("/quoted", "/diff", "/issues/report", "/issues", "/issues/gantt", "/issues/calendar", "/issues/board", "/issues/backlog")) or
                                 path.startswith("/issues/") and path[8:].isdigit()):
                   result["issue_html"] = response.decode()
               elif not browser:

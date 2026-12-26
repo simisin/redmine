@@ -671,6 +671,29 @@ browser reader. The session-only `/issues/auto_complete` and
 plus an exact issue number when applicable. The search form remains
 usable without JavaScript. Plugin search providers remain separate.
 
+### Project issue reports
+
+Select **Reports** on a project issue list to open
+`/projects/{project}/issues/report`. Use the same local browser session or
+HTTPS issue credentials as the list. The project must have issue tracking
+enabled and the caller must have `view_issues`. Each request checks current
+permissions, tracker restrictions and private issue visibility.
+
+Open **Details** for `tracker`, `priority`, `assigned_to`, `author`, `version`,
+`subproject` or `category`. Select a count to inspect its issue list.
+Expand a chart row to see the distribution by status or by the selected
+dimension. Workflow transitions determine the status columns. Totals include
+visible issues even when a former author or a status has no displayed row
+or column. The subproject report counts issues in descendants only, even
+when other reports exclude subprojects.
+
+Append `.csv` to a detail path to download the matrix. The export form
+selects UTF-8 with a BOM. The bare CSV path uses the English Rails default
+of ISO-8859-1. Use `encoding=UTF-8` for multilingual names. The supported
+`field_separator` values are comma, semicolon and period. Report output
+is limited to 20,000 matrix cells and 8 MiB. This implementation runs on
+plugin-free SQLite. It does not execute the Rails report view hooks.
+
 ### Browser issue reads
 
 After setting up [local browser sign-in](#local-browser-authentication), set
