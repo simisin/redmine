@@ -9436,6 +9436,135 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             client.cookies.clear()
             self.assertEqual(200, (await client.get("/news/1", headers=key)).status_code)
 
+    def _welcome_login(self):
+        password, _ = self._browser_issue_login()
+        self.db.executescript("""
+            ALTER TABLE news ADD COLUMN comments_count INTEGER DEFAULT 0;
+            UPDATE news SET comments_count=2,summary='<Ready>' WHERE id=1;
+            UPDATE settings SET value='0' WHERE name='login_required';
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+            UPDATE settings SET value='common_mark' WHERE name='text_formatting';
+            INSERT INTO settings VALUES('app_title','Studio & Co'),('welcome_text','**Hello** #1 <script>bad()</script>');
+            DELETE FROM member_roles WHERE member_id=5;
+            INSERT INTO member_roles VALUES(5,9,90,NULL);
+        """)
+        return password
+
+    async def test_welcome_browser_transport_and_modes(self):
+        self._welcome_login()
+        for path in ("/", "/robots.txt"):
+            self.assertEqual(404, (await self.client.get(path)).status_code)
+            async with self._browser(scheme="http") as client:
+                self.assertEqual(403, (await client.get(path)).status_code)
+            async with self._browser(mode="off") as client:
+                self.assertEqual(405, (await client.post(path)).status_code)
+                self.assertEqual(400, (await client.get(path + "?key=example")).status_code)
+                for headers in ({"X-Redmine-API-Key": "example"}, {"Cookie": "other=1"},
+                                {"Authorization": "Bearer example"}, {"Sec-Fetch-Site": "cross-site"}):
+                    self.assertEqual(403, (await client.get(path, headers=headers)).status_code)
+                response = await client.get(path)
+                self.assertEqual(200, response.status_code)
+                self.assertEqual("private, no-store", response.headers["cache-control"])
+                self.assertNotIn("set-cookie", response.headers)
+                head = await client.head(path)
+                self.assertEqual(200, head.status_code)
+                self.assertEqual(str(len(response.content)), head.headers["content-length"])
+                self.assertFalse(head.content)
+                self.assertNotIn("Latest news", response.text)
+                self.assertNotIn('href="/projects"', response.text)
+        self.db.executescript("INSERT INTO settings VALUES('login_required','1')")
+        async with self._browser() as client:
+            self.assertEqual(503, (await client.get("/")).status_code)
+            self.assertEqual(503, (await client.get("/robots.txt")).status_code)
+
+    async def test_welcome_public_and_member_news_with_rest_disabled(self):
+        password = self._welcome_login()
+        async with self._browser(mode="off", browser_project_mode="read", browser_news_mode="read",
+                                 browser_issue_mode="read+schedule", browser_dashboard_mode="read") as client:
+            public = await client.get("/", headers={"Accept-Language": "ja"})
+            self.assertEqual(200, public.status_code)
+            self.assertIn('lang="ja"', public.text)
+            self.assertIn('href="/login"', public.text)
+            self.assertIn("最新ニュース", public.text)
+            self.assertIn("Release &amp; notes", public.text)
+            self.assertIn("&lt;Ready&gt;", public.text)
+            self.assertIn("2コメント", public.text)
+            self.assertIn("Studio &amp; Co", public.text)
+            self.assertIn("<strong>Hello</strong>", public.text)
+            self.assertNotIn("allow-scripts", public.headers["content-security-policy"])
+            for hidden in ("<script>", "Internal", "Private", "Disabled", "Archived", 'href="/news', 'href="/issues'):
+                self.assertNotIn(hidden, public.text)
+            cookie = await self._sign_in(client, password)
+            member = await client.get("/")
+            self.assertEqual(200, member.status_code)
+            self.assertNotIn(cookie, member.text)
+            self.assertNotIn("existingfeed", member.text)
+            self.assertIn("Private", member.text)
+            self.assertIn("2 comments", member.text)
+            self.assertIn("Test User", member.text)
+            for path in ("/my/page", "/projects", "/issues", "/issues/gantt", "/issues/calendar",
+                         "/news/3", "/news", "/issues/1", "/my/account", "/logout"):
+                self.assertIn(f'href="{path}"', member.text)
+            self.assertIn('href="/"', (await client.get("/my/account")).text)
+            self.db.executescript("""
+                DELETE FROM member_roles WHERE member_id=5;
+                INSERT INTO news(id,project_id,author_id,title,created_on)
+                SELECT id+10,1,21,'Update '||id,'2026-03-0'||id FROM news WHERE id<7;
+            """)
+            latest = (await client.get("/")).text
+            self.assertEqual(5, latest.count("<article>"))
+            self.assertLess(latest.index("Update 6"), latest.index("Update 2"))
+            self.assertNotIn("Update 1", latest)
+            self.db.executescript("DELETE FROM news WHERE id>10")
+            self.assertNotIn("Private", (await client.get("/")).text)
+            self.db.executescript("UPDATE roles SET permissions='--- []'")
+            self.assertNotIn("Latest news", (await client.get("/")).text)
+            self.db.executescript("UPDATE users SET must_change_passwd=1 WHERE id=21")
+            self.assertEqual("/my/password", (await client.get("/")).headers["location"])
+            self.db.executescript("UPDATE users SET status=3 WHERE id=21")
+            self.assertEqual("/login", (await client.get("/")).headers["location"])
+            self.assertNotIn("__Host-redmine-python", client.cookies)
+
+    async def test_welcome_news_project_override_and_single_comment(self):
+        self._welcome_login()
+        self.db.executescript("""
+            UPDATE news SET comments_count=1 WHERE id=1;
+            UPDATE roles SET permissions='--- []' WHERE builtin=2;
+            UPDATE member_roles SET role_id=9 WHERE member_id=3;
+        """)
+        async with self._browser(mode="off", browser_project_mode="read", browser_news_mode="read") as client:
+            for locale, label in (("en", "1 comment"), ("ja", "1コメント")):
+                home = await client.get("/", headers={"Accept-Language": locale})
+                self.assertEqual(200, home.status_code)
+                self.assertIn(f"({label})", home.text)
+                self.assertIn("Release &amp; notes", home.text)
+                self.assertNotIn("Nested", home.text)
+            self.db.executescript("DELETE FROM member_roles WHERE member_id=3; DELETE FROM members WHERE id=3;")
+            self.assertNotIn("Latest news", (await client.get("/")).text)
+
+    async def test_welcome_robots_never_uses_member_visibility(self):
+        password = self._welcome_login()
+        async with self._browser(mode="off") as client:
+            public = await client.get("/robots.txt")
+            self.assertEqual("text/plain; charset=utf-8", public.headers["content-type"])
+            for key in ("1", "cookbook", "4", "closed"):
+                for path in ("repository", "issues", "activity"):
+                    self.assertIn(f"Disallow: /projects/{key}/{path}\n", public.text)
+            for key in ("2", "private", "5", "archive"):
+                self.assertNotIn(f"/projects/{key}/", public.text)
+            await self._sign_in(client, password)
+            self.assertEqual(public.content, (await client.get("/robots.txt")).content)
+            self.db.executescript("UPDATE settings SET value='1' WHERE name='login_required'")
+            self.assertEqual(200, (await client.get("/")).status_code)
+            client.cookies.clear()
+            self.assertEqual("/login", (await client.get("/")).headers["location"])
+            self.assertEqual("User-agent: *\nDisallow: /\n", (await client.get("/robots.txt")).text)
+            self.db.executescript("""
+                UPDATE settings SET value='0' WHERE name='login_required';
+                UPDATE projects SET identifier='a'||char(10)||'Allow: /' WHERE id=1;
+            """)
+            self.assertEqual(503, (await client.get("/robots.txt")).status_code)
+
     async def test_browser_news_comments_revision_origin_and_revocation(self):
         password, _ = self._browser_content_login()
         origin = {"Origin": "https://redmine.example"}

@@ -46,7 +46,7 @@ def _render(editor, dashboard, messages=(), *, browser=None):
     if dashboard:
         parts.append('<nav><a href="/my/page">My page</a></nav>')
     if browser:
-        parts.append('<nav><a href="/my/password">Change password</a> ')
+        parts.append('<nav><a href="/">Home</a> <a href="/my/password">Change password</a> ')
         if browser.project_links:
             parts.append('<a href="/projects">Projects</a> ')
         if browser.time_links:

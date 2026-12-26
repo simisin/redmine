@@ -5383,6 +5383,38 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     originals&.each {|record, field, value| record.update_column(field, value)}
   end
 
+  test 'native browser welcome text and latest news match Rails for visitors and members' do
+    with_settings(:welcome_text => 'Welcome to the team', :text_formatting => 'none') do
+      visitor = native_responses(%w[/login /], :writes => [['GET', nil], ['GET', nil]]).last
+      [false, true].each do |member|
+        log_user('jsmith', 'jsmith') if member
+        result = member ? browser_reads(['/']).first : visitor
+        get '/'
+        assert_response :success
+        assert_equal 200, result['status']
+        html = Nokogiri::HTML(result['welcome'])
+        assert_equal css_select('#content .wiki').first.text.strip, html.at_css('#welcome').text.strip
+        expected = css_select('#content .news p a[href^="/news/"]').map {|link| link.text.strip}
+        assert_not_empty expected
+        titles = html.css('.news article h3').map {|node| node.children.first.text.strip}
+        assert_equal expected, titles
+        assert_equal css_select('#content .news .summary').map(&:text), html.css('.news article p').map(&:text)
+      end
+    end
+  end
+
+  test 'native browser welcome robots matches Rails regardless of session or login policy' do
+    %w[0 1].each do |required|
+      with_settings(:login_required => required) do
+        get '/robots.txt'
+        assert_response :success
+        result = browser_reads(['/robots.txt']).first
+        assert_equal 200, result['status']
+        assert_equal response.body, result['welcome']
+      end
+    end
+  end
+
   test 'native browser search matches Rails global and project results for a local user' do
     log_user('jsmith', 'jsmith')
     paths = %w[/search?q=recipe /projects/ecookbook/search?q=recipe&issues=1
@@ -10216,6 +10248,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               if browser and "set-cookie" in result["headers"]:
                   value = result["headers"].pop("set-cookie").encode()
                   cookie = None if b"Max-Age=0" in value else value.split(b";", 1)[0]
+              if browser and path in ("/", "/robots.txt"):
+                  result["welcome"] = response.decode()
               if (path.startswith(("/news/", "/documents/")) or path.endswith(("/news", "/documents", "/news/new", "/documents/new"))) and b"<!doctype html>" in response:
                   result["content_html"] = response.decode()
                   if 'name="revision" value="' in result["content_html"]:

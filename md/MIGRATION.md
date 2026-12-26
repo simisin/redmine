@@ -238,6 +238,20 @@ request bodies, cookies and credential responses from logs and caches.
 Each Python process also allows at most five failed checks per login and
 200 total in a rolling minute. Restarting the process clears its counters.
 
+Open `/` for the home page. Local browser mode enables GET and HEAD on
+`/` and `/robots.txt` even with REST disabled. **Check the site's login
+policy before enabling local mode.** With `login_required=0`, visitors can
+read the site title and formatted welcome text. Enabling browser news also
+shows each visitor the latest five items their project roles allow them
+to read. Sign in to follow links to workspace pages and visible issue
+references. The global news link requires access to the index. A missing
+login policy requires sign-in. Crawler rules always use anonymous visibility
+and disallow all paths on a private site. They do not enforce access control.
+
+The home page uses the isolated Wiki formatter. Project-specific Wiki
+expansions, Atom discovery for news and activity, and plugin view hooks
+still require Rails. The default traffic owner remains Rails.
+
 Open `/login` with an active local account. The browser can edit the profile,
 custom fields, primary email and preferences at `/my/account`, change its
 password at `/my/password` and sign out at `/logout`. An expired password or

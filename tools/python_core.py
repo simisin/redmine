@@ -21,6 +21,7 @@ from python_core_browser import (
     browser_wiki_request, workspace_session,
 )
 from python_core_browser_sessions import BrowserRedirect, LoginAttempts
+from python_core_welcome import welcome
 from python_core_personal_account import personal_account
 from python_core_email_addresses import EMAIL_ADDRESSES, email_addresses
 from python_core_my_page import MY_PAGE, methods as my_methods, my_page
@@ -586,7 +587,8 @@ class PythonCore:
         browser_account = self.browser_attempts is not None and (path in BROWSER_PATHS or address_route) and (
             (path != "/my/account" and not emails) or not any(k == b"x-redmine-api-key" for k, _ in headers)
         )
-        browser = browser_account or browser_page
+        home = self.browser_attempts is not None and path in ("/", "/robots.txt")
+        browser = browser_account or browser_page or home
         account_form = self.account_edits and path == "/my/account"
         account_edit = account_form or (account and method == "PUT" and self.account_edits)
         fields = FIELD_PATH.fullmatch(path) if self.custom_field_mode != "off" else None
@@ -958,7 +960,7 @@ class PythonCore:
                 body, media = HTML_UP, b"text/html"
         else:
             credentials = [(k, v) for k, v in headers if k in CREDENTIAL_HEADERS]
-            use_workspace = autocomplete or browser_route or browser_download or browser_upload or wiki_stream or browser_editor
+            use_workspace = home or autocomplete or browser_route or browser_download or browser_upload or wiki_stream or browser_editor
             use_browser = browser or use_workspace
             if use_browser:
                 if ((self.public_scheme or scope.get("scheme")) != "https" or len(credentials) > 1
@@ -1125,6 +1127,12 @@ class PythonCore:
                             self.browser_actions, bool(self.browser_projects), use_roadmap, use_files,
                             self.browser_wiki_mode, self.browser_wiki_admin, self.browser_content_files, self.browser_search,
                         )
+                    if home:
+                        result = await asyncio.to_thread(
+                            welcome, self.database, session, path, language,
+                            news="news" in self.browser_content, issues=self.browser_issues,
+                        )
+                        return await respond(*browser_response(result))
                     if browser_upload or wiki_stream:
                         if self.uploads.locked():
                             return await respond(503)
