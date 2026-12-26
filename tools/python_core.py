@@ -76,7 +76,7 @@ from python_core_news import NEWS_PATH, read_news
 from python_core_queries import QUERY_PATH
 from python_core_browser_relations import RELATION_FORM
 from python_core_browser_watchers import WATCHER_FORM
-from python_core_reactions import REACTION_FORM
+from python_core_reactions import REACTION_FORM, content_reaction_route, reaction_request
 from python_core_journal_actions import JOURNAL_DIFF, QUOTE_FORM
 from python_core_journal_editor import JOURNAL_API, JOURNAL_FORM, JOURNAL_LIMIT, update_journal
 from python_core_relation_writes import change_relation
@@ -153,7 +153,7 @@ class PythonCore:
                  browser_dashboard_mode: str = "off", browser_issue_mode: str = "off",
                  browser_gantt_preference_mode: str = "off", browser_relation_mode: str = "off",
                  browser_journal_mode: str = "off", journal_write_mode: str = "off",
-                 browser_reaction_mode: str = "off",
+                 browser_reaction_mode: str = "off", browser_content_reaction_mode: str = "off",
                  browser_watcher_mode: str = "off", browser_agile_mode: str = "off",
                  browser_issue_write_mode: str = "off", browser_issue_file_mode: str = "off",
                  browser_time_mode: str = "off", browser_query_mode: str = "off",
@@ -272,6 +272,11 @@ class PythonCore:
         if browser_reaction_mode != "off" and not self.browser_issues:
             raise ValueError("Browser reactions require browser issue reads")
         self.browser_reaction_mode = browser_reaction_mode
+        if browser_content_reaction_mode not in ("off", "read", "edit"):
+            raise ValueError("Invalid browser content reaction mode")
+        if browser_content_reaction_mode != "off" and not self.browser_content.keys() & {"news", "messages"}:
+            raise ValueError("Content reactions require browser news or forums")
+        self.browser_content_reaction_mode = browser_content_reaction_mode
         if browser_journal_mode not in ("off", "edit") or browser_journal_mode == "edit" and not self.browser_issues:
             raise ValueError("Browser journal editing requires browser issue reads")
         self.browser_journals = browser_journal_mode == "edit"
@@ -491,6 +496,8 @@ class PythonCore:
         use_files = use_projects and self.browser_project_file_mode != "off"
         file_page = PROJECT_FILES.fullmatch(path) if use_files or self.file_mode != "off" else None
         local_content = self.browser_content if use_projects else {}
+        content_reaction = (content_reaction_route(path, local_content)
+                            if self.browser_content_reaction_mode == "edit" else None)
         content = content_route(path, scope.get("query_string", b""), local_content.get("news", self.news_mode),
                                 local_content.get("documents", self.document_mode))
         forum = (forum_route(path, scope.get("query_string", b""))
@@ -627,7 +634,7 @@ class PythonCore:
         menu = (use_actions or self.issue_mode != "off") and (path == "/issues/context_menu" or menu_watch)
         browser_actions = use_actions and bool(menu or delete_form or bulk)
         browser_editor = (browser_query or browser_time or browser_actions or browser_project is not None
-                          or browser_settings or browser_members or browser_roadmap or browser_files or browser_content)
+                          or browser_settings or browser_members or browser_roadmap or browser_files or browser_content or content_reaction)
         if session_issues or self.issue_mode != "off":
             if can_update:
                 issue_form = ISSUE_EDITOR_PATH.fullmatch(path)
@@ -657,7 +664,7 @@ class PythonCore:
         if linked and reader is read_issue_list and method in ("GET", "HEAD"):
             issue_form = None
             creating = False
-        dynamic = (browser or reaction_form or journal_diff or quote_form or journal or journal_form or watcher_form
+        dynamic = (browser or content_reaction or reaction_form or journal_diff or quote_form or journal or journal_form or watcher_form
                    or relation_form or search_page or autocomplete
                    or browser_upload or wiki_stream or related or repository or project or action or resource or queries
                    or time_entry or time_issue or linked or relation or membership
@@ -733,7 +740,7 @@ class PythonCore:
             write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
-        if reaction_form:
+        if reaction_form or content_reaction:
             allowed = ("GET", "HEAD", "POST")
         elif quote_form:
             allowed = ("POST",) if quote_form["reply"] else ("GET", "HEAD", "POST")
@@ -1142,12 +1149,18 @@ class PythonCore:
                             issues=self.browser_issues, content=local_content, registry=self.registry if use_repository else None,
                         )
                         return await respond(*browser_response(result))
+                    if content_reaction:
+                        result = await asyncio.to_thread(
+                            reaction_request, self.database, session, content_reaction, method, raw_query, headers, bytes(payload),
+                        )
+                        return await respond(*browser_response(result))
                     if browser_content:
                         writable = browser_content.startswith("edit")
                         can_upload = browser_content == "edit+files"
                         common = dict(writable=writable, storage=self.files if can_upload else None,
                                       downloads=browser_content.endswith("+files"), wiki=use_wiki,
-                                      issues=self.browser_issues, thumbnails=self.thumbnails, session=session)
+                                      issues=self.browser_issues, thumbnails=self.thumbnails, session=session,
+                                      reaction_mode=self.browser_content_reaction_mode)
                         options = ForumOptions(**common) if forum else ContentOptions(comments=writable, upload=can_upload, **common)
                         handler = forums if forum else content_page
                         result = await handler(self.database, None, forum or content, method, raw_query, language,
@@ -1722,6 +1735,7 @@ def create_app() -> PythonCore:
         browser_issue_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_MODE", "off"),
         browser_journal_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_JOURNAL_MODE", "off"),
         journal_write_mode=os.environ.get("REDMINE_PYTHON_CORE_JOURNAL_WRITE_MODE", "off"),
+        browser_content_reaction_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_CONTENT_REACTION_MODE", "off"),
         browser_reaction_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_REACTION_MODE", "off"),
         browser_watcher_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_WATCHER_MODE", "off"),
         browser_relation_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_RELATION_MODE", "off"),

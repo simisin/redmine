@@ -722,6 +722,24 @@ The confirmation page checks access again when saving. If the subject, history
 entry or your reaction changed, HTTP 409 asks you to review the issue again.
 This setting does not enable REST writes or reactions on news and forums.
 
+### Browser news and forum reactions
+
+Enable browser projects and at least one of the browser news and forum
+readers. Set `REDMINE_PYTHON_CORE_BROWSER_CONTENT_REACTION_MODE` to `read`
+or `edit` and restart the Python service. The default is `off`.
+
+- `read` shows likes on news, comments, topics and replies in the enabled
+  readers. The count and recent names include only users visible to you.
+- `edit` lets you add and remove your own likes on active projects.
+  Select **Like** or **Liked**, check the excerpt and confirm. You can
+  react to a locked topic without permission to reply. After a reply
+  reaction, the browser returns to the page containing that reply.
+
+Content editing, issue reactions and REST access can stay disabled.
+Closing the project leaves counts visible. Disabling reactions in Redmine
+hides the controls and counts. If content changes during confirmation,
+reload the page after HTTP 409.
+
 ### Browser issue watchers
 
 Enable [browser issue reads](#browser-issue-reads), set
@@ -1619,7 +1637,7 @@ python3 tools/python_core_forum_mail.py init "$REDMINE_PYTHON_CORE_SQLITE_DB"
 python3 tools/python_core_forum_mail.py deliver-next "$REDMINE_PYTHON_CORE_SQLITE_DB" --smtp-port 2525
 ```
 
-Posting subscribes the author to the topic. Delivery rechecks membership, topic and forum watchers, email preferences, address and current post ownership. HTML email escapes the message source. Rails retains anonymous and Atom access, plugin callbacks, reaction controls, partial quote scripts and management of other users' subscriptions. Test both membership changes and stale forms before enabling a project.
+Posting subscribes the author to the topic. Delivery rechecks membership, topic and forum watchers, email preferences, address and current post ownership. HTML email escapes the message source. Rails retains anonymous and Atom access, plugin callbacks, partial quote scripts and management of other users' subscriptions. Test both membership changes and stale forms before enabling a project.
 
 ### News and documents in HTML
 

@@ -14,7 +14,7 @@ from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, global_permission, pagination, permissions_for,
     project_roles, project_row, project_visibility, query_parameters, resource_snapshot, timestamp,
 )
-from python_core_resources import authorize_resource
+from python_core_resources import authorize_resource, resource_permissions
 from python_news_detail_xml_route import _text as _news_text
 from python_news_route import MAX_DESCRIPTION_BYTES
 from python_tracker_xml_route import _text
@@ -31,6 +31,15 @@ SELECT = """
     FROM news n JOIN projects p ON p.id=n.project_id
     LEFT JOIN users u ON u.id=n.author_id AND u.type IN ('User','AnonymousUser')
 """
+
+
+def browser_news(db, caller, rid):
+    """Resolve a news item through its numeric owner before showing or changing it."""
+    row = db.execute("SELECT * FROM news WHERE id=?", (rid,)).fetchone()
+    if row is None or type(row["project_id"]) is not int or row["project_id"] <= 0:
+        raise ProjectNotFound
+    project = project_row(db, str(row["project_id"]), caller)
+    return project, resource_permissions(db, project, "news", caller), row
 
 
 def _projects(db: sqlite3.Connection, key: str | None, caller: Caller | None) -> list[int]:

@@ -24,12 +24,13 @@ from python_core_issue_fields import check_custom, custom_html
 from python_core_issue_list import _select
 from python_core_issue_view import issue_markup
 from python_core_membership_writes import bounded_rows
-from python_core_news import _comments, _projects
+from python_core_news import _comments, _projects, browser_news
 from python_core_project_files import MAX_REQUEST, multipart_files
 from python_core_project_tree import permitted
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, global_permission, pagination, project_roles, project_row, query_parameters,
 )
+from python_core_reactions import REACTION_STYLE, news_reactions
 from python_core_resources import resource_permissions
 from python_core_storage import FileChanges
 from python_core_time_html import _hidden
@@ -46,7 +47,7 @@ CONTENT = re.compile(
     r"(?:(?P<new>/new)|/(?P<id>[1-9][0-9]{0,18})(?:(?P<edit>/edit)|(?P<upload>/add_attachment)"
     r"|(?P<comment>/comments)(?:/(?P<cid>[1-9][0-9]{0,18}))?)?)?"
 )
-CSS = STYLE + """
+CSS = STYLE + REACTION_STYLE + """
 article{padding:1rem 0;border-bottom:1px solid #d7e1ec;overflow-wrap:anywhere}
 article h2,article h3,article p{margin:.4rem 0}small{color:#44586c}
 nav,header{display:flex;gap:1rem;align-items:center;flex-wrap:wrap}
@@ -66,6 +67,7 @@ class Options:
     issues: bool
     thumbnails: str
     session: BrowserSession | None = None
+    reaction_mode: str = "off"
 
 
 def content_route(path, query, news_mode, document_mode):
@@ -103,7 +105,10 @@ def _record(db, caller, route):
     row = None
     key = route["key"]
     if route["id"]:
-        row = db.execute(f"SELECT * FROM {module} WHERE id=?", (identifier(route["id"]),)).fetchone()
+        rid = identifier(route["id"])
+        if module == "news":
+            return browser_news(db, caller, rid)
+        row = db.execute("SELECT * FROM documents WHERE id=?", (rid,)).fetchone()
         if row is None:
             raise ProjectNotFound
         key = str(row["project_id"])
@@ -332,6 +337,7 @@ def _detail(db, caller, project, grants, route, row, options, language):
                       '<button>Add attachments</button></form>'])
     if news:
         comments = _comments(db, rid, resolve)
+        parts.append(news_reactions(db, caller, options.reaction_mode, project, rid, comments))
         pref = db.execute("SELECT others FROM user_preferences WHERE user_id=?", (caller.uid,)).fetchone()
         if pref and re.search(r"^:comments_sorting: desc$", pref[0] or "", re.M):
             comments.reverse()
@@ -342,6 +348,7 @@ def _detail(db, caller, project, grants, route, row, options, language):
             blocks[key] = comment["content"] or ""
             author = escape(comment.get("author", {}).get("name", "Anonymous"))
             parts.extend([f'<article id="{key}"><h3>{author}</h3>', (key,)])
+            parts.append(comment.get("reaction", ""))
             if manage and options.comments:
                 parts.append(_delete_form(f"{url}/comments/{cid}?form=1", token, "comment", options.session))
             parts.append("</article>")

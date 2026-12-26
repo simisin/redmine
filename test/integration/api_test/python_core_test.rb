@@ -4691,25 +4691,29 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     journal = Journal.create!(:journalized => issue, :user => User.find(2), :notes => 'Private history', :private_notes => true)
     issue_path = "/issues/#{issue.id}"
     paths = ["#{issue_path}/reaction", "#{issue_path}/journals/#{journal.id}/reaction"]
-    sql = "SELECT reactable_type,reactable_id,user_id,created_at IS NOT NULL,updated_at IS NOT NULL FROM reactions " \
-          "WHERE (reactable_type='Issue' AND reactable_id=#{issue.id}) OR " \
-          "(reactable_type='Journal' AND reactable_id=#{journal.id}) ORDER BY reactable_type"
-    results = browser_form_changes((paths * 2).map {|path| [path, path, {}]}, [sql], :login => 'admin')
-    assert_equal [302] * 4, results.pluck('status')
-    log_user('admin', 'admin')
-    [issue, journal, issue, journal].each_with_index do |target, index|
-      params = {:object_type => target.class.name, :object_id => target.id}
-      if index < 2
-        post '/reactions.js', :params => params, :xhr => true
-      else
-        reaction = target.reactions.find_by!(:user_id => 1)
-        delete "/reactions/#{reaction.id}.js", :params => params, :xhr => true
-      end
-      assert_response :success
-      assert_equal ActiveRecord::Base.connection.select_rows(sql), results[index]['stored_state'].first
-    end
+    assert_reaction_parity([issue, journal], paths)
   ensure
     issue&.reload&.destroy!
+  end
+
+  test 'browser reactions on news, comments, forum topics and replies match Rails' do
+    author = User.find(2)
+    project = Project.find(1)
+    news = News.create!(:project => project, :author => author, :title => 'Update', :description => 'Release notes')
+    comment = Comment.create!(:commented => news, :author => author, :comments => 'Good news')
+    board = Board.generate!(:project => project)
+    topic = Message.create!(:board => board, :author => author, :subject => 'Welcome', :content => 'Hello')
+    reply = Message.create!(:board => board, :parent => topic, :author => author, :subject => 'Reply', :content => 'Hi')
+    topic.update!(:locked => true)
+    paths = [
+      "/news/#{news.id}/reaction", "/news/#{news.id}/comments/#{comment.id}/reaction",
+      "/boards/#{board.id}/topics/#{topic.id}/reaction", "/boards/#{board.id}/topics/#{reply.id}/reaction"
+    ]
+    assert_reaction_parity([news, comment, topic, reply], paths)
+  ensure
+    board&.reload&.destroy!
+    comment&.reload&.destroy!
+    news&.reload&.destroy!
   end
 
   test 'browser issue watcher additions and removals match Rails for users and groups' do
@@ -9693,6 +9697,25 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     assert_equal results.each_slice(2).map {|_, write| write['stored_state']}, browser.pluck('stored_state')
   end
 
+  def assert_reaction_parity(targets, paths)
+    sql = "SELECT reactable_type,reactable_id,user_id,created_at IS NOT NULL,updated_at IS NOT NULL FROM reactions " \
+          "ORDER BY reactable_type,reactable_id,user_id"
+    results = browser_form_changes((paths * 2).map {|path| [path, path, {}]}, [sql], :login => 'admin')
+    assert_equal [302] * (targets.size * 2), results.pluck('status')
+    log_user('admin', 'admin')
+    (targets * 2).each_with_index do |target, index|
+      params = {:object_type => target.class.name, :object_id => target.id}
+      if index < targets.size
+        post '/reactions.js', :params => params, :xhr => true
+      else
+        reaction = target.reactions.find_by!(:user_id => 1)
+        delete "/reactions/#{reaction.id}.js", :params => params, :xhr => true
+      end
+      assert_response :success
+      assert_equal ActiveRecord::Base.connection.select_rows(sql), results[index]['stored_state'].first
+    end
+  end
+
   def browser_form_changes(changes, state = nil, login: 'jsmith')
     targets = %w[/login /login]
     requests = [['GET', nil], ['POST', {:username => login, :password => login}]]
@@ -9885,6 +9908,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            browser_journal_mode="edit" if browser else "off", journal_write_mode=mode,
                            browser_watcher_mode="edit" if browser else "off",
                            browser_reaction_mode="edit" if browser else "off",
+                           browser_content_reaction_mode="edit" if browser else "off",
                            browser_agile_mode="edit" if browser else "off",
                            browser_issue_write_mode="create+update" if browser and (creation or updating) else "off",
                            browser_issue_file_mode="read+write" if issue_uploads else "read" if browser and downloads else "off",
@@ -9949,7 +9973,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           elif "/wiki/" in path:
                               form = form.split(f'<form method="post" action="{path}">')[1].split("</form>")[0]
                               params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
-                          elif path.startswith("/issues/") and ("/watchers" in path or path.endswith("/reaction")):
+                          elif path.endswith("/reaction") or path.startswith("/issues/") and "/watchers" in path:
                               form = form.split(f'<form method="post" action="{path}">')[1].split("</form>")[0]
                               params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
                               if 'name="_method" value="delete"' in form:
