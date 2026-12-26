@@ -5842,6 +5842,164 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("GET, HEAD", (await client.post("/issues")).headers["allow"])
             self.assertNotIn("context_menu", (await client.get("/issues")).text)
 
+    def _issue_report_login(self):
+        credentials = self._browser_issue_login()
+        self.db.executescript("""
+            INSERT INTO workflows VALUES('WorkflowTransition',9,1,2,1,0,0),
+                ('WorkflowTransition',9,2,3,3,0,0),('WorkflowPermission',9,1,1,3,0,0);
+            INSERT INTO issue_statuses(id,position,name,is_closed) VALUES(3,3,'Inactive status',0);
+            INSERT INTO projects_trackers VALUES(1,2),(6,1);
+            INSERT INTO enabled_modules(project_id,name) VALUES(6,'issue_tracking');
+            INSERT INTO members(id,user_id,project_id) VALUES(10,21,6);
+            INSERT INTO member_roles VALUES(10,9,11,NULL);
+            INSERT INTO settings VALUES('issue_group_assignment','1'),('display_subprojects_issues','1');
+            UPDATE issues SET fixed_version_id=NULL,assigned_to_id=NULL WHERE id=4;
+            UPDATE issues SET subject='Child task' WHERE id=4;
+            UPDATE issue_categories SET name='=Label <a>' WHERE id=1;
+            UPDATE projects SET name='Child & <nested>' WHERE id=6;
+        """)
+        return credentials
+
+    async def test_issue_reports_require_current_issue_access(self):
+        password, (oauth, key) = self._issue_report_login()
+        url = "/projects/cookbook/issues/report"
+        async with self._browser() as client:
+            self.assertEqual(404, (await client.get(url)).status_code)
+        async with self._browser(browser_issue_mode="read", issue_mode="oauth+api-key") as client:
+            self.assertEqual("/login", (await client.get(url)).headers["location"])
+            for headers in (oauth, key):
+                response = await client.get(url + "/priority", headers=headers)
+                self.assertEqual(200, response.status_code)
+                self.assertNotIn("/logout", response.text)
+                self.assertIn("Normal", response.text)
+            for fmt in ("json", "xml"):
+                api = f"/projects/1/issues.{fmt}?category_id=1"
+                self.assertEqual(400, (await client.get(api, headers=key)).status_code)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_project'")
+            self.assertEqual(403, (await client.get(url, headers=oauth)).status_code)
+            await self._sign_in(client, password)
+            self.assertEqual(403, (await client.get(url, headers={"Sec-Fetch-Site": "cross-site"})).status_code)
+            self.assertEqual(405, (await client.post(url)).status_code)
+            for suffix in (".csv", "/tracker.json", "/unknown", "/tracker/1"):
+                self.assertEqual(404, (await client.get(url + suffix)).status_code, suffix)
+            for suffix in ("?detail=tracker", "/tracker?q=test", "/author.csv?encoding=invalid",
+                           "/version.csv?encoding=UTF-8&encoding=UTF-8"):
+                self.assertEqual(400, (await client.get(url + suffix)).status_code, suffix)
+            self.assertEqual(404, (await client.get("/projects/missing/issues/report")).status_code)
+            self.db.executescript("UPDATE roles SET permissions='--- []' WHERE id=9")
+            self.assertEqual(403, (await client.get(url + "/author.csv")).status_code)
+            self.db.executescript("DELETE FROM tokens WHERE action='session'")
+            self.assertEqual("/login", (await client.get(url)).headers["location"])
+
+    async def test_issue_report_dimensions_csv_and_visibility(self):
+        password, _ = self._issue_report_login()
+        url = "/projects/1/issues/report"
+        async with self._browser(browser_issue_mode="read") as client:
+            await self._sign_in(client, password)
+            self.assertIn('href="/projects/1/issues/report"', (await client.get("/projects/1/issues")).text)
+            report = await client.get(url)
+            self.assertEqual(200, report.status_code)
+            self.assertIn('href="/logout"', report.text)
+            self.assertIn("private, no-store", report.headers["cache-control"])
+            for name in ("QA &amp; Ops", "Child &amp; &lt;nested&gt;", "Release &lt;A&gt;", "Shared", "=Label &lt;a&gt;"):
+                self.assertIn(name, report.text)
+            self.assertNotRegex(report.text, "Hidden issue|Internal|Archived|Unrelated|Private|Other User|<script")
+            for name in ("tracker", "priority", "category", "version", "author", "assigned_to", "subproject"):
+                self.assertIn(f'href="{url}/{name}"', report.text)
+                page = await client.get(url + "/" + name + ".html")
+                self.assertEqual(200, page.status_code)
+                self.assertIn("Issues by Status", page.text)
+                self.assertIn("Open &amp; &lt;new&gt;", page.text)
+                self.assertNotIn("Inactive status", page.text)
+                self.assertIn("<meter ", page.text)
+                self.assertIn("Export CSV", page.text)
+                download = url + "/" + name + ".csv?encoding=UTF-8"
+                data = await client.get(download)
+                self.assertEqual(200, data.status_code)
+                self.assertIn(f"report-{name}.csv", data.headers["content-disposition"])
+                self.assertTrue(data.content.startswith(b'\xef\xbb\xbf"",Open & <new>,Closed,open,closed,Total\n'))
+                head = await client.head(download)
+                self.assertEqual(200, head.status_code)
+                self.assertEqual(b"", head.content)
+            self.assertIn('"\t=Label <a>";0;1;0;1;1', (await client.get(url + "/category.csv?field_separator=%3B")).text)
+            self.assertIn("Bug,2,0,2,0,2\nTask,0,1,0,1,1", (await client.get(url + "/tracker.csv")).text)
+            self.assertIn("[none],1,0,1,0,1", (await client.get(url + "/version.csv")).text)
+            self.assertIn("QA & Ops,1,1,1,1,2", (await client.get(url + "/assigned_to.csv")).text)
+            self.db.executescript("""
+                UPDATE settings SET value='0' WHERE name IN ('display_subprojects_issues','issue_group_assignment');
+                DELETE FROM projects_trackers WHERE project_id=1 AND tracker_id=1;
+            """)
+            self.assertNotIn("QA & Ops", (await client.get(url + "/assigned_to.csv")).text)
+            self.assertNotIn("Bug,", (await client.get(url + "/tracker.csv")).text)
+            self.assertIn("Normal,1,1,1,1,2", (await client.get(url + "/priority.csv")).text)
+            self.assertIn("Child & <nested>,1,0,1,0,1", (await client.get(url + "/subproject.csv")).text)
+            self.db.executescript("""
+                DELETE FROM enabled_modules WHERE project_id=6 AND name='issue_tracking';
+                DELETE FROM settings WHERE name='user_format';
+                INSERT INTO settings VALUES('user_format','username');
+                INSERT INTO projects_trackers VALUES(1,1);
+            """)
+            child = await client.get(url + "/subproject")
+            self.assertIn("Child &amp; &lt;nested&gt;", child.text)
+            self.assertNotIn("/projects/6/issues", child.text)
+            self.assertIn("No matching issues", child.text)
+            self.assertIn(">[none]</a>", (await client.get(url + "/assigned_to")).text)
+            self.db.executescript("DELETE FROM workflows")
+            self.assertIn("No data to display", (await client.get(url + "/version")).text)
+
+    async def test_issue_report_drill_down_and_exports(self):
+        password, _ = self._issue_report_login()
+        root = "/projects/1/issues"
+        async with self._browser(browser_issue_mode="read+schedule") as client:
+            await self._sign_in(client, password)
+            for filters, expected in (("category_id=1", [5]), ("category_id=%21%2A", [1, 4]),
+                                      ("fixed_version_id=9", [1, 5]), ("fixed_version_id=%21%2A", [4]),
+                                      ("author_id=21", [1, 4]), ("assigned_to_id=22", [1, 5]),
+                                      ("assigned_to_id=%21%2A", [4]), ("tracker_id=1", [1, 4]),
+                                      ("priority_id=8", [1, 4, 5])):
+                suffix = "?status_id=%2A&" + filters
+                page = await client.get(root + suffix)
+                self.assertEqual(200, page.status_code, filters)
+                for iid in range(1, 6):
+                    self.assertEqual(iid in expected, f'id="issue-{iid}"' in page.text, (filters, iid))
+                for ext in (".atom", ".csv"):
+                    result = await client.get(root + ext + suffix)
+                    self.assertEqual(200, result.status_code)
+                    self.assertNotIn("Hidden issue", result.text)
+                    self.assertEqual(4 in expected, "Child task" in result.text)
+            child = await client.get(root + "/report/subproject")
+            self.assertIn('href="/projects/6/issues?status_id=%2A&amp;subproject_id=%21%2A"', child.text)
+            listing = await client.get("/projects/6/issues?status_id=%2A&subproject_id=%21%2A")
+            self.assertEqual(200, listing.status_code)
+            self.assertIn('id="issue-4"', listing.text)
+            page = await client.get(root + "?category_id=%21%2A&status_id=*&per_page=1")
+            self.assertIn('rel="next"', page.text)
+            self.assertIn('name="category_id"', page.text)
+            self.assertNotIn("/gantt?", page.text)
+            self.assertIn('href="/issues/1"', (await client.get("/issues/4")).text)
+            for query in ("category_id=1&query_id=2", "assigned_to_id=1|2", "author_id=-1", "subproject_id=2",
+                          "fixed_version_id=me", "category_id=1&category_id=2"):
+                self.assertEqual(400, (await client.get(root + "?" + query)).status_code, query)
+
+    async def test_issue_reports_exclude_hidden_descendants_and_restricted_trackers(self):
+        password, _ = self._issue_report_login()
+        root = "/projects/cookbook/issues/report"
+        async with self._browser(browser_issue_mode="read") as client:
+            await self._sign_in(client, password)
+            self.db.executescript("""
+                UPDATE projects SET is_public=0 WHERE id=6;
+                DELETE FROM member_roles WHERE member_id=10;
+                UPDATE roles SET settings='---\npermissions_all_trackers:\n  view_issues: ''0''\npermissions_tracker_ids:\n  view_issues:\n  - 1\n'
+                    WHERE id=9;
+            """)
+            result = await client.get(root + "/tracker.csv")
+            self.assertIn("Bug,1,0,1,0,1", result.text)
+            self.assertNotIn("Task", result.text)
+            self.assertNotIn("Child &", (await client.get(root + "/subproject.csv")).text)
+            self.assertNotIn("/report/subproject", (await client.get(root)).text)
+            self.db.executescript("DELETE FROM enabled_modules WHERE project_id=1 AND name='issue_tracking'")
+            self.assertEqual(403, (await client.get(root)).status_code)
+
     def _browser_schedule_login(self):
         credentials = self._browser_issue_login()
         self.db.executescript("""

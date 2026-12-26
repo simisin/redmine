@@ -68,6 +68,7 @@ from python_core_agile import AGILE, agile_methods, agile_page
 from python_core_calendar import CALENDAR_PATH, read_calendar
 from python_core_gantt import GANTT_PATH, GANTT_SAVE, read_gantt, save_gantt
 from python_core_issue_list import ISSUE_LIST_PATH, read_issue_list
+from python_core_issue_reports import REPORT_PATH, read_issue_report
 from python_core_issue_navigation import IssueNavigation
 from python_core_issue_view import ISSUE_VIEW_PATH, read_issue_view
 from python_core_issues import ISSUE_PATH, RELATION_PATH, read_issues, read_queries, read_relations
@@ -664,7 +665,8 @@ class PythonCore:
             wiki_action = WIKI_ACTION_PATH.fullmatch(path)
         # Readers that build absolute URLs share the same origin and locale policy.
         for pattern, reader in ((ISSUE_PATH, read_issues), (ISSUE_VIEW_PATH, read_issue_view),
-                                (ISSUE_LIST_PATH, read_issue_list), (GANTT_PATH, read_gantt), (CALENDAR_PATH, read_calendar),
+                                (ISSUE_LIST_PATH, read_issue_list), (REPORT_PATH, read_issue_report),
+                                (GANTT_PATH, read_gantt), (CALENDAR_PATH, read_calendar),
                                 (NEWS_PATH, read_news),
                                 (DOCUMENT_PATH, read_documents), (WIKI_PATH, read_wiki),
                                 (WIKI_HISTORY_PATH, read_wiki_history), (WIKI_VIEW_PATH, read_wiki_view),
@@ -691,9 +693,9 @@ class PythonCore:
             expected = quote(path).encode("ascii")
         raw = scope.get("raw_path", expected)
         wiki_view = linked and reader in (read_wiki_history, read_wiki_view)
-        issue_view = linked and reader in (read_issue_view, read_issue_list, read_gantt, read_calendar)
+        issue_view = linked and reader in (read_issue_view, read_issue_list, read_issue_report, read_gantt, read_calendar)
         browser_issue = session_issues and issue_view and (
-            self.browser_schedules or reader in (read_issue_list, read_issue_view)
+            self.browser_schedules or reader in (read_issue_list, read_issue_view, read_issue_report)
         )
         browser_form = issue_form if session_issues and path != "/issues" else None
         browser_route = (reaction_form or journal_diff or quote_form or journal_form or watcher_form or relation_form
@@ -1668,7 +1670,7 @@ class PythonCore:
                                 reader = partial(reader, queries_enabled=_accepts(self.query_mode, header),
                                                  query_writes=_accepts(self.query_write_mode, header),
                                                  preferences_enabled=_accepts(self.preference_write_mode, header))
-                            elif issue_view:
+                            elif reader is read_issue_view:
                                 reader = partial(reader, files=self.files if _accepts(self.download_mode, header) else None,
                                                  repository_enabled=_accepts(self.repository_mode, header),
                                                  wiki_enabled=_accepts(self.wiki_mode, header),
