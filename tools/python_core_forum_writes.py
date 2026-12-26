@@ -14,6 +14,7 @@ from python_core_attachments import attachment_type
 from python_core_auth import Caller, authenticated_snapshot
 from python_core_content_writes import _bind
 from python_core_field_forms import InvalidField, checked_name, flag, ordered, related, revision
+from python_core_follows import set_watch, watching
 from python_core_forum_mail import enqueue
 from python_core_issues import editor_snapshot
 from python_core_membership_writes import bounded_rows
@@ -266,26 +267,13 @@ def _destroy(db, forum, fields, storage):
     return WriteResponse(302, location=location.encode())
 
 
-def watching(db, kind, rid, uid):
-    return bool(db.execute("SELECT 1 FROM watchers WHERE watchable_type=? AND watchable_id=? AND user_id=?",
-                           (kind, rid, uid)).fetchone())
-
-
-def _follow(db, kind, rid, uid, enabled):
-    if enabled:
-        if not watching(db, kind, rid, uid):
-            db.execute("INSERT INTO watchers(watchable_type,watchable_id,user_id) VALUES(?,?,?)", (kind, rid, uid))
-    else:
-        db.execute("DELETE FROM watchers WHERE watchable_type=? AND watchable_id=? AND user_id=?", (kind, rid, uid))
-
-
 def _watch(db, forum, fields):
     if not forum.writable or fields.keys() != {"revision", "watch"}:
         raise ProjectUnavailable
     kind, rid = ("Message", forum.topic["id"]) if forum.topic else ("Board", forum.board["id"])
     uid = forum.caller.uid
     revision(fields["revision"], uid, kind, rid, watching(db, kind, rid, uid))
-    _follow(db, kind, rid, uid, flag(fields["watch"]))
+    set_watch(db, kind, rid, uid, flag(fields["watch"]))
     return WriteResponse(302, location=(forum.thread() if forum.topic else forum.board_url()).encode())
 
 
@@ -331,7 +319,7 @@ def _save(db, forum, action, fields):
             INSERT INTO messages(board_id,parent_id,subject,content,author_id,created_on,updated_on,sticky,locked)
             VALUES(?,?,?,?,?,?,?,?,?)
         """, (bid, tid, subject, content, forum.caller.uid, stamp, stamp, sticky, locked)).lastrowid
-        _follow(db, "Message", tid or mid, forum.caller.uid, True)
+        set_watch(db, "Message", tid or mid, forum.caller.uid, True)
         _counts(db, bid, tid)
     return target, tid or mid, mid, stamp
 

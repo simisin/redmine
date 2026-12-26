@@ -19,6 +19,7 @@ from python_core_browser_sessions import BrowserSession
 from python_core_content_writes import OPERATIONS, _authorize, _text_field, attach_documents, save_comment, save_content
 from python_core_field_forms import StaleField, related, revision
 from python_core_group_admin import STYLE
+from python_core_follows import news_module, watch_link
 from python_core_issue_bulk_form import page, token_input
 from python_core_issues import editor_snapshot
 from python_core_issue_fields import check_custom, custom_html
@@ -246,7 +247,7 @@ def _editor(db, caller, route, project, row, options):
     return page(parts)
 
 
-def _news_list(db, caller, project, query, language, writable):
+def _news_list(db, caller, project, query, language, writable, *, subscribe=False):
     params = query_parameters(query, {"page", "limit"})
     offset, limit = pagination({"limit": "10", **params})
     pids = [project["id"]] if project else _projects(db, None, caller)
@@ -266,6 +267,8 @@ def _news_list(db, caller, project, query, language, writable):
              f'<a href="{feed}" type="application/atom+xml">News Atom</a>']
     if project:
         parts.append(f'<small>{escape(project["name"])}</small>')
+        if subscribe:
+            parts.append(watch_link(db, caller.uid, "enabled_module", news_module(db, project["id"])))
     if writable:
         parts.append(f'<a href="{base}/new">New news</a>')
     parts.append("</header>")
@@ -375,6 +378,8 @@ def _detail(db, caller, project, grants, route, row, options, language):
     url = f"/{module}/{rid}"
     parts = [_start(row["title"], CSS), f'<nav><a href="{_base(project, module)}">{module.title()}</a>',
              f'<small>{escape(project["name"])}</small>']
+    if news and active and options.session and options.writable:
+        parts.append(watch_link(db, caller.uid, "news", rid))
     if edit and options.writable:
         parts.append(f'<a href="{url}/edit">Edit</a>')
     parts.extend(["</nav>", f'<h1>{escape(row["title"])}</h1>'])
@@ -462,7 +467,8 @@ def _read(path, credential, route, query, language, options):
             writable = options.writable and project["status"] == 1
             if route["module"] == "news":
                 return _news_list(db, caller, project, query, language,
-                                  writable and permitted(db, caller, project["id"], "manage_news"))
+                                  writable and permitted(db, caller, project["id"], "manage_news"),
+                                  subscribe=writable and options.session is not None)
             return _documents(db, caller, project, query, language, writable and (caller.admin or "add_documents" in grants))
     return _render_page(parts, payload)
 
