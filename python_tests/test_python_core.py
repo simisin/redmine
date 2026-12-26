@@ -5506,6 +5506,108 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                                   "created_on=datetime('now','-3 hours') WHERE action='session'")
             self.assertEqual("/login", (await client.get(path)).headers["location"])
 
+    def test_issue_navigation_expires_inactive_sessions_and_bounds_capacity(self):
+        from types import SimpleNamespace
+        from python_core_issue_navigation import IssueNavigation
+
+        navigation = IssueNavigation()
+        session = SimpleNamespace(host=b"redmine.example", secret=b"first")
+        with patch("python_core_issue_navigation.monotonic", return_value=0):
+            for user in range(257):
+                session.secret = str(user).encode()
+                navigation.remember(session, user, None, {}, 25)
+            self.assertEqual(list(range(1, 257)), [entry.uid for entry in navigation._entries.values()])
+        with patch("python_core_issue_navigation.monotonic", return_value=3599):
+            navigation.remember(session, 256, None, {}, 50)
+        with patch("python_core_issue_navigation.monotonic", return_value=3600):
+            navigation.edited(session, 1)
+            self.assertEqual([256], [entry.uid for entry in navigation._entries.values()])
+
+    async def test_issue_navigation_returns_to_page_and_isolates_sessions(self):
+        password, _ = self._browser_issue_login()
+        async with self._browser(browser_issue_mode="read") as client:
+            await self._sign_in(client, password)
+            self.assertNotIn('class="next-prev-links"', (await client.get("/issues/1")).text)
+            listing = "/projects/1/issues?status_id=*&sort=id&per_page=1&c[]=subject"
+            self.assertEqual(200, (await client.get(listing)).status_code)
+            self.assertEqual(200, (await client.head("/issues")).status_code)
+            self.assertEqual(400, (await client.get("/issues?sort=invalid")).status_code)
+            self.assertEqual(200, (await client.get("/issues.atom")).status_code)
+            first = (await client.get("/issues/1")).text
+            self.assertIn('href="/issues/5" rel="next" title="#5">Next »', first)
+            self.assertIn('aria-disabled="true">« Previous', first)
+            self.assertIn('>1 of 2</a>', first)
+            self.assertNotIn('href="/issues/2"', first)
+            second = (await client.get("/issues/5")).text
+            self.assertIn('href="/issues/1" rel="prev" title="#1">« Previous', second)
+            self.assertIn('>2 of 2</a>', second)
+            href = html.unescape(second.split('class="position"><a href="')[1].split('"')[0])
+            for part in ("/projects/1/issues?", "status_id=%2A", "sort=id", "c%5B%5D=subject", "per_page=1", "page=2"):
+                self.assertIn(part, href)
+            returned = await client.get(href)
+            self.assertIn('id="issue-5"', returned.text)
+            self.assertNotIn('id="issue-1"', returned.text)
+            client.cookies.clear()
+            await self._sign_in(client, password)
+            self.assertNotIn('class="next-prev-links"', (await client.get("/issues/5")).text)
+
+    async def test_issue_navigation_rechecks_saved_queries_and_visibility(self):
+        password, _ = self._browser_issue_login()
+        self.db.executescript("""
+            UPDATE users SET language='ja' WHERE id=21;
+            UPDATE issues SET status_id=2 WHERE id=5;
+        """)
+        async with self._browser(browser_issue_mode="read") as client:
+            await self._sign_in(client, password)
+            listing = await client.get("/projects/1/issues?query_id=1&sort=id")
+            self.assertEqual(200, listing.status_code)
+            first = (await client.get("/issues/1")).text
+            self.assertIn('title="#5">次 »', first)
+            self.assertIn('query_id=1&amp;sort=id', first)
+            self.assertIn('>1/2</a>', first)
+            self.db.executescript("UPDATE queries SET visibility=0 WHERE id=1;")
+            self.assertNotIn('class="next-prev-links"', (await client.get("/issues/1")).text)
+            self.assertEqual(200, (await client.get("/issues?issue_id=1,2,5&sort=id:desc")).status_code)
+            self.assertIn('title="#5">« 前', (await client.get("/issues/1")).text)
+            self.db.executescript("UPDATE issues SET is_private=1,author_id=23,assigned_to_id=NULL WHERE id=5;")
+            self.assertNotIn('class="next-prev-links"', (await client.get("/issues/1")).text)
+
+    async def test_issue_navigation_preserves_visible_neighbors_once_after_edit(self):
+        password, _ = self._browser_editor_login()
+        self.db.executescript("UPDATE issues SET status_id=2 WHERE id=5;")
+        async with self._browser(browser_issue_mode="read", browser_issue_write_mode="update") as client:
+            await self._sign_in(client, password)
+            self.assertEqual(200, (await client.get("/projects/1/issues?sort=id&status_id=open")).status_code)
+            self.assertIn('rel="next" title="#5"', (await client.get("/issues/1")).text)
+            headers = self._editor_headers(await client.get("/issues/1/edit"))
+            data = {"issue": {"lock_version": 0, "notes": "Keep this issue open"}}
+            self.assertEqual(204, (await client.post("/issues/1/edit", json=data, headers=headers)).status_code)
+            self.assertIn('rel="next" title="#5"', (await client.get("/issues/1")).text)
+            headers = self._editor_headers(await client.get("/issues/1/edit"))
+            data = {"issue": {"lock_version": 1, "status_id": 1}}
+            self.assertEqual(204, (await client.post("/issues/1/edit", json=data, headers=headers)).status_code)
+            self.assertEqual(200, (await client.head("/issues/1")).status_code)
+            self.assertIn('rel="next" title="#5"', (await client.get("/issues/1")).text)
+            self.assertNotIn('class="next-prev-links"', (await client.get("/issues/1")).text)
+
+    async def test_issue_navigation_lookahead_and_count_limits(self):
+        password, _ = self._browser_issue_login()
+        with self.db:
+            self.db.executemany("INSERT INTO issues(id,project_id,is_private,root_id) VALUES(?,1,0,?)",
+                                [(i, i) for i in range(6, 506)])
+        async with self._browser(browser_issue_mode="read") as client:
+            await self._sign_in(client, password)
+            self.assertEqual(200, (await client.get("/projects/1/issues?sort=id&per_page=1")).status_code)
+            page = (await client.get("/issues/504")).text
+            self.assertIn('rel="prev" title="#503"', page)
+            self.assertIn('rel="next" title="#505"', page)
+            self.assertNotIn('class="position"', page)
+            self.assertNotIn('class="next-prev-links"', (await client.get("/issues/505")).text)
+            self.db.executescript("DELETE FROM issues WHERE id=505;")
+            self.assertNotIn('class="position"', (await client.get("/issues/504")).text)
+            self.db.executescript("DELETE FROM issues WHERE id=504;")
+            self.assertIn('>499 of 499</a>', (await client.get("/issues/503")).text)
+
     async def test_browser_issue_navigation_filters_and_history(self):
         password, _ = self._browser_issue_login()
         self.db.executescript("UPDATE settings SET value='0' WHERE name='rest_api_enabled'")

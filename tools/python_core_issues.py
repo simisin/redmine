@@ -602,6 +602,83 @@ def _list_sizes(db):
     return sorted(sizes - {0}) or [25]
 
 
+def _issue_settings(db):
+    policy = db.execute(
+        "SELECT name, value FROM settings WHERE name IN ('display_subprojects_issues','issue_done_ratio',"
+        "'default_language','force_default_language_for_anonymous') LIMIT 5"
+    ).fetchall()
+    settings = dict(policy)
+    if len(settings) != len(policy):
+        raise ValueError("Ambiguous issue settings")
+    return settings
+
+
+def _direct_conditions(params, literal_subject):
+    direct = {k: v for k, v in params.items() if k in CONDITIONS or CUSTOM_FIELD.fullmatch(k)}
+    if literal_subject and "subject" in direct:
+        # The search box accepts one literal operand, including pipes and leading operators.
+        direct["subject"] = ("~", [params["subject"]])
+    return direct
+
+
+def _collection_scope(db, access, settings, project_id, params, direct, clauses, args, *,
+                      issue_ids, session, search, default_list=None, gantt=False, calendar=False):
+    group = group_field = None
+    if default_list is not None:
+        selected = default_issue_query(db, access, project_id)
+        if selected:
+            # Carry the authorized ID to column selection, pagination and exports.
+            default_list["query_id"] = params["query_id"] = selected
+    if search is not None:
+        if not session or not session.search or "query_id" in params:
+            raise InvalidProjectQuery
+        for name, (operator, question) in search_condition(search).items():
+            direct[name] = (operator, [question])
+    if issue_ids:
+        clauses.append(f"i.id IN ({_marks(issue_ids)})")
+        args.extend(issue_ids)
+    projects = {}
+    if "query_id" in params:
+        saved = saved_issue_query(db, params["query_id"], project_id, access.caller, access.roles,
+                                  ignore_order=calendar)
+        params = {**saved.params, **params}
+        group = None if gantt or calendar else saved.group_by
+        projects = saved.projects
+        apply_conditions(db, saved.conditions, project_id, access, clauses, args, projects=projects)
+        group_field = custom_group(db, group, project_id, clauses, args)
+    elif direct:
+        try:
+            apply_conditions(db, direct, project_id, access, clauses, args)
+        except (ValueError, OverflowError) as error:
+            raise InvalidProjectQuery from error
+    if search is not None:
+        scope, owners = [], []
+        restrict_projects(db, access, project_id, search, scope, owners)
+    else:
+        scope, owners = project_filters.conditions(db, access, project_id, params, settings, projects)
+    clauses.extend(scope)
+    args.extend(owners)
+    _filter(db, params, clauses, args, access)
+    return params, group, group_field, scope, owners
+
+
+def ordered_issue_ids(db, access, session, project_id, query, issue_ids, search):
+    """Reapply a browser list in the detail snapshot, including the lookahead row."""
+    key = str(project_id) if project_id else None
+    if project_scope(db, key, access) != project_id:
+        raise ProjectUnavailable
+    params = query_parameters(query, PARAMS | CONDITIONS, extra=CUSTOM_FIELD, max_fields=10)
+    visible, args = access.visible()
+    clauses = [visible]
+    params, group, field, _, _ = _collection_scope(
+        db, access, _issue_settings(db), project_id, params, _direct_conditions(params, True), clauses, args,
+        issue_ids=issue_ids, session=session, search=search,
+    )
+    order, order_args = _sort(params.get("sort", "id:desc"), group, field)
+    sql = "SELECT i.id" + BASE + LINKS + " WHERE " + " AND ".join(clauses) + " ORDER BY " + order + " LIMIT 501"
+    return [_id(row[0]) for row in db.execute(sql, (*args, *order_args))]
+
+
 def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 origin: str, thumbnails: str, language: bytes = b"",
                 *, credential: tuple[bytes, bytes] | None = None, render_detail=None, render_list=None, exporting=False,
@@ -615,10 +692,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
     if session and (gantt or render_calendar):
         fields = 11
     params = query_parameters(query, allowed, extra=None if detail else CUSTOM_FIELD, max_fields=fields)
-    direct = {k: v for k, v in params.items() if k in CONDITIONS or CUSTOM_FIELD.fullmatch(k)}
-    if (listing or render_calendar) and "subject" in direct:
-        # The search box accepts one literal operand, including pipes and leading operators.
-        direct["subject"] = ("~", [params["subject"]])
+    direct = _direct_conditions(params, listing or render_calendar)
     requested = issue_includes(params.pop("include", ""), bool(detail))
     if (not detail and route["key"] and "project_id" in params) or params.get("project_id") == "":
         raise InvalidProjectQuery
@@ -641,13 +715,7 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             sizes = _list_sizes(db)
             if "limit" not in params:
                 offset, limit = pagination(dict(params, limit=str(sizes[0])))
-        policy = db.execute(
-            "SELECT name, value FROM settings WHERE name IN ('display_subprojects_issues','issue_done_ratio',"
-            "'default_language','force_default_language_for_anonymous') LIMIT 5"
-        ).fetchall()
-        settings = dict(policy)
-        if len(settings) != len(policy):
-            raise ValueError("Ambiguous issue settings")
+        settings = _issue_settings(db)
         access = project_access(db, caller=caller)
         visible, args = access.visible()
         clauses = [visible]
@@ -663,41 +731,10 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 raise ProjectUnavailable
             if gantt and not gantt_allowed(db, access, project_id):
                 raise ProjectUnavailable
-            if default_list is not None:
-                selected = default_issue_query(db, access, project_id)
-                if selected:
-                    # Carry the authorized ID to column selection, pagination and exports.
-                    default_list["query_id"] = params["query_id"] = selected
-            if search is not None:
-                if not session or not session.search or "query_id" in params:
-                    raise InvalidProjectQuery
-                for name, (operator, question) in search_condition(search).items():
-                    direct[name] = (operator, [question])
-            if issue_ids:
-                clauses.append(f"i.id IN ({_marks(issue_ids)})")
-                args.extend(issue_ids)
-            projects = {}
-            if "query_id" in params:
-                saved = saved_issue_query(db, params["query_id"], project_id, caller, access.roles,
-                                          ignore_order=render_calendar is not None)
-                params = {**saved.params, **params}
-                group = None if gantt or render_calendar else saved.group_by
-                projects = saved.projects
-                apply_conditions(db, saved.conditions, project_id, access, clauses, args, projects=projects)
-                group_field = custom_group(db, group, project_id, clauses, args)
-            elif direct:
-                try:
-                    apply_conditions(db, direct, project_id, access, clauses, args)
-                except (ValueError, OverflowError) as error:
-                    raise InvalidProjectQuery from error
-            if search is not None:
-                scope, owners = [], []
-                restrict_projects(db, access, project_id, search, scope, owners)
-            else:
-                scope, owners = project_filters.conditions(db, access, project_id, params, settings, projects)
-            clauses.extend(scope)
-            args.extend(owners)
-            _filter(db, params, clauses, args, access)
+            params, group, group_field, scope, owners = _collection_scope(
+                db, access, settings, project_id, params, direct, clauses, args, issue_ids=issue_ids,
+                session=session, search=search, default_list=default_list, gantt=gantt, calendar=render_calendar is not None,
+            )
             if render_calendar:
                 # Calendar dates, milestone scope and issue selection must share the same snapshot.
                 return render_calendar(db, access, project_id, settings, clauses, args, language, scope, owners)

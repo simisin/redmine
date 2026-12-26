@@ -256,7 +256,7 @@ def _render(db, access, pid, rows, settings, resolve, metadata, group, page_size
     if len(content) > MAX_OUTPUT:
         raise ValueError("Excessive issue list output")
     policy = FORM_POLICY + f"; connect-src 'self'; script-src 'nonce-{nonce}'".encode()
-    return WikiDocument(content, "html", None, policy)
+    return WikiDocument(content, "html", None, policy), access.uid, pid, metadata["limit"]
 
 
 def _parameters(query, *, form=False, fmt=None, extra=(), search=False):
@@ -304,7 +304,7 @@ def _parameters(query, *, form=False, fmt=None, extra=(), search=False):
 
 def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
                     credential, creation_enabled, queries_enabled, query_writes=False, bulk_enabled=False,
-                    delete_enabled=False, downloads=False, session=None):
+                    delete_enabled=False, downloads=False, session=None, navigation=None):
     fmt = route["format"]
     params = _parameters(query, fmt=fmt, extra=("without_default", "author_id"), search=session and session.search)
     bypass = params.pop("without_default", None)
@@ -337,9 +337,14 @@ def read_issue_list(path, route, query, nometa, origin, thumbnails, language, *,
     render = partial(_render, params=params, creation_enabled=creation_enabled, queries_enabled=queries_enabled,
                      query_writes=query_writes, bulk_enabled=bulk_enabled, delete_enabled=delete_enabled,
                      thumbnails=thumbnails if downloads else None, session=session)
-    return read_issues(path, {"id": None, "key": key}, query_bytes, False, origin, thumbnails,
-                       language, credential=credential, render_list=render, issue_ids=issue_ids, default_list=defaults,
-                       session=session, search=search_filters.filters(params))
+    document, uid, pid, limit = read_issues(
+        path, {"id": None, "key": key}, query_bytes, False, origin, thumbnails, language,
+        credential=credential, render_list=render, issue_ids=issue_ids, default_list=defaults,
+        session=session, search=search_filters.filters(params),
+    )
+    if navigation:
+        navigation.remember(session, uid, pid, params, limit)
+    return document
 
 
 def list_query(route, params, *, dashboard=False):

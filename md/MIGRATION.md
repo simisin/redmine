@@ -660,6 +660,23 @@ The personal dashboard carries filters such as `author_id=me` and up to three
 sort fields into the list. Issue details include visible subtasks and history.
 Each request rechecks the session and current permissions before reading data.
 
+### Navigating issue results
+
+After a successful local browser GET of the HTML issue list, the standalone
+application remembers that session's latest list options. Issue pages repeat
+the authorized query in the detail snapshot. The first 500 matches can link
+to adjacent issues, including a 501st match. For fewer than 500 matches the
+position links to the corresponding page with the original filters, order
+and columns. A successful edit can preserve the previous neighbors once
+if the same query still permits both targets. HEAD requests and exports
+do not change this state.
+
+Each process holds up to 256 list contexts keyed by a digest of the host and
+session secret. Contexts expire after one hour and are purged on the next
+navigation store access. Restart, eviction, or a normalized URL over
+the query limit can remove navigation. Use session affinity across workers
+for continuity. Direct issue access does not require a previous list.
+
 ### Issue Atom feeds
 
 Use **Issues Atom** on a global or project list to follow the selected issues
