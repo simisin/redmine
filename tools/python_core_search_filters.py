@@ -74,11 +74,14 @@ def filters(params):
     return None
 
 
-def validate(params, key):
+def validate(params, key, *, editor=False):
+    if editor and not (FIELDS - {"project_scope"}).intersection(params):
+        return
     if not FIELDS.intersection(params):
         return
     if (params.get("search_field") not in TARGETS or params.get("match_words") not in WORDS
-            or params.get("project_scope") not in (LOCAL if key else GLOBAL)
+            or "project_scope" not in params
+            or not editor and params["project_scope"] not in (LOCAL if key else GLOBAL)
             or "query_id" in params or "issue_id" in params
             or any(ord(c) < 32 or ord(c) == 127 for c in params.get("q", ""))):
         raise InvalidProjectQuery
@@ -105,36 +108,25 @@ def search_condition(params):
 
 def restore_search(filters, params, pid):
     """Extract only search combinations the form can reproduce without changing scope."""
-    scope = None
-    if "subproject_id" in filters and pid is not None:
-        operator, values = filters.pop("subproject_id")
-        if operator not in ("*", "!*") or values != [""]:
-            raise ValueError("Unsupported subproject selection")
-        scope = "current" if operator == "!*" else "subprojects"
-    elif "project_id" in filters and pid is None:
-        operator, values = filters.pop("project_id")
-        if operator != "=" or values not in (["mine"], ["bookmarks"]):
-            raise ValueError("Unsupported project selection")
-        scope = values[0]
+    scope = params.get("project_scope")
     fields = filters.keys() & TARGETS.keys()
-    if not fields and not scope:
+    if not fields:
         return
-    field = next(iter(fields), "subject")
-    operator, values = filters.pop(field, ("~", [""]))
+    field = next(iter(fields))
+    operator, values = filters.pop(field)
     if len(fields) > 1 or operator not in ("~", "*~") or len(values) != 1:
         raise ValueError("Unsupported search combination")
     question = values[0]
-    if fields and (not question or question.strip() != question):
+    if not question or question.strip() != question:
         raise ValueError("Unsupported search terms")
     params["q"] = question
     if not scope and field == "subject" and operator == "~" and len(question) <= 128:
         return
-    if pid is not None and not scope:
-        raise ValueError("Implicit subproject selection")
-    params.update(search_field=field, match_words="any" if operator == "*~" else "all", project_scope=scope or "all")
+    params.update(search_field=field, match_words="any" if operator == "*~" else "all",
+                  project_scope=scope or ("default" if pid else "all"))
 
 
-def searchable(access, operator, values, args):
+def searchable(access, operator, values, args, *, scope=None):
     # Import here because the search engine also consumes issue visibility.
     from python_core_search import SOURCES, _predicate
 
@@ -143,5 +135,7 @@ def searchable(access, operator, values, args):
     words = search_tokens(values[0])
     options = {"all_words": "1" if operator == "~" else ""}
     predicate = _predicate(SOURCES["issues"], words, options, access, args) if words else "0"
+    if scope:
+        predicate = f"({scope} AND {predicate})"
     # A NULL description must not hide non-matches from a negative search.
     return f"({predicate}) IS NOT TRUE" if operator == "!~" else predicate

@@ -91,7 +91,7 @@ Version lists require issue tracking and permission to view issues in the reques
 
 Version details require direct access to the owning project and permission to view its issues. Only viewers with time entry access there receive hour totals. Estimated hours cover visible issues. Spent hours include all time entries linked to issues in the version, including private issues. Unsupported tracker restrictions or more than 256 projects to evaluate for estimates return 503.
 
-Issue lists default to open issues in descending ID order. For example, `/issues.json?project_id=1&status_id=*&limit=10` returns up to ten visible issues across statuses. The project path and `project_id` are mutually exclusive. Use `subproject_id=!*` for the project alone or `subproject_id=*` to include descendants. Without that parameter the server follows `display_subprojects_issues`. Pagination and metadata suppression work as on project lists.
+Issue lists default to open issues in descending ID order. For example, `/issues.json?project_id=1&status_id=*&limit=10` returns up to ten visible issues across statuses. The project path and `project_id` are mutually exclusive. Use `subproject_id=!*` for the project alone or `subproject_id=*` to include descendants. Use `subproject_id=3%7C4` for selected descendants or `subproject_id=!3%7C4` to exclude them. Both forms retain the current project, respect its subtree and also work on project time entry lists. Without that parameter the server follows `display_subprojects_issues`. Pagination and metadata suppression work as on project lists.
 
 Issue filters include `status_id` (open, closed, `*` or numeric IDs), `tracker_id`, `priority_id`, `author_id`, `assigned_to_id` and `fixed_version_id`. Separate numeric alternatives with `|` and prefix exclusions with `!`. The `issue_id` filter accepts comma-separated IDs. Sort by up to three fields from `id`, `subject`, `project`, `tracker`, `status`, `priority`, `created_on`, `updated_on`, `start_date`, `due_date`, `category`, `done_ratio` and `estimated_hours`.
 
@@ -113,13 +113,13 @@ Filter by `spent_on`, `hours` and `comments` with the date, duration and text op
 
 Use `/queries.json` or `/queries.xml` to list public saved issue queries by name. Set `type=TimeEntryQuery` to list saved time entry queries. The list includes global queries and queries from public projects where the anonymous viewer has access to the relevant module. Pagination and metadata suppression work as on issue lists.
 
-Use `/projects/1/time_entries.xml?query_id=10` to run a public saved time entry query. Global queries also work on `/time_entries.json`. Project queries require the matching project scope. The reader accepts the time entry filters above, numeric project inclusion and exclusion, and project subtree switches. For anonymous requests, `me` resolves to zero in user and author filters. A grouped query sorts by project, activity, user or spent date before paging the flat list. The group key defaults to ascending except for spent date, which defaults to descending. Override the order with `sort`.
+Use `/projects/1/time_entries.xml?query_id=10` to run a public saved time entry query. Global queries also work on `/time_entries.json`. Project queries require the matching project scope. The reader accepts the time entry filters above, project inclusion and exclusion, and project subtree switches. For anonymous requests, `me` resolves to zero in user and author filters. A grouped query sorts by project, activity, user or spent date before paging the flat list. The group key defaults to ascending except for spent date, which defaults to descending. Override the order with `sort`.
 
 Combining a saved time query with direct filters returns 400. For anonymous requests, private, role-restricted, wrong-type and out-of-scope query IDs return 404. Unsupported stored filters, groups and sorts return 503. Keep saved queries involving custom fields or issue attributes on Rails.
 
 Pass `query_id` to an issue list to run a public saved issue query. A project query requires the matching project path or `project_id`. Global queries work in either scope. A saved query without a status filter includes closed issues. You can override the sort order and set pagination or includes. Combining `query_id` with ad hoc filters returns 400.
 
-The reader accepts simple Redmine filter lists with numeric inclusion or exclusion for status, tracker, priority, author and assignee. It also supports open, closed and all statuses, assigned and unassigned issues, and up to three supported sort keys. For anonymous callers, private, role-restricted and out-of-scope query IDs return 404. Unsupported stored filter encodings return 503 without partial results.
+The reader accepts simple Redmine filter lists with numeric inclusion or exclusion for project, subproject, status, tracker, priority, author and assignee. Saved issue and time queries expand `mine` and `bookmarks` for the current viewer. Project routes intersect the result with the current project scope. It also supports open, closed and all statuses, assigned and unassigned issues, and up to three supported sort keys. For anonymous callers, private, role-restricted and out-of-scope query IDs return 404. Unsupported stored filter encodings return 503 without partial results.
 
 A grouped saved query returns a flat issue list. The group key sorts first, before pagination. Its first explicit direction wins. Otherwise priority defaults to descending and the other supported groups default to ascending. Group by project, tracker, status, priority, category, start date, due date, done ratio or a public single-valued list, boolean, integer or date issue field. For example, `/issues.json?query_id=6&sort=id:asc,tracker:desc` orders a tracker-grouped search by descending tracker position and then ascending issue ID.
 
@@ -712,6 +712,12 @@ filters without enabling REST, issue changes or time entry changes.
   require `read+schedule`. The issue editor keeps **Reported by me** and
   up to three supported sort fields from the dashboard. Gantt and calendar
   queries keep date ranges. Gantt queries also keep drawing options.
+- Choose **Include selected** or **Exclude selected** under **Project scope**
+  and expand the project list to pick up to 100 entries. A project query
+  always includes the parent. **Site default** follows the current setting
+  for subprojects. Global queries can combine projects with **My projects**
+  and **Bookmarks**. For full-text searches Rails uses the first dynamic
+  choice to scope matching when it comes first in a mixed selection.
 - Enter a name, review the filters, order and columns, then choose **Save**.
   A private query belongs to its creator. Project managers with
   `manage_public_queries` can share it with selected roles or everyone.

@@ -6,6 +6,7 @@ import secrets
 from html import escape
 
 import python_core_gantt_query as chart
+import python_core_project_filters as project_filters
 import python_core_search_filters as search_filters
 import python_core_time_queries as time_queries
 from python_catalog import WriteOperation
@@ -27,8 +28,36 @@ QUERY_FORM_PATH = re.compile(
     r"(?:(?:/projects/(?P<key>[a-zA-Z0-9_-]{1,100}))?/queries(?P<new>/new)?"
     r"|/queries/(?P<id>[1-9][0-9]{0,18})(?P<edit>/edit)?)"
 )
+SCOPE_SCRIPT = """
+const scope = document.querySelector('#query-form select[name="project_scope"]');
+const projects = document.querySelector('#query-form fieldset.projects');
+if (scope && projects) {
+  const picks = projects.querySelectorAll('input[type="checkbox"]');
+  const choosing = () => ["include", "exclude"].includes(scope.value);
+  function validateProjects() {
+    const count = projects.querySelectorAll(":checked").length;
+    scope.setCustomValidity(choosing() && (count < 1 || count > 100)
+      ? "Select between 1 and 100 projects." : "");
+  }
+  scope.addEventListener("change", () => {
+    if (choosing()) {
+      projects.closest("details").open = true;
+    } else {
+      for (const pick of picks) pick.checked = false;
+    }
+    validateProjects();
+  });
+  projects.addEventListener("change", () => {
+    if (!choosing()) scope.value = "include";
+    validateProjects();
+  });
+  validateProjects();
+}
+"""
 EDITOR_STYLE = """
 body{max-width:58rem}h1{margin-bottom:1rem}form{align-items:end}
+.projects{max-height:16rem;overflow:auto}.projects label{overflow-wrap:anywhere}
+.projects input[type=checkbox]{flex:none;width:1rem;height:1rem}
 .wide,fieldset,.picker{flex-basis:100%;min-width:0}fieldset{border:1px solid #d6e0ea;border-radius:.6rem}
 legend{font-weight:650}fieldset label{display:inline-flex;align-items:center;margin:.35rem 1rem .35rem 0}
 .watch input[type=checkbox]{flex:none;width:1rem;height:1rem}.watch{flex-basis:100%}
@@ -49,7 +78,7 @@ def _validate_text(value):
         raise InvalidProjectQuery from error
 
 
-def _options(db, access, pid, params, *, schedule, browser):
+def _options(db, access, pid, params, *, schedule, browser, projects):
     order = params.get("sort", "id:desc")
     if (order not in SORT and not (browser and valid_issue_order(order))
             or params.get("author_id", "me") != "me" or params.get("group_by", "") not in GROUPS_MENU
@@ -58,11 +87,11 @@ def _options(db, access, pid, params, *, schedule, browser):
         raise InvalidProjectQuery
     subject = params.get("q", "")
     _validate_text(subject)
-    search_filters.validate(params, pid)
+    search_filters.validate(params, pid, editor=True)
     if len(subject) > (256 if "search_field" in params else 128):
         raise InvalidProjectQuery
     trackers, available, selected, _ = choices(db, access, pid, params)
-    controls = filter_controls(db, params, trackers)
+    controls = filter_controls(db, params, trackers, editor=True)
     if schedule:
         controls += chart.schedule_controls(params)
     if schedule == "gantt":
@@ -76,18 +105,22 @@ def _options(db, access, pid, params, *, schedule, browser):
                  'Reset columns to site defaults on save</label>')
     # Rails stores the default order as nil so future site changes still apply.
     defaults = _selection(db, pid, {}, available)
-    fields = definition(params, selected, use_defaults=list(selected) == list(defaults), schedule=schedule)
+    fields = definition(params, selected, use_defaults=list(selected) == list(defaults), schedule=schedule,
+                        projects=projects or {})
     return controls + _column_picker(available, selected), fields
 
 
 def _definition(db, access, pid, params, time, schedule, browser):
+    scope, projects = project_filters.editor(db, access, pid, params, time) if browser else ("", None)
     if time:
-        return time_queries.options(db, access, pid, params)
-    return _options(db, access, pid, params, schedule=schedule, browser=browser)
+        controls, fields = time_queries.options(db, access, pid, params, projects=projects)
+    else:
+        controls, fields = _options(db, access, pid, params, schedule=schedule, browser=browser, projects=projects)
+    return scope + controls, fields
 
 
 def _draft(db, access, pid, row, time, schedule, browser, search):
-    params = time_queries.read_definition(row) if time else read_definition(
+    params = time_queries.read_definition(row, browser=browser) if time else read_definition(
         row, schedule=schedule, browser=browser, search=search
     )
     if params is not None:
@@ -153,7 +186,8 @@ def _form(base, row, revision, params, roles, controls, error, time, schedule, s
     policy = FORM_POLICY
     if controls is not None:
         nonce = secrets.token_urlsafe(24)
-        parts.append(f'<script nonce="{nonce}">{SCRIPT.read_text(encoding="utf-8")}</script>')
+        script = SCRIPT.read_text(encoding="utf-8") + (SCOPE_SCRIPT if session else "")
+        parts.append(f'<script nonce="{nonce}">{script}</script>')
         policy += f"; script-src 'nonce-{nonce}'".encode()
     parts.append("</main></body></html>")
     content = "".join(parts).encode()
@@ -175,8 +209,10 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
     search = browser and session.search
     if search:
         extra.update(search_filters.FIELDS)
-    if browser and writing:
-        extra.add("authenticity_token")
+    if browser:
+        extra.add("project_scope")
+        if writing:
+            extra.update({"authenticity_token", project_filters.VALUES})
     if not writing and not route["id"]:
         extra.update(chart.OPTIONS)
     params = _parameters(body if writing else query, form=writing, extra=extra)
@@ -245,7 +281,7 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
         issue_filters = FILTERS | {"author_id"} if browser else FILTERS
         filters = time_queries.DIRECT if time else issue_filters
         if time:
-            if params.keys() & search_filters.FIELDS:
+            if params.keys() & (search_filters.FIELDS - {"project_scope"}):
                 raise InvalidProjectQuery
             filters = filters | {"group_by"}
         else:
@@ -253,6 +289,14 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
                 filters = filters | search_filters.FIELDS
             if schedule:
                 filters = filters | GANTT_FIELDS
+        if browser:
+            filters = filters | {"project_scope"}
+            if time and "subproject_id" in params:
+                if "project_scope" in params or project_filters.VALUES in params:
+                    raise InvalidProjectQuery
+                raw = params.pop("subproject_id")
+                if raw:
+                    project_filters.restore({"subproject_id": project_filters.direct(pid, raw)}, params, pid)
         if not writing and params.keys() - (filters | {"sort", "c[]", "per_page", "limit", "page"}):
             raise InvalidProjectQuery
         if writing and params.keys() & (FILTERS if time else time_queries.DIRECT - issue_filters):
@@ -286,6 +330,8 @@ def query_editor(path, route, method, credential, query, headers, body, *, host,
             required = {"sort"} if time else {"status_id", "sort"}
             if gantt:
                 required.update(chart.DISPLAY)
+            if row and "project_scope" in original:
+                required.add("project_scope")
             if row and "search_field" in original:
                 required.update(search_filters.FIELDS | {"q"})
             if "keep_definition" in params or (row and not required <= params.keys()):

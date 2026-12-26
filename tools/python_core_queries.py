@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import date
 
 from python_core_auth import Caller
+import python_core_project_filters as project_filters
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, pagination
 from python_core_ranges import RANGE_FIELDS, range_condition, short_filter
 from python_core_search_filters import searchable
@@ -28,6 +29,7 @@ class SavedIssueQuery:
     params: dict[str, str]
     conditions: dict[str, tuple[str, list[str]]]
     group_by: str | None
+    projects: dict[str, tuple[str, list[str]]]
 
 
 def query_page(db: sqlite3.Connection, params: dict, projects: set[int], nometa: bool,
@@ -107,7 +109,7 @@ def saved_filters(value: str, *, time_entries: bool = False) -> dict[str, tuple[
                     line = next(lines, None)
                 if not values:
                     raise ValueError("Missing saved filter list")
-            elif time_entries and line == "  :values: []" and values is None:
+            elif (time_entries or field == "subproject_id") and line == "  :values: []" and values is None:
                 values = []
                 line = next(lines, None)
             elif line and operator is None:
@@ -120,8 +122,9 @@ def saved_filters(value: str, *, time_entries: bool = False) -> dict[str, tuple[
                 raise ValueError("Incomplete saved filter")
         # An empty values array normally makes Rails skip the predicate. Allow
         # the default time query and the separately evaluated project scope.
-        if values == [] and time_entries and (
-            (field == "spent_on" and operator == "*") or (field == "subproject_id" and operator in ("*", "!*"))
+        if values == [] and (
+            (time_entries and field == "spent_on" and operator == "*")
+            or (field == "subproject_id" and operator in ("*", "!*"))
         ):
             values = [""]
         if not values:
@@ -130,18 +133,14 @@ def saved_filters(value: str, *, time_entries: bool = False) -> dict[str, tuple[
     return filters
 
 
-def _filters(value: str) -> tuple[dict[str, str], dict[str, tuple[str, list[str]]]]:
+def _filters(filters: dict) -> tuple[dict[str, str], dict[str, tuple[str, list[str]]]]:
     result = {}
     conditions = {}
-    for field, (operator, values) in saved_filters(value).items():
+    for field, (operator, values) in filters.items():
         is_custom = CUSTOM_FIELD.fullmatch(field) is not None
         if is_custom and sum(key.startswith("cf_") for key in conditions) >= 16:
             raise ValueError("Too many custom filters")
-        if field == "project_id" and operator == "=" and values in (["mine"], ["bookmarks"]):
-            result["project_scope"] = values[0]
-        elif field == "subproject_id" and operator in ("*", "!*") and values == [""]:
-            result[field] = operator
-        elif is_custom or field in CONDITIONS or field == "any_searchable":
+        if is_custom or field in CONDITIONS or field == "any_searchable":
             conditions[field] = (operator, values)
         elif field not in ID_FILTERS or not all(
             re.fullmatch(r"[0-9]{0,18}", v) or (field in ("author_id", "assigned_to_id", "watcher_id") and v == "me")
@@ -219,12 +218,12 @@ def saved_query(db: sqlite3.Connection, kind: str, identifier: str, project_id: 
 def saved_issue_query(db: sqlite3.Connection, identifier: str, project_id: int | None,
                       caller: Caller | None, roles: dict, *, ignore_order=False) -> SavedIssueQuery:
     row = saved_query(db, "IssueQuery", identifier, project_id, caller, roles)
-    params, conditions = _filters(row["filters"])
-    if "subproject_id" in params and row["project_id"] is None:
-        raise ValueError("Missing saved project scope")
+    filters = saved_filters(row["filters"])
+    projects = project_filters.extract(filters, row["project_id"])
+    params, conditions = _filters(filters)
     if not ignore_order:
         params["sort"] = saved_sort(row["sort_criteria"], "id:desc")
-    return SavedIssueQuery(params, conditions, _text(row["group_by"]) or None)
+    return SavedIssueQuery(params, conditions, _text(row["group_by"]) or None, projects)
 
 
 def _field(db: sqlite3.Connection, name: str, project_id: int | None) -> sqlite3.Row:
@@ -286,11 +285,16 @@ def custom_condition(field, expression, args, today):
 
 
 def apply_conditions(db: sqlite3.Connection, conditions: dict, project_id: int | None, access,
-                     clauses: list, args: list) -> None:
+                     clauses: list, args: list, *, projects=None) -> None:
     today = date.today()
     for name, expression in conditions.items():
         if name == "any_searchable":
-            clauses.append(searchable(access, *expression, args))
+            scope = None
+            if not project_id and projects and "project_id" in projects:
+                selection = projects["project_id"]
+                if len(selection[1]) > 1 and project_filters.DYNAMIC.keys() & set(selection[1]):
+                    scope = project_filters.project_match(db, access, selection, args, search=True)
+            clauses.append(searchable(access, *expression, args, scope=scope))
             continue
         if name in TEXT_FIELDS or name in JOURNAL_USERS:
             clauses.append(issue_text(name, expression, access.roles, args, access.caller))

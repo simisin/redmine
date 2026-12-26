@@ -8713,6 +8713,47 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     assert_catalog_parity(paths)
   end
 
+  test 'native project filters preserve Rails issue and time query selection' do
+    saved = []
+    paths = []
+    [[IssueQuery, 'issues'], [TimeEntryQuery, 'time_entries']].each do |model, resource|
+      %w[= !].each do |operator|
+        query = model.generate!(:visibility => Query::VISIBILITY_PUBLIC,
+                                :filters => {'project_id' => {:operator => operator, :values => %w[1 3]}})
+        saved << query
+        paths << "/#{resource}.json?query_id=#{query.id}"
+        child = model.generate!(:visibility => Query::VISIBILITY_PUBLIC, :project_id => 1,
+                                :filters => {'subproject_id' => {:operator => operator, :values => %w[3 4]}})
+        saved << child
+        paths << "/projects/1/#{resource}.xml?query_id=#{child.id}"
+        paths << "/projects/1/#{resource}.json?subproject_id=#{operator}3%7C4"
+      end
+    end
+    with_settings(:display_subprojects_issues => '0') { assert_catalog_parity(paths) }
+  ensure
+    saved&.each(&:destroy!)
+  end
+
+  test 'native browser project filters write Rails query values for issues and time entries' do
+    fields = Query.column_names
+    state = ["SELECT #{fields.join(',')} FROM queries WHERE name='Project selection'"]
+    [[IssueQuery, 'id'], [TimeEntryQuery, 'hours']].each do |model, order|
+      data = {'type' => model.name, 'query[name]' => 'Project selection', 'project_scope' => 'include',
+              'project_values[]' => %w[1 3], 'sort' => order}
+      data['status_id'] = '*' if model == IssueQuery
+      result = browser_form_changes([["/queries/new?type=#{model.name}", '/queries', data]], state).first
+      assert_equal 302, result['status']
+      native = model.instantiate(fields.zip(result.fetch('stored_state').first.fetch(0)).to_h)
+      User.current = User.find(2)
+      assert native.valid?, native.errors.full_messages.join(', ')
+      assert_equal '=', native.operator_for('project_id')
+      assert_equal %w[1 3], native.values_for('project_id')
+      rows = model == IssueQuery ? native.issues : native.results_scope
+      assert_not_empty rows
+      assert_empty rows.map(&:project_id).uniq - [1, 3]
+    end
+  end
+
   test 'native saved time entry queries preserve scope, filters and group order' do
     query = TimeEntryQuery.generate!(
       :visibility => Query::VISIBILITY_PUBLIC, :group_by => 'activity',

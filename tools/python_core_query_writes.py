@@ -4,6 +4,7 @@
 import hashlib
 import json
 
+import python_core_project_filters as project_filters
 from python_core_gantt_query import RANGES, restore_range, saved_display, schedule_filters
 from python_core_issue_columns import _preferences
 from python_core_issue_includes import _rows
@@ -61,6 +62,8 @@ def read_definition(row, *, schedule=None, browser=False, search=False):
         if schedule == "gantt":
             params.update(saved_display(row["options"], editing=True))
         filters = saved_filters(row["filters"])
+        if browser:
+            project_filters.restore(filters, params, row["project_id"])
         if search:
             restore_search(filters, params, row["project_id"])
         for name, (operator, values) in filters.items():
@@ -94,7 +97,7 @@ def read_definition(row, *, schedule=None, browser=False, search=False):
         return None
 
 
-def definition(params, selected, *, use_defaults, schedule=None):
+def definition(params, selected, *, use_defaults, schedule=None, projects):
     """Write only fixed keys and quoted scalar values read by Rails and the Python reader."""
     status = params.get("status_id", "open")
     operator = {"open": "o", "closed": "c", "*": "*"}.get(status, "=")
@@ -104,12 +107,8 @@ def definition(params, selected, *, use_defaults, schedule=None):
         if value:
             filters[key] = (value, "") if value in ("*", "!*") else ("=", value)
     filters.update(search_condition(params))
-    scope = params.get("project_scope")
-    if scope in ("mine", "bookmarks"):
-        filters["project_id"] = ("=", scope)
-    elif scope in ("current", "subprojects"):
-        filters["subproject_id"] = ("!*" if scope == "current" else "*", "")
     conditions = {key: (op, [value]) for key, (op, value) in filters.items()}
+    conditions.update(projects)
     if schedule:
         conditions.update(schedule_filters(params))
     text = "---\n"

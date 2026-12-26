@@ -14,6 +14,7 @@ from python_catalog import MAX_ROWS, MAX_VALUES, LoginRequired, _boolean, docume
 from python_core_auth import Caller, authenticated_snapshot
 from python_core_issue_includes import add_includes, issue_includes, issue_prose, relation_item, relations_for
 from python_core_locale import anonymous_name, caller_language
+import python_core_project_filters as project_filters
 from python_core_search_filters import restrict_projects, search_condition
 from python_core_query_defaults import default_issue_query
 from python_core_queries import CONDITIONS, CUSTOM_FIELD, apply_conditions, custom_group, query_page, saved_issue_query
@@ -367,36 +368,6 @@ def project_scope(db, key, access, *, time_entries=False):
     return pid
 
 
-def apply_subprojects(pid, params, settings, clauses, args):
-    if pid is None:
-        if "subproject_id" in params:
-            raise InvalidProjectQuery
-        return
-    sub = params.get("subproject_id", "*" if settings.get("display_subprojects_issues", "1") == "1" else "!*")
-    if sub == "!*":
-        clauses.append("p.id=?")
-        args.append(pid)
-    elif sub == "*":
-        clauses.append("p.lft >= (SELECT lft FROM projects WHERE id=?) AND "
-                       "p.rgt <= (SELECT rgt FROM projects WHERE id=?)")
-        args.extend((pid, pid))
-    else:
-        raise InvalidProjectQuery
-
-
-def issue_scope(db, access, pid, params, settings, search=None):
-    """Share only project constraints with calendar milestones."""
-    clauses, args = [], []
-    if search is not None:
-        restrict_projects(db, access, pid, search, clauses, args)
-    else:
-        apply_subprojects(pid, params, settings, clauses, args)
-        if "project_scope" in params:
-            # Global queries can also be opened from a project route.
-            restrict_projects(db, access, None, params, clauses, args)
-    return clauses, args
-
-
 def descendant_estimates(db, rows, access):
     estimates = {}
     for row in rows:
@@ -702,19 +673,25 @@ def read_issues(path: Path, route: re.Match[str], query: bytes, nometa: bool,
             if issue_ids:
                 clauses.append(f"i.id IN ({_marks(issue_ids)})")
                 args.extend(issue_ids)
+            projects = {}
             if "query_id" in params:
                 saved = saved_issue_query(db, params["query_id"], project_id, caller, access.roles,
                                           ignore_order=render_calendar is not None)
                 params = {**saved.params, **params}
                 group = None if gantt or render_calendar else saved.group_by
-                apply_conditions(db, saved.conditions, project_id, access, clauses, args)
+                projects = saved.projects
+                apply_conditions(db, saved.conditions, project_id, access, clauses, args, projects=projects)
                 group_field = custom_group(db, group, project_id, clauses, args)
             elif direct:
                 try:
                     apply_conditions(db, direct, project_id, access, clauses, args)
                 except (ValueError, OverflowError) as error:
                     raise InvalidProjectQuery from error
-            scope, owners = issue_scope(db, access, project_id, params, settings, search)
+            if search is not None:
+                scope, owners = [], []
+                restrict_projects(db, access, project_id, search, scope, owners)
+            else:
+                scope, owners = project_filters.conditions(db, access, project_id, params, settings, projects)
             clauses.extend(scope)
             args.extend(owners)
             _filter(db, params, clauses, args, access)
