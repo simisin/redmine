@@ -14,7 +14,7 @@ from python_core_attachments import add_attachments, author_resolver
 from python_core_browser_sessions import BrowserSession
 from python_core_content_pages import CSS as CONTENT_STYLE
 from python_core_field_forms import InvalidField, StaleField, deletion, revision, text_input
-from python_core_follows import watching
+from python_core_follows import watcher_link, watching
 from python_core_forum_writes import ThreadLimit, access, preflight, require_post, write
 from python_core_issue_bulk_form import page, token_input
 from python_core_issues import editor_snapshot
@@ -354,6 +354,8 @@ def _topic(db, forum, query, options, language, quote):
         parts.append('<h2 id="reply">Reply</h2>')
         parts.extend(_editor(forum, "replies", token, options, quoted))
     parts.append(_watch(db, forum, options.session))
+    if options.session and forum.project["status"] == 1:
+        parts.append(watcher_link(forum.caller, forum.grants, "message", tid, forum.writable))
     return parts, _payload(db, forum, blocks, files, options, language)
 
 

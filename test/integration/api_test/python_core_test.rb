@@ -4744,6 +4744,49 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     end
   end
 
+  test 'delegated browser watchers match Rails for Wiki pages topics and issues' do
+    user = User.generate!
+    group = Group.generate!
+    role = Role.generate!(:permissions => [:view_wiki_pages, :view_messages, :view_issues])
+    membership = User.add_to_project(user, Project.find(1), role)
+    targets = %w[wiki_page message issue]
+    ids = [user.id, group.id]
+    sql = 'SELECT watchable_type,watchable_id,user_id FROM watchers ORDER BY 1,2,3'
+    changes = targets.flat_map do |type|
+      query = "?object_type=#{type}&object_id=1"
+      form = "/watchers/new#{query}"
+      action = "/watchers#{query}"
+      [
+        [form, action, {'watcher[user_ids][]' => ids}],
+        [form, "#{action}&user_id=#{group.id}", {}],
+        [form, "#{action}&user_id=#{user.id}", {}]
+      ]
+    end
+    results = browser_form_changes(changes, [sql], :login => 'admin')
+    assert_equal [302] * changes.size, results.pluck('status')
+    log_user('admin', 'admin')
+    targets.each do |type|
+      params = {:object_type => type, :object_id => 1}
+      assert_difference('Watcher.count', 2) do
+        post '/watchers', :params => params.merge(:watcher => {:user_ids => ids})
+        assert_response :success
+      end
+      assert_equal ActiveRecord::Base.connection.select_rows(sql), results.shift['stored_state'].first
+      ids.reverse_each do |uid|
+        assert_difference('Watcher.count', -1) do
+          delete '/watchers', :params => params.merge(:user_id => uid)
+          assert_response :success
+        end
+        assert_equal ActiveRecord::Base.connection.select_rows(sql), results.shift['stored_state'].first
+      end
+    end
+  ensure
+    membership&.destroy!
+    role&.destroy!
+    group&.destroy!
+    user&.destroy!
+  end
+
   test 'browser issue watcher additions and removals match Rails for users and groups' do
     user = User.generate!
     group = Group.generate!
@@ -10094,7 +10137,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
               for (method, _), path in zip(writes, sys.argv[7:])
           )
           wiki = writes and any("/wiki/" in path or path.startswith(("/wiki_pages/auto_complete",
-                                                                     "/watchers/watch?object_type=wiki"))
+                                                                     "/watchers/watch?object_type=wiki",
+                                                                     "/watchers/new?object_type=wiki_page"))
                                 for path in sys.argv[7:])
           if writes and "/projects/ecookbook/copy" in sys.argv[7:]:
               python_core_issue_mail.initialize(database)
@@ -10220,7 +10264,7 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                           elif "/wiki/" in path:
                               form = form.split(f'<form method="post" action="{path}">')[1].split("</form>")[0]
                               params["revision"] = form.split('name="revision" value="')[1].split('"')[0]
-                          elif (path == "/watchers/watch" or path.endswith("/reaction") or
+                          elif (path in ("/watchers", "/watchers/watch") or path.endswith("/reaction") or
                                 path.startswith("/issues/") and "/watchers" in path):
                               form = form.split(f'<form method="post" action="{html.escape(target)}">')[1].split("</form>")[0]
                               params["revision"] = form.split('name="revision" value="')[1].split('"')[0]

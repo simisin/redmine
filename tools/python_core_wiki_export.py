@@ -19,7 +19,7 @@ from urllib.parse import quote
 from python_catalog import MAX_BODY, LoginRequired, _identity
 from python_core_attachments import add_attachments, author_resolver
 from python_core_downloads import CSP, _disposition
-from python_core_follows import watch_link
+from python_core_follows import watch_link, watcher_link
 from python_core_projects import (
     InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row, query_parameters, resource_snapshot,
 )
@@ -209,11 +209,14 @@ def read_wiki_view(path: Path, route: re.Match[str], query: bytes, nometa: bool,
                 pages[pid]["edit"] = True
             if not download and not version and session:
                 pages[pid]["actions"] = page_actions(db, caller, project, page, session)
-        if session and editor_enabled and project["status"] == 1 and not download and not version:
+        if session and not download and not version and project["status"] == 1:
             if listing:
-                subscription = watch_link(db, caller.uid, "wiki", wiki_id)
-            elif pages[pid].get("edit"):
-                subscription = watch_link(db, caller.uid, "wiki_page", pid)
+                if editor_enabled:
+                    subscription = watch_link(db, caller.uid, "wiki", wiki_id)
+            else:
+                personal = watch_link(db, caller.uid, "wiki_page", pid) if pages[pid].get("edit") else ""
+                delegated = watcher_link(caller, grants, "wiki_page", pid, editor_enabled)
+                subscription = " ".join(filter(None, (personal, delegated)))
         if fmt == "zip":
             zone = user_zone(db, caller.user["id"])
         elif not listing and fmt in ("html", "pdf"):

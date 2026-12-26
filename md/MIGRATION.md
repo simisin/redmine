@@ -884,6 +884,30 @@ Every project must be active and every record visible at submission.
 Reload after a conflict. The server commits the selection atomically and
 accepts only the current user as the subscriber.
 
+### Managing Wiki page and forum topic watchers
+
+On a plugin-free SQLite copy, sign in locally and open a current Wiki page
+or forum topic in an active project. The respective browser Wiki or forum
+mode controls access. In `read` mode, **Watchers** shows the list with the
+corresponding view permission. In `edit` or `edit+files` mode, **Manage
+watchers** allows additions with the add permission and removals with
+both view and delete permissions. Use **Watch** or **Unwatch** for yourself.
+
+The form at `/watchers/new?object_type=wiki_page&object_id=2` manages one
+object. Use `message` for the topic's root message or `issue` for an issue
+with [browser issue watchers](#browser-issue-watchers) enabled. Search by
+name with `q`. The same query on `/watchers/autocomplete_for_user` returns
+checkboxes for visible groups and eligible users. Only viewers of the
+watcher list can see which candidates already watch the object.
+
+Submit up to 100 selections as repeated `watcher[user_ids][]` fields to
+`POST /watchers` with the same object query. To remove a listed watcher,
+append `&user_id={id}` and use `DELETE` or the form's method override.
+Keep the form's CSRF token, revision and page fields. The service checks
+access and all selections in one transaction. Reload on a conflict.
+Changing watchers sends no mail by itself. Subsequent notifications
+remain subject to recipient eligibility checks.
+
 ### Browser issue watchers
 
 Enable [browser issue reads](#browser-issue-reads), set

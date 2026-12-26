@@ -37,6 +37,21 @@ def subscription_url(key, ids):
     return WATCH_PATH + "?" + urlencode({"object_type": key, name: ids}, doseq=True)
 
 
+def watcher_url(key, rid, *, editor=False):
+    path = "/watchers/new" if editor else "/watchers"
+    return path + "?" + urlencode({"object_type": key, "object_id": _id(rid)})
+
+
+def watcher_link(caller, grants, key, rid, writable):
+    view = caller.admin or f"view_{key}_watchers" in grants
+    add = writable and (caller.admin or f"add_{key}_watchers" in grants)
+    if not (view or add):
+        return ""
+    edit = add or writable and (caller.admin or f"delete_{key}_watchers" in grants)
+    label = "Manage watchers" if edit else "Watchers"
+    return f'<a href="{escape(watcher_url(key, rid, editor=True))}">{label}</a>'
+
+
 def watch_link(db, uid, key, rid):
     url = subscription_url(key, [_id(rid)])
     label = "Unwatch" if watching(db, TYPES[key], rid, uid) else "Watch"

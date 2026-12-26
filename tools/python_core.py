@@ -78,6 +78,7 @@ from python_core_news import NEWS_PATH, read_news
 from python_core_queries import QUERY_PATH
 from python_core_browser_relations import RELATION_FORM
 from python_core_browser_watchers import WATCHER_FORM
+from python_core_delegated_watchers import ACTIONS as WATCHER_ACTIONS, delegated_watchers
 from python_core_follows import WATCH_PATH
 from python_core_reactions import REACTION_FORM, content_reaction_route, reaction_request
 from python_core_subscriptions import subscription_request, subscription_types
@@ -272,6 +273,9 @@ class PythonCore:
         if browser_watcher_mode != "off" and not self.browser_issues:
             raise ValueError("Browser watchers require browser issue reads")
         self.browser_watcher_mode = browser_watcher_mode
+        self.watcher_modes = {key: mode for key, mode in (
+            ("issue", browser_watcher_mode), ("message", browser_forum_mode), ("wiki_page", browser_wiki_mode)
+        ) if mode != "off"}
         self.subscription_types = subscription_types(browser_news_mode, browser_wiki_mode,
                                                      browser_forum_mode, browser_watcher_mode)
         if browser_reaction_mode not in ("off", "read", "edit"):
@@ -487,6 +491,7 @@ class PythonCore:
         journal_form = JOURNAL_FORM.fullmatch(path) if self.browser_journals and not header_auth else None
         journal = JOURNAL_API.fullmatch(path) if self.journal_write_mode != "off" else None
         reaction_form = REACTION_FORM.fullmatch(path) if self.browser_reaction_mode == "edit" and not header_auth else None
+        delegated = path in WATCHER_ACTIONS and not header_auth and bool(self.watcher_modes)
         subscription = path == WATCH_PATH and not header_auth and bool(self.subscription_types)
         watcher_form = WATCHER_FORM.fullmatch(path) if self.browser_watcher_mode == "edit" and not header_auth else None
         relation_form = RELATION_FORM.fullmatch(path) if self.browser_relation_mode == "edit" and not header_auth else None
@@ -642,7 +647,7 @@ class PythonCore:
                 bulk = BULK_PATH.fullmatch(path)
         menu = (use_actions or self.issue_mode != "off") and (path == "/issues/context_menu" or menu_watch)
         browser_actions = use_actions and bool(menu or delete_form or bulk)
-        browser_editor = (subscription or browser_query or browser_time or browser_actions or browser_project is not None
+        browser_editor = (delegated or subscription or browser_query or browser_time or browser_actions or browser_project is not None
                           or browser_settings or browser_members or browser_roadmap or browser_files or browser_content or content_reaction)
         if session_issues or self.issue_mode != "off":
             if can_update:
@@ -673,7 +678,8 @@ class PythonCore:
         if linked and reader is read_issue_list and method in ("GET", "HEAD"):
             issue_form = None
             creating = False
-        dynamic = (browser or subscription or content_reaction or reaction_form or journal_diff or quote_form or journal or journal_form or watcher_form
+        dynamic = (browser or delegated or subscription or content_reaction or reaction_form or journal_diff
+                   or quote_form or journal or journal_form or watcher_form
                    or relation_form or search_page or autocomplete
                    or browser_upload or wiki_stream or related or repository or project or action or resource or queries
                    or time_entry or time_issue or linked or relation or membership
@@ -749,7 +755,9 @@ class PythonCore:
             write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
-        if subscription:
+        if delegated:
+            allowed = ("POST", "DELETE") if path == "/watchers" else ("GET", "HEAD")
+        elif subscription:
             allowed = ("GET", "HEAD", "POST", "DELETE")
         elif reaction_form or content_reaction:
             allowed = ("GET", "HEAD", "POST")
@@ -912,7 +920,8 @@ class PythonCore:
             return await respond(405, extra=((b"allow", ", ".join(allowed).encode()),))
         length = 0
         lengths = [v for k, v in headers if k == b"content-length"]
-        optional_body = action or wiki_action or (method == "DELETE" and not (subscription or emails or query_form or delete_form or time_page or admin_page))
+        delete_with_body = delegated or subscription or emails or query_form or delete_form or time_page or admin_page
+        optional_body = action or wiki_action or (method == "DELETE" and not delete_with_body)
         editing = (quote_form or journal_form or journal or browser or emails or account_edit or editor or issue_form or query_form
                    or bulk or delete_form or menu or time_page or wizard or admin_page)
         if (not optional_body and method in ("POST", "PUT", "PATCH", "DELETE")) or resource_write and lengths:
@@ -1166,6 +1175,12 @@ class PythonCore:
                             issues=self.browser_issues, content=local_content, registry=self.registry if use_repository else None,
                         )
                         return await respond(*browser_response(result))
+                    if delegated:
+                        result = await asyncio.to_thread(
+                            delegated_watchers, self.database, session, self.watcher_modes, path,
+                            method, raw_query, headers, bytes(payload),
+                        )
+                        return await respond(*browser_response(result, workspace=session))
                     if subscription:
                         result = await asyncio.to_thread(
                             subscription_request, self.database, session, self.subscription_types,

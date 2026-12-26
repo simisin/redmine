@@ -14650,6 +14650,208 @@ Last & final' WHERE id=1;
             keys.append("_method")
         return {key: form.split(f'name="{key}" value="')[1].split('"')[0] for key in keys}
 
+    def _delegated_login(self):
+        password, credentials = self._browser_content_login()
+        self.db.executescript(WIKI_CONTENT + """
+            ALTER TABLE wiki_pages ADD COLUMN protected INTEGER DEFAULT 0;
+            UPDATE roles SET permissions=permissions || '- :view_members\n- :view_wiki_pages\n- :view_wiki_edits\n'
+                || '- :export_wiki_pages\n- :view_message_watchers\n- :add_message_watchers\n- :delete_message_watchers\n'
+                || '- :view_wiki_page_watchers\n- :add_wiki_page_watchers\n- :delete_wiki_page_watchers\n' WHERE id=9;
+            UPDATE roles SET permissions=permissions || '- :view_wiki_pages\n' WHERE id=8;
+            INSERT INTO users(id,type,status,admin,firstname,lastname,login) VALUES
+                (24,'User',3,0,'Locked','Account','locked'), (25,'Group',1,0,NULL,'Team <B>',NULL);
+            INSERT INTO members(id,user_id,project_id) VALUES(12,25,1);
+            UPDATE wiki_contents SET updated_on='2025-01-01 18:01:03' WHERE page_id=1;
+            DELETE FROM watchers WHERE watchable_type IN ('Board','Message');
+        """)
+        return password, credentials
+
+    def _delegated_client(self, mode="edit"):
+        return self._browser(browser_project_mode="read", browser_wiki_mode=mode, browser_forum_mode=mode)
+
+    def _delegated_form(self, response, action):
+        return self._issue_action_form(response, action.replace("&", "&amp;"))
+
+    async def test_delegated_watcher_read_modes_and_exports(self):
+        password, (oauth, key, _) = self._delegated_login()
+        editor = "/watchers/new?object_type=wiki_page&object_id=2"
+        action = editor.replace("/new", "")
+        base = "/projects/cookbook/wiki/abc"
+        self.db.executescript("INSERT INTO watchers VALUES(50,'WikiPage',2,22)")
+        async with self._browser(browser_project_mode="read") as client:
+            self.assertEqual(404, (await client.get(editor)).status_code)
+        async with self._delegated_client("read") as client:
+            self.assertEqual("/login", (await client.get(editor)).headers["location"])
+            await self._sign_in(client, password)
+            for credentials in (key, oauth):
+                self.assertEqual(404, (await client.get(editor, headers=credentials)).status_code)
+            self.assertEqual(403, (await client.get(editor, headers={"Sec-Fetch-Site": "cross-site"})).status_code)
+            self.assertEqual(200, (await client.head(editor)).status_code)
+            self.assertEqual(405, (await client.get(action)).status_code)
+            self.assertEqual(405, (await client.post(editor)).status_code)
+            for kind in ("board", "news", "issue", "wiki", "enabled_module"):
+                url = editor.replace("wiki_page", kind)
+                self.assertEqual(404, (await client.get(url)).status_code)
+            for suffix in ("&object_id=3", "&object_type=issue", "&user_id=21"):
+                self.assertEqual(400, (await client.get(editor + suffix)).status_code)
+            self.assertIn('href="/watchers/new?object_type=wiki_page&amp;object_id=2">Watchers</a>',
+                          (await client.get(base)).text)
+            for path in (base + "/2", base + ".html", "/projects/cookbook/wiki/export.html"):
+                response = await client.get(path)
+                self.assertEqual(200, response.status_code)
+                self.assertNotIn("/watchers/", response.text)
+            read = await client.get(editor)
+            self.assertIn("QA &amp; Ops (group)", read.text)
+            self.assertNotRegex(read.text, "authenticity_token|Remove|Add watchers")
+            self.assertEqual(403, (await client.get(editor + "&q=Other")).status_code)
+            self.assertEqual(403, (await client.post(action, data={"user_id": "23"})).status_code)
+            self.assertEqual(404, (await client.get("/watchers/new?object_type=message&object_id=2")).status_code)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_wiki_pages\n' WHERE id=9")
+            self.assertNotIn("/watchers/", (await client.get(base)).text)
+            self.assertEqual(403, (await client.get(editor)).status_code)
+
+    async def test_delegated_watcher_users_groups_search_and_revalidation(self):
+        password, _ = self._delegated_login()
+        origin = {"Origin": "https://redmine.example"}
+        action = "/watchers?object_type=wiki_page&object_id=2"
+        editor = action.replace("?", "/new?")
+        picker = action.replace("?", "/autocomplete_for_user?")
+        async with self._delegated_client() as client:
+            await self._sign_in(client, password)
+            page = await client.get(editor)
+            self.assertIn("Team &lt;B&gt; (group)", page.text)
+            self.assertNotIn("Test User", page.text)
+            self.assertIn('name="object_type" value="wiki_page"', page.text)
+            result = await client.get(picker + "&q=User+Other")
+            self.assertIn("Other User", result.text)
+            self.assertNotRegex(result.text, "<form|authenticity_token|Test User|@")
+            for term in ("Locked", "%25", "example.test"):
+                self.assertEqual("", (await client.get(picker + "&q=" + term)).text)
+            fields = self._delegated_form(page, action)
+            self.assertEqual(422, (await client.post(action, headers=origin, data=fields)).status_code)
+            data = fields | {"watcher[user_ids][]": ["23", "25", "25"]}
+            self.assertEqual(403, (await client.post(action, data=data)).status_code)
+            for path in (action.replace("=2", "=1"), action.replace("wiki_page", "message")):
+                self.assertEqual(403, (await client.post(path, headers=origin, data=data)).status_code)
+            self.assertEqual(400, (await client.post(action, headers=origin, data=data | {"extra": "1"})).status_code)
+            self.assertEqual(400, (await client.post(action, headers=origin,
+                                                     data=fields | {"watcher[user_ids][]": ["25"] * 101})).status_code)
+            before = self._watchers()
+            for uid in ("21", "24", "999"):
+                invalid = fields | {"watcher[user_ids][]": ["25", uid]}
+                self.assertEqual(403, (await client.post(action, headers=origin, data=invalid)).status_code)
+                self.assertEqual(before, self._watchers())
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_messages\n' WHERE id=8")
+            self.assertEqual(403, (await client.post(action, headers=origin, data=data)).status_code)
+            self.assertEqual(before, self._watchers())
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_wiki_pages\n' WHERE id=8")
+            self.assertEqual(editor, (await client.post(action, headers=origin, data=data)).headers["location"])
+            for uid in (23, 25):
+                self.assertEqual(1, self._watchers().count(("WikiPage", 2, uid)))
+            self.assertEqual(409, (await client.post(action, headers=origin, data=data)).status_code)
+            self.assertEqual("", (await client.get(picker + "&q=Other")).text)
+            remove = action + "&user_id=23"
+            self.db.executescript("UPDATE users SET status=3 WHERE id=23")
+            page = await client.get(editor)
+            self.assertIn("Cannot view this Wiki page", page.text)
+            fields = self._delegated_form(page, remove)
+            self.assertEqual(403, (await client.post(action + "&user_id=25", headers=origin, data=fields)).status_code)
+            fields.pop("_method")
+            self.assertEqual(302, (await client.request("DELETE", remove, headers=origin, data=fields)).status_code)
+            self.assertNotIn(("WikiPage", 2, 23), self._watchers())
+            self.assertIn(("WikiPage", 2, 25), self._watchers())
+
+    async def test_delegated_watcher_add_only_does_not_disclose_subscriptions(self):
+        password, _ = self._delegated_login()
+        origin = {"Origin": "https://redmine.example"}
+        self.db.executescript("""
+            UPDATE roles SET permissions='---\n- :view_messages\n- :add_message_watchers\n' WHERE id=9;
+            INSERT INTO watchers VALUES(50,'Message',1,23);
+        """)
+        action = "/watchers?object_type=message&object_id=1"
+        editor = action.replace("?", "/new?")
+        async with self._delegated_client() as client:
+            await self._sign_in(client, password)
+            self.assertIn(">Manage watchers</a>", (await client.get("/boards/1/topics/1")).text)
+            self.assertNotIn("class=\"choice\"", (await client.get(editor)).text)
+            self.assertEqual(403, (await client.get(editor + "&watcher_page=2")).status_code)
+            page = await client.get(editor + "&q=Other")
+            self.assertIn("Other User", page.text)
+            self.assertNotRegex(page.text, "Current watchers|Remove|<post>")
+            self.assertIn("First &lt;post&gt;", page.text)
+            self.db.executescript("DELETE FROM watchers WHERE id=50")
+            self.assertEqual(page.text, (await client.get(editor + "&q=Other")).text)
+            fields = self._delegated_form(page, action) | {"watcher[user_ids][]": "23"}
+            for _ in range(2):
+                self.assertEqual(302, (await client.post(action, headers=origin, data=fields)).status_code)
+            self.assertEqual(1, self._watchers().count(("Message", 1, 23)))
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_messages\n' WHERE id=9")
+            self.assertEqual(403, (await client.post(action, headers=origin, data=fields)).status_code)
+
+    async def test_delegated_watcher_forum_delivery_and_revocation(self):
+        password, _ = self._delegated_login()
+        origin = {"Origin": "https://redmine.example"}
+        action = "/watchers?object_type=message&object_id=1"
+        editor = action.replace("?", "/new?")
+        async with self._delegated_client() as client:
+            await self._sign_in(client, password)
+            fields = self._delegated_form(await client.get(editor), action)
+            data = fields | {"watcher[user_ids][]": ["22", "23"]}
+            self.db.executescript("""
+                CREATE UNIQUE INDEX collision ON watchers(watchable_id) WHERE watchable_type='Message';
+            """)
+            self.assertEqual(503, (await client.post(action, headers=origin, data=data)).status_code)
+            self.assertNotIn(("Message", 1, 22), self._watchers())
+            self.db.executescript("DROP INDEX collision")
+            self.assertEqual(302, (await client.post(action, headers=origin, data=data)).status_code)
+            self.assertIsNone(self.db.execute("SELECT 1 FROM python_forum_notifications").fetchone())
+            topic = "/boards/1/topics/1"
+            reply = topic + "/replies"
+            values = self._issue_action_form(await client.get(topic), reply)
+            values.update({"reply[subject]": "Notice", "reply[content]": "Hello"})
+            self.assertEqual(302, (await client.post(reply, headers=origin, data=values)).status_code)
+            self.assertEqual([(23,)], self.db.execute("SELECT user_id FROM python_forum_notifications").fetchall())
+            for uid in (23, 22):
+                remove = action + f"&user_id={uid}"
+                fields = self._delegated_form(await client.get(editor), remove)
+                self.assertEqual(302, (await client.post(remove, headers=origin, data=fields)).status_code)
+            self.db.executescript("UPDATE settings SET value='1' WHERE name='rest_api_enabled'")
+            self.assertIsNone(forum_mail.queue.claim(self.path)[1])
+
+    async def test_delegated_watcher_stale_page_and_revoked_access(self):
+        password, _ = self._delegated_login()
+        origin = {"Origin": "https://redmine.example"}
+        with self.db:
+            self.db.executemany("INSERT INTO users(id,type,status,admin,lastname) VALUES(?,'Group',1,0,?)",
+                                [(n, f"Team {n}") for n in range(100, 305)])
+            self.db.executemany("INSERT INTO watchers(watchable_type,watchable_id,user_id) VALUES('WikiPage',2,?)",
+                                [(n,) for n in range(100, 202)])
+        action = "/watchers?object_type=wiki_page&object_id=2"
+        editor = action.replace("?", "/new?")
+        remove = action + "&user_id=201"
+        async with self._delegated_client() as client:
+            await self._sign_in(client, password)
+            listing = await client.get(editor + "&q=Team")
+            self.assertIn("object_id=2&amp;watcher_page=2#watchers", listing.text)
+            self.assertIn("object_id=2&amp;q=Team&amp;offset=100", listing.text)
+            second = await client.get(editor + "&watcher_page=2")
+            fields = self._delegated_form(second, remove)
+            self.assertEqual("2", fields["watcher_page"])
+            wrong = fields | {"watcher_page": "1"}
+            self.assertEqual(409, (await client.post(remove, headers=origin, data=wrong)).status_code)
+            self.db.executescript("UPDATE wiki_pages SET title='Renamed' WHERE id=2")
+            self.assertEqual(409, (await client.post(remove, headers=origin, data=fields)).status_code)
+            self.db.executescript("UPDATE roles SET permissions='---\n- :view_wiki_pages\n- :view_wiki_page_watchers\n' WHERE id=9")
+            self.assertEqual(403, (await client.post(remove, headers=origin, data=fields)).status_code)
+            self.assertNotIn("Remove", (await client.get(editor)).text)
+            self.db.executescript("UPDATE projects SET status=5 WHERE id=1")
+            self.assertEqual(403, (await client.get(editor)).status_code)
+            self.db.executescript("UPDATE projects SET status=1,is_public=0 WHERE id=1; DELETE FROM member_roles WHERE member_id=1")
+            self.assertIn((await client.get(editor)).status_code, (403, 404))
+            self.db.executescript("DELETE FROM tokens WHERE action='session'")
+            self.assertEqual(401, (await client.post(remove, headers=origin, data=fields)).status_code)
+            self.assertIn(("WikiPage", 2, 201), self._watchers())
+
     async def test_browser_watcher_modes_and_issue_access(self):
         password, (_, key) = self._browser_watcher_login()
         url = "/issues/1/watchers"
