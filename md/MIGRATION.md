@@ -706,6 +706,22 @@ If another edit changed the visible relations, reload after HTTP 409.
 For a partially valid batch, HTTP 422 shows how many links were saved
 and which entries failed. Review the current list before retrying.
 
+### Browser issue reactions
+
+Enable [browser issue reads](#browser-issue-reads), set
+`REDMINE_PYTHON_CORE_BROWSER_REACTION_MODE` and restart the Python service.
+The default is `off`. Disabling reactions in Redmine hides them in both modes.
+
+- `read` shows likes on the issue and visible history entries. Counts include
+  only users visible to you. Hover over the count for up to ten recent names.
+- `edit` lets you choose **Like** or **Liked** on an active project.
+  Confirm the action on a separate page to add or remove your own like.
+  Closed projects remain read-only.
+
+The confirmation page checks access again when saving. If the subject, history
+entry or your reaction changed, HTTP 409 asks you to review the issue again.
+This setting does not enable REST writes or reactions on news and forums.
+
 ### Browser issue watchers
 
 Enable [browser issue reads](#browser-issue-reads), set

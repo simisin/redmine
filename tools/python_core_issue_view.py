@@ -19,6 +19,7 @@ from python_core_issue_updates import issue_source
 from python_core_issues import project_access, read_issues
 from python_core_journal_editor import can_edit_note
 from python_core_projects import InvalidProjectQuery, ProjectNotFound, ProjectUnavailable, project_row
+from python_core_reactions import prepare_reactions
 from python_core_resources import project_wiki, resource_permissions
 from python_core_time_writes import _loggable
 from python_core_wiki_attachments import image_index, prepare_images
@@ -37,6 +38,10 @@ header p{margin:.35rem 0;color:#425b70;font-weight:600}h1{margin:.5rem 0 1rem}
 dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(12rem,100%),1fr));gap:1rem;
 padding:1rem 1.25rem;background:#f1f6fa;border-radius:.6rem}
 dt{font-size:.875rem;color:#425b70}dd{margin:0;font-weight:600;overflow-wrap:anywhere}
+.reaction{display:inline-block;padding:.25rem .7rem;margin:.4rem .6rem .4rem 0;
+border:1px solid #9ab2c5;border-radius:1rem;font-size:.9rem;font-weight:600}
+.reaction.mine{background:#d6f4ee;border-color:#167166;color:#064c45}
+header .reaction{margin-left:.5rem}
 progress{vertical-align:middle;max-width:55%;margin-right:.6rem;accent-color:#12675c}
 .wiki{display:flow-root;overflow-x:auto}.wiki h1{font-size:1.4rem}.wiki h2{font-size:1.2rem}
 section{margin-top:2rem}article{margin:0;padding:1rem}
@@ -118,6 +123,7 @@ def _history(issue, statuses, fragments, file_labels):
         if entry["private_notes"]:
             parts.append(' <span class="private">Private</span>')
         parts.append(f'<time datetime="{stamp}">{date}</time>')
+        parts.append(entry.get("reaction", ""))
         if entry.get("quotable"):
             parts.append(f'<a href="/issues/{issue["id"]}/quoted?journal_id={entry["id"]}">Quote</a> ')
         if entry.get("editable") and (entry["notes"] or "").strip():
@@ -148,12 +154,14 @@ def _wiki_context(db, caller, pid, texts, downloads, thumbnails):
     return links, includes, resolve_recent(db, caller, project, sources)
 
 
-def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode, journal_edits, browser, query,
+def _prepare(db, caller, issue, language, *, access, relation_mode, watcher_mode, reaction_mode, journal_edits, browser, query,
              wiki_enabled, downloads, thumbnails, editor_enabled, creation_enabled, time_enabled, time_writable, repository_enabled):
     pid = issue["project"]["id"]
     if journal_edits and db.execute("SELECT 1 FROM projects WHERE id=? AND status=1", (pid,)).fetchone():
         for entry in issue["journals"]:
             entry["editable"] = can_edit_note(access, pid, entry.get("user", {}).get("id"))
+    if browser and reaction_mode != "off":
+        prepare_reactions(db, caller, issue, reaction_mode)
     if watcher_mode != "off":
         issue["watcher_panel"] = watcher_panel(db, access, issue, watcher_mode, query)
     if relation_mode != "off":
@@ -255,7 +263,8 @@ def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails,
     parts = [
         _start(f'{reference} · {issue["subject"]}', STYLE),
         f'<header>{nav}<p>{escape(issue["project"]["name"])} · {escape(reference)}{badge}</p><h1>{subject}</h1>',
-        f'<progress aria-label="Progress" max="100" value="{ratio}"></progress>{ratio}% complete</header><dl>',
+        f'<progress aria-label="Progress" max="100" value="{ratio}"></progress>{ratio}% complete',
+        issue.get("reaction", ""), "</header><dl>",
     ]
     attrs, file_labels = custom
     for label, value in (*_fields(issue), *attrs):
@@ -310,11 +319,12 @@ def _summary(issue, statuses, fragments, downloads, actions, custom, thumbnails,
 def read_issue_view(path, route, query, nometa, origin, thumbnails, language, *,
                     credential, downloads, wiki_enabled=False, editor_enabled=False, creation_enabled=False,
                     time_enabled=False, time_writable=False, repository_enabled=False, relation_mode="off",
-                    watcher_mode="off", journal_edits=False, session=None):
+                    watcher_mode="off", reaction_mode="off", journal_edits=False, session=None):
     if query and (not session or watcher_mode == "off"):
         raise InvalidProjectQuery
     includes = b"include=children,journals" + (b",attachments" if downloads else b"")
-    prepare = partial(_prepare, browser=session is not None, journal_edits=journal_edits, relation_mode=relation_mode, watcher_mode=watcher_mode,
+    prepare = partial(_prepare, browser=session is not None, reaction_mode=reaction_mode,
+                      journal_edits=journal_edits, relation_mode=relation_mode, watcher_mode=watcher_mode,
                       query=query, wiki_enabled=wiki_enabled, downloads=downloads, thumbnails=thumbnails,
                       editor_enabled=editor_enabled, creation_enabled=creation_enabled,
                       time_enabled=time_enabled, time_writable=time_writable, repository_enabled=repository_enabled)

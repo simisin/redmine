@@ -76,6 +76,7 @@ from python_core_news import NEWS_PATH, read_news
 from python_core_queries import QUERY_PATH
 from python_core_browser_relations import RELATION_FORM
 from python_core_browser_watchers import WATCHER_FORM
+from python_core_reactions import REACTION_FORM
 from python_core_journal_actions import JOURNAL_DIFF, QUOTE_FORM
 from python_core_journal_editor import JOURNAL_API, JOURNAL_FORM, JOURNAL_LIMIT, update_journal
 from python_core_relation_writes import change_relation
@@ -152,6 +153,7 @@ class PythonCore:
                  browser_dashboard_mode: str = "off", browser_issue_mode: str = "off",
                  browser_gantt_preference_mode: str = "off", browser_relation_mode: str = "off",
                  browser_journal_mode: str = "off", journal_write_mode: str = "off",
+                 browser_reaction_mode: str = "off",
                  browser_watcher_mode: str = "off", browser_agile_mode: str = "off",
                  browser_issue_write_mode: str = "off", browser_issue_file_mode: str = "off",
                  browser_time_mode: str = "off", browser_query_mode: str = "off",
@@ -265,6 +267,11 @@ class PythonCore:
         if browser_watcher_mode != "off" and not self.browser_issues:
             raise ValueError("Browser watchers require browser issue reads")
         self.browser_watcher_mode = browser_watcher_mode
+        if browser_reaction_mode not in ("off", "read", "edit"):
+            raise ValueError("Invalid browser reaction mode")
+        if browser_reaction_mode != "off" and not self.browser_issues:
+            raise ValueError("Browser reactions require browser issue reads")
+        self.browser_reaction_mode = browser_reaction_mode
         if browser_journal_mode not in ("off", "edit") or browser_journal_mode == "edit" and not self.browser_issues:
             raise ValueError("Browser journal editing requires browser issue reads")
         self.browser_journals = browser_journal_mode == "edit"
@@ -467,6 +474,7 @@ class PythonCore:
         header_auth = any(k in (b"authorization", b"x-redmine-api-key") for k, _ in headers)
         journal_form = JOURNAL_FORM.fullmatch(path) if self.browser_journals and not header_auth else None
         journal = JOURNAL_API.fullmatch(path) if self.journal_write_mode != "off" else None
+        reaction_form = REACTION_FORM.fullmatch(path) if self.browser_reaction_mode == "edit" and not header_auth else None
         watcher_form = WATCHER_FORM.fullmatch(path) if self.browser_watcher_mode == "edit" and not header_auth else None
         relation_form = RELATION_FORM.fullmatch(path) if self.browser_relation_mode == "edit" and not header_auth else None
         use_projects = bool(self.browser_projects) and not header_auth
@@ -649,7 +657,8 @@ class PythonCore:
         if linked and reader is read_issue_list and method in ("GET", "HEAD"):
             issue_form = None
             creating = False
-        dynamic = (browser or journal_diff or quote_form or journal or journal_form or watcher_form or relation_form or search_page or autocomplete
+        dynamic = (browser or reaction_form or journal_diff or quote_form or journal or journal_form or watcher_form
+                   or relation_form or search_page or autocomplete
                    or browser_upload or wiki_stream or related or repository or project or action or resource or queries
                    or time_entry or time_issue or linked or relation or membership
                    or role or group or group_users or user or account or account_form or emails or fields or watcher or binary or download
@@ -665,7 +674,8 @@ class PythonCore:
             self.browser_schedules or reader in (read_issue_list, read_issue_view)
         )
         browser_form = issue_form if session_issues and path != "/issues" else None
-        browser_route = (journal_diff or quote_form or journal_form or watcher_form or relation_form or browser_gantt_save or browser_agile or browser_form
+        browser_route = (reaction_form or journal_diff or quote_form or journal_form or watcher_form or relation_form
+                         or browser_gantt_save or browser_agile or browser_form
                          or (linked if browser_issue else None))
         if browser_issue and not browser_form and method not in ("GET", "HEAD"):
             return await respond(405, extra=((b"allow", b"GET, HEAD"),))
@@ -723,7 +733,9 @@ class PythonCore:
             write_mode = self.attachment_write_mode
         resource_write = write_mode != "off" and method not in ("GET", "HEAD")
         allowed = ("GET", "HEAD")
-        if quote_form:
+        if reaction_form:
+            allowed = ("GET", "HEAD", "POST")
+        elif quote_form:
             allowed = ("POST",) if quote_form["reply"] else ("GET", "HEAD", "POST")
         elif journal_diff:
             allowed = ("GET", "HEAD")
@@ -1204,7 +1216,7 @@ class PythonCore:
                             self.browser_agile_mode, self.browser_writes, method, bytes(payload), self.files, self.thumbnails,
                             repository_enabled=use_repository, gantt_preferences=self.browser_gantt_preferences,
                             relation_mode=self.browser_relation_mode, watcher_mode=self.browser_watcher_mode,
-                            journal_edits=self.browser_journals,
+                            journal_edits=self.browser_journals, reaction_mode=self.browser_reaction_mode,
                         )
                         return await respond(status, content, extra)
                     if browser:
@@ -1710,6 +1722,7 @@ def create_app() -> PythonCore:
         browser_issue_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_ISSUE_MODE", "off"),
         browser_journal_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_JOURNAL_MODE", "off"),
         journal_write_mode=os.environ.get("REDMINE_PYTHON_CORE_JOURNAL_WRITE_MODE", "off"),
+        browser_reaction_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_REACTION_MODE", "off"),
         browser_watcher_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_WATCHER_MODE", "off"),
         browser_relation_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_RELATION_MODE", "off"),
         browser_gantt_preference_mode=os.environ.get("REDMINE_PYTHON_CORE_BROWSER_GANTT_PREFERENCE_MODE", "off"),

@@ -16,6 +16,7 @@ from python_core_browser_sessions import (
     password_due, rotate_session, session_user, settings,
 )
 from python_core_browser_relations import RELATION_FORM, relation_request
+from python_core_reactions import REACTION_FORM, reaction_request
 from python_core_browser_watchers import WATCHER_FORM, watcher_request
 from python_core_journal_actions import JOURNAL_DIFF, QUOTE_FORM, journal_diff, quote_request
 from python_core_journal_editor import JOURNAL_FORM, journal_request
@@ -272,7 +273,7 @@ def browser_wiki_request(database, session, route, method, query, headers, body,
 
 def browser_issue_request(database, session, route, query, headers, language, agile_mode, writes, method, body,
                           files, thumbnails, *, repository_enabled=False, gantt_preferences=False, relation_mode="off",
-                          watcher_mode="off", journal_edits=False):
+                          watcher_mode="off", reaction_mode="off", journal_edits=False):
     host = session.host
     downloads = session.issue_files != "off"
     if not downloads:
@@ -302,6 +303,8 @@ def browser_issue_request(database, session, route, query, headers, language, ag
             return browser_response(quote_request(database, session, route, method, query, headers, body, language))
         elif route.re is JOURNAL_FORM and journal_edits:
             return browser_response(journal_request(database, session, route, method, headers, body))
+        elif route.re is REACTION_FORM and reaction_mode == "edit":
+            return browser_response(reaction_request(database, session, route, method, query, headers, body))
         elif route.re is WATCHER_FORM and watcher_mode == "edit":
             return browser_response(watcher_request(database, session, route, method, query, headers, body))
         elif route.re is RELATION_FORM and relation_mode == "edit":
@@ -309,6 +312,7 @@ def browser_issue_request(database, session, route, query, headers, language, ag
         elif route.re is ISSUE_VIEW_PATH:
             doc = read_issue_view(*args, credential=None, session=session, downloads=downloads,
                                   relation_mode=relation_mode, watcher_mode=watcher_mode, journal_edits=journal_edits,
+                                  reaction_mode=reaction_mode,
                                   repository_enabled=repository_enabled,
                                   time_enabled=session.time_mode != "off", time_writable=session.time_writable,
                                   editor_enabled="update" in writes, creation_enabled="create" in writes)
