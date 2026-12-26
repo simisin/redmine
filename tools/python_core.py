@@ -1630,14 +1630,13 @@ class PythonCore:
                                                  query_writes=_accepts(self.query_write_mode, header),
                                                  preferences_enabled=_accepts(self.preference_write_mode, header))
                             elif issue_view:
-                                reader = partial(reader, repository_enabled=_accepts(self.repository_mode, header),
+                                reader = partial(reader, files=self.files if _accepts(self.download_mode, header) else None,
+                                                 repository_enabled=_accepts(self.repository_mode, header),
                                                  wiki_enabled=_accepts(self.wiki_mode, header),
                                                  time_enabled=_accepts(self.time_entry_mode, header),
                                                  time_writable=_accepts(self.time_entry_write_mode, header),
                                                  editor_enabled=_accepts(self.issue_update_mode, header),
-                                                 creation_enabled=_accepts(self.issue_write_mode, header),
-                                                 downloads=self.files is not None
-                                                 and _accepts(self.download_mode, header))
+                                                 creation_enabled=_accepts(self.issue_write_mode, header))
                             elif reader is read_wiki_view:
                                 reader = partial(reader, issue_links=_accepts(self.issue_mode, header),
                                                  editor_enabled=_accepts(self.wiki_write_mode, header),

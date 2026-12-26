@@ -677,6 +677,24 @@ formats descriptions and notes. Change summaries use the Python history
 presentation and omit previous and new values for descriptions and long text. Wiki includes and embedded attachments are unavailable in feeds.
 The standalone limits of 256 rows and 8 MiB of output apply.
 
+### Issue PDF export
+
+Select **PDF** on an issue or request `GET /issues/{id}.pdf` with the
+configured issue read credentials. HEAD returns the same download headers.
+Local browser sessions work with REST disabled. The filename combines the
+project identifier and issue number.
+
+The portrait report includes visible ancestors, subtasks, related issues,
+fields and history. Dates in the history use the viewer’s time zone. The
+report follows the viewer’s comment order and omits before and after values
+for long text. Associated revisions require repository reads and permission
+to see changesets. Attachment listings and inline images require file reads.
+Only referenced images from the same issue with verified local storage and
+a matching SHA-256 digest can be embedded. The isolated worker has a 4 MiB
+source image budget and an 8 MiB output limit. External images and Wiki
+includes are unavailable. Use the same renderer installation as for Wiki
+exports and install fonts for the languages used by the project.
+
 ### Browser Gantt and calendar
 
 Set `REDMINE_PYTHON_CORE_BROWSER_ISSUE_MODE=read+schedule` to add schedule

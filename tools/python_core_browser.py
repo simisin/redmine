@@ -310,7 +310,8 @@ def browser_issue_request(database, session, route, query, headers, language, ag
         elif route.re is RELATION_FORM and relation_mode == "edit":
             return browser_response(relation_request(database, session, route, method, query, headers, body, language))
         elif route.re is ISSUE_VIEW_PATH:
-            doc = read_issue_view(*args, credential=None, session=session, downloads=downloads,
+            doc = read_issue_view(*args, credential=None, session=session,
+                                  files=files if downloads else None,
                                   relation_mode=relation_mode, watcher_mode=watcher_mode, journal_edits=journal_edits,
                                   reaction_mode=reaction_mode,
                                   repository_enabled=repository_enabled,

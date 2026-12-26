@@ -5952,6 +5952,39 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
     token&.destroy!
   end
 
+  test 'native issue PDF snapshot matches Rails fields, family, relations and journal order' do
+    user = User.find(2)
+    token = Token.create!(:user => user, :action => 'api')
+    log_user('jsmith', 'jsmith')
+    child = Issue.generate!(:project_id => 1, :author_id => user.id, :tracker_id => 1,
+                            :subject => 'Report child', :parent_issue_id => 1)
+    issues = [Issue.find(1), Issue.find(3), child.reload]
+    paths = issues.map {|issue| "/issues/#{issue.id}.pdf"}
+    results = native_responses(paths, :auth_headers => {'X-Redmine-API-Key' => token.value})
+    issues.zip(paths, results).each do |issue, path, result|
+      get path
+      assert_response :success
+      assert response.body.start_with?('%PDF')
+      assert_equal 200, result['status'], path
+      filename = "#{issue.project.identifier}-#{issue.id}.pdf"
+      assert_include filename, response.headers['Content-Disposition']
+      assert_include filename, result['headers']['content-disposition']
+      report = result.fetch('issue_report')
+      assert_equal issue.subject, report['subject']
+      assert_equal issue.status.name, report['attributes'].to_h['Status']
+      assert_equal issue.ancestors.visible(user).map(&:id), report['parents'].pluck('id')
+      assert_equal issue.descendants.visible(user).sort_by(&:lft).map(&:id), report['children'].pluck('id')
+      peers = issue.relations.map {|r| r.other_issue(issue)}.select {|peer| peer.visible?(user)}
+      assert_equal peers.map(&:id).sort, report['related'].pluck('id').sort
+      journals = issue.visible_journals_with_index(user)
+      journals.reverse! if user.wants_comments_in_reverse_order?
+      assert_equal journals.map(&:indice), report['journals'].pluck('index')
+      assert_equal issue.attachments.map(&:filename).sort, report['attachments'].pluck('filename').sort
+    end
+  ensure
+    token&.destroy!
+  end
+
   test 'native issue atom matches Rails list, changes and individual history events' do
     token = Token.create!(:user => User.find(2), :action => 'api')
     headers = {'X-Redmine-API-Key' => token.value}
@@ -9965,6 +9998,10 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                            news_mode=mode, document_mode=mode, file_mode=mode, attachment_mode=mode,
                            file_write_mode=mode, document_attachment_mode=mode,
                            search_mode=mode, catalog_mode=mode, user_index_mode=mode, custom_field_mode=mode)
+          # Inspect the authorized report before the optional PDF worker. The Python suite runs the worker.
+          if any(path.startswith("/issues/") and path.endswith(".pdf") for path in sys.argv[7:]):
+              import python_core_issue_pdf
+              python_core_issue_pdf._render = lambda payload: json.dumps(payload["issue_pdf"]).encode()
           output = []
           headers = [(b"host", b"www.example.com")]
           if credentials:
@@ -10320,6 +10357,8 @@ class Redmine::ApiTest::PythonCoreTest < Redmine::ApiTest::Base
                       result["directory_body"] = response.decode()
                   if "/email_addresses" in path or path in ("/my", "/my/account", "/my/page", "/projects/ecookbook") or path.endswith(("/activity", "/activity.atom")):
                       result["dashboard_html"] = response.decode()
+                  if path.startswith("/issues/") and path.endswith(".pdf") and result["status"] == 200:
+                      result["issue_report"] = json.loads(response)
                   if "/issues" in path and path.endswith(".atom"):
                       result["issue_atom"] = response.decode()
                   if (path.startswith("/issues/") and path[8:].isdigit() or path == "/issues/1/edit" or

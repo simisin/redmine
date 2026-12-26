@@ -5210,6 +5210,131 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         """)
         return credentials
 
+    async def test_browser_issue_pdf_history_permissions_and_download(self):
+        password, _ = self._browser_issue_login()
+        self.db.executescript("""
+            UPDATE settings SET value='0' WHERE name='rest_api_enabled';
+            UPDATE users SET language='ja' WHERE id=21;
+            UPDATE trackers SET fields_bits=1;
+            INSERT INTO journal_details VALUES(6,1,'attr','description','Earlier body','Later body');
+        """)
+        path = "/issues/1.pdf"
+        async with self._browser(browser_issue_mode="read") as client:
+            self.assertEqual("/login", (await client.get(path)).headers["location"])
+            await self._sign_in(client, password)
+            detail = await client.get("/issues/1")
+            self.assertIn('href="/issues/1.pdf"', detail.text)
+            self.assertIn("allow-downloads", detail.headers["content-security-policy"])
+            self.assertNotIn("img-src", detail.headers["content-security-policy"])
+            with patch("python_core_issue_pdf._render", wraps=release_render) as worker:
+                response = await client.get(path)
+                self.assertEqual(200, response.status_code)
+                payload, = worker.call_args.args
+            self.assertTrue(response.content.startswith(b"%PDF-"))
+            self.assertEqual("application/pdf", response.headers["content-type"])
+            self.assertIn('attachment; filename="cookbook-1.pdf"', response.headers["content-disposition"])
+            self.assertEqual("private, no-store", response.headers["cache-control"])
+            self.assertNotRegex(json.dumps(payload), "Restricted|Hidden issue|Earlier body|Later body|info.pdf")
+            report = payload["issue_pdf"]
+            self.assertEqual("履歴", report["headings"]["history"])
+            self.assertIn("ステータス", report["journals"][1]["changes"])
+            self.assertIn("次のチケットに先行", report["journals"][0]["changes"])
+            self.assertIn("を更新", report["journals"][1]["changes"])
+            self.assertNotIn("担当者", dict(report["attributes"]))
+            self.assertIn("作業時間", dict(report["attributes"]))
+            self.assertEqual([5], [c["id"] for c in report["children"]])
+            self.assertIn(5, [p["id"] for p in report["related"]])
+            self.assertEqual([4, 2, 1], [j["index"] for j in report["journals"]])
+            self.assertTrue(report["journals"][-1]["private"])
+            self.assertEqual("Private note", payload["markup"]["blocks"]["journal-2"])
+            head = await client.head(path)
+            self.assertEqual((200, b""), (head.status_code, head.content))
+            self.assertEqual(405, (await client.post(path)).status_code)
+            self.assertEqual(400, (await client.get(path + "?key=secret")).status_code)
+            self.assertEqual(403, (await client.get("/issues/2.pdf")).status_code)
+            self.assertEqual(404, (await client.get("/issues/999.pdf")).status_code)
+            self.db.executescript("UPDATE roles SET permissions='--- []' WHERE id=9")
+            self.assertEqual(403, (await client.get(path)).status_code)
+
+    async def test_issue_pdf_ancestors_revisions_fields_and_scopes(self):
+        _, (oauth, key) = self._browser_issue_login()
+        self.db.executescript("""
+            UPDATE roles SET permissions='---\n- :view_issues\n- :view_changesets\n' WHERE id=9;
+            INSERT INTO enabled_modules(project_id,name) VALUES(1,'repository');
+            INSERT INTO repositories VALUES(1,1),(2,2);
+            INSERT INTO changesets VALUES(1,1,'abc',21,'Review <script>','2025-01-03'),
+                (2,2,'def',21,'Other repository','2025-01-04');
+            INSERT INTO changesets_issues VALUES(1,5),(2,5);
+            INSERT INTO custom_fields(id,type,position,name,visible,is_for_all,multiple,field_format,format_store)
+                VALUES(170,'IssueCustomField',1,'Notes',1,1,0,'text','---\n:full_width_layout: "1"\n:text_formatting: full\n');
+            INSERT INTO custom_fields(id,type,position,name,visible,is_for_all,multiple,field_format)
+                VALUES(171,'IssueCustomField',2,'A long custom field name that does not fit the facts grid',1,1,0,'string');
+            INSERT INTO custom_fields_trackers VALUES(170,1),(170,2),(171,2);
+            INSERT INTO custom_values(customized_type,customized_id,custom_field_id,value)
+                VALUES('Issue',5,170,'**Decision**'),('Issue',5,171,'Short text');
+        """)
+        path = "/issues/5.pdf"
+        async with self._my_page_client(repository_mode="oauth+api-key", registry=self.path.parent / "registry",
+                                        mirror_root=self.path.parent) as client:
+            self.assertEqual(401, (await client.get(path)).status_code)
+            with patch("python_core_issue_pdf._render", wraps=release_render) as worker:
+                response = await client.get(path, headers=key)
+                self.assertEqual(200, response.status_code)
+                payload, = worker.call_args.args
+                report = payload["issue_pdf"]
+                self.assertEqual([1], [row["id"] for row in report["parents"]])
+                self.assertEqual(["abc"], [row["revision"] for row in report["revisions"]])
+                self.assertNotIn("Spent time", dict(report["attributes"]))
+                self.assertEqual("**Decision**", payload["markup"]["blocks"]["custom-170"])
+                self.assertEqual("Short text", report["wide"][1][2])
+                self.assertEqual("Precedes", report["related"][0]["relation"])
+                self.assertEqual(2, report["related"][0]["delay"])
+                self.db.executescript("UPDATE issues SET is_private=1,author_id=23,assigned_to_id=NULL WHERE id=1")
+                response = await client.get(path, headers=oauth)
+                self.assertEqual(200, response.status_code)
+                report = worker.call_args.args[0]["issue_pdf"]
+                for name in ("parents", "related", "revisions"):
+                    self.assertEqual([], report[name], name)
+            self.db.executescript("UPDATE oauth_access_tokens SET scopes='view_project'")
+            self.assertEqual(403, (await client.get(path, headers=oauth)).status_code)
+
+    async def test_issue_pdf_verified_inline_images_and_file_scope(self):
+        _, (oauth, key) = self._browser_issue_login()
+        files = self._field_storage()
+        data = (Path(__file__).resolve().parents[1] / "test/fixtures/files/2010/11/101123161450_testfile_1.png").read_bytes()
+        image = files / "261201010101_map.png"
+        image.write_bytes(data)
+        image.chmod(0o600)
+        self.db.executescript("""
+            UPDATE settings SET value='common_mark' WHERE name='text_formatting';
+            UPDATE issues SET description='![Map](map.png) ![External](https://example.invalid/test.png)' WHERE id=1;
+            UPDATE attachments SET container_type='WikiPage',filename='map.png' WHERE id=3;
+        """)
+        with self.db:
+            self.db.execute("UPDATE attachments SET filename='map.png',disk_filename=?,disk_directory='',"
+                            "filesize=?,digest=? WHERE id=1", (image.name, len(data), hashlib.sha256(data).hexdigest()))
+        path = "/issues/1.pdf"
+        async with self._my_page_client(download_mode="oauth", files=files) as client:
+            with patch("python_core_issue_pdf._render", wraps=release_render) as worker:
+                result = await client.get(path, headers=key)
+                self.assertEqual(200, result.status_code)
+                self.assertNotIn(b"/Subtype /Image", result.content)
+                self.assertFalse(worker.call_args.args[0]["issue_pdf"]["attachments"])
+                result = await client.get(path, headers=oauth)
+                self.assertEqual(200, result.status_code)
+                self.assertIn(b"/Subtype /Image", result.content)
+                payload, = worker.call_args.args
+                self.assertEqual([2, 1], [a["id"] for a in payload["issue_pdf"]["attachments"]])
+                self.assertNotIn("content_url", payload["issue_pdf"]["attachments"][0])
+                self.assertEqual(1, payload["markup"]["images"]["map.png"]["id"])
+                self.assertNotIn(b"example.invalid", result.content)
+                image.write_bytes(b"x" * len(data))
+                self.assertEqual(503, (await client.get(path, headers=oauth)).status_code)
+                self.db.executescript("UPDATE attachments SET container_id=5 WHERE id=1")
+                result = await client.get(path, headers=oauth)
+                self.assertEqual(200, result.status_code)
+                self.assertNotIn(b"/Subtype /Image", result.content)
+
     async def test_browser_issue_atom_history_and_scope(self):
         password, _ = self._browser_issue_login()
         self.db.executescript("""
