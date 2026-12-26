@@ -732,6 +732,28 @@ the current session, issue visibility and permissions. A batch with an
 ineligible selection is rejected in full. The existing REST watcher API
 continues to skip ineligible entries.
 
+### Comparing changes and quoting replies
+
+[Browser issue reads](#browser-issue-reads) expose **View changes** on
+description and visible long text field changes. Open
+`/journals/{id}/diff` for a description or use the link containing the
+specific `detail_id`. The comparison checks access to the issue, note
+and field again. Inline additions are underlined and removals struck out.
+If a repeated passage exceeds the word comparison limit, the page shows
+the complete before and after text.
+
+With browser issue updates enabled and permission to add notes, select
+**Quote** on a description or visible note. The reply starts with the
+author and, for a journal, the original note number. Full quotes replace
+preformatted blocks with `[...]`. Select a passage or trim the original
+text to a contiguous excerpt and choose **Rebuild quote** before editing
+your draft. This replaces the draft without publishing it. Only **Post
+reply** writes the new note. Keep the complete reply within 48 KiB of UTF-8.
+
+Replies to private notes require permission to set private notes and stay
+private. Reload the issue after a conflict if the source or issue changed.
+The reply uses the normal issue update transaction and notification rules.
+These actions use local sessions on plugin-free SQLite.
 ### Editing issue notes
 
 Enable [browser issue reads](#browser-issue-reads) and set

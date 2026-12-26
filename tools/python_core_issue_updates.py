@@ -5,11 +5,11 @@ from datetime import UTC, datetime
 import re
 
 from python_catalog import WriteOperation
-from python_core_content_writes import _bind, _content_settings, _text_field, _uploads
+from python_core_content_writes import _bind, _content_settings, _uploads
 from python_core_field_files import FieldFiles
 from python_core_issue_fields import check_custom, custom_controls
 from python_core_issue_form import can_edit, check_submission
-from python_core_issue_includes import _allowed_statuses, _rows, workflow_roles
+from python_core_issue_includes import _allowed_statuses, _rows, issue_prose, workflow_roles
 from python_core_duplicates import close_duplicates, duplicate_closures
 from python_core_issue_moves import (
     after_project_change, allowed, destination, editable, move_subtasks, prepare_subtasks,
@@ -160,7 +160,10 @@ def _save(db, storage, project, access, issue, attrs, values, fields, tracker, s
         time_files.bind(tid)
         if settings.get("webhooks_enabled") == "1":
             enqueue_time_entry(db, project, tid)
-    notes = _text_field(attrs.get("notes", ""))
+    try:
+        notes = issue_prose(attrs.get("notes", ""), True)
+    except ValueError as exc:
+        raise InvalidProjectQuery from exc
     has_notes = bool(notes and notes.strip())
     private = has_notes and flag_value(attrs.get("private_notes"))
     removals = _removals(db, iid, attrs.get("deleted_attachment_ids", []))

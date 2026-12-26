@@ -218,7 +218,7 @@ def _allowed_statuses(db: sqlite3.Connection, access: Access, item: dict, *, tra
         })
 
 
-def _journal_details(db: sqlite3.Connection, access: Access, roles: list, journals: list, *, extended_prose=False) -> dict:
+def _journal_details(db: sqlite3.Connection, access: Access, roles: list, journals: list, *, extended_prose=False, links=False) -> dict:
     details = defaultdict(list)
     if not journals:
         return details
@@ -226,7 +226,7 @@ def _journal_details(db: sqlite3.Connection, access: Access, roles: list, journa
     journal_ids = [_id(row["id"]) for row in journals]
     role_ids = [_id(role["id"]) for role in roles]
     rows = _rows(db, f"""
-        SELECT d.journal_id, d.property, d.prop_key, d.old_value, d.value
+        SELECT d.id, d.journal_id, d.property, d.prop_key, d.old_value, d.value
         FROM journal_details d WHERE d.journal_id IN ({','.join('?' for _ in journal_ids)})
           AND (d.property <> 'cf' OR EXISTS (
             SELECT 1 FROM custom_fields f WHERE f.id=d.prop_key AND f.type='IssueCustomField'
@@ -237,10 +237,20 @@ def _journal_details(db: sqlite3.Connection, access: Access, roles: list, journa
             SELECT 1 FROM issues i WHERE i.id=coalesce(d.value,d.old_value) AND {visible}))
         ORDER BY d.id
     """, (*journal_ids, access.admin, *role_ids, *args), MAX_VALUES)
+    text_fields = set()
+    keys = {row["prop_key"] for row in rows if row["property"] == "cf"}
+    if links and keys:
+        text_fields = {str(fid) for fid, in _rows(db, f"""
+            SELECT id FROM custom_fields WHERE type='IssueCustomField' AND field_format='text'
+            AND id IN ({','.join('?' for _ in keys)})
+        """, tuple(keys), MAX_VALUES)}
     for row in rows:
-        prose = extended_prose and row["property"] == "attr" and row["prop_key"] == "description"
+        text = ((row["property"] == "attr" and row["prop_key"] == "description") or
+                (row["property"] == "cf" and row["prop_key"] in text_fields))
+        prose = extended_prose and text
         details[row["journal_id"]].append({
             "property": _text(row["property"], required=True), "name": _text(row["prop_key"], required=True),
+            **({"detail_id": _id(row["id"])} if links and text else {}),
             "old_value": issue_prose(row["old_value"], prose), "new_value": issue_prose(row["value"], prose),
         })
     return details
@@ -285,7 +295,7 @@ def _journals(db: sqlite3.Connection, access: Access, item: dict, resolve: Resol
         ) WHERE private_notes=0 OR ?=1 OR user_id=?
         ORDER BY created_on, id
     """, (item["id"], can_read_private, access.uid))
-    details = _journal_details(db, access, roles, journals, extended_prose=numbered)
+    details = _journal_details(db, access, roles, journals, extended_prose=numbered, links=numbered)
     journals = [r for r in journals if (issue_prose(r["notes"], True) or "").strip() or details[r["id"]]]
     users = resolve({_id(r[k]) for r in journals for k in ("user_id", "updated_by_id") if r[k]})
     item["journals"] = []
