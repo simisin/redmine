@@ -77,7 +77,7 @@ def _included_images(db, ids, limit):
     return items
 
 
-def prepare_images(db, pages, includes, *, storage: FileChanges | None, thumbnails):
+def prepare_images(db, pages, includes, *, storage: FileChanges | None, thumbnails, remaining=None):
     """Restrict each export to verified image candidates from the same Wiki page."""
     candidates = {}
     attachments = {pid: page["attachments"] for pid, page in pages.items()}
@@ -96,14 +96,16 @@ def prepare_images(db, pages, includes, *, storage: FileChanges | None, thumbnai
         if not images:
             continue
         _collect_images(candidates, pid, index, images, text, thumbnails)
-    _embed_images(db, storage, "WikiPage", candidates)
+    _embed_images(db, storage, "WikiPage", candidates, MAX_IMAGE_BYTES if remaining is None else remaining)
 
 
-def issue_images(db, storage, iid, attachments, blocks, thumbnails):
-    """Bind verified inline images to this issue, independently of Wiki page IDs."""
+def issue_images(db, storage, iid, attachments, blocks, thumbnails, includes):
+    """Share one PDF budget across the issue and its independently authorized Wiki pages."""
     candidates, index = {}, {}
     _collect_images(candidates, iid, index, image_index(attachments, thumbnails), "\n".join(blocks), thumbnails)
-    _embed_images(db, storage, "Issue", candidates)
+    remaining = _embed_images(db, storage, "Issue", candidates, MAX_IMAGE_BYTES)
+    if includes:
+        prepare_images(db, {}, includes, storage=storage, thumbnails=thumbnails, remaining=remaining)
     return index
 
 
@@ -121,23 +123,22 @@ def _collect_images(candidates, pid, index, images, text, thumbnails):
             candidates[item["id"]] = (pid, index, name, item)
 
 
-def _embed_images(db, storage, container, candidates):
+def _embed_images(db, storage, container, candidates, remaining):
     if not candidates:
-        return
+        return remaining
 
     marks = ",".join("?" for _ in candidates)
     rows = db.execute(f"""
         SELECT id, container_id, disk_directory, disk_filename, digest, filesize FROM attachments
         WHERE container_type=? AND id IN ({marks})
     """, (container, *candidates)).fetchall()
-    remaining = MAX_IMAGE_BYTES
     for row in rows:
         pid, index, name, item = candidates[row["id"]]
         digest = row["digest"]
         if row["container_id"] != pid or not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
             continue
         size = row["filesize"]
-        if size > remaining:
+        if type(size) is not int or not 0 <= size <= remaining:
             raise ValueError("Wiki export image budget exceeded")
         remaining -= size
         chunks = storage.read_verified(db, row, 0, size)
@@ -145,3 +146,4 @@ def _embed_images(db, storage, container, candidates):
             data = base64.b64encode(b"".join(chunks)).decode("ascii")
             index[name] = dict(id=item["id"], filename=item["filename"], thumbnail=item["thumbnail"],
                                description=item["description"], data=data)
+    return remaining

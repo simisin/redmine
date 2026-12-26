@@ -163,7 +163,8 @@ def _custom(db, issue, attributes, blocks):
     return wide, file_labels
 
 
-def _snapshot(origin, storage, thumbnails, revisions, db, caller, issue, language, *, access):
+def _snapshot(origin, storage, thumbnails, revisions, db, caller, issue, language, *, access, wiki_enabled,
+              wiki_downloads):
     iid, pid = issue["id"], issue["project"]["id"]
     identifier = db.execute("SELECT identifier FROM projects WHERE id=?", (pid,)).fetchone()[0]
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", identifier):
@@ -215,11 +216,13 @@ def _snapshot(origin, storage, thumbnails, revisions, db, caller, issue, languag
              created_on=stamp(row["created_on"]))
         for row in issue.get("attachments", [])
     ]
-    markup = issue_markup(db, caller, pid, blocks, [], language, False, False, thumbnails, size)
+    markup = issue_markup(db, caller, pid, blocks, [], language, wiki_enabled, False, thumbnails, size)
     if markup:
         markup["origin"] = origin
-        if storage and attachments:
-            markup["images"] = issue_images(db, storage, iid, issue["attachments"], blocks.values(), thumbnails)
+        if storage:
+            pages = markup["includes"] if wiki_downloads else {}
+            markup["images"] = issue_images(db, storage, iid, issue.get("attachments", []),
+                                            blocks.values(), thumbnails, pages)
     report = dict(locale=locale, headings=headings, project=issue["project"]["name"], id=iid,
                   tracker=issue["tracker"]["name"], subject=issue["subject"], private=issue["is_private"],
                   created=stamp(issue["created_on"]), author=issue.get("author", {}), attributes=attributes,
@@ -230,10 +233,12 @@ def _snapshot(origin, storage, thumbnails, revisions, db, caller, issue, languag
     return f"{identifier}-{iid}.pdf", dict(issue_pdf=report, markup=markup)
 
 
-def issue_pdf(path, route, origin, language, credential, session, files, thumbnails, revisions):
-    storage = FileChanges(path, files) if files is not None else None
-    includes = b"include=journals,relations" + (b",attachments" if storage else b"")
-    prepare = partial(_snapshot, origin, storage, thumbnails, revisions)
+def issue_pdf(path, route, origin, language, credential, session, files, thumbnails, revisions, *,
+              downloads, wiki_enabled, wiki_downloads):
+    storage = FileChanges(path, files) if downloads or wiki_downloads else None
+    includes = b"include=journals,relations" + (b",attachments" if downloads else b"")
+    prepare = partial(_snapshot, origin, storage, thumbnails, revisions,
+                      wiki_enabled=wiki_enabled, wiki_downloads=wiki_downloads)
     filename, payload = read_issues(path, route, includes, True, origin, thumbnails, language,
                                     credential=credential, render_detail=prepare, session=session)
     return WikiDocument(_render(payload), "pdf", filename)

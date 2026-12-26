@@ -276,7 +276,8 @@ def browser_issue_request(database, session, route, query, headers, language, ag
                           watcher_mode="off", reaction_mode="off", journal_edits=False):
     host = session.host
     downloads = session.issue_files != "off"
-    if not downloads:
+    wiki_enabled = session.wiki_mode != "off"
+    if not downloads and not session.wiki_mode.endswith("+files"):
         thumbnails = "none"
     storage = files if session.issue_files == "read+write" else None
     args = (database, route, query, False, "https://" + host.decode("ascii"), thumbnails, language)
@@ -290,7 +291,7 @@ def browser_issue_request(database, session, route, query, headers, language, ag
             doc = issue_editor(database, route, method, None, query, headers, body, language,
                                host=host, files=storage, downloads=downloads, thumbnails=thumbnails,
                                allow_time=session.time_writable,
-                               wiki_enabled=False, creating=route.re is ISSUE_NEW_PATH, session=session)
+                               wiki_enabled=wiki_enabled, creating=route.re is ISSUE_NEW_PATH, session=session)
             if isinstance(doc, WriteResponse):
                 if navigation and route.re is ISSUE_EDITOR_PATH and route["id"] and method == "POST" and doc.status == 204:
                     navigation.edited(session, int(route["id"]))
@@ -315,7 +316,7 @@ def browser_issue_request(database, session, route, query, headers, language, ag
         elif route.re is ISSUE_VIEW_PATH:
             doc = read_issue_view(*args, credential=None, session=session,
                                   navigation=navigation, remember=method == "GET",
-                                  files=files if downloads else None,
+                                  wiki_enabled=wiki_enabled, files=files,
                                   relation_mode=relation_mode, watcher_mode=watcher_mode, journal_edits=journal_edits,
                                   reaction_mode=reaction_mode,
                                   repository_enabled=repository_enabled,

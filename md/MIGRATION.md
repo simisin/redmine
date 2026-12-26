@@ -660,6 +660,13 @@ The personal dashboard carries filters such as `author_id=me` and up to three
 sort fields into the list. Issue details include visible subtasks and history.
 Each request rechecks the session and current permissions before reading data.
 
+When browser Wiki reads are enabled, descriptions, history notes and
+editor previews resolve Wiki links and included pages in the viewer's
+authorized snapshot. The editor uses the saved project for an existing
+issue and the selected project for a new one. Each included page uses its
+own images. Set the browser Wiki mode to `read+files` or `edit+files` for
+those images. Issue file access remains a separate setting.
+
 ### Navigating issue results
 
 After a successful local browser GET of the HTML issue list, the standalone
@@ -706,10 +713,12 @@ fields and history. Dates in the history use the viewer’s time zone. The
 report follows the viewer’s comment order and omits before and after values
 for long text. Associated revisions require repository reads and permission
 to see changesets. Attachment listings and inline images require file reads.
-Only referenced images from the same issue with verified local storage and
-a matching SHA-256 digest can be embedded. The isolated worker has a 4 MiB
-source image budget and an 8 MiB output limit. External images and Wiki
-includes are unavailable. Use the same renderer installation as for Wiki
+Wiki links and included pages require Wiki reads and permission to view the
+target pages. With the corresponding file reads enabled, the report embeds
+referenced images from the issue and each included page using verified
+local storage and matching SHA-256 digests. All sources share a 4 MiB image
+budget. The isolated worker limits output to 8 MiB and cannot fetch external
+images. Use the same renderer installation as for Wiki
 exports and install fonts for the languages used by the project.
 
 ### Browser Gantt and calendar
